@@ -1,0 +1,2084 @@
+// Everything you see. Draws the latest Snapshot/FeedView from the backend; never blocks on IO.
+// Painting primitives live in look.rs.
+use crate::backend::*;
+use crate::chat::Pending;
+use crate::look::*;
+use crate::transcript::FeedKind;
+use crate::usage::{projection, Limit, Pace, FIVE_HOUR_MS, WEEK_MS};
+use crate::util::*;
+use eframe::egui::{self, Align, Color32, CornerRadius, Key, Layout, Margin, RichText, Sense, Shadow, Stroke, Vec2};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
+
+// ---------- palette ----------
+pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x12);
+pub const PANEL: Color32 = Color32::from_rgb(0x14, 0x17, 0x1f);
+pub const PANEL2: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2a);
+pub const PANEL3: Color32 = Color32::from_rgb(0x22, 0x27, 0x35);
+pub const LINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18); // rgba(255,255,255,.07)
+pub const LINE2: Color32 = Color32::from_rgba_premultiplied(33, 33, 33, 33); // rgba(255,255,255,.13)
+pub const TEXT: Color32 = Color32::from_rgb(0xec, 0xee, 0xf3);
+pub const DIM: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa7);
+pub const DIM2: Color32 = Color32::from_rgb(0x64, 0x6c, 0x80);
+pub const ACCENT: Color32 = Color32::from_rgb(0xe0, 0x7a, 0x55);
+pub const ACCENT2: Color32 = Color32::from_rgb(0xf3, 0xa3, 0x5c);
+pub const YOU: Color32 = Color32::from_rgb(0xf5, 0xb9, 0x42);
+pub const BUSY: Color32 = Color32::from_rgb(0x5a, 0xa9, 0xff);
+pub const DONE: Color32 = Color32::from_rgb(0x5c, 0x64, 0x76);
+pub const OK: Color32 = Color32::from_rgb(0x43, 0xd1, 0x8e);
+pub const BAD: Color32 = Color32::from_rgb(0xff, 0x5d, 0x5d);
+pub const MAYBE: Color32 = Color32::from_rgb(0xc7, 0x8b, 0xff);
+/// Dev board: each project's colour (stripe and progress bar), by its place in the project list.
+const PROJECT_COLORS: [Color32; 7] = [Color32::from_rgb(0xf5, 0x9e, 0x6c), BUSY, Color32::from_rgb(0x3d, 0xd6, 0xd0), MAYBE, YOU, OK, Color32::from_rgb(0xff, 0x7a, 0xb8)];
+
+pub const MODELS: [(&str, &str); 5] = [("", "Default model"), ("opus", "Opus"), ("fable", "Fable"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
+pub const MODES: [(&str, &str); 4] = [("auto", "Auto permissions"), ("manual", "Ask before every action"), ("acceptEdits", "Allow edits, ask for commands"), ("plan", "Plan only")];
+const VERBS: [&str; 8] = ["Thinking", "Working", "Tinkering", "Cooking", "Pondering", "Crafting", "Untangling", "Brewing"];
+const SUGGEST: [&str; 4] = ["Give me a tour of this project", "Find bugs and fix them", "What should I work on next?", "Make the UI more polished"];
+
+fn level_color(l: Level) -> Color32 { match l { Level::You => YOU, Level::Ready => OK, Level::Busy => BUSY, Level::Done => DONE, Level::Failed => BAD } }
+/// Group id of the pinned "Needs you" section (never a real path).
+const PINNED: &str = "\u{0}pinned";
+fn kind_icon(k: &str) -> &str { match k { "dashboard" => "💬", "background" => "⚙", "interactive" => "⌨", "closed" => "◌", _ => "" } }
+fn kind_label(k: &str) -> &str { match k { "dashboard" => "💬 chat", "background" => "⚙ background", "interactive" => "⌨ terminal", "closed" => "◌ closed", x => x } }
+pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { YOU } else { OK } }
+
+#[derive(Clone, PartialEq)]
+pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for every project. */ Board(String) }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter { All, You, Busy }
+
+pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<String>, pub collapsed: HashSet<String>, pub model: String, pub mode: String, pub new_project: String,
+    /// Sidebar share of the window width the user dragged to (None = 40%).
+    pub list_frac: Option<f32>,
+    /// One-line rows instead of cards in the sidebar: fits many more sessions on screen.
+    pub compact: bool }
+
+impl Prefs {
+    fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
+    pub fn load() -> Self {
+        let v = read_json(&Self::file()).unwrap_or(json!({}));
+        Prefs {
+            sound: v["sound"].as_bool().unwrap_or(true), hide_done: v["hideDone"].as_bool().unwrap_or(false),
+            project: vstr(&v, "project").map(Into::into),
+            collapsed: v["collapsed"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
+            model: vstr(&v, "model").unwrap_or("").into(), mode: vstr(&v, "mode").unwrap_or("auto").into(), new_project: vstr(&v, "newProject").unwrap_or("").into(),
+            list_frac: v["listFrac"].as_f64().map(|w| w as f32), compact: v["compact"].as_bool().unwrap_or(false),
+        }
+    }
+    fn save(&self) {
+        if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
+        write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project, "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
+            "model": self.model, "mode": self.mode, "newProject": self.new_project, "listFrac": self.list_frac, "compact": self.compact }));
+    }
+}
+
+pub struct Ui {
+    pub b: Arc<Backend>,
+    md: CommonMarkCache,
+    pub sel: Sel,
+    search: String,
+    filter: Filter,
+    pub prefs: Prefs,
+    drafts: HashMap<String, String>,
+    /// Branch name typed into the "Push to branch" menu, per session.
+    push_branch: HashMap<String, String>,
+    /// Images waiting to go with the next message, per composer key.
+    attach: HashMap<String, Vec<crate::attach::Image>>,
+    thumbs: HashMap<u64, egui::TextureHandle>,
+    /// Images being decoded off the UI thread (paste, drop, the 📎 picker) come back here.
+    att_tx: std::sync::mpsc::Sender<(String, Result<crate::attach::Image, String>)>,
+    att_rx: std::sync::mpsc::Receiver<(String, Result<crate::attach::Image, String>)>,
+    att_busy: Arc<std::sync::atomic::AtomicUsize>, // decodes in flight
+    /// Extra folders for the chat on the new-chat screen (besides the project folder).
+    new_dirs: Vec<String>,
+    /// Folders picked in the (threaded) folder dialog: (None = new chat | Some(session id), folders).
+    dir_tx: std::sync::mpsc::Sender<(Option<String>, Vec<String>)>,
+    dir_rx: std::sync::mpsc::Receiver<(Option<String>, Vec<String>)>,
+    answers: HashMap<String, String>,
+    qsel: HashMap<String, Vec<HashSet<usize>>>,
+    add_project: Option<(String, String)>,
+    shown_toasts: Vec<Toast>,
+    focus_composer: bool,
+    focus_search: bool,
+    scroll_to_sel: bool, // keyboard moved the selection: bring its card into view
+    logs: Option<String>, // bg id whose log window is open
+    agents_open: bool,
+    pub attention: (usize, usize), // (needs you, working) for the tray tooltip
+    answered: HashSet<String>, // request_ids already answered: hide their cards until the feed catches up
+    req_owner: HashMap<String, String>, // request_id -> session id, so answers/qsel/answered can be cleaned per session
+    starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
+    sel_feed_version: u64, // feed version when the session was selected; older feeds are stale
+    sel_at: Instant,
+    text_focus_prev: bool, // a text field had focus at the end of the last frame (egui drops focus on Esc before we see it)
+    popup_prev: bool, // a popup/menu was open at the end of the last frame
+    /// `--shot --demo [perm|ask]` only: draw fake pending cards and subagents over the selected session (see demo_feed).
+    pub demo: Option<String>,
+    list_w_seen: f32,
+    win_w_seen: f32,
+    list_dragging: bool,
+    /// Board steps opened to show their full prompt: (project path, step id).
+    board_open: HashSet<(String, u32)>,
+    /// Dev board on "All projects": which project "Plan it" writes to.
+    board_plan_proj: String,
+}
+
+/// (needs you, working): drives the header, overview and the tray badge/tooltip.
+pub fn attention(snap: &Snapshot) -> (usize, usize) {
+    (snap.sessions.iter().filter(|s| s.level == Level::You).count(), snap.sessions.iter().filter(|s| s.live && s.level == Level::Busy).count())
+}
+
+fn dot(ui: &mut egui::Ui, color: Color32, pulse: bool) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    let c = r.center();
+    if pulse {
+        let t = ui.input(|i| i.time) as f32;
+        let a = (t * 2.0).sin() * 0.5 + 0.5;
+        ui.painter().circle_filled(c, 4.0 + 2.5 * a, color.gamma_multiply(0.25 * (1.0 - a)));
+        ui.ctx().request_repaint_after(Duration::from_millis(120));
+    }
+    ui.painter().circle_filled(c, 4.0, color);
+}
+
+/// Header tile around a meter (CSS .meter).
+fn meter_tile(ui: &mut egui::Ui, plain: bool, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    egui::Frame::new().fill(white(0.035)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin { left: if plain { 12 } else { 8 }, right: 12, top: 6, bottom: 6 })
+        .show(ui, |ui| { ui.set_min_width(if plain { 140.0 } else { 150.0 }); ui.set_min_height(44.0); ui.horizontal_centered(add); }).response
+}
+
+/// Big number with a small unit after it (CSS .meter .mv).
+fn big_value(ui: &mut egui::Ui, value: &str, unit: &str, size: f32) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(value, 0.0, egui::TextFormat { font_id: bold(size), color: TEXT, valign: Align::BOTTOM, ..Default::default() });
+    job.append(unit, 1.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: DIM, valign: Align::BOTTOM, ..Default::default() });
+    ui.add(egui::Label::new(job).selectable(false));
+}
+
+/// Rounded input box with the web's focus ring (CSS input:focus / .inputbox:focus-within).
+fn input_frame(focused: bool, radius: u8, margin: Margin) -> egui::Frame {
+    let f = egui::Frame::new().fill(Color32::from_rgb(0x0b, 0x0c, 0x11)).corner_radius(CornerRadius::same(radius)).inner_margin(margin)
+        .stroke(Stroke::new(1.0, if focused { alpha(ACCENT, 0.7) } else { LINE2 }));
+    if focused { f.shadow(Shadow { offset: [0, 0], blur: 0, spread: 3, color: alpha(ACCENT, 0.14) }) } else { f }
+}
+
+fn local_hour() -> u16 {
+    unsafe {
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        st.wHour
+    }
+}
+
+impl Ui {
+    pub fn new(b: Arc<Backend>) -> Self {
+        let prefs = Prefs::load();
+        let (att_tx, att_rx) = std::sync::mpsc::channel();
+        let (dir_tx, dir_rx) = std::sync::mpsc::channel();
+        Ui { b, md: CommonMarkCache::default(), sel: Sel::None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+            attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
+            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
+            scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
+            starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
+            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_open: HashSet::new(), board_plan_proj: String::new() }
+    }
+
+    pub fn select(&mut self, s: Sel) {
+        let id = if let Sel::Session(id) = &s { Some(id.clone()) } else { None };
+        if s != self.sel {
+            // Whatever feed is there now predates this selection (A → None → A would show A's old cards).
+            self.sel_feed_version = self.b.feed.read().unwrap().version;
+            self.sel_at = Instant::now();
+        }
+        self.starting = false;
+        self.sel = s;
+        self.focus_composer = true;
+        self.b.select(id);
+    }
+
+    /// Runs every repaint, even while the window is hidden (from App::logic): picks up what the backend handed back.
+    pub fn poll(&mut self) {
+        self.attention = attention(&self.b.snapshot.read().unwrap());
+        for (key, text, mut images) in self.b.take_failed_sends() {
+            // Never lose typed text or attached images: put them back, before anything added since.
+            let d = self.drafts.entry(key.clone()).or_default();
+            if d.trim().is_empty() { *d = text; } else if !text.is_empty() { d.push('\n'); d.push_str(&text); }
+            if !images.is_empty() { let a = self.attach.entry(key.clone()).or_default(); images.append(a); *a = images; }
+            if key == "new" { self.starting = false; }
+        }
+        if let Some(id) = self.b.take_select() { if self.starting { self.new_dirs.clear(); } self.select(Sel::Session(id)); }
+        while let Ok((target, picked)) = self.dir_rx.try_recv() {
+            let add = |list: &mut Vec<String>, cwd: &str| for d in &picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } };
+            match target {
+                None => { let cwd = match &self.sel { Sel::New(p) => p.clone(), _ => String::new() }; add(&mut self.new_dirs, &cwd); }
+                Some(id) => {
+                    let snap = self.b.snapshot.read().unwrap().clone();
+                    let Some(sv) = snap.sessions.iter().find(|x| x.session_id == id) else { continue };
+                    let mut list = sv.add_dirs.clone();
+                    let before = list.len();
+                    add(&mut list, &sv.cwd);
+                    if list.len() != before { self.b.set_chat_dirs(&id, list); }
+                }
+            }
+        }
+        // Free thumbnails of images that were sent or removed.
+        if !self.thumbs.is_empty() {
+            let live: HashSet<u64> = self.attach.values().flatten().map(|i| i.uid).collect();
+            self.thumbs.retain(|u, _| live.contains(u));
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        let mut snap = self.b.snapshot.read().unwrap().clone();
+        if self.demo.as_deref() == Some("many") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("board") { let mut s = (*snap).clone(); demo_board(&mut s); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
+        ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
+        self.attention = attention(&snap);
+        self.shortcuts(ui, &snap);
+
+        // Backdrop: the web page's near-black with two soft glows (orange top-left, blue bottom-right).
+        let full = ui.ctx().content_rect();
+        {
+            let p = ui.painter();
+            p.rect_filled(full, 0.0, BG);
+            radial_glow(p, full.left_top() + Vec2::new(-0.08 * full.width(), -0.18 * full.height()), Vec2::new(1100.0, 620.0) * 0.62, ACCENT, 0.17);
+            radial_glow(p, full.left_top() + Vec2::new(1.08 * full.width(), 1.18 * full.height()), Vec2::new(900.0, 640.0) * 0.62, BUSY, 0.11);
+        }
+
+        egui::Panel::top("header").frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(14, 16, 22, 178)).inner_margin(Margin::symmetric(18, 10)))
+            .show(ui, |ui| self.header(ui, &snap));
+        // The sidebar is a share of the window (it was a fixed 470px), kept when the window is resized or
+        // maximized; dragging the divider changes the share, and it's remembered.
+        let win_w = full.width();
+        let max_w = (win_w * 0.68).max(420.0);
+        let target = (win_w * self.prefs.list_frac.unwrap_or(0.4)).clamp(380.0, max_w);
+        let resized = (win_w - self.win_w_seen).abs() > 0.5;
+        self.win_w_seen = win_w;
+        // egui keeps a panel's width once set; pin it to the share for the frame the window size changes.
+        let range = if resized && !self.list_dragging { target..=target } else { 360.0..=max_w };
+        let panel = egui::Panel::left("list").resizable(true).default_size(target).size_range(range)
+            .frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9, 11, 15, 150)).inner_margin(Margin { left: 16, right: 12, top: 14, bottom: 0 }))
+            .show(ui, |ui| self.list(ui, &snap));
+        // Save the share only after a drag of the divider ends (not when the window itself resizes).
+        let w = panel.response.rect.width();
+        let down = ui.input(|i| i.pointer.any_down());
+        if down && !resized && (w - self.list_w_seen).abs() > 0.5 && self.list_w_seen > 0.0 { self.list_dragging = true; }
+        if !down && self.list_dragging { self.list_dragging = false; self.prefs.list_frac = Some((w / win_w).clamp(0.2, 0.7)); self.prefs.save(); }
+        self.list_w_seen = w;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(16, 18, 25, 140)).inner_margin(Margin::same(0)))
+            .show(ui, |ui| match self.sel.clone() {
+                Sel::Session(id) => self.detail(ui, &snap, &id),
+                Sel::New(p) => self.new_chat(ui, &snap, &p),
+                Sel::Board(p) => self.board_view(ui, &snap, &p),
+                Sel::None => self.overview(ui, &snap),
+            });
+        self.toasts(ui);
+        self.add_project_window(ui);
+        self.logs_window(ui);
+        let ctx = ui.ctx();
+        self.text_focus_prev = ctx.text_edit_focused();
+        self.popup_prev = ctx.any_popup_open() || egui::Popup::is_any_open(ctx);
+    }
+
+    fn shortcuts(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        // Esc navigates back only when you're not typing and no popup/menu is open. egui itself drops a text
+        // field's focus on Esc (before this runs), so also look at last frame's focus.
+        let ctx = ui.ctx().clone();
+        let typing = self.text_focus_prev || ctx.text_edit_focused();
+        let popup = self.popup_prev || ctx.any_popup_open() || egui::Popup::is_any_open(&ctx);
+        let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape) && !i.modifiers.any());
+        if esc_pressed && typing {
+            if let Some(f) = ctx.memory(|m| m.focused()) { ctx.memory_mut(|m| m.surrender_focus(f)); }
+        }
+        let esc = esc_pressed && !typing && !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let ctrl_n = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
+        if esc { if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else { self.select(Sel::None); } }
+        if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
+        // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
+        if ui.ctx().text_edit_focused() { return; }
+        let (slash, j, k) = ui.input_mut(|i| {
+            // Match the typed "/" rather than Key::Slash: on many layouts it's Shift+7.
+            let slash = i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "/"));
+            // Eat it, or the search box (focused this frame) would type the slash too.
+            if slash { i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "/") && !matches!(e, egui::Event::Key { key: Key::Slash, .. })); }
+            (slash, i.consume_key(egui::Modifiers::NONE, Key::J), i.consume_key(egui::Modifiers::NONE, Key::K))
+        });
+        if slash { self.focus_search = true; }
+        if j != k {
+            let order: Vec<String> = self.groups(snap).into_iter().filter(|g| !self.prefs.collapsed.contains(&g.1)).flat_map(|g| g.2).map(|s| s.session_id.clone()).collect();
+            let cur = match &self.sel { Sel::Session(id) => order.iter().position(|x| x == id), _ => None };
+            let next = match cur { Some(i) if j => (i + 1).min(order.len().saturating_sub(1)), Some(i) => i.saturating_sub(1), None if j => 0, None => order.len().saturating_sub(1) };
+            if let Some(id) = order.get(next).cloned() {
+                self.select(Sel::Session(id));
+                self.focus_composer = false; // keep focus off the composer so J/K can keep stepping
+                self.scroll_to_sel = true;
+            }
+        }
+    }
+
+    fn default_project(&self, snap: &Snapshot) -> String {
+        if let Some(p) = &self.prefs.project { return p.clone(); }
+        if snap.projects.iter().any(|p| p.path == self.prefs.new_project) { return self.prefs.new_project.clone(); }
+        snap.projects.first().map(|p| p.path.clone()).unwrap_or_default()
+    }
+
+    // ---------- header ----------
+    fn header(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        ui.horizontal(|ui| {
+            let (you, _) = self.attention;
+            logo_widget(ui, 30.0, false);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("Catz Code").font(semibold(15.5)).color(TEXT));
+                let live = snap.sessions.iter().filter(|s| s.live).count();
+                ui.label(RichText::new(if snap.ready { format!("{live} running · {you} need you") } else { "loading…".into() }).size(11.0).color(DIM));
+            });
+            ui.add_space(12.0);
+            let right_w = 44.0 + 120.0;
+            let meters_w = (ui.available_width() - right_w).max(100.0);
+            egui::ScrollArea::horizontal().id_salt("meters").max_width(meters_w).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    self.meters(ui, snap);
+                });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, if self.prefs.sound { "🔔" } else { "🔕" }, Btn::Ghost, false).on_hover_text("Sound when a session finishes or needs you").clicked() {
+                    self.prefs.sound = !self.prefs.sound; self.prefs.save();
+                }
+                let on = matches!(self.sel, Sel::Board(_));
+                let todo: usize = snap.boards.values().map(|b| b.steps.len() - b.done()).sum();
+                let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
+                if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Every project's plan as To do / In progress / Done cards").clicked() {
+                    if on { self.select(Sel::None); } else { self.select(Sel::Board(String::new())); }
+                }
+            });
+        });
+    }
+
+    fn meters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let lim = &snap.limits;
+        let now = now_ms();
+        let limit_tile = |ui: &mut egui::Ui, label: &str, l: &Limit, window: f64, extra: &mut dyn FnMut(&mut egui::Ui), tip: String| {
+            let pace = projection(l, window, now);
+            meter_tile(ui, false, |ui| {
+                ring(ui, l.pct, 42.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; ui.label(RichText::new(label).size(11.5).color(DIM)); extra(ui); });
+                    // The server reports a little over 100% once the limit is hit (the last request overshoots); show that as "limit reached".
+                    let full = !l.stale && l.pct >= 100.0;
+                    big_value(ui, &format!("{}", (l.pct.round() as i64).clamp(0, 100)), "%", 19.0);
+                    let sub = match (l.stale, l.resets_at) { (true, _) => "just reset".to_string(), (_, Some(r)) if full => format!("limit reached · resets in {}", until(r)), (_, None) if full => "limit reached".to_string(), (_, Some(r)) => format!("resets in {}", until(r)), _ => String::new() };
+                    match (pace, l.resets_at) {
+                        (Some(Pace::Full(t)), Some(r)) => { ui.label(RichText::new(format!("full in ~{} · resets {}", until(t), until(r))).size(11.0).color(YOU)); }
+                        _ => { ui.label(RichText::new(sub).size(11.0).color(DIM2)); }
+                    }
+                });
+            }).on_hover_text(match pace {
+                Some(Pace::Full(t)) => format!("{tip}
+At your pace so far this window you'll hit the limit in ~{}, before it resets.", until(t)),
+                Some(Pace::AtReset(p)) => format!("{tip}
+At your pace so far this window: ~{}% when it resets.", p.round() as i64),
+                None => tip,
+            });
+        };
+        match (&lim.five_hour, &lim.seven_day) {
+            (None, None) => {
+                meter_tile(ui, true, |ui| { ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("Plan limits").size(11.5).color(DIM));
+                    ui.label(RichText::new("Waiting for a session to report…").size(12.5).color(DIM2));
+                }); }).on_hover_text("Plan limits come from Claude Code's status line. They appear after any session refreshes its status line.");
+            }
+            (a, b) => {
+                if let Some(l) = a { limit_tile(ui, "Plan · 5-hour", l, FIVE_HOUR_MS, &mut |_| {}, "Your plan's 5-hour usage window".into()); }
+                if let Some(l) = b { limit_tile(ui, "Plan · weekly", l, WEEK_MS, &mut |_| {}, "Your plan's weekly usage window".into()); }
+            }
+        }
+        // Fable has its own weekly limit; ↻ makes a tiny Fable request to read it.
+        let fable_tip = match (&snap.fable_error, lim.fable_seen_at) {
+            (Some(e), _) => format!("Fable weekly limit. Last check failed: {e}"),
+            (_, Some(t)) => format!("Fable weekly limit, checked {}", ago(t)),
+            _ => "Fable weekly limit".into(),
+        };
+        let checking = snap.fable_checking;
+        let b = self.b.clone();
+        let mut refresh = |ui: &mut egui::Ui| {
+            if checking { ui.add(egui::Spinner::new().size(11.0)); }
+            else if tiny_button(ui, "↻").on_hover_text("Check Fable usage now (a tiny Fable request, ~800 tokens)").clicked() {
+                let b = b.clone();
+                std::thread::spawn(move || { if let Some(e) = b.check_fable() { b.toast(format!("Fable check failed: {e}"), true); } else { b.toast("Fable usage updated", false); } });
+            }
+        };
+        match &lim.fable {
+            Some(l) => limit_tile(ui, "Fable · weekly", l, WEEK_MS, &mut refresh, fable_tip),
+            None => {
+                let (msg, col) = match &snap.fable_error { Some(e) => (cut(e, 60), BAD), None if checking => ("Checking…".to_string(), DIM), None => ("Not read yet".to_string(), DIM) };
+                meter_tile(ui, true, |ui| { ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; ui.label(RichText::new("Fable · weekly").size(11.5).color(DIM)); refresh(ui); });
+                    ui.label(RichText::new(msg).size(12.5).color(col));
+                }); }).on_hover_text(fable_tip);
+            }
+        }
+        let u = &snap.usage;
+        meter_tile(ui, true, |ui| { ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(RichText::new("Tokens · last 5h").size(11.5).color(DIM));
+            big_value(ui, &fmt_tokens(u.last5h.output), " out", 19.0);
+            ui.label(RichText::new(format!("{} requests · {} cached", u.last5h.requests, fmt_tokens(u.last5h.cache_read))).size(11.0).color(DIM2));
+        }); }).on_hover_text(format!("Last 5h by model:\n{}\n\nToday: {} out · {} requests", u.by_model_5h.iter().map(|(m, n)| format!("{}: {}", pretty_model(m), fmt_tokens(*n))).collect::<Vec<_>>().join("\n"),
+            fmt_tokens(u.today.output), u.today.requests));
+        meter_tile(ui, true, |ui| { ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("Last 24h").size(11.5).color(DIM));
+                ui.label(RichText::new(fmt_tokens(u.hourly.iter().sum())).size(11.5).color(TEXT));
+            });
+            sparkline(ui, &u.hourly);
+        }); }).on_hover_text(format!("Output tokens per hour, last 24h · {} out since midnight", fmt_tokens(u.today.output)));
+    }
+
+    // ---------- session list ----------
+    fn visible<'a>(&self, snap: &'a Snapshot) -> Vec<&'a SessionView> {
+        let q = self.search.trim().to_lowercase();
+        snap.sessions.iter().filter(|s| {
+            if !q.is_empty() && !format!("{} {} {}", s.name, s.cwd, s.last_activity.as_deref().unwrap_or("")).to_lowercase().contains(&q) { return false; }
+            if self.prefs.hide_done && !s.live && !s.is_our_chat { return false; }
+            match self.filter { Filter::All => true, Filter::You => s.level == Level::You, Filter::Busy => s.level == Level::Busy && s.live }
+        }).collect()
+    }
+
+    /// Every project's filtered sessions (longest matching path), then "Other", each sorted.
+    fn groups_all<'a>(&self, snap: &'a Snapshot) -> Vec<(String, String, Vec<&'a SessionView>)> {
+        let mut groups: Vec<(String, String, Vec<&SessionView>)> = snap.projects.iter().map(|p| (p.path.clone(), p.name.clone(), vec![])).collect();
+        let mut other: Vec<&SessionView> = vec![];
+        for s in self.visible(snap) {
+            let cw = norm_path(&s.cwd);
+            let best = groups.iter().enumerate().filter(|(_, g)| { let gp = norm_path(&g.0); cw == gp || cw.starts_with(&(gp.clone() + "\\")) }).max_by_key(|(_, g)| g.0.len()).map(|(i, _)| i);
+            match best { Some(i) => groups[i].2.push(s), None => other.push(s) }
+        }
+        groups.push((String::new(), "Other".into(), other));
+        for g in groups.iter_mut() {
+            g.2.sort_by(|a, b| {
+                let rank = |s: &SessionView| match (s.live, s.level) { (true, Level::You) => 0, (true, Level::Failed) => 1, (true, Level::Busy) => 2, (true, Level::Ready) => 3, _ => 4 };
+                rank(a).cmp(&rank(b)).then(b.last_ts.max(b.started_at).partial_cmp(&a.last_ts.max(a.started_at)).unwrap_or(std::cmp::Ordering::Equal))
+            });
+        }
+        groups
+    }
+
+    /// The list's sections in drawing order (the project filter applied). J/K walk this same order.
+    /// Sessions waiting on you are lifted out of their projects into a pinned "Needs you" section at the top,
+    /// so with many tasks running the ones that need you are never buried in a long project group.
+    fn groups<'a>(&self, snap: &'a Snapshot) -> Vec<(String, String, Vec<&'a SessionView>)> {
+        let mut groups = self.groups_all(snap);
+        if let Some(pf) = &self.prefs.project { groups.retain(|g| &g.0 == pf); }
+        let mut pinned: Vec<&SessionView> = vec![];
+        for g in groups.iter_mut() {
+            let (you, rest): (Vec<_>, Vec<_>) = g.2.drain(..).partition(|s| s.level == Level::You);
+            pinned.extend(you);
+            g.2 = rest;
+        }
+        // Projects with nothing to show sink below the busy ones (stable, so your order holds within each half).
+        groups.sort_by_key(|g| g.2.is_empty());
+        if !pinned.is_empty() { groups.insert(0, (PINNED.into(), "Needs you".into(), pinned)); }
+        groups
+    }
+
+    /// "Phone" button with a status dot (green = phone server running, grey = off). Click for a menu to
+    /// turn it on/off or show the QR code.
+    fn phone_button(&mut self, ui: &mut egui::Ui) {
+        use crate::phone;
+        let on = phone::running();
+        let tip = if on { format!("Phone server is ON (port {}). Click to turn it off or show the QR code.", phone::PORT) } else { "Phone server is OFF. Click to turn it on.".to_string() };
+        let r = button(ui, "     Phone", Btn::Normal, false).on_hover_text(tip);
+        let c = egui::pos2(r.rect.left() + 17.0, r.rect.center().y);
+        if on { ui.painter().circle_filled(c, 7.5, OK.gamma_multiply(0.25)); }
+        ui.painter().circle_filled(c, 4.5, if on { OK } else { DONE });
+        egui::Popup::menu(&r).show(|ui| {
+            ui.set_min_width(250.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if on {
+                ui.label(RichText::new("● Phone server is running").color(OK).strong());
+                let url = phone::lan_ip().map(|ip| format!("{ip}:{}", phone::PORT)).unwrap_or_else(|| format!("port {}", phone::PORT));
+                ui.label(RichText::new(format!("Reachable on your Wi-Fi at {url}")).color(DIM).size(12.5));
+            } else {
+                ui.label(RichText::new("● Phone server is off").color(DIM).strong());
+                ui.label(RichText::new("Your phone can't connect until you turn it on.").color(DIM).size(12.5));
+                if let Some(e) = phone::last_error() { ui.label(RichText::new(e).color(BAD).size(12.5)); }
+            }
+            ui.separator();
+            if on {
+                if ui.button("Show QR code").clicked() { phone::open_pair_page(phone::PORT); ui.close(); }
+                if ui.button("Turn off phone server").clicked() { let _ = phone::set_enabled(&self.b, false); ui.close(); }
+            } else if ui.button("Turn on phone server").clicked() {
+                if let Err(e) = phone::set_enabled(&self.b, true) { self.b.toast(e, true); }
+                ui.close();
+            }
+        });
+    }
+
+    fn list(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        // Toolbar: search, density, + Project, ✦ New chat
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "✦ New chat", Btn::Primary, false).on_hover_text("Ctrl+N").clicked() { let p = self.default_project(snap); self.select(Sel::New(p)); }
+                if button(ui, "+ Project", Btn::Normal, false).on_hover_text("Add a project folder").clicked() { self.add_project = Some((String::new(), String::new())); }
+                self.phone_button(ui);
+                let (icon, tip) = if self.prefs.compact { ("▦", "Showing compact rows. Click for cards.") } else { ("☰", "Showing cards. Click for compact rows (fits many more sessions).") };
+                if button(ui, icon, Btn::Normal, false).on_hover_text(tip).clicked() { self.prefs.compact = !self.prefs.compact; self.prefs.save(); }
+                let sid = egui::Id::unique("search_box");
+                let focused = ui.memory(|m| m.has_focus(sid));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    input_frame(focused, 10, Margin::symmetric(11, 7)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("⌕").size(17.0).color(DIM));
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(sid).frame(egui::Frame::NONE).font(egui::FontId::proportional(14.5)).hint_text("Search chats…  ( / )").desired_width(f32::INFINITY));
+                            if self.focus_search { r.request_focus(); self.focus_search = false; }
+                        });
+                    });
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        // Segmented filter, stretched across the sidebar so every tab is a big target.
+        let you = snap.sessions.iter().filter(|s| s.level == Level::You).count();
+        let busy = snap.sessions.iter().filter(|s| s.live && s.level == Level::Busy).count();
+        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 72)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(3)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if seg_item(ui, "All", self.filter == Filter::All, None).clicked() { self.filter = Filter::All; }
+                if seg_item(ui, "Needs me", self.filter == Filter::You, Some((you, YOU, true))).clicked() { self.filter = Filter::You; }
+                if seg_item(ui, "Working", self.filter == Filter::Busy, Some((busy, BUSY, false))).clicked() { self.filter = Filter::Busy; }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let narrow = ui.available_width() < 150.0; // icon only when the sidebar is narrow
+                    let label = match (self.prefs.hide_done, narrow) { (true, false) => "◉ Hide finished", (false, false) => "○ Hide finished", (true, true) => "◉", (false, true) => "○" };
+                    if seg_item(ui, label, self.prefs.hide_done, None)
+                        .on_hover_text("Only show sessions that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        // Project chips
+        let all = self.groups_all(snap);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(7.0, 7.0);
+            if chip(ui, "All projects", self.prefs.project.is_none(), None).clicked() { self.prefs.project = None; self.prefs.save(); }
+            for p in &snap.projects {
+                let on = self.prefs.project.as_deref() == Some(p.path.as_str());
+                let n = all.iter().find(|g| g.0 == p.path).map_or(0, |g| g.2.len());
+                let r = chip(ui, &p.name, on, Some(n)).on_hover_text(&p.path);
+                if r.clicked() { self.prefs.project = if on { None } else { Some(p.path.clone()) }; self.prefs.save(); }
+                r.context_menu(|ui| {
+                    if ui.button("Open folder").clicked() { self.b.open_folder(&p.path); ui.close(); }
+                    if ui.button("New chat here").clicked() { self.select(Sel::New(p.path.clone())); ui.close(); }
+                    if ui.button("Remove from dashboard").clicked() { self.b.remove_project(&p.path); ui.close(); }
+                });
+            }
+        });
+        ui.add_space(10.0);
+        // Hairline between the controls and the list.
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, LINE));
+
+        let groups = self.groups(snap);
+        let compact = self.prefs.compact;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.set_width(ui.available_width() - 6.0);
+            if !snap.ready { ui.add_space(20.0); ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Loading sessions…").color(DIM)); }); }
+            // Nothing to list (quiet tab, search with no hits, idle project): say so once, above the bare headers.
+            if snap.ready && groups.iter().all(|g| g.2.is_empty()) {
+                ui.add_space(14.0);
+                let msg = if !self.search.trim().is_empty() { "No chats match your search." } else if self.prefs.hide_done { "Nothing running here." } else { "No sessions." };
+                ui.vertical_centered(|ui| ui.label(RichText::new(msg).size(13.0).italics().color(DIM2)));
+                ui.add_space(14.0);
+            }
+            for (path, name, list) in &groups {
+                if list.is_empty() && (path.is_empty() || path == PINNED) { continue; }
+                let collapsed = self.prefs.collapsed.contains(name);
+                self.group_header(ui, path, name, list, collapsed);
+                // An empty project is just its header (the "+ chat" button is on it): no filler line, tight spacing.
+                if list.is_empty() { ui.add_space(2.0); continue; }
+                ui.add_space(if compact { 3.0 } else { 6.0 });
+                if !collapsed {
+                    for s in list {
+                        if compact { self.row(ui, s); ui.add_space(3.0); } else { self.card(ui, s, ""); ui.add_space(8.0); }
+                    }
+                }
+                ui.add_space(if compact { 10.0 } else { 14.0 });
+            }
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Ctrl+N new chat · / search · J K move · Esc close").size(11.5).color(DIM2));
+            });
+            ui.add_space(10.0);
+        });
+    }
+
+    /// A project's heading: the whole row toggles the group (a big target), with live status counts and
+    /// "+ chat" / folder buttons on the right.
+    fn group_header(&mut self, ui: &mut egui::Ui, path: &str, name: &str, list: &[&SessionView], collapsed: bool) {
+        let pinned = path == PINNED;
+        let (rect, head) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+        let hov = head.hovered();
+        if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        let p = ui.painter();
+        if pinned { p.rect_filled(rect, 9.0, alpha(YOU, if hov { 0.12 } else { 0.07 })); }
+        else if hov { p.rect_filled(rect, 9.0, white(0.04)); }
+        if head.clicked() {
+            if collapsed { self.prefs.collapsed.remove(name); } else { self.prefs.collapsed.insert(name.to_string()); }
+            self.prefs.save();
+        }
+        let tip = if pinned { "Sessions waiting for you, from every project".to_string() } else if path.is_empty() { "Sessions outside your projects".to_string() } else { path.to_string() };
+        head.on_hover_text(tip);
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        let ui = &mut cui;
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let chev = if collapsed { "▸" } else { "▾" };
+        ui.add(egui::Label::new(RichText::new(chev).size(15.0).color(if hov { TEXT } else { DIM })).selectable(false));
+        caps(ui, name, if pinned { YOU } else if hov { TEXT } else { DIM });
+        // Live counts: what's going on in this project at a glance, even when collapsed.
+        let n = |l: Level| list.iter().filter(|s| s.level == l && (s.live || l == Level::You)).count();
+        let (y, b, r, f) = (n(Level::You), n(Level::Busy), n(Level::Ready), n(Level::Failed));
+        if pinned { pill(ui, &y.to_string(), YOU, true); }
+        else {
+            if y > 0 { pill(ui, &format!("{y} need you"), YOU, true); }
+            if f > 0 { pill(ui, &format!("{f} stopped"), BAD, true); }
+            if b > 0 { pill(ui, &format!("{b} working"), BUSY, true); }
+            if r > 0 && collapsed { pill(ui, &format!("{r} done"), OK, true); }
+            if collapsed && y + b + r + f == 0 && !list.is_empty() { pill(ui, &list.len().to_string(), DIM, false); }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if !path.is_empty() && !pinned {
+                if button(ui, "📂", Btn::Normal, true).on_hover_text(format!("Open {path}")).clicked() { self.b.open_folder(path); }
+                if button(ui, "+ chat", Btn::Normal, true).on_hover_text(format!("New chat in {path}")).clicked() { self.select(Sel::New(path.to_string())); }
+                ui.add_space(4.0);
+            }
+            fade_line(ui);
+        });
+    }
+
+    fn card(&mut self, ui: &mut egui::Ui, s: &SessionView, key: &str) {
+        let selected = self.sel == Sel::Session(s.session_id.clone());
+        let id = egui::Id::unique(("card", key, &s.session_id));
+        let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+        let you = s.level == Level::You;
+        let busy = s.live && s.level == Level::Busy;
+        let done = s.level == Level::Done;
+        let stroke = if selected { alpha(ACCENT, 0.75) } else if you { alpha(YOU, 0.45) } else if hovered { LINE2 } else { LINE };
+        // Opaque (the page colour + the web's faint white): a see-through card would show its own glow through it.
+        let mut frame = egui::Frame::new().fill(if selected { Color32::from_rgb(0x1c, 0x1a, 0x1c) } else if hovered { Color32::from_rgb(0x1a, 0x1d, 0x24) } else { Color32::from_rgb(0x14, 0x16, 0x1d) })
+            .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, stroke))
+            .corner_radius(CornerRadius::same(13)).inner_margin(Margin { left: 16, right: 14, top: 12, bottom: 12 });
+        let closable = s.is_our_chat && s.live;
+        let mut close_slot: Option<egui::Rect> = None;
+        if selected { frame = frame.shadow(Shadow { offset: [0, 8], blur: 26, spread: 0, color: alpha(ACCENT, 0.32) }); }
+        else if you { frame = frame.shadow(Shadow { offset: [0, 0], blur: 22, spread: 0, color: alpha(YOU, 0.2) }); }
+        else if hovered { frame = frame.shadow(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 120) }); }
+        let inner = ui.scope(|ui| {
+            if done && !hovered && !selected { ui.set_opacity(0.72); }
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.vertical(|ui| { ui.add_space(2.0); orb(ui, s.level, s.live); });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if closable { close_slot = Some(ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover()).0); }
+                                badge(ui, &s.label, level_color(s.level), !done);
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&s.name).font(semibold(15.0)).color(TEXT)).truncate().selectable(false));
+                                });
+                            });
+                        });
+                        ui.add(egui::Label::new(RichText::new(s.last_activity.as_deref().unwrap_or("No activity yet")).size(13.0).color(if busy { Color32::from_rgb(0xb4, 0xbc, 0xcf) } else { DIM })).truncate().selectable(false));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                            if let Some(m) = &s.model { meta_chip(ui, |ui| meta_text(ui, &pretty_model(m), TEXT), true); }
+                            if let Some((o, _)) = s.tokens_today { meta_chip(ui, |ui| meta_text(ui, &format!("{} out", fmt_tokens(o)), DIM2), false); }
+                            if let Some(c) = s.context_pct { meta_chip(ui, |ui| { ctx_bar(ui, c); meta_text(ui, &format!("{}%", c.round()), DIM2); }, false); }
+                            if s.agents_running > 0 { meta_chip(ui, |ui| meta_text(ui, &format!("🤖 {}", s.agents_running), BUSY), false); }
+                            // Where it runs + how long ago, quietly on the right (it was two chips on every card).
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let ts = s.last_ts.max(s.started_at);
+                                let when = if ts > 0.0 { ago(ts) } else { String::new() };
+                                ui.add(egui::Label::new(RichText::new(format!("{}  {when}", kind_icon(&s.kind))).size(12.0).color(DIM2)).selectable(false));
+                            });
+                        });
+                    });
+                });
+            }).response
+        }).inner;
+        // Status stripe down the left edge: scan a long list by colour.
+        if s.live || you {
+            let c = level_color(s.level);
+            let r = inner.rect;
+            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() + 1.5, r.top() + 12.0), egui::pos2(r.left() + 4.5, r.bottom() - 12.0)), 2.0, alpha(c, if done { 0.3 } else { 0.85 }));
+        }
+        if busy { sweep(ui, inner.rect); }
+        self.card_interact(ui, s, key, id, inner.rect, selected);
+        if let Some(r) = close_slot { if close_x(ui, r, id.with("x")) { self.b.chat_close(&s.session_id); } }
+    }
+
+    /// Compact one-line row (☰ mode): orb · name · what it's doing · when. About 42px, so 15-20 sessions fit.
+    fn row(&mut self, ui: &mut egui::Ui, s: &SessionView) {
+        let selected = self.sel == Sel::Session(s.session_id.clone());
+        let id = egui::Id::unique(("row", &s.session_id));
+        let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+        let you = s.level == Level::You;
+        let busy = s.live && s.level == Level::Busy;
+        let done = s.level == Level::Done;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
+        let p = ui.painter();
+        let fill = if selected { Color32::from_rgb(0x22, 0x1d, 0x1c) } else if hovered { Color32::from_rgb(0x1a, 0x1d, 0x24) } else if you { Color32::from_rgb(0x1d, 0x1a, 0x14) } else { Color32::from_rgb(0x12, 0x14, 0x1a) };
+        let stroke = if selected { alpha(ACCENT, 0.75) } else if you { alpha(YOU, 0.4) } else if hovered { LINE2 } else { LINE };
+        p.rect(rect, 10.0, fill, Stroke::new(if selected { 1.5 } else { 1.0 }, stroke), egui::StrokeKind::Inside);
+        if s.live || you { p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left() + 1.5, rect.top() + 9.0), egui::pos2(rect.left() + 4.0, rect.bottom() - 9.0)), 2.0, level_color(s.level)); }
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        let ui2 = &mut cui;
+        if done && !hovered && !selected { ui2.set_opacity(0.65); }
+        ui2.spacing_mut().item_spacing.x = 10.0;
+        orb_sized(ui2, s.level, s.live, 20.0);
+        let name_w = (ui2.available_width() * 0.42).clamp(90.0, 260.0);
+        ui2.allocate_ui_with_layout(Vec2::new(name_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(name_w);
+            ui.add(egui::Label::new(RichText::new(&s.name).font(semibold(14.0)).color(TEXT)).truncate().selectable(false));
+        });
+        let mut close_slot: Option<egui::Rect> = None;
+        ui2.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if s.is_our_chat && s.live { close_slot = Some(ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover()).0); }
+            let ts = s.last_ts.max(s.started_at);
+            if ts > 0.0 { ui.add(egui::Label::new(RichText::new(ago(ts)).size(12.0).color(DIM2)).selectable(false)); }
+            if you { pill(ui, &s.label, YOU, true); }
+            if s.agents_running > 0 { ui.add(egui::Label::new(RichText::new(format!("🤖{}", s.agents_running)).size(12.0).color(BUSY)).selectable(false)); }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(s.last_activity.as_deref().unwrap_or("")).size(12.5).color(if busy { Color32::from_rgb(0xa9, 0xb1, 0xc4) } else { DIM2 })).truncate().selectable(false));
+            });
+        });
+        if busy { sweep(ui, rect); }
+        self.card_interact(ui, s, "", id, rect, selected);
+        if let Some(r) = close_slot { if close_x(ui, r, id.with("x")) { self.b.chat_close(&s.session_id); } }
+    }
+
+    /// Click / hover / context menu shared by cards and rows.
+    /// (The ✕ close button is registered after this so it sits on top and gets the click.)
+    fn card_interact(&mut self, ui: &mut egui::Ui, s: &SessionView, key: &str, id: egui::Id, rect: egui::Rect, selected: bool) {
+        let resp = ui.interact(rect, id, Sense::click());
+        if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        if resp.clicked() { self.select(Sel::Session(s.session_id.clone())); }
+        if selected && key.is_empty() && self.scroll_to_sel { resp.scroll_to_me(None); self.scroll_to_sel = false; }
+        resp.context_menu(|ui| {
+            if ui.button("Open folder").clicked() { self.b.open_folder(&s.cwd); ui.close(); }
+            if let Some(u) = &s.remote_url { if ui.button("Open in claude.ai").clicked() { self.b.open_url(u); ui.close(); } }
+            if ui.button("Copy session id").clicked() { ui.ctx().copy_text(s.session_id.clone()); ui.close(); }
+        });
+    }
+
+    // ---------- overview ----------
+    fn overview(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        egui::ScrollArea::vertical().id_salt("overview").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin::symmetric(22, 18)).show(ui, |ui| {
+                let by = |l: Level| -> Vec<&SessionView> { snap.sessions.iter().filter(|s| s.level == l && (s.live || l == Level::You)).collect() };
+                let (you, busy, ready, failed) = (by(Level::You), by(Level::Busy), by(Level::Ready), by(Level::Failed));
+                let live = snap.sessions.iter().filter(|s| s.live).count();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    logo_widget(ui, 46.0, false);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let h = local_hour();
+                        let hi = if h < 5 { "Up late" } else if h < 12 { "Good morning" } else if h < 18 { "Good afternoon" } else { "Good evening" };
+                        ui.label(RichText::new(hi).font(bold(21.0)).color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(RichText::new(format!("{live} session{} open · ", if live == 1 { "" } else { "s" })).size(12.5).color(DIM));
+                            if you.is_empty() { ui.label(RichText::new("nobody waiting on you").size(12.5).color(DIM)); }
+                            else { ui.label(RichText::new(format!("{} waiting for you", you.len())).font(semibold(12.5)).color(YOU)); }
+                        });
+                    });
+                });
+                ui.add_space(16.0);
+                // Tiles
+                // Four across when they fit, else 2×2: a tile wider than the panel grows the whole overview past
+                // the window edge and clips every card below it.
+                let gap = 9.0;
+                let per_row = if ui.available_width() >= 4.0 * 150.0 { 4 } else { 2 };
+                let tw = ((ui.available_width() - gap * (per_row as f32 - 1.0)) / per_row as f32).max(90.0);
+                let tiles = [(busy.len().to_string(), "working", BUSY), (you.len().to_string(), "need you", YOU), (ready.len().to_string(), "done", OK), (fmt_tokens(snap.usage.today.output), "tokens out today", ACCENT)];
+                for (row, chunk) in tiles.chunks(per_row).enumerate() {
+                if row > 0 { ui.add_space(gap); }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (v, l, c) in chunk.iter().cloned() {
+                        let r = egui::Frame::new().fill(white(0.035)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(13, 11)).show(ui, |ui| {
+                            ui.set_width(tw - 26.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(RichText::new(v).font(bold(26.0)).color(TEXT));
+                            ui.add(egui::Label::new(RichText::new(l).size(12.0).color(DIM)).truncate());
+                        }).response.rect;
+                        let p = ui.painter().with_clip_rect(r.shrink(1.0));
+                        p.circle_filled(r.right_top() + Vec2::new(-17.0, 17.0), 33.0, alpha(c, 0.13));
+                        radial_glow(&p, r.right_top() + Vec2::new(-17.0, 17.0), Vec2::splat(42.0), c, 0.12);
+                    }
+                });
+                }
+                ui.add_space(18.0);
+                let cols = ((ui.available_width() + 10.0) / 360.0).floor().clamp(1.0, 4.0) as usize;
+                for (title, list, max, col) in [("Waiting for you", &you, usize::MAX, YOU), ("Stopped early", &failed, usize::MAX, BAD), ("Working now", &busy, usize::MAX, BUSY), ("Done", &ready, cols * 3, OK)] {
+                    if list.is_empty() { continue; }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        caps(ui, title, DIM);
+                        badge(ui, &list.len().to_string(), col, true);
+                        if list.len() > max { ui.label(RichText::new(format!("showing {max}")).size(12.0).color(DIM2)); }
+                    });
+                    ui.add_space(8.0);
+                    for chunk in list.iter().take(max).collect::<Vec<_>>().chunks(cols) {
+                        ui.columns(cols, |c| {
+                            for (i, s) in chunk.iter().enumerate() { c[i].spacing_mut().item_spacing.x = 10.0; self.card(&mut c[i], s, "ov"); }
+                        });
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(8.0);
+                }
+                ui.add_space(4.0);
+                egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(13, 11)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Click a session to see what it's doing and type to it. ✦ New chat (or + chat next to a project) opens a fresh chat with Claude in that folder. Sessions still open in a terminal window can be answered there, or from the browser with Open in claude.ai.").size(12.5).color(DIM));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Ctrl+N new chat · / search · J/K next/previous session · Esc back here · Enter send · Shift+Enter newline").size(11.5).color(DIM2));
+                });
+            });
+        });
+    }
+
+    // ---------- new chat ----------
+    fn new_chat(&mut self, ui: &mut egui::Ui, snap: &Snapshot, project: &str) {
+        let key = "new".to_string();
+        let mut project = project.to_string();
+        let mut model = self.prefs.model.clone();
+        let mut mode = self.prefs.mode.clone();
+        let pname = snap.projects.iter().find(|p| p.path == project).map(|p| p.name.clone()).unwrap_or_else(|| if project.is_empty() { "a project".into() } else { basename(&project) });
+        let mut sent = false;
+        let mut dir_act = DirAct::None;
+        egui::Panel::bottom("nc_composer").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 22, right: 22, top: 8, bottom: 16 })).show(ui, |ui| {
+            let w = ui.available_width().min(860.0);
+            let pad = ((ui.available_width() - w) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.vertical(|ui| {
+                    ui.set_width(w);
+                    if self.starting {
+                        // The send is in flight; take_select switches to the new chat, a failure puts the text back.
+                        egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(12)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| { avatar(ui, 22.0, true); ui.label(RichText::new("Claude is starting").font(semibold(13.0)).color(DIM)); dots(ui); });
+                        });
+                        ui.add_space(8.0);
+                    }
+                    let projects = &snap.projects;
+                    let (pr, mo, md, da) = (&mut project, &mut model, &mut mode, &mut dir_act);
+                    let nd = self.new_dirs.clone();
+                    sent = !self.starting && self.composer(ui, &key, false, false, |ui| {
+                        let pn = projects.iter().find(|p| p.path == *pr).map(|p| p.name.clone()).unwrap_or_else(|| if pr.is_empty() { "Pick a project".into() } else { basename(pr) });
+                        egui::ComboBox::from_id_salt("nc_proj").selected_text(format!("📁 {pn}")).show_ui(ui, |ui| {
+                            for p in projects { if ui.selectable_label(p.path == *pr, &p.name).clicked() { *pr = p.path.clone(); } }
+                        });
+                        let ml = MODELS.iter().find(|m| m.0 == mo.as_str()).map_or("Default model", |m| m.1);
+                        egui::ComboBox::from_id_salt("nc_model").selected_text(ml).show_ui(ui, |ui| {
+                            for (v, l) in MODELS { if ui.selectable_label(mo.as_str() == v, l).clicked() { *mo = v.into(); } }
+                        });
+                        let dl = MODES.iter().find(|m| m.0 == md.as_str()).map_or("Auto permissions", |m| m.1);
+                        egui::ComboBox::from_id_salt("nc_mode").selected_text(dl).show_ui(ui, |ui| {
+                            for (v, l) in MODES { if ui.selectable_label(md.as_str() == v, l).clicked() { *md = v.into(); } }
+                        });
+                        *da = folders_combo(ui, "nc_dirs", &nd);
+                    });
+                });
+            });
+        });
+        if model != self.prefs.model || mode != self.prefs.mode { self.prefs.model = model; self.prefs.mode = mode; self.prefs.save(); }
+        match dir_act { DirAct::Add => self.pick_folders(ui.ctx(), None), DirAct::Remove(i) => { if i < self.new_dirs.len() { self.new_dirs.remove(i); } } DirAct::None => {} }
+        if sent {
+            let text = self.drafts.get(&key).cloned().unwrap_or_default();
+            let model = Some(self.prefs.model.clone()).filter(|m| !m.is_empty());
+            self.drafts.remove(&key);
+            let images = self.attach.remove(&key).unwrap_or_default();
+            self.starting = true;
+            self.b.chat_send(None, &text, images, Some(&project), Some(self.prefs.mode.clone()), model, self.new_dirs.clone(), &key);
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin::symmetric(22, 0))).show(ui, |ui| {
+            ui.add_space(((ui.available_height() - 250.0) / 2.0).max(24.0));
+            ui.vertical_centered(|ui| {
+                logo_widget(ui, 64.0, self.starting);
+                ui.add_space(12.0);
+                ui.label(RichText::new(format!("What are we working on in {pname}?")).font(semibold(24.0)).color(TEXT));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let text_w = ui.painter().layout_no_wrap(format!("Claude works in {project}"), egui::FontId::proportional(12.5), DIM).size().x + 12.0;
+                    ui.add_space(((ui.available_width() - text_w) / 2.0).max(0.0));
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("Claude works in").size(12.5).color(DIM));
+                    ui.label(RichText::new(if project.is_empty() { "(no folder)" } else { project.as_str() }).family(egui::FontFamily::Monospace).size(12.0).color(TEXT).background_color(white(0.05)));
+                });
+                if !self.new_dirs.is_empty() {
+                    let more = format!("and {}", self.new_dirs.join(", "));
+                    ui.add(egui::Label::new(RichText::new(more).family(egui::FontFamily::Monospace).size(11.5).color(DIM)).truncate());
+                }
+                ui.add_space(18.0);
+                // Suggestion pills, two centred rows.
+                for row in SUGGEST.chunks(2) {
+                    let widths: f32 = row.iter().map(|s| ui.painter().layout_no_wrap(s.to_string(), egui::FontId::proportional(12.5), DIM).size().x + 26.0).sum::<f32>() + 8.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(((ui.available_width() - widths) / 2.0).max(0.0));
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for s in row {
+                            if suggestion(ui, s).clicked() && !self.starting {
+                                let d = self.drafts.entry(key.clone()).or_default();
+                                if d.trim().is_empty() { *d = s.to_string(); }
+                                self.focus_composer = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        });
+        if let Sel::New(p) = &self.sel { if *p != project { self.prefs.new_project = project.clone(); self.prefs.save(); self.sel = Sel::New(project); } }
+    }
+
+    // ---------- dev board ----------
+    /// Swimlanes of the projects' boards (`<project>/BOARD.md`): a row per project, columns To do / In progress / Done.
+    /// `project` "" = every board; a path = just that project (and the "plan a new board" screen for a project without one).
+    fn board_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot, project: &str) {
+        use crate::board::Status;
+        let all = project.is_empty();
+        let model = Some(self.prefs.model.clone()).filter(|m| !m.is_empty());
+        let mode = Some(self.prefs.mode.clone());
+        let shown: Vec<(usize, Project, Arc<crate::board::Board>)> = snap.projects.iter().enumerate().filter(|(_, p)| all || p.path == project)
+            .filter_map(|(i, p)| snap.boards.get(&p.path).map(|b| (i, p.clone(), b.clone()))).collect();
+        let pname = snap.projects.iter().find(|p| p.path == project).map(|p| p.name.clone()).unwrap_or_else(|| basename(project));
+        egui::ScrollArea::vertical().id_salt(("board", project)).auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin::symmetric(22, 18)).show(ui, |ui| {
+                // Title row
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new("Dev board").font(bold(21.0)).color(TEXT));
+                        ui.label(RichText::new("Plans that take more than one session. Each project's steps live in its BOARD.md.").size(12.0).color(DIM));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let without: Vec<&Project> = snap.projects.iter().filter(|p| !snap.boards.contains_key(&p.path)).collect();
+                        if !without.is_empty() {
+                            egui::ComboBox::from_id_salt("board_new").selected_text("+ New board").show_ui(ui, |ui| {
+                                for p in without { if ui.selectable_label(false, &p.name).clicked() { self.select(Sel::Board(p.path.clone())); } }
+                            });
+                        }
+                        if !all && button(ui, "All boards", Btn::Normal, true).clicked() { self.select(Sel::Board(String::new())); }
+                    });
+                });
+                ui.add_space(14.0);
+                if !shown.is_empty() {
+                    let (done, n) = shown.iter().fold((0, 0), |(d, n), (_, _, b)| (d + b.done(), n + b.steps.len()));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(format!("{done} of {n} done")).font(semibold(12.5)).color(if n > 0 && done == n { OK } else { DIM }));
+                        ui.label(RichText::new(format!("· {} board{}", shown.len(), if shown.len() == 1 { "" } else { "s" })).size(12.5).color(DIM2));
+                    });
+                    progress_bar(ui, if n == 0 { 0.0 } else { done as f32 / n as f32 }, OK);
+                    ui.add_space(14.0);
+                    let wide = ui.available_width() >= 760.0;
+                    let gap = 8.0;
+                    let panel_w = 190.0;
+                    let lane_w = ((ui.available_width() - panel_w - 3.0 * gap) / 3.0).max(120.0);
+                    let lanes = [(Status::Todo, "To do", DIM), (Status::Working, "In progress", BUSY), (Status::Done, "Done", OK)];
+                    if wide {
+                        // Column captions over the lanes.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.add_space(panel_w);
+                            for (st, title, color) in lanes {
+                                let c = shown.iter().map(|(_, _, b)| b.steps.iter().filter(|s| s.status == st).count()).sum::<usize>();
+                                ui.allocate_ui_with_layout(Vec2::new(lane_w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_width(lane_w);
+                                    ui.add_space(4.0);
+                                    caps(ui, title, color);
+                                    badge(ui, &c.to_string(), color, true);
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                    for (i, p, b) in &shown {
+                        let color = PROJECT_COLORS[*i % PROJECT_COLORS.len()];
+                        let writable = b.errors.is_empty();
+                        let next = b.next_todo().map(|s| s.id);
+                        let chat_for = |id: u32| snap.sessions.iter().filter(|x| x.board_step == Some(id) && same_dir(&x.cwd, &p.path)).max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)));
+                        // Backgrounds are reserved first and painted once the row's height is known, so a row's lanes line up.
+                        let lane = |this: &mut Self, ui: &mut egui::Ui, w: f32, st: Status, title: &str, tc: Color32| -> (egui::layers::ShapeIdx, egui::Rect) {
+                            let bg = ui.painter().add(egui::Shape::Noop);
+                            let r = ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| egui::Frame::new().inner_margin(Margin::same(9)).show(ui, |ui| {
+                                ui.set_width(w - 18.0);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                if !wide { caps(ui, title, tc); }
+                                for s in b.steps.iter().filter(|s| s.status == st) { this.lane_chip(ui, p, s, writable, next == Some(s.id), chat_for(s.id), &mode, &model); }
+                            }).response.rect).inner;
+                            (bg, r)
+                        };
+                        let panel = |this: &mut Self, ui: &mut egui::Ui, w: f32| -> (egui::layers::ShapeIdx, egui::Rect) {
+                            let bg = ui.painter().add(egui::Shape::Noop);
+                            let r = ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| egui::Frame::new().inner_margin(Margin { left: 14, right: 10, top: 10, bottom: 10 }).show(ui, |ui| {
+                                ui.set_width(w - 24.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.add(egui::Label::new(RichText::new(&p.name).font(semibold(14.0)).color(TEXT)).truncate());
+                                let goal = b.intro.lines().next().unwrap_or("").trim_start_matches("Board:").trim().to_string();
+                                if !goal.is_empty() { ui.add(egui::Label::new(RichText::new(&goal).size(11.5).color(DIM)).truncate()).on_hover_text(&b.intro); }
+                                ui.label(RichText::new(format!("{} of {} done", b.done(), b.steps.len())).size(11.5).color(DIM));
+                                progress_bar(ui, if b.steps.is_empty() { 0.0 } else { b.done() as f32 / b.steps.len() as f32 }, color);
+                                if !writable { ui.label(RichText::new("BOARD.md has a problem: the dashboard won't change it").size(11.5).color(BAD)).on_hover_text(b.errors.join("\n")); }
+                                if button(ui, "Open file", Btn::Ghost, true).on_hover_text(crate::board::path_for(&p.path).to_string_lossy()).clicked() { this.b.open_file(&crate::board::path_for(&p.path).to_string_lossy()); }
+                            }).response.rect).inner;
+                            (bg, r)
+                        };
+                        let paint_lane = |ui: &egui::Ui, (bg, r): (egui::layers::ShapeIdx, egui::Rect)| {
+                            ui.painter().set(bg, egui::epaint::RectShape::new(r, 12, Color32::from_rgb(0x11, 0x13, 0x1a), Stroke::new(1.0, LINE), egui::StrokeKind::Inside));
+                        };
+                        let paint_panel = |ui: &egui::Ui, (bg, r): (egui::layers::ShapeIdx, egui::Rect)| {
+                            ui.painter().set(bg, egui::Shape::Vec(vec![
+                                egui::epaint::RectShape::filled(r, 12, Color32::from_rgb(0x14, 0x16, 0x1d)).into(),
+                                // Project colour stripe down the left edge.
+                                egui::epaint::RectShape::filled(egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 4.0, r.bottom())), CornerRadius { nw: 12, sw: 12, ne: 0, se: 0 }, color).into(),
+                            ]));
+                        };
+                        if wide {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let pr = panel(self, ui, panel_w);
+                                let lr: Vec<_> = lanes.iter().map(|&(st, title, tc)| lane(self, ui, lane_w, st, title, tc)).collect();
+                                let bottom = lr.iter().map(|x| x.1.bottom()).fold(pr.1.bottom(), f32::max);
+                                let grow = |(i, r): (egui::layers::ShapeIdx, egui::Rect)| (i, egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, bottom)));
+                                paint_panel(ui, grow(pr));
+                                for x in lr { paint_lane(ui, grow(x)); }
+                            });
+                        } else {
+                            let w = ui.available_width();
+                            let pr = panel(self, ui, w);
+                            paint_panel(ui, pr);
+                            for (st, title, tc) in lanes { if b.steps.iter().any(|s| s.status == st) { ui.add_space(4.0); let x = lane(self, ui, w, st, title, tc); paint_lane(ui, x); } }
+                        }
+                        ui.add_space(if wide { gap } else { 16.0 });
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Click a step to see its prompt. Tip: in any dashboard chat in a project you can also just say \"do step 3\".").size(11.5).color(DIM2));
+                } else if all {
+                    ui.label(RichText::new("No boards yet. For work that takes more than one session (a game, a big feature), have Claude write the plan as numbered steps instead of prompts to paste. Each project gets a row here: start any step in a new chat with one click, or tell a chat \"do step 2\", and Claude ticks it off when it's done.").size(13.0).color(DIM));
+                } else {
+                    ui.label(RichText::new(format!("No board in {pname} yet. Describe what you want to build below and Claude writes the steps into {pname}\\BOARD.md.")).size(13.0).color(DIM));
+                }
+                // Plan box
+                ui.add_space(18.0);
+                if self.board_plan_proj.is_empty() || !snap.projects.iter().any(|p| p.path == self.board_plan_proj) { self.board_plan_proj = self.default_project(snap); }
+                let target = if all { self.board_plan_proj.clone() } else { project.to_string() };
+                let has = snap.boards.contains_key(&target);
+                ui.horizontal(|ui| {
+                    caps(ui, if has { "Plan more steps" } else { "Plan with Claude" }, DIM);
+                    if all {
+                        let tn = snap.projects.iter().find(|p| p.path == target).map(|p| p.name.clone()).unwrap_or_else(|| "Pick a project".into());
+                        egui::ComboBox::from_id_salt("board_plan_proj").selected_text(format!("in {tn}")).show_ui(ui, |ui| {
+                            for p in &snap.projects { if ui.selectable_label(p.path == target, &p.name).clicked() { self.board_plan_proj = p.path.clone(); } }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                let key = format!("board:{target}");
+                let te_id = egui::Id::unique(("board_goal", project));
+                let focused = ui.memory(|m| m.has_focus(te_id));
+                let draft = self.drafts.entry(key.clone()).or_default();
+                input_frame(focused, 12, Margin::same(10)).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(draft).id(te_id).frame(egui::Frame::NONE).desired_rows(3).desired_width(f32::INFINITY)
+                        .hint_text("Describe what you want to build. Claude breaks it into steps on the board; it won't start the work."));
+                });
+                ui.add_space(6.0);
+                let ready = !target.is_empty() && self.drafts.get(&key).is_some_and(|d| !d.trim().is_empty());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled_ui(ready, |ui| button(ui, "Plan it", Btn::Primary, true)).inner.on_hover_text("Opens a new chat that writes the steps").clicked() {
+                        let goal = self.drafts.remove(&key).unwrap_or_default();
+                        self.b.board_plan(&target, goal.trim(), mode.clone(), model.clone());
+                    }
+                    ui.label(RichText::new("Uses the model and permission mode picked on the new-chat screen.").size(11.5).color(DIM2));
+                });
+            });
+        });
+    }
+
+    /// One step in a swimlane: checkbox · number · title, with Start on the next step and the live chat's state.
+    /// Click the title to open the step's prompt and its buttons.
+    #[allow(clippy::too_many_arguments)]
+    fn lane_chip(&mut self, ui: &mut egui::Ui, p: &Project, st: &crate::board::Step, writable: bool, next: bool, chat: Option<&SessionView>, mode: &Option<String>, model: &Option<String>) {
+        use crate::board::Status;
+        let open_key = (p.path.clone(), st.id);
+        let open = self.board_open.contains(&open_key);
+        let done = st.status == Status::Done;
+        let live = chat.filter(|s| s.live && s.level != Level::Done);
+        let stroke = if st.status == Status::Working { alpha(BUSY, 0.45) } else if open { LINE2 } else { LINE };
+        ui.push_id(("step", &p.path, st.id), |ui| {
+            egui::Frame::new().fill(Color32::from_rgb(0x18, 0x1b, 0x23)).stroke(Stroke::new(1.0, stroke)).corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin { left: 2, right: 8, top: 0, bottom: if open { 8 } else { 0 } }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let tip = if !writable { "Fix the board file first" } else if done { "Mark as not done" } else { "Mark as done" };
+                    let c = ui.add_enabled_ui(writable, |ui| step_check(ui, st.status)).inner.on_hover_text(tip);
+                    if c.clicked() { self.b.board_set(&p.path, st.id, if done { Status::Todo } else { Status::Done }); }
+                    ui.label(RichText::new(st.id.to_string()).font(semibold(11.5)).color(DIM2));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if st.status == Status::Todo && next && !open {
+                            if button(ui, "Start", Btn::Primary, true).on_hover_text("Open a new chat in this project that works on this step").clicked() { self.b.board_start(&p.path, st.id, mode.clone(), model.clone()); }
+                        }
+                        if let Some(s) = live { if s.level == Level::You { pill(ui, "needs you", YOU, true).on_hover_text(&s.label); } else { dots(ui); } }
+                        let t = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&st.title).size(13.0).color(if done { DIM } else { TEXT })).truncate().sense(Sense::click()))
+                        }).inner;
+                        if t.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                        if t.on_hover_text(if open { "Hide the prompt" } else { "Show this step's prompt" }).clicked() {
+                            if open { self.board_open.remove(&open_key); } else { self.board_open.insert(open_key.clone()); }
+                        }
+                    });
+                });
+                if open {
+                    egui::Frame::new().inner_margin(Margin { left: 10, right: 2, top: 0, bottom: 0 }).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(RichText::new(&st.title).font(semibold(13.5)).color(TEXT));
+                        if st.body.is_empty() { ui.label(RichText::new("No prompt written for this step.").size(12.5).color(DIM2)); }
+                        else { CommonMarkViewer::new().show(ui, &mut self.md, &st.body); }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            if !done {
+                                let (label, kind) = if st.status == Status::Working { ("Start again", Btn::Normal) } else if next { ("Start", Btn::Primary) } else { ("Start", Btn::Normal) };
+                                if button(ui, label, kind, true).on_hover_text("Open a new chat in this project that works on this step").clicked() { self.b.board_start(&p.path, st.id, mode.clone(), model.clone()); }
+                            }
+                            if let Some(s) = chat {
+                                if button(ui, "Open chat", Btn::Normal, true).on_hover_text(format!("The chat that worked on this step: {}", s.name)).clicked() { self.select(Sel::Session(s.session_id.clone())); }
+                                if live.is_some() { pill(ui, &s.label, level_color(s.level), true); }
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    }
+
+    /// Message box. `extra` draws into the bottom row (pickers on the new-chat screen).
+    /// Returns true when the user pressed Send / Enter with text.
+    fn composer(&mut self, ui: &mut egui::Ui, key: &str, busy: bool, show_stop: bool, extra: impl FnOnce(&mut egui::Ui)) -> bool {
+        let mut send = false;
+        let mut stop = false;
+        let te_id = egui::Id::unique(("composer", key)); // stable: focus survives cards appearing above; undo stays per session
+        let focused = ui.memory(|m| m.has_focus(te_id));
+        // Images: pasted while typing here, or dropped anywhere on the window while this composer is showing.
+        let (pasted, dropped, hovering) = ui.input(|i| (
+            if focused { i.events.iter().filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None }).collect::<Vec<_>>() } else { vec![] },
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
+            !i.raw.hovered_files.is_empty(),
+        ));
+        for img in pasted {
+            let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
+            busy.fetch_add(1, SeqCst);
+            std::thread::spawn(move || { let _ = tx.send((k, crate::attach::from_color_image(&img, "Pasted image"))); busy.fetch_sub(1, SeqCst); });
+        }
+        if !dropped.is_empty() { self.load_files(key, dropped); }
+        while let Ok((k, r)) = self.att_rx.try_recv() {
+            match r { Ok(img) => self.attach.entry(k).or_default().push(img), Err(e) => self.b.toast(e, true) }
+        }
+        if self.att_busy.load(SeqCst) > 0 { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
+        if self.demo.as_deref() == Some("attach") && !self.attach.contains_key(key) {
+            // `--shot --demo attach`: two fake attachments, to check the look.
+            let fake: Vec<_> = [[220, 60, 60], [60, 140, 230]].iter().filter_map(|c| crate::attach::from_bytes(&crate::attach::test_png(*c), "demo.png").ok()).collect();
+            self.attach.insert(key.to_string(), fake);
+        }
+        self.attachment_row(ui, key, hovering);
+        let mut pick = false;
+        let text = self.drafts.entry(key.to_string()).or_default();
+        input_frame(focused || hovering, 16, Margin { left: 12, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
+            let te = egui::TextEdit::multiline(text).id(te_id).hint_text(if busy { "Message Claude… (queued until this turn ends)" } else { "Message Claude…" })
+                .desired_rows(2).desired_width(f32::INFINITY).frame(egui::Frame::NONE)
+                .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)));
+            let r = ui.add(te);
+            if self.focus_composer { r.request_focus(); self.focus_composer = false; }
+            if r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) { send = true; }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if button(ui, "📎 Image", Btn::Ghost, false).on_hover_text("Attach images. You can also paste one with Ctrl+V or drop files on the window.").clicked() { pick = true; }
+                extra(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, "Send ➤", Btn::Primary, false).clicked() { send = true; }
+                    if show_stop && button(ui, "■ Stop", Btn::Normal, false).clicked() { stop = true; }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new("Enter to send · Shift+Enter for a new line").size(11.5).color(DIM2)).truncate());
+                    });
+                });
+            });
+        });
+        if stop { if let Sel::Session(id) = &self.sel { self.b.chat_interrupt(id); } }
+        if pick {
+            // Off the UI thread: the dialog is modal and decoding a big photo takes a moment.
+            let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
+            std::thread::spawn(move || {
+                let files = rfd::FileDialog::new().set_title("Attach images").add_filter("Images", crate::attach::EXTS).pick_files().unwrap_or_default();
+                busy.fetch_add(files.len(), SeqCst);
+                for f in files { let _ = tx.send((k.clone(), crate::attach::from_file(&f))); busy.fetch_sub(1, SeqCst); }
+            });
+        }
+        let text = self.drafts.get(key).map(|t| t.trim().to_string()).unwrap_or_default();
+        let has_images = self.attach.get(key).is_some_and(|a| !a.is_empty());
+        if send && self.att_busy.load(SeqCst) > 0 { self.b.toast("Still loading an image, one moment", false); return false; }
+        if send && text.is_empty() && !has_images { return false; }
+        if send { if let Some(t) = self.drafts.get_mut(key) { *t = t.trim_end_matches('\n').to_string(); } }
+        send
+    }
+
+    /// Folder dialog off the UI thread (it's modal); the picks come back through `dir_rx` in `poll`.
+    fn pick_folders(&self, ctx: &egui::Context, target: Option<String>) {
+        let (tx, ctx) = (self.dir_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new().set_title("Folders Claude can also use in this chat").pick_folders().unwrap_or_default();
+            let picked: Vec<String> = picked.iter().map(|p| p.to_string_lossy().to_string()).collect();
+            if !picked.is_empty() { let _ = tx.send((target, picked)); ctx.request_repaint(); }
+        });
+    }
+
+    fn load_files(&mut self, key: &str, files: Vec<std::path::PathBuf>) {
+        for f in files {
+            if !crate::attach::is_image_path(&f) {
+                self.b.toast(format!("{} isn't an image (png, jpg, gif, webp or bmp)", f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), true);
+                continue;
+            }
+            let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
+            busy.fetch_add(1, SeqCst);
+            std::thread::spawn(move || { let _ = tx.send((k, crate::attach::from_file(&f))); busy.fetch_sub(1, SeqCst); });
+        }
+    }
+
+    /// Thumbnails of the images waiting to be sent, each with a round ✕ to remove it.
+    fn attachment_row(&mut self, ui: &mut egui::Ui, key: &str, hovering: bool) {
+        let list = self.attach.get(key).cloned().unwrap_or_default();
+        let loading = self.att_busy.load(SeqCst) > 0;
+        if list.is_empty() && !loading && !hovering { return; }
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            for img in &list {
+                let tex = self.thumbs.entry(img.uid).or_insert_with(|| ui.ctx().load_texture(format!("att{}", img.uid), img.thumb.clone(), egui::TextureOptions::LINEAR)).clone();
+                let size = Vec2::splat(64.0);
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+                let sz = tex.size_vec2();
+                let fit = (size.x / sz.x).min(size.y / sz.y);
+                let img_rect = egui::Rect::from_center_size(rect.center(), sz * fit);
+                ui.painter().rect_filled(rect, CornerRadius::same(8), white(0.04));
+                ui.painter().image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
+                resp.on_hover_text(&img.name);
+                let c = rect.right_top() + Vec2::new(-9.0, 9.0);
+                let xr = ui.interact(egui::Rect::from_center_size(c, Vec2::splat(18.0)), egui::Id::unique(("att_x", img.uid)), Sense::click());
+                ui.painter().circle_filled(c, 8.0, if xr.hovered() { BAD } else { Color32::from_black_alpha(200) });
+                let d = 3.0;
+                ui.painter().line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], Stroke::new(1.5, Color32::WHITE));
+                ui.painter().line_segment([c + Vec2::new(d, -d), c + Vec2::new(-d, d)], Stroke::new(1.5, Color32::WHITE));
+                if xr.on_hover_text("Remove").clicked() { remove = Some(img.uid); }
+            }
+            if loading { ui.label(RichText::new("Loading image…").size(11.5).color(DIM)); }
+            if hovering { ui.label(RichText::new("Drop images to attach them").size(12.0).color(TEXT)); }
+        });
+        ui.add_space(6.0);
+        if let Some(uid) = remove {
+            if let Some(a) = self.attach.get_mut(key) { a.retain(|i| i.uid != uid); }
+            self.thumbs.remove(&uid);
+        }
+    }
+
+    /// "Push to branch…" and "Push & merge to main": each sends Claude a message asking it to do that git work.
+    fn git_buttons(&mut self, ui: &mut egui::Ui, id: &str, cwd: &str, cur: &str) {
+        let r = button(ui, "⬆ Push to branch…", Btn::Normal, false).on_hover_text(format!("Tell Claude to commit and push this chat's work to a branch (now on {cur})"));
+        let mut send: Option<String> = None;
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(280.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(format!("Working on branch: {cur}")).font(semibold(12.5)).color(TEXT));
+            ui.label(RichText::new("Push to branch:").size(12.0).color(DIM));
+            let name = self.push_branch.entry(id.to_string()).or_insert_with(|| if cur.starts_with("detached") { String::new() } else { cur.to_string() });
+            let te = ui.add(egui::TextEdit::singleline(name).hint_text("branch name").desired_width(260.0));
+            let target = name.trim().to_string();
+            let ok = !target.is_empty() && !target.chars().any(|c| c.is_whitespace() || "~^:?*[\\`'\"".contains(c));
+            let go = ui.add_enabled(ok, egui::Button::new(format!("Tell Claude to push to {}", if target.is_empty() { "…" } else { &target }))).clicked()
+                || (ok && te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if go {
+                send = Some(format!("Push our work to the git branch `{target}`. Commit any uncommitted changes from this session first (one-line conventional commit message). If `{target}` doesn't exist yet, create it from where we are now (currently on `{cur}`). You have my go-ahead to push to `{target}`. Don't merge into main, don't touch other branches, and never force-push. When done, tell me the branch and the commit you pushed."));
+                ui.close();
+            }
+        });
+        let on_main = cur == "main" || cur == "master" || cur.starts_with("detached");
+        let r = ui.add_enabled_ui(!on_main, |ui| button(ui, "⇪ Push & merge to main", Btn::Normal, false)).inner
+            .on_hover_text(format!("Tell Claude to push {cur} and merge it into main"))
+            .on_disabled_hover_text(if cur.starts_with("detached") { "No branch is checked out (detached HEAD)".to_string() } else { format!("Already on {cur}. Use Push to branch… to push it.") });
+        egui::Popup::menu(&r).show(|ui| {
+            ui.set_min_width(260.0);
+            ui.label(RichText::new(format!("Push {cur} and merge it into main?")).font(semibold(12.5)).color(TEXT));
+            ui.label(RichText::new("Claude will commit, push the branch, merge into main and push main. It stops on conflicts.").size(12.0).color(DIM));
+            if ui.button("Yes, push and merge").clicked() {
+                send = Some(format!("Push the branch `{cur}` and merge it into `main`: commit any uncommitted changes from this session first (one-line conventional commit message), push `{cur}`, then merge `{cur}` into `main` and push `main`. You have my go-ahead for these pushes and the merge. If there's a merge conflict, failing check, or main is protected, stop and tell me instead of forcing anything. Never force-push. When done, tell me the merge commit and that main is pushed."));
+                ui.close();
+            }
+        });
+        if let Some(text) = send { self.b.chat_send(Some(id), &text, vec![], Some(cwd), None, None, vec![], id); }
+    }
+
+    // ---------- session detail ----------
+    fn detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, id: &str) {
+        let mut feed = self.b.feed.read().unwrap().clone();
+        if let Some(which) = self.demo.as_deref().filter(|d| *d != "many") { feed = Arc::new(demo_feed(&feed, id, which)); }
+        let s = snap.sessions.iter().find(|s| s.session_id == id).cloned();
+        // A feed built before this selection is stale (old pending cards). Wait for a newer version; fall back
+        // after one backend cycle (poke → build_state → build_feed) in case it had nothing new to rebuild (its change key didn't move).
+        let fresh = feed.version > self.sel_feed_version || self.sel_at.elapsed() > Duration::from_millis(400);
+        let ready_feed = feed.session_id == id && fresh;
+        if feed.session_id == id && !fresh { ui.ctx().request_repaint_after(Duration::from_millis(200)); }
+        if ready_feed {
+            // Forget answers/selections/answered marks for this session's requests that are no longer pending.
+            let pending: HashSet<&str> = feed.chat.iter().flat_map(|c| c.pending.iter().map(|p| p.request_id.as_str())).collect();
+            let gone: Vec<String> = self.req_owner.iter().filter(|(r, o)| o.as_str() == id && !pending.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
+            for r in gone { self.req_owner.remove(&r); self.answers.remove(&r); self.qsel.remove(&r); self.answered.remove(&r); }
+        }
+        let chat = if ready_feed { feed.chat.clone() } else { None };
+        let busy = chat.as_ref().is_some_and(|c| c.busy);
+        let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Session".into());
+        let working = busy || s.as_ref().is_some_and(|s| s.live && s.level == Level::Busy);
+        // Waiting on you (a permission card or question) wins over working: the chat is still mid-turn then.
+        let asking_you = chat.as_ref().is_some_and(|c| c.pending.iter().any(|p| !self.answered.contains(&p.request_id))) || s.as_ref().is_some_and(|s| s.level == Level::You);
+        let level = if asking_you { Level::You } else if working { Level::Busy } else { s.as_ref().map_or(Level::Done, |s| s.level) };
+        living_bg(ui, ui.max_rect(), level, working || asking_you);
+
+        // Header
+        egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 14, bottom: 10 })).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(s) = &s { orb_sized(ui, level, s.live || working, 24.0); }
+                ui.scope(|ui| {
+                    let room = if chat.as_ref().is_some_and(|c| c.alive) { 330.0 } else { 200.0 };
+                    ui.set_max_width((ui.available_width() - room).max(120.0));
+                    ui.add(egui::Label::new(RichText::new(&name).font(bold(19.0)).color(TEXT)).truncate());
+                });
+                if let Some(m) = feed.model.as_ref().filter(|_| ready_feed) { model_pill(ui, &pretty_model(m)).on_hover_text(format!("Model Claude is using right now: {m}")); }
+                if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()) { model_pill(ui, &format!("branch: {b}")).on_hover_text(format!("Git branch checked out in this chat's folder: {b}")); }
+                if let Some(s) = &s { badge(ui, &s.label, level_color(s.level), s.level != Level::Done); }
+                if chat.as_ref().is_some_and(|c| c.alive) {
+                    ui.add_space(4.0);
+                    if button(ui, "✕ Close chat", Btn::Normal, false).on_hover_text("Stop this chat's Claude process. Type to it again to pick it back up.").clicked() { self.b.chat_close(id); }
+                }
+            });
+            if let Some(s) = &s {
+                let mut place = format!("📁 {}", s.cwd);
+                if !s.add_dirs.is_empty() { place.push_str(&format!(" + {}", s.add_dirs.join(", "))); }
+                place.push_str(&format!("   ·   {}", kind_label(&s.kind)));
+                if let Some(c) = &chat { place.push_str(&format!("   ·   permissions: {}", c.permission_mode)); }
+                if s.started_at > 0.0 { place.push_str(&format!("   ·   started {}", ago(s.started_at))); }
+                ui.add(egui::Label::new(RichText::new(place).size(11.5).color(DIM)).truncate());
+                ui.add_space(9.0);
+                hud(ui, s, &feed, ready_feed, working);
+                ui.add_space(9.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    if let Some(bg) = &s.bg_id {
+                        if s.live && button(ui, "⤵ Continue here", Btn::Primary, false).on_hover_text("Stop the background run and continue it as a chat here").clicked() { self.b.take_over(bg, &s.session_id, &s.cwd, &s.name); }
+                        if s.live && button(ui, "⌨ Open in terminal", Btn::Normal, false).clicked() { self.b.attach(bg, &s.cwd, &s.name); }
+                        if button(ui, "📜 Terminal output", Btn::Normal, false).on_hover_text("Terminal output of this background run").clicked() { self.logs = Some(bg.clone()); self.b.fetch_logs(bg); }
+                        if s.live && button(ui, "■ Stop", Btn::Danger, false).clicked() { self.b.stop_bg(bg); }
+                    }
+                    if let Some(u) = &s.remote_url { if button(ui, "Open / reply on claude.ai ↗", Btn::Primary, false).on_hover_text("Reply to this terminal session from the browser").clicked() { self.b.open_url(u); } }
+                    if !s.live && !s.is_our_chat && button(ui, "⌨ Resume in terminal", Btn::Normal, false).clicked() { self.b.resume_in_terminal(&s.session_id, &s.cwd, &s.name); }
+                    if let Some(c) = &chat {
+                        let ml = MODES.iter().find(|m| m.0 == c.permission_mode).map_or(c.permission_mode.as_str(), |m| m.1).to_string();
+                        egui::ComboBox::from_id_salt("chat_mode").selected_text(ml).show_ui(ui, |ui| {
+                            for (v, l) in MODES { if ui.selectable_label(c.permission_mode == v, l).clicked() { self.b.set_chat_mode(id, v); } }
+                        });
+                    }
+                    if s.is_our_chat || !s.live {
+                        // Model: a running chat switches live from its next turn; otherwise it's used when the chat starts again.
+                        let cur = chat.as_ref().and_then(|c| c.model.clone()).or(s.saved_model.clone()).unwrap_or_default();
+                        let cur_alias = model_alias(&cur);
+                        let ml = if cur_alias.is_empty() && !cur.is_empty() { pretty_model(&cur) } else { MODELS.iter().find(|m| m.0 == cur_alias).map_or("Default model", |m| m.1).to_string() };
+                        let r = egui::ComboBox::from_id_salt("chat_model").selected_text(ml).show_ui(ui, |ui| {
+                            for (v, l) in MODELS { if ui.selectable_label(cur_alias == v, l).clicked() && cur_alias != v { self.b.set_chat_model(id, v); } }
+                        });
+                        r.response.on_hover_text("Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.");
+                        match folders_combo(ui, "chat_dirs", &s.add_dirs) {
+                            DirAct::Add => self.pick_folders(ui.ctx(), Some(id.to_string())),
+                            DirAct::Remove(i) => { let mut l = s.add_dirs.clone(); if i < l.len() { l.remove(i); self.b.set_chat_dirs(id, l); } }
+                            DirAct::None => {}
+                        }
+                    }
+                    if let Some(cur) = s.branch.clone().filter(|_| s.is_our_chat || !s.live) { self.git_buttons(ui, id, &s.cwd, &cur); }
+                    if button(ui, "📁 Folder", Btn::Ghost, false).clicked() { self.b.open_folder(&s.cwd); }
+                    if button(ui, "⧉ Copy id", Btn::Ghost, false).clicked() { ui.ctx().copy_text(s.session_id.clone()); self.b.toast("Session id copied", false); }
+                });
+            }
+        });
+
+        // Can you type here? Our chats, closed sessions, and finished background runs, yes. Live terminals, no.
+        let can_type = match &s {
+            Some(s) => s.is_our_chat || !s.live,
+            None => true,
+        };
+
+        // Composer + pending prompts at the bottom.
+        egui::Panel::bottom("composer").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 14 })).show(ui, |ui| {
+            if let Some(c) = &chat {
+                let pending: Vec<_> = c.pending.iter().filter(|p| !self.answered.contains(&p.request_id)).cloned().collect();
+                if !pending.is_empty() {
+                    // Tall prompts (long commands, several questions) scroll here instead of pushing the composer off-screen.
+                    let max_h = (ui.ctx().content_rect().height() * 0.5).max(160.0);
+                    egui::ScrollArea::vertical().id_salt(("pending", id)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                        for p in &pending {
+                            self.req_owner.insert(p.request_id.clone(), id.to_string());
+                            self.pending_card(ui, id, p); ui.add_space(9.0);
+                        }
+                    });
+                }
+                if let Some(e) = &c.error {
+                    egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(format!("⚠ {e}")).size(12.5).color(Color32::from_rgb(0xff, 0x9a, 0x9a)));
+                    });
+                    ui.add_space(8.0);
+                }
+                if c.queued > 0 { ui.label(RichText::new(format!("{} message{} queued", c.queued, if c.queued > 1 { "s" } else { "" })).size(11.5).color(DIM)); }
+            }
+            if can_type {
+                if self.composer(ui, id, busy, busy, |_| {}) {
+                    let text = self.drafts.remove(id).unwrap_or_default();
+                    let images = self.attach.remove(id).unwrap_or_default();
+                    self.b.chat_send(Some(id), &text, images, s.as_ref().map(|s| s.cwd.as_str()), None, None, vec![], id);
+                }
+            } else if let Some(s) = &s {
+                let msg = if s.bg_id.is_some() { "⚙ This is running in the background. Click Continue here to move it into the dashboard so you can type to it. Its conversation carries over." }
+                    else { "⌨ This session is open in a terminal window, and two Claudes can't share one conversation at once. Reply in that window, or use Open / reply on claude.ai to type from the browser. Once you close that window you can type to it here." };
+                egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(13, 11)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(msg).size(12.5).color(DIM));
+                });
+            }
+        });
+
+        // Subagents
+        if ready_feed && !feed.subagents.is_empty() {
+            egui::Panel::top("agents").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 0, bottom: 6 })).show(ui, |ui| {
+                egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let running = feed.subagents.iter().filter(|a| a.state == "running").count();
+                    let title = if running > 0 { format!("🤖 Subagents · {running} running · {} total", feed.subagents.len()) } else { format!("🤖 Subagents · {}", feed.subagents.len()) };
+                    let r = egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(if running > 0 { BUSY } else { DIM })).id_salt("agents_hdr").open(Some(self.agents_open)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(160.0).id_salt("agents_scroll").show(ui, |ui| {
+                            for a in &feed.subagents {
+                                ui.horizontal(|ui| {
+                                    let col = match a.state { "running" => BUSY, "done" => OK, _ => DONE };
+                                    dot(ui, col, a.state == "running");
+                                    ui.label(RichText::new(&a.description).size(12.5).color(TEXT));
+                                    let mut meta = String::new();
+                                    if let Some(m) = &a.model { meta.push_str(&pretty_model(m)); meta.push_str(" · "); }
+                                    meta.push_str(match a.state { "quiet" => "no activity for a while", x => x });
+                                    if a.state != "running" && a.mtime > 0.0 { meta.push(' '); meta.push_str(&ago(a.mtime)); }
+                                    ui.label(RichText::new(meta).size(11.5).color(DIM));
+                                });
+                                if let Some(l) = &a.last_activity { ui.add(egui::Label::new(RichText::new(format!("    {l}")).size(11.5).color(DIM2)).truncate()); }
+                            }
+                        });
+                    });
+                    if r.header_response.clicked() { self.agents_open = !self.agents_open; }
+                });
+            });
+        }
+
+        // Feed
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 10, top: 4, bottom: 0 })).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("feed", id)).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 8.0);
+                if !ready_feed { ui.horizontal(|ui| { avatar(ui, 28.0, true); ui.label(RichText::new("Loading…").color(DIM)); }); return; }
+                if feed.feed.is_empty() && chat.as_ref().is_none_or(|c| !c.busy) { ui.label(RichText::new("No messages yet.").italics().color(DIM2)); }
+                let maxw = ui.available_width();
+                // The timeline rail goes under everything: reserve its slot now, fill it once the node positions are known.
+                let rail = ui.painter().add(egui::Shape::Noop);
+                let mut nodes: Vec<Option<(egui::Pos2, Color32)>> = Vec::with_capacity(feed.feed.len() + 1); // None breaks the rail
+                let mut prev_tool = false;
+                for (i, m) in feed.feed.iter().enumerate() {
+                    let is_tool = matches!(m.kind, FeedKind::Tool);
+                    if i > 0 { ui.add_space(if is_tool && prev_tool { 2.0 } else { 10.0 }); }
+                    prev_tool = is_tool;
+                    let node = ui.push_id(i, |ui| match m.kind {
+                        FeedKind::User => { user_bubble(ui, &m.text, &format!("You · {}", ago(m.ts)), maxw); None }
+                        FeedKind::Claude => Some((self.claude_bubble(ui, &m.text, &format!("Claude · {}", ago(m.ts)), maxw), ACCENT)),
+                        FeedKind::Tool => Some((timeline_step(ui, &m.text, m.done, working, maxw), tool_style(&m.text).0)),
+                    }).inner;
+                    nodes.push(node);
+                }
+                let draft = chat.as_ref().map(|c| c.draft.clone()).filter(|d| !d.is_empty());
+                let asking = chat.as_ref().is_some_and(|c| !c.pending.is_empty());
+                if let Some(d) = draft {
+                    ui.add_space(10.0);
+                    nodes.push(Some((self.claude_bubble(ui, &d, "Claude · typing", maxw), ACCENT)));
+                } else if working && !asking {
+                    ui.add_space(12.0);
+                    let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User);
+                    let since = turn.map(|i| feed.feed[i].ts).filter(|t| *t > 0.0);
+                    // Steps this turn; unknown (0, hidden) when the turn started before the loaded part of the feed.
+                    let steps = turn.map_or(0, |i| feed.feed[i + 1..].iter().filter(|f| f.kind == FeedKind::Tool).count());
+                    let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone());
+                    nodes.push(Some((now_card(ui, current.as_deref(), since, steps, maxw), BUSY)));
+                }
+                let mut shapes = vec![];
+                for w in nodes.windows(2) { if let [Some((a, ca)), Some((b, cb))] = w { shapes.push(rail_segment(*a, *ca, *b, *cb, 0.0)); } }
+                ui.painter().set(rail, egui::Shape::Vec(shapes));
+                ui.add_space(14.0);
+            });
+        });
+    }
+
+    fn claude_bubble(&mut self, ui: &mut egui::Ui, text: &str, who: &str, maxw: f32) -> egui::Pos2 {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            let av = avatar(ui, 28.0, false);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(RichText::new(who).size(11.0).color(DIM2));
+                egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius { nw: 5, ne: 16, sw: 16, se: 16 }).inner_margin(Margin::symmetric(13, 9)).show(ui, |ui| {
+                    ui.set_max_width((maxw * 0.96 - 37.0 - 26.0).max(120.0));
+                    CommonMarkViewer::new().show(ui, &mut self.md, text);
+                });
+            });
+            av.center()
+        }).inner
+    }
+
+    fn pending_card(&mut self, ui: &mut egui::Ui, id: &str, p: &Pending) {
+        egui::Frame::new().fill(Color32::from_rgb(0x24, 0x22, 0x1e)).stroke(Stroke::new(1.0, alpha(YOU, 0.55))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(13, 11))
+            .shadow(Shadow { offset: [0, 0], blur: 24, spread: 0, color: alpha(YOU, 0.15) }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if p.tool == "AskUserQuestion" {
+                let qs: Vec<Value> = p.input["questions"].as_array().cloned().unwrap_or_default();
+                ui.label(RichText::new(if qs.len() > 1 { format!("💬 Claude has {} questions", qs.len()) } else { "💬 Claude has a question".into() }).font(semibold(14.0)).color(TEXT));
+                let sel = self.qsel.entry(p.request_id.clone()).or_insert_with(|| vec![HashSet::new(); qs.len()]);
+                let single = qs.len() == 1 && qs[0]["multiSelect"].as_bool() != Some(true);
+                let mut quick: Option<String> = None;
+                for (qi, q) in qs.iter().enumerate() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(h) = vstr(q, "header") { caps(ui, h, YOU); }
+                        ui.label(RichText::new(vstr(q, "question").unwrap_or("")).color(TEXT));
+                        if q["multiSelect"].as_bool() == Some(true) { ui.label(RichText::new("(pick any)").size(11.5).color(DIM)); }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (oi, o) in q["options"].as_array().into_iter().flatten().enumerate() {
+                            let on = sel[qi].contains(&oi);
+                            let label = vstr(o, "label").unwrap_or("");
+                            let oid = egui::Id::unique(("opt", &p.request_id, qi, oi));
+                            let hov = ui.ctx().read_response(oid).is_some_and(|r| r.hovered());
+                            let mut fr = egui::Frame::new().fill(if on { alpha(YOU, 0.18) } else { white(if hov { 0.06 } else { 0.04 }) })
+                                .stroke(Stroke::new(1.0, if on { YOU } else if hov { alpha(ACCENT, 0.65) } else { LINE2 }))
+                                .corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(11, 5));
+                            if on { fr = fr.shadow(Shadow { offset: [0, 0], blur: 0, spread: 1, color: YOU }); }
+                            // Measure first so the option wraps to the next row as a whole (CSS .opt, max-width 260px).
+                            let desc = vstr(o, "description");
+                            let lw = ui.painter().layout_no_wrap(label.to_string(), semibold(13.0), TEXT).size().x;
+                            let dw = desc.map_or(0.0, |d| ui.painter().layout_no_wrap(d.to_string(), egui::FontId::proportional(11.5), DIM).size().x);
+                            let inner_w = lw.max(dw).min(238.0).ceil() + 1.0;
+                            if oi > 0 && ui.available_width() < inner_w + 24.0 { ui.end_row(); }
+                            let rect = fr.show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(inner_w);
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add(egui::Label::new(RichText::new(label).font(semibold(13.0)).color(TEXT)).wrap().selectable(false));
+                                    if let Some(d) = desc { ui.add(egui::Label::new(RichText::new(d).size(11.5).color(DIM)).wrap().selectable(false)); }
+                                });
+                            }).response.rect;
+                            let r = ui.interact(rect, oid, Sense::click());
+                            if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                            if r.clicked() {
+                                if single {
+                                    // Sends right away; keep anything typed in the answer box as a note.
+                                    let mut msg = format!("{} → {}", vstr(q, "question").unwrap_or(""), label);
+                                    let note = self.answers.get(&p.request_id).map(|a| a.trim()).unwrap_or("");
+                                    if !note.is_empty() { msg.push('\n'); msg.push_str(note); }
+                                    quick = Some(msg);
+                                }
+                                else if q["multiSelect"].as_bool() == Some(true) { if on { sel[qi].remove(&oi); } else { sel[qi].insert(oi); } }
+                                else { sel[qi].clear(); sel[qi].insert(oi); }
+                            }
+                        }
+                    });
+                }
+                if let Some(msg) = quick {
+                    self.qsel.remove(&p.request_id); self.answers.remove(&p.request_id); self.answered.insert(p.request_id.clone());
+                    self.b.chat_answer(id, &p.request_id, false, false, Some(&msg));
+                    return;
+                }
+                ui.add_space(10.0);
+                let ans = self.answers.entry(p.request_id.clone()).or_default();
+                let mut go = false;
+                ui.horizontal(|ui| {
+                    let aid = egui::Id::unique(("ans", &p.request_id));
+                    let focused = ui.memory(|m| m.has_focus(aid));
+                    let label = if qs.len() > 1 { "Send answers" } else { "Send answer" };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, label, Btn::Primary, false).clicked() { go = true; }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            input_frame(focused, 9, Margin::symmetric(9, 4)).show(ui, |ui| {
+                                let r = ui.add(egui::TextEdit::singleline(ans).id(aid).frame(egui::Frame::NONE).hint_text(if single { "Or type your own answer" } else { "Add a note, or type your own answer" }).desired_width(f32::INFINITY));
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { go = true; }
+                            });
+                        });
+                    });
+                });
+                if go {
+                    let sel = self.qsel.get(&p.request_id).cloned().unwrap_or_default();
+                    let own = ans.trim().to_string();
+                    let lines: Vec<Option<String>> = qs.iter().enumerate().map(|(qi, q)| {
+                        let s = sel.get(qi)?;
+                        if s.is_empty() { return None; }
+                        let mut idx: Vec<_> = s.iter().copied().collect(); idx.sort();
+                        let labels: Vec<&str> = idx.iter().filter_map(|&oi| vstr(&q["options"][oi], "label")).collect();
+                        Some(format!("{} → {}", vstr(q, "question").unwrap_or(""), labels.join(", ")))
+                    }).collect();
+                    if own.is_empty() && lines.iter().any(|l| l.is_none()) { self.b.toast("Answer every question, or type your own answer", true); }
+                    else {
+                        let mut parts: Vec<String> = lines.into_iter().flatten().collect();
+                        if !own.is_empty() { parts.push(own); }
+                        self.qsel.remove(&p.request_id); self.answers.remove(&p.request_id); self.answered.insert(p.request_id.clone());
+                        self.b.chat_answer(id, &p.request_id, false, false, Some(&parts.join("\n")));
+                    }
+                }
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                icon_box(ui, &p.tool);
+                ui.label(RichText::new(format!("Claude wants to use {}", p.tool)).font(semibold(14.0)).color(TEXT));
+                if let Some(d) = &p.description { ui.label(RichText::new(format!("· {d}")).color(DIM)); }
+            });
+            let detail = vstr(&p.input, "command").map(String::from)
+                .or(vstr(&p.input, "content").map(|c| cut(c, 1500)))
+                .or(vstr(&p.input, "new_string").map(|c| cut(c, 1500)))
+                .unwrap_or_else(|| cut(&serde_json::to_string_pretty(&p.input).unwrap_or_default(), 1500));
+            ui.add_space(4.0);
+            egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 77)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(9, 7)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().max_height(170.0).id_salt(("perm", &p.request_id)).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&p.summary).family(egui::FontFamily::Monospace).size(12.0).color(TEXT)).wrap().selectable(true));
+                    if !p.summary.contains(&detail.chars().take(60).collect::<String>()) {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(&detail).family(egui::FontFamily::Monospace).size(12.0).color(DIM)).wrap().selectable(true));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let ans = self.answers.entry(p.request_id.clone()).or_default();
+            let mut act: Option<(bool, bool, Option<String>)> = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if button(ui, "✓ Allow", Btn::Primary, false).clicked() { act = Some((true, false, None)); }
+                if button(ui, "Always allow", Btn::Normal, false).on_hover_text("Don't ask again for this kind of action in this chat").clicked() { act = Some((true, true, None)); }
+                if button(ui, "Deny", Btn::Normal, false).clicked() { act = Some((false, false, None)); }
+                let aid = egui::Id::unique(("ans", &p.request_id));
+                let focused = ui.memory(|m| m.has_focus(aid));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, "Reply", Btn::Normal, false).clicked() && !ans.trim().is_empty() { act = Some((false, false, Some(ans.clone()))); }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        input_frame(focused, 9, Margin::symmetric(9, 4)).show(ui, |ui| {
+                            let r = ui.add(egui::TextEdit::singleline(ans).id(aid).frame(egui::Frame::NONE).hint_text("…or tell Claude what to do instead").desired_width(f32::INFINITY));
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !ans.trim().is_empty() { act = Some((false, false, Some(ans.clone()))); }
+                        });
+                    });
+                });
+            });
+            if let Some((allow, always, msg)) = act { self.answers.remove(&p.request_id); self.answered.insert(p.request_id.clone()); self.b.chat_answer(id, &p.request_id, allow, always, msg.as_deref()); }
+        });
+    }
+
+    // ---------- toasts & modals ----------
+    fn toasts(&mut self, ui: &mut egui::Ui) {
+        self.shown_toasts.extend(self.b.toasts.lock().unwrap().drain(..));
+        self.shown_toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 7 } else { 4 }));
+        if self.shown_toasts.is_empty() { return; }
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                for t in &self.shown_toasts {
+                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(30, 34, 45, 245)).stroke(Stroke::new(1.0, if t.error { alpha(BAD, 0.5) } else { LINE2 }))
+                        .corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 10, right: 15, top: 8, bottom: 8 })
+                        .shadow(Shadow { offset: [0, 14], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 200) }).show(ui, |ui| {
+                        ui.set_max_width(540.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 9.0;
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                            let (bg, fg, ch) = if t.error { (BAD, Color32::from_rgb(0x2a, 0, 0), "!") } else { (white(0.1), TEXT, "i") };
+                            ui.painter().circle_filled(r.center(), 10.0, bg);
+                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, bold(11.0), fg);
+                            ui.label(RichText::new(&t.text).color(TEXT));
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
+            });
+        });
+    }
+
+    fn add_project_window(&mut self, ui: &mut egui::Ui) {
+        let Some((path, name)) = self.add_project.as_mut() else { return };
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new(RichText::new("Add a project folder").font(semibold(15.0))).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+            ui.label(RichText::new("Folder path").size(12.0).color(DIM));
+            let rp = ui.add(egui::TextEdit::singleline(path).id_salt("ap_path").hint_text("D:\\My Game").desired_width(400.0));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Display name (optional)").size(12.0).color(DIM));
+            let rn = ui.add(egui::TextEdit::singleline(name).id_salt("ap_name").desired_width(400.0));
+            ui.add_space(8.0);
+            // Enter only counts from this window's fields (a single-line field drops focus on Enter), not from the composer.
+            let ours = [&rp, &rn].iter().any(|r| r.has_focus() || r.lost_focus());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Add", Btn::Primary, false).clicked() || (ours && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    done = self.b.add_project(path, name);
+                }
+            });
+        });
+        if !open || done { self.add_project = None; }
+    }
+
+    fn logs_window(&mut self, ui: &mut egui::Ui) {
+        let Some(bg) = self.logs.clone() else { return };
+        let got = self.b.logs.lock().unwrap().clone().filter(|(id, _)| *id == bg).map(|(_, t)| t); // ignore a late reply for another run
+        let mut open = true;
+        let mut refresh = false;
+        let size = ui.ctx().content_rect().size() * 0.7;
+        egui::Window::new(format!("Terminal output · {bg}")).id(egui::Id::unique("logs_win")).collapsible(false).open(&mut open)
+            .default_size(size).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(got.is_some(), egui::Button::new("↻ Refresh")).clicked() { refresh = true; }
+                    if let Some(t) = &got { if ui.button("Copy").clicked() { ui.ctx().copy_text(t.clone()); } }
+                });
+                ui.separator();
+                match &got {
+                    None => { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Running claude logs…").color(DIM)); }); }
+                    Some(t) => {
+                        // Logs are line-oriented: don't wrap, scroll sideways instead; start at the newest lines.
+                        egui::Frame::new().fill(Color32::from_rgb(0x07, 0x08, 0x0b)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(12)).show(ui, |ui| {
+                            egui::ScrollArea::both().id_salt(("logs", &bg)).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(t).family(egui::FontFamily::Monospace).size(12.0).color(TEXT)).extend().selectable(true));
+                            });
+                        });
+                    }
+                }
+            });
+        if refresh { self.b.fetch_logs(&bg); }
+        if !open { self.logs = None; }
+    }
+}
+
+/// `--shot --demo` only (never set in a normal run): the real feed for `id` plus a fake chat with pending
+/// requests and fake subagents, so the restyled cards can be screenshotted. Answering is impossible in shot mode
+/// (no input), and the passive shot backend owns no chats, so `chat_answer` on these ids would only toast an error.
+fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
+    let mut f = if real.session_id == id { real.clone() } else { FeedView { session_id: id.to_string(), ..Default::default() } };
+    let perm = Pending { request_id: "demo-perm".into(), tool: "Bash".into(), summary: "Bash: cargo build --release".into(),
+        input: json!({ "command": "cd C:/code/space-shooter && cargo build --release 2>&1 | tail -n 40", "description": "Build the release binary" }),
+        description: Some("Build the release binary".into()), suggestions: None };
+    let ask = Pending { request_id: "demo-ask".into(), tool: "AskUserQuestion".into(), summary: String::new(), description: None, suggestions: None,
+        input: json!({ "questions": [
+            { "header": "Layout", "question": "Where should the subagents panel go?", "multiSelect": false, "options": [
+                { "label": "Above the feed", "description": "Always visible, pushes the conversation down a little" },
+                { "label": "In a side drawer", "description": "Hidden until you open it" },
+                { "label": "Inline in the feed", "description": "Shown where each agent was started" } ] },
+            { "header": "Extras", "question": "Which extras do you want?", "multiSelect": true, "options": [
+                { "label": "Sound on finish", "description": "Short beep when a session is done" },
+                { "label": "Tray badge" },
+                { "label": "Desktop toast", "description": "A Windows notification with the session name and what it needs from you" } ] } ] }) };
+    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None,
+        pending: match which { "perm" => vec![perm], "ask" => vec![ask], _ => vec![perm, ask] } });
+    let now = now_ms();
+    let ag = |id: &str, d: &str, t: Option<&str>, st: &'static str, ago_s: f64, m: Option<&str>, act: Option<&str>| crate::transcript::Subagent {
+        id: id.into(), description: d.into(), agent_type: t.map(Into::into), background: false, state: st, mtime: now - ago_s * 1000.0,
+        model: m.map(Into::into), last_activity: act.map(Into::into) };
+    f.subagents = vec![
+        ag("a1", "Review ui.rs for layout bugs", Some("Explore"), "running", 5.0, Some("claude-opus-4-5"), Some("Reading src/ui.rs lines 900-1060")),
+        ag("a2", "Screenshot the restyled states", Some("general-purpose"), "running", 12.0, Some("claude-sonnet-4-5"), Some("Bash: cargo build --release")),
+        ag("a3", "Find every caller of chat_answer", Some("Explore"), "done", 420.0, Some("claude-haiku-4-5"), Some("Found 3 callers in ui.rs")),
+        ag("a4", "Check the tray icon refresh", None, "quiet", 900.0, None, None),
+    ];
+    f.version = u64::MAX;
+    f
+}
+
+/// `--shot --demo many` only: replaces the session list with ~20 fake sessions across the projects, in mixed
+/// states, to check how the list and overview hold up with lots of tasks running. Drawn only, never acted on.
+/// `--demo board`: a sample board on the first project, for `--shot --view board` (never touches real files).
+fn demo_board(snap: &mut Snapshot) {
+    let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
+    let raw = "# Board: Space shooter\nA small top-down shooter in Rust + macroquad.\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [x] 2. Player ship\nWASD movement, screen bounds.\n\n## [~] 3. Shooting\nSpace fires bullets; bullets despawn off screen.\n\n## [ ] 4. Enemies and waves\nSpawn enemies in waves that speed up. Collisions with bullets.\n\n## [ ] 5. Score and game over\nScore top-left, game-over screen with restart.\n";
+    snap.boards.insert(p, Arc::new(crate::board::parse(raw)));
+    if let Some(p2) = snap.projects.get(1).map(|p| p.path.clone()) {
+        snap.boards.insert(p2, Arc::new(crate::board::parse("# Board: Bot v2\n\n## [x] 1. Slash commands\nRegister /ping and /help.\n\n## [ ] 2. Moderation tools\nWarn, mute and a log channel.\n")));
+    }
+}
+
+fn demo_sessions(snap: &mut Snapshot) {
+    let now = now_ms();
+    // Fake projects and boards too, so a screenshot shows none of the user's real project names.
+    snap.projects = [("Space Shooter", r"C:\code\space-shooter"), ("Discord Bot", r"C:\code\discord-bot"), ("Website", r"C:\code\website"), ("Video Tools", r"C:\code\video-tools"), ("Smart Home", r"C:\code\smart-home")]
+        .iter().map(|(n, p)| crate::backend::Project { name: (*n).into(), path: (*p).into() }).collect();
+    snap.boards.clear();
+    demo_board(snap);
+    let paths: Vec<String> = snap.projects.iter().map(|p| p.path.clone()).collect();
+    let items: [(&str, Level, bool, &str, f64); 21] = [
+        ("Fix the drone pathing bug", Level::You, true, "Needs permission: Bash cargo test --release", 30.0),
+        ("Owner-only view toggle", Level::Busy, true, "Editing src/ServerScriptService/Admin.lua", 4.0),
+        ("Shop UI polish", Level::Busy, true, "Running Bash: npm run build", 12.0),
+        ("Weekly VOD highlights", Level::Busy, true, "Reading clips/2026-11-17/index.json", 20.0),
+        ("Pick a save format", Level::You, true, "Asked you a question: JSON or binary saves?", 95.0),
+        ("Leaderboard datastore", Level::Busy, true, "ToolSearch: select:mcp__game_studio__run_script", 7.0),
+        ("Refactor the bot commands", Level::Busy, true, "Writing src/commands/music.ts", 3.0),
+        ("Boss fight balancing", Level::Failed, true, "You've hit your session limit · resets 6:50am (America/New_York)", 240.0),
+        ("Drone upgrade tree design", Level::Ready, true, "Done: the upgrade tree has 4 tiers and a prestige reset", 300.0),
+        ("Bot slash commands", Level::Ready, true, "Done: registered 6 commands and tested them", 900.0),
+        ("Map lighting pass", Level::Busy, true, "Generating material: wet asphalt", 15.0),
+        ("Audit the remote events", Level::Busy, true, "Grep: FireServer across 41 scripts", 9.0),
+        ("Thumbnail generator", Level::Ready, true, "Done: 12 thumbnails written to out/", 1800.0),
+        ("Nightly stats digest", Level::Busy, true, "Bash: node digest.js --since yesterday", 25.0),
+        ("Pet follow AI", Level::Done, false, "Finished 3h ago", 10800.0),
+        ("Old matchmaking spike", Level::Done, false, "Finished yesterday", 90000.0),
+        ("Trading system review", Level::Busy, true, "Reading TradeService.lua lines 200-420", 6.0),
+        ("Discord welcome card", Level::Ready, true, "Done: welcome card renders at 2x", 600.0),
+        ("Animation retargeting", Level::Busy, true, "generate_animation: idle → walk blend", 18.0),
+        ("Lobby music loop", Level::Done, false, "Finished 5h ago", 18000.0),
+        ("Clip auto-tagger", Level::Busy, true, "Running Bash: python tag.py --batch 40", 11.0),
+    ];
+    let models = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"];
+    snap.sessions = items.iter().enumerate().map(|(i, (name, level, live, act, ago_s))| SessionView {
+        session_id: format!("demo-{i}"), bg_id: None, remote_url: None,
+        kind: (if i % 5 == 3 { "interactive" } else if i % 7 == 2 { "background" } else { "dashboard" }).into(),
+        name: (*name).into(), cwd: paths[i % paths.len()].clone(), live: *live, level: *level,
+        label: match level { Level::You => "Needs you", Level::Busy => "Working", Level::Ready => "Done", Level::Done => "Closed", Level::Failed => "Limit hit · resets 6:50am" }.into(),
+        last_activity: Some((*act).into()), last_ts: now - ago_s * 1000.0, started_at: now - (ago_s + 600.0) * 1000.0,
+        tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), model: Some(models[i % models.len()].into()),
+        agents_running: if i % 6 == 1 { 2 } else { 0 }, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true,
+        saved_model: None, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
+        branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),
+        board_step: None,
+    }).collect();
+}
+
+fn user_bubble(ui: &mut egui::Ui, text: &str, who: &str, maxw: f32) {
+    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| { ui.add_space(4.0); ui.label(RichText::new(who).size(11.0).color(DIM2)); });
+        let r = egui::Frame::new().fill(Color32::from_rgb(0x3d, 0x29, 0x25)).stroke(Stroke::new(1.0, alpha(ACCENT, 0.38)))
+            .corner_radius(CornerRadius { nw: 16, ne: 16, sw: 16, se: 5 }).inner_margin(Margin::symmetric(13, 8))
+            .shadow(Shadow { offset: [0, 6], blur: 20, spread: 0, color: alpha(ACCENT, 0.14) })
+            .show(ui, |ui| {
+                ui.set_max_width(maxw * 0.86 - 26.0);
+                ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap().selectable(true));
+            }).response.rect;
+        // A faint warm highlight on the top-left, like the web bubble's gradient.
+        let p = ui.painter().with_clip_rect(r.shrink(2.0));
+        radial_glow(&p, r.left_top(), Vec2::new(r.width() * 0.8, r.height() * 1.4), ACCENT2, 0.10);
+    });
+}
+
+/// "45s", "12m", "3h 05m", "2d 4h".
+fn fmt_dur(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else if s < 86400 { format!("{}h {:02}m", s / 3600, s % 3600 / 60) } else { format!("{}d {}h", s / 86400, s % 86400 / 3600) }
+}
+
+/// The chat's mission HUD: big coloured stat tiles for what Claude has done, and a bar with the mix of it.
+fn hud(ui: &mut egui::Ui, s: &SessionView, feed: &FeedView, ready: bool, working: bool) {
+    let st = if ready { feed.stats.clone() } else { Default::default() };
+    let plus = if st.partial { "+" } else { "" };
+    let n = |v: usize| format!("{v}{plus}");
+    let start = if s.started_at > 0.0 { s.started_at } else { st.first_ts };
+    let end = if working { now_ms() } else { s.last_ts.max(start) }; // stops ticking once Claude is done
+    let time = if start > 0.0 { fmt_dur((end - start) / 1000.0) } else { "—".into() };
+    let mut tiles: Vec<(&str, String, String, Color32, String)> = vec![
+        ("Time", time, if working { "so far" } else { "total" }.into(), YOU, "How long this session has been going".into()),
+        ("Commands", n(st.commands), String::new(), OK, "Shell commands Claude ran".into()),
+        ("Files changed", n(st.files_changed), format!("{} edits", st.edits), ACCENT2, "Different files Claude edited or wrote".into()),
+        ("Files read", n(st.files_read), format!("{} reads", st.reads), BUSY, "Different files Claude opened".into()),
+    ];
+    if let Some((o, i)) = s.tokens_today { tiles.push(("Tokens today", fmt_tokens(o), "out".into(), MAYBE, format!("{} out / {} in today", fmt_tokens(o), fmt_tokens(i)))); }
+    if let Some(c) = s.context_pct { tiles.push(("Context", format!("{}%", c.round()), "used".into(), bar_color(c), "How full Claude's memory of this chat is".into())); }
+    if !feed.subagents.is_empty() {
+        let run = feed.subagents.iter().filter(|a| a.state == "running").count();
+        tiles.push(("Agents", feed.subagents.len().to_string(), if run > 0 { format!("{run} running") } else { String::new() }, PINK, "Helper agents this session started".into()));
+    }
+    tiles.push(("Searches", n(st.searches + st.web), if st.web > 0 { format!("{} web", st.web) } else { String::new() }, CYAN, "Code and file searches, plus web lookups".into()));
+    let gap = 8.0;
+    let avail = ui.available_width();
+    // One row only (a second row would eat the feed in small windows): drop tiles from the end, least important last in the list.
+    let fit = (((avail + gap) / (100.0 + gap)).floor() as usize).max(1);
+    tiles.truncate(fit);
+    let per_row = tiles.len() as f32;
+    let w = ((avail - gap * (per_row - 1.0)) / per_row).floor();
+    let note = if st.partial { "\n(Long chat: counts cover its most recent part, hence the +.)" } else { "" };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+        for (label, value, sub, col, tip) in &tiles {
+            stat_tile(ui, w, label, value, sub, *col).on_hover_text(format!("{tip}{note}"));
+        }
+    });
+    let parts = [(st.commands as f32, OK, "commands"), (st.reads as f32, BUSY, "reads"), (st.edits as f32, ACCENT2, "edits"),
+        (st.searches as f32, CYAN, "searches"), (st.web as f32, MAYBE, "web"), (st.agents as f32, PINK, "agents"), (st.other as f32, YOU, "other")];
+    if parts.iter().any(|p| p.0 > 0.0) { ui.add_space(6.0); mix_bar(ui, &parts); }
+}
+
+/// The live "what Claude is doing now" card at the end of the timeline, with orbiting sparks around the avatar.
+fn now_card(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize, maxw: f32) -> egui::Pos2 {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        let av = avatar(ui, 28.0, true);
+        orbiters(ui, av.center(), 21.0, [BUSY, MAYBE, ACCENT2]);
+        let r = egui::Frame::new().fill(alpha(BUSY, 0.08)).stroke(Stroke::new(1.0, alpha(BUSY, 0.5))).corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(14, 10)).shadow(Shadow { offset: [0, 0], blur: 28, spread: 0, color: alpha(BUSY, 0.22) })
+            .show(ui, |ui| ui.vertical(|ui| {
+                ui.set_width((maxw * 0.96 - 37.0 - 28.0).clamp(180.0, 620.0));
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.horizontal(|ui| {
+                    let v = VERBS[(now_ms() / 5000.0) as usize % VERBS.len()];
+                    let t = animate(ui, ui.min_rect());
+                    let shine = ((t * std::f32::consts::PI).sin() * 0.5 + 0.5) * 0.8;
+                    ui.label(RichText::new(format!("{v}…")).font(bold(16.0)).color(Color32::from_rgb(0xa5, 0xd3, 0xff).lerp_to_gamma(Color32::WHITE, shine)));
+                    dots(ui);
+                });
+                match current {
+                    Some(cur) => {
+                        let (col, verb) = tool_style(cur);
+                        ui.horizontal(|ui| {
+                            pill(ui, &verb, col, true);
+                            let d = cur.split_once(": ").map_or(cur, |x| x.1).replace('\n', " ");
+                            ui.add(egui::Label::new(RichText::new(d).size(12.0).color(TEXT).family(egui::FontFamily::Monospace)).truncate());
+                        });
+                    }
+                    None => { ui.label(RichText::new("Thinking it through").size(12.5).color(DIM)); }
+                }
+                let mut meta = vec![];
+                if let Some(t) = since { meta.push(format!("⏱ this turn {}", fmt_dur((now_ms() - t) / 1000.0))); }
+                if steps > 0 { meta.push(format!("{steps} step{} so far", if steps == 1 { "" } else { "s" })); }
+                if !meta.is_empty() { ui.label(RichText::new(meta.join("   ·   ")).size(11.5).color(DIM)); }
+            })).response.rect;
+        sweep(ui, r);
+        av.center()
+    }).inner
+}
+
+/// Tool glyph in a tinted box, coloured like its timeline node.
+fn icon_box(ui: &mut egui::Ui, tool: &str) {
+    let (col, _) = tool_style(tool);
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+    ui.painter().rect(r, 6.0, alpha(col, 0.2), Stroke::new(1.0, alpha(col, 0.6)), egui::StrokeKind::Inside);
+    tool_icon(ui.painter(), r.center(), tool, col.lerp_to_gamma(Color32::WHITE, 0.45));
+}
+
+/// Rounded suggestion pill on the new-chat screen (CSS .suggest button).
+fn suggestion(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(12.5), DIM);
+    let (rect, resp) = ui.allocate_exact_size(g.size() + Vec2::new(26.0, 10.0), Sense::click());
+    let h = resp.hovered();
+    let rect = if h { rect.translate(Vec2::new(0.0, -1.0)) } else { rect };
+    ui.painter().rect(rect, rect.height() / 2.0, white(if h { 0.06 } else { 0.04 }), Stroke::new(1.0, if h { alpha(ACCENT, 0.65) } else { LINE2 }), egui::StrokeKind::Inside);
+    ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, if h { TEXT } else { DIM });
+    if h { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+
+/// 24 hourly bars with the web's orange gradient (CSS .spark).
+fn sparkline(ui: &mut egui::Ui, hourly: &[u64; 24]) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(132.0, 30.0), Sense::hover());
+    let max = (*hourly.iter().max().unwrap_or(&1)).max(1) as f32;
+    let gap = 2.0;
+    let w = (rect.width() - gap * 23.0) / 24.0;
+    let p = ui.painter();
+    for (i, &v) in hourly.iter().enumerate() {
+        let h = ((v as f32 / max) * rect.height()).max(rect.height() * 0.06);
+        let x = rect.left() + i as f32 * (w + gap);
+        let bar = egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + w, rect.bottom()));
+        let a = if i == 23 { 1.0 } else { 0.8 };
+        if i == 23 { p.rect_filled(bar.expand(2.0), 3.0, alpha(ACCENT2, 0.25)); }
+        let mut m = egui::Mesh::default();
+        m.colored_vertex(bar.left_top(), alpha(ACCENT2, a)); m.colored_vertex(bar.right_top(), alpha(ACCENT2, a));
+        m.colored_vertex(bar.right_bottom(), alpha(ACCENT, a)); m.colored_vertex(bar.left_bottom(), alpha(ACCENT, a));
+        m.add_triangle(0, 1, 2); m.add_triangle(0, 2, 3);
+        p.add(egui::Shape::mesh(m));
+    }
+}
+
+/// Round ✕ button for closing a chat from the list. Painted as two lines (glyphs render inconsistently here).
+fn close_x(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id) -> bool {
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_text("Close chat (stops its Claude process; type to it again to pick it back up)");
+    let hov = resp.hovered();
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let p = ui.painter();
+    let c = rect.center();
+    p.circle(c, 11.0, if hov { alpha(BAD, 0.22) } else { Color32::from_rgb(0x22, 0x26, 0x31) }, Stroke::new(1.0, if hov { alpha(BAD, 0.7) } else { LINE2 }));
+    let k = 4.0;
+    let st = Stroke::new(1.8, if hov { BAD } else { DIM });
+    p.line_segment([c + Vec2::new(-k, -k), c + Vec2::new(k, k)], st);
+    p.line_segment([c + Vec2::new(-k, k), c + Vec2::new(k, -k)], st);
+    resp.clicked()
+}
+
+enum DirAct { None, Add, Remove(usize) }
+
+/// "Folders" picker: the chat's extra folders, each with ✕, plus "Add folders…".
+fn folders_combo(ui: &mut egui::Ui, salt: &str, dirs: &[String]) -> DirAct {
+    let mut act = DirAct::None;
+    let text = match dirs.len() { 0 => "📁 + Folders".to_string(), 1 => "📁 +1 folder".to_string(), n => format!("📁 +{n} folders") };
+    let r = egui::ComboBox::from_id_salt(salt).selected_text(text).width(120.0).show_ui(ui, |ui| {
+        ui.set_min_width(260.0);
+        if dirs.is_empty() { ui.label(RichText::new("Only the project folder so far").size(11.5).color(DIM)); }
+        for (i, d) in dirs.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("✕").min_size(Vec2::splat(30.0))).on_hover_text("Remove this folder").clicked() { act = DirAct::Remove(i); }
+                ui.label(RichText::new(d).family(egui::FontFamily::Monospace).size(11.5).color(TEXT));
+            });
+        }
+        ui.separator();
+        if ui.add(egui::Button::new("Add folders…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { act = DirAct::Add; }
+    });
+    r.response.on_hover_text("Other folders Claude can read and edit in this chat, besides the project folder (--add-dir). Changing them restarts an idle chat; the conversation carries on.");
+    act
+}
+
+/// MODELS alias ("opus", ...) for a model id like "claude-opus-5-5"; "" if unknown or default.
+fn model_alias(m: &str) -> &'static str {
+    let low = m.to_lowercase();
+    MODELS.iter().map(|x| x.0).find(|a| !a.is_empty() && low.contains(a)).unwrap_or("")
+}
+
+fn same_dir(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }

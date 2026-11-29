@@ -1,0 +1,617 @@
+// Drawing primitives: gradients, glows, the cat logo, Claude's chat-bubble avatar,
+// status orbs, pills and buttons. egui has no CSS, so these paint meshes and shapes directly.
+use crate::backend::Level;
+use crate::transcript::ToolCat;
+use crate::ui::*;
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2};
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::time::Duration;
+
+pub fn semibold(size: f32) -> FontId { FontId::new(size, FontFamily::Name("semibold".into())) }
+pub fn bold(size: f32) -> FontId { FontId::new(size, FontFamily::Name("bold".into())) }
+
+/// An opaque colour at alpha `a` (0..1), like CSS rgba().
+pub fn alpha(c: Color32, a: f32) -> Color32 { Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8) }
+pub fn white(a: f32) -> Color32 { alpha(Color32::WHITE, a) }
+
+/// Gentle repaint for things that move (spinners, sweeps); ~20 fps, and only while `rect` is on screen
+/// (a busy card scrolled out of view doesn't keep the window redrawing).
+pub fn animate(ui: &egui::Ui, rect: Rect) -> f32 {
+    if ui.is_rect_visible(rect) { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
+    ui.input(|i| i.time) as f32
+}
+
+fn rrect_points(rect: Rect, r: f32) -> Vec<Pos2> {
+    let r = r.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0);
+    let corners = [(rect.right() - r, rect.bottom() - r, 0.0), (rect.left() + r, rect.bottom() - r, FRAC_PI_2),
+        (rect.left() + r, rect.top() + r, FRAC_PI_2 * 2.0), (rect.right() - r, rect.top() + r, FRAC_PI_2 * 3.0)];
+    let mut pts = Vec::with_capacity(4 * 9);
+    for (cx, cy, a0) in corners {
+        for i in 0..=8 { let a = a0 + FRAC_PI_2 * i as f32 / 8.0; pts.push(Pos2::new(cx + r * a.cos(), cy + r * a.sin())); }
+    }
+    pts
+}
+
+/// Rounded rectangle filled with a 135° gradient (top-left `a` → bottom-right `b`), with a 1px soft edge.
+pub fn gradient_rrect(p: &Painter, rect: Rect, r: f32, a: Color32, b: Color32) {
+    let pts = rrect_points(rect, r);
+    let span = (rect.width() + rect.height()).max(1.0);
+    let col = |q: Pos2| a.lerp_to_gamma(b, (((q.x - rect.left()) + (q.y - rect.top())) / span).clamp(0.0, 1.0));
+    let mut m = Mesh::default();
+    m.colored_vertex(rect.center(), col(rect.center()));
+    let n = pts.len() as u32;
+    let c = rect.center();
+    for &q in &pts { m.colored_vertex(q, col(q)); }
+    for &q in &pts { let d = (q - c).normalized() * 0.8; m.colored_vertex(q + d, Color32::TRANSPARENT); }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        m.add_triangle(0, 1 + i, 1 + j);
+        m.add_triangle(1 + i, 1 + n + i, 1 + j);
+        m.add_triangle(1 + j, 1 + n + i, 1 + n + j);
+    }
+    p.add(Shape::mesh(m));
+}
+
+/// Soft elliptical glow (CSS radial-gradient from `color` at alpha `a` to transparent at the edge).
+pub fn radial_glow(p: &Painter, center: Pos2, radii: Vec2, color: Color32, a: f32) {
+    const SEG: u32 = 72;
+    let stops = [(0.0, 1.0), (0.2, 0.86), (0.4, 0.6), (0.6, 0.33), (0.8, 0.12), (1.0, 0.0)];
+    let mut m = Mesh::default();
+    for (f, k) in stops {
+        for i in 0..SEG {
+            let ang = TAU * i as f32 / SEG as f32;
+            m.colored_vertex(center + Vec2::new(ang.cos() * radii.x, ang.sin() * radii.y) * f, alpha(color, a * k));
+        }
+    }
+    for ring in 0..stops.len() as u32 - 1 {
+        for i in 0..SEG {
+            let j = (i + 1) % SEG;
+            let (a0, a1, b0, b1) = (ring * SEG + i, ring * SEG + j, (ring + 1) * SEG + i, (ring + 1) * SEG + j);
+            m.add_triangle(a0, b0, a1);
+            m.add_triangle(a1, b0, b1);
+        }
+    }
+    p.add(Shape::mesh(m));
+}
+
+/// The app's cat icon (assets/cat.png) as a texture, decoded once per context.
+fn cat_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("catz_logo_tex");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) { return t; }
+    let img = image::load_from_memory(include_bytes!("../assets/cat.png")).expect("embedded icon").to_rgba8();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let t = ctx.load_texture("catz_logo", ci, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }); // mipmaps: smooth at 30px from a 512px image
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    t
+}
+
+/// App logo (the cat), as in the header and hero. `spin`: a gentle bob while starting.
+pub fn logo_widget(ui: &mut egui::Ui, size: f32, spin: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let bob = if spin { (animate(ui, rect) * 5.0).sin() * size * 0.05 } else { 0.0 };
+    let tex = cat_texture(ui.ctx());
+    ui.painter().image(tex.id(), rect.translate(Vec2::new(0.0, bob)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    resp
+}
+
+/// Claude's avatar: gradient disc with a white chat bubble; its three dots bob in turn while `spin` (working).
+pub fn avatar(ui: &mut egui::Ui, size: f32, spin: bool) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let t = if spin { animate(ui, rect) } else { 0.0 };
+    let p = ui.painter();
+    p.circle_filled(rect.center() + Vec2::new(0.0, 3.0), size / 2.0 + 1.0, alpha(ACCENT, 0.18));
+    gradient_rrect(p, rect, size / 2.0, ACCENT, ACCENT2);
+    let c = rect.center() - Vec2::new(0.0, size * 0.03);
+    let body = Rect::from_center_size(c, Vec2::new(size * 0.58, size * 0.40));
+    p.rect_filled(body, CornerRadius::same((size * 0.14) as u8), Color32::WHITE);
+    let tail = [body.left_bottom() + Vec2::new(size * 0.10, -1.0), body.left_bottom() + Vec2::new(size * 0.24, -1.0), body.left_bottom() + Vec2::new(size * 0.06, size * 0.13)];
+    p.add(Shape::convex_polygon(tail.to_vec(), Color32::WHITE, Stroke::NONE));
+    for i in 0..3 {
+        let bob = if spin { ((t * 6.0 - i as f32 * 0.9).sin().max(0.0)) * size * 0.05 } else { 0.0 };
+        p.circle_filled(c + Vec2::new((i as f32 - 1.0) * size * 0.14, -bob), size * 0.045, ACCENT);
+    }
+    rect
+}
+
+/// Arc helper with round ends.
+pub fn arc(p: &Painter, c: Pos2, r: f32, from: f32, sweep: f32, stroke: Stroke) {
+    let n = ((sweep.abs() / TAU) * 64.0).max(3.0) as usize;
+    let pts: Vec<Pos2> = (0..=n).map(|i| { let a = from + sweep * i as f32 / n as f32; c + Vec2::new(a.cos(), a.sin()) * r }).collect();
+    p.circle_filled(pts[0], stroke.width / 2.0, stroke.color);
+    p.circle_filled(pts[n], stroke.width / 2.0, stroke.color);
+    p.add(Shape::line(pts, stroke));
+}
+
+/// Status orb on the left of each card.
+pub fn orb(ui: &mut egui::Ui, level: Level, live: bool) { orb_sized(ui, level, live, 26.0); }
+
+/// Status orb at any size (26 = the card size; the compact rows use ~18).
+pub fn orb_sized(ui: &mut egui::Ui, level: Level, live: bool, size: f32) {
+    let k = size / 26.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter().clone();
+    match (level, live) {
+        (Level::Busy, true) => {
+            let t = animate(ui, rect);
+            p.circle_stroke(c, 11.5 * k, Stroke::new(2.5 * k.max(0.8), alpha(BUSY, 0.2)));
+            arc(&p, c, 11.5 * k, t * TAU / 0.9, FRAC_PI_2 * 1.6, Stroke::new(2.5 * k.max(0.8), BUSY));
+        }
+        (Level::You, _) => {
+            p.circle_filled(c, 15.0 * k, alpha(YOU, 0.18));
+            gradient_rrect(&p, Rect::from_center_size(c, Vec2::splat(size)), 13.0 * k, Color32::from_rgb(0xff, 0xd7, 0x7a), YOU);
+            p.text(c, egui::Align2::CENTER_CENTER, "!", bold(13.0 * k), Color32::from_rgb(0x2a, 0x1d, 0x00));
+        }
+        (Level::Failed, _) => { // red ✕: stopped early (limit hit / error), drawn as two strokes
+            p.circle_filled(c, 12.5 * k, alpha(BAD, 0.16));
+            p.circle_stroke(c, 12.5 * k, Stroke::new(1.5, alpha(BAD, 0.55)));
+            let (d, st) = (4.6 * k, Stroke::new(2.4 * k.max(0.8), BAD));
+            p.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], st);
+            p.line_segment([c + Vec2::new(-d, d), c + Vec2::new(d, -d)], st);
+        }
+        (Level::Ready, _) => {
+            p.circle_filled(c, 12.5 * k, alpha(OK, 0.15));
+            p.circle_stroke(c, 12.5 * k, Stroke::new(1.5, alpha(OK, 0.45)));
+            p.text(c, egui::Align2::CENTER_CENTER, "✓", bold(12.5 * k), OK);
+        }
+        _ => {
+            p.circle_stroke(c, 12.0 * k, Stroke::new(2.0 * k.max(0.8), white(0.12)));
+            p.circle_filled(c, 3.0 * k, DONE);
+        }
+    }
+}
+
+/// Small rounded label with a tinted background (CSS .badge).
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) {
+    let (bg, fg) = if tint { (alpha(color, 0.15), color) } else { (white(0.06), DIM) };
+    egui::Frame::new().fill(bg).corner_radius(CornerRadius::same(99)).inner_margin(Margin::symmetric(9, 1))
+        .show(ui, |ui| { ui.label(egui::RichText::new(text).font(semibold(11.0)).color(fg)); });
+}
+
+/// Model pill in the chat header (CSS .model-pill).
+pub fn model_pill(ui: &mut egui::Ui, text: &str) -> Response {
+    egui::Frame::new().fill(alpha(ACCENT, 0.12)).stroke(Stroke::new(1.0, alpha(ACCENT, 0.35))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(9, 1))
+        .show(ui, |ui| { ui.label(egui::RichText::new(text).font(semibold(11.5)).color(ACCENT2)); }).response
+}
+
+/// Little bordered chip for metadata (CSS .card .meta span). `accent` = the model chip.
+pub fn meta_chip(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui), accent: bool) {
+    let (fill, stroke) = if accent { (alpha(ACCENT, 0.08), alpha(ACCENT, 0.3)) } else { (white(0.04), LINE) };
+    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(CornerRadius::same(7)).inner_margin(Margin::symmetric(7, 0))
+        .show(ui, |ui| { ui.spacing_mut().item_spacing.x = 4.0; ui.horizontal(add); });
+}
+
+pub fn meta_text(ui: &mut egui::Ui, text: &str, color: Color32) { ui.label(egui::RichText::new(text).size(11.5).color(color)); }
+
+/// Tiny context-usage bar (CSS .ctxbar).
+pub fn ctx_bar(ui: &mut egui::Ui, pct: f64) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 4.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, white(0.1));
+    let w = rect.width() * (pct / 100.0).clamp(0.0, 1.0) as f32;
+    if w > 0.0 { p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), 2.0, bar_color(pct)); }
+}
+
+/// Board step checkbox (32px target): empty box = to do, blue ring + dot = in progress, green box + tick = done.
+pub fn step_check(ui: &mut egui::Ui, status: crate::board::Status) -> Response {
+    use crate::board::Status;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let p = ui.painter();
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+    let hov = resp.hovered();
+    match status {
+        Status::Done => {
+            p.rect_filled(b, 5.0, if hov { OK.gamma_multiply(0.8) } else { OK });
+            let c = b.center();
+            p.line(vec![c + Vec2::new(-4.5, 0.5), c + Vec2::new(-1.2, 3.8), c + Vec2::new(4.8, -3.6)], Stroke::new(2.2, Color32::from_rgb(0x0b, 0x0d, 0x12)));
+        }
+        Status::Working => {
+            p.rect_stroke(b, 5.0, Stroke::new(1.8, BUSY), egui::StrokeKind::Inside);
+            p.circle_filled(b.center(), 3.5, BUSY);
+        }
+        Status::Todo => { p.rect_stroke(b, 5.0, Stroke::new(1.5, if hov { TEXT } else { DIM }), egui::StrokeKind::Inside); }
+    }
+    resp
+}
+
+/// Thin progress bar filling the available width (board done/total).
+pub fn progress_bar(ui: &mut egui::Ui, frac: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, white(0.08));
+    let w = rect.width() * frac.clamp(0.0, 1.0);
+    if w > 0.0 { p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), 3.0, color); }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Btn { Normal, Primary, Ghost, Danger }
+
+/// Button (gradient primary, soft bordered normal, borderless ghost).
+pub fn button(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool) -> Response {
+    button_pad(ui, text, kind, small, if small { Vec2::new(10.0, 5.0) } else { Vec2::new(14.0, 8.0) })
+}
+
+/// Tiny inline button (e.g. ↻ inside a header meter), the old compact size.
+pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> Response { button_pad(ui, text, Btn::Normal, true, Vec2::new(7.0, 1.0)) }
+
+fn button_pad(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool, pad: Vec2) -> Response {
+    let font = if kind == Btn::Primary { semibold(if small { 12.5 } else { 14.0 }) } else { FontId::proportional(if small { 12.5 } else { 14.0 }) };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, TEXT);
+    let size = galley.size() + pad * 2.0;
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let rect = if hovered && !pressed { rect.translate(Vec2::new(0.0, -1.0)) } else { rect };
+    let r = if small { 8.0 } else { 10.0 };
+    let p = ui.painter();
+    let fg = match kind {
+        Btn::Primary => {
+            p.rect_filled(rect.translate(Vec2::new(0.0, 4.0)).shrink(3.0), r, alpha(ACCENT, if hovered { 0.35 } else { 0.22 }));
+            gradient_rrect(p, rect, r, ACCENT, ACCENT2);
+            p.line_segment([rect.left_top() + Vec2::new(r, 1.0), rect.right_top() + Vec2::new(-r, 1.0)], Stroke::new(1.0, white(0.25)));
+            Color32::from_rgb(0x1d, 0x0f, 0x08)
+        }
+        Btn::Ghost => {
+            if hovered { p.rect(rect, r, white(0.05), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); }
+            if hovered { TEXT } else { DIM }
+        }
+        Btn::Normal | Btn::Danger => {
+            let border = if hovered { alpha(if kind == Btn::Danger { BAD } else { ACCENT }, 0.65) } else { LINE2 };
+            p.rect(rect, r, white(if hovered { 0.06 } else { 0.04 }), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            TEXT
+        }
+    };
+    if hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    p.galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, fg);
+    resp
+}
+
+/// Pill-shaped toggle chip (CSS .chip). `count` shows in a small inner pill.
+pub fn chip(ui: &mut egui::Ui, text: &str, on: bool, count: Option<usize>) -> Response {
+    let font = if on { semibold(13.0) } else { FontId::proportional(13.0) };
+    let fg = if on { Color32::from_rgb(0x1d, 0x0f, 0x08) } else { DIM };
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let cg = count.filter(|n| *n > 0).map(|n| ui.painter().layout_no_wrap(n.to_string(), FontId::proportional(11.5), if on { fg } else { TEXT }));
+    let cw = cg.as_ref().map_or(0.0, |c| c.size().x + 12.0 + 6.0);
+    let size = Vec2::new(g.size().x + 26.0 + cw, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    if on { gradient_rrect(p, rect, 15.0, ACCENT, ACCENT2); }
+    else { p.rect(rect, 15.0, white(if resp.hovered() { 0.07 } else { 0.03 }), Stroke::new(1.0, if resp.hovered() { white(0.2) } else { LINE2 }), egui::StrokeKind::Inside); }
+    let fg = if !on && resp.hovered() { TEXT } else { fg };
+    let gy = rect.center().y - g.size().y / 2.0;
+    p.galley_with_override_text_color(Pos2::new(rect.left() + 13.0, gy), g.clone(), fg);
+    if let Some(c) = cg {
+        let x = rect.left() + 13.0 + g.size().x + 6.0;
+        let pr = Rect::from_min_size(Pos2::new(x, rect.center().y - 9.0), Vec2::new(c.size().x + 12.0, 18.0));
+        p.rect_filled(pr, 9.0, if on { Color32::from_rgba_unmultiplied(0, 0, 0, 46) } else { white(0.08) });
+        p.galley(pr.center() - c.size() / 2.0, c, TEXT);
+    }
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+/// One item of a segmented control (CSS .seg button). `count` = (n, color, dark text?).
+pub fn seg_item(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, Color32, bool)>) -> Response {
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), TEXT);
+    let cg = count.filter(|c| c.0 > 0).map(|(n, col, dark)| (ui.painter().layout_no_wrap(n.to_string(), bold(11.0), if dark { Color32::from_rgb(0x2a, 0x1d, 0x00) } else { col }), col, dark));
+    let cw = cg.as_ref().map_or(0.0, |c| c.0.size().x.max(7.0) + 10.0 + 5.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 24.0 + cw, 30.0), Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), 8.0, Color32::from_rgba_unmultiplied(0, 0, 0, 70));
+        p.rect(rect, 8.0, PANEL3, Stroke::NONE, egui::StrokeKind::Inside);
+        p.line_segment([rect.left_top() + Vec2::new(8.0, 0.5), rect.right_top() + Vec2::new(-8.0, 0.5)], Stroke::new(1.0, white(0.07)));
+    }
+    let fg = if on || resp.hovered() { TEXT } else { DIM };
+    if !on && resp.hovered() { p.rect_filled(rect, 8.0, white(0.04)); }
+    p.galley_with_override_text_color(Pos2::new(rect.left() + 12.0, rect.center().y - g.size().y / 2.0), g.clone(), fg);
+    if let Some((c, col, dark)) = cg {
+        let pr = Rect::from_min_size(Pos2::new(rect.left() + 12.0 + g.size().x + 5.0, rect.center().y - 8.0), Vec2::new(c.size().x.max(7.0) + 10.0, 16.0));
+        p.rect_filled(pr, 8.0, if dark { col } else { alpha(col, 0.22) });
+        p.galley(pr.center() - c.size() / 2.0, c, TEXT);
+    }
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+/// Usage ring (CSS .ring): track + rounded arc in the bar colour, with a faint glow.
+pub fn ring(ui: &mut egui::Ui, pct: f64, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let c = rect.center();
+    let r = size * 0.38;
+    let p = ui.painter();
+    p.circle_stroke(c, r, Stroke::new(4.5, white(0.08)));
+    let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
+    if frac > 0.0 {
+        let col = bar_color(pct);
+        arc(p, c, r, -FRAC_PI_2, TAU * frac, Stroke::new(7.0, alpha(col, 0.12)));
+        arc(p, c, r, -FRAC_PI_2, TAU * frac, Stroke::new(4.5, col));
+    }
+}
+
+/// Section label in small caps with letter spacing (CSS .sect / project headings).
+pub fn caps(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&text.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(11.5), color, extra_letter_spacing: 1.1, ..Default::default() });
+    ui.add(egui::Label::new(job).selectable(false))
+}
+
+/// Horizontal line fading out to the right (CSS .project-head .grow).
+pub fn fade_line(ui: &mut egui::Ui) {
+    let w = ui.available_width().max(0.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    let mut m = Mesh::default();
+    m.colored_vertex(rect.left_top(), LINE2); m.colored_vertex(rect.right_top(), Color32::TRANSPARENT);
+    m.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT); m.colored_vertex(rect.left_bottom(), LINE2);
+    m.add_triangle(0, 1, 2); m.add_triangle(0, 2, 3);
+    ui.painter().add(Shape::mesh(m));
+}
+
+/// Moving highlight along the top edge of a busy card (CSS .card.busy::before).
+pub fn sweep(ui: &egui::Ui, rect: Rect) {
+    let t = animate(ui, rect);
+    let w = rect.width();
+    let ph = (t / 1.8).fract();
+    let ph = if ph < 0.5 { 2.0 * ph * ph } else { 1.0 - (-2.0 * ph + 2.0).powi(2) / 2.0 }; // ease-in-out
+    let x0 = rect.left() + (ph * 2.0 - 0.5) * w * 0.75;
+    let seg = Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(w * 0.5, 2.0));
+    let p = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(10.0, 0.0)));
+    let mut m = Mesh::default();
+    let cols = [Color32::TRANSPARENT, BUSY, Color32::from_rgb(0xa5, 0xd3, 0xff), BUSY, Color32::TRANSPARENT];
+    for (i, c) in cols.iter().enumerate() {
+        let x = seg.left() + seg.width() * i as f32 / 4.0;
+        m.colored_vertex(Pos2::new(x, seg.top()), *c); m.colored_vertex(Pos2::new(x, seg.bottom()), *c);
+    }
+    for i in 0..4u32 { let a = i * 2; m.add_triangle(a, a + 1, a + 2); m.add_triangle(a + 1, a + 3, a + 2); }
+    p.add(Shape::mesh(m));
+}
+
+/// Three bouncing dots (CSS .dots).
+pub fn dots(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 12.0), Sense::hover());
+    let t = animate(ui, rect);
+    for i in 0..3 {
+        let ph = ((t - i as f32 * 0.15) / 1.2).rem_euclid(1.0);
+        let up = if ph < 0.3 { (ph / 0.3 * std::f32::consts::PI).sin() * 4.0 } else { 0.0 };
+        ui.painter().circle_filled(Pos2::new(rect.left() + 4.0 + i as f32 * 7.0, rect.center().y + 2.0 - up), 2.0, DIM);
+    }
+}
+
+
+/// Fixed-height tinted pill drawn directly (a Frame-based badge stretches to the row height inside tall rows).
+pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) -> Response {
+    let (bg, fg) = if tint { (alpha(color, 0.16), color) } else { (white(0.07), DIM) };
+    let g = ui.painter().layout_no_wrap(text.to_string(), semibold(11.5), fg);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 18.0, 20.0), Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, bg);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, fg);
+    resp
+}
+
+
+// ---------- the fun layer: living background, activity timeline, stat HUD ----------
+
+pub const CYAN: Color32 = Color32::from_rgb(0x3d, 0xd6, 0xd0);
+pub const PINK: Color32 = Color32::from_rgb(0xff, 0x7a, 0xb8);
+
+/// A session's mood colours: (main, second). Blue/purple working, amber needs you, green done, grey closed.
+pub fn mood(level: Level) -> (Color32, Color32) {
+    match level { Level::Busy => (BUSY, MAYBE), Level::You => (YOU, ACCENT), Level::Ready => (OK, CYAN), Level::Failed => (BAD, ACCENT), Level::Done => (Color32::from_rgb(0x6b, 0x76, 0x9a), ACCENT) }
+}
+
+fn hash01(i: u32, salt: u32) -> f32 {
+    let mut x = i.wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 15; x = x.wrapping_mul(0x2C1B_3C6D); x ^= x >> 12; x = x.wrapping_mul(0x297A_2D39); x ^= x >> 15;
+    (x & 0xFFFF) as f32 / 65535.0
+}
+
+/// Drifting colour glows, a star field and (while working) rising sparks behind a chat, tinted by its state.
+/// Moves only when `live` (working / needs you) and the window has focus; otherwise it's a still picture.
+pub fn living_bg(ui: &egui::Ui, rect: Rect, level: Level, live: bool) {
+    let (a, b) = mood(level);
+    let moving = live && ui.input(|i| i.focused);
+    let t = if moving { animate(ui, rect) } else if live { ui.input(|i| i.time) as f32 } else { 0.0 };
+    let k = match level { Level::Done => 0.55, Level::Ready => 0.85, _ => 1.0 };
+    let p = ui.painter().with_clip_rect(rect);
+    let (w, h) = (rect.width(), rect.height());
+    // Wash of colour from the top.
+    let mut m = Mesh::default();
+    let band = Rect::from_min_size(rect.min, Vec2::new(w, h * 0.55));
+    m.colored_vertex(band.left_top(), alpha(a, 0.10 * k)); m.colored_vertex(band.right_top(), alpha(b, 0.08 * k));
+    m.colored_vertex(band.right_bottom(), Color32::TRANSPARENT); m.colored_vertex(band.left_bottom(), Color32::TRANSPARENT);
+    m.add_triangle(0, 1, 2); m.add_triangle(0, 2, 3);
+    p.add(Shape::mesh(m));
+    // Three big slow orbs.
+    let at = |fx: f32, fy: f32| Pos2::new(rect.left() + w * fx, rect.top() + h * fy);
+    radial_glow(&p, at(0.22 + 0.10 * (t * 0.11).sin(), 0.18 + 0.07 * (t * 0.09).cos()), Vec2::new(w * 0.42, h * 0.38), a, 0.16 * k);
+    radial_glow(&p, at(0.82 + 0.08 * (t * 0.08).cos(), 0.62 + 0.09 * (t * 0.10).sin()), Vec2::new(w * 0.38, h * 0.42), b, 0.12 * k);
+    radial_glow(&p, at(0.45 + 0.12 * (t * 0.06).sin(), 1.02), Vec2::new(w * 0.5, h * 0.3), a.lerp_to_gamma(b, 0.5), 0.09 * k);
+    // Star field (twinkles while live).
+    let n = ((w * h) / 9000.0).clamp(30.0, 160.0) as u32;
+    for i in 0..n {
+        let (x, y) = (hash01(i, 1), hash01(i, 2));
+        let tw = if live { 0.5 + 0.5 * (t * (0.6 + hash01(i, 3) * 1.6) + hash01(i, 4) * TAU).sin() } else { 0.6 };
+        let r = 0.6 + hash01(i, 5) * 1.0;
+        let c = if i % 5 == 0 { a } else if i % 7 == 0 { b } else { Color32::WHITE };
+        p.circle_filled(at(x, y), r, alpha(c, (0.05 + 0.20 * tw) * k));
+    }
+    // Rising sparks while working / waiting.
+    if live {
+        for i in 0..28u32 {
+            let speed = 0.025 + hash01(i, 6) * 0.05;
+            let ph = (t * speed + hash01(i, 7)).fract();
+            let x = hash01(i, 8) + 0.03 * (t * 0.7 + i as f32).sin();
+            let c = if i % 2 == 0 { a } else { b };
+            let fade = (ph * 6.0).min(1.0) * ((1.0 - ph) * 3.0).min(1.0);
+            let pos = at(x, 1.0 - ph);
+            let r = 1.2 + hash01(i, 9) * 1.6;
+            p.circle_filled(pos, r * 3.2, alpha(c, 0.07 * fade));
+            p.circle_filled(pos, r, alpha(c, 0.55 * fade));
+        }
+    }
+}
+
+/// Colour and verb for a tool on the timeline.
+pub fn tool_style(text: &str) -> (Color32, String) {
+    let name = text.split(':').next().unwrap_or("").trim();
+    let short = name.rsplit("__").next().unwrap_or(name);
+    match crate::transcript::tool_cat(text) {
+        ToolCat::Command => (OK, "Ran".into()),
+        ToolCat::Read => (BUSY, "Read".into()),
+        ToolCat::Edit => (ACCENT2, if name == "Write" { "Wrote" } else { "Edited" }.into()),
+        ToolCat::Search => (CYAN, if name == "Glob" { "Listed" } else { "Searched" }.into()),
+        ToolCat::Web => (MAYBE, if name == "WebSearch" { "Searched web" } else { "Fetched" }.into()),
+        ToolCat::Agent => (PINK, "Sent agent".into()),
+        ToolCat::Other => (YOU, short.replace('_', " ")),
+    }
+}
+
+/// Small line-art icon for a tool family (emoji render flat grey here, so these are painted).
+pub fn tool_icon(p: &Painter, c: Pos2, text: &str, col: Color32) {
+    let v = |x: f32, y: f32| c + Vec2::new(x, y);
+    let s = Stroke::new(1.5, col);
+    match crate::transcript::tool_cat(text) {
+        ToolCat::Command => {
+            p.line_segment([v(-4.0, -3.0), v(-0.8, 0.0)], s); p.line_segment([v(-0.8, 0.0), v(-4.0, 3.0)], s);
+            p.line_segment([v(1.0, 3.2), v(4.6, 3.2)], s);
+        }
+        ToolCat::Read => {
+            p.rect_stroke(Rect::from_center_size(c, Vec2::new(7.5, 9.5)), 1.5, s, egui::StrokeKind::Middle);
+            for y in [-1.8, 0.4, 2.6] { p.line_segment([v(-1.9, y), v(1.9, y)], Stroke::new(1.0, col)); }
+        }
+        ToolCat::Edit => {
+            p.line_segment([v(-2.6, 2.6), v(3.4, -3.4)], Stroke::new(2.6, col));
+            p.add(Shape::convex_polygon(vec![v(-2.0, 4.6), v(-4.6, 4.6), v(-4.6, 2.0)], col, Stroke::NONE));
+        }
+        ToolCat::Search => {
+            p.circle_stroke(v(-1.0, -1.0), 3.3, s);
+            p.line_segment([v(1.5, 1.5), v(4.4, 4.4)], Stroke::new(2.0, col));
+        }
+        ToolCat::Web => {
+            p.circle_stroke(c, 4.6, s);
+            p.add(Shape::ellipse_stroke(c, Vec2::new(1.9, 4.6), Stroke::new(1.1, col)));
+            p.line_segment([v(-4.6, 0.0), v(4.6, 0.0)], Stroke::new(1.1, col));
+        }
+        ToolCat::Agent => {
+            p.rect_stroke(Rect::from_center_size(v(0.0, 1.2), Vec2::new(9.0, 6.5)), 2.0, s, egui::StrokeKind::Middle);
+            p.circle_filled(v(-1.9, 1.2), 1.0, col); p.circle_filled(v(1.9, 1.2), 1.0, col);
+            p.line_segment([v(0.0, -2.0), v(0.0, -4.0)], Stroke::new(1.2, col)); p.circle_filled(v(0.0, -4.4), 1.0, col);
+        }
+        ToolCat::Other => {
+            for (dx, dy, l) in [(1.0, 0.0, 4.6), (0.0, 1.0, 4.6), (0.7, 0.7, 2.4), (0.7, -0.7, 2.4)] {
+                p.line_segment([v(-dx * l, -dy * l), v(dx * l, dy * l)], Stroke::new(1.4, col));
+            }
+        }
+    }
+}
+
+/// One step on the activity timeline: a coloured node on the rail, a coloured verb, the detail, and a status mark.
+/// Returns the node centre so the caller can connect the rail.
+pub fn timeline_step(ui: &mut egui::Ui, text: &str, done: bool, working: bool, maxw: f32) -> Pos2 {
+    let (col, verb) = tool_style(text);
+    let running = !done && working;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(maxw, 26.0), Sense::hover());
+    let p = ui.painter().clone();
+    if resp.hovered() { p.rect_filled(Rect::from_min_max(Pos2::new(rect.left() + 30.0, rect.top()), rect.max), 7.0, white(0.03)); }
+    let c = Pos2::new(rect.left() + 14.0, rect.center().y);
+    let dim = !done && !working; // interrupted / never finished
+    let nc = if dim { alpha(col, 0.45) } else { col };
+    if running {
+        let t = animate(ui, rect);
+        let pulse = (t * 3.0).sin() * 0.5 + 0.5;
+        p.circle_filled(c, 13.0 + 3.0 * pulse, alpha(col, 0.10 * (1.0 - pulse) + 0.05));
+        arc(&p, c, 12.0, t * TAU / 0.9, FRAC_PI_2 * 1.4, Stroke::new(2.0, col));
+    }
+    p.circle_filled(c, 10.0, BG);
+    p.circle_filled(c, 10.0, alpha(nc, if running { 0.32 } else { 0.20 }));
+    p.circle_stroke(c, 10.0, Stroke::new(1.2, alpha(nc, 0.8)));
+    tool_icon(&p, c, text, if dim { alpha(TEXT, 0.5) } else { col.lerp_to_gamma(Color32::WHITE, 0.45) });
+    // Verb, then the detail in monospace, cut to fit.
+    let x0 = rect.left() + 37.0;
+    let vg = p.layout_no_wrap(verb, semibold(12.0), nc);
+    let vw = vg.size().x;
+    p.galley(Pos2::new(x0, rect.center().y - vg.size().y / 2.0), vg, nc);
+    let detail = text.split_once(": ").map_or("", |x| x.1).replace('\n', " ");
+    let room = (rect.right() - 24.0 - (x0 + vw + 8.0)).max(20.0);
+    let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat { font_id: FontId::monospace(11.5), color: if running { TEXT } else { DIM }, ..Default::default() });
+    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let dg = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(Pos2::new(x0 + vw + 8.0, rect.center().y - dg.size().y / 2.0), dg, DIM);
+    let r = Pos2::new(rect.right() - 12.0, rect.center().y);
+    if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", FontId::proportional(12.0), OK); }
+    else if running { p.circle_filled(r, 3.0, col); }
+    else { p.text(r, egui::Align2::CENTER_CENTER, "·", FontId::proportional(12.0), DIM2); }
+    resp.on_hover_text(text);
+    c
+}
+
+/// The rail joining timeline nodes, as a gradient line from one node's colour to the next.
+pub fn rail_segment(a: Pos2, ca: Color32, b: Pos2, cb: Color32, gap: f32) -> Shape {
+    let (y0, y1) = (a.y + gap, b.y - gap);
+    if y1 <= y0 { return Shape::Noop; }
+    let x = a.x;
+    let mut m = Mesh::default();
+    let (c0, c1) = (alpha(ca, 0.55), alpha(cb, 0.55));
+    m.colored_vertex(Pos2::new(x - 1.0, y0), c0); m.colored_vertex(Pos2::new(x + 1.0, y0), c0);
+    m.colored_vertex(Pos2::new(x + 1.0, y1), c1); m.colored_vertex(Pos2::new(x - 1.0, y1), c1);
+    m.add_triangle(0, 1, 2); m.add_triangle(0, 2, 3);
+    Shape::mesh(m)
+}
+
+/// A HUD stat tile: coloured label, big value, small note, tinted glassy background with an accent edge.
+pub fn stat_tile(ui: &mut egui::Ui, w: f32, label: &str, value: &str, note: &str, col: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::hover());
+    let p = ui.painter().clone();
+    gradient_rrect(&p, rect, 11.0, alpha(col, 0.17), alpha(col, 0.03));
+    p.rect_stroke(rect, 11.0, Stroke::new(1.0, alpha(col, 0.28)), egui::StrokeKind::Inside);
+    let pc = p.with_clip_rect(rect.shrink(1.0));
+    radial_glow(&pc, rect.right_top(), Vec2::new(w * 0.5, 40.0), col, 0.18);
+    pc.rect_filled(Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 12.0), Vec2::new(3.0, rect.height() - 24.0)), 2.0, col);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&label.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.0), color: col, extra_letter_spacing: 0.9, ..Default::default() });
+    let lg = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(rect.left_top() + Vec2::new(11.0, 7.0), lg, col);
+    let vg = p.layout_no_wrap(value.to_string(), bold(20.0), TEXT);
+    let vw = vg.size().x;
+    p.galley(rect.left_top() + Vec2::new(11.0, 21.0), vg, TEXT);
+    if !note.is_empty() {
+        let mut job = egui::text::LayoutJob::single_section(note.to_string(), egui::TextFormat { font_id: FontId::proportional(10.5), color: DIM, ..Default::default() });
+        job.wrap = egui::text::TextWrapping { max_width: (rect.right() - 8.0 - (rect.left() + 17.0 + vw)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+        let ng = ui.fonts_mut(|f| f.layout_job(job));
+        p.galley(Pos2::new(rect.left() + 17.0 + vw, rect.top() + 36.0 - ng.size().y / 2.0), ng, DIM);
+    }
+    resp
+}
+
+/// Stacked bar showing the mix of what Claude did (commands / reads / edits / ...), in the timeline colours.
+pub fn mix_bar(ui: &mut egui::Ui, parts: &[(f32, Color32, &str)]) {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
+    let total: f32 = parts.iter().map(|p| p.0).sum();
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, white(0.05));
+    if total <= 0.0 { return; }
+    let mut x = rect.left();
+    for (v, c, _) in parts {
+        if *v <= 0.0 { continue; }
+        let seg = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + rect.width() * v / total, rect.bottom()));
+        p.rect_filled(seg.shrink2(Vec2::new(0.75, 0.0)), 3.0, *c);
+        x = seg.right();
+    }
+    let tip: Vec<String> = parts.iter().filter(|p| p.0 > 0.0).map(|p| format!("{} {}", p.0 as usize, p.2)).collect();
+    resp.on_hover_text(format!("What Claude did: {}", tip.join(" · ")));
+}
+
+/// Little satellites orbiting a working avatar.
+pub fn orbiters(ui: &egui::Ui, c: Pos2, r: f32, cols: [Color32; 3]) {
+    let t = animate(ui, Rect::from_center_size(c, Vec2::splat(r * 2.0)));
+    for (i, col) in cols.iter().enumerate() {
+        let a = t * (1.6 + i as f32 * 0.5) + i as f32 * TAU / 3.0;
+        let q = c + Vec2::new(a.cos() * r, a.sin() * r * 0.85);
+        ui.painter().circle_filled(q, 5.0, alpha(*col, 0.18));
+        ui.painter().circle_filled(q, 2.4, *col);
+    }
+}

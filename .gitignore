@@ -1,0 +1,7 @@
+target/
+bin/
+*.tmp
+.claude/*
+!.claude/rules/
+!.claude/skills/
+*.bak-*

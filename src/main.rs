@@ -1,0 +1,519 @@
+// Catz Code: a native control panel for all your Claude Code sessions.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod attach;
+mod autostart;
+mod backend;
+mod board;
+mod chat;
+mod look;
+mod phone;
+mod popup;
+mod transcript;
+mod ui;
+mod update;
+mod usage;
+mod util;
+
+use backend::{Backend, Level};
+use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+// Pre-rename names on purpose: a Catz Code exe and an older Claude Dashboard exe must still see each other as one app.
+const INSTANCE_MUTEX: &str = "Local\\ClaudeDashboardNative.Instance";
+const SHOW_EVENT: &str = "Local\\ClaudeDashboardNative.Show";
+const QUIT_EVENT: &str = "Local\\ClaudeDashboardNative.Quit";
+
+const RESTART_LABEL: &str = "Restart (stops dashboard chats)";
+/// Tray "Restart" was clicked: relaunch once this process has shut down.
+static RESTART: AtomicBool = AtomicBool::new(false);
+/// A release build newer than this exe is waiting (checked off the UI thread every few seconds).
+static UPDATE_READY: AtomicBool = AtomicBool::new(false);
+/// The single-instance mutex, so a launch-time update can hand it to the new copy.
+static INSTANCE: AtomicUsize = AtomicUsize::new(0);
+
+fn release_instance() {
+    let h = INSTANCE.swap(0, Ordering::SeqCst);
+    if h != 0 { unsafe { windows_sys::Win32::Foundation::CloseHandle(h as _); } }
+}
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+/// Lets a UI-thread-only value into the menu event handler, which must be Send + Sync.
+/// Sound because muda on Windows calls that handler synchronously from the tray menu's
+/// window procedure, i.e. on the same thread that created the menu items.
+struct UiThread<T>(T);
+unsafe impl<T> Send for UiThread<T> {}
+unsafe impl<T> Sync for UiThread<T> {}
+impl<T> UiThread<T> { fn get(&self) -> &T { &self.0 } } // a method call captures the wrapper, not the field
+
+/// Only one copy runs. A second launch just asks the first to show its window, then exits.
+fn single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    unsafe {
+        let m = CreateMutexW(std::ptr::null(), 0, wide(INSTANCE_MUTEX).as_ptr());
+        if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            // `--quit` asks the running copy to quit (same as the tray's Quit); anything else shows it.
+            let which = if std::env::args().any(|a| a == "--quit") { QUIT_EVENT } else { SHOW_EVENT };
+            let e = OpenEventW(EVENT_MODIFY_STATE, 0, wide(which).as_ptr());
+            if !e.is_null() { SetEvent(e); }
+            return false;
+        }
+        // Kept for the life of the process (only a launch-time update releases it early).
+        INSTANCE.store(m as usize, Ordering::SeqCst);
+    }
+    true
+}
+
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+/// The app icon (assets/cat.png, drawn by scripts/make_icon.py) at `size` px; optional status badge bottom-right.
+fn cat_icon(size: u32, badge: Option<[u8; 3]>) -> (Vec<u8>, u32, u32) {
+    let src = image::load_from_memory(include_bytes!("../assets/cat.png")).expect("embedded icon").to_rgba8();
+    let mut rgba = image::imageops::resize(&src, size, size, image::imageops::FilterType::Lanczos3).into_raw();
+    if let Some(b) = badge {
+        for y in 0..size {
+            for x in 0..size {
+                let (bx, by) = (x as f32 - size as f32 * 0.78, y as f32 - size as f32 * 0.78);
+                let bd = (bx * bx + by * by).sqrt();
+                if bd <= size as f32 * 0.22 {
+                    let i = ((y * size + x) * 4) as usize;
+                    let col = if bd > size as f32 * 0.17 { [0x0b, 0x0d, 0x12] } else { b };
+                    rgba[i..i + 4].copy_from_slice(&[col[0], col[1], col[2], 255]);
+                }
+            }
+        }
+    }
+    (rgba, size, size)
+}
+
+fn tray_icon_img(badge: Option<[u8; 3]>) -> tray_icon::Icon {
+    let (rgba, w, h) = cat_icon(32, badge);
+    tray_icon::Icon::from_rgba(rgba, w, h).expect("icon")
+}
+
+/// winit only sets ICON_SMALL (title bar); the taskbar button uses ICON_BIG, so set it too.
+fn set_taskbar_icon(hwnd: isize) {
+    #[cfg(windows)] unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIcon, SendMessageW, ICON_BIG, WM_SETICON};
+        if hwnd == 0 { return; }
+        let (mut px, w, h) = cat_icon(64, None);
+        for p in px.chunks_exact_mut(4) { p.swap(0, 2); } // RGBA -> BGRA
+        let and_mask = vec![0u8; (w * h / 8) as usize];
+        let icon = CreateIcon(std::ptr::null_mut(), w as i32, h as i32, 1, 32, and_mask.as_ptr(), px.as_ptr());
+        if !icon.is_null() { SendMessageW(hwnd as _, WM_SETICON, ICON_BIG as usize, icon as isize); }
+    }
+}
+
+fn setup_style(ctx: &egui::Context) {
+    // Segoe UI for text, Cascadia for code; egui's bundled fonts stay as fallbacks (emoji, symbols).
+    let mut fonts = egui::FontDefinitions::default();
+    let load = |f: &str| std::fs::read(format!("C:\\Windows\\Fonts\\{f}")).ok();
+    if let Some(d) = load("segoeui.ttf") {
+        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(d)));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".into());
+    }
+    if let Some(d) = load("seguisym.ttf") {
+        fonts.font_data.insert("segoe-sym".into(), Arc::new(egui::FontData::from_owned(d)));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().push("segoe-sym".into());
+    }
+    // Named weights (egui's .strong() only changes colour): "semibold" for names/titles, "bold" for big numbers.
+    for (fam, file) in [("semibold", "seguisb.ttf"), ("bold", "segoeuib.ttf")] {
+        let mut list: Vec<String> = vec![];
+        if let Some(d) = load(file) { fonts.font_data.insert(fam.into(), Arc::new(egui::FontData::from_owned(d))); list.push(fam.into()); }
+        list.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+        fonts.families.insert(egui::FontFamily::Name(fam.into()), list);
+    }
+    if let Some(d) = load("CascadiaMono.ttf").or_else(|| load("consola.ttf")) {
+        fonts.font_data.insert("mono".into(), Arc::new(egui::FontData::from_owned(d)));
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "mono".into());
+    }
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = ui::PANEL;
+    v.window_fill = ui::PANEL2;
+    v.extreme_bg_color = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64); // inputs: rgba(0,0,0,.25) like the web
+    v.faint_bg_color = ui::PANEL2;
+    v.code_bg_color = ui::PANEL3;
+    v.hyperlink_color = ui::BUSY;
+    v.selection.bg_fill = ui::ACCENT.gamma_multiply(0.45);
+    v.selection.stroke = egui::Stroke::new(1.0, ui::ACCENT);
+    v.override_text_color = Some(ui::TEXT);
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.window_stroke = egui::Stroke::new(1.0, ui::LINE);
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = egui::CornerRadius::same(7);
+    }
+    v.widgets.inactive.weak_bg_fill = ui::PANEL3;
+    v.widgets.inactive.bg_fill = ui::PANEL3;
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x2b, 0x31, 0x42);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, ui::LINE);
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.5));
+        s.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
+    });
+}
+
+struct App {
+    ui: ui::Ui,
+    b: Arc<Backend>,
+    quit: Arc<AtomicBool>,
+    tray: Option<TrayIcon>, // None in --shot mode
+    tray_state: (usize, usize),
+    #[allow(dead_code)] hwnd: isize, // kept for future Win32 calls on the main window
+    shown: bool,
+    start_hidden: bool,
+    just_hid: bool,
+    shot: Option<Shot>,
+    popups: popup::Popups,
+    /// Tray "Phone server" checkbox, kept in step when the sidebar's Phone menu flips it. None in --shot mode.
+    phone_check: Option<Arc<UiThread<CheckMenuItem>>>,
+    /// Tray "Restart" item; its label says when a new build is waiting.
+    restart_item: Option<Arc<UiThread<MenuItem>>>,
+    update_shown: bool,
+}
+
+/// `--shot <file.png> [--view overview|new|first] [--demo [perm|ask]]`: a read-only second copy (no tray, no single-instance check,
+/// no token spending) that renders the real UI, saves one screenshot and exits. For checking the look without
+/// touching the running app or sending any input.
+/// `resize`: `--resize WxH` resizes the window ~1 s after launch (like maximizing), to check the layout follows.
+struct Shot { path: String, view: String, started: std::time::Instant, asked: bool, done: Arc<AtomicBool>, resize: Option<[f32; 2]> }
+
+impl Shot {
+    fn tick(&mut self, ctx: &egui::Context, b: &Arc<Backend>, ui: &mut ui::Ui) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        if self.done.load(Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
+        let snap = b.snapshot.read().unwrap().clone();
+        let t = self.started.elapsed().as_secs_f32();
+        if t > 1.0 { if let Some([w, h]) = self.resize.take() { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h))); } }
+        if !snap.ready && t < 20.0 { return; }
+        if ui.sel == ui::Sel::None && self.view != "overview" && t > 0.5 {
+            match self.view.as_str() {
+                "new" => { let p = snap.projects.first().map(|p| p.path.clone()).unwrap_or_default(); ui.select(ui::Sel::New(p)); }
+                "board" => ui.select(ui::Sel::Board(String::new())), // the dev board, all projects
+                v => {
+                    // "first" = the busiest/most recent live session; anything else is a session id.
+                    let id = if v == "first" { snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone()) } else { Some(v.to_string()) };
+                    if let Some(id) = id { ui.select(ui::Sel::Session(id)); }
+                }
+            }
+            self.started = std::time::Instant::now() - std::time::Duration::from_secs(2); // give the feed a moment
+            if ui.demo.is_some() { // toasts only live in memory and expire after 4-7 s; the shot is taken ~2.5 s from now
+                b.toast("Session id copied", false);
+                b.toast("That session is still open in another window. Reply there or use the claude.ai link.", true);
+            }
+            return; // `t` above predates the reset: don't take the shot in this same frame
+        }
+        if t > 4.5 && !self.asked {
+            self.asked = true;
+            let (path, done, ctx2) = (self.path.clone(), self.done.clone(), ctx.clone());
+            ctx.request_screenshot(move |img| {
+                if let Err(e) = util::write_png(&path, img.width() as u32, img.height() as u32, &img.pixels) { eprintln!("shot: {e}"); }
+                done.store(true, Ordering::SeqCst);
+                ctx2.request_repaint();
+            });
+        }
+    }
+}
+
+impl App {
+    fn notify(&mut self, ctx: &egui::Context) {
+        let notices: Vec<_> = self.b.notices.lock().unwrap().drain(..).collect();
+        if notices.is_empty() { return; }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false)) && self.shown;
+        let viewing = |id: &str| matches!(&self.ui.sel, ui::Sel::Session(s) if s == id);
+        let relevant: Vec<_> = notices.iter().filter(|n| !(focused && viewing(&n.session_id))).collect();
+        if relevant.is_empty() { return; }
+        // Sound only (the user asked for no popup cards or toasts for these, 2026-11-19).
+        if self.ui.prefs.sound { popup::chime(if relevant.iter().any(|n| n.level == Level::You) { Level::You } else { Level::Ready }); }
+    }
+
+    fn show_popups(&mut self, ctx: &egui::Context) {
+        if self.popups.is_empty() { return; }
+        if let Some(popup::Action::Open(id)) = self.popups.show(ctx) {
+            self.ui.select(ui::Sel::Session(id));
+            show_window(ctx);
+        }
+    }
+
+    fn update_tray(&mut self) {
+        let ready = UPDATE_READY.load(Ordering::SeqCst);
+        if ready != self.update_shown {
+            self.update_shown = ready;
+            if let Some(r) = &self.restart_item { r.get().set_text(if ready { "Restart to update (new build ready)" } else { RESTART_LABEL }); }
+        }
+        if let Some(c) = &self.phone_check { let on = phone::running(); if c.get().is_checked() != on { c.get().set_checked(on); } }
+        let st = self.ui.attention;
+        if st == self.tray_state { return; }
+        self.tray_state = st;
+        let (you, busy) = st;
+        let tip = if you + busy == 0 { "Catz Code".to_string() } else { format!("Catz Code: {you} need you, {busy} working") };
+        let Some(tray) = &self.tray else { return };
+        let _ = tray.set_tooltip(Some(tip));
+        let badge = if you > 0 { Some([0xf5, 0xb9, 0x42]) } else if busy > 0 { Some([0x5a, 0xa9, 0xff]) } else { None };
+        let _ = tray.set_icon(Some(tray_icon_img(badge)));
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        // Close button hides to the tray; chats keep running. Quit from the tray menu.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.shown = false;
+            self.just_hid = true;
+        }
+        if self.start_hidden { // eframe shows the window on its first frame regardless; hide it right away
+            self.start_hidden = false;
+            self.shown = false;
+            self.just_hid = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        let visible = ctx.input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested()) && self.shown;
+        self.b.visible.store(visible, Ordering::Relaxed);
+        self.notify(ctx);
+        self.show_popups(ctx);
+        // ui() doesn't run while hidden, so anything the tray or backend hand-offs need happens here.
+        self.ui.poll();
+        self.update_tray();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        // ui() only runs while the window is shown (except the frame in which we just hid it).
+        if std::mem::take(&mut self.just_hid) { } else { self.shown = true; }
+        self.ui.draw(ui);
+        if let Some((_, _, done)) = &self.popups.shot { // --view popup: the popup window takes the picture
+            if done.load(Ordering::SeqCst) { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
+        } else if let Some(shot) = &mut self.shot { shot.tick(ui.ctx(), &self.b, &mut self.ui); }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.b.shutdown(); }
+}
+
+/// Headless end-to-end check of the engine: state snapshot, then a real chat with a permission prompt.
+fn selftest() {
+    use std::time::{Duration, Instant};
+    let b = Backend::new(Arc::new(|| {}));
+    let t0 = Instant::now();
+    while !b.snapshot.read().unwrap().ready && t0.elapsed() < Duration::from_secs(30) { std::thread::sleep(Duration::from_millis(100)); }
+    let s = b.snapshot.read().unwrap().clone();
+    println!("state ready in {:?}: {} sessions, {} live, {} projects", t0.elapsed(), s.sessions.len(), s.sessions.iter().filter(|x| x.live).count(), s.projects.len());
+    println!("limits: 5h={:?} 7d={:?} fable={:?}", s.limits.five_hour.as_ref().map(|l| l.pct), s.limits.seven_day.as_ref().map(|l| l.pct), s.limits.fable.as_ref().map(|l| l.pct));
+    for x in s.sessions.iter().take(6) { println!("  [{:?}] {} · {} · {}", x.level, x.name, x.kind, x.label); }
+
+    let dir = std::env::temp_dir().join("claude-dash-selftest");
+    let _ = std::fs::create_dir_all(&dir);
+    // --selftest image: send a solid red picture instead and check Claude can see it.
+    let image_test = std::env::args().any(|a| a == "image");
+    if image_test {
+        let img = attach::from_bytes(&attach::test_png([220, 20, 20]), "red.png").expect("encode test image");
+        println!("test image: {} {} bytes of base64", img.media_type, img.b64.len());
+        b.chat_send(None, "What colour is this image? Reply with just the colour name.", vec![img], Some(&dir.to_string_lossy()), Some("default".into()), Some("haiku".into()), vec![], "selftest");
+    } else {
+        b.chat_send(None, "Use the Write tool to create a file named perm-test.txt in the current folder containing the word hi. Then reply with just the word done.", vec![], Some(&dir.to_string_lossy()), Some("default".into()), Some("haiku".into()), vec![], "selftest");
+    }
+    // chat_send is non-blocking: the new id arrives through take_select, a failure through take_failed_sends.
+    let t_send = Instant::now();
+    let id = loop {
+        if let Some(id) = b.take_select() { break id; }
+        if !b.take_failed_sends().is_empty() {
+            let errs: Vec<String> = b.toasts.lock().unwrap().drain(..).map(|t| t.text).collect();
+            println!("chat_send failed: {}", errs.join("; ")); return;
+        }
+        if t_send.elapsed() > Duration::from_secs(60) { println!("chat_send: no session id after 60s"); return; }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    println!("chat started: {id}");
+    b.select(Some(id.clone()));
+    let t1 = Instant::now();
+    let mut answered = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let Some(c) = b.chats.get(&id) else { println!("chat vanished"); break };
+        let (busy, alive, pending, err, draft) = { let g = c.lock().unwrap(); (g.busy, g.alive, g.pending.clone(), g.error.clone(), g.draft.len()) };
+        if let Some(p) = pending.first() { if !answered { println!("permission prompt after {:?}: {} ({})", t1.elapsed(), p.summary, p.tool); b.chat_answer(&id, &p.request_id, true, false, None); answered = true; } }
+        if !busy && t1.elapsed() > Duration::from_secs(2) { println!("turn finished after {:?} (alive={alive}, err={err:?}, draft={draft})", t1.elapsed()); break; }
+        if t1.elapsed() > Duration::from_secs(120) { println!("timed out (busy={busy}, err={err:?})"); break; }
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    let f = b.feed.read().unwrap().clone();
+    println!("feed for open chat ({} items, model {:?}):", f.feed.len(), f.model);
+    for m in &f.feed { println!("  {:?}: {}{}", m.kind, util::clip(&m.text, 100), if m.done { " ✓" } else { "" }); }
+    b.chat_close(&id);
+    b.shutdown();
+}
+
+fn main() -> eframe::Result {
+    update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
+    if std::env::args().any(|a| a == "--update-selftest") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        std::process::exit(if update::selftest() { 0 } else { 1 });
+    }
+    if std::env::args().any(|a| a == "--selftest") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        selftest();
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "--autostart-selftest") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        autostart::selftest();
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "--phone-selftest") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        backend::PASSIVE.store(true, Ordering::SeqCst); // no title calls, no token spending
+        let ok = phone::selftest(Backend::new(Arc::new(|| {})));
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if std::env::args().any(|a| a == "--bench") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        let b = Backend::new(Arc::new(|| {}));
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        b.bench();
+        return Ok(());
+    }
+    let args: Vec<String> = std::env::args().collect();
+    let shot_path = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1).cloned());
+    if shot_path.is_some() {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        backend::PASSIVE.store(true, Ordering::SeqCst);
+    } else {
+        update::wait_for_parent(&args); // a tray restart: let the old copy finish quitting first
+        if !single_instance() { return Ok(()); }
+    }
+    // `--quit` with nothing running: there is nothing to quit, so don't start one.
+    if std::env::args().any(|a| a == "--quit") { return Ok(()); }
+    // Installed exe + a newer release build: swap it in and hand over to it (see update.rs).
+    if shot_path.is_none() && update::swap_on_launch(release_instance) { return Ok(()); }
+    if shot_path.is_none() { if let Some(exe) = update::installed() { autostart::repair_legacy(&exe); } }
+    let (rgba, w, h) = cat_icon(64, None);
+    // --shot only: --size WxH renders at another window size (e.g. 1920x1080) to check the layout there.
+    let dims = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.split_once('x'))
+        .and_then(|(a, b)| Some([a.parse::<f32>().ok()?, b.parse::<f32>().ok()?])).filter(|_| shot_path.is_some());
+    let size = dims("--size").unwrap_or([1280.0, 820.0]);
+    let resize = dims("--resize");
+    let opts = eframe::NativeOptions {
+        viewport: (if shot_path.is_some() { egui::ViewportBuilder::default().with_active(false).with_taskbar(false) } else { egui::ViewportBuilder::default() }).with_inner_size(size).with_min_inner_size([760.0, 480.0])
+            .with_title("Catz Code").with_app_id("ClaudeDashboard").with_icon(egui::IconData { rgba, width: w, height: h })
+            .with_visible(!std::env::args().any(|a| a == "--background")), // --background: start in the tray (e.g. at login)
+        ..Default::default()
+    };
+    let result = eframe::run_native("Catz Code", opts, Box::new(|cc| {
+        let ctx = cc.egui_ctx.clone();
+        setup_style(&ctx);
+        let hwnd = match cc.window_handle().map(|h| h.as_raw()) { Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(), _ => 0 };
+        set_taskbar_icon(hwnd);
+        let repaint = { let ctx = ctx.clone(); Arc::new(move || ctx.request_repaint()) as Arc<dyn Fn() + Send + Sync> };
+        let b = Backend::new(repaint);
+        let quit = Arc::new(AtomicBool::new(false));
+
+        if let Some(path) = shot_path.clone() {
+            let mut ui_state = ui::Ui::new(b.clone());
+            ui_state.prefs.collapsed.clear(); // show every group's cards (in memory only; --shot never saves prefs)
+            if args.iter().any(|a| a == "--compact") { ui_state.prefs.compact = true; } // --compact: shoot the one-line rows
+            // --demo [perm|ask] (only with --shot): fake pending cards, subagents and toasts, drawn by the UI only.
+            ui_state.demo = args.iter().position(|a| a == "--demo").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned().unwrap_or_else(|| "all".into()));
+            let view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| "overview".into());
+            // --view popup: show sample notification cards and screenshot that window instead.
+            let mut popups = popup::Popups::default();
+            if view == "popup" {
+                popups.push("demo-you".into(), "Fix the leaderboard save bug".into(), "Roblox Project".into(), Level::You);
+                popups.push("demo-done".into(), "Restyle the dashboard notifications".into(), "dashboard-native".into(), Level::Ready);
+                popups.shot = Some((path.clone(), false, Arc::new(AtomicBool::new(false))));
+            }
+            let shot = Shot { path, view, started: std::time::Instant::now(), asked: false, done: Arc::new(AtomicBool::new(false)), resize };
+            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, restart_item: None, update_shown: false }));
+        }
+        let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
+            Arc::new(move || { quit.store(true, Ordering::SeqCst); b.shutdown(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
+        // A second launch signals one of these events: bring the window back, or quit.
+        { let (ctx, do_quit) = (ctx.clone(), do_quit.clone());
+          std::thread::spawn(move || unsafe {
+            use windows_sys::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
+            let show = CreateEventW(std::ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr());
+            let quit = CreateEventW(std::ptr::null(), 0, 0, wide(QUIT_EVENT).as_ptr());
+            if show.is_null() || quit.is_null() { return; }
+            let hs = [show, quit];
+            loop {
+                match WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) { 0 => show_window(&ctx), 1 => { do_quit(); return; } _ => return }
+            }
+          }); }
+
+        // Phone view: lives as long as this process, so it stops when you Quit (not when the window hides to the tray).
+        // It can be switched off (tray checkbox or the sidebar's Phone menu); that choice is remembered.
+        if phone::enabled_pref() { if let Err(e) = phone::start(b.clone(), std::net::Ipv4Addr::UNSPECIFIED, phone::PORT) { b.toast(e, true); } }
+        let menu = Menu::new();
+        let show = MenuItem::new("Open Catz Code", true, None);
+        let phone_item = MenuItem::new("Phone view (QR code)...", true, None);
+        let phone_on = CheckMenuItem::new(format!("Phone server (port {})", phone::PORT), true, phone::running(), None);
+        let startup = CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None);
+        let restart = MenuItem::new(RESTART_LABEL, true, None);
+        let exit = MenuItem::new("Quit (stops dashboard chats)", true, None);
+        menu.append_items(&[&show, &phone_item, &phone_on, &PredefinedMenuItem::separator(), &startup, &restart, &exit])?;
+        let (show_id, exit_id, startup_id, phone_id, phone_on_id, restart_id) = (show.id().clone(), exit.id().clone(), startup.id().clone(), phone_item.id().clone(), phone_on.id().clone(), restart.id().clone());
+        let restart_item = Arc::new(UiThread(restart));
+        // Watch for a newer release build (file metadata: off the UI thread). The tray item's label follows it.
+        if update::installed().is_some() {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || loop {
+                let ready = update::newer_build().is_some();
+                if UPDATE_READY.swap(ready, Ordering::SeqCst) != ready { ctx.request_repaint(); }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            });
+        }
+        let startup = UiThread(startup);
+        let phone_on = Arc::new(UiThread(phone_on));
+        let tray = TrayIconBuilder::new().with_icon(tray_icon_img(None)).with_tooltip("Catz Code").with_menu(Box::new(menu)).with_menu_on_left_click(false).build()?;
+        { let ctx = ctx.clone();
+          TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show_window(&ctx); }
+          })); }
+        { let (ctx, do_quit, b, phone_on) = (ctx.clone(), do_quit.clone(), b.clone(), phone_on.clone());
+          MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            if e.id == exit_id { do_quit(); }
+            else if e.id == restart_id { RESTART.store(true, Ordering::SeqCst); do_quit(); }
+            else if e.id == show_id { show_window(&ctx); }
+            else if e.id == phone_id {
+                // The QR page is served by the phone server, so turn it on first if it's off.
+                if !phone::running() { if let Err(err) = phone::set_enabled(&b, true) { b.toast(err, true); } }
+                phone_on.get().set_checked(phone::running());
+                if phone::running() { phone::open_pair_page(phone::PORT); }
+            }
+            else if e.id == phone_on_id {
+                let item = phone_on.get();
+                if let Err(err) = phone::set_enabled(&b, item.is_checked()) { b.toast(err, true); }
+                item.set_checked(phone::running());
+            }
+            else if e.id == startup_id {
+                // muda has already flipped the check mark; apply that, then show what the registry really says.
+                let item = startup.get();
+                if let Err(err) = autostart::set_enabled(item.is_checked()) { eprintln!("Start with Windows: {err}"); }
+                item.set_checked(autostart::is_enabled());
+            }
+          })); }
+
+        let mut ui_state = ui::Ui::new(b.clone());
+        // --open <session-id>: start with that session open.
+        if let Some(i) = args.iter().position(|a| a == "--open") { if let Some(id) = args.get(i + 1) { ui_state.select(ui::Sel::Session(id.clone())); } }
+        if args.iter().any(|a| a == "--update-failed") { b.toast("The new build crashed when it started, so the dashboard went back to the previous one.", true); }
+        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), restart_item: Some(restart_item), update_shown: false }))
+    }));
+    if RESTART.load(Ordering::SeqCst) { update::relaunch_after_exit(); }
+    result
+}

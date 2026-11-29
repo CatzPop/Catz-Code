@@ -1,0 +1,357 @@
+// Small shared helpers: paths, JSON files, process checks, text formatting.
+use serde_json::Value;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"))
+}
+pub fn claude_dir() -> PathBuf { home().join(".claude") }
+pub fn sessions_dir() -> PathBuf { claude_dir().join("sessions") }
+pub fn projects_dir() -> PathBuf { claude_dir().join("projects") }
+pub fn status_dir() -> PathBuf { claude_dir().join("dashboard").join("status") }
+/// Where this app keeps its own state (separate from the Node dashboard's files).
+pub fn data_dir() -> PathBuf {
+    let d = claude_dir().join("dashboard").join("native");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+/// The Node dashboard's folder, used once to import projects / chat names.
+
+/// Full path of the claude executable (GUI apps can have a thinner PATH than a terminal).
+pub fn claude_bin() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(p) = std::env::var_os("CLAUDE_BIN") { return PathBuf::from(p); }
+        let local = home().join(".local").join("bin").join("claude.exe");
+        if local.exists() { return local; }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                for name in ["claude.exe", "claude.cmd"] {
+                    let f = dir.join(name);
+                    if f.exists() { return f; }
+                }
+            }
+        }
+        PathBuf::from("claude")
+    })
+}
+
+pub fn now_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
+pub fn mtime_ms(md: &fs::Metadata) -> f64 {
+    md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
+pub fn read_json(p: &Path) -> Option<Value> {
+    let s = fs::read_to_string(p).ok()?;
+    serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()
+}
+
+pub fn write_json(p: &Path, v: &Value) {
+    // Write to a temp file then rename, so a crash never leaves half a file.
+    let tmp = p.with_extension("tmp");
+    if let Ok(s) = serde_json::to_string_pretty(v) {
+        if fs::write(&tmp, s).is_ok() { let _ = fs::rename(&tmp, p); }
+    }
+}
+
+/// Parse ISO-8601 timestamps like "2026-11-18T14:04:22.856Z" into epoch ms.
+pub fn parse_iso(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    if b.len() < 19 { return None; }
+    let num = |a: usize, n: usize| -> Option<i64> { std::str::from_utf8(&b[a..a + n]).ok()?.parse().ok() };
+    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 2)?, num(8, 2)?, num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut frac = 0.0;
+    let mut i = 19;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let st = i;
+        while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+        if let Ok(f) = format!("0.{}", &s[st..i]).parse::<f64>() { frac = f; }
+    }
+    let mut off_min = 0i64;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') && b.len() >= i + 6 {
+        let sign = if b[i] == b'-' { -1 } else { 1 };
+        off_min = sign * (num(i + 1, 2)? * 60 + num(i + 4, 2)?);
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let (yy, mm) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + h * 3600 + mi * 60 + se - off_min * 60;
+    Some(secs as f64 * 1000.0 + frac * 1000.0)
+}
+
+/// Read the last `bytes` of a JSONL file and parse each complete line.
+pub fn read_tail(file: &Path, bytes: u64) -> Vec<Value> {
+    let Ok(mut f) = fs::File::open(file) else { return vec![] };
+    let Ok(size) = f.metadata().map(|m| m.len()) else { return vec![] };
+    let start = size.saturating_sub(bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() { return vec![]; }
+    let mut buf = Vec::with_capacity((size - start) as usize);
+    if f.read_to_end(&mut buf).is_err() { return vec![]; }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split('\n');
+    if start > 0 { lines.next(); } // first line is probably partial
+    lines.filter_map(|l| if l.trim().is_empty() { None } else { serde_json::from_str(l).ok() }).collect()
+}
+
+/// Read newly appended bytes of a file from `offset`; returns complete lines and the new offset.
+pub fn read_from(file: &Path, offset: u64, size: u64) -> Option<(String, u64)> {
+    let mut f = fs::File::open(file).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::with_capacity((size - offset) as usize);
+    f.take(size - offset).read_to_end(&mut buf).ok()?;
+    let last_nl = buf.iter().rposition(|&c| c == b'\n')?;
+    let text = String::from_utf8_lossy(&buf[..last_nl]).into_owned();
+    Some((text, offset + last_nl as u64 + 1))
+}
+
+/// Collapse whitespace and cut to `n` characters.
+pub fn clip(s: &str, n: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(n * 4));
+    let mut count = 0;
+    let mut ws = false;
+    for ch in s.trim().chars() {
+        if ch.is_whitespace() { ws = true; continue; }
+        if ws && count > 0 { if count >= n { break; } out.push(' '); count += 1; }
+        ws = false;
+        if count >= n { out.push('…'); return out; }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+/// Cut keeping newlines (for message bodies).
+pub fn cut(s: &str, n: usize) -> String {
+    let t = s.trim();
+    match t.char_indices().nth(n) { Some((i, _)) => format!("{}…", &t[..i]), None => t.to_string() }
+}
+
+pub fn vstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> { v.get(k).and_then(|x| x.as_str()) }
+
+/// "Bash: cargo build" style one-liner for a tool call.
+pub fn describe_tool(name: &str, input: &Value) -> String {
+    let mut short = name;
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        short = rest.rsplit("__").next().unwrap_or(rest);
+    }
+    let arg = ["command", "description", "file_path", "pattern", "url", "query", "prompt"]
+        .iter().find_map(|k| vstr(input, k)).unwrap_or("");
+    if arg.is_empty() { short.to_string() } else { format!("{}: {}", short, clip(arg, 140)) }
+}
+
+pub fn pretty_model(m: &str) -> String {
+    if m.is_empty() { return String::new(); }
+    let mut x = m.trim_start_matches("claude-").to_string();
+    if x.to_lowercase().ends_with("[1m]") { x.truncate(x.len() - 4); }
+    let parts: Vec<&str> = x.split('-').collect();
+    if parts.len() >= 2 && parts[0].chars().all(|c| c.is_ascii_alphabetic()) && parts[1].chars().all(|c| c.is_ascii_digit()) && !parts[1].is_empty() && parts[1].len() < 4 {
+        let mut name: String = parts[0][..1].to_uppercase();
+        name.push_str(&parts[0][1..]);
+        let mut s = format!("{} {}", name, parts[1]);
+        if let Some(p) = parts.get(2) { if p.len() < 4 && p.chars().all(|c| c.is_ascii_digit()) { s.push('.'); s.push_str(p); } }
+        return s;
+    }
+    if m.chars().count() > 24 { format!("{}…", m.chars().take(24).collect::<String>()) } else { m.to_string() }
+}
+
+pub fn ago(ts: f64) -> String {
+    if ts <= 0.0 { return String::new(); }
+    let s = ((now_ms() - ts) / 1000.0).max(0.0);
+    if s < 45.0 { "just now".into() }
+    else if s < 3600.0 { format!("{}m ago", (s / 60.0).round() as i64) }
+    else if s < 86400.0 { format!("{}h ago", (s / 3600.0).round() as i64) }
+    else { format!("{}d ago", (s / 86400.0).round() as i64) }
+}
+
+pub fn until(ts: f64) -> String {
+    let s = ((ts - now_ms()) / 1000.0).max(0.0);
+    if s < 3600.0 { format!("{}m", (s / 60.0).ceil() as i64) }
+    else if s < 86400.0 { format!("{}h {}m", (s / 3600.0) as i64, ((s % 3600.0) / 60.0) as i64) }
+    else { format!("{}d {}h", (s / 86400.0) as i64, ((s % 86400.0) / 3600.0) as i64) }
+}
+
+pub fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) }
+    else if n >= 1000 { format!("{:.0}k", n as f64 / 1e3) }
+    else { n.to_string() }
+}
+
+pub fn norm_path(p: &str) -> String { p.replace('/', "\\").trim_end_matches('\\').to_lowercase() }
+
+pub fn is_dir(p: &str) -> bool { !p.is_empty() && Path::new(p).is_dir() }
+
+/// Current git branch of the repo that holds `dir`, read straight from .git/HEAD (no git process).
+/// Detached HEAD gives "detached @ <short sha>". None = not in a git repo.
+pub fn git_branch(dir: &str) -> Option<String> {
+    if dir.is_empty() { return None; }
+    let mut cur = Some(Path::new(dir));
+    while let Some(d) = cur {
+        let g = d.join(".git");
+        let git_dir = if g.is_dir() { Some(g) } else if g.is_file() {
+            // Worktree / submodule: ".git" is a file "gitdir: <path>".
+            fs::read_to_string(&g).ok().and_then(|t| t.trim().strip_prefix("gitdir:").map(|p| { let p = PathBuf::from(p.trim()); if p.is_absolute() { p } else { d.join(p) } }))
+        } else { None };
+        if let Some(gd) = git_dir {
+            let head = fs::read_to_string(gd.join("HEAD")).ok()?;
+            let head = head.trim();
+            return Some(match head.strip_prefix("ref:") {
+                Some(r) => r.trim().strip_prefix("refs/heads/").unwrap_or(r.trim()).to_string(),
+                None => format!("detached @ {}", &head[..head.len().min(7)]),
+            });
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+pub fn basename(p: &str) -> String {
+    Path::new(p.trim_end_matches(['\\', '/'])).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())
+}
+
+// ---------- Windows process helpers ----------
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 { return false; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return GetLastError() == ERROR_ACCESS_DENIED; }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A Command for claude that never flashes a console window.
+pub fn claude_cmd() -> std::process::Command {
+    let mut c = std::process::Command::new(claude_bin());
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; c.creation_flags(CREATE_NO_WINDOW); }
+    c
+}
+
+/// Kill-on-close job object: children we start die with the app instead of lingering.
+#[cfg(windows)]
+pub fn adopt_child(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if j.is_null() { return 0; }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+        j as usize
+    });
+    if job != 0 { unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _); } }
+}
+
+pub fn new_uuid() -> String { uuid::Uuid::new_v4().to_string() }
+
+/// Run a command with a deadline (kills it if it hangs). Returns (success, stdout, stderr).
+pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, secs: u64) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    #[cfg(windows)]
+    adopt_child(&child);
+    if let (Some(data), Some(mut si)) = (stdin_data, child.stdin.take()) { let _ = si.write_all(data.as_bytes()); }
+    // Drain both pipes on threads so a chatty child can't block on a full pipe. Chunks come back over a channel
+    // so a grandchild that inherited the pipes (and keeps them open after we kill the child) can't hang us.
+    let so = child.stdout.take()?;
+    let se = child.stderr.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    for (is_err, mut r) in [(false, Box::new(so) as Box<dyn Read + Send>), (true, Box::new(se))] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = r.read(&mut buf) { if n == 0 || tx.send((is_err, buf[..n].to_vec())).is_err() { break; } }
+        });
+    }
+    drop(tx);
+    let (mut out, mut err) = (vec![], vec![]);
+    let mut take = |(is_err, chunk): (bool, Vec<u8>)| if is_err { err.extend(chunk) } else { out.extend(chunk) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        while let Ok(c) = rx.try_recv() { take(c); }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => { let _ = child.kill(); let _ = child.wait(); break None; }
+        }
+    };
+    // The process is gone; give the readers a bounded time to hit EOF, then return whatever arrived.
+    let drain_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let left = drain_until.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) { Ok(c) => take(c), Err(_) => break } // Disconnected = both pipes closed; Timeout = held open
+    }
+    Some((status.is_some_and(|s| s.success()), out, if status.is_none() { b"timed out".to_vec() } else { err }))
+}
+
+/// Drop terminal escape sequences (colors, cursor moves) so CLI output reads as plain text.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' { if c != '\r' || it.peek() != Some(&'\n') { out.push(c); } continue; }
+        match it.next() {
+            Some('[') => { for c in it.by_ref() { if ('@'..='~').contains(&c) { break; } } } // CSI: params then a final byte
+            Some(']') => { while let Some(c) = it.next() { if c == '\x07' || (c == '\x1b' && it.next_if_eq(&'\\').is_some()) { break; } } } // OSC: ends at BEL or ST
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Minimal PNG writer (stored deflate blocks, no compression) for `--shot`. `rgba` is premultiplied
+/// egui Color32 data; screenshots are opaque so it's written as-is.
+pub fn write_png(path: &str, w: u32, h: u32, rgba: &[eframe::egui::Color32]) -> std::io::Result<()> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in data { c ^= b as u32; for _ in 0..8 { c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 }; } }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec(); body.extend_from_slice(data);
+        out.extend(&body); out.extend(crc32(&body).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((w * 4 + 1) as usize * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        for p in &rgba[y * w as usize..(y + 1) * w as usize] { raw.extend([p.r(), p.g(), p.b(), 255]); }
+    }
+    let mut z = vec![0x78, 0x01];
+    for (i, block) in raw.chunks(65535).enumerate() {
+        let last = (i + 1) * 65535 >= raw.len();
+        z.push(last as u8);
+        z.extend((block.len() as u16).to_le_bytes()); z.extend((!(block.len() as u16)).to_le_bytes());
+        z.extend(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw { a = (a + x as u32) % 65521; b = (b + a) % 65521; }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut ihdr = w.to_be_bytes().to_vec(); ihdr.extend(h.to_be_bytes()); ihdr.extend([8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr); chunk(&mut out, b"IDAT", &z); chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out)
+}
