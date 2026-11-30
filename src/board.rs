@@ -47,7 +47,6 @@ pub struct Board {
     pub intro: String,
     pub steps: Vec<Step>,
     /// Every step is in exactly one stage. Steps with no stage heading over them are a stage each.
-    #[allow(dead_code)]
     pub stages: Vec<Stage>,
     /// The file has at least one stage heading.
     #[allow(dead_code)]
@@ -62,7 +61,6 @@ impl Board {
     pub fn next_todo(&self) -> Option<&Step> { self.steps.iter().find(|s| s.status == Status::Todo) }
 }
 
-#[allow(dead_code)]
 impl Board {
     pub fn step(&self, id: u32) -> Option<&Step> { self.steps.iter().find(|s| s.id == id) }
     /// Index of the stage holding step `id`.
@@ -72,7 +70,59 @@ impl Board {
     /// A stage before `i` still has work left, so `i` shouldn't start yet.
     pub fn stage_locked(&self, i: usize) -> bool { (0..i.min(self.stages.len())).any(|j| !self.stage_done(j)) }
     /// The first stage with work left. None when everything is done (or the board is empty).
+    #[allow(dead_code)]
     pub fn current_stage(&self) -> Option<usize> { (0..self.stages.len()).find(|&i| !self.stage_done(i)) }
+    /// Every step's state. `chat(id)` = the latest chat started for that step: its session id and how it's doing.
+    pub fn tasks(&self, chat: impl Fn(u32) -> Option<(String, ChatState)>) -> std::collections::HashMap<u32, Task> {
+        self.steps.iter().map(|s| {
+            let c = chat(s.id);
+            let locked = self.stage_of(s.id).is_some_and(|i| self.stage_locked(i));
+            (s.id, Task { state: task_state(s.status, locked, c.as_ref().map(|x| x.1)), session: c.map(|x| x.0) })
+        }).collect()
+    }
+}
+
+/// What a step is doing, once the chat started for it is taken into account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskState {
+    Done, Running, NeedsYou,
+    /// Its chat stopped on an error that isn't the usage limit: waits for a retry.
+    Failed,
+    /// Its chat finished but the step was never marked done.
+    Check,
+    /// Its chat hit the usage limit.
+    Paused,
+    Ready,
+    /// To do, in a stage that is still locked.
+    Waiting,
+}
+
+/// How the chat started for a step is doing, as far as the board cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatState { Busy, NeedsYou, Finished, Failed, LimitHit }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub state: TaskState,
+    /// The chat started for it from the board, while the dashboard still lists it.
+    #[allow(dead_code)]
+    pub session: Option<String>,
+}
+
+pub fn task_state(status: Status, locked: bool, chat: Option<ChatState>) -> TaskState {
+    use {ChatState as C, TaskState as T};
+    match (status, chat) {
+        (Status::Done, _) => T::Done,
+        (_, Some(C::Busy)) => T::Running,
+        (_, Some(C::NeedsYou)) => T::NeedsYou,
+        (Status::Working, Some(C::LimitHit)) => T::Paused,
+        (Status::Working, Some(C::Failed)) => T::Failed,
+        (Status::Working, Some(C::Finished)) => T::Check,
+        // Marked in progress without a board chat ("do step 3" typed into some chat): nothing to judge it by.
+        (Status::Working, None) => T::Running,
+        // Back to "to do" (or never started): an old stopped chat doesn't count.
+        (Status::Todo, _) => if locked { T::Waiting } else { T::Ready },
+    }
 }
 
 pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
@@ -255,6 +305,28 @@ mod tests {
         assert!(empty.steps.is_empty() && empty.errors.is_empty());
         // Other "## " headings are body text, not errors.
         assert_eq!(parse("## [ ] 1. a\n## Notes\nhi").steps[0].body, "## Notes\nhi");
+    }
+
+    #[test]
+    fn task_states() {
+        use {ChatState as C, TaskState as T};
+        let (todo, working, done) = (Status::Todo, Status::Working, Status::Done);
+        for (status, locked, chat, want) in [
+            (done, false, None, T::Done), (done, true, Some(C::Failed), T::Done), (done, false, Some(C::Busy), T::Done),
+            (todo, false, None, T::Ready), (todo, true, None, T::Waiting),
+            // The moment between the chat starting and the heading being marked [~].
+            (todo, false, Some(C::Busy), T::Running), (todo, true, Some(C::NeedsYou), T::NeedsYou),
+            // Set back to "to do" after its chat stopped.
+            (todo, false, Some(C::Failed), T::Ready), (todo, false, Some(C::Finished), T::Ready), (todo, true, Some(C::LimitHit), T::Waiting),
+            (working, false, Some(C::Busy), T::Running), (working, false, Some(C::NeedsYou), T::NeedsYou),
+            (working, false, Some(C::LimitHit), T::Paused), (working, false, Some(C::Failed), T::Failed), (working, false, Some(C::Finished), T::Check),
+            // Started by hand: never "check it". A locked stage doesn't change what a started step is doing.
+            (working, false, None, T::Running), (working, true, None, T::Running), (working, true, Some(C::Finished), T::Check),
+        ] { assert_eq!(task_state(status, locked, chat), want, "{status:?} locked={locked} {chat:?}"); }
+        // Step 3 is [~] with a finished chat, 4 is ready in the same stage, 5 waits behind them.
+        let t = parse(STAGED).tasks(|id| (id == 3).then(|| ("s3".to_string(), C::Finished)));
+        assert_eq!([1, 2, 3, 4, 5].map(|i| t[&i].state), [T::Done, T::Done, T::Check, T::Ready, T::Waiting]);
+        assert_eq!((t[&3].session.as_deref(), t[&4].session.as_deref()), (Some("s3"), None));
     }
 
     #[test]

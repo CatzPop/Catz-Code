@@ -61,6 +61,9 @@ pub struct Snapshot {
     pub fable_error: Option<String>,
     /// Task boards (`<project>/BOARD.md`) by project path; projects without one are absent.
     pub boards: HashMap<String, Arc<crate::board::Board>>,
+    /// What each board step is doing (its status + the chat started for it): project path -> step id.
+    #[allow(dead_code)]
+    pub board_tasks: HashMap<String, HashMap<u32, crate::board::Task>>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,9 +229,18 @@ impl Titles {
     fn entry(&mut self, id: &str) -> Value { self.mine.get(id).cloned().unwrap_or(Value::Null) }
 }
 
+/// A turn that stopped because the plan's usage limit was hit (it can simply be continued after the reset).
+fn is_limit_stop(kind: &str, text: &str) -> bool { kind == "rate_limit" || text.to_lowercase().contains("limit") }
+
+/// A session as a board step's chat. `limit` = its last turn stopped on the usage limit.
+fn board_chat_state(level: Level, limit: bool) -> crate::board::ChatState {
+    use crate::board::ChatState as C;
+    match level { Level::Busy => C::Busy, Level::You => C::NeedsYou, Level::Failed => if limit { C::LimitHit } else { C::Failed }, Level::Ready | Level::Done => C::Finished }
+}
+
 /// Badge text for a turn that stopped early: "Limit hit · resets 6:50am", or a short name for other errors.
 fn stop_label(kind: &str, text: &str) -> String {
-    if kind == "rate_limit" || text.to_lowercase().contains("limit") {
+    if is_limit_stop(kind, text) {
         let resets = text.split("resets ").nth(1).map(|r| r.split('(').next().unwrap_or(r).trim()).filter(|r| !r.is_empty());
         return match resets { Some(r) => format!("Limit hit · resets {r}"), None => "Limit hit".into() };
     }
@@ -512,6 +524,7 @@ impl Backend {
         let now = now_ms();
         let mut out = vec![];
         let mut want_titles = vec![];
+        let mut limit_stopped: HashSet<String> = HashSet::new();
         let all_meta = chat_meta_all();
         for s in &sessions {
             let m = &all_meta[&s.session_id];
@@ -519,7 +532,7 @@ impl Backend {
             let sl = session_status_line(&s.session_id);
             let agents_running = if s.live { self.transcripts.lock().unwrap().subagents(&s.session_id, true, false).iter().filter(|a| a.state == "running").count() } else { 0 };
             let (mut level, mut label) = level_of(s, sum.as_deref());
-            if level == Level::Ready { if let Some((kind, text)) = sum.as_ref().and_then(|x| x.api_error.as_ref()) { level = Level::Failed; label = stop_label(kind, text); } }
+            if level == Level::Ready { if let Some((kind, text)) = sum.as_ref().and_then(|x| x.api_error.as_ref()) { level = Level::Failed; label = stop_label(kind, text); if is_limit_stop(kind, text) { limit_stopped.insert(s.session_id.clone()); } } }
             if level == Level::Ready && agents_running > 0 { level = Level::Busy; label = format!("{agents_running} subagent{} working", if agents_running > 1 { "s" } else { "" }); }
             let fallback = s.name.clone().or(sum.as_ref().and_then(|x| x.last_user_prompt.as_ref().map(|p| clip(p, 48)))).unwrap_or_else(|| s.session_id.chars().take(8).collect());
             let chat_model = s.chat.as_ref().and_then(|c| { let g = c.lock().unwrap(); if g.busy { g.model.clone() } else { None } });
@@ -561,7 +574,11 @@ impl Backend {
         let f = self.fable.lock().unwrap().clone();
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, limits: plan_limits(), fable_checking: f.0, fable_error: f.1, boards };
+        // A step's chat = the newest session the board started for it in that project.
+        let board_tasks = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| out.iter().filter(|s| s.board_step == Some(id) && same_path(&s.cwd, path))
+            .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
+            .map(|s| (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id))))))).collect();
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, limits: plan_limits(), fable_checking: f.0, fable_error: f.1, boards, board_tasks };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
@@ -797,24 +814,73 @@ Title:")), 60)?;
         self.job(move |b| {
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
-            let Some(step) = board.steps.iter().find(|s| s.id == id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
-            let rel = crate::board::REL_PATH;
-            let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. \
-                When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`; if you can't finish, leave it [~] and say what's left.",
-                step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body });
-            match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], true) {
-                // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
-                Ok(sid) => {
-                    // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
-                    chat_meta_set(&sid, json!({ "boardStep": id }));
-                    let remapped = b.phone_remap.lock().unwrap().get(&sid).cloned();
-                    if let Some(n) = remapped { chat_meta_set(&n, json!({ "boardStep": id })); }
-                    if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); }
-                }
-                Err(e) => b.toast(e, true),
+            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            b.board_start_now(&project, step, mode, model, true);
+            (b.repaint)();
+        });
+    }
+
+    /// Start a chat for each of these steps at once (a whole stage: "Start stage"). Steps that aren't "to do" any more are skipped.
+    #[allow(dead_code)]
+    pub fn board_start_many(&self, project: &str, ids: Vec<u32>, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
+            let board = crate::board::parse(&raw);
+            if let Some(e) = board.errors.first() { b.toast(format!("Board file needs fixing first: {e}"), true); return; }
+            // Not the ones a chat is already on: the heading turns [~] a moment after its chat starts.
+            let busy = |id: u32| b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
+            for step in board.steps.iter().filter(|s| ids.contains(&s.id) && s.status == crate::board::Status::Todo && !busy(s.id)) {
+                b.board_start_now(&project, step, mode.clone(), model.clone(), false);
             }
             (b.repaint)();
         });
+    }
+
+    /// Carry on with a step whose chat stopped (failed, hit the limit, or finished without marking it done): same chat, so it keeps what it did.
+    /// A step whose chat the dashboard no longer lists gets a new one.
+    #[allow(dead_code)]
+    pub fn board_retry(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
+            let board = crate::board::parse(&raw);
+            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+            match session {
+                Some(sid) => {
+                    let rel = crate::board::REL_PATH;
+                    let text = format!("Carry on with board step {id} ({}) from where you stopped. When it's finished and verified, change its heading in {rel} to `## [x] {id}.`; if you can't finish, leave it [~] and say what's left.", step.title);
+                    match b.chat_send_now(Some(&sid), &text, &[], Some(&project), None, None, vec![], false) {
+                        Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
+                        Err(e) => b.toast(e, true),
+                    }
+                }
+                None => b.board_start_now(&project, step, mode, model, false),
+            }
+            (b.repaint)();
+        });
+    }
+
+    /// Start a new chat on one step and mark it in progress. Runs on the job worker; `select` opens the chat.
+    fn board_start_now(&self, project: &str, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool) {
+        let (id, rel) = (step.id, crate::board::REL_PATH);
+        let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. \
+            When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`; if you can't finish, leave it [~] and say what's left.",
+            step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body });
+        match self.chat_send_now(None, &text, &[], Some(project), mode, model, vec![], select) {
+            // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
+            Ok(sid) => {
+                // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
+                chat_meta_set(&sid, json!({ "boardStep": id }));
+                let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();
+                if let Some(n) = remapped { chat_meta_set(&n, json!({ "boardStep": id })); }
+                if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); }
+            }
+            Err(e) => self.toast(e, true),
+        }
     }
 
     /// Start a new chat that turns `goal` into board steps (it writes the file; it doesn't do the work).
@@ -1100,6 +1166,17 @@ Title:")), 60)?;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn board_chat_states() {
+        use crate::board::ChatState as C;
+        use super::{board_chat_state, is_limit_stop, Level};
+        assert!(is_limit_stop("rate_limit", "") && is_limit_stop("invalid_request", "You've hit your session limit") && !is_limit_stop("server_error", "Overloaded"));
+        assert_eq!([Level::Busy, Level::You, Level::Ready, Level::Done, Level::Failed].map(|l| board_chat_state(l, false)), [C::Busy, C::NeedsYou, C::Finished, C::Finished, C::Failed]);
+        assert_eq!(board_chat_state(Level::Failed, true), C::LimitHit);
+        // Only a stopped turn counts as hitting the limit.
+        assert_eq!(board_chat_state(Level::Busy, true), C::Busy);
+    }
+
     #[test]
     fn stop_labels() {
         assert_eq!(super::stop_label("rate_limit", "You've hit your 5-hour limit · resets 8:20am (America/New_York)"), "Limit hit · resets 8:20am");
