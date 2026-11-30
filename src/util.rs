@@ -175,6 +175,17 @@ pub fn ago(ts: f64) -> String {
     else { format!("{}d ago", (s / 86400.0).round() as i64) }
 }
 
+/// A coming time as you'd say it: "3:40pm" when it's within 20 hours, otherwise "in 2d 3h".
+pub fn clock_or_in(ts: f64) -> String {
+    let ahead = ts - now_ms();
+    if ahead >= 20.0 * 3600e3 { return format!("in {}", until(ts)); }
+    let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+    let min = ((st.wHour as f64 * 60.0 + st.wMinute as f64 + st.wSecond as f64 / 60.0 + ahead.max(0.0) / 60e3).round() as i64).rem_euclid(1440);
+    let (h, m) = (min / 60, min % 60);
+    format!("{}:{m:02}{}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "am" } else { "pm" })
+}
+
 pub fn until(ts: f64) -> String {
     let s = ((ts - now_ms()) / 1000.0).max(0.0);
     if s < 3600.0 { format!("{}m", (s / 60.0).ceil() as i64) }

@@ -120,6 +120,210 @@ pub fn task_state(status: Status, locked: bool, chat: Option<ChatState>) -> Task
     }
 }
 
+// ---------- auto-advance, auto-pause, auto-continue ----------
+// All of the deciding is here and pure (no clock, no files), so `--board-selftest` can run it without a chat.
+// The backend calls `auto_step` once per board after each state rebuild and carries out what it returns.
+
+/// A plan limit at this much or more holds every new board start.
+pub const PAUSE_PCT: f64 = 90.0;
+/// A limit-stopped chat is continued this long after the reset, so the new window is really open.
+const RESUME_GRACE_MS: f64 = 90e3;
+/// How long after a limit stop is first seen its reset time may still be picked up from the meters.
+const RESUME_LATE_MS: f64 = 120e3;
+
+/// Nothing new starts: a plan limit is nearly used up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pause {
+    pub pct: f64,
+    /// The weekly limit (not the 5-hour one) is the one holding things up.
+    pub weekly: bool,
+    /// When it resets (ms). None = not known.
+    pub until: Option<f64>,
+}
+
+/// `(used %, reset time)` of the 5-hour and the weekly limit; None = no reading, or it just reset.
+/// With both at 90%+, the one that resets last is the one named.
+pub fn pause(five_hour: Option<(f64, Option<f64>)>, weekly: Option<(f64, Option<f64>)>) -> Option<Pause> {
+    [(false, five_hour), (true, weekly)].into_iter().filter_map(|(w, l)| l.filter(|l| l.0 >= PAUSE_PCT).map(|l| Pause { pct: l.0, weekly: w, until: l.1 }))
+        .max_by(|a, b| a.until.unwrap_or(f64::INFINITY).total_cmp(&b.until.unwrap_or(f64::INFINITY)))
+}
+
+/// A step that starts as soon as nothing is paused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    pub id: u32,
+    /// Queued by auto-advance (starts with the board's saved mode/model), not by a click.
+    pub auto: bool,
+    pub mode: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Resume { session: String, seen: f64, at: Option<f64>, sent: bool }
+
+/// What the automation remembers about one board while the dashboard runs. Never saved: after a restart nothing starts unasked.
+#[derive(Clone, Debug, Default)]
+pub struct AutoMem {
+    /// `current` holds a reading from this run.
+    baseline: bool,
+    current: Option<usize>,
+    pub held: Vec<Held>,
+    /// Limit-stopped steps, by step id.
+    resume: std::collections::HashMap<u32, Resume>,
+}
+
+impl AutoMem {
+    pub fn hold(&mut self, h: Held) { if !self.held.iter().any(|x| x.id == h.id) { self.held.push(h); } }
+    /// Steps whose limit-stopped chat will be continued by itself, and about when.
+    pub fn resume_at(&self) -> std::collections::HashMap<u32, f64> { self.resume.iter().filter(|(_, r)| !r.sent).filter_map(|(id, r)| r.at.map(|t| (*id, t))).collect() }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AutoAct { Start(Vec<Held>), Continue(u32) }
+
+/// One look at a board. `auto` = its auto-advance toggle; `pause` = what the limits say; `overridden` = "Start now anyway" was pressed.
+/// - Auto-advance fires on the edge: only when this run saw the current stage move forward. The first look just records where the board is.
+/// - Held steps (auto-advance, or a start clicked while paused) are returned once, when nothing is paused.
+/// - A limit-stopped chat is continued once, after the reset that was showing when it stopped; a stop with no such reset waits for the user.
+pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap<u32, Task>, auto: bool, pause: Option<Pause>, overridden: bool, now: f64) -> Vec<AutoAct> {
+    use TaskState as T;
+    if !b.errors.is_empty() { return vec![]; }
+    let state = |id: u32| tasks.get(&id).map(|t| t.state);
+    let cur = b.current_stage();
+    if let (true, true, Some(c), Some(p)) = (mem.baseline, auto, cur, mem.current) {
+        // A stage with a failed or to-check task is the user's to sort out first.
+        if c > p && !b.stages[c].steps.iter().any(|id| matches!(state(*id), Some(T::Failed | T::Check))) {
+            for id in b.stages[c].steps.iter().filter(|id| state(**id) == Some(T::Ready)) { mem.hold(Held { id: *id, auto: true, mode: None, model: None }); }
+        }
+    }
+    mem.current = cur;
+    mem.baseline = true;
+    mem.held.retain(|h| matches!(state(h.id), Some(T::Ready | T::Waiting)) && (auto || !h.auto));
+    let mut acts = vec![];
+    // Taken out before they are started: the board file lags a moment behind the chats.
+    if (pause.is_none() || overridden) && !mem.held.is_empty() { acts.push(AutoAct::Start(std::mem::take(&mut mem.held))); }
+    mem.resume.retain(|id, r| tasks.get(id).is_some_and(|t| t.state == T::Paused && t.session.as_deref() == Some(r.session.as_str())));
+    let mut stopped: Vec<(u32, &str)> = tasks.iter().filter(|(_, t)| t.state == T::Paused).filter_map(|(id, t)| t.session.as_deref().map(|s| (*id, s))).collect();
+    stopped.sort();
+    for (id, session) in stopped {
+        let r = mem.resume.entry(id).or_insert_with(|| Resume { session: session.to_string(), seen: now, at: None, sent: false });
+        if r.at.is_none() && !r.sent && now - r.seen <= RESUME_LATE_MS { r.at = pause.and_then(|p| p.until); }
+        // "Start now anyway" doesn't hurry these: a chat sent back into a full limit just stops again.
+        if !r.sent && pause.is_none() && r.at.is_some_and(|at| now >= at + RESUME_GRACE_MS) { r.sent = true; acts.push(AutoAct::Continue(id)); }
+    }
+    acts
+}
+
+/// `--board-selftest`: the decisions above on made-up boards. No chats, no files, no tokens.
+pub fn selftest() -> bool {
+    use {AutoAct as A, ChatState as C, TaskState as T};
+    let mut ok = true;
+    let mut check = |name: &str, pass: bool| { println!("{} {name}", if pass { "ok  " } else { "FAIL" }); ok &= pass; };
+    let board = |marks: [char; 5]| parse(&format!("# Board: t\n# Stage 1: A\n## [{}] 1. a\n## [{}] 2. b\n# Stage 2: B\n## [{}] 3. c\n## [{}] 4. d\n# Stage 3: C\n## [{}] 5. e\n", marks[0], marks[1], marks[2], marks[3], marks[4]));
+    let chats = |list: &'static [(u32, ChatState)]| move |id: u32| list.iter().find(|x| x.0 == id).map(|x| (format!("s{id}"), x.1));
+    let ids = |acts: &[A]| -> Vec<u32> { acts.iter().flat_map(|a| match a { A::Start(h) => h.iter().map(|h| h.id).collect(), A::Continue(_) => vec![] }).collect() };
+    let (h, now) = (3600e3, 1e12);
+    let hot = Some(Pause { pct: 93.0, weekly: false, until: Some(now + h) });
+
+    // The pause itself.
+    check("under 90% is no pause", pause(Some((89.9, Some(now + h))), Some((50.0, None))).is_none() && pause(None, None).is_none());
+    check("5-hour at 90% pauses until its reset", pause(Some((90.0, Some(now + h))), Some((40.0, Some(now + 50.0 * h)))) == Some(Pause { pct: 90.0, weekly: false, until: Some(now + h) }));
+    check("both high: the later reset counts", pause(Some((95.0, Some(now + h))), Some((91.0, Some(now + 50.0 * h)))) == Some(Pause { pct: 91.0, weekly: true, until: Some(now + 50.0 * h) }));
+    check("unknown reset still pauses", pause(Some((99.0, None)), None) == Some(Pause { pct: 99.0, weekly: false, until: None }));
+
+    // Auto-advance.
+    let open = board(['x', '~', ' ', ' ', ' ']);
+    let open_t = open.tasks(chats(&[(2, C::Busy)]));
+    let done = board(['x', 'x', ' ', ' ', ' ']);
+    let done_t = done.tasks(|_| None);
+    let mut m = AutoMem::default();
+    check("first look after a (re)start starts nothing", auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty());
+    check("a stage still running starts nothing", auto_step(&mut AutoMem::default(), &open, &open_t, true, None, false, now).is_empty() && { let mut m = AutoMem::default(); auto_step(&mut m, &open, &open_t, true, None, false, now); auto_step(&mut m, &open, &open_t, true, None, false, now).is_empty() });
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, None, false, now);
+    let a = auto_step(&mut m, &done, &done_t, true, None, false, now);
+    check("stage done -> the next stage starts, every task of it", ids(&a) == [3, 4] && matches!(&a[0], A::Start(h) if h.iter().all(|h| h.auto)));
+    check("...and only once, though the tasks still read as ready", auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty());
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, false, None, false, now);
+    check("toggle off: nothing starts", auto_step(&mut m, &done, &done_t, false, None, false, now).is_empty() && auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty());
+    // Step 2 failed: stage 1 isn't done, so the board doesn't move.
+    let failed_t = open.tasks(chats(&[(2, C::Failed)]));
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, None, false, now);
+    check("a failed task holds its stage", failed_t[&2].state == T::Failed && auto_step(&mut m, &open, &failed_t, true, None, false, now).is_empty());
+    let check_t = open.tasks(chats(&[(2, C::Finished)]));
+    check("a to-check task holds its stage", check_t[&2].state == T::Check && auto_step(&mut m, &open, &check_t, true, None, false, now).is_empty());
+    // The next stage already has a problem task in it: leave it alone.
+    let mixed = board(['x', 'x', '~', ' ', ' ']);
+    let mixed_t = mixed.tasks(chats(&[(3, C::Failed)]));
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, None, false, now);
+    check("no advance into a stage with a failed task", auto_step(&mut m, &mixed, &mixed_t, true, None, false, now).is_empty());
+    let bad = parse("# Stage 1: A\n## [x] 1. a\n# Stage 2: B\n## [ ] 2. b\n## [ ] 2. c\n");
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, None, false, now);
+    m.hold(Held { id: 2, auto: false, mode: None, model: None });
+    check("a board file with errors starts nothing", !bad.errors.is_empty() && auto_step(&mut m, &bad, &bad.tasks(|_| None), true, None, false, now).is_empty());
+
+    // Auto-pause.
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, hot, false, now);
+    check("paused: the advance waits", auto_step(&mut m, &done, &done_t, true, hot, false, now).is_empty() && m.held.len() == 2);
+    check("...and goes when the limit has reset", ids(&auto_step(&mut m, &done, &done_t, true, None, false, now + h)) == [3, 4] && m.held.is_empty());
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, hot, false, now);
+    auto_step(&mut m, &done, &done_t, true, hot, false, now);
+    check("\"Start now anyway\" releases it", ids(&auto_step(&mut m, &done, &done_t, true, hot, true, now)) == [3, 4]);
+    let mut m = AutoMem::default();
+    m.hold(Held { id: 3, auto: false, mode: Some("auto".into()), model: None });
+    m.hold(Held { id: 3, auto: false, mode: None, model: None });
+    m.hold(Held { id: 5, auto: false, mode: None, model: None });
+    check("a start clicked while paused waits", auto_step(&mut m, &done, &done_t, false, hot, false, now).is_empty() && m.held.len() == 2);
+    let a = auto_step(&mut m, &done, &done_t, false, None, false, now + h);
+    check("...then starts with the mode it was clicked with", ids(&a) == [3, 5] && matches!(&a[0], A::Start(h) if h[0].mode.as_deref() == Some("auto")));
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, hot, false, now);
+    auto_step(&mut m, &done, &done_t, true, hot, false, now);
+    m.hold(Held { id: 5, auto: false, mode: None, model: None });
+    auto_step(&mut m, &done, &done_t, false, hot, false, now);
+    check("toggle switched off while waiting: only the clicked start is kept", m.held.iter().map(|h| h.id).collect::<Vec<_>>() == [5]);
+    let started_t = done.tasks(chats(&[(3, C::Busy)]));
+    let mut m = AutoMem::default();
+    m.hold(Held { id: 3, auto: false, mode: None, model: None });
+    check("a waiting start is dropped once the task runs anyway", auto_step(&mut m, &done, &started_t, false, hot, false, now).is_empty() && m.held.is_empty());
+
+    // Auto-continue.
+    let lim = board(['x', 'x', '~', '~', ' ']);
+    let lim_t = lim.tasks(chats(&[(3, C::LimitHit), (4, C::Failed)]));
+    let mut m = AutoMem::default();
+    check("limit stop: nothing while the limit is still full", lim_t[&3].state == T::Paused && auto_step(&mut m, &lim, &lim_t, false, hot, false, now).is_empty() && m.resume_at().get(&3) == Some(&(now + h)));
+    check("...nor with \"Start now anyway\"", auto_step(&mut m, &lim, &lim_t, false, hot, true, now + 60e3).is_empty());
+    check("...nor right at the reset", auto_step(&mut m, &lim, &lim_t, false, None, false, now + h + 1e3).is_empty());
+    check("...nor while the weekly limit holds", auto_step(&mut m, &lim, &lim_t, false, Some(Pause { pct: 95.0, weekly: true, until: Some(now + 9.0 * h) }), false, now + 2.0 * h).is_empty());
+    check("after the reset it continues, the failed one doesn't", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 2.0 * h) == [A::Continue(3)]);
+    check("...once", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 3.0 * h).is_empty() && m.resume_at().is_empty());
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &lim, &lim_t, false, None, false, now);
+    check("a limit stop with no reset time showing waits for you", m.resume_at().is_empty() && auto_step(&mut m, &lim, &lim_t, false, None, false, now + 9.0 * h).is_empty());
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &lim, &lim_t, false, None, false, now);
+    auto_step(&mut m, &lim, &lim_t, false, hot, false, now + 30e3);
+    check("the reset time may show up a moment after the stop", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 2.0 * h) == [A::Continue(3)]);
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &lim, &lim_t, false, None, false, now);
+    auto_step(&mut m, &lim, &lim_t, false, hot, false, now + 2.0 * h);
+    check("...but not hours later", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 5.0 * h).is_empty());
+
+    // Dashboard restart: its chats are gone, so they read as finished.
+    let dead_t = lim.tasks(chats(&[(3, C::Finished), (4, C::Finished)]));
+    check("restart: a task whose chat died shows as to check", dead_t[&3].state == T::Check && dead_t[&4].state == T::Check);
+    let mut m = AutoMem::default();
+    check("restart: nothing is started or continued", auto_step(&mut m, &lim, &dead_t, true, None, false, now).is_empty() && auto_step(&mut m, &lim, &dead_t, true, None, false, now + 9.0 * h).is_empty());
+    println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
+    ok
+}
+
 pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
 
 /// `## [x] 12. Title` -> (status, id, title). None if the line isn't a step heading at all;
@@ -322,6 +526,9 @@ mod tests {
         assert_eq!([1, 2, 3, 4, 5].map(|i| t[&i].state), [T::Done, T::Done, T::Check, T::Ready, T::Waiting]);
         assert_eq!((t[&3].session.as_deref(), t[&4].session.as_deref()), (Some("s3"), None));
     }
+
+    #[test]
+    fn auto_decisions() { assert!(selftest()); }
 
     #[test]
     fn no_stage_headings_is_one_stage_per_step() {

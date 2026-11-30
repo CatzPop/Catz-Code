@@ -365,6 +365,10 @@ fn main() -> eframe::Result {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
         std::process::exit(if update::selftest() { 0 } else { 1 });
     }
+    if std::env::args().any(|a| a == "--board-selftest") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        std::process::exit(if board::selftest() { 0 } else { 1 });
+    }
     if std::env::args().any(|a| a == "--selftest") {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
         selftest();

@@ -1061,7 +1061,13 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         let state = |id: u32| tasks.and_then(|t| t.get(&id)).map(|t| t.state).unwrap_or_else(|| crate::board::task_state(b.step(id).map_or(Status::Todo, |s| s.status), b.stage_of(id).is_some_and(|i| b.stage_locked(i)), None));
         let n = b.stages.len();
         // Under a locked stage `i` (0-based): what has to finish first. A board without stages talks about steps.
-        let lock_hint = |i: usize| match i.checked_sub(1).and_then(|j| b.stages.get(j)).and_then(|s| s.steps.last()) { Some(id) if !b.staged => format!("Unlocks after step {id}"), _ => format!("Unlocks after stage {i}") };
+        let auto = &snap.board_auto;
+        let auto_on = auto.on.contains(&p.path);
+        // Starts that wait for the limit pause to end.
+        let held: &[u32] = auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
+        let at_or_in = |ts: f64| { let w = crate::util::clock_or_in(ts); if w.starts_with("in ") { w } else { format!("at {w}") } };
+        let lock_word = if auto_on { "Starts by itself" } else { "Unlocks" };
+        let lock_hint = |i: usize| match i.checked_sub(1).and_then(|j| b.stages.get(j)).and_then(|s| s.steps.last()) { Some(id) if !b.staged => format!("{lock_word} after step {id}"), _ => format!("{lock_word} after stage {i}") };
         let avail = ui.available_width();
         // Many stages: the finished ones before the current stage fold into one stop, the rest scroll sideways.
         let (gap, min_w, rail) = (24.0, 176.0, 31.0);
@@ -1087,6 +1093,9 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let file = crate::board::path_for(&p.path).to_string_lossy().to_string();
                 if button(ui, "Open file", Btn::Ghost, true).on_hover_text(&file).clicked() { self.b.open_file(&file); }
+                if writable && crate::look::switch(ui, auto_on, "Auto-advance").on_hover_text("When a stage is completely done, the next one starts by itself.\nIt never goes past a failed or to-check task, and waits while a usage limit is nearly full.\nIts chats use the model and permission mode picked on the new-chat screen when you switch this on.").clicked() {
+                    self.b.board_auto_set(&p.path, !auto_on, mode.clone(), model.clone());
+                }
                 if foldable && !fold && button(ui, "Fold finished", Btn::Ghost, true).on_hover_text("Fold the finished stages into one stop").clicked() { self.board_unfold.remove(&p.path); }
             });
         });
@@ -1096,6 +1105,21 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("BOARD.md has a problem. It's shown as it is: nothing here changes it or starts chats until the file is fixed.").font(semibold(12.5)).color(BAD));
                 for e in &b.errors { ui.label(RichText::new(e).size(12.5).color(TEXT)); }
+            });
+        }
+        if let Some(pz) = auto.pause {
+            ui.add_space(8.0);
+            egui::Frame::new().fill(alpha(YOU, 0.08)).stroke(Stroke::new(1.0, alpha(YOU, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                    let head = match pz.until.map(crate::util::clock_or_in) { Some(w) if w.starts_with("in ") => format!("Paused: resets {w}"), Some(w) => format!("Paused until {w}"), None => "Paused until the limit resets".into() };
+                    ui.label(RichText::new(head).font(semibold(12.5)).color(YOU));
+                    ui.label(RichText::new(format!("The {} limit is at {}%. Nothing new starts; running chats keep going.", if pz.weekly { "weekly" } else { "5-hour" }, pz.pct.round() as i64)).size(12.5).color(TEXT));
+                    if !held.is_empty() { ui.label(RichText::new(format!("{} task{} on this board start{} then.", held.len(), if held.len() == 1 { "" } else { "s" }, if held.len() == 1 { "s" } else { "" })).size(12.5).color(DIM)); }
+                    if button(ui, "Start now anyway", Btn::Normal, true).on_hover_text("Stop waiting for this limit: waiting starts go now, and new ones start right away until it resets").clicked() { self.b.board_start_anyway(); }
+                    if !held.is_empty() && button(ui, "Don't start them", Btn::Ghost, true).on_hover_text("Forget the starts that are waiting on this board").clicked() { self.b.board_unhold(&p.path); }
+                });
             });
         }
         ui.add_space(18.0);
@@ -1179,7 +1203,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                             for y in ys { ui.painter().line_segment([egui::pos2(x, y), egui::pos2(x + 14.0, y)], line); }
                         }
                         // One button for the whole stage.
-                        let ids: Vec<u32> = states.iter().filter(|x| x.1 == if kind == Stop::Locked { T::Waiting } else { T::Ready }).map(|x| x.0).collect();
+                        let ids: Vec<u32> = states.iter().filter(|x| x.1 == if kind == Stop::Locked { T::Waiting } else { T::Ready } && !held.contains(&x.0)).map(|x| x.0).collect();
                         if writable && kind != Stop::Done && !ids.is_empty() {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -1190,6 +1214,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                                 let (label, look, tip) = if kind == Stop::Locked { ("Start anyway".to_string(), Btn::Normal, format!("Starts {chats} now, before the stages ahead are done")) }
                                     else if one { ("Start".to_string(), Btn::Primary, "Open a new chat in this project that works on this step".to_string()) }
                                     else { (format!("{} · {chats}", if c == s.steps.len() { "Start stage" } else { "Start the rest" }), Btn::Primary, "Starts a chat for each ready task. They run at the same time.".to_string()) };
+                                let tip = if auto.pause.is_some() { "Paused on the usage limit: they start by themselves when it resets".to_string() } else { tip };
                                 if button(ui, &label, look, true).on_hover_text(tip).clicked() {
                                     if one { self.b.board_start(&p.path, ids[0], mode.clone(), model.clone()); } else { self.b.board_start_many(&p.path, ids.clone(), mode.clone(), model.clone()); }
                                 }
@@ -1215,7 +1240,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             T::Failed => (sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat stopped on an error".into()), BAD),
             T::NeedsYou => (sess.map(|s| s.last_activity.clone().unwrap_or_else(|| s.label.clone())).unwrap_or_else(|| "Its chat is waiting for you".into()), YOU),
             T::Check => ("Its chat ended without marking the step done".into(), YOU),
-            T::Paused => (sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()), YOU),
+            T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&st.id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
+            T::Ready | T::Waiting if held.contains(&st.id) => ("Starts by itself when the pause ends".into(), YOU),
             T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), DIM),
             T::Waiting => (lock_note, DIM2),
             _ => (String::new(), DIM),
@@ -1962,6 +1988,14 @@ fn demo_board(snap: &mut Snapshot, which: &str) {
     let mut tasks = b.tasks(|_| None);
     if which == "board" { for (id, state) in [(4, T::Running), (5, T::Paused), (6, T::NeedsYou), (7, T::Failed), (8, T::Check)] { tasks.insert(id, Task { state, session: Some(format!("demo-{id}")) }); } }
     snap.board_tasks.insert(p.clone(), tasks);
+    snap.board_auto = Default::default();
+    if which == "board" {
+        let until = now_ms() + 47.0 * 60e3;
+        snap.board_auto.on.insert(p.clone());
+        snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) });
+        snap.board_auto.held.insert(p.clone(), vec![9]);
+        snap.board_auto.resume_at.insert(p.clone(), [(5, until)].into());
+    }
     snap.boards.insert(p, Arc::new(b));
     if let Some(p2) = snap.projects.get(1).map(|p| p.path.clone()) {
         let b = parse("# Board: Bot v2\n\n## [x] 1. Slash commands\nRegister /ping and /help.\n\n## [ ] 2. Moderation tools\nWarn, mute and a log channel.\n");

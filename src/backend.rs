@@ -63,6 +63,20 @@ pub struct Snapshot {
     pub boards: HashMap<String, Arc<crate::board::Board>>,
     /// What each board step is doing (its status + the chat started for it): project path -> step id.
     pub board_tasks: HashMap<String, HashMap<u32, crate::board::Task>>,
+    pub board_auto: BoardAuto,
+}
+
+/// The board automation, as the UI shows it (see `board::auto_step`).
+#[derive(Clone, Debug, Default)]
+pub struct BoardAuto {
+    /// Projects whose board has auto-advance on.
+    pub on: HashSet<String>,
+    /// A plan limit is at 90%+ and "Start now anyway" wasn't pressed: nothing new starts.
+    pub pause: Option<crate::board::Pause>,
+    /// Steps that start by themselves when the pause ends: project path -> step ids.
+    pub held: HashMap<String, Vec<u32>>,
+    /// Limit-stopped steps that continue by themselves, and about when (ms): project path -> step id.
+    pub resume_at: HashMap<String, HashMap<u32, f64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +165,12 @@ pub struct Backend {
     pub phone_remap: Mutex<HashMap<String, String>>,
     state_sig: Mutex<u64>,
     boards: Mutex<crate::board::Cache>,
+    /// Boards with auto-advance on: project path -> the (mode, model) their chats start with. Saved in `board-auto.json`.
+    board_auto: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
+    /// What the automation remembers per board. In memory only: a restart starts nothing unasked.
+    board_mem: Mutex<HashMap<String, crate::board::AutoMem>>,
+    /// "Start now anyway": the limit pause is ignored until this time (ms).
+    board_override: AtomicU64,
     feed_key: Mutex<String>,
     me: std::sync::Weak<Backend>,
 }
@@ -158,6 +178,16 @@ pub struct Backend {
 // ---------- persisted small files ----------
 fn projects_file() -> PathBuf { data_dir().join("projects.json") }
 fn chat_meta_file() -> PathBuf { data_dir().join("chat-meta.json") }
+fn board_auto_file() -> PathBuf { data_dir().join("board-auto.json") }
+fn load_board_auto() -> HashMap<String, (Option<String>, Option<String>)> {
+    let v = read_json(&board_auto_file()).unwrap_or(json!({}));
+    v["boards"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), (vstr(x, "mode").map(String::from), vstr(x, "model").map(String::from)))).collect()
+}
+/// What the plan limits mean for the boards. A limit that just reset (stale) holds nothing.
+fn limits_pause(l: &crate::usage::Limits) -> Option<crate::board::Pause> {
+    let w = |x: &Option<crate::usage::Limit>| x.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
+    crate::board::pause(w(&l.five_hour), w(&l.seven_day))
+}
 /// Set by `--shot`: a read-only instance that must not spend tokens (no AI titles, no Fable checks).
 pub static PASSIVE: AtomicBool = AtomicBool::new(false);
 
@@ -300,6 +330,9 @@ impl Backend {
             phone_remap: Mutex::new(HashMap::new()),
             state_sig: Mutex::new(0),
             boards: Mutex::new(Default::default()),
+            board_auto: Mutex::new(load_board_auto()),
+            board_mem: Mutex::new(HashMap::new()),
+            board_override: AtomicU64::new(0),
         });
         b.clone().spawn_threads(rx, jrx);
         b
@@ -574,10 +607,12 @@ impl Backend {
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
         // A step's chat = the newest session the board started for it in that project.
-        let board_tasks = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| out.iter().filter(|s| s.board_step == Some(id) && same_path(&s.cwd, path))
+        let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| out.iter().filter(|s| s.board_step == Some(id) && same_path(&s.cwd, path))
             .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
             .map(|s| (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id))))))).collect();
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, limits: plan_limits(), fable_checking: f.0, fable_error: f.1, boards, board_tasks };
+        let limits = plan_limits();
+        let (board_auto, starts, continues) = self.board_auto_tick(&boards, &board_tasks, &limits, now);
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
@@ -586,12 +621,90 @@ impl Backend {
             for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); }
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h);
             let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);
+            let a = &snap.board_auto;
+            let mut on: Vec<_> = a.on.iter().collect(); on.sort(); on.hash(&mut h);
+            a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);
+            let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
+            let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
             h.finish()
         };
         *self.snapshot.write().unwrap() = Arc::new(snap);
         let mut last = self.state_sig.lock().unwrap();
         let notices = !self.notices.lock().unwrap().is_empty();
-        if *last != sig || notices { *last = sig; drop(last); (self.repaint)(); }
+        if *last != sig || notices { *last = sig; drop(last); (self.repaint)(); } else { drop(last); }
+        // The automation's decisions, now that the snapshot they were made from is the current one.
+        for (project, list) in starts { self.board_start_job(&project, list, false); }
+        for (project, id) in continues { self.board_retry(&project, id, None, None); }
+    }
+
+    /// One look at every board (`board::auto_step`): what to show, which steps to start (with mode and model) and which to continue.
+    /// Called from the state thread; decides only, the caller hands the work to the job worker.
+    #[allow(clippy::type_complexity)]
+    fn board_auto_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, limits: &crate::usage::Limits, now: f64)
+        -> (BoardAuto, Vec<(String, Vec<(u32, Option<String>, Option<String>)>)>, Vec<(String, u32)>) {
+        let (mut starts, mut continues) = (vec![], vec![]);
+        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) { return (BoardAuto::default(), starts, continues); }
+        let pause = limits_pause(limits);
+        let over = now < self.board_override.load(Ordering::Relaxed) as f64;
+        let on = self.board_auto.lock().unwrap().clone();
+        let mut view = BoardAuto { on: on.keys().cloned().collect(), pause: pause.filter(|_| !over), ..Default::default() };
+        let mut mem = self.board_mem.lock().unwrap();
+        mem.retain(|k, _| boards.contains_key(k));
+        for (path, b) in boards {
+            let Some(t) = tasks.get(path) else { continue };
+            let m = mem.entry(path.clone()).or_default();
+            for act in crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now) {
+                match act {
+                    crate::board::AutoAct::Start(held) => {
+                        let saved = on.get(path).cloned().unwrap_or_default();
+                        starts.push((path.clone(), held.into_iter().map(|h| if h.auto { (h.id, saved.0.clone(), saved.1.clone()) } else { (h.id, h.mode, h.model) }).collect()));
+                    }
+                    crate::board::AutoAct::Continue(id) => continues.push((path.clone(), id)),
+                }
+            }
+            if !m.held.is_empty() { view.held.insert(path.clone(), m.held.iter().map(|h| h.id).collect()); }
+            let r = m.resume_at();
+            if !r.is_empty() { view.resume_at.insert(path.clone(), r); }
+        }
+        (view, starts, continues)
+    }
+
+    /// The limit pause in effect right now, for a start the user just clicked.
+    fn board_pause_now(&self) -> Option<crate::board::Pause> {
+        let snap = self.snapshot.read().unwrap().clone();
+        limits_pause(&snap.limits).filter(|_| now_ms() >= self.board_override.load(Ordering::Relaxed) as f64)
+    }
+
+    /// Paused on the limit: keep these starts for when it ends instead of starting them. False = not paused, go ahead.
+    fn board_hold(&self, project: &str, ids: &[u32], mode: &Option<String>, model: &Option<String>) -> bool {
+        if self.board_pause_now().is_none() { return false; }
+        { let mut mem = self.board_mem.lock().unwrap();
+          let m = mem.entry(project.to_string()).or_default();
+          for id in ids { m.hold(crate::board::Held { id: *id, auto: false, mode: mode.clone(), model: model.clone() }); } }
+        self.poke();
+        true
+    }
+
+    /// The board's auto-advance toggle. `mode` / `model` = what the stages it starts by itself run with.
+    pub fn board_auto_set(&self, project: &str, on: bool, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let all = { let mut g = self.board_auto.lock().unwrap(); if on { g.insert(project.to_string(), (mode, model)); } else { g.remove(project); } g.clone() };
+        self.job(move |_| write_json(&board_auto_file(), &json!({ "boards": all.iter().map(|(k, v)| (k.clone(), json!({ "mode": v.0, "model": v.1 }))).collect::<serde_json::Map<String, Value>>() })));
+        self.poke();
+    }
+
+    /// "Start now anyway": ignore the limit pause until that limit resets (5 hours if the time isn't known).
+    pub fn board_start_anyway(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let Some(p) = self.board_pause_now() else { return };
+        self.board_override.store(p.until.unwrap_or(now_ms() + crate::usage::FIVE_HOUR_MS) as u64, Ordering::Relaxed);
+        self.poke();
+    }
+
+    /// Forget the starts that were waiting for the pause to end.
+    pub fn board_unhold(&self, project: &str) {
+        if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.held.clear(); }
+        self.poke();
     }
 
     /// Feed for the open session. Returns a change key so the UI only repaints when something moved.
@@ -808,7 +921,7 @@ Title:")), 60)?;
 
     /// Start a new chat in `project` that works on board step `id`; marks the step in progress once the chat is running.
     pub fn board_start(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
-        if PASSIVE.load(Ordering::Relaxed) { return; }
+        if PASSIVE.load(Ordering::Relaxed) || self.board_hold(project, &[id], &mode, &model) { return; }
         let project = project.to_string();
         self.job(move |b| {
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
@@ -820,17 +933,25 @@ Title:")), 60)?;
     }
 
     /// Start a chat for each of these steps at once (a whole stage: "Start stage"). Steps that aren't "to do" any more are skipped.
+    /// While the limit pause is on they wait for it to end instead (`board_hold`).
     pub fn board_start_many(&self, project: &str, ids: Vec<u32>, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) || self.board_hold(project, &ids, &mode, &model) { return; }
+        self.board_start_job(project, ids.into_iter().map(|id| (id, mode.clone(), model.clone())).collect(), true);
+    }
+
+    /// Start a chat for each `(step, mode, model)`, pause or not. `loud` = say so when the board file can't be used.
+    fn board_start_job(&self, project: &str, list: Vec<(u32, Option<String>, Option<String>)>, loud: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
         self.job(move |b| {
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
-            if let Some(e) = board.errors.first() { b.toast(format!("Board file needs fixing first: {e}"), true); return; }
+            if let Some(e) = board.errors.first() { if loud { b.toast(format!("Board file needs fixing first: {e}"), true); } return; }
             // Not the ones a chat is already on: the heading turns [~] a moment after its chat starts.
             let busy = |id: u32| b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
-            for step in board.steps.iter().filter(|s| ids.contains(&s.id) && s.status == crate::board::Status::Todo && !busy(s.id)) {
-                b.board_start_now(&project, step, mode.clone(), model.clone(), false);
+            for (id, mode, model) in list {
+                let Some(step) = board.step(id).filter(|s| s.status == crate::board::Status::Todo && !busy(s.id)) else { continue };
+                b.board_start_now(&project, step, mode, model, false);
             }
             (b.repaint)();
         });

@@ -200,6 +200,22 @@ pub fn button(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool) -> Response
     button_pad(ui, text, kind, small, if small { Vec2::new(10.0, 5.0) } else { Vec2::new(14.0, 8.0) })
 }
 
+/// On/off switch with its label to the right (the board's "Auto-advance").
+pub fn switch(ui: &mut egui::Ui, on: bool, text: &str) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.5), TEXT);
+    let (tw, th) = (26.0, 14.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(10.0 + tw + 7.0 + galley.size().x + 10.0, galley.size().y + 10.0), Sense::click());
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if hovered { p.rect(rect, 8.0, white(0.05), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let track = egui::Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.center().y - th / 2.0), Vec2::new(tw, th));
+    p.rect(track, th / 2.0, if on { alpha(ACCENT, 0.85) } else { white(0.08) }, Stroke::new(1.0, if on { ACCENT } else { LINE2 }), egui::StrokeKind::Inside);
+    p.circle_filled(egui::pos2(if on { track.right() - th / 2.0 } else { track.left() + th / 2.0 }, track.center().y), th / 2.0 - 2.5, if on { Color32::WHITE } else { DIM });
+    p.galley_with_override_text_color(egui::pos2(track.right() + 7.0, rect.center().y - galley.size().y / 2.0), galley, if on || hovered { TEXT } else { DIM });
+    resp
+}
+
 /// Tiny inline button (e.g. ↻ inside a header meter), the old compact size.
 pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> Response { button_pad(ui, text, Btn::Normal, true, Vec2::new(7.0, 1.0)) }
 
