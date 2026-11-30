@@ -902,10 +902,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                     let (pr, mo, md, da) = (&mut project, &mut model, &mut mode, &mut dir_act);
                     let nd = self.new_dirs.clone();
                     sent = !self.starting && self.composer(ui, &key, false, false, |ui| {
-                        let pn = projects.iter().find(|p| p.path == *pr).map(|p| p.name.clone()).unwrap_or_else(|| if pr.is_empty() { "Pick a project".into() } else { basename(pr) });
-                        egui::ComboBox::from_id_salt("nc_proj").selected_text(format!("📁 {pn}")).show_ui(ui, |ui| {
-                            for p in projects { if ui.selectable_label(p.path == *pr, &p.name).clicked() { *pr = p.path.clone(); } }
-                        });
+                        *da = folders_combo(ui, "nc_proj", pr, &nd, projects, true);
                         let ml = MODELS.iter().find(|m| m.0 == mo.as_str()).map_or("Default model", |m| m.1);
                         egui::ComboBox::from_id_salt("nc_model").selected_text(ml).show_ui(ui, |ui| {
                             for (v, l) in MODELS { if ui.selectable_label(mo.as_str() == v, l).clicked() { *mo = v.into(); } }
@@ -914,13 +911,16 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         egui::ComboBox::from_id_salt("nc_mode").selected_text(dl).show_ui(ui, |ui| {
                             for (v, l) in MODES { if ui.selectable_label(md.as_str() == v, l).clicked() { *md = v.into(); } }
                         });
-                        *da = folders_combo(ui, "nc_dirs", &nd);
                     });
                 });
             });
         });
         if model != self.prefs.model || mode != self.prefs.mode { self.prefs.model = model; self.prefs.mode = mode; self.prefs.save(); }
-        match dir_act { DirAct::Add => self.pick_folders(ui.ctx(), None), DirAct::Remove(i) => { if i < self.new_dirs.len() { self.new_dirs.remove(i); } } DirAct::None => {} }
+        match dir_act {
+            DirAct::Add => self.pick_folders(ui.ctx(), None),
+            DirAct::Set(main, extras) => { project = main; self.new_dirs = extras; }
+            DirAct::None => {}
+        }
         if sent {
             let text = self.drafts.get(&key).cloned().unwrap_or_default();
             let model = Some(self.prefs.model.clone()).filter(|m| !m.is_empty());
@@ -1433,9 +1433,10 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                             for (v, l) in MODELS { if ui.selectable_label(cur_alias == v, l).clicked() && cur_alias != v { self.b.set_chat_model(id, v); } }
                         });
                         r.response.on_hover_text("Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.");
-                        match folders_combo(ui, "chat_dirs", &s.add_dirs) {
+                        let mut main = s.cwd.clone();
+                        match folders_combo(ui, "chat_dirs", &mut main, &s.add_dirs, &snap.projects, false) {
                             DirAct::Add => self.pick_folders(ui.ctx(), Some(id.to_string())),
-                            DirAct::Remove(i) => { let mut l = s.add_dirs.clone(); if i < l.len() { l.remove(i); self.b.set_chat_dirs(id, l); } }
+                            DirAct::Set(_, l) => self.b.set_chat_dirs(id, l),
                             DirAct::None => {}
                         }
                     }
@@ -2078,25 +2079,51 @@ fn close_x(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id) -> bool {
     resp.clicked()
 }
 
-enum DirAct { None, Add, Remove(usize) }
+/// Add = open the folder dialog; Set(main, extras) = the new checked set.
+enum DirAct { None, Add, Set(String, Vec<String>) }
 
-/// "Folders" picker: the chat's extra folders, each with ✕, plus "Add folders…".
-fn folders_combo(ui: &mut egui::Ui, salt: &str, dirs: &[String]) -> DirAct {
+/// The 📁 folder dropdown: a checkbox per project (plus any other checked folder). `main` is the folder
+/// the chat runs in; the other checked ones go to --add-dir. `main_movable` (new chat only): unchecking
+/// main hands it to the next checked folder; in a running chat main is fixed.
+fn folders_combo(ui: &mut egui::Ui, salt: &str, main: &mut String, extras: &[String], projects: &[Project], main_movable: bool) -> DirAct {
     let mut act = DirAct::None;
-    let text = match dirs.len() { 0 => "📁 + Folders".to_string(), 1 => "📁 +1 folder".to_string(), n => format!("📁 +{n} folders") };
-    let r = egui::ComboBox::from_id_salt(salt).selected_text(text).width(120.0).show_ui(ui, |ui| {
-        ui.set_min_width(260.0);
-        if dirs.is_empty() { ui.label(RichText::new("Only the project folder so far").size(11.5).color(DIM)); }
-        for (i, d) in dirs.iter().enumerate() {
+    let name_of = |p: &str| projects.iter().find(|x| same_dir(&x.path, p)).map(|x| x.name.clone()).unwrap_or_else(|| basename(p));
+    let mut text = if main.is_empty() { "📁 Pick a project".to_string() } else { format!("📁 {}", name_of(main)) };
+    if !extras.is_empty() { text.push_str(&format!("  +{}", extras.len())); }
+    // Rows: every project, then checked folders that aren't projects.
+    let mut rows: Vec<(String, String)> = projects.iter().map(|p| (p.path.clone(), p.name.clone())).collect();
+    for d in std::iter::once(&*main).chain(extras) { if !d.is_empty() && !rows.iter().any(|r| same_dir(&r.0, d)) { rows.push((d.clone(), basename(d))); } }
+    let r = egui::ComboBox::from_id_salt(salt).selected_text(text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
+        ui.set_min_width(280.0);
+        ui.label(RichText::new("Check every folder Claude should work in").size(11.5).color(DIM));
+        for (path, name) in &rows {
+            let is_main = !main.is_empty() && same_dir(path, main);
+            let mut on = is_main || extras.iter().any(|d| same_dir(d, path));
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("✕").min_size(Vec2::splat(30.0))).on_hover_text("Remove this folder").clicked() { act = DirAct::Remove(i); }
-                ui.label(RichText::new(d).family(egui::FontFamily::Monospace).size(11.5).color(TEXT));
+                ui.set_min_height(30.0);
+                let r = ui.add_enabled(!is_main || main_movable, egui::Checkbox::new(&mut on, RichText::new(name).color(TEXT)));
+                if is_main { ui.label(RichText::new("main").size(10.5).color(DIM)); }
+                let r = r.on_hover_text(path);
+                if r.changed() {
+                    let mut list: Vec<String> = extras.to_vec();
+                    let mut m = main.clone();
+                    if on {
+                        if m.is_empty() { m = path.clone(); } else { list.push(path.clone()); }
+                    } else if is_main {
+                        if list.is_empty() { return; } // keep at least one folder
+                        m = list.remove(0);
+                    } else {
+                        list.retain(|d| !same_dir(d, path));
+                    }
+                    *main = m.clone();
+                    act = DirAct::Set(m, list);
+                }
             });
         }
         ui.separator();
-        if ui.add(egui::Button::new("Add folders…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { act = DirAct::Add; }
+        if ui.add(egui::Button::new("Other folder…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { act = DirAct::Add; ui.close(); }
     });
-    r.response.on_hover_text("Other folders Claude can read and edit in this chat, besides the project folder (--add-dir). Changing them restarts an idle chat; the conversation carries on.");
+    r.response.on_hover_text("Folders Claude works in. The main one is where the chat runs; the others are added with --add-dir. Changing them restarts an idle chat; the conversation carries on.");
     act
 }
 
