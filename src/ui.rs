@@ -57,7 +57,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// Sidebar share of the window width the user dragged to (None = 40%).
     pub list_frac: Option<f32>,
     /// One-line rows instead of cards in the sidebar: fits many more sessions on screen.
-    pub compact: bool }
+    pub compact: bool,
+    /// Dev board: projects whose board the user closed (hidden from the tabs and the count; BOARD.md stays).
+    pub closed_boards: HashSet<String> }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -69,12 +71,14 @@ impl Prefs {
             collapsed: v["collapsed"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
             model: vstr(&v, "model").unwrap_or("").into(), mode: vstr(&v, "mode").unwrap_or("auto").into(), new_project: vstr(&v, "newProject").unwrap_or("").into(),
             list_frac: v["listFrac"].as_f64().map(|w| w as f32), compact: v["compact"].as_bool().unwrap_or(false),
+            closed_boards: v["closedBoards"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project, "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
-            "model": self.model, "mode": self.mode, "newProject": self.new_project, "listFrac": self.list_frac, "compact": self.compact }));
+            "model": self.model, "mode": self.mode, "newProject": self.new_project, "listFrac": self.list_frac, "compact": self.compact,
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>() }));
     }
 }
 
@@ -360,7 +364,7 @@ impl Ui {
                     self.prefs.sound = !self.prefs.sound; self.prefs.save();
                 }
                 let on = matches!(self.sel, Sel::Board(_));
-                let todo: usize = snap.boards.values().map(|b| b.steps.len() - b.done()).sum();
+                let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b).map(|b| b.steps.len() - b.done()).sum();
                 let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
                 if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Every project's plan as To do / In progress / Done cards").clicked() {
                     if on { self.select(Sel::None); } else { self.select(Sel::Board(String::new())); }
@@ -980,7 +984,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         let model = Some(self.prefs.model.clone()).filter(|m| !m.is_empty());
         let mode = Some(self.prefs.mode.clone());
         // Tabs go in project order (the maps have none).
-        let with: Vec<(usize, &Project, &Arc<crate::board::Board>)> = snap.projects.iter().enumerate().filter_map(|(i, p)| snap.boards.get(&p.path).map(|b| (i, p, b))).collect();
+        let with: Vec<(usize, &Project, &Arc<crate::board::Board>)> = snap.projects.iter().enumerate().filter(|(_, p)| !self.prefs.closed_boards.contains(&p.path)).filter_map(|(i, p)| snap.boards.get(&p.path).map(|b| (i, p, b))).collect();
         let cur: String = if !project.is_empty() { project.to_string() } else { with.iter().find(|x| x.2.done() < x.2.steps.len()).or(with.first()).map(|x| x.1.path.clone()).unwrap_or_default() };
         let pname = snap.projects.iter().find(|p| p.path == cur).map(|p| p.name.clone()).unwrap_or_else(|| basename(&cur));
         let mut go: Option<String> = None;
@@ -992,10 +996,17 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         if board_tab(ui, &p.name, PROJECT_COLORS[*i % PROJECT_COLORS.len()], b.done(), b.steps.len(), p.path == cur).on_hover_text(&p.path).clicked() { go = Some(p.path.clone()); }
                     }
                     let without: Vec<&Project> = snap.projects.iter().filter(|p| !snap.boards.contains_key(&p.path)).collect();
-                    if !without.is_empty() {
+                    let closed: Vec<&Project> = snap.projects.iter().filter(|p| snap.boards.contains_key(&p.path) && self.prefs.closed_boards.contains(&p.path)).collect();
+                    if !without.is_empty() || !closed.is_empty() {
+                        let mut reopen: Option<String> = None;
                         egui::ComboBox::from_id_salt("board_new").selected_text("+ New board").show_ui(ui, |ui| {
                             for p in without { if ui.selectable_label(p.path == cur, &p.name).clicked() { go = Some(p.path.clone()); } }
+                            if !closed.is_empty() {
+                                ui.label(RichText::new("Closed boards").size(11.5).color(DIM2));
+                                for p in closed { if ui.selectable_label(false, format!("Reopen {}", p.name)).on_hover_text(&p.path).clicked() { reopen = Some(p.path.clone()); } }
+                            }
                         });
+                        if let Some(p) = reopen { self.prefs.closed_boards.remove(&p); self.prefs.save(); go = Some(p); }
                     }
                 });
                 ui.add_space(18.0);
@@ -1040,6 +1051,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 ui.horizontal(|ui| {
                     if ui.add_enabled_ui(ready, |ui| button(ui, "Plan it", Btn::Primary, true)).inner.on_hover_text("Opens a new chat that writes the steps").clicked() {
                         let goal = self.drafts.remove(&key).unwrap_or_default();
+                        if self.prefs.closed_boards.remove(&target) { self.prefs.save(); } // planning into a closed board opens it again
                         self.b.board_plan(&target, goal.trim(), mode.clone(), model.clone());
                     }
                     ui.label(RichText::new("Uses the model and permission mode picked on the new-chat screen.").size(11.5).color(DIM2));
@@ -1092,6 +1104,11 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             ui.label(RichText::new(format!("{done} of {total} done")).font(semibold(12.5)).color(if total > 0 && done == total { OK } else { DIM }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let file = crate::board::path_for(&p.path).to_string_lossy().to_string();
+                if button(ui, "Close board", Btn::Ghost, true).on_hover_text("Take this board off the Dev board. BOARD.md stays in the project; reopen it from \"+ New board\".").clicked() {
+                    if auto_on { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
+                    self.prefs.closed_boards.insert(p.path.clone()); self.prefs.save();
+                    self.select(Sel::Board(String::new()));
+                }
                 if button(ui, "Open file", Btn::Ghost, true).on_hover_text(&file).clicked() { self.b.open_file(&file); }
                 if writable && crate::look::switch(ui, auto_on, "Auto-advance").on_hover_text("When a stage is completely done, the next one starts by itself.\nIt never goes past a failed or to-check task, and waits while a usage limit is nearly full.\nIts chats use the model and permission mode picked on the new-chat screen when you switch this on.").clicked() {
                     self.b.board_auto_set(&p.path, !auto_on, mode.clone(), model.clone());
