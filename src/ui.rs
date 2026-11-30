@@ -48,7 +48,7 @@ fn kind_label(k: &str) -> &str { match k { "dashboard" => "💬 chat", "backgrou
 pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { YOU } else { OK } }
 
 #[derive(Clone, PartialEq)]
-pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String) }
+pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
@@ -128,6 +128,9 @@ pub struct Ui {
     list_w_seen: f32,
     win_w_seen: f32,
     list_dragging: bool,
+    /// Usage view: the range the chart shows (0 = last hour .. 4 = last 12 months), and whether it counts all tokens or output only.
+    usage_range: usize,
+    usage_all: bool,
     /// Dev board: the task whose prompt shows under the pipeline, per project path.
     board_pick: HashMap<String, u32>,
     /// Dev board: projects whose finished stages are shown as separate stops instead of folded into one.
@@ -195,7 +198,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
-            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new() }
+            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), usage_range: 1, usage_all: false }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -247,6 +250,7 @@ impl Ui {
         let mut snap = self.b.snapshot.read().unwrap().clone();
         if self.demo.as_deref() == Some("many") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); s.history = Arc::new(crate::history::demo()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
         self.attention = attention(&snap);
@@ -286,6 +290,7 @@ impl Ui {
                 Sel::Session(id) => self.detail(ui, &snap, &id),
                 Sel::New(p) => self.new_chat(ui, &snap, &p),
                 Sel::Board(p) => self.board_view(ui, &snap, &p),
+                Sel::Usage => self.usage_view(ui, &snap),
                 Sel::None => self.overview(ui, &snap),
             });
         self.toasts(ui);
@@ -351,7 +356,7 @@ impl Ui {
                 ui.label(RichText::new(if snap.ready { format!("{live} running · {you} need you") } else { "loading…".into() }).size(11.0).color(DIM));
             });
             ui.add_space(12.0);
-            let right_w = 44.0 + 120.0;
+            let right_w = 44.0 + 120.0 + 80.0;
             let meters_w = (ui.available_width() - right_w).max(100.0);
             egui::ScrollArea::horizontal().id_salt("meters").max_width(meters_w).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -368,6 +373,10 @@ impl Ui {
                 let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
                 if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Every project's plan as To do / In progress / Done cards").clicked() {
                     if on { self.select(Sel::None); } else { self.select(Sel::Board(String::new())); }
+                }
+                let on = self.sel == Sel::Usage;
+                if button(ui, "Usage", if on { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() {
+                    self.select(if on { Sel::None } else { Sel::Usage });
                 }
             });
         });
@@ -971,6 +980,73 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             });
         });
         if let Sel::New(p) = &self.sel { if *p != project { self.prefs.new_project = project.clone(); self.prefs.save(); self.sel = Sel::New(project); } }
+    }
+
+    // ---------- token usage ----------
+    /// Token history: a tile per range (last hour / 24 hours / 7 days / 30 days / 12 months), a bar chart of the picked one, its breakdown.
+    fn usage_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        use crate::history::{Bar, total};
+        use crate::usage::Window;
+        let h = &snap.history;
+        let all = self.usage_all;
+        let val = |w: &Window| if all { w.input + w.output + w.cache_read + w.cache_write } else { w.output };
+        let unit = if all { " tokens" } else { " out" };
+        let hour: Vec<Bar> = snap.usage.last_hour.iter().enumerate().map(|(i, w)| {
+            let m = (11 - i) * 5;
+            Bar { label: if m == 0 { "now".into() } else { format!("-{m}m") }, tip: if m == 0 { "Last 5 minutes".into() } else { format!("{m}–{} min ago", m + 5) }, w: w.clone() }
+        }).collect();
+        let ranges: [(&str, &str, &[Bar]); 5] = [("Last hour", "per 5 minutes", &hour), ("Last 24 hours", "per hour", &h.hours24), ("Last 7 days", "per day", &h.days7), ("Last 30 days", "per day", &h.days30), ("Last 12 months", "per month", &h.months12)];
+        egui::ScrollArea::vertical().id_salt("usage").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin::symmetric(22, 18)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Token usage").font(bold(21.0)).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if chip(ui, "All tokens", all, None).on_hover_text("Input + output + cache write + cache read").clicked() { self.usage_all = true; }
+                        if chip(ui, "Output", !all, None).on_hover_text("Tokens Claude wrote").clicked() { self.usage_all = false; }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if !h.loaded { ui.add(egui::Spinner::new().size(12.0)); }
+                    let off = crate::history::local_offset_ms();
+                    let note = match h.since {
+                        _ if !h.loaded => "Reading your transcripts for the first time…".to_string(),
+                        Some(t) => format!("Counted since {}. Claude Code deletes transcripts after about 30 days; Catz Code keeps these totals.", crate::history::fmt_day(t, off)),
+                        None => "No usage counted yet.".to_string(),
+                    };
+                    ui.label(RichText::new(note).size(12.0).color(DIM));
+                });
+                ui.add_space(14.0);
+                let gap = 10.0;
+                let tw = ((ui.available_width() - gap * 4.0) / 5.0).max(112.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                    for (i, (label, _, bars)) in ranges.iter().enumerate() {
+                        let w = total(bars);
+                        let note = if all { format!("{} requests", w.requests) } else { format!("{} in · {} requests", fmt_tokens(w.input + w.cache_write + w.cache_read), w.requests) };
+                        if range_tile(ui, tw, label, &fmt_tokens(val(&w)), unit, &note, self.usage_range == i).clicked() { self.usage_range = i; }
+                    }
+                });
+                ui.add_space(18.0);
+                let (label, per, bars) = ranges[self.usage_range.min(4)];
+                caps(ui, &format!("{label} · {} {per}", if all { "all tokens" } else { "output tokens" }), DIM);
+                ui.add_space(6.0);
+                let data: Vec<(String, String, u64)> = bars.iter().map(|b| (b.label.clone(), format!("{}\n{}{unit} · {} requests", b.tip, fmt_tokens(val(&b.w)), b.w.requests), val(&b.w))).collect();
+                bar_chart(ui, egui::Id::unique(("usage-chart", self.usage_range)), &data, 230.0, fmt_tokens);
+                ui.add_space(16.0);
+                let w = total(bars);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    let sw = 150.0;
+                    stat_tile(ui, sw, "Output", &fmt_tokens(w.output), "written", ACCENT2).on_hover_text("Tokens Claude wrote");
+                    stat_tile(ui, sw, "Input", &fmt_tokens(w.input), "new", BUSY).on_hover_text("New, uncached input tokens");
+                    stat_tile(ui, sw, "Cache write", &fmt_tokens(w.cache_write), "", PINK).on_hover_text("Input written to the prompt cache");
+                    stat_tile(ui, sw, "Cache read", &fmt_tokens(w.cache_read), "", CYAN).on_hover_text("Earlier context read back from the prompt cache each turn");
+                    stat_tile(ui, sw, "Requests", &w.requests.to_string(), "", DIM).on_hover_text("Model responses");
+                });
+            });
+        });
     }
 
     // ---------- dev board ----------

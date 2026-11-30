@@ -56,6 +56,8 @@ pub struct Snapshot {
     pub sessions: Vec<SessionView>,
     pub projects: Vec<Project>,
     pub usage: UsageSummary,
+    /// Saved token history (hour/day/week/month/year bars), see `history.rs`.
+    pub history: Arc<crate::history::TokenHistory>,
     pub limits: Limits,
     pub fable_checking: bool,
     pub fable_error: Option<String>,
@@ -138,6 +140,7 @@ pub struct Backend {
     pub chats: Chats,
     transcripts: Mutex<Transcripts>,
     usage: Mutex<UsageScanner>,
+    history: Mutex<Arc<crate::history::TokenHistory>>,
     bg_list: Mutex<Vec<Value>>,
     closed: Mutex<(Instant, Vec<Value>)>,
     titles: Mutex<Titles>,
@@ -311,6 +314,7 @@ impl Backend {
             chats: Chats::default(),
             transcripts: Mutex::new(Transcripts::default()),
             usage: Mutex::new(UsageScanner::default()),
+            history: Mutex::new(Arc::new(Default::default())),
             bg_list: Mutex::new(vec![]),
             closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
             titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
@@ -357,6 +361,26 @@ impl Backend {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.usage.lock().unwrap().scan();
             std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 5 } else { 20 }));
+        }); }
+        // Token history: every transcript once (several GB, so its own thread and lock), then only what's appended.
+        // Saved at most once a minute; a `--shot` copy only shows the saved file.
+        { let b = self.clone(); std::thread::spawn(move || {
+            use crate::history::{History, file, local_offset_ms};
+            let path = file();
+            let mut h = History::load(&path);
+            let passive = PASSIVE.load(Ordering::Relaxed);
+            *b.history.lock().unwrap() = Arc::new(h.view(now_ms(), local_offset_ms(), passive));
+            let mut saved: Option<Instant> = None;
+            loop {
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                if !passive {
+                    h.scan();
+                    if h.dirty() && saved.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) { h.save(&path); saved = Some(Instant::now()); }
+                }
+                *b.history.lock().unwrap() = Arc::new(h.view(now_ms(), local_offset_ms(), true));
+                b.poke();
+                std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 30 } else { 120 }));
+            }
         }); }
         // Fable weekly limit check (only when the shared reading is stale; the Node dashboard shares the file).
         { let b = self.clone(); std::thread::spawn(move || loop {
@@ -612,7 +636,8 @@ impl Backend {
             .map(|s| (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id))))))).collect();
         let limits = plan_limits();
         let (board_auto, starts, continues) = self.board_auto_tick(&boards, &board_tasks, &limits, now);
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto };
+        let history = self.history.lock().unwrap().clone();
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};

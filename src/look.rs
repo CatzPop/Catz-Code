@@ -692,3 +692,75 @@ pub fn orbiters(ui: &egui::Ui, c: Pos2, r: f32, cols: [Color32; 3]) {
         ui.painter().circle_filled(q, 2.4, *col);
     }
 }
+
+/// A clickable range tile (usage view): caps label, big value with a small unit, a note; `on` = the range the chart shows.
+pub fn range_tile(ui: &mut egui::Ui, w: f32, label: &str, value: &str, unit: &str, note: &str, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 72.0), Sense::click());
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hovered = resp.hovered();
+    let p = ui.painter().clone();
+    if on {
+        gradient_rrect(&p, rect, 12.0, alpha(ACCENT, 0.22), alpha(ACCENT, 0.05));
+        p.rect_stroke(rect, 12.0, Stroke::new(1.0, alpha(ACCENT2, 0.6)), egui::StrokeKind::Inside);
+    } else {
+        p.rect(rect, 12.0, white(if hovered { 0.06 } else { 0.035 }), Stroke::new(1.0, if hovered { LINE2 } else { LINE }), egui::StrokeKind::Inside);
+    }
+    if hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&label.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.0), color: if on { ACCENT2 } else { DIM }, extra_letter_spacing: 0.9, ..Default::default() });
+    let lg = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(rect.left_top() + Vec2::new(12.0, 9.0), lg, DIM);
+    let vg = p.layout_no_wrap(value.to_string(), bold(21.0), TEXT);
+    let vw = vg.size().x;
+    p.galley(rect.left_top() + Vec2::new(12.0, 23.0), vg, TEXT);
+    p.text(rect.left_top() + Vec2::new(12.0 + vw + 3.0, 45.0), egui::Align2::LEFT_BOTTOM, unit, FontId::proportional(12.0), DIM);
+    let mut job = egui::text::LayoutJob::single_section(note.to_string(), egui::TextFormat { font_id: FontId::proportional(11.0), color: DIM2, ..Default::default() });
+    job.wrap = egui::text::TextWrapping { max_width: w - 20.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let ng = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(rect.left_top() + Vec2::new(12.0, 51.0), ng, DIM2);
+    resp
+}
+
+/// Bar chart (usage view): one series, bars from a baseline with rounded tops, recessive gridlines,
+/// thinned x labels, a tooltip per bar (`(label, tooltip, value)`; `fmt` formats the axis). The last bar is the current period.
+pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)], height: f32, fmt: fn(u64) -> String) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    if bars.is_empty() || !ui.is_rect_visible(rect) { return; }
+    let p = ui.painter().clone();
+    let gutter = 48.0;
+    let plot = Rect::from_min_max(Pos2::new(rect.left() + gutter, rect.top() + 8.0), Pos2::new(rect.right(), rect.bottom() - 22.0));
+    // A "nice" top: 1, 2 or 5 times a power of ten, at or above the biggest bar.
+    let max = bars.iter().map(|b| b.2).max().unwrap_or(0).max(10) as f64;
+    let mag = 10f64.powf(max.log10().floor());
+    let top = [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * mag).find(|v| *v >= max).unwrap_or(10.0 * mag);
+    for i in 0..=2 {
+        let v = top * i as f64 / 2.0;
+        let y = plot.bottom() - plot.height() * i as f32 / 2.0;
+        p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, if i == 0 { LINE2 } else { LINE }));
+        p.text(Pos2::new(plot.left() - 8.0, y), egui::Align2::RIGHT_CENTER, if i == 0 { "0".to_string() } else { fmt(v as u64) }, FontId::proportional(10.5), DIM2);
+    }
+    let n = bars.len();
+    let slot = plot.width() / n as f32;
+    let gap = (slot * 0.22).clamp(2.0, 10.0);
+    let bw = slot - gap;
+    let label_w = bars.iter().map(|b| p.layout_no_wrap(b.0.clone(), FontId::proportional(10.5), DIM2).size().x).fold(0.0, f32::max) + 8.0;
+    let every = ((label_w / slot).ceil() as usize).max(1);
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    for (i, (label, tip, v)) in bars.iter().enumerate() {
+        let x = plot.left() + i as f32 * slot + gap / 2.0;
+        let col = Rect::from_min_max(Pos2::new(x - gap / 2.0, plot.top()), Pos2::new(x + bw + gap / 2.0, plot.bottom()));
+        let hov = hover_pos.is_some_and(|q| col.contains(q));
+        if hov { p.rect_filled(col, 4.0, white(0.04)); }
+        let h = (*v as f64 / top) as f32 * plot.height();
+        if *v > 0 {
+            let bar = Rect::from_min_max(Pos2::new(x, plot.bottom() - h.max(2.0)), Pos2::new(x + bw, plot.bottom()));
+            let r = (bw / 2.0).min(4.0) as u8;
+            let a = if hov || i == n - 1 { 1.0 } else { 0.72 };
+            p.rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, alpha(if i == n - 1 { ACCENT2 } else { ACCENT }, a));
+        }
+        // Thin from the right so the current period always keeps its label.
+        if (n - 1 - i) % every == 0 { p.text(Pos2::new(x + bw / 2.0, plot.bottom() + 5.0), egui::Align2::CENTER_TOP, label, FontId::proportional(10.5), if hov { TEXT } else { DIM2 }); }
+        ui.interact(col, id.with(i), Sense::hover()).on_hover_text(tip);
+    }
+}

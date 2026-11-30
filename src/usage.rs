@@ -25,10 +25,12 @@ pub struct UsageSummary {
     pub by_model_5h: Vec<(String, u64)>,
     pub per_session_today: HashMap<String, (u64, u64)>, // sid -> (output, input incl. cache)
     pub hourly: [u64; 24],
+    /// The last hour in 5-minute slices, oldest first.
+    pub last_hour: [Window; 12],
 }
 
 // DirEntry::metadata is free on Windows (it comes with the directory listing), so no extra stat per file.
-fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, f64)>) {
+pub(crate) fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, f64)>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let Ok(md) = e.metadata() else { continue };
@@ -87,6 +89,8 @@ impl UsageScanner {
                     let p = s.per_session_today.entry(ev.sid.clone()).or_default();
                     p.0 += ev.out; p.1 += ev.inp + ev.cc + ev.cr;
                 }
+                let slice = ((now - ev.ts) / 300e3).floor() as i64;
+                if (0..12).contains(&slice) { add(&mut s.last_hour[11 - slice as usize]); }
                 let h_ago = ((now - ev.ts) / 3600e3).floor() as i64;
                 if (0..24).contains(&h_ago) { s.hourly[23 - h_ago as usize] += ev.out; }
             }

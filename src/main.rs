@@ -12,6 +12,7 @@ mod popup;
 mod transcript;
 mod ui;
 mod update;
+mod history;
 mod usage;
 mod util;
 
@@ -206,6 +207,7 @@ impl Shot {
             match self.view.as_str() {
                 "new" => { let p = snap.projects.first().map(|p| p.path.clone()).unwrap_or_default(); ui.select(ui::Sel::New(p)); }
                 "board" => ui.select(ui::Sel::Board(String::new())), // the dev board: the first board with work left
+                "usage" => ui.select(ui::Sel::Usage),
                 v => {
                     // "first" = the busiest/most recent live session; anything else is a session id.
                     let id = if v == "first" { snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone()) } else { Some(v.to_string()) };

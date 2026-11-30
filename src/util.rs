@@ -194,7 +194,8 @@ pub fn until(ts: f64) -> String {
 }
 
 pub fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) }
+    if n >= 1_000_000_000 { format!("{:.2}B", n as f64 / 1e9) }
+    else if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) }
     else if n >= 1000 { format!("{:.0}k", n as f64 / 1e3) }
     else { n.to_string() }
 }
