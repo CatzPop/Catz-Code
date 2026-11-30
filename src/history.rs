@@ -108,12 +108,16 @@ impl History {
 
     pub fn load(path: &Path) -> History {
         let Ok(b) = fs::read(path) else { return History::default() };
-        decode(&b).unwrap_or_default()
+        decode(&b).unwrap_or_else(|| {
+            // Keep a file we can't read instead of overwriting the only copy of old totals.
+            let _ = fs::rename(path, path.with_extension(format!("bad-{}.bin", now_ms() as u64)));
+            History::default()
+        })
     }
 
     /// Write to a temp file and rename it over, so a crash never leaves half a file.
     pub fn save(&mut self, path: &Path) -> bool {
-        let tmp = path.with_extension("bin.tmp");
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id())); // per process: another copy may save too
         if fs::write(&tmp, self.encode()).is_err() || fs::rename(&tmp, path).is_err() { return false; }
         self.dirty = false;
         true
@@ -312,4 +316,21 @@ fn real_scan() {
     let t = std::time::Instant::now();
     h.scan();
     println!("rescan {:.2}s", t.elapsed().as_secs_f64());
+    // Restart: save, load, scan again; nothing may be counted twice.
+    let dir = std::env::temp_dir().join(format!("catz-history-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("usage-history.bin");
+    assert!(h.save(&p));
+    let mut back = History::load(&p);
+    let before: Vec<(i64, u64, u64)> = back.hours.iter().map(|(k, w)| (*k, w.output, w.requests)).collect();
+    assert_eq!(before, h.hours.iter().map(|(k, w)| (*k, w.output, w.requests)).collect::<Vec<_>>());
+    back.scan();
+    let after: u64 = back.hours.values().map(|w| w.output).sum();
+    println!("after restart + rescan: out {after} (was {all})");
+    assert!(after >= all && after - all < 200_000, "only new lines written meanwhile may add");
+    fs::write(&p, b"junk").unwrap();
+    assert!(History::load(&p).hours.is_empty());
+    assert!(!p.exists() && fs::read_dir(&dir).unwrap().count() == 1, "a bad file is moved aside");
+    let _ = fs::remove_dir_all(&dir);
+    if std::env::var_os("CATZ_HISTORY_WRITE").is_some() { assert!(h.save(&file())); } // seed the real file (the app would write the same)
 }
