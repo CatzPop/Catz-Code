@@ -103,6 +103,8 @@ pub struct Ui {
     answers: HashMap<String, String>,
     qsel: HashMap<String, Vec<HashSet<usize>>>,
     add_project: Option<(String, String)>,
+    /// Rename dialog: (project path, name being edited).
+    rename_project: Option<(String, String)>,
     shown_toasts: Vec<Toast>,
     focus_composer: bool,
     focus_search: bool,
@@ -182,7 +184,7 @@ impl Ui {
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         Ui { b, md: CommonMarkCache::default(), sel: Sel::None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
-            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
+            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
             list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_open: HashSet::new(), board_plan_proj: String::new() }
@@ -280,6 +282,7 @@ impl Ui {
             });
         self.toasts(ui);
         self.add_project_window(ui);
+        self.rename_project_window(ui);
         self.logs_window(ui);
         let ctx = ui.ctx();
         self.text_focus_prev = ctx.text_edit_focused();
@@ -298,7 +301,7 @@ impl Ui {
         }
         let esc = esc_pressed && !typing && !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let ctrl_n = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
-        if esc { if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else { self.select(Sel::None); } }
+        if esc { if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
         if ui.ctx().text_edit_focused() { return; }
@@ -585,6 +588,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 r.context_menu(|ui| {
                     if ui.button("Open folder").clicked() { self.b.open_folder(&p.path); ui.close(); }
                     if ui.button("New chat here").clicked() { self.select(Sel::New(p.path.clone())); ui.close(); }
+                    if ui.button("Rename…").clicked() { self.rename_project = Some((p.path.clone(), p.name.clone())); ui.close(); }
                     if ui.button("Remove from dashboard").clicked() { self.b.remove_project(&p.path); ui.close(); }
                 });
             }
@@ -1770,6 +1774,27 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             });
         });
         if !open || done { self.add_project = None; }
+    }
+
+    fn rename_project_window(&mut self, ui: &mut egui::Ui) {
+        let Some((path, name)) = self.rename_project.as_mut() else { return };
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new(RichText::new("Rename project").font(semibold(15.0))).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+            ui.label(RichText::new(path.as_str()).size(12.0).color(DIM));
+            ui.add_space(4.0);
+            let rn = ui.add(egui::TextEdit::singleline(name).id_salt("rp_name").hint_text(basename(path)).desired_width(400.0));
+            ui.label(RichText::new("Leave empty to use the folder name.").size(11.5).color(DIM));
+            ui.add_space(8.0);
+            let ours = rn.has_focus() || rn.lost_focus();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Save", Btn::Primary, false).clicked() || (ours && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    self.b.rename_project(path, name);
+                    done = true;
+                }
+            });
+        });
+        if !open || done { self.rename_project = None; }
     }
 
     fn logs_window(&mut self, ui: &mut egui::Ui) {

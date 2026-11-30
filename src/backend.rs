@@ -1057,6 +1057,19 @@ Title:")), 60)?;
         true
     }
 
+    /// Changes only the display name; an empty name goes back to the folder name.
+    pub fn rename_project(&self, path: &str, name: &str) {
+        let path = path.to_string();
+        let name = if name.trim().is_empty() { basename(&path) } else { name.trim().into() };
+        self.job(move |b| {
+            let mut list = load_projects();
+            let Some(p) = list.iter_mut().find(|p| norm_path(&p.path) == norm_path(&path)) else { return b.toast("Project not found", true) };
+            p.name = name;
+            save_projects(&list);
+            b.poke();
+        });
+    }
+
     pub fn remove_project(&self, path: &str) {
         let path = path.to_string();
         self.job(move |b| {
