@@ -5,6 +5,10 @@
 //   ## [ ] 1. Title of the step
 //   The full prompt a fresh session needs for this step.
 //   ## [~] 2. In progress      ## [x] 3. Done
+//   # Stage 2: Optional stage heading
+//
+// Stages group steps that can run at the same time; stages themselves go in order. A file with no
+// stage headings has one stage per step (strictly in order).
 //
 // Step numbers are written in the file (never positional), so "step 2" keeps its meaning when steps
 // are inserted. The dashboard never rewrites the file from its parsed copy: status changes are a
@@ -25,11 +29,29 @@ impl Status {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step { pub id: u32, pub status: Status, pub title: String, pub body: String }
 
+/// Steps that can run at the same time. Stages run in file order: one is locked until every stage before it is done.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[allow(dead_code)]
+pub struct Stage {
+    /// From `# Stage 2: Title`. Empty for a step that has no stage heading over it.
+    pub title: String,
+    /// Lines between the stage heading and its first step.
+    pub note: String,
+    /// Ids of its steps, in file order.
+    pub steps: Vec<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Board {
     /// Text above the first step (plan title and notes), without the leading "# ".
     pub intro: String,
     pub steps: Vec<Step>,
+    /// Every step is in exactly one stage. Steps with no stage heading over them are a stage each.
+    #[allow(dead_code)]
+    pub stages: Vec<Stage>,
+    /// The file has at least one stage heading.
+    #[allow(dead_code)]
+    pub staged: bool,
     /// Why the file can't be trusted for writes (bad step heading, duplicate number). Empty = fine.
     pub errors: Vec<String>,
     pub raw: String,
@@ -38,6 +60,19 @@ pub struct Board {
 impl Board {
     pub fn done(&self) -> usize { self.steps.iter().filter(|s| s.status == Status::Done).count() }
     pub fn next_todo(&self) -> Option<&Step> { self.steps.iter().find(|s| s.status == Status::Todo) }
+}
+
+#[allow(dead_code)]
+impl Board {
+    pub fn step(&self, id: u32) -> Option<&Step> { self.steps.iter().find(|s| s.id == id) }
+    /// Index of the stage holding step `id`.
+    pub fn stage_of(&self, id: u32) -> Option<usize> { self.stages.iter().position(|s| s.steps.contains(&id)) }
+    /// Every step of stage `i` is marked done.
+    pub fn stage_done(&self, i: usize) -> bool { self.stages.get(i).is_some_and(|s| s.steps.iter().all(|id| self.step(*id).is_some_and(|x| x.status == Status::Done))) }
+    /// A stage before `i` still has work left, so `i` shouldn't start yet.
+    pub fn stage_locked(&self, i: usize) -> bool { (0..i.min(self.stages.len())).any(|j| !self.stage_done(j)) }
+    /// The first stage with work left. None when everything is done (or the board is empty).
+    pub fn current_stage(&self) -> Option<usize> { (0..self.stages.len()).find(|&i| !self.stage_done(i)) }
 }
 
 pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
@@ -56,24 +91,48 @@ fn parse_heading(line: &str) -> Option<Result<(Status, u32, String), String>> {
     Some(Ok((status, id, title)))
 }
 
+/// `# Stage 2: Ports` / `# Stage: Ports` / `# Stage 2` -> the title ("" if none). The number is only for the reader: stages go in file order.
+fn parse_stage(line: &str) -> Option<String> {
+    let head = line.get(..7)?;
+    if !head.eq_ignore_ascii_case("# stage") { return None; }
+    let rest = line[7..].trim_start();
+    if !(rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit() || c == ':')) { return None; }
+    Some(rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')', ':', '-', ' ']).trim().to_string())
+}
+
 pub fn parse(raw: &str) -> Board {
     let mut b = Board { raw: raw.to_string(), ..Default::default() };
     let mut intro: Vec<&str> = vec![];
     let mut cur: Option<(Step, Vec<&str>)> = None;
+    // Steps before the first stage heading (all of them in a file without stages), then the headed stages with their note lines.
+    let mut lead: Vec<u32> = vec![];
+    let mut stages: Vec<(Stage, Vec<&str>)> = vec![];
     let flush = |cur: &mut Option<(Step, Vec<&str>)>, b: &mut Board| if let Some((mut s, body)) = cur.take() { s.body = body.join("\n").trim().to_string(); b.steps.push(s); };
     for line in raw.lines() {
         let line = line.trim_end_matches('\r');
+        if let Some(title) = parse_stage(line) {
+            flush(&mut cur, &mut b);
+            stages.push((Stage { title, ..Default::default() }, vec![]));
+            continue;
+        }
         match parse_heading(line) {
             Some(Ok((status, id, title))) => {
                 flush(&mut cur, &mut b);
                 if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {id} appears twice")); }
+                match stages.last_mut() { Some((s, _)) => s.steps.push(id), None => lead.push(id) }
                 cur = Some((Step { id, status, title, body: String::new() }, vec![]));
             }
-            Some(Err(e)) => { b.errors.push(e); if let Some((_, body)) = cur.as_mut() { body.push(line); } else { intro.push(line); } }
-            None => if let Some((_, body)) = cur.as_mut() { body.push(line); } else { intro.push(line); },
+            other => {
+                if let Some(Err(e)) = other { b.errors.push(e); }
+                // A line outside every step is board intro, or the note under a stage heading.
+                if let Some((_, body)) = cur.as_mut() { body.push(line); } else if let Some((_, note)) = stages.last_mut() { note.push(line); } else { intro.push(line); }
+            }
         }
     }
     flush(&mut cur, &mut b);
+    b.staged = !stages.is_empty();
+    b.stages = lead.into_iter().map(|id| Stage { steps: vec![id], ..Default::default() })
+        .chain(stages.into_iter().filter(|(s, _)| !s.steps.is_empty()).map(|(mut s, note)| { s.note = note.join("\n").trim().to_string(); s })).collect();
     b.intro = intro.iter().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_string();
     b
 }
@@ -196,5 +255,57 @@ mod tests {
         assert!(empty.steps.is_empty() && empty.errors.is_empty());
         // Other "## " headings are body text, not errors.
         assert_eq!(parse("## [ ] 1. a\n## Notes\nhi").steps[0].body, "## Notes\nhi");
+    }
+
+    #[test]
+    fn no_stage_headings_is_one_stage_per_step() {
+        let b = parse(SAMPLE);
+        assert!(!b.staged);
+        assert_eq!(b.stages.iter().map(|s| s.steps.clone()).collect::<Vec<_>>(), vec![vec![1], vec![2], vec![3]]);
+        assert!(b.stages.iter().all(|s| s.title.is_empty()));
+        assert!(b.stage_done(0) && !b.stage_done(1));
+        assert!(!b.stage_locked(0) && !b.stage_locked(1) && b.stage_locked(2));
+        assert_eq!(b.current_stage(), Some(1));
+        assert_eq!(b.stage_of(3), Some(2));
+    }
+
+    const STAGED: &str = "# Board: Port\nNotes.\n\n## [x] 1. Crate\nSet up.\n\n# Stage 2: Ports\nThese don't share files.\n\n## [x] 2. Sync\nA\n## [~] 3. Score\nB\n## [ ] 4. Export\n\n# stage 3 - Switch over\n## [ ] 5. Remove fallbacks\n# Stage: Empty\n";
+
+    #[test]
+    fn parses_stages() {
+        let b = parse(STAGED);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(b.staged);
+        assert_eq!(b.intro, "Board: Port\nNotes.");
+        // The step before the first heading is its own stage; a heading with no steps is dropped.
+        assert_eq!(b.stages.iter().map(|s| (s.title.as_str(), s.steps.clone())).collect::<Vec<_>>(), vec![("", vec![1]), ("Ports", vec![2, 3, 4]), ("Switch over", vec![5])]);
+        assert_eq!(b.stages[1].note, "These don't share files.");
+        // The heading ends the step above it instead of joining its prompt.
+        assert_eq!(b.step(1).unwrap().body, "Set up.");
+        assert_eq!(b.step(4).unwrap().body, "");
+        assert_eq!(b.steps.len(), 5);
+        assert!(b.stage_done(0) && !b.stage_done(1) && !b.stage_done(2) && !b.stage_done(9));
+        assert!(!b.stage_locked(1) && b.stage_locked(2));
+        assert_eq!(b.current_stage(), Some(1));
+        assert_eq!(b.stage_of(3), Some(1));
+        assert_eq!(b.stage_of(9), None);
+    }
+
+    #[test]
+    fn stage_headings_and_status_edits() {
+        // Marking the last open steps of a stage unlocks the next; only those characters change.
+        let out = with_status(&with_status(STAGED, 3, Status::Done).unwrap(), 4, Status::Done).unwrap();
+        assert_eq!(out, STAGED.replace("## [~] 3.", "## [x] 3.").replace("## [ ] 4.", "## [x] 4."));
+        let b = parse(&out);
+        assert!(b.stage_done(1) && !b.stage_locked(2));
+        assert_eq!(b.current_stage(), Some(2));
+        assert_eq!(parse(&with_status(&out, 5, Status::Done).unwrap()).current_stage(), None);
+        // Only real stage headings count.
+        for not in ["# Stages of the plan", "# Stage fright", "## Stage 2: x", "#Stage 2", "# Sta", "# Stagé"] { assert_eq!(parse_stage(not), None, "{not}"); }
+        assert_eq!(parse_stage("# Stage 2: Ports").as_deref(), Some("Ports"));
+        assert_eq!(parse_stage("# Stage: Ports").as_deref(), Some("Ports"));
+        assert_eq!(parse_stage("# STAGE 12").as_deref(), Some(""));
+        assert_eq!(parse("# Board: x\n# Stage 1: A\n## [ ] 1. a\n# Stages of grief\n").steps[0].body, "# Stages of grief");
+        assert!(parse("").stages.is_empty() && parse("").current_stage().is_none());
     }
 }
