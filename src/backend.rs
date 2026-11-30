@@ -1008,7 +1008,7 @@ Title:")), 60)?;
         let exists = crate::board::path_for(project).exists();
         let text = format!("Plan this as steps on the project board, for work that will take several sessions. Don't start the work itself.\n\n{goal}\n\n---\n{}\n{}",
             crate::board::FORMAT,
-            if exists { "The board already exists: keep its steps and numbers as they are, and add the new steps after them." } else { "Create BOARD.md." });
+            if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, in new stages, numbered on from its highest step number." } else { "Create BOARD.md." });
         let project = project.to_string();
         self.job(move |b| { if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], true) { b.toast(e, true); } (b.repaint)(); });
     }

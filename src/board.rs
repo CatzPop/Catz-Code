@@ -417,11 +417,16 @@ pub fn set_status(project: &str, id: u32, status: Status) -> Result<(), String> 
 /// The format, as told to Claude when it plans a board or is asked about one.
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\
 # Board: <plan name>\n<short notes about the overall goal>\n\n\
+# Stage 1: <stage title>\n\
 ## [ ] 1. <step title>\n<a few lines a fresh session with no memory of this chat can start from: the goal, the main files, decisions it couldn't work out from the code, how to check it's done.>\n\n\
-## [ ] 2. <next step>\n...\n\n\
+## [ ] 2. <another step of this stage>\n...\n\n\
+# Stage 2: <next stage title>\n\
+## [ ] 3. <step>\n...\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
-Status goes in the brackets: [ ] to do, [~] in progress, [x] done. Step numbers are fixed ids: never renumber; a new step gets the next unused number. \
-Order steps so each can be done in one session and builds on the ones before.";
+Status goes in the brackets: [ ] to do, [~] in progress, [x] done. Step numbers are fixed ids, unique in the whole file and counting on across stages: never renumber; a new step gets the next unused number. \
+Each step must fit in one session. Stages run in order; the steps of one stage may all run at the same time, in separate sessions. \
+So steps in the same stage must not depend on each other and must not edit the same files; a step that needs another's result, or touches the same files, goes in a later stage. \
+A stage heading is a line starting `# Stage` (one #, never `## [`); a stage may hold a single step. A board without stage headings runs its steps strictly in order, one at a time.";
 
 /// Appended to every dashboard chat's system prompt (`--append-system-prompt`), so "do step 3" works in any chat.
 pub fn system_note() -> String {
@@ -529,6 +534,15 @@ mod tests {
 
     #[test]
     fn auto_decisions() { assert!(selftest()); }
+
+    #[test]
+    fn format_example_parses_as_stages() {
+        // The example Claude is shown must itself be a valid staged board.
+        let b = parse(&FORMAT[FORMAT.find("# Board:").unwrap()..]);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert!(b.staged);
+        assert_eq!(b.stages.iter().map(|s| s.steps.clone()).collect::<Vec<_>>(), vec![vec![1, 2], vec![3]]);
+    }
 
     #[test]
     fn no_stage_headings_is_one_stage_per_step() {
