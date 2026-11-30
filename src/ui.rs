@@ -48,7 +48,7 @@ fn kind_label(k: &str) -> &str { match k { "dashboard" => "💬 chat", "backgrou
 pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { YOU } else { OK } }
 
 #[derive(Clone, PartialEq)]
-pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for every project. */ Board(String) }
+pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String) }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
@@ -1102,10 +1102,10 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
 
         // Stops
         let mut area = egui::ScrollArea::horizontal().id_salt(("pipe", &p.path)).auto_shrink([false, true]);
-        // Too many stops to fit: the first time a board shows, start at the current stage (once, so it never fights the user's scrolling).
+        // Too many stops to fit: the first time a board shows, start at the current stage if it would be off screen (once, so it never fights the user's scrolling).
         if !fits(k) && self.board_scrolled.as_deref() != Some(p.path.as_str()) {
             self.board_scrolled = Some(p.path.clone());
-            if let Some(c) = cols.iter().position(|c| matches!(c, Col::Stage(i) if *i == lead)) { area = area.horizontal_scroll_offset((c as f32 * (col_w + gap) - 40.0).max(0.0)); }
+            if let Some(c) = cols.iter().position(|c| matches!(c, Col::Stage(i) if *i == lead)).filter(|c| (*c + 1) as f32 * col_w + *c as f32 * gap > avail) { area = area.horizontal_scroll_offset((c as f32 * (col_w + gap) - 40.0).max(0.0)); }
         }
         area.show(ui, |ui| {
             ui.horizontal_top(|ui| {
