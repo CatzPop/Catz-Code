@@ -62,7 +62,6 @@ pub struct Snapshot {
     /// Task boards (`<project>/BOARD.md`) by project path; projects without one are absent.
     pub boards: HashMap<String, Arc<crate::board::Board>>,
     /// What each board step is doing (its status + the chat started for it): project path -> step id.
-    #[allow(dead_code)]
     pub board_tasks: HashMap<String, HashMap<u32, crate::board::Task>>,
 }
 
@@ -821,7 +820,6 @@ Title:")), 60)?;
     }
 
     /// Start a chat for each of these steps at once (a whole stage: "Start stage"). Steps that aren't "to do" any more are skipped.
-    #[allow(dead_code)]
     pub fn board_start_many(&self, project: &str, ids: Vec<u32>, mode: Option<String>, model: Option<String>) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
@@ -840,7 +838,6 @@ Title:")), 60)?;
 
     /// Carry on with a step whose chat stopped (failed, hit the limit, or finished without marking it done): same chat, so it keeps what it did.
     /// A step whose chat the dashboard no longer lists gets a new one.
-    #[allow(dead_code)]
     pub fn board_retry(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();

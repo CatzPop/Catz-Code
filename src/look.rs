@@ -192,38 +192,6 @@ pub fn ctx_bar(ui: &mut egui::Ui, pct: f64) {
     if w > 0.0 { p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), 2.0, bar_color(pct)); }
 }
 
-/// Board step checkbox (32px target): empty box = to do, blue ring + dot = in progress, green box + tick = done.
-pub fn step_check(ui: &mut egui::Ui, status: crate::board::Status) -> Response {
-    use crate::board::Status;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    let p = ui.painter();
-    let b = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
-    let hov = resp.hovered();
-    match status {
-        Status::Done => {
-            p.rect_filled(b, 5.0, if hov { OK.gamma_multiply(0.8) } else { OK });
-            let c = b.center();
-            p.line(vec![c + Vec2::new(-4.5, 0.5), c + Vec2::new(-1.2, 3.8), c + Vec2::new(4.8, -3.6)], Stroke::new(2.2, Color32::from_rgb(0x0b, 0x0d, 0x12)));
-        }
-        Status::Working => {
-            p.rect_stroke(b, 5.0, Stroke::new(1.8, BUSY), egui::StrokeKind::Inside);
-            p.circle_filled(b.center(), 3.5, BUSY);
-        }
-        Status::Todo => { p.rect_stroke(b, 5.0, Stroke::new(1.5, if hov { TEXT } else { DIM }), egui::StrokeKind::Inside); }
-    }
-    resp
-}
-
-/// Thin progress bar filling the available width (board done/total).
-pub fn progress_bar(ui: &mut egui::Ui, frac: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 3.0, white(0.08));
-    let w = rect.width() * frac.clamp(0.0, 1.0);
-    if w > 0.0 { p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), 3.0, color); }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Btn { Normal, Primary, Ghost, Danger }
 
@@ -391,6 +359,84 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) -> Respon
     resp
 }
 
+// ---------- dev board pipeline ----------
+
+pub fn task_color(s: crate::board::TaskState) -> Color32 {
+    use crate::board::TaskState as T;
+    match s { T::Done => OK, T::Running => BUSY, T::NeedsYou | T::Paused => YOU, T::Failed => BAD, T::Check => ACCENT2, T::Ready => TEXT, T::Waiting => DIM2 }
+}
+
+pub fn task_word(s: crate::board::TaskState) -> &'static str {
+    use crate::board::TaskState as T;
+    match s { T::Done => "done", T::Running => "running", T::NeedsYou => "needs you", T::Failed => "failed", T::Check => "to check", T::Paused => "paused", T::Ready => "ready", T::Waiting => "waiting" }
+}
+
+/// 18px state glyph of a board task: green tick box = done, blue ring + dot = running, yellow "?" = needs you,
+/// red "!" = failed, dashed box = to check, yellow pause = stopped on the limit, empty box = ready (dimmer = waiting).
+pub fn task_glyph(ui: &mut egui::Ui, state: crate::board::TaskState) {
+    use crate::board::TaskState as T;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    let col = task_color(state);
+    match state {
+        T::Done => {
+            p.rect_filled(rect, 5.0, OK);
+            p.line(vec![c + Vec2::new(-4.5, 0.5), c + Vec2::new(-1.2, 3.8), c + Vec2::new(4.8, -3.6)], Stroke::new(2.2, Color32::from_rgb(0x06, 0x24, 0x14)));
+        }
+        T::Running => { p.circle_stroke(c, 8.2, Stroke::new(1.6, col)); p.circle_filled(c, 4.0, col); }
+        T::NeedsYou => { p.circle_stroke(c, 8.2, Stroke::new(1.6, col)); p.text(c, egui::Align2::CENTER_CENTER, "?", bold(11.5), col); }
+        T::Paused => {
+            p.circle_stroke(c, 8.2, Stroke::new(1.6, col));
+            for dx in [-2.5, 2.5] { p.line_segment([c + Vec2::new(dx, -3.5), c + Vec2::new(dx, 3.5)], Stroke::new(2.0, col)); }
+        }
+        T::Failed => { p.rect_stroke(rect, 5.0, Stroke::new(1.6, col), egui::StrokeKind::Inside); p.text(c, egui::Align2::CENTER_CENTER, "!", bold(11.5), col); }
+        T::Check => {
+            let r = rect.shrink(0.8);
+            for (a, b) in [(r.left_top(), r.right_top()), (r.right_top(), r.right_bottom()), (r.right_bottom(), r.left_bottom()), (r.left_bottom(), r.left_top())] {
+                p.extend(Shape::dashed_line(&[a, b], Stroke::new(1.6, col), 3.0, 2.4));
+            }
+        }
+        T::Ready => { p.rect_stroke(rect, 5.0, Stroke::new(1.5, DIM2), egui::StrokeKind::Inside); }
+        T::Waiting => { p.rect_stroke(rect, 5.0, Stroke::new(1.5, PANEL3), egui::StrokeKind::Inside); }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stop { Done, Current, Locked }
+
+/// One stop of the board pipeline: a 32px circle with the stage number (a tick when `label` is empty) at the left
+/// of a `w`-wide row, and the line running on to the next stop `gap` further right (none after the last one).
+pub fn stage_stop(ui: &mut egui::Ui, w: f32, gap: f32, label: &str, kind: Stop, last: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
+    let p = ui.painter();
+    let c = Pos2::new(rect.left() + 16.0, rect.center().y);
+    if !last { p.line_segment([Pos2::new(c.x + 26.0, c.y), Pos2::new(rect.right() + gap - 10.0, c.y)], Stroke::new(2.0, if kind == Stop::Done { OK } else { LINE2 })); }
+    let ink = match kind {
+        Stop::Done => { p.circle_filled(c, 16.0, OK); Color32::from_rgb(0x06, 0x24, 0x14) }
+        Stop::Current => { p.circle_stroke(c, 15.0, Stroke::new(2.0, ACCENT)); ACCENT2 }
+        Stop::Locked => { p.circle_stroke(c, 15.0, Stroke::new(2.0, LINE2)); DIM }
+    };
+    if label.is_empty() { p.line(vec![c + Vec2::new(-5.5, 0.5), c + Vec2::new(-1.5, 4.5), c + Vec2::new(6.0, -4.5)], Stroke::new(2.4, ink)); }
+    else { p.text(c, egui::Align2::CENTER_CENTER, label, bold(if label.len() > 2 { 11.0 } else { 13.5 }), ink); }
+}
+
+/// Board tab: project colour dot · name · done/total. `on` = the board being shown.
+pub fn board_tab(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, total: usize, on: bool) -> Response {
+    let g = ui.painter().layout_no_wrap(name.to_string(), if on { semibold(13.0) } else { FontId::proportional(13.0) }, TEXT);
+    let cg = ui.painter().layout_no_wrap(format!("{done}/{total}"), FontId::proportional(11.5), DIM2);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0 + 8.0 + 8.0 + g.size().x + 8.0 + cg.size().x + 12.0, 34.0), Sense::click());
+    let p = ui.painter();
+    let hov = resp.hovered();
+    p.rect(rect, 17.0, if on { PANEL2 } else if hov { white(0.04) } else { Color32::TRANSPARENT }, Stroke::new(1.0, if on || hov { LINE2 } else { LINE }), egui::StrokeKind::Inside);
+    let y = rect.center().y;
+    p.circle_filled(Pos2::new(rect.left() + 16.0, y), 4.0, color);
+    let x = rect.left() + 28.0;
+    p.galley_with_override_text_color(Pos2::new(x, y - g.size().y / 2.0), g.clone(), if on || hov { TEXT } else { DIM });
+    p.galley(Pos2::new(x + g.size().x + 8.0, y - cg.size().y / 2.0), cg, DIM2);
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
 
 // ---------- the fun layer: living background, activity timeline, stat HUD ----------
 

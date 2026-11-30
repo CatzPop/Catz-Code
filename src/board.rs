@@ -31,7 +31,6 @@ pub struct Step { pub id: u32, pub status: Status, pub title: String, pub body: 
 
 /// Steps that can run at the same time. Stages run in file order: one is locked until every stage before it is done.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[allow(dead_code)]
 pub struct Stage {
     /// From `# Stage 2: Title`. Empty for a step that has no stage heading over it.
     pub title: String,
@@ -49,7 +48,6 @@ pub struct Board {
     /// Every step is in exactly one stage. Steps with no stage heading over them are a stage each.
     pub stages: Vec<Stage>,
     /// The file has at least one stage heading.
-    #[allow(dead_code)]
     pub staged: bool,
     /// Why the file can't be trusted for writes (bad step heading, duplicate number). Empty = fine.
     pub errors: Vec<String>,
@@ -58,7 +56,6 @@ pub struct Board {
 
 impl Board {
     pub fn done(&self) -> usize { self.steps.iter().filter(|s| s.status == Status::Done).count() }
-    pub fn next_todo(&self) -> Option<&Step> { self.steps.iter().find(|s| s.status == Status::Todo) }
 }
 
 impl Board {
@@ -70,7 +67,6 @@ impl Board {
     /// A stage before `i` still has work left, so `i` shouldn't start yet.
     pub fn stage_locked(&self, i: usize) -> bool { (0..i.min(self.stages.len())).any(|j| !self.stage_done(j)) }
     /// The first stage with work left. None when everything is done (or the board is empty).
-    #[allow(dead_code)]
     pub fn current_stage(&self) -> Option<usize> { (0..self.stages.len()).find(|&i| !self.stage_done(i)) }
     /// Every step's state. `chat(id)` = the latest chat started for that step: its session id and how it's doing.
     pub fn tasks(&self, chat: impl Fn(u32) -> Option<(String, ChatState)>) -> std::collections::HashMap<u32, Task> {
@@ -105,7 +101,6 @@ pub enum ChatState { Busy, NeedsYou, Finished, Failed, LimitHit }
 pub struct Task {
     pub state: TaskState,
     /// The chat started for it from the board, while the dashboard still lists it.
-    #[allow(dead_code)]
     pub session: Option<String>,
 }
 
@@ -280,7 +275,6 @@ mod tests {
         assert_eq!(b.steps[1].body, "Move with WASD.\nShoot.");
         assert_eq!((b.steps[2].id, b.steps[2].status, b.steps[2].title.as_str(), b.steps[2].body.as_str()), (3, Status::Todo, "Enemies", ""));
         assert_eq!(b.done(), 1);
-        assert_eq!(b.next_todo().map(|s| s.id), Some(3));
     }
 
     #[test]
