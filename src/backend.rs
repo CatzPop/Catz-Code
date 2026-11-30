@@ -643,11 +643,12 @@ impl Backend {
     fn board_auto_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, limits: &crate::usage::Limits, now: f64)
         -> (BoardAuto, Vec<(String, Vec<(u32, Option<String>, Option<String>)>)>, Vec<(String, u32)>) {
         let (mut starts, mut continues) = (vec![], vec![]);
-        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) { return (BoardAuto::default(), starts, continues); }
         let pause = limits_pause(limits);
         let over = now < self.board_override.load(Ordering::Relaxed) as f64;
         let on = self.board_auto.lock().unwrap().clone();
         let mut view = BoardAuto { on: on.keys().cloned().collect(), pause: pause.filter(|_| !over), ..Default::default() };
+        // A read-only copy (`--shot`) shows the toggle and the pause, and decides nothing.
+        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) { return (view, starts, continues); }
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k));
         for (path, b) in boards {
