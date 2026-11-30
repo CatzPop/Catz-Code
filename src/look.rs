@@ -161,6 +161,21 @@ pub fn orb_sized(ui: &mut egui::Ui, level: Level, live: bool, size: f32) {
     }
 }
 
+/// Small status mark for the one-line sidebar rows: a spinner while working, otherwise an 8px dot in the status colour.
+pub fn status_dot(ui: &mut egui::Ui, level: Level, live: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter().clone();
+    if level == Level::Busy && live {
+        let t = animate(ui, rect);
+        p.circle_stroke(c, 5.5, Stroke::new(2.0, alpha(BUSY, 0.2)));
+        arc(&p, c, 5.5, t * TAU / 0.9, FRAC_PI_2 * 1.6, Stroke::new(2.0, BUSY));
+    } else {
+        let col = match level { Level::You => YOU, Level::Failed => BAD, Level::Ready => OK, Level::Busy => BUSY, Level::Done => DONE };
+        p.circle_filled(c, 4.0, col);
+    }
+}
+
 /// Small rounded label with a tinted background (CSS .badge).
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) {
     let (bg, fg) = if tint { (alpha(color, 0.15), color) } else { (white(0.06), DIM) };

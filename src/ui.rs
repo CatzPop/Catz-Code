@@ -546,8 +546,6 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 if button(ui, "✦ New chat", Btn::Primary, false).on_hover_text("Ctrl+N").clicked() { let p = self.default_project(snap); self.select(Sel::New(p)); }
                 if button(ui, "+ Project", Btn::Normal, false).on_hover_text("Add a project folder").clicked() { self.add_project = Some((String::new(), String::new())); }
                 self.phone_button(ui);
-                let (icon, tip) = if self.prefs.compact { ("▦", "Showing compact rows. Click for cards.") } else { ("☰", "Showing cards. Click for compact rows (fits many more sessions).") };
-                if button(ui, icon, Btn::Normal, false).on_hover_text(tip).clicked() { self.prefs.compact = !self.prefs.compact; self.prefs.save(); }
                 let sid = egui::Id::unique("search_box");
                 let focused = ui.memory(|m| m.has_focus(sid));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -607,7 +605,6 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, LINE));
 
         let groups = self.groups(snap);
-        let compact = self.prefs.compact;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(8.0);
             ui.set_width(ui.available_width() - 6.0);
@@ -625,13 +622,11 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 self.group_header(ui, path, name, list, collapsed);
                 // An empty project is just its header (the "+ chat" button is on it): no filler line, tight spacing.
                 if list.is_empty() { ui.add_space(2.0); continue; }
-                ui.add_space(if compact { 3.0 } else { 6.0 });
+                ui.add_space(2.0);
                 if !collapsed {
-                    for s in list {
-                        if compact { self.row(ui, s); ui.add_space(3.0); } else { self.card(ui, s, ""); ui.add_space(8.0); }
-                    }
+                    for s in list { self.row(ui, s); }
                 }
-                ui.add_space(if compact { 10.0 } else { 14.0 });
+                ui.add_space(10.0);
             }
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Ctrl+N new chat · / search · J K move · Esc close").size(11.5).color(DIM2));
@@ -745,54 +740,54 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() + 1.5, r.top() + 12.0), egui::pos2(r.left() + 4.5, r.bottom() - 12.0)), 2.0, alpha(c, if done { 0.3 } else { 0.85 }));
         }
         if busy { sweep(ui, inner.rect); }
-        self.card_interact(ui, s, key, id, inner.rect, selected);
+        let _ = self.card_interact(ui, s, key, id, inner.rect, selected);
         if let Some(r) = close_slot { if close_x(ui, r, id.with("x")) { self.b.chat_close(&s.session_id); } }
     }
 
-    /// Compact one-line row (☰ mode): orb · name · what it's doing · when. About 42px, so 15-20 sessions fit.
+    /// Sidebar row, one line: status dot · name · model · tokens written today · when. Hovering one of our live
+    /// chats swaps the time for a soft ✕; what it's doing right now is the row's tooltip.
     fn row(&mut self, ui: &mut egui::Ui, s: &SessionView) {
         let selected = self.sel == Sel::Session(s.session_id.clone());
         let id = egui::Id::unique(("row", &s.session_id));
-        let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
         let you = s.level == Level::You;
-        let busy = s.live && s.level == Level::Busy;
-        let done = s.level == Level::Done;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
+        let quiet = !s.live && !you;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+        // Geometric hover (not the row's response): the ✕ sits on top and would steal it, making the ✕ flicker away.
+        let hovered = ui.rect_contains_pointer(rect);
+        let closable = s.is_our_chat && s.live;
         let p = ui.painter();
-        let fill = if selected { Color32::from_rgb(0x22, 0x1d, 0x1c) } else if hovered { Color32::from_rgb(0x1a, 0x1d, 0x24) } else if you { Color32::from_rgb(0x1d, 0x1a, 0x14) } else { Color32::from_rgb(0x12, 0x14, 0x1a) };
-        let stroke = if selected { alpha(ACCENT, 0.75) } else if you { alpha(YOU, 0.4) } else if hovered { LINE2 } else { LINE };
-        p.rect(rect, 10.0, fill, Stroke::new(if selected { 1.5 } else { 1.0 }, stroke), egui::StrokeKind::Inside);
-        if s.live || you { p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left() + 1.5, rect.top() + 9.0), egui::pos2(rect.left() + 4.0, rect.bottom() - 9.0)), 2.0, level_color(s.level)); }
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-        let ui2 = &mut cui;
-        if done && !hovered && !selected { ui2.set_opacity(0.65); }
-        ui2.spacing_mut().item_spacing.x = 10.0;
-        orb_sized(ui2, s.level, s.live, 20.0);
-        let name_w = (ui2.available_width() * 0.42).clamp(90.0, 260.0);
-        ui2.allocate_ui_with_layout(Vec2::new(name_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_width(name_w);
-            ui.add(egui::Label::new(RichText::new(&s.name).font(semibold(14.0)).color(TEXT)).truncate().selectable(false));
-        });
+        if selected { p.rect_filled(rect, 6.0, Color32::from_rgb(0x23, 0x28, 0x33)); }
+        else if hovered { p.rect_filled(rect, 6.0, Color32::from_rgb(0x1f, 0x23, 0x2b)); }
         let mut close_slot: Option<egui::Rect> = None;
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        let ui2 = &mut cui;
+        ui2.spacing_mut().item_spacing.x = 9.0;
+        status_dot(ui2, s.level, s.live);
         ui2.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if s.is_our_chat && s.live { close_slot = Some(ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover()).0); }
-            let ts = s.last_ts.max(s.started_at);
-            if ts > 0.0 { ui.add(egui::Label::new(RichText::new(ago(ts)).size(12.0).color(DIM2)).selectable(false)); }
-            if you { pill(ui, &s.label, YOU, true); }
-            if s.agents_running > 0 { ui.add(egui::Label::new(RichText::new(format!("🤖{}", s.agents_running)).size(12.0).color(BUSY)).selectable(false)); }
+            let (tr, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
+            if closable && hovered { close_slot = Some(tr); }
+            else {
+                let ts = s.last_ts.max(s.started_at);
+                let when = ago(ts).replace("just now", "now").replace(" ago", "");
+                ui.painter().text(tr.right_center(), egui::Align2::RIGHT_CENTER, when, egui::FontId::proportional(11.5), DIM2);
+            }
+            let (kr, _) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), Sense::hover());
+            if let Some((o, _)) = s.tokens_today { ui.painter().text(kr.right_center(), egui::Align2::RIGHT_CENTER, fmt_tokens(o), egui::FontId::proportional(11.5), DIM2); }
+            if let Some(m) = &s.model { ui.add(egui::Label::new(RichText::new(pretty_model(m)).size(11.5).color(DIM)).selectable(false)); }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(s.last_activity.as_deref().unwrap_or("")).size(12.5).color(if busy { Color32::from_rgb(0xa9, 0xb1, 0xc4) } else { DIM2 })).truncate().selectable(false));
+                let col = if you { Color32::from_rgb(0xff, 0xe3, 0xa3) } else if quiet { DIM } else { TEXT };
+                ui.add(egui::Label::new(RichText::new(&s.name).size(13.5).color(col)).truncate().selectable(false));
             });
         });
-        if busy { sweep(ui, rect); }
-        self.card_interact(ui, s, "", id, rect, selected);
-        if let Some(r) = close_slot { if close_x(ui, r, id.with("x")) { self.b.chat_close(&s.session_id); } }
+        let resp = self.card_interact(ui, s, "", id, rect, selected);
+        if let Some(a) = s.last_activity.as_deref().filter(|a| !a.is_empty()) { resp.on_hover_text(a); }
+        if let Some(r) = close_slot { if close_x_soft(ui, r, id.with("x")) { self.b.chat_close(&s.session_id); } }
     }
 
     /// Click / hover / context menu shared by cards and rows.
     /// (The ✕ close button is registered after this so it sits on top and gets the click.)
-    fn card_interact(&mut self, ui: &mut egui::Ui, s: &SessionView, key: &str, id: egui::Id, rect: egui::Rect, selected: bool) {
+    fn card_interact(&mut self, ui: &mut egui::Ui, s: &SessionView, key: &str, id: egui::Id, rect: egui::Rect, selected: bool) -> egui::Response {
         let resp = ui.interact(rect, id, Sense::click());
         if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         if resp.clicked() { self.select(Sel::Session(s.session_id.clone())); }
@@ -802,6 +797,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             if let Some(u) = &s.remote_url { if ui.button("Open in claude.ai").clicked() { self.b.open_url(u); ui.close(); } }
             if ui.button("Copy session id").clicked() { ui.ctx().copy_text(s.session_id.clone()); ui.close(); }
         });
+        resp
     }
 
     // ---------- overview ----------
@@ -2211,6 +2207,21 @@ fn sparkline(ui: &mut egui::Ui, hourly: &[u64; 24]) {
 }
 
 /// Round ✕ button for closing a chat from the list. Painted as two lines (glyphs render inconsistently here).
+/// The sidebar row's ✕: just a small grey cross until the pointer is on it, then a faint red tile.
+fn close_x_soft(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id) -> bool {
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_text("Close chat (stops its Claude process; type to it again to pick it back up)");
+    let hov = resp.hovered();
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let p = ui.painter();
+    let c = rect.center();
+    if hov { p.rect_filled(rect, 6.0, alpha(BAD, 0.14)); }
+    let k = 3.5;
+    let st = Stroke::new(1.4, if hov { Color32::from_rgb(0xf0, 0x8a, 0x84) } else { DIM2 });
+    p.line_segment([c + Vec2::new(-k, -k), c + Vec2::new(k, k)], st);
+    p.line_segment([c + Vec2::new(-k, k), c + Vec2::new(k, -k)], st);
+    resp.clicked()
+}
+
 fn close_x(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id) -> bool {
     let resp = ui.interact(rect, id, Sense::click()).on_hover_text("Close chat (stops its Claude process; type to it again to pick it back up)");
     let hov = resp.hovered();
