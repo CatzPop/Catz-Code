@@ -53,6 +53,9 @@ pub enum Sel { None, New(String), Session(String), /** Dev board: one project's 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
 
+#[derive(Default)]
+struct AddProject { path: String, name: String, kind: usize, desc: String, model: Option<String> }
+
 pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<String>, pub collapsed: HashSet<String>, pub model: String, pub mode: String, pub new_project: String,
     /// Sidebar share of the window width the user dragged to (None = 40%).
     pub list_frac: Option<f32>,
@@ -106,7 +109,7 @@ pub struct Ui {
     dir_rx: std::sync::mpsc::Receiver<(Option<String>, Vec<String>)>,
     answers: HashMap<String, String>,
     qsel: HashMap<String, Vec<HashSet<usize>>>,
-    add_project: Option<(String, String)>,
+    add_project: Option<AddProject>,
     /// Rename dialog: (project path, name being edited).
     rename_project: Option<(String, String)>,
     shown_toasts: Vec<Toast>,
@@ -374,6 +377,10 @@ impl Ui {
                 if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Every project's plan as To do / In progress / Done cards").clicked() {
                     if on { self.select(Sel::None); } else { self.select(Sel::Board(String::new())); }
                 }
+                let working = self.b.busy_chat_count();
+                if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, false).on_hover_text("Stop every chat that is working right now").clicked() {
+                    self.b.chat_interrupt_all();
+                }
                 let on = self.sel == Sel::Usage;
                 if button(ui, "Usage", if on { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() {
                     self.select(if on { Sel::None } else { Sel::Usage });
@@ -553,7 +560,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, "✦ New chat", Btn::Primary, false).on_hover_text("Ctrl+N").clicked() { let p = self.default_project(snap); self.select(Sel::New(p)); }
-                if button(ui, "+ Project", Btn::Normal, false).on_hover_text("Add a project folder").clicked() { self.add_project = Some((String::new(), String::new())); }
+                if button(ui, "+ Project", Btn::Normal, false).on_hover_text("Add a project folder").clicked() { self.add_project = Some(AddProject::default()); }
                 self.phone_button(ui);
                 let sid = egui::Id::unique("search_box");
                 let focused = ui.memory(|m| m.has_focus(sid));
@@ -760,7 +767,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         let id = egui::Id::unique(("row", &s.session_id));
         let you = s.level == Level::You;
         let quiet = !s.live && !you;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
         // Geometric hover (not the row's response): the ✕ sits on top and would steal it, making the ✕ flicker away.
         let hovered = ui.rect_contains_pointer(rect);
         let closable = s.is_our_chat && s.live;
@@ -774,19 +781,19 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         status_dot(ui2, s.level, s.live);
         ui2.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let (tr, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
+            let (tr, _) = ui.allocate_exact_size(Vec2::new(32.0, 30.0), Sense::hover());
             if closable && hovered { close_slot = Some(tr); }
             else {
                 let ts = s.last_ts.max(s.started_at);
                 let when = ago(ts).replace("just now", "now").replace(" ago", "");
-                ui.painter().text(tr.right_center(), egui::Align2::RIGHT_CENTER, when, egui::FontId::proportional(11.5), DIM2);
+                ui.painter().text(tr.right_center(), egui::Align2::RIGHT_CENTER, when, egui::FontId::proportional(12.5), DIM2);
             }
-            let (kr, _) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), Sense::hover());
-            if let Some((o, _)) = s.tokens_today { ui.painter().text(kr.right_center(), egui::Align2::RIGHT_CENTER, fmt_tokens(o), egui::FontId::proportional(11.5), DIM2); }
-            if let Some(m) = &s.model { ui.add(egui::Label::new(RichText::new(pretty_model(m)).size(11.5).color(DIM)).selectable(false)); }
+            let (kr, _) = ui.allocate_exact_size(Vec2::new(36.0, 30.0), Sense::hover());
+            if let Some((o, _)) = s.tokens_today { ui.painter().text(kr.right_center(), egui::Align2::RIGHT_CENTER, fmt_tokens(o), egui::FontId::proportional(12.5), DIM2); }
+            if let Some(m) = &s.model { ui.add(egui::Label::new(RichText::new(pretty_model(m)).size(12.5).color(DIM)).selectable(false)); }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let col = if you { Color32::from_rgb(0xff, 0xe3, 0xa3) } else if quiet { DIM } else { TEXT };
-                ui.add(egui::Label::new(RichText::new(&s.name).size(13.5).color(col)).truncate().selectable(false));
+                ui.add(egui::Label::new(RichText::new(&s.name).size(15.0).color(col)).truncate().selectable(false));
             });
         });
         let resp = self.card_interact(ui, s, "", id, rect, selected);
@@ -916,9 +923,10 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                     let nd = self.new_dirs.clone();
                     sent = !self.starting && self.composer(ui, &key, false, false, |ui| {
                         *da = folders_combo(ui, "nc_proj", pr, &nd, projects, true);
-                        let ml = MODELS.iter().find(|m| m.0 == mo.as_str()).map_or("Default model", |m| m.1);
+                        let dflt = default_model_label(pr);
+                        let ml = if mo.is_empty() { dflt.as_str() } else { MODELS.iter().find(|m| m.0 == mo.as_str()).map_or("Default model", |m| m.1) };
                         egui::ComboBox::from_id_salt("nc_model").selected_text(ml).show_ui(ui, |ui| {
-                            for (v, l) in MODELS { if ui.selectable_label(mo.as_str() == v, l).clicked() { *mo = v.into(); } }
+                            for (v, l) in MODELS { if ui.selectable_label(mo.as_str() == v, if v.is_empty() { dflt.as_str() } else { l }).clicked() { *mo = v.into(); } }
                         });
                         let dl = MODES.iter().find(|m| m.0 == md.as_str()).map_or("Auto permissions", |m| m.1);
                         egui::ComboBox::from_id_salt("nc_mode").selected_text(dl).show_ui(ui, |ui| {
@@ -1623,9 +1631,10 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         // Model: a running chat switches live from its next turn; otherwise it's used when the chat starts again.
                         let cur = chat.as_ref().and_then(|c| c.model.clone()).or(s.saved_model.clone()).unwrap_or_default();
                         let cur_alias = model_alias(&cur);
-                        let ml = if cur_alias.is_empty() && !cur.is_empty() { pretty_model(&cur) } else { MODELS.iter().find(|m| m.0 == cur_alias).map_or("Default model", |m| m.1).to_string() };
+                        let ml = if cur_alias.is_empty() && !cur.is_empty() { pretty_model(&cur) } else { if cur_alias.is_empty() { default_model_label(&s.cwd) } else { MODELS.iter().find(|m| m.0 == cur_alias).map_or("Default model", |m| m.1).to_string() } };
+                        let dflt = default_model_label(&s.cwd);
                         let r = egui::ComboBox::from_id_salt("chat_model").selected_text(ml).show_ui(ui, |ui| {
-                            for (v, l) in MODELS { if ui.selectable_label(cur_alias == v, l).clicked() && cur_alias != v { self.b.set_chat_model(id, v); } }
+                            for (v, l) in MODELS { if ui.selectable_label(cur_alias == v, if v.is_empty() { dflt.as_str() } else { l }).clicked() && cur_alias != v { self.b.set_chat_model(id, v); } }
                         });
                         r.response.on_hover_text("Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.");
                         let mut main = s.cwd.clone();
@@ -1951,21 +1960,42 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
     }
 
     fn add_project_window(&mut self, ui: &mut egui::Ui) {
-        let Some((path, name)) = self.add_project.as_mut() else { return };
+        let Some(ap) = self.add_project.as_mut() else { return };
         let mut open = true;
         let mut done = false;
-        egui::Window::new(RichText::new("Add a project folder").font(semibold(15.0))).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
-            ui.label(RichText::new("Folder path").size(12.0).color(DIM));
-            let rp = ui.add(egui::TextEdit::singleline(path).id_salt("ap_path").hint_text("D:\\My Game").desired_width(400.0));
+        egui::Window::new(RichText::new("Add a project").font(semibold(15.0))).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+            ui.label(RichText::new("Folder path (created if it does not exist)").size(12.0).color(DIM));
+            let rp = ui.add(egui::TextEdit::singleline(&mut ap.path).id_salt("ap_path").hint_text(r"D:\My Game").desired_width(400.0));
             ui.add_space(4.0);
             ui.label(RichText::new("Display name (optional)").size(12.0).color(DIM));
-            let rn = ui.add(egui::TextEdit::singleline(name).id_salt("ap_name").desired_width(400.0));
+            let rn = ui.add(egui::TextEdit::singleline(&mut ap.name).id_salt("ap_name").desired_width(400.0));
+            ui.add_space(8.0);
+            ui.label(RichText::new("What is it for? (only used if you create the project files)").size(12.0).color(DIM));
+            egui::ComboBox::from_id_salt("ap_kind").width(400.0).selected_text(crate::scaffold::KINDS[ap.kind].0).show_ui(ui, |ui| {
+                for (i, k) in crate::scaffold::KINDS.iter().enumerate() { if ui.selectable_label(ap.kind == i, k.0).clicked() { ap.kind = i; ap.model = None; } }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("One line about it (optional)").size(12.0).color(DIM));
+            let rd = ui.add(egui::TextEdit::singleline(&mut ap.desc).id_salt("ap_desc").desired_width(400.0));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Default model").size(12.0).color(DIM));
+            let rec = crate::scaffold::KINDS[ap.kind].1;
+            let cur = ap.model.clone().unwrap_or_else(|| rec.to_string());
+            let cl = MODELS.iter().find(|m| m.0 == cur).map_or("Default model", |m| m.1);
+            egui::ComboBox::from_id_salt("ap_model").width(400.0).selected_text(format!("{cl}{}", if cur == rec { " (suggested)" } else { "" })).show_ui(ui, |ui| {
+                for (v, l) in MODELS { if ui.selectable_label(cur == v, l).clicked() { ap.model = Some(v.into()); } }
+            });
             ui.add_space(8.0);
             // Enter only counts from this window's fields (a single-line field drops focus on Enter), not from the composer.
-            let ours = [&rp, &rn].iter().any(|r| r.has_focus() || r.lost_focus());
+            let ours = [&rp, &rn, &rd].iter().any(|r| r.has_focus() || r.lost_focus());
+            let enter = ours && ui.input(|i| i.key_pressed(Key::Enter));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, "Add", Btn::Primary, false).clicked() || (ours && ui.input(|i| i.key_pressed(Key::Enter))) {
-                    done = self.b.add_project(path, name);
+                if button(ui, "Create project files", Btn::Primary, false).on_hover_text("CLAUDE.md, BOARD.md, rules, codebase-map skill and the default model. Existing files are kept.").clicked() || enter {
+                    let model = ap.model.clone().unwrap_or_else(|| rec.to_string());
+                    done = self.b.add_project(&ap.path, &ap.name, Some((ap.kind, ap.desc.clone(), model)));
+                }
+                if button(ui, "Add without files", Btn::Normal, false).on_hover_text("Only add the folder to the dashboard").clicked() {
+                    done = self.b.add_project(&ap.path, &ap.name, None);
                 }
             });
         });
@@ -2139,7 +2169,7 @@ fn demo_sessions(snap: &mut Snapshot) {
 }
 
 fn user_bubble(ui: &mut egui::Ui, text: &str, who: &str, maxw: f32) {
-    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| { ui.add_space(4.0); ui.label(RichText::new(who).size(11.0).color(DIM2)); });
         let r = egui::Frame::new().fill(Color32::from_rgb(0x3d, 0x29, 0x25)).stroke(Stroke::new(1.0, alpha(ACCENT, 0.38)))
@@ -2147,7 +2177,7 @@ fn user_bubble(ui: &mut egui::Ui, text: &str, who: &str, maxw: f32) {
             .shadow(Shadow { offset: [0, 6], blur: 20, spread: 0, color: alpha(ACCENT, 0.14) })
             .show(ui, |ui| {
                 ui.set_max_width(maxw * 0.86 - 26.0);
-                ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap().selectable(true));
+                ui.with_layout(Layout::top_down(Align::Min), |ui| { ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap().selectable(true)); });
             }).response.rect;
         // A faint warm highlight on the top-left, like the web bubble's gradient.
         let p = ui.painter().with_clip_rect(r.shrink(2.0));

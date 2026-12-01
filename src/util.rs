@@ -367,3 +367,44 @@ pub fn write_png(path: &str, w: u32, h: u32, rgba: &[eframe::egui::Color32]) -> 
     chunk(&mut out, b"IHDR", &ihdr); chunk(&mut out, b"IDAT", &z); chunk(&mut out, b"IEND", &[]);
     std::fs::write(path, out)
 }
+
+/// What Claude Code picks when no `--model` is passed, as a label ("Default (Sonnet)"): the project's
+/// `.claude/settings.local.json`, then `.claude/settings.json`, then `~/.claude/settings.json`. Cached for a few seconds (called per frame).
+pub fn default_model_label(cwd: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((t, s)) = cache.lock().unwrap().get(cwd) { if t.elapsed().as_secs() < 5 { return s.clone(); } }
+    let mut files = vec![];
+    if !cwd.is_empty() { files.push(Path::new(cwd).join(".claude").join("settings.local.json")); files.push(Path::new(cwd).join(".claude").join("settings.json")); }
+    files.push(claude_dir().join("settings.json"));
+    let m = files.iter().find_map(|f| read_json(f).and_then(|v| vstr(&v, "model").filter(|m| !m.is_empty()).map(String::from)));
+    let label = match m {
+        Some(m) => { let low = m.to_lowercase(); let a = ["opus", "fable", "sonnet", "haiku"].iter().find(|a| low == **a).map(|a| { let mut c = a.chars(); c.next().unwrap().to_uppercase().chain(c).collect::<String>() }); format!("Default ({})", a.unwrap_or_else(|| pretty_model(&m))) }
+        None => "Default model".into(),
+    };
+    cache.lock().unwrap().insert(cwd.into(), (Instant::now(), label.clone()));
+    label
+}
+
+#[cfg(test)]
+mod default_model_tests {
+    use super::*;
+    #[test]
+    fn default_label_follows_local_then_project_settings() {
+        let d = std::env::temp_dir().join(format!("catz-dm-{}", std::process::id()));
+        let c = d.join(".claude");
+        fs::create_dir_all(&c).unwrap();
+        let p = d.to_string_lossy().to_string();
+        fs::write(c.join("settings.json"), r#"{"model":"haiku"}"#).unwrap();
+        assert_eq!(default_model_label(&p), "Default (Haiku)");
+        let d2 = d.join("b"); fs::create_dir_all(d2.join(".claude")).unwrap();
+        let p2 = d2.to_string_lossy().to_string();
+        fs::write(d2.join(".claude").join("settings.json"), r#"{"model":"haiku"}"#).unwrap();
+        fs::write(d2.join(".claude").join("settings.local.json"), r#"{"model":"opus"}"#).unwrap();
+        assert_eq!(default_model_label(&p2), "Default (Opus)");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
