@@ -1735,14 +1735,15 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 // The timeline rail goes under everything: reserve its slot now, fill it once the node positions are known.
                 let rail = ui.painter().add(egui::Shape::Noop);
                 let mut nodes: Vec<Option<(egui::Pos2, Color32)>> = Vec::with_capacity(feed.feed.len() + 1); // None breaks the rail
-                let mut prev_tool = false;
+                let (mut prev_tool, mut prev_user) = (false, false);
                 for (i, m) in feed.feed.iter().enumerate() {
-                    let is_tool = matches!(m.kind, FeedKind::Tool);
-                    if i > 0 { ui.add_space(if is_tool && prev_tool { 2.0 } else { 10.0 }); }
-                    prev_tool = is_tool;
+                    let (is_tool, is_user) = (matches!(m.kind, FeedKind::Tool), matches!(m.kind, FeedKind::User));
+                    // Tool steps stay tight; text gets air around it, most of it around what the user said.
+                    if i > 0 { ui.add_space(if is_tool && prev_tool { 2.0 } else if is_user || prev_user { MSG_GAP } else { TEXT_GAP }); }
+                    (prev_tool, prev_user) = (is_tool, is_user);
                     let node = ui.push_id(i, |ui| match m.kind {
-                        FeedKind::User => { user_bubble(ui, &m.text, &format!("You · {}", ago(m.ts)), maxw); None }
-                        FeedKind::Claude => Some((self.claude_bubble(ui, &m.text, &format!("Claude · {}", ago(m.ts)), maxw), ACCENT)),
+                        FeedKind::User => { user_bubble(ui, &m.text, &ago(m.ts), maxw); None }
+                        FeedKind::Claude => { self.claude_text(ui, &m.text, maxw); None }
                         FeedKind::Tool => Some((timeline_step(ui, &m.text, m.done, working, maxw), tool_style(&m.text).0)),
                     }).inner;
                     nodes.push(node);
@@ -1750,8 +1751,9 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 let draft = chat.as_ref().map(|c| c.draft.clone()).filter(|d| !d.is_empty());
                 let asking = chat.as_ref().is_some_and(|c| !c.pending.is_empty());
                 if let Some(d) = draft {
-                    ui.add_space(10.0);
-                    nodes.push(Some((self.claude_bubble(ui, &d, "Claude · typing", maxw), ACCENT)));
+                    ui.add_space(TEXT_GAP);
+                    self.claude_text(ui, &d, maxw);
+                    nodes.push(None);
                 } else if working && !asking {
                     ui.add_space(12.0);
                     let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User);
@@ -1769,20 +1771,13 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         });
     }
 
-    fn claude_bubble(&mut self, ui: &mut egui::Ui, text: &str, who: &str, maxw: f32) -> egui::Pos2 {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 9.0;
-            let av = avatar(ui, 28.0, false);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(RichText::new(who).size(11.0).color(DIM2));
-                egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius { nw: 5, ne: 16, sw: 16, se: 16 }).inner_margin(Margin::symmetric(13, 9)).show(ui, |ui| {
-                    ui.set_max_width((maxw * 0.96 - 37.0 - 26.0).max(120.0));
-                    CommonMarkViewer::new().show(ui, &mut self.md, text);
-                });
-            });
-            av.center()
-        }).inner
+    /// What Claude said: plain text on the page (no bubble, no avatar), in a reading column.
+    fn claude_text(&mut self, ui: &mut egui::Ui, text: &str, maxw: f32) {
+        ui.scope(|ui| {
+            ui.set_max_width(maxw.min(MSG_COL));
+            ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(MSG_FONT));
+            CommonMarkViewer::new().show(ui, &mut self.md, text);
+        });
     }
 
     fn pending_card(&mut self, ui: &mut egui::Ui, id: &str, p: &Pending) {
@@ -2168,21 +2163,29 @@ fn demo_sessions(snap: &mut Snapshot) {
     }).collect();
 }
 
-fn user_bubble(ui: &mut egui::Ui, text: &str, who: &str, maxw: f32) {
-    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.horizontal(|ui| { ui.add_space(4.0); ui.label(RichText::new(who).size(11.0).color(DIM2)); });
-        let r = egui::Frame::new().fill(Color32::from_rgb(0x3d, 0x29, 0x25)).stroke(Stroke::new(1.0, alpha(ACCENT, 0.38)))
-            .corner_radius(CornerRadius { nw: 16, ne: 16, sw: 16, se: 5 }).inner_margin(Margin::symmetric(13, 8))
-            .shadow(Shadow { offset: [0, 6], blur: 20, spread: 0, color: alpha(ACCENT, 0.14) })
-            .show(ui, |ui| {
-                ui.set_max_width(maxw * 0.86 - 26.0);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| { ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap().selectable(true)); });
-            }).response.rect;
-        // A faint warm highlight on the top-left, like the web bubble's gradient.
-        let p = ui.painter().with_clip_rect(r.shrink(2.0));
-        radial_glow(&p, r.left_top(), Vec2::new(r.width() * 0.8, r.height() * 1.4), ACCENT2, 0.10);
+/// Reading column of the chat feed, its text size, and the gaps around messages (user message / Claude text next to tool steps).
+const MSG_COL: f32 = 740.0;
+const MSG_FONT: f32 = 15.0;
+const MSG_GAP: f32 = 32.0;
+const TEXT_GAP: f32 = 20.0;
+
+/// What the user said: a quiet bubble on the right of the reading column, as wide as its text, the time under it.
+fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) {
+    let col = maxw.min(MSG_COL);
+    let (px, py) = (16.0, 11.0);
+    let font = egui::FontId::proportional(MSG_FONT);
+    let wrap = (col * 0.85 - px * 2.0).max(80.0);
+    let w = (ui.painter().layout(text.to_string(), font.clone(), TEXT, wrap).size().x.ceil() + 1.0).min(wrap);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space((col - w - px * 2.0).max(0.0));
+        egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(px as i8, py as i8)).show(ui, |ui| {
+            ui.set_width(w);
+            ui.add(egui::Label::new(RichText::new(text).font(font).color(TEXT)).wrap().selectable(true));
+        });
     });
+    ui.add_space(-1.0);
+    ui.allocate_ui_with_layout(Vec2::new(col, 14.0), Layout::right_to_left(Align::Center), |ui| { ui.add_space(4.0); ui.label(RichText::new(when).size(11.0).color(DIM2)); });
 }
 
 /// "45s", "12m", "3h 05m", "2d 4h".
