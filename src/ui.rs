@@ -1544,10 +1544,13 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             }
         });
         let on_main = cur == "main" || cur == "master" || cur.starts_with("detached");
-        let r = ui.add_enabled_ui(!on_main, |ui| button(ui, "⇪ Push & merge to main", Btn::Normal, false)).inner
-            .on_hover_text(format!("Tell Claude to push {cur} and merge it into main"))
-            .on_disabled_hover_text(if cur.starts_with("detached") { "No branch is checked out (detached HEAD)".to_string() } else { format!("Already on {cur}. Use Push to branch… to push it.") });
-        egui::Popup::menu(&r).show(|ui| {
+        // Not inside add_enabled_ui: a scope breaks the wrapped toolbar row and the button runs off the edge.
+        if on_main {
+            button(ui, "⇪ Push & merge to main", Btn::Ghost, false)
+                .on_hover_text(if cur.starts_with("detached") { "No branch is checked out (detached HEAD)".to_string() } else { format!("Already on {cur}. Use Push to branch… to push it.") });
+        }
+        let r = if on_main { None } else { Some(button(ui, "⇪ Push & merge to main", Btn::Normal, false).on_hover_text(format!("Tell Claude to push {cur} and merge it into main"))) };
+        if let Some(r) = r { egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(260.0);
             ui.label(RichText::new(format!("Push {cur} and merge it into main?")).font(semibold(12.5)).color(TEXT));
             ui.label(RichText::new("Claude will commit, push the branch, merge into main and push main. It stops on conflicts.").size(12.0).color(DIM));
@@ -1555,7 +1558,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 send = Some(format!("Push the branch `{cur}` and merge it into `main`: commit any uncommitted changes from this session first (one-line conventional commit message), push `{cur}`, then merge `{cur}` into `main` and push `main`. You have my go-ahead for these pushes and the merge. If there's a merge conflict, failing check, or main is protected, stop and tell me instead of forcing anything. Never force-push. When done, tell me the merge commit and that main is pushed."));
                 ui.close();
             }
-        });
+        }); }
         if let Some(text) = send { self.b.chat_send(Some(id), &text, vec![], Some(cwd), None, None, vec![], id); }
     }
 
