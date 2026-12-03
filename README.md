@@ -19,6 +19,10 @@ answer Claude from your phone.
   with model, permission mode and extra folders per chat.
 - **Phone remote:** read chats, reply, start chats and approve tool use from your phone on the same Wi-Fi.
 - **Task boards:** a simple per-project board kept in `<project>/BOARD.md` for work that spans sessions.
+- **Game mode:** an optional space view of the same data: your plan limits as a black hole, projects as stars,
+  chats as orbiting planets, board steps as constellations. Click a planet to open the chat beside the scene.
+
+  ![Catz Code game mode (demo data)](docs/screenshot-game.jpg)
 - **Single small exe**, Rust + egui, no Electron, no background service.
 
 ## Requirements

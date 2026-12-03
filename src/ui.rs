@@ -252,6 +252,8 @@ impl Ui {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let mut snap = self.b.snapshot.read().unwrap().clone();
         if self.demo.as_deref() == Some("many") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("max") { let mut s = (*snap).clone(); demo_max(&mut s); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); s.history = Arc::new(crate::history::demo()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
@@ -2164,6 +2166,22 @@ fn demo_sessions(snap: &mut Snapshot) {
         branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),
         board_step: None,
     }).collect();
+}
+
+/// `--demo max`: 10 projects (some with very long names) and 30 chats with long titles, for layout checks.
+fn demo_max(snap: &mut Snapshot) {
+    demo_sessions(snap);
+    let extra = [("An Extremely Long Project Name That Keeps On Going Forever", r"C:\code\long-one"), ("Inventory", r"C:\code\inventory"), ("Weather Station Firmware And Dashboard", r"C:\code\weather"), ("Docs", r"C:\code\docs"), ("Mobile App (React Native, iOS + Android)", r"C:\code\mobile")];
+    snap.projects.extend(extra.iter().map(|(n, p)| crate::backend::Project { name: (*n).into(), path: (*p).into() }));
+    let paths: Vec<String> = snap.projects.iter().map(|p| p.path.clone()).collect();
+    let base = snap.sessions.clone();
+    for i in 0..30 - base.len().min(30) {
+        let mut s = base[i % base.len()].clone();
+        s.session_id = format!("demo-x{i}");
+        s.name = format!("A really long chat title number {i} that would never fit on any card or label");
+        snap.sessions.push(s);
+    }
+    for (i, s) in snap.sessions.iter_mut().enumerate() { s.cwd = paths[i % paths.len()].clone(); }
 }
 
 /// Reading column of the chat feed, its text size, and the gaps around messages (user message / Claude text next to tool steps).

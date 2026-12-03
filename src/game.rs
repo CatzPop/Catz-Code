@@ -395,7 +395,12 @@ impl GameView {
                     let pu = 0.5 + 0.5 * (t * 4.0).sin();
                     p.circle_stroke(q, 4.0 + pu * 3.0, Stroke::new(1.5, white(0.4 + pu * 0.6)));
                     let title = fit(p, &format!("{}. {}", s.id, s.title), semibold(10.5), 170.0 * sc.max(0.8));
-                    text(p, q + Vec2::new(0.0, -11.0), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
+                    // Keep the title out from under the comms box and inside the window.
+                    let tw = text_w(p, &title, semibold(10.5));
+                    let mut x = q.x.max(lay.roster.left() - 16.0 + tw / 2.0);
+                    let band = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 26.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
+                    if band.intersects(lay.comms.expand(4.0)) { x = x.min(lay.comms.left() - 6.0 - tw / 2.0); }
+                    text(p, Pos2::new(x, q.y - 11.0), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
                 } else if s.status == Status::Working {
                     radial_glow(p, q, Vec2::splat(9.0), STEP, 0.45);
                     p.circle_filled(q, 2.0, alpha(STEP, 0.9));
@@ -429,12 +434,13 @@ impl GameView {
         for (q, s) in planets.iter().filter(|(q, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t)); }
         star(p, c, col, sc, t);
         for (q, s) in planets.iter().filter(|(q, _)| q.y >= c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t)); }
-        // Names on top of everything: a lone chat's, and any that needs you.
+        // Names on top of everything: a lone chat's, and any that needs you. Beside the planet, on the side away from the star.
         for (q, s) in planets.iter().filter(|(_, s)| labels || s.level == Level::You) {
             let name = fit(p, &s.name, semibold(10.0), 120.0);
-            let at = *q + Vec2::new(0.0, -6.5 * sc.max(0.7) - 4.0);
-            text(p, at + Vec2::new(1.0, 1.0), Align2::CENTER_BOTTOM, &name, semibold(10.0), Color32::from_black_alpha(200));
-            text(p, at, Align2::CENTER_BOTTOM, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
+            let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 5.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 5.0, Align2::RIGHT_CENTER) };
+            let at = *q + Vec2::new(dx, 0.0);
+            text(p, at + Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
+            text(p, at, align, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
         }
         let name = fit(p, &sys.name, bold(13.0), 200.0);
         let ny = c.y + (34.0 + rings.max(1) as f32 * 20.0) * sc * 0.42 + 14.0 * sc.max(0.8);
