@@ -252,6 +252,7 @@ impl Ui {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let mut snap = self.b.snapshot.read().unwrap().clone();
         if self.demo.as_deref() == Some("many") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("empire") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); self.game.demo_empire(); }
         if self.demo.as_deref() == Some("max") { let mut s = (*snap).clone(); demo_max(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }

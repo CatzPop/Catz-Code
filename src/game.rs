@@ -4,6 +4,7 @@
 // Moving: disk particles, orbiting planets, flowing lane dashes, star rays. Events come from diffing snapshots (see `GameView::events`):
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 use crate::backend::{Level, SessionView, Snapshot};
+use crate::empire::{self, Empire, Event, Payout};
 use crate::board::{Board, Status};
 use crate::look::*;
 use crate::ui::{project_index, PROJECT_COLORS, BAD, BUSY, DIM, OK, TEXT, YOU};
@@ -21,6 +22,16 @@ pub const MAX_CHATS: usize = 30;
 const MAX_STARS: usize = 12;
 
 const TITLE_H: f32 = 76.0;
+/// Resource bar strip across the top (everything else sits under it).
+const BAR_H: f32 = 42.0;
+/// Resource chip colours: Energy, Minerals, Research, Alloys, Influence, Unity.
+const RES_COLS: [Color32; 6] = [Color32::from_rgb(0xff, 0xd1, 0x66), Color32::from_rgb(0xe7, 0x8a, 0x51), Color32::from_rgb(0x3d, 0xd6, 0xd0),
+    Color32::from_rgb(0xb8, 0xa9, 0xc9), Color32::from_rgb(0xc7, 0x7d, 0xff), Color32::from_rgb(0x7b, 0xd3, 0x89)];
+/// Where each resource comes from (chip tooltip).
+const RES_HELP: [&str; 6] = ["chats that finish (+10)", "edit tool runs (+2)", "reads (+1), web (+2), board steps done (+15)",
+    "subagent runs (+5)", "answering a chat that needs you fast (+5, gone after 60 s)", "days worked in a row, stages cleared with no failed chat (+20)"];
+/// Save the empire only from the real app (tests and demos never touch empire.json).
+const PERSIST: bool = !cfg!(test);
 const CARD_H: f32 = 56.0;
 const CARD_GAP: f32 = 8.0;
 const CARD_MIN_W: f32 = 150.0;
@@ -47,6 +58,8 @@ pub struct Layout {
     pub sc: f32,
     pub systems: Vec<Pos2>,
     pub comms: Rect,
+    /// Resource bar along the top.
+    pub bar: Rect,
     pub roster: Rect,
     pub roster_rows: usize,
     pub roster_cols: usize,
@@ -66,8 +79,9 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     let rows = if chats == 0 { 0 } else if chats <= cols || h < 640.0 { 1 } else { 2 };
     let roster_h = if rows == 0 { 0.0 } else { rows as f32 * (CARD_H + CARD_GAP) + 6.0 };
     let roster = Rect::from_min_max(Pos2::new(rect.left() + 20.0, rect.bottom() - roster_h), Pos2::new(rect.right() - 20.0, rect.bottom() - 6.0));
-    let comms = Rect::from_min_size(Pos2::new(rect.right() - 14.0 - (w * 0.24).clamp(240.0, 340.0), rect.top() + 14.0), Vec2::new((w * 0.24).clamp(240.0, 340.0), (h * 0.26).clamp(120.0, 230.0)));
-    let scene = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + TITLE_H), Pos2::new(rect.right(), rect.bottom() - roster_h - 8.0));
+    let bar = Rect::from_min_max(Pos2::new(rect.left() + 14.0, rect.top() + 8.0), Pos2::new(rect.right() - 14.0, rect.top() + BAR_H - 4.0));
+    let comms = Rect::from_min_size(Pos2::new(rect.right() - 14.0 - (w * 0.24).clamp(240.0, 340.0), rect.top() + BAR_H + 14.0), Vec2::new((w * 0.24).clamp(240.0, 340.0), (h * 0.26).clamp(120.0, 230.0)));
+    let scene = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + BAR_H + TITLE_H), Pos2::new(rect.right(), rect.bottom() - roster_h - 8.0));
     let base = (w / 1600.0).min(h / 900.0).clamp(0.65, 1.3);
     let crowd = if n <= 5 { 1.0 } else { (5.0 / n as f32).sqrt() };
     let sc = (base * crowd).max(0.5);
@@ -88,7 +102,7 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     // Offsets 0, +5°, -5°, +10°, -10°, ...
     let systems = (0..72).map(|k| place(start0 + (5.0 * ((k + 1) / 2) as f32).to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 }))
         .find(|ps| clear(ps)).unwrap_or_else(|| place(start0));
-    Layout { hole, rh, sc, systems, comms, roster, roster_rows: rows, roster_cols: cols, card_w }
+    Layout { hole, rh, sc, systems, comms, bar, roster, roster_rows: rows, roster_cols: cols, card_w }
 }
 
 /// A chat drawn in the scene.
@@ -101,7 +115,7 @@ struct System<'a> { name: String, path: String, color: Color32, board: Option<&'
 fn rank(s: &SessionView) -> u8 { match (s.live, s.level) { (_, Level::You) => 0, (_, Level::Failed) => 1, (true, Level::Busy) => 2, (_, Level::Ready) => 3, _ => 4 } }
 
 /// What the last snapshot looked like, to see what changed.
-struct Seen { level: HashMap<String, (Level, bool)>, tokens: HashMap<String, u64>, done: HashMap<String, HashSet<u32>> }
+struct Seen { level: HashMap<String, (Level, bool)>, tokens: HashMap<String, u64>, done: HashMap<String, HashSet<u32>>, act: HashMap<String, String> }
 
 enum FxKind {
     /// Token packet: rides the project's lane into the hole.
@@ -127,7 +141,7 @@ pub enum GameAction {
 }
 
 /// What the pointer is over in the scene.
-enum Hit { Chat(usize), Star(usize) }
+enum Hit { Chat(usize), Star(usize), Res(usize) }
 
 pub struct GameView {
     /// Each planet's place on its orbit (radians), by session id: advances while it works, stays put when other chats come and go.
@@ -141,17 +155,48 @@ pub struct GameView {
     star_at: HashMap<String, Pos2>,
     step_at: HashMap<(String, u32), Pos2>,
     last_t: f32,
+    /// The empire (loaded on the first frame); `persist` = save it (false for `--demo empire`).
+    empire: Option<Empire>,
+    persist: bool,
+    /// When an event changed the empire (wall ms; saved ~3 s later). Passive income needs no save: it is paid from `last_tick` on load.
+    dirty_at: Option<f64>,
+    /// When each chat started needing you (wall ms), for Influence.
+    you_since: HashMap<String, f64>,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, you_since: HashMap::new() } }
+
+    /// `--demo empire`: a sample empire that is never saved.
+    pub fn demo_empire(&mut self) {
+        if self.persist || self.empire.is_none() { self.empire = Some(Empire::demo(now_ms())); self.persist = false; }
+    }
+
+    /// Loads the empire on first use, pays passive income, and saves (off the UI thread) a few seconds after an event changed it.
+    fn economy(&mut self, now: f64) {
+        let persist = self.persist;
+        let e = self.empire.get_or_insert_with(|| if persist { Empire::load(&Empire::path()) } else { Empire::default() });
+        if e.tick(now) && e.log.last().is_some_and(|l| l.ts == now) { self.dirty_at.get_or_insert(now); }
+        let Some(at) = self.dirty_at else { return };
+        if now - at < 3000.0 || !persist || crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { if !persist { self.dirty_at = None; } return; }
+        static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SAVING.swap(true, std::sync::atomic::Ordering::SeqCst) { return; } // one save at a time; this one goes next frame
+        self.dirty_at = None;
+        let copy = e.clone();
+        std::thread::spawn(move || { copy.save(&Empire::path()); SAVING.store(false, std::sync::atomic::Ordering::SeqCst); });
+    }
 
     /// Diffs this snapshot against the last one and queues effects. The first snapshot (and the first after the scene was hidden) only records.
     fn events(&mut self, snap: &Snapshot, systems: &[System], chats: &[Chat], t: f32) {
-        let mut now = Seen { level: HashMap::new(), tokens: HashMap::new(), done: HashMap::new() };
-        for s in &snap.sessions { now.level.insert(s.session_id.clone(), (s.level, s.live)); }
+        let mut now = Seen { level: HashMap::new(), tokens: HashMap::new(), done: HashMap::new(), act: HashMap::new() };
+        for s in &snap.sessions {
+            now.level.insert(s.session_id.clone(), (s.level, s.live));
+            if let Some(a) = &s.last_activity { now.act.insert(s.session_id.clone(), a.clone()); }
+        }
+        let mut work: Vec<Event> = vec![];
+        let wall = now_ms();
         for (sid, (o, i)) in &snap.usage.per_session_today { now.tokens.insert(sid.clone(), o + i); }
         for (path, b) in &snap.boards { now.done.insert(path.clone(), b.steps.iter().filter(|s| s.status == Status::Done).map(|s| s.id).collect()); }
         let stale = t - self.last_t > 1.0;
@@ -164,9 +209,20 @@ impl GameView {
                 match old.level.get(sid) {
                     None => { self.born.insert(sid.clone(), t); }
                     Some(&(was, _)) => {
-                        if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
+                        if was != Level::You && s.level == Level::You {
+                            self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } });
+                            self.you_since.insert(sid.clone(), wall);
+                        }
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
+                        if was == Level::You && s.level != Level::You {
+                            if let Some(since) = self.you_since.remove(sid) { if s.level == Level::Busy { work.push(Event::Answered { chat: s.name.clone(), secs: (wall - since) / 1000.0 }); } }
+                        }
+                        if was == Level::Busy && s.level == Level::Ready { work.push(Event::ChatFinished { chat: s.name.clone() }); }
                     }
+                }
+                // A new tool run (sampled: a tool that starts and ends between two snapshots isn't seen).
+                if let Some(a) = s.last_activity.as_deref().filter(|a| old.act.get(sid).map(String::as_str) != Some(*a)) {
+                    if let Some(tool) = empire::tool_kind(a) { work.push(Event::ToolRun { chat: s.name.clone(), tool }); }
                 }
                 if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
                     if is > was {
@@ -178,12 +234,31 @@ impl GameView {
             for (path, ids) in &now.done {
                 let Some(was) = old.done.get(path) else { continue };
                 let Some(b) = snap.boards.get(path) else { continue };
+                let mut cleared: HashSet<usize> = HashSet::new();
                 for st in b.steps.iter().filter(|st| ids.contains(&st.id) && !was.contains(&st.id)) {
                     self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
+                    work.push(Event::StepDone { title: format!("{}. {}", st.id, st.title) });
+                    if let Some(i) = b.stage_of(st.id).filter(|&i| b.staged && b.stage_done(i)) { cleared.insert(i); }
+                }
+                let mut cleared: Vec<usize> = cleared.into_iter().collect();
+                cleared.sort();
+                for i in cleared {
+                    let clean = !chats.iter().any(|c| c.s.level == Level::Failed && c.sys.is_some_and(|k| systems[k].path == *path));
+                    let stage = if b.stages[i].title.is_empty() { format!("stage {}", i + 1) } else { b.stages[i].title.clone() };
+                    work.push(Event::StageCleared { stage, clean });
                 }
             }
         }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
+        if !work.is_empty() {
+            if let Some(e) = self.empire.as_mut() {
+                let day = ((wall + crate::history::local_offset_ms()) / 86_400_000.0).floor() as i64;
+                let storm = snap.limits.five_hour.as_ref().is_some_and(|l| l.pct > 90.0);
+                for ev in &work { e.apply(ev, wall, day, storm); }
+                self.dirty_at.get_or_insert(wall);
+            }
+        }
+        self.you_since.retain(|sid, _| now.level.get(sid).is_some_and(|&(l, _)| l == Level::You));
         self.seen = if snap.ready { Some(now) } else { None };
         self.last_t = t;
     }
@@ -201,6 +276,7 @@ impl GameView {
         let chats: Vec<Chat> = shown.iter().map(|s| Chat { s, sys: None }).collect();
         let (systems, chats) = systems(snap, chats);
         let lay = layout(systems.len(), chats.len(), rect);
+        self.economy(now_ms());
         self.events(snap, &systems, &chats, t);
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear();
         let p = ui.painter_at(rect);
@@ -225,12 +301,15 @@ impl GameView {
 
         // HUD: title, back button, comms log, roster.
         let counted = |w: &crate::usage::Window| w.input + w.output + w.cache_write;
-        let tl = rect.left_top() + Vec2::new(20.0, 16.0);
+        let tl = rect.left_top() + Vec2::new(20.0, 16.0 + BAR_H);
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
-        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today", systems.len(), chats.len(), fmt_tokens(counted(&snap.usage.today)));
+        let storm = snap.limits.five_hour.as_ref().is_some_and(|l| l.pct > 90.0);
+        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today{}", systems.len(), chats.len(), fmt_tokens(counted(&snap.usage.today)),
+            if storm { " · SOLAR STORM: work pays 25% less" } else { "" });
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
-        comms(&p, lay.comms, &chats, &systems);
+        let chips = self.empire.as_ref().map(|e| resource_bar(&p, lay.bar, e, now_ms())).unwrap_or_default();
+        comms(&p, lay.comms, &chats, &systems, self.empire.as_ref().map_or(&[][..], |e| &e.log[..]));
         let cards = roster(&p, &lay, &chats, &systems, t, selected);
         if snap.ready && chats.is_empty() && systems.is_empty() {
             text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, "No projects or chats yet", semibold(13.0), DIM);
@@ -240,6 +319,7 @@ impl GameView {
         // Registered before the buttons, so those still get their own clicks.
         let scene = ui.interact(rect, egui::Id::unique("game_scene"), egui::Sense::click());
         let hit = scene.hover_pos().and_then(|q| {
+            if let Some(i) = chips.iter().position(|r| r.contains(q)) { return Some(Hit::Res(i)); }
             if let Some(&(_, i)) = cards.iter().find(|(r, _)| r.contains(q)) { return Some(Hit::Chat(i)); }
             if lay.roster_rows > 0 && lay.roster.contains(q) { return None; }
             let near = chats.iter().enumerate().filter_map(|(i, ch)| self.planet_at.get(&ch.s.session_id).map(|c| (i, c.distance(q))))
@@ -250,10 +330,10 @@ impl GameView {
                 .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i))
         });
         let mut act = None;
-        if let Some(h) = &hit {
+        if let Some(h) = hit.as_ref().filter(|h| !matches!(h, Hit::Res(_))) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if scene.clicked() {
-                act = Some(match h { Hit::Chat(i) => GameAction::Chat(chats[*i].s.session_id.clone()), Hit::Star(i) => GameAction::Board(systems[*i].path.clone()) });
+                act = match h { Hit::Chat(i) => Some(GameAction::Chat(chats[*i].s.session_id.clone())), Hit::Star(i) => Some(GameAction::Board(systems[*i].path.clone())), Hit::Res(_) => None };
             }
         }
 
@@ -286,6 +366,12 @@ impl GameView {
                     let board = s.board.map_or("no board yet".to_string(), |b| format!("board {}/{} done", b.done(), b.steps.len()));
                     vec![(s.name.clone(), bold(12.5), Color32::WHITE), (format!("{n} chat{} · {board}", if n == 1 { "" } else { "s" }), FontId::monospace(10.5), alpha(s.color, 0.95)),
                         ("click: open its Dev board".into(), FontId::proportional(10.0), DIMV)]
+                }
+                Hit::Res(i) => {
+                    let (have, rate) = self.empire.as_ref().map_or((0.0, 0.0), |e| (e.stock[*i], e.per_hour(now_ms())[*i]));
+                    vec![(empire::NAMES[*i].to_string(), bold(12.5), RES_COLS[*i]), (format!("{} · {}/h this hour", amount(have), per_h(rate)), FontId::monospace(10.5), SUB),
+                        (format!("from {}", RES_HELP[*i]), FontId::proportional(10.5), TEXT),
+                        (format!("+{}/h while idle, up to 8 h away", per_h(empire::BASE_RATE[*i])), FontId::proportional(10.0), DIMV)]
                 }
             };
             tooltip(&ui.painter_at(rect), q, rect, &lines);
@@ -737,23 +823,59 @@ fn beacon(p: &Painter, c: Pos2, col: Color32) {
     p.circle_stroke(c, 5.0, Stroke::new(1.2, alpha(col, 0.6)));
 }
 
-/// Comms log: the latest thing each chat did, newest first (real events arrive with the motion step).
-fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
+/// Resource amount: whole numbers, "12.3k" from 10 000.
+fn amount(v: f64) -> String { if v >= 10_000.0 { format!("{:.1}k", v / 1000.0) } else { format!("{:.0}", v.floor()) } }
+/// Per-hour income: "+12", "+0.5".
+fn per_h(v: f64) -> String { if v >= 10.0 || v.fract().abs() < 0.05 { format!("+{v:.0}") } else { format!("+{v:.1}") } }
+
+/// Resource bar: one chip per resource (amount + per hour). Returns the chip rects (for tooltips).
+fn resource_bar(p: &Painter, r: Rect, e: &Empire, now: f64) -> Vec<Rect> {
+    let rate = e.per_hour(now);
+    let gap = 6.0;
+    let w = ((r.width() + gap) / 6.0 - gap).min(190.0);
+    let x0 = r.left() + (r.width() - (6.0 * (w + gap) - gap)) / 2.0;
+    let wide = w >= 150.0;
+    (0..6).map(|i| {
+        let c = Rect::from_min_size(Pos2::new(x0 + i as f32 * (w + gap), r.top()), Vec2::new(w, r.height()));
+        p.rect(c, CornerRadius::same(8), PANEL_BG, Stroke::new(1.0, alpha(RES_COLS[i], 0.35)), egui::StrokeKind::Inside);
+        let dot = Pos2::new(c.left() + 13.0, c.center().y);
+        p.circle_filled(dot, 4.5, RES_COLS[i]);
+        p.circle_stroke(dot, 7.5, Stroke::new(1.0, alpha(RES_COLS[i], 0.4)));
+        let mut x = c.left() + 26.0;
+        if wide { x = text(p, Pos2::new(x, c.center().y), Align2::LEFT_CENTER, &empire::NAMES[i].to_uppercase(), FontId::monospace(9.0), DIMV).right() + 6.0; }
+        let rt = per_h(rate[i]) + "/h";
+        let rw = if w >= 96.0 { text(p, Pos2::new(c.right() - 8.0, c.center().y), Align2::RIGHT_CENTER, &rt, FontId::monospace(9.5), alpha(RES_COLS[i], 0.8)).width() + 6.0 } else { 0.0 };
+        text(p, Pos2::new(x, c.center().y), Align2::LEFT_CENTER, &fit(p, &amount(e.stock[i]), bold(13.0), (c.right() - 8.0 - rw - x).max(8.0)), bold(13.0), Color32::WHITE);
+        c
+    }).collect()
+}
+
+/// Comms log, newest first: what each chat did last, mixed with empire payouts ("+10 Energy · Fix X finished").
+fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], pays: &[Payout]) {
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, "COMMS", FontId::monospace(11.0), WARM);
-    let mut order: Vec<&Chat> = chats.iter().filter(|c| c.s.last_ts > 0.0).collect();
-    order.sort_by(|a, b| b.s.last_ts.partial_cmp(&a.s.last_ts).unwrap_or(std::cmp::Ordering::Equal));
-    let mut y = r.top() + 38.0;
-    if order.is_empty() { text(p, Pos2::new(r.left() + 12.0, y), Align2::LEFT_TOP, "quiet out there", FontId::monospace(11.0), DIMV); }
-    for ch in order {
-        if y + 14.0 > r.bottom() - 6.0 { break; }
+    // (time, line, text colour, side mark colour)
+    let mut order: Vec<(f64, String, Color32, Color32)> = chats.iter().filter(|c| c.s.last_ts > 0.0).map(|ch| {
         let s = ch.s;
         let col = match s.level { Level::You => ASK, Level::Failed => BAD, Level::Ready => OK, _ if !s.live => DIMV, _ => Color32::from_rgb(0xd8, 0xc8, 0xdc) };
         let what = s.last_activity.as_deref().filter(|a| !a.is_empty()).unwrap_or(&s.label);
-        let when = ago(s.last_ts).replace(" ago", "");
-        let line = format!("{when:>8} {}: {}", s.name, what);
-        let sys_col = ch.sys.map_or(DIM, |i| systems[i].color);
+        (s.last_ts, format!("{}: {}", s.name, what), col, ch.sys.map_or(DIM, |i| systems[i].color))
+    }).collect();
+    // Busy chats are always "just now": keep up to half the lines for payouts of the last 15 min so they aren't pushed out.
+    let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
+    let cut = now_ms() - 15.0 * 60_000.0;
+    let fresh: Vec<&Payout> = pays.iter().rev().filter(|py| py.ts >= cut).take(fits / 2).collect();
+    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    order.truncate(fits - fresh.len());
+    order.extend(fresh.iter().map(|py| (py.ts, py.line(), RES_COLS.get(py.res).copied().unwrap_or(TEXT).lerp_to_gamma(Color32::WHITE, 0.2), RES_COLS.get(py.res).copied().unwrap_or(DIM))));
+    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut y = r.top() + 38.0;
+    if order.is_empty() { text(p, Pos2::new(r.left() + 12.0, y), Align2::LEFT_TOP, "quiet out there", FontId::monospace(11.0), DIMV); }
+    for (ts, what, col, sys_col) in order {
+        if y + 14.0 > r.bottom() - 6.0 { break; }
+        let when = ago(ts).replace(" ago", "");
+        let line = format!("{when:>8} {what}");
         p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 8.0, y + 2.0), Vec2::new(2.0, 10.0)), 1.0, sys_col);
         text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &fit(p, &line, FontId::monospace(11.0), r.width() - 24.0), FontId::monospace(11.0), col);
         y += 16.0;
@@ -901,6 +1023,8 @@ body
         println!("game frame: {per:.2} ms (x60 fps = {:.0}% of one core)", per * 6.0);
         assert!(gv.fx.len() <= 80);
         assert_eq!(kinds, [true; 3], "packets, rings and bursts should all have fired");
+        let e = gv.empire.as_ref().expect("empire loaded on the first frame");
+        assert!(e.stock[empire::RESEARCH] >= 15.0 && e.log.iter().any(|l| l.what.contains("step 4.")), "the done board step paid Research");
     }
 
     /// With the side panel open the scene can be much narrower than the window: layout must not panic.

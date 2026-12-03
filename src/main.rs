@@ -6,6 +6,7 @@ mod autostart;
 mod backend;
 mod board;
 mod chat;
+mod empire;
 mod look;
 mod phone;
 mod popup;
