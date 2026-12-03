@@ -160,6 +160,8 @@ pub struct GameView {
     persist: bool,
     /// When an event changed the empire (wall ms; saved ~3 s later). Passive income needs no save: it is paid from `last_tick` on load.
     dirty_at: Option<f64>,
+    /// Last save started (wall ms): passive income is also saved every 5 min, so a restart doesn't lose it.
+    saved_at: f64,
     /// When each chat started needing you (wall ms), for Influence.
     you_since: HashMap<String, f64>,
 }
@@ -167,7 +169,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, you_since: HashMap::new() } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, saved_at: 0.0, you_since: HashMap::new() } }
 
     /// `--demo empire`: a sample empire that is never saved.
     pub fn demo_empire(&mut self) {
@@ -178,12 +180,13 @@ impl GameView {
     fn economy(&mut self, now: f64) {
         let persist = self.persist;
         let e = self.empire.get_or_insert_with(|| if persist { Empire::load(&Empire::path()) } else { Empire::default() });
-        if e.tick(now) && e.log.last().is_some_and(|l| l.ts == now) { self.dirty_at.get_or_insert(now); }
+        if (e.tick(now) && e.log.last().is_some_and(|l| l.ts == now)) || now - self.saved_at > 300_000.0 { self.dirty_at.get_or_insert(now); }
         let Some(at) = self.dirty_at else { return };
         if now - at < 3000.0 || !persist || crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { if !persist { self.dirty_at = None; } return; }
         static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if SAVING.swap(true, std::sync::atomic::Ordering::SeqCst) { return; } // one save at a time; this one goes next frame
         self.dirty_at = None;
+        self.saved_at = now;
         let copy = e.clone();
         std::thread::spawn(move || { copy.save(&Empire::path()); SAVING.store(false, std::sync::atomic::Ordering::SeqCst); });
     }

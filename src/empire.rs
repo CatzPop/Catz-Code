@@ -176,6 +176,7 @@ impl Empire {
         match serde_json::from_str::<Empire>(&text) {
             Ok(mut e) => { e.stock.iter_mut().for_each(|s| if !s.is_finite() || *s < 0.0 { *s = 0.0 }); e }
             Err(_) => {
+                if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return Empire::default(); } // a --shot copy never touches files
                 let _ = fs::rename(path, path.with_extension(format!("bad-{}.json", crate::util::now_ms() as u64)));
                 Empire::default()
             }
