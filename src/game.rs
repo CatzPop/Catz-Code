@@ -1,14 +1,16 @@
 // Game mode: the "Singularity" scene (design: tab 6 of mockups/orbit-variants.html). Draws the same Snapshot the classic UI
 // does as a space scene: a black hole in the middle (accretion disk = 5h usage, halo = weekly), one star system per project,
 // chats as planets, BOARD.md steps as a constellation over each star, warp lanes star -> disk, a comms log and a chat roster.
-// Static for now: nothing moves except the pulse on the next board step and on chats that need you.
+// Moving: disk particles, orbiting planets, flowing lane dashes, star rays. Events come from diffing snapshots (see `GameView::events`):
+// token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 use crate::backend::{Level, SessionView, Snapshot};
 use crate::board::{Board, Status};
 use crate::look::*;
 use crate::ui::{project_index, PROJECT_COLORS, BAD, BUSY, DIM, OK, TEXT, YOU};
 use crate::util::*;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use std::f32::consts::{PI, TAU};
 
 /// Most star systems drawn (projects beyond this are left out, the busiest kept).
@@ -93,24 +95,89 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
 struct Chat<'a> { s: &'a SessionView, sys: Option<usize> }
 
 /// A star system: a project (or "Other" for chats in no known project).
-struct System<'a> { name: String, color: Color32, board: Option<&'a Board>, chats: Vec<usize> }
+struct System<'a> { name: String, path: String, color: Color32, board: Option<&'a Board>, chats: Vec<usize> }
 
 /// Order chats by how much they need you: needs you, stopped, working, finished, then the rest; newest first within each.
 fn rank(s: &SessionView) -> u8 { match (s.live, s.level) { (_, Level::You) => 0, (_, Level::Failed) => 1, (true, Level::Busy) => 2, (_, Level::Ready) => 3, _ => 4 } }
 
+/// What the last snapshot looked like, to see what changed.
+struct Seen { level: HashMap<String, (Level, bool)>, tokens: HashMap<String, u64>, done: HashMap<String, HashSet<u32>> }
+
+enum FxKind {
+    /// Token packet: rides the project's lane into the hole.
+    Packet { path: String, col: Color32 },
+    /// Ping rings around a planet.
+    Ring { sid: String, col: Color32 },
+    /// A board step turned done: burst on its star plus its title.
+    Burst { path: String, step: u32, title: String },
+}
+struct Fx { t0: f32, kind: FxKind }
+
 pub struct GameView {
-    /// Each planet's place on its orbit (radians), by session id: stays put when other chats come and go.
-    angles: HashMap<String, f32>,
+    /// Each planet's place on its orbit (radians), by session id: advances while it works, stays put when other chats come and go.
+    phase: HashMap<String, f32>,
+    seen: Option<Seen>,
+    fx: Vec<Fx>,
+    /// When each new chat appeared (its planet fades in).
+    born: HashMap<String, f32>,
+    /// Where things were drawn this frame (effects find their target here): planets by session id, stars by project path, constellation stars by (path, step).
+    planet_at: HashMap<String, Pos2>,
+    star_at: HashMap<String, Pos2>,
+    step_at: HashMap<(String, u32), Pos2>,
+    last_t: f32,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { angles: HashMap::new() } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY } }
+
+    /// Diffs this snapshot against the last one and queues effects. The first snapshot (and the first after the scene was hidden) only records.
+    fn events(&mut self, snap: &Snapshot, systems: &[System], chats: &[Chat], t: f32) {
+        let mut now = Seen { level: HashMap::new(), tokens: HashMap::new(), done: HashMap::new() };
+        for s in &snap.sessions { now.level.insert(s.session_id.clone(), (s.level, s.live)); }
+        for (sid, (o, i)) in &snap.usage.per_session_today { now.tokens.insert(sid.clone(), o + i); }
+        for (path, b) in &snap.boards { now.done.insert(path.clone(), b.steps.iter().filter(|s| s.status == Status::Done).map(|s| s.id).collect()); }
+        let stale = t - self.last_t > 1.0;
+        if stale { self.fx.clear(); self.born.clear(); }
+        if let (Some(old), false, true) = (&self.seen, stale, snap.ready) {
+            for ch in chats {
+                let s = ch.s;
+                let sid = &s.session_id;
+                let path = ch.sys.map(|i| systems[i].path.clone()).unwrap_or_default();
+                match old.level.get(sid) {
+                    None => { self.born.insert(sid.clone(), t); }
+                    Some(&(was, _)) => {
+                        if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
+                        if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
+                    }
+                }
+                if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
+                    if is > was {
+                        let n = (1 + (is - was) / 20_000).min(4) as usize;
+                        for k in 0..n { self.fx.push(Fx { t0: t + k as f32 * 0.18, kind: FxKind::Packet { path: path.clone(), col: tool_col(s.last_activity.as_deref()) } }); }
+                    }
+                }
+            }
+            for (path, ids) in &now.done {
+                let Some(was) = old.done.get(path) else { continue };
+                let Some(b) = snap.boards.get(path) else { continue };
+                for st in b.steps.iter().filter(|st| ids.contains(&st.id) && !was.contains(&st.id)) {
+                    self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
+                }
+            }
+        }
+        if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
+        self.seen = if snap.ready { Some(now) } else { None };
+        self.last_t = t;
+    }
 
     /// Draws the scene into `rect`. Returns true when the "Classic view" button was clicked.
     pub fn draw(&mut self, ui: &mut egui::Ui, snap: &Snapshot, rect: Rect) -> bool {
-        let t = animate(ui, rect);
+        let t = ui.input(|i| i.time) as f32;
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        // ~60 fps, only while the scene is on screen (a minimised or hidden window draws nothing, so nothing keeps it awake).
+        if ui.is_rect_visible(rect) && !ui.input(|i| i.viewport().minimized == Some(true)) { ui.ctx().request_repaint_after(Duration::from_millis(16)); }
         // Chats worth showing: open ones and finished ones still listed (closed sessions stay out), most urgent first.
         let mut shown: Vec<&SessionView> = snap.sessions.iter().filter(|s| s.live || s.level != Level::Done).collect();
         shown.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.last_ts.max(b.started_at).partial_cmp(&a.last_ts.max(a.started_at)).unwrap_or(std::cmp::Ordering::Equal)));
@@ -118,6 +185,8 @@ impl GameView {
         let chats: Vec<Chat> = shown.iter().map(|s| Chat { s, sys: None }).collect();
         let (systems, chats) = systems(snap, chats);
         let lay = layout(systems.len(), chats.len(), rect);
+        self.events(snap, &systems, &chats, t);
+        self.planet_at.clear(); self.star_at.clear(); self.step_at.clear();
         let p = ui.painter_at(rect);
 
         backdrop(&p, rect, &lay);
@@ -126,10 +195,11 @@ impl GameView {
         // Warp lanes first (under everything), then the hole, then the systems.
         for (i, sys) in systems.iter().enumerate() {
             let busy = sys.chats.iter().any(|&c| chats[c].s.live && chats[c].s.level == Level::Busy);
-            lane(&p, &lay, lay.systems[i], sys.color, busy);
+            lane(&p, &lay, lay.systems[i], sys.color, busy, t);
         }
-        hole(&p, &lay, five, week);
-        for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t); }
+        hole(&p, &lay, five, week, t);
+        for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
+        self.effects(&p, &lay, t);
 
         // HUD: title, back button, comms log, roster.
         let counted = |w: &crate::usage::Window| w.input + w.output + w.cache_write;
@@ -152,8 +222,77 @@ impl GameView {
         back
     }
 
-    fn system(&mut self, p: &Painter, lay: &Layout, c: Pos2, sys: &System, chats: &[Chat], t: f32) {
+    /// 0 -> 1 over ~1.2 s after a chat first showed up (its planet fades in); 1 for chats that were already there.
+    fn appear(&self, sid: &str, t: f32) -> f32 {
+        self.born.get(sid).map_or(1.0, |b| { let u = ((t - b) / 1.2).clamp(0.0, 1.0); u * u * (3.0 - 2.0 * u) })
+    }
+
+    /// Token packets, ping rings and step bursts, drawn over the finished scene.
+    fn effects(&mut self, p: &Painter, lay: &Layout, t: f32) {
+        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0 });
+        self.born.retain(|_, b| t - *b < 2.0);
+        let sc = lay.sc.max(0.7);
+        for f in &self.fx {
+            let age = t - f.t0;
+            if age < 0.0 { continue; }
+            match &f.kind {
+                FxKind::Packet { path, col } => {
+                    let Some(&s) = self.star_at.get(path) else { continue };
+                    let (ctrl, e, a) = lane_geom(lay, s);
+                    // 62% of the trip along the lane, then a spiral (1.5 turns) down onto the shadow.
+                    let at = |u: f32| -> Pos2 {
+                        let u = u.clamp(0.0, 1.0);
+                        if u < 0.62 { bez(s, ctrl, e, (u / 0.62).powf(1.2)) } else {
+                            let v = (u - 0.62) / 0.38;
+                            let (th, r) = (a + v * TAU * 1.5, lay.rh * (3.4 + (0.7 - 3.4) * v.powf(0.8)));
+                            Pos2::new(lay.hole.x + th.cos() * r, lay.hole.y + th.sin() * r * 0.28)
+                        }
+                    };
+                    let u = age / 3.0;
+                    let fade = (1.0 - ((u - 0.9) / 0.1).clamp(0.0, 1.0)) * (u / 0.05).min(1.0);
+                    let size = if u > 0.62 { 1.0 - (u - 0.62) / 0.38 * 0.7 } else { 1.0 };
+                    for k in (0..6).rev() {
+                        let q = at(u - k as f32 * 0.013);
+                        let f2 = 1.0 - k as f32 / 6.0;
+                        p.circle_filled(q, (2.6 * sc * f2 + 0.6) * size, alpha(*col, 0.85 * f2 * fade));
+                    }
+                    radial_glow(p, at(u), Vec2::splat(12.0 * sc * size), *col, 0.5 * fade);
+                    p.circle_filled(at(u), 1.6 * size, alpha(Color32::WHITE, fade));
+                }
+                FxKind::Ring { sid, col } => {
+                    let Some(&c) = self.planet_at.get(sid) else { continue };
+                    for i in 0..3 {
+                        let a = age - i as f32 * 0.25;
+                        if !(0.0..1.2).contains(&a) { continue; }
+                        let u = a / 1.2;
+                        p.circle_stroke(c, (6.0 + 30.0 * (1.0 - (1.0 - u) * (1.0 - u))) * sc, Stroke::new(2.0 - u, alpha(*col, 0.9 * (1.0 - u))));
+                    }
+                }
+                FxKind::Burst { path, step, title } => {
+                    let Some(&c) = self.step_at.get(&(path.clone(), *step)).or_else(|| self.star_at.get(path)) else { continue };
+                    let u = (age / 1.6).min(1.0);
+                    if u < 1.0 {
+                        radial_glow(p, c, Vec2::splat(46.0 * sc * (0.4 + u)), STEP, 0.6 * (1.0 - u));
+                        p.circle_stroke(c, 4.0 + 34.0 * sc * u, Stroke::new(1.5, alpha(STEP, 0.8 * (1.0 - u))));
+                        for k in 0..18u32 {
+                            let (ang, spd) = (TAU * k as f32 / 18.0 + hu(k, 5) * 0.3, 0.55 + hu(k, 6) * 0.45);
+                            let d = (1.0 - (1.0 - u) * (1.0 - u)) * 58.0 * sc * spd;
+                            p.circle_filled(c + Vec2::angled(ang) * d, 1.8 * (1.0 - u * 0.6), alpha(if k % 3 == 0 { Color32::WHITE } else { STEP }, 1.0 - u));
+                        }
+                    }
+                    let ta = (age / 0.3).min(1.0) * (1.0 - ((age - 3.0) / 1.0).clamp(0.0, 1.0));
+                    let at = c + Vec2::new(0.0, -16.0 * sc - (age * 6.0).min(14.0));
+                    let name = fit(p, title, bold(12.0), 260.0);
+                    text(p, at + Vec2::new(1.0, 1.0), Align2::CENTER_BOTTOM, &name, bold(12.0), alpha(Color32::BLACK, 0.8 * ta));
+                    text(p, at, Align2::CENTER_BOTTOM, &name, bold(12.0), alpha(STEP, ta));
+                }
+            }
+        }
+    }
+
+    fn system(&mut self, p: &Painter, lay: &Layout, c: Pos2, sys: &System, chats: &[Chat], t: f32, dt: f32) {
         let sc = lay.sc;
+        self.star_at.insert(sys.path.clone(), c);
         let col = sys.color;
         // Constellation over the star.
         let mut lit_label = format!("{} chat{}", sys.chats.len(), if sys.chats.len() == 1 { "" } else { "s" });
@@ -177,6 +316,7 @@ impl GameView {
             }
             for (k, s) in steps.iter().enumerate() {
                 let q = pts[k];
+                self.step_at.insert((sys.path.clone(), s.id), q);
                 if s.status == Status::Done {
                     radial_glow(p, q, Vec2::splat(14.0 * sc.max(0.7)), col, 0.8);
                     p.circle_filled(q, 2.4, Color32::WHITE);
@@ -202,17 +342,22 @@ impl GameView {
           while left > 0 { let cap = if ring == 2 { left } else { 3 + ring * 2 }; let k = cap.min(left); for j in 0..k { slots.push((ring, j, k)); } left -= k; ring += 1; } }
         let rings = slots.last().map_or(0, |s| s.0 + 1);
         for r in 0..rings { orbit(p, c, (34.0 + r as f32 * 20.0) * sc, alpha(col, 0.16)); }
+        // Orbiting: fast while working, still while it needs you, a slow drift when finished.
         let mut planets: Vec<(Pos2, &SessionView)> = mine.iter().zip(&slots).map(|(ch, &(ring, j, k))| {
-            let base = *self.angles.entry(ch.s.session_id.clone()).or_insert_with(|| hash01(&ch.s.session_id) * TAU);
-            let a = base * 0.25 + TAU * j as f32 / k as f32 + ring as f32 * 0.7;
+            let s = ch.s;
+            let ph = self.phase.entry(s.session_id.clone()).or_insert_with(|| hash01(&s.session_id) * TAU * 0.25);
+            let speed = match s.level { Level::Busy if s.live => 0.55, Level::You => 0.0, _ if s.live => 0.12, _ => 0.04 } / (1.0 + ring as f32 * 0.35);
+            *ph = (*ph + speed * dt) % TAU;
+            let a = *ph + TAU * j as f32 / k as f32 + ring as f32 * 0.7;
             let r = (34.0 + ring as f32 * 20.0) * sc;
-            (Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.42), ch.s)
+            (Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.42), s)
         }).collect();
+        for (q, s) in &planets { self.planet_at.insert(s.session_id.clone(), *q); }
         planets.sort_by(|a, b| a.0.y.partial_cmp(&b.0.y).unwrap());
         let labels = mine.len() == 1;
-        for (q, s) in planets.iter().filter(|(q, _)| q.y < c.y) { planet(p, *q, s, sc, t); }
-        star(p, c, col, sc);
-        for (q, s) in planets.iter().filter(|(q, _)| q.y >= c.y) { planet(p, *q, s, sc, t); }
+        for (q, s) in planets.iter().filter(|(q, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t)); }
+        star(p, c, col, sc, t);
+        for (q, s) in planets.iter().filter(|(q, _)| q.y >= c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t)); }
         // Names on top of everything: a lone chat's, and any that needs you.
         for (q, s) in planets.iter().filter(|(_, s)| labels || s.level == Level::You) {
             let name = fit(p, &s.name, semibold(10.0), 120.0);
@@ -247,13 +392,13 @@ fn systems<'a>(snap: &'a Snapshot, mut chats: Vec<Chat<'a>>) -> (Vec<System<'a>>
         keep.retain(|k| by_need.contains(k));
     }
     let mut out: Vec<System> = keep.iter().map(|&k| System {
-        name: snap.projects[k].name.clone(), color: PROJECT_COLORS[k % PROJECT_COLORS.len()],
+        name: snap.projects[k].name.clone(), path: snap.projects[k].path.clone(), color: PROJECT_COLORS[k % PROJECT_COLORS.len()],
         board: snap.boards.get(&snap.projects[k].path).map(|b| &**b), chats: by_proj.remove(&k).unwrap_or_default(),
     }).collect();
     // Chats of projects left out go to "Other" too.
     let mut rest: Vec<usize> = by_proj.into_values().flatten().chain(other).collect();
     rest.sort();
-    if !rest.is_empty() { out.push(System { name: "Other".into(), color: DIM, board: None, chats: rest }); }
+    if !rest.is_empty() { out.push(System { name: "Other".into(), path: String::new(), color: DIM, board: None, chats: rest }); }
     for (si, s) in out.iter().enumerate() { for &c in &s.chats { chats[c].sys = Some(si); } }
     (out, chats)
 }
@@ -300,13 +445,13 @@ fn orbit(p: &Painter, c: Pos2, r: f32, col: Color32) {
 }
 
 /// The project's star: glow, rays and a white-hot core.
-fn star(p: &Painter, c: Pos2, col: Color32, sc: f32) {
+fn star(p: &Painter, c: Pos2, col: Color32, sc: f32, t: f32) {
     let sr = 16.0 * sc;
-    radial_glow(p, c, Vec2::splat(sr * 6.0), col, 0.45);
+    radial_glow(p, c, Vec2::splat(sr * 6.0), col, 0.45 + 0.05 * (t * 1.3 + c.x).sin());
     let mut m = Mesh::default();
     for k in 0..12 {
-        let a = k as f32 * TAU / 12.0 + 0.3;
-        let len = sr * (2.2 + ((k * 37) % 5) as f32 / 4.0);
+        let a = k as f32 * TAU / 12.0 + 0.3 + t * 0.1;
+        let len = sr * (2.2 + ((k * 37) % 5) as f32 / 4.0) * (1.0 + 0.2 * (t * 1.7 + k as f32 * 2.1 + c.y).sin());
         let i = m.vertices.len() as u32;
         m.colored_vertex(c + Vec2::angled(a - 0.08) * sr, alpha(col, 0.25));
         m.colored_vertex(c + Vec2::angled(a) * len, alpha(col, 0.0));
@@ -342,16 +487,16 @@ fn disc(p: &Painter, c: Pos2, r: f32, col: impl Fn(f32) -> Color32) {
 }
 
 /// A chat: a small shaded world; glows blue while working, pink ring while it needs you, faded when finished.
-fn planet(p: &Painter, c: Pos2, s: &SessionView, sc: f32, t: f32) {
-    let pr = 6.5 * sc.max(0.7);
+fn planet(p: &Painter, c: Pos2, s: &SessionView, sc: f32, t: f32, appear: f32) {
+    let pr = 6.5 * sc.max(0.7) * (0.4 + 0.6 * appear);
     let body = PLANET_COLS[(hash01(&s.session_id) * PLANET_COLS.len() as f32) as usize % PLANET_COLS.len()];
-    let fade = if !s.live || s.level == Level::Done { 0.4 } else { 1.0 };
+    let fade = if !s.live || s.level == Level::Done { 0.4 } else { 1.0 } * appear;
     match s.level {
-        Level::Busy if s.live => radial_glow(p, c, Vec2::splat(pr * 4.0), BUSY, 0.55),
+        Level::Busy if s.live => radial_glow(p, c, Vec2::splat(pr * (3.8 + 0.4 * (t * 3.0 + hash01(&s.session_id) * TAU).sin())), tool_col(s.last_activity.as_deref()), 0.55 * appear),
         Level::You => {
             let u = (t * 1.2).fract();
             p.circle_stroke(c, pr + 3.0 + u * 14.0, Stroke::new(2.0, alpha(Color32::from_rgb(0xff, 0x4d, 0x6d), 0.9 * (1.0 - u))));
-            radial_glow(p, c, Vec2::splat(pr * 3.5), YOU, 0.5);
+            radial_glow(p, c, Vec2::splat(pr * 3.5), YOU, 0.5 * appear);
         }
         Level::Ready => radial_glow(p, c, Vec2::splat(pr * 3.0), OK, 0.35),
         Level::Failed => radial_glow(p, c, Vec2::splat(pr * 3.0), BAD, 0.45),
@@ -368,13 +513,42 @@ fn disk_edge(lay: &Layout, from: Pos2) -> (Pos2, f32) {
     (Pos2::new(lay.hole.x + a.cos() * r, lay.hole.y + a.sin() * r * 0.28), a)
 }
 
-/// Warp lane: a curved dashed route from a star to the disk; brighter while a chat there is working.
-fn lane(p: &Painter, lay: &Layout, s: Pos2, col: Color32, busy: bool) {
-    let (e, _) = disk_edge(lay, s);
-    let ctrl = Pos2::new((s.x + e.x) / 2.0 + (s.y - e.y) * 0.3, (s.y + e.y) / 2.0 - (s.x - e.x) * 0.3);
-    let pts: Vec<Pos2> = (0..=32).map(|i| { let t = i as f32 / 32.0; let u = 1.0 - t; Pos2::new(u * u * s.x + 2.0 * u * t * ctrl.x + t * t * e.x, u * u * s.y + 2.0 * u * t * ctrl.y + t * t * e.y) }).collect();
-    p.add(Shape::line(pts.clone(), Stroke::new(if busy { 9.0 } else { 6.0 }, alpha(col, if busy { 0.3 } else { 0.14 }))));
-    p.extend(Shape::dashed_line(&pts, Stroke::new(1.5, alpha(col, 0.55)), 3.0, 9.0));
+/// Control point, end on the disk and its angle for the lane from a star at `s`.
+fn lane_geom(lay: &Layout, s: Pos2) -> (Pos2, Pos2, f32) {
+    let (e, a) = disk_edge(lay, s);
+    (Pos2::new((s.x + e.x) / 2.0 + (s.y - e.y) * 0.3, (s.y + e.y) / 2.0 - (s.x - e.x) * 0.3), e, a)
+}
+
+fn bez(s: Pos2, ctrl: Pos2, e: Pos2, t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    Pos2::new(u * u * s.x + 2.0 * u * t * ctrl.x + t * t * e.x, u * u * s.y + 2.0 * u * t * ctrl.y + t * t * e.y)
+}
+
+/// Dashes of `dash` px with `gap` between, sliding along `pts` by `off` px (so the lane seems to flow toward its end).
+fn flow_dashes(p: &Painter, pts: &[Pos2], stroke: Stroke, dash: f32, gap: f32, off: f32) {
+    let mut cum = vec![0.0f32];
+    for w in pts.windows(2) { cum.push(cum.last().unwrap() + w[0].distance(w[1])); }
+    let len = *cum.last().unwrap();
+    let at = |d: f32| -> Pos2 {
+        let i = cum.partition_point(|&c| c < d).clamp(1, pts.len() - 1);
+        let f = ((d - cum[i - 1]) / (cum[i] - cum[i - 1]).max(1e-3)).clamp(0.0, 1.0);
+        pts[i - 1].lerp(pts[i], f)
+    };
+    let period = dash + gap;
+    let mut s0 = off.rem_euclid(period) - period;
+    while s0 < len {
+        let (a, b) = (s0.max(0.0), (s0 + dash).min(len));
+        if b > a + 0.5 { p.add(Shape::line(vec![at(a), at((a + b) / 2.0), at(b)], stroke)); }
+        s0 += period;
+    }
+}
+
+/// Warp lane: a curved dashed route from a star to the disk, dashes flowing toward it; brighter and faster while a chat there is working.
+fn lane(p: &Painter, lay: &Layout, s: Pos2, col: Color32, busy: bool, t: f32) {
+    let (ctrl, e, _) = lane_geom(lay, s);
+    let pts: Vec<Pos2> = (0..=32).map(|i| bez(s, ctrl, e, i as f32 / 32.0)).collect();
+    p.add(Shape::line(pts.clone(), Stroke::new(if busy { 9.0 } else { 6.0 }, alpha(col, if busy { 0.26 + 0.06 * (t * 3.0).sin() } else { 0.14 }))));
+    flow_dashes(p, &pts, Stroke::new(1.5, alpha(col, if busy { 0.8 } else { 0.5 })), 3.0, 9.0, t * if busy { 70.0 } else { 14.0 });
 }
 
 /// Band of an elliptical ring between angles `a0..a1` (radius `r`, width `w`, y squashed by `flat`); colour per angle.
@@ -393,7 +567,7 @@ fn band(p: &Painter, c: Pos2, r: f32, w: f32, flat: f32, a0: f32, a1: f32, col: 
 }
 
 /// The black hole: halo (weekly), accretion disk (5h usage), lensed light over the top, the shadow and its photon ring.
-fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>) {
+fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>, t: f32) {
     let (c, rh) = (lay.hole, lay.rh);
     let u = five.unwrap_or(0.0);
     radial_glow(p, c, Vec2::splat(rh * 7.5), Color32::from_rgb(0x7a, 0x2a, 0x10), 0.3 + week.unwrap_or(0.0) * 0.35);
@@ -414,6 +588,8 @@ fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>) {
         }
     };
     disk(true);
+    let (back, front) = disk_particles(lay, u, t, &shade);
+    p.add(Shape::mesh(back));
     // Light from the far side of the disk bent over and under the shadow.
     for k in 0..6 {
         let r2 = rh * (1.16 + k as f32 * 0.09);
@@ -426,9 +602,56 @@ fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>) {
     disc(p, c, rh * 1.1, |f| if f < 0.9 { Color32::BLACK } else { Color32::from_black_alpha(((1.0 - f) / 0.1 * 255.0).clamp(0.0, 255.0) as u8) });
     p.circle_stroke(c, rh * 1.02, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 230, 190, 190)));
     disk(false);
+    p.add(Shape::mesh(front));
     let pct = |v: Option<f32>| v.map_or("—".to_string(), |v| format!("{}%", (v * 100.0).round() as i32));
     text(p, c + Vec2::new(-rh * 4.9, 0.0), Align2::RIGHT_CENTER, &format!("5H {}", pct(five)), FontId::monospace(11.0), if u >= 0.8 { BAD } else { WARM });
     text(p, c + Vec2::new(rh * 4.9, 0.0), Align2::LEFT_CENTER, &format!("WEEK {}", pct(week)), FontId::monospace(11.0), ASK);
+}
+
+/// Cheap hash of (k, salt) -> 0..1.
+fn hu(k: u32, salt: u32) -> f32 {
+    let mut x = k.wrapping_mul(0x9E37_79B1) ^ salt.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 15; x = x.wrapping_mul(0x2C1B_3C6D); x ^= x >> 12; x = x.wrapping_mul(0x297A_2D39); x ^= x >> 15;
+    (x & 0xFFFF) as f32 / 65535.0
+}
+
+/// Specks orbiting in the accretion disk (inner ones faster, more of them with more 5h usage): two meshes, the far half (drawn
+/// under the shadow) and the near half (over it).
+fn disk_particles(lay: &Layout, u: f32, t: f32, shade: &dyn Fn(f32) -> (u8, u8, u8)) -> (Mesh, Mesh) {
+    let (c, rh) = (lay.hole, lay.rh);
+    let (mut back, mut front) = (Mesh::default(), Mesh::default());
+    let n = 140 + (u * 200.0) as u32;
+    let scale = (rh / 40.0).clamp(0.6, 1.6);
+    for k in 0..n {
+        let rr = 1.25 + hu(k, 1).powf(1.3) * 3.0;
+        let w = 1.5 * rr.powf(-1.5) * (0.7 + u * 0.8);
+        let a = hu(k, 2) * TAU + t * w;
+        let (cs, sn) = (a.cos(), a.sin());
+        let q = Pos2::new(c.x + cs * rr * rh, c.y + sn * rr * rh * 0.28);
+        let (r8, g8, b8) = shade(rr);
+        let dop = 1.0 + 0.7 * (a + 0.4).cos();
+        let al = ((0.3 + 0.5 * hu(k, 4)) * dop * (0.5 + u * 0.6) * (1.0 - ((rr - 3.6) / 0.7).clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        let h = (0.7 + hu(k, 3) * 1.4) * scale;
+        let m = if sn < 0.0 { &mut back } else { &mut front };
+        let i = m.vertices.len() as u32;
+        let col = Color32::from_rgba_unmultiplied(r8, g8, b8, (al * 255.0) as u8);
+        for d in [Vec2::new(-h * 1.4, -h), Vec2::new(h * 1.4, -h), Vec2::new(h * 1.4, h), Vec2::new(-h * 1.4, h)] { m.colored_vertex(q + d, col); }
+        m.add_triangle(i, i + 1, i + 2);
+        m.add_triangle(i, i + 2, i + 3);
+    }
+    (back, front)
+}
+
+/// Colour of the tool a chat is running ("Running Edit: ..."): edits warm, shell purple, web teal, subagents pink, the rest blue.
+fn tool_col(act: Option<&str>) -> Color32 {
+    let Some(rest) = act.and_then(|a| a.strip_prefix("Running ")) else { return BUSY };
+    match rest.split(|c: char| c == ':' || c.is_whitespace()).next().unwrap_or("").to_lowercase().as_str() {
+        "edit" | "write" | "multiedit" | "notebookedit" => WARM,
+        "bash" | "powershell" => PURPLE,
+        "webfetch" | "websearch" => Color32::from_rgb(0x3d, 0xd6, 0xd0),
+        "task" | "agent" => ASK,
+        _ => BUSY,
+    }
 }
 
 /// Small painted "radio" mark (emoji draw flat grey here).
@@ -511,6 +734,7 @@ fn text_w(p: &Painter, s: &str, font: FontId) -> f32 { p.layout_no_wrap(s.to_str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// 1-10 systems at small, normal and large windows: every star inside the scene, clear of the hole's disk,
     /// the comms box and the roster, and not on top of another system.
@@ -535,6 +759,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn session(i: usize, cwd: &str, level: Level, act: &str) -> SessionView {
+        SessionView { session_id: format!("sid-{i}"), bg_id: None, remote_url: None, kind: "dashboard".into(), name: format!("Chat number {i}"), cwd: cwd.into(), live: true, level,
+            label: "working".into(), last_activity: Some(act.into()), last_ts: 1e12 - i as f64, started_at: 1e12 - i as f64, tokens_today: None, model: None, agents_running: 0,
+            context_pct: Some(30.0), is_our_chat: true, saved_model: None, add_dirs: vec![], branch: None, board_step: None }
+    }
+
+    /// Frame cost of the animated scene with events firing (prints ms/frame; run `cargo test --release game_frame -- --nocapture`).
+    #[test]
+    fn game_frame_cost() {
+        let ctx = egui::Context::default();
+        crate::setup_style(&ctx);
+        let mut snap = Snapshot { ready: true, ..Default::default() };
+        let board = |done: usize| Arc::new(crate::board::parse(&(1..=10).map(|n| format!("## [{}] {n}. Step {n}
+body
+", if n <= done { "x" } else { " " })).collect::<String>()));
+        for k in 0..5 {
+            let path = format!("D:/p{k}");
+            snap.projects.push(crate::backend::Project { name: format!("Project {k}"), path: path.clone() });
+            snap.boards.insert(path, board(3));
+        }
+        let acts = ["Running Edit: a.rs", "Running Bash: ls", "Running Read: x", "Running WebFetch", "Last: done"];
+        for i in 0..14 { snap.sessions.push(session(i, &format!("D:/p{}", i % 5), if i % 5 == 4 { Level::You } else { Level::Busy }, acts[i % 5])); }
+        let mut gv = GameView::new();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
+        let mut total = std::time::Duration::ZERO;
+        let frames = 240;
+        let mut kinds = [false; 3];
+        for f in 0..frames {
+            if f % 20 == 10 {
+                for i in 0..14 { *snap.usage.per_session_today.entry(format!("sid-{i}")).or_default() = (f as u64 * 30_000, 0); }
+                if f == 130 { snap.boards.insert("D:/p0".into(), board(4)); snap.sessions[4].level = Level::Busy; snap.sessions[0].level = Level::You; }
+            }
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+            let t0 = std::time::Instant::now();
+            let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect); });
+            let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            out.textures_delta.clear();
+            if f >= 20 { total += t0.elapsed(); }
+            for x in &gv.fx { kinds[match x.kind { FxKind::Packet { .. } => 0, FxKind::Ring { .. } => 1, FxKind::Burst { .. } => 2 }] = true; }
+        }
+        let per = total.as_secs_f64() * 1000.0 / (frames - 20) as f64;
+        println!("game frame: {per:.2} ms (x60 fps = {:.0}% of one core)", per * 6.0);
+        assert!(gv.fx.len() <= 80);
+        assert_eq!(kinds, [true; 3], "packets, rings and bursts should all have fired");
     }
 
     #[test]
