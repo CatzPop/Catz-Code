@@ -113,6 +113,22 @@ enum FxKind {
 }
 struct Fx { t0: f32, kind: FxKind }
 
+/// What a click in the scene asks for (the caller opens it in the side panel).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GameAction {
+    /// "Classic view": leave game mode.
+    Classic,
+    /// A planet or roster card: that chat (session id).
+    Chat(String),
+    /// A star: that project's Dev board (project path).
+    Board(String),
+    /// "+ New chat".
+    New,
+}
+
+/// What the pointer is over in the scene.
+enum Hit { Chat(usize), Star(usize) }
+
 pub struct GameView {
     /// Each planet's place on its orbit (radians), by session id: advances while it works, stays put when other chats come and go.
     phase: HashMap<String, f32>,
@@ -172,8 +188,8 @@ impl GameView {
         self.last_t = t;
     }
 
-    /// Draws the scene into `rect`. Returns true when the "Classic view" button was clicked.
-    pub fn draw(&mut self, ui: &mut egui::Ui, snap: &Snapshot, rect: Rect) -> bool {
+    /// Draws the scene into `rect`; `selected` = the chat open in the side panel (ringed). Returns what was clicked.
+    pub fn draw(&mut self, ui: &mut egui::Ui, snap: &Snapshot, rect: Rect, selected: Option<&str>) -> Option<GameAction> {
         let t = ui.input(|i| i.time) as f32;
         let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
         // ~60 fps, only while the scene is on screen (a minimised or hidden window draws nothing, so nothing keeps it awake).
@@ -200,6 +216,12 @@ impl GameView {
         hole(&p, &lay, five, week, t);
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);
+        // The chat open in the side panel: a steady ring around its planet.
+        if let Some(&c) = selected.and_then(|id| self.planet_at.get(id)) {
+            let r = 6.5 * lay.sc.max(0.7) + 6.0 + 1.5 * (t * 2.0).sin();
+            p.circle_stroke(c, r, Stroke::new(1.5, white(0.9)));
+            p.circle_stroke(c, r + 4.0, Stroke::new(1.0, white(0.25)));
+        }
 
         // HUD: title, back button, comms log, roster.
         let counted = |w: &crate::usage::Window| w.input + w.output + w.cache_write;
@@ -209,17 +231,66 @@ impl GameView {
         let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today", systems.len(), chats.len(), fmt_tokens(counted(&snap.usage.today)));
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         comms(&p, lay.comms, &chats, &systems);
-        roster(&p, &lay, &chats, &systems, t);
+        let cards = roster(&p, &lay, &chats, &systems, t, selected);
         if snap.ready && chats.is_empty() && systems.is_empty() {
             text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, "No projects or chats yet", semibold(13.0), DIM);
         }
-        let w = 200f32.min(rect.width() * 0.3);
-        let btn = Rect::from_min_size(Pos2::new(tl.x + 196.0, tl.y - 2.0), Vec2::new(w, 32.0));
-        let mut back = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(btn), |ui| {
-            back = button(ui, "Classic view", Btn::Normal, false).on_hover_text("Back to the cards and lists").clicked();
+
+        // Clicks: one sense over the whole scene, the target picked from the pointer (roster card, else the nearest planet, else a star).
+        // Registered before the buttons, so those still get their own clicks.
+        let scene = ui.interact(rect, egui::Id::unique("game_scene"), egui::Sense::click());
+        let hit = scene.hover_pos().and_then(|q| {
+            if let Some(&(_, i)) = cards.iter().find(|(r, _)| r.contains(q)) { return Some(Hit::Chat(i)); }
+            if lay.roster_rows > 0 && lay.roster.contains(q) { return None; }
+            let near = chats.iter().enumerate().filter_map(|(i, ch)| self.planet_at.get(&ch.s.session_id).map(|c| (i, c.distance(q))))
+                .filter(|&(_, d)| d <= 16.0).min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, _)) = near { return Some(Hit::Chat(i)); }
+            systems.iter().enumerate().filter(|(_, s)| !s.path.is_empty())
+                .map(|(i, _)| (i, lay.systems[i].distance(q))).filter(|&(_, d)| d <= (24.0 * lay.sc).max(18.0))
+                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i))
         });
-        back
+        let mut act = None;
+        if let Some(h) = &hit {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if scene.clicked() {
+                act = Some(match h { Hit::Chat(i) => GameAction::Chat(chats[*i].s.session_id.clone()), Hit::Star(i) => GameAction::Board(systems[*i].path.clone()) });
+            }
+        }
+
+        // Buttons under the title (beside it they run into the comms box once the side panel narrows the scene).
+        let w = 120.0;
+        let btn = Rect::from_min_size(Pos2::new(tl.x, tl.y + 48.0), Vec2::new(w, 32.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(btn), |ui| {
+            if button(ui, "Classic view", Btn::Normal, false).on_hover_text("Back to the cards and lists").clicked() { act = Some(GameAction::Classic); }
+        });
+        let nb = Rect::from_min_size(Pos2::new(btn.left() + w + 8.0, btn.top()), Vec2::new(120.0, 32.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(nb), |ui| {
+            if button(ui, "+ New chat", Btn::Primary, false).on_hover_text("Start a chat (Ctrl+N); it opens on the right").clicked() { act = Some(GameAction::New); }
+        });
+        // Tooltip last, over everything.
+        if let (Some(h), Some(q)) = (&hit, scene.hover_pos()) {
+            let lines: Vec<(String, FontId, Color32)> = match h {
+                Hit::Chat(i) => {
+                    let ch = &chats[*i];
+                    let s = ch.s;
+                    let proj = ch.sys.map_or("Other".to_string(), |k| systems[k].name.clone());
+                    let tool = s.last_activity.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| s.label.clone());
+                    let ctx = s.context_pct.map_or("context —".to_string(), |c| format!("context {}%", c.round() as i64));
+                    vec![(s.name.clone(), bold(12.5), Color32::WHITE), (proj, semibold(10.5), ch.sys.map_or(DIM, |k| systems[k].color)),
+                        (tool, FontId::monospace(10.5), tool_col(s.last_activity.as_deref()).lerp_to_gamma(Color32::WHITE, 0.3)), (ctx, FontId::monospace(10.5), SUB),
+                        ("click: open the chat".into(), FontId::proportional(10.0), DIMV)]
+                }
+                Hit::Star(i) => {
+                    let s = &systems[*i];
+                    let n = s.chats.len();
+                    let board = s.board.map_or("no board yet".to_string(), |b| format!("board {}/{} done", b.done(), b.steps.len()));
+                    vec![(s.name.clone(), bold(12.5), Color32::WHITE), (format!("{n} chat{} · {board}", if n == 1 { "" } else { "s" }), FontId::monospace(10.5), alpha(s.color, 0.95)),
+                        ("click: open its Dev board".into(), FontId::proportional(10.0), DIMV)]
+                }
+            };
+            tooltip(&ui.painter_at(rect), q, rect, &lines);
+        }
+        act
     }
 
     /// 0 -> 1 over ~1.2 s after a chat first showed up (its planet fades in); 1 for chats that were already there.
@@ -683,9 +754,23 @@ fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
     }
 }
 
-/// Chat cards along the bottom (most urgent first); a "+N more" card when they don't all fit.
-fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32) {
-    if lay.roster_rows == 0 { return; }
+/// Painted tooltip box near `at` (kept inside `bounds`): one line per entry.
+fn tooltip(p: &Painter, at: Pos2, bounds: Rect, lines: &[(String, FontId, Color32)]) {
+    let lines: Vec<(String, FontId, Color32)> = lines.iter().map(|(s, f, c)| (fit(p, s, f.clone(), 300.0), f.clone(), *c)).collect();
+    let w = lines.iter().map(|(s, f, _)| text_w(p, s, f.clone())).fold(0.0, f32::max) + 20.0;
+    let h = lines.iter().map(|(_, f, _)| f.size + 5.0).sum::<f32>() + 14.0;
+    let mut r = Rect::from_min_size(at + Vec2::new(16.0, 14.0), Vec2::new(w, h));
+    if r.right() > bounds.right() - 6.0 { r = r.translate(Vec2::new(-(w + 28.0), 0.0)); }
+    if r.bottom() > bounds.bottom() - 6.0 { r = r.translate(Vec2::new(0.0, -(h + 24.0))); }
+    p.rect(r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(12, 8, 16, 240), Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
+    let mut y = r.top() + 7.0;
+    for (s, f, c) in &lines { let sz = f.size; text(p, Pos2::new(r.left() + 10.0, y), Align2::LEFT_TOP, s, f.clone(), *c); y += sz + 5.0; }
+}
+
+/// Chat cards along the bottom (most urgent first); a "+N more" card when they don't all fit. Returns each card's rect and chat index.
+fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32, selected: Option<&str>) -> Vec<(Rect, usize)> {
+    let mut out = vec![];
+    if lay.roster_rows == 0 { return out; }
     let cap = lay.roster_rows * lay.roster_cols;
     let more = chats.len().saturating_sub(cap);
     let n = if more > 0 { cap - 1 } else { chats.len() };
@@ -695,11 +780,14 @@ fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32)
     let cell = |i: usize| Rect::from_min_size(Pos2::new(x0 + (i % lay.roster_cols) as f32 * (lay.card_w + CARD_GAP), lay.roster.top() + (i / lay.roster_cols) as f32 * (CARD_H + CARD_GAP)), Vec2::new(lay.card_w, CARD_H));
     for (i, ch) in chats.iter().take(n).enumerate() {
         let r = cell(i);
+        out.push((r, i));
         let s = ch.s;
         let pc = ch.sys.map_or(DIM, |k| systems[k].color);
         let wait = s.level == Level::You;
         let warn = wait && (t * 4.0).sin() > 0.0;
-        p.rect(r, CornerRadius::same(8), if warn { Color32::from_rgba_unmultiplied(80, 10, 25, 217) } else { PANEL_BG }, Stroke::new(1.0, if wait { ASK } else { alpha(pc, 0.5) }), egui::StrokeKind::Inside);
+        let open = selected == Some(s.session_id.as_str());
+        p.rect(r, CornerRadius::same(8), if warn { Color32::from_rgba_unmultiplied(80, 10, 25, 217) } else { PANEL_BG },
+            if open { Stroke::new(2.0, white(0.9)) } else { Stroke::new(1.0, if wait { ASK } else { alpha(pc, 0.5) }) }, egui::StrokeKind::Inside);
         p.rect_filled(Rect::from_min_size(r.left_top(), Vec2::new(4.0, CARD_H)), CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, pc);
         let proj = ch.sys.map_or("", |k| systems[k].name.as_str());
         let pw = text_w(p, proj, semibold(9.5)).min(r.width() * 0.42);
@@ -727,6 +815,7 @@ fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32)
         p.rect(r, CornerRadius::same(8), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
         text(p, r.center(), Align2::CENTER_CENTER, &format!("+{} more", more + 1), bold(13.0), TEXT);
     }
+    out
 }
 
 fn text_w(p: &Painter, s: &str, font: FontId) -> f32 { p.layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x }
@@ -796,7 +885,7 @@ body
             let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
             raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
             let t0 = std::time::Instant::now();
-            let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect); });
+            let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, Some("sid-1")); });
             let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
             out.textures_delta.clear();
             if f >= 20 { total += t0.elapsed(); }
@@ -806,6 +895,16 @@ body
         println!("game frame: {per:.2} ms (x60 fps = {:.0}% of one core)", per * 6.0);
         assert!(gv.fx.len() <= 80);
         assert_eq!(kinds, [true; 3], "packets, rings and bursts should all have fired");
+    }
+
+    /// With the side panel open the scene can be much narrower than the window: layout must not panic.
+    #[test]
+    fn layout_narrow_no_panic() {
+        for w in (300..=1100).step_by(40) {
+            for h in [440.0, 480.0, 600.0, 900.0] {
+                for n in 0..=MAX_SYSTEMS { for chats in [0, 5, MAX_CHATS] { assert_eq!(layout(n, chats, Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h))).systems.len(), n); } }
+            }
+        }
     }
 
     #[test]
