@@ -140,6 +140,8 @@ pub enum GameAction {
     New,
     /// "Tech": the tech cards in the side panel.
     Tech,
+    /// "Events": open events in the side panel.
+    Events,
 }
 
 /// What the pointer is over in the scene.
@@ -183,7 +185,7 @@ impl GameView {
         let persist = self.persist;
         let e = self.empire.get_or_insert_with(|| if persist { Empire::load(&Empire::path()) } else { Empire::default() });
         if (e.tick(now) && e.log.last().is_some_and(|l| l.ts == now)) || now - self.saved_at > 300_000.0 { self.dirty_at.get_or_insert(now); }
-        if e.tech_step(now) { self.dirty_at.get_or_insert(now); }
+        if e.tech_step(now) | e.event_step(now) { self.dirty_at.get_or_insert(now); }
         let Some(at) = self.dirty_at else { return };
         if now - at < 3000.0 || !persist || crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { if !persist { self.dirty_at = None; } return; }
         static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -236,6 +238,49 @@ impl GameView {
             });
         });
         if picked { self.dirty_at.get_or_insert(now); }
+    }
+
+    /// The Events tab (game side panel): open events with their choices; answering applies the effects.
+    pub fn events_panel(&mut self, ui: &mut egui::Ui) {
+        let now = now_ms();
+        let Some(e) = self.empire.as_mut() else { return };
+        let mut answer: Option<(String, usize)> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(8.0);
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 4)).show(ui, |ui| {
+                ui.label(egui::RichText::new("Nothing here is urgent: an event nobody answers takes its default choice after 24 h.").size(10.5).color(DIM));
+                if e.open.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(egui::RichText::new("No open events. Survey sweeps and milestones bring new ones.").size(12.0).color(SUB));
+                }
+                for o in e.open.clone() {
+                    let Some(ev) = empire::events::event(&o.id) else { continue };
+                    ui.add_space(14.0);
+                    egui::Frame::new().fill(PANEL_BG).stroke(Stroke::new(1.0, PANEL_BD)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(ev.title).font(bold(13.0)).color(Color32::WHITE));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let h = Empire::left_ms(&o, now) / 3_600_000.0;
+                                ui.label(egui::RichText::new(format!("{h:.0} h left")).font(FontId::monospace(10.0)).color(DIMV));
+                            });
+                        });
+                        ui.label(egui::RichText::new(ev.text).size(11.5).color(SUB));
+                        for (i, ch) in ev.choices.iter().enumerate() {
+                            ui.add_space(6.0);
+                            let fx = empire::events::effects_text(ch);
+                            let mut label = ch.text.to_string();
+                            if i == ev.default { label.push_str("  (default)"); }
+                            if button(ui, &label, Btn::Normal, false).clicked() { answer = Some((o.id.clone(), i)); }
+                            let more = if ch.next.is_some() { if fx.is_empty() { "something follows".to_string() } else { format!("{fx} · something follows") } } else { fx };
+                            if !more.is_empty() { ui.label(egui::RichText::new(more).font(FontId::monospace(10.0)).color(OK)); }
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+            });
+        });
+        if let Some((id, i)) = answer { if e.resolve(&id, i, now) { self.dirty_at.get_or_insert(now); } }
     }
 
     /// Diffs this snapshot against the last one and queues effects. The first snapshot (and the first after the scene was hidden) only records.
@@ -359,7 +404,7 @@ impl GameView {
             if storm { " · SOLAR STORM: work pays 25% less" } else { "" });
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         let chips = self.empire.as_ref().map(|e| resource_bar(&p, lay.bar, e, now_ms())).unwrap_or_default();
-        comms(&p, lay.comms, &chats, &systems, self.empire.as_ref().map_or(&[][..], |e| &e.log[..]));
+        comms(&p, lay.comms, &chats, &systems, self.empire.as_ref().map_or(&[][..], |e| &e.log[..]), self.empire.as_ref().map_or(0, |e| e.open.len()));
         let cards = roster(&p, &lay, &chats, &systems, t, selected);
         if snap.ready && chats.is_empty() && systems.is_empty() {
             text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, "No projects or chats yet", semibold(13.0), DIM);
@@ -401,6 +446,11 @@ impl GameView {
         let pending = self.empire.as_ref().is_some_and(|e| e.fields.iter().any(|f| !f.offers.is_empty()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(tb), |ui| {
             if button(ui, if pending { "Tech •" } else { "Tech" }, Btn::Normal, false).on_hover_text("Pick what to research (opens on the right)").clicked() { act = Some(GameAction::Tech); }
+        });
+        let eb = Rect::from_min_size(Pos2::new(tb.left() + 94.0, tb.top()), Vec2::new(96.0, 32.0));
+        let open = self.empire.as_ref().map_or(0, |e| e.open.len());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(eb), |ui| {
+            if button(ui, &if open > 0 { format!("Events • {open}") } else { "Events".to_string() }, Btn::Normal, false).on_hover_text("Anomalies and choices; unanswered ones pick by themselves after 24 h (opens on the right)").clicked() { act = Some(GameAction::Events); }
         });
         // Tooltip last, over everything.
         if let (Some(h), Some(q)) = (&hit, scene.hover_pos()) {
@@ -932,10 +982,11 @@ fn resource_bar(p: &Painter, r: Rect, e: &Empire, now: f64) -> Vec<Rect> {
 }
 
 /// Comms log, newest first: what each chat did last, mixed with empire payouts ("+10 Energy · Fix X finished").
-fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], pays: &[Payout]) {
+fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], pays: &[Payout], open_events: usize) {
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, "COMMS", FontId::monospace(11.0), WARM);
+    if open_events > 0 { text(p, r.right_top() + Vec2::new(-12.0, 18.0), Align2::RIGHT_CENTER, &format!("● {open_events} event{}", if open_events == 1 { "" } else { "s" }), FontId::monospace(10.5), ASK); }
     // (time, line, text colour, side mark colour)
     let mut order: Vec<(f64, String, Color32, Color32)> = chats.iter().filter(|c| c.s.last_ts > 0.0).map(|ch| {
         let s = ch.s;

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod events;
+
 pub const ENERGY: usize = 0;
 pub const MINERALS: usize = 1;
 pub const RESEARCH: usize = 2;
@@ -100,7 +102,9 @@ pub struct Payout { pub ts: f64, pub res: usize, pub amount: f64, pub what: Stri
 impl Payout {
     pub fn line(&self) -> String {
         let n = if self.amount >= 10.0 || self.amount.fract().abs() < 0.05 { format!("{:.0}", self.amount) } else { format!("{:.1}", self.amount) };
-        format!("+{n} {} · {}", NAMES.get(self.res).unwrap_or(&"?"), self.what)
+        if self.res >= 6 { return self.what.clone(); } // a plain message (events)
+        let n = if self.amount < 0.0 { format!("-{}", n.trim_start_matches('-')) } else { format!("+{n}") };
+        format!("{n} {} · {}", NAMES[self.res], self.what)
     }
 }
 
@@ -122,10 +126,17 @@ pub struct Empire {
     pub fields: [Field; 3],
     pub done: Vec<String>,
     pub rng: u64,
+    /// Events: open ones, chained follow-ups waiting (id, due ms), ids already seen, choice flags, cleared stages, last survey sweep.
+    pub open: Vec<events::Open>,
+    pub queued: Vec<(String, f64)>,
+    pub seen: Vec<String>,
+    pub flags: Vec<String>,
+    pub stages: u32,
+    pub last_survey: f64,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0 } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0 } }
 }
 
 impl Empire {
@@ -172,6 +183,7 @@ impl Empire {
             }
             Event::StageCleared { stage, clean } => {
                 if !clean { return out; }
+                self.stages += 1;
                 (UNITY, 20.0, format!("stage cleared: {stage}"))
             }
         };
@@ -319,6 +331,9 @@ impl Empire {
         e.stock[RESEARCH] = 0.0;
         e.rng = 0x9e37_79b9;
         for f in 1..3 { e.draw(f, now - 2.0 * HOUR); }
+        e.last_survey = now - HOUR;
+        e.open_event("beacon", now - 5.0 * HOUR);
+        e.open_event("anomaly", now - 30.0 * 60_000.0);
         e
     }
 }
@@ -326,8 +341,11 @@ impl Empire {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::events::*;
     const T0: f64 = 1.8e12;
 
+    /// No survey can open anything (keeps timer tests about one event).
+    fn no_surveys(e: &mut Empire) { e.seen = EVENTS.iter().filter(|x| matches!(x.trig, Trig::Survey)).map(|x| x.id.to_string()).collect(); }
     fn started() -> Empire { let mut e = Empire::default(); e.tick(T0); e.last_day = 20_000; e.streak = 1; e }
 
     #[test]
@@ -467,6 +485,85 @@ mod tests {
         for f in 0..3 { assert_eq!(TECHS.iter().filter(|t| t.field == f).count(), 5); }
         let mut ids: Vec<_> = TECHS.iter().map(|t| t.id).collect(); ids.sort(); ids.dedup();
         assert_eq!(ids.len(), TECHS.len());
+    }
+
+    #[test]
+    fn events_chain_and_follow_up_opens_after_its_delay() {
+        let mut e = started();
+        no_surveys(&mut e);
+        e.event_step(T0); // starts the survey clock
+        e.open_event("beacon", T0);
+        assert!(!e.resolve("nope", 0, T0) && !e.resolve("beacon", 9, T0), "unknown event / choice");
+        assert!(e.resolve("beacon", 1, T0));
+        assert!(e.open.is_empty() && e.stock[RESEARCH] == 10.0);
+        assert!(!e.resolve("beacon", 1, T0), "answered once");
+        e.event_step(T0 + 6.0 * HOUR - 1.0);
+        assert!(e.open.is_empty(), "too early");
+        e.event_step(T0 + 6.0 * HOUR);
+        assert_eq!(e.open.len(), 1);
+        assert_eq!(e.open[0].id, "beacon_signal");
+        assert!(e.resolve("beacon_signal", 0, T0 + 6.0 * HOUR));
+        assert!(e.flags.contains(&"contacted".to_string()) && e.stock[INFLUENCE] == 8.0);
+        assert!(e.log.iter().any(|l| l.line().contains("Event: The Signal Resolves")));
+    }
+
+    #[test]
+    fn unanswered_event_takes_its_default_after_24_h() {
+        let mut e = started();
+        e.stock[ENERGY] = 3.0;
+        no_surveys(&mut e);
+        e.event_step(T0);
+        e.open_event("anomaly", T0); // default: keep clear (+2 Unity)
+        e.event_step(T0 + AUTO_MS - 1.0);
+        assert_eq!(e.open.len(), 1);
+        e.event_step(T0 + AUTO_MS);
+        assert!(e.open.is_empty());
+        assert_eq!(e.stock[UNITY], 2.0);
+        // A loss never takes more than there is.
+        e.open_event("anomaly", T0 + AUTO_MS);
+        assert!(e.resolve("anomaly", 0, T0 + AUTO_MS));
+        assert_eq!(e.stock[ENERGY], 0.0);
+        assert!(e.log.iter().any(|l| l.line() == "-3 Energy · Spatial Anomaly"));
+    }
+
+    #[test]
+    fn surveys_and_milestones_open_each_event_once() {
+        let mut e = started();
+        e.event_step(T0);
+        e.event_step(T0 + SURVEY_MS - 1.0);
+        assert!(e.open.is_empty());
+        e.event_step(T0 + SURVEY_MS);
+        assert_eq!(e.open.len(), 1, "a survey opens one event");
+        // Surveys wait while three are open.
+        for k in 2..=6 { e.event_step(T0 + k as f64 * SURVEY_MS); }
+        assert_eq!(e.open.len(), MAX_OPEN);
+        let mut ids: Vec<_> = e.open.iter().map(|o| o.id.clone()).collect(); ids.sort(); ids.dedup();
+        assert_eq!(ids.len(), MAX_OPEN, "no repeats");
+        // Milestones open on their own, even when full.
+        let mut e = started();
+        e.event_step(T0);
+        e.streak = 3;
+        e.event_step(T0 + 1.0);
+        assert_eq!(e.open.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["morale"]);
+        e.event_step(T0 + 2.0);
+        assert_eq!(e.open.len(), 1, "once only");
+        e.apply(&Event::StageCleared { stage: "S".into(), clean: true }, T0, 20_000, false);
+        e.event_step(T0 + 3.0);
+        assert!(e.open.iter().any(|o| o.id == "dockyard"));
+    }
+
+    #[test]
+    fn event_table_is_sound() {
+        let mut ids: Vec<_> = EVENTS.iter().map(|e| e.id).collect(); ids.sort(); ids.dedup();
+        assert_eq!(ids.len(), EVENTS.len());
+        for ev in &EVENTS {
+            assert!((2..=3).contains(&ev.choices.len()) && ev.default < ev.choices.len(), "{}", ev.id);
+            for ch in ev.choices {
+                for f in ch.effects { if let events::Eff::Gain(r, _) = f { assert!(*r < 6, "{}", ev.id); } }
+                if let Some((n, h)) = ch.next { assert!(event(n).is_some_and(|x| matches!(x.trig, events::Trig::Chain)) && h > 0.0, "{}", ev.id); }
+            }
+            if matches!(ev.trig, events::Trig::Chain) { assert!(EVENTS.iter().any(|o| o.choices.iter().any(|c| c.next.is_some_and(|(n, _)| n == ev.id))), "{} is never reached", ev.id); }
+        }
     }
 
     #[test]
