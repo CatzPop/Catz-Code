@@ -6,10 +6,13 @@ mod autostart;
 mod backend;
 mod board;
 mod chat;
+mod chathost;
 mod empire;
+mod game;
 mod look;
 mod phone;
 mod popup;
+mod scaffold;
 mod transcript;
 mod ui;
 mod update;
@@ -30,11 +33,16 @@ const INSTANCE_MUTEX: &str = "Local\\ClaudeDashboardNative.Instance";
 const SHOW_EVENT: &str = "Local\\ClaudeDashboardNative.Show";
 const QUIT_EVENT: &str = "Local\\ClaudeDashboardNative.Quit";
 
-const RESTART_LABEL: &str = "Restart (stops dashboard chats)";
+/// Restart leaves the chat hosts running; the new copy reattaches them.
+const RESTART_LABEL: &str = "Restart";
 /// Tray "Restart" was clicked: relaunch once this process has shut down.
 static RESTART: AtomicBool = AtomicBool::new(false);
+/// Set by the tray's "Quit and stop all chats": the shutdown then sends `{kill}` to every chat host. Plain Quit leaves them running.
+static STOP_CHATS: AtomicBool = AtomicBool::new(false);
 /// A release build newer than this exe is waiting (checked off the UI thread every few seconds).
 static UPDATE_READY: AtomicBool = AtomicBool::new(false);
+/// Set by the header's Restart button (ui.rs); `App::logic` then restarts like the tray item.
+static RESTART_CLICKED: AtomicBool = AtomicBool::new(false);
 /// The single-instance mutex, so a launch-time update can hand it to the new copy.
 static INSTANCE: AtomicUsize = AtomicUsize::new(0);
 
@@ -209,6 +217,7 @@ impl Shot {
                 "new" => { let p = snap.projects.first().map(|p| p.path.clone()).unwrap_or_default(); ui.select(ui::Sel::New(p)); }
                 "board" => ui.select(ui::Sel::Board(String::new())), // the dev board: the first board with work left
                 "usage" => ui.select(ui::Sel::Usage),
+                "tech" => ui.select(ui::Sel::Tech),
                 v => {
                     // "first" = the busiest/most recent live session; anything else is a session id.
                     let id = if v == "first" { snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone()) } else { Some(v.to_string()) };
@@ -273,6 +282,38 @@ impl App {
     }
 }
 
+fn window_file() -> std::path::PathBuf { util::data_dir().join("window.json") }
+
+/// Remember the window's size, position and maximized state (restored at the next start). Not for --shot copies.
+fn save_window_state(ctx: &egui::Context) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    if backend::PASSIVE.load(Ordering::Relaxed) { return; }
+    let (inner, outer, max, min) = ctx.input(|i| { let v = i.viewport(); (v.inner_rect, v.outer_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false)) });
+    if min { return; }
+    let (Some(inner), Some(outer)) = (inner, outer) else { return };
+    let mut last = LAST.lock().unwrap();
+    // While maximized keep the previous normal size/position, only flip the flag.
+    let prev = last.as_ref().map(|l| l.0.clone()).or_else(|| std::fs::read_to_string(window_file()).ok());
+    let prev: Option<serde_json::Value> = prev.and_then(|s| serde_json::from_str(&s).ok());
+    let (w, h, x, y) = if max {
+        match &prev { Some(p) => (p["w"].as_f64().unwrap_or(1280.0), p["h"].as_f64().unwrap_or(820.0), p["x"].as_f64(), p["y"].as_f64()), None => (1280.0, 820.0, None, None) }
+    } else { (inner.width() as f64, inner.height() as f64, Some(outer.min.x as f64), Some(outer.min.y as f64)) };
+    let s = serde_json::json!({ "w": w, "h": h, "x": x, "y": y, "max": max }).to_string();
+    if last.as_ref().is_some_and(|l| l.0 == s || l.1.elapsed() < std::time::Duration::from_millis(500)) { return; }
+    util::write_json(&window_file(), &serde_json::from_str(&s).unwrap());
+    *last = Some((s, std::time::Instant::now()));
+}
+
+/// Saved (size, position, maximized), if sane.
+fn load_window_state() -> Option<([f32; 2], Option<[f32; 2]>, bool)> {
+    let v = util::read_json(&window_file())?;
+    let (w, h) = (v["w"].as_f64()? as f32, v["h"].as_f64()? as f32);
+    if !(760.0..=10000.0).contains(&w) || !(480.0..=10000.0).contains(&h) { return None; }
+    let pos = match (v["x"].as_f64(), v["y"].as_f64()) { (Some(x), Some(y)) if x > -5000.0 && y > -5000.0 && x < 10000.0 && y < 10000.0 => Some([x as f32, y as f32]), _ => None };
+    Some(([w, h], pos, v["max"].as_bool().unwrap_or(false)))
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         // Close button hides to the tray; chats keep running. Quit from the tray menu.
@@ -288,6 +329,7 @@ impl eframe::App for App {
             self.just_hid = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        save_window_state(ctx);
         let visible = ctx.input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested()) && self.shown;
         self.b.visible.store(visible, Ordering::Relaxed);
         self.notify(ctx);
@@ -295,6 +337,13 @@ impl eframe::App for App {
         // ui() doesn't run while hidden, so anything the tray or backend hand-offs need happens here.
         self.ui.poll();
         self.update_tray();
+        // Header "Restart" button: the same path as the tray's Restart (hosts keep running). Not in a --shot copy.
+        if RESTART_CLICKED.swap(false, Ordering::SeqCst) && self.tray.is_some() {
+            RESTART.store(true, Ordering::SeqCst);
+            self.quit.store(true, Ordering::SeqCst);
+            self.b.shutdown(false);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
@@ -306,7 +355,7 @@ impl eframe::App for App {
         } else if let Some(shot) = &mut self.shot { shot.tick(ui.ctx(), &self.b, &mut self.ui); }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.b.shutdown(); }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); }
 }
 
 /// Headless end-to-end check of the engine: state snapshot, then a real chat with a permission prompt.
@@ -359,11 +408,17 @@ fn selftest() {
     println!("feed for open chat ({} items, model {:?}):", f.feed.len(), f.model);
     for m in &f.feed { println!("  {:?}: {}{}", m.kind, util::clip(&m.text, 100), if m.done { " ✓" } else { "" }); }
     b.chat_close(&id);
-    b.shutdown();
+    b.shutdown(true);
 }
 
 fn main() -> eframe::Result {
     update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
+    if let Some(code) = chathost::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --chat-host: no window, tray or mutex
+    if let Some(code) = chathost::selftest_host_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // the host process of --host-selftest
+    if std::env::args().any(|a| a == "--host-selftest") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        std::process::exit(if chathost::selftest() { 0 } else { 1 });
+    }
     if std::env::args().any(|a| a == "--update-selftest") {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
         std::process::exit(if update::selftest() { 0 } else { 1 });
@@ -409,14 +464,20 @@ fn main() -> eframe::Result {
     // Installed exe + a newer release build: swap it in and hand over to it (see update.rs).
     if shot_path.is_none() && update::swap_on_launch(release_instance) { return Ok(()); }
     if shot_path.is_none() { if let Some(exe) = update::installed() { autostart::repair_legacy(&exe); } }
+    // The one real dashboard: take back the chats whose hosts kept running while it was gone.
+    if shot_path.is_none() { backend::REATTACH.store(true, Ordering::SeqCst); }
     let (rgba, w, h) = cat_icon(64, None);
     // --shot only: --size WxH renders at another window size (e.g. 1920x1080) to check the layout there.
     let dims = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.split_once('x'))
         .and_then(|(a, b)| Some([a.parse::<f32>().ok()?, b.parse::<f32>().ok()?])).filter(|_| shot_path.is_some());
     let size = dims("--size").unwrap_or([1280.0, 820.0]);
     let resize = dims("--resize");
+    let saved = if shot_path.is_some() { None } else { load_window_state() };
+    let size = saved.map(|s| s.0).unwrap_or(size);
+    let mut vb = if shot_path.is_some() { egui::ViewportBuilder::default().with_active(false).with_taskbar(false).with_position([-32000.0, -32000.0]) } else { egui::ViewportBuilder::default() };
+    if let Some((_, pos, max)) = saved { if let Some(p) = pos { vb = vb.with_position(p); } if max { vb = vb.with_maximized(true); } }
     let opts = eframe::NativeOptions {
-        viewport: (if shot_path.is_some() { egui::ViewportBuilder::default().with_active(false).with_taskbar(false) } else { egui::ViewportBuilder::default() }).with_inner_size(size).with_min_inner_size([760.0, 480.0])
+        viewport: vb.with_inner_size(size).with_min_inner_size([760.0, 480.0])
             .with_title("Catz Code").with_app_id("ClaudeDashboard").with_icon(egui::IconData { rgba, width: w, height: h })
             .with_visible(!std::env::args().any(|a| a == "--background")), // --background: start in the tray (e.g. at login)
         ..Default::default()
@@ -436,7 +497,11 @@ fn main() -> eframe::Result {
             if args.iter().any(|a| a == "--compact") { ui_state.prefs.compact = true; } // --compact: shoot the one-line rows
             // --demo [perm|ask] (only with --shot): fake pending cards, subagents and toasts, drawn by the UI only.
             ui_state.demo = args.iter().position(|a| a == "--demo").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned().unwrap_or_else(|| "all".into()));
-            let view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| "overview".into());
+            let mut view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| "overview".into());
+            // --view game: game mode (memory only), with nothing selected under it; any other view shows the classic UI.
+            // --view game-first|game-new|game-board|game-<id>: game mode with that view open in its side panel.
+            ui_state.prefs.game = view == "game" || view.starts_with("game-");
+            if view == "game" { view = "overview".into(); } else if let Some(v) = view.strip_prefix("game-") { view = v.to_string(); }
             // --view popup: show sample notification cards and screenshot that window instead.
             let mut popups = popup::Popups::default();
             if view == "popup" {
@@ -448,7 +513,7 @@ fn main() -> eframe::Result {
             return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, restart_item: None, update_shown: false }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
-            Arc::new(move || { quit.store(true, Ordering::SeqCst); b.shutdown(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
+            Arc::new(move || { quit.store(true, Ordering::SeqCst); b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
         // A second launch signals one of these events: bring the window back, or quit.
         { let (ctx, do_quit) = (ctx.clone(), do_quit.clone());
           std::thread::spawn(move || unsafe {
@@ -471,8 +536,10 @@ fn main() -> eframe::Result {
         let phone_on = CheckMenuItem::new(format!("Phone server (port {})", phone::PORT), true, phone::running(), None);
         let startup = CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None);
         let restart = MenuItem::new(RESTART_LABEL, true, None);
-        let exit = MenuItem::new("Quit (stops dashboard chats)", true, None);
-        menu.append_items(&[&show, &phone_item, &phone_on, &PredefinedMenuItem::separator(), &startup, &restart, &exit])?;
+        let exit = MenuItem::new("Quit (chats keep running)", true, None);
+        let exit_stop = MenuItem::new("Quit and stop all chats", true, None);
+        menu.append_items(&[&show, &phone_item, &phone_on, &PredefinedMenuItem::separator(), &startup, &restart, &exit, &exit_stop])?;
+        let exit_stop_id = exit_stop.id().clone();
         let (show_id, exit_id, startup_id, phone_id, phone_on_id, restart_id) = (show.id().clone(), exit.id().clone(), startup.id().clone(), phone_item.id().clone(), phone_on.id().clone(), restart.id().clone());
         let restart_item = Arc::new(UiThread(restart));
         // Watch for a newer release build (file metadata: off the UI thread). The tray item's label follows it.
@@ -494,6 +561,14 @@ fn main() -> eframe::Result {
         { let (ctx, do_quit, b, phone_on) = (ctx.clone(), do_quit.clone(), b.clone(), phone_on.clone());
           MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
             if e.id == exit_id { do_quit(); }
+            else if e.id == exit_stop_id {
+                // The dialog blocks, so it runs off the menu thread.
+                let do_quit = do_quit.clone();
+                std::thread::spawn(move || {
+                    let yes = rfd::MessageDialog::new().set_title("Catz Code").set_description("Stop every running chat and quit?").set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
+                    if yes { STOP_CHATS.store(true, Ordering::SeqCst); do_quit(); }
+                });
+            }
             else if e.id == restart_id { RESTART.store(true, Ordering::SeqCst); do_quit(); }
             else if e.id == show_id { show_window(&ctx); }
             else if e.id == phone_id {

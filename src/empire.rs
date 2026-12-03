@@ -60,6 +60,39 @@ pub enum Event {
     StageCleared { stage: String, clean: bool },
 }
 
+/// Tech fields, in tab order.
+pub const FIELDS: [&str; 3] = ["Physics", "Society", "Engineering"];
+/// An unpicked field picks one of its cards by itself after this long (no fail state, nothing waits on you).
+pub const AUTO_PICK_MS: f64 = 6.0 * HOUR;
+
+/// One tech: `cost` Research, and `+pct`% income of each listed resource once done.
+pub struct Tech { pub id: &'static str, pub name: &'static str, pub field: usize, pub cost: f64, pub mods: &'static [(usize, f64)], pub text: &'static str }
+pub const TECHS: [Tech; 15] = [
+    Tech { id: "fusion", name: "Fusion Reactors", field: 0, cost: 30.0, mods: &[(ENERGY, 20.0)], text: "Chats that finish pay more." },
+    Tech { id: "sensors", name: "Sensor Arrays", field: 0, cost: 40.0, mods: &[(RESEARCH, 15.0)], text: "Reads and searches pay more." },
+    Tech { id: "cells", name: "Quantum Cells", field: 0, cost: 70.0, mods: &[(ENERGY, 25.0)], text: "More Energy from every source." },
+    Tech { id: "scans", name: "Deep Scans", field: 0, cost: 90.0, mods: &[(RESEARCH, 20.0)], text: "Research comes in faster." },
+    Tech { id: "zeropoint", name: "Zero-Point Power", field: 0, cost: 150.0, mods: &[(ENERGY, 40.0), (RESEARCH, 10.0)], text: "The big Energy upgrade." },
+    Tech { id: "channels", name: "Open Channels", field: 1, cost: 30.0, mods: &[(INFLUENCE, 25.0)], text: "Fast answers earn more Influence." },
+    Tech { id: "rituals", name: "Shared Rituals", field: 1, cost: 45.0, mods: &[(UNITY, 25.0)], text: "Streaks and cleared stages pay more Unity." },
+    Tech { id: "guilds", name: "Scholar Guilds", field: 1, cost: 70.0, mods: &[(RESEARCH, 15.0), (UNITY, 10.0)], text: "Research and a little Unity." },
+    Tech { id: "replies", name: "Quick Replies", field: 1, cost: 90.0, mods: &[(INFLUENCE, 30.0)], text: "More Influence per answer." },
+    Tech { id: "charter", name: "Grand Charter", field: 1, cost: 150.0, mods: &[(UNITY, 40.0), (INFLUENCE, 15.0)], text: "The big Unity upgrade." },
+    Tech { id: "drills", name: "Better Drills", field: 2, cost: 30.0, mods: &[(MINERALS, 20.0)], text: "Edits pay more Minerals." },
+    Tech { id: "foundry", name: "Foundry Lines", field: 2, cost: 45.0, mods: &[(ALLOYS, 25.0)], text: "Subagent runs pay more Alloys." },
+    Tech { id: "miners", name: "Auto Miners", field: 2, cost: 70.0, mods: &[(MINERALS, 30.0)], text: "Minerals from every source." },
+    Tech { id: "casting", name: "Alloy Casting", field: 2, cost: 90.0, mods: &[(ALLOYS, 25.0), (MINERALS, 10.0)], text: "Alloys and a little Minerals." },
+    Tech { id: "nanofab", name: "Nanofab", field: 2, cost: 150.0, mods: &[(ENERGY, 10.0), (MINERALS, 10.0), (ALLOYS, 10.0)], text: "A bit of everything physical." },
+];
+pub fn tech(id: &str) -> Option<&'static Tech> { TECHS.iter().find(|t| t.id == id) }
+/// "+20% Energy, +10% Research".
+pub fn mods_text(t: &Tech) -> String { t.mods.iter().map(|(r, p)| format!("+{p:.0}% {}", NAMES[*r])).collect::<Vec<_>>().join(", ") }
+
+/// One tech field: up to 3 cards on offer, or the chosen tech filling with Research.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Field { pub offers: Vec<String>, pub offered_at: f64, pub chosen: Option<String>, pub progress: f64 }
+
 /// One comms line: `+amount Resource · what`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Payout { pub ts: f64, pub res: usize, pub amount: f64, pub what: String }
@@ -85,10 +118,14 @@ pub struct Empire {
     /// Local day number (days since 1970) of the last worked day, and how many days in a row.
     pub last_day: i64,
     pub streak: u32,
+    /// Tech: the three fields, finished tech ids, and the card-draw random state.
+    pub fields: [Field; 3],
+    pub done: Vec<String>,
+    pub rng: u64,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0 } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0 } }
 }
 
 impl Empire {
@@ -97,13 +134,13 @@ impl Empire {
         if self.last_tick <= 0.0 || now < self.last_tick { self.last_tick = now; return true; } // first run, or the clock went back
         let gap = now - self.last_tick;
         let dt = gap.min(OFFLINE_CAP);
-        for (s, r) in self.stock.iter_mut().zip(BASE_RATE) { *s += r * dt / HOUR; }
+        for res in 0..6 { self.stock[res] += BASE_RATE[res] * self.mult(res) * dt / HOUR; }
         self.last_tick = now;
         self.recent.retain(|&(ts, _, _)| now - ts < HOUR);
         if gap >= AWAY_MS {
             let h = dt / HOUR;
             let what = if gap > OFFLINE_CAP { format!("{h:.0} h away (capped)") } else if h >= 1.0 { format!("{h:.1} h away") } else { format!("{:.0} min away", dt / 60_000.0) };
-            self.note(now, ENERGY, BASE_RATE[ENERGY] * h, what);
+            self.note(now, ENERGY, BASE_RATE[ENERGY] * self.mult(ENERGY) * h, what);
             return true;
         }
         false
@@ -143,9 +180,72 @@ impl Empire {
     }
 
     fn gain(&mut self, now: f64, res: usize, amount: f64, what: String) -> Payout {
+        let amount = amount * self.mult(res);
         self.stock[res] += amount;
         self.recent.push((now, res, amount));
         self.note(now, res, amount, what)
+    }
+
+    /// Income multiplier of one resource from the finished techs.
+    pub fn mult(&self, res: usize) -> f64 {
+        1.0 + self.done.iter().filter_map(|id| tech(id)).flat_map(|t| t.mods.iter()).filter(|m| m.0 == res).map(|m| m.1).sum::<f64>() / 100.0
+    }
+
+    fn rand(&mut self, now: f64) -> u64 {
+        if self.rng == 0 { self.rng = (now as u64) | 1; }
+        self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+        self.rng
+    }
+
+    /// Deals 3 random unfinished techs of the field (fewer when fewer are left). False when the field is finished.
+    fn draw(&mut self, f: usize, now: f64) -> bool {
+        let mut pool: Vec<&'static str> = TECHS.iter().filter(|t| t.field == f && !self.done.iter().any(|d| d == t.id)).map(|t| t.id).collect();
+        if pool.is_empty() { return false; }
+        let mut offers = vec![];
+        while offers.len() < 3 && !pool.is_empty() { let i = (self.rand(now) % pool.len() as u64) as usize; offers.push(pool.remove(i).to_string()); }
+        self.fields[f].offers = offers;
+        self.fields[f].offered_at = now;
+        true
+    }
+
+    /// Picks one of the field's offered cards. False when it isn't on offer.
+    pub fn pick(&mut self, f: usize, id: &str) -> bool {
+        let Some(fl) = self.fields.get_mut(f) else { return false };
+        if fl.chosen.is_some() || !fl.offers.iter().any(|o| o == id) { return false; }
+        fl.chosen = Some(id.to_string());
+        fl.offers.clear();
+        fl.progress = 0.0;
+        true
+    }
+
+    /// Deals cards, auto-picks a field left alone for `AUTO_PICK_MS`, moves Research stock into the chosen techs and finishes them.
+    /// Returns true when something changed (worth saving).
+    pub fn tech_step(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        for f in 0..3 {
+            if let Some(id) = self.fields[f].chosen.clone() { if tech(&id).is_none_or(|t| t.field != f) { self.fields[f].chosen = None; changed = true; } } // a tech that no longer exists
+            self.fields[f].offers.retain(|o| tech(o).is_some_and(|t| t.field == f));
+            if self.fields[f].chosen.is_some() { continue; }
+            if self.fields[f].offers.is_empty() { changed |= self.draw(f, now); continue; }
+            if now < self.fields[f].offered_at { self.fields[f].offered_at = now; changed = true; }
+            if now - self.fields[f].offered_at >= AUTO_PICK_MS {
+                let i = (self.rand(now) % self.fields[f].offers.len() as u64) as usize;
+                let id = self.fields[f].offers[i].clone();
+                changed |= self.pick(f, &id);
+            }
+        }
+        for f in 0..3 {
+            let Some(t) = self.fields[f].chosen.as_deref().and_then(tech) else { continue };
+            let put = self.stock[RESEARCH].min(t.cost - self.fields[f].progress).max(0.0);
+            if put > 0.0 { self.stock[RESEARCH] -= put; self.fields[f].progress += put; changed = true; }
+            if self.fields[f].progress >= t.cost - 1e-9 {
+                self.done.push(t.id.to_string());
+                self.fields[f] = Field::default();
+                self.draw(f, now);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Adds a comms line, merging with the last one when it's the same kind from the same source within a minute.
@@ -164,6 +264,7 @@ impl Empire {
     /// Income per hour: passive rate plus event income of the last hour.
     pub fn per_hour(&self, now: f64) -> [f64; 6] {
         let mut r = BASE_RATE;
+        for (res, x) in r.iter_mut().enumerate() { *x *= self.mult(res); }
         for &(ts, res, a) in &self.recent { if now - ts < HOUR && res < 6 { r[res] += a; } }
         r
     }
@@ -211,6 +312,13 @@ impl Empire {
         ];
         let n = evs.len() as f64;
         for (i, ev) in evs.iter().enumerate() { e.apply(ev, now - (n - i as f64) * 25_000.0, day, false); }
+        e.done = vec!["fusion".into(), "channels".into()];
+        e.fields[0].offers.clear();
+        e.fields[0].chosen = Some("sensors".into());
+        e.fields[0].progress = 18.0;
+        e.stock[RESEARCH] = 0.0;
+        e.rng = 0x9e37_79b9;
+        for f in 1..3 { e.draw(f, now - 2.0 * HOUR); }
         e
     }
 }
@@ -299,6 +407,66 @@ mod tests {
         assert_eq!(e.log[0].line(), "+10 Minerals · A edits");
         for k in 0..100 { e.apply(&Event::ChatFinished { chat: format!("C{k}") }, T0, 20_000, false); }
         assert_eq!(e.log.len(), LOG_MAX);
+    }
+
+    #[test]
+    fn draw_deals_three_distinct_unfinished_cards_of_the_field() {
+        let mut e = started();
+        e.done = vec!["fusion".into(), "sensors".into(), "cells".into()];
+        assert!(e.tech_step(T0));
+        for f in 0..3 {
+            let o = &e.fields[f].offers;
+            assert_eq!(o.len(), if f == 0 { 2 } else { 3 }, "{}", FIELDS[f]);
+            assert!(o.iter().all(|id| tech(id).unwrap().field == f && !e.done.contains(id)));
+            let mut u = o.clone(); u.sort(); u.dedup();
+            assert_eq!(u.len(), o.len(), "no duplicates");
+        }
+        e.done.extend(["scans".into(), "zeropoint".into()]);
+        e.fields[0] = Field::default();
+        assert!(!e.tech_step(T0), "a finished field deals nothing");
+        assert!(e.fields[0].offers.is_empty());
+    }
+
+    #[test]
+    fn pick_fills_with_research_and_finishes() {
+        let mut e = started();
+        e.tech_step(T0);
+        let id = e.fields[1].offers[0].clone();
+        let cost = tech(&id).unwrap().cost;
+        assert!(!e.pick(1, "fusion"), "not on offer in Society");
+        assert!(e.pick(1, &id));
+        assert!(!e.pick(1, &id), "one pick at a time");
+        e.stock[RESEARCH] = cost / 2.0;
+        e.tech_step(T0 + 1.0);
+        assert_eq!((e.fields[1].progress, e.stock[RESEARCH]), (cost / 2.0, 0.0));
+        e.stock[RESEARCH] = cost; // more than is needed: the rest stays in stock
+        e.tech_step(T0 + 2.0);
+        assert_eq!(e.done, vec![id.clone()]);
+        assert!((e.stock[RESEARCH] - cost / 2.0).abs() < 1e-9);
+        assert!(e.fields[1].chosen.is_none() && e.fields[1].offers.len() == 3 && !e.fields[1].offers.contains(&id), "new cards after finishing");
+    }
+
+    #[test]
+    fn unpicked_field_picks_itself_and_techs_change_income() {
+        let mut e = started();
+        e.tech_step(T0);
+        e.tech_step(T0 + AUTO_PICK_MS - 1000.0);
+        assert!(e.fields.iter().all(|f| f.chosen.is_none() && f.offers.len() == 3));
+        e.tech_step(T0 + AUTO_PICK_MS);
+        assert!(e.fields.iter().all(|f| f.chosen.is_some() && f.offers.is_empty()));
+        let mut e = started();
+        e.done = vec!["fusion".into(), "zeropoint".into()];
+        assert!((e.mult(ENERGY) - 1.6).abs() < 1e-9 && (e.mult(RESEARCH) - 1.1).abs() < 1e-9 && e.mult(UNITY) == 1.0);
+        e.apply(&Event::ChatFinished { chat: "A".into() }, T0, 20_000, false);
+        assert!((e.stock[ENERGY] - 16.0).abs() < 1e-9);
+        assert!((e.per_hour(T0)[ENERGY] - (BASE_RATE[ENERGY] * 1.6 + 16.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tech_table_is_sound() {
+        for f in 0..3 { assert_eq!(TECHS.iter().filter(|t| t.field == f).count(), 5); }
+        let mut ids: Vec<_> = TECHS.iter().map(|t| t.id).collect(); ids.sort(); ids.dedup();
+        assert_eq!(ids.len(), TECHS.len());
     }
 
     #[test]

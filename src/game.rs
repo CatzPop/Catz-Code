@@ -138,6 +138,8 @@ pub enum GameAction {
     Board(String),
     /// "+ New chat".
     New,
+    /// "Tech": the tech cards in the side panel.
+    Tech,
 }
 
 /// What the pointer is over in the scene.
@@ -181,6 +183,7 @@ impl GameView {
         let persist = self.persist;
         let e = self.empire.get_or_insert_with(|| if persist { Empire::load(&Empire::path()) } else { Empire::default() });
         if (e.tick(now) && e.log.last().is_some_and(|l| l.ts == now)) || now - self.saved_at > 300_000.0 { self.dirty_at.get_or_insert(now); }
+        if e.tech_step(now) { self.dirty_at.get_or_insert(now); }
         let Some(at) = self.dirty_at else { return };
         if now - at < 3000.0 || !persist || crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { if !persist { self.dirty_at = None; } return; }
         static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -189,6 +192,50 @@ impl GameView {
         self.saved_at = now;
         let copy = e.clone();
         std::thread::spawn(move || { copy.save(&Empire::path()); SAVING.store(false, std::sync::atomic::Ordering::SeqCst); });
+    }
+
+    /// The Tech tab (game side panel): per field, 3 cards to pick from, or the chosen tech filling with Research.
+    pub fn tech_panel(&mut self, ui: &mut egui::Ui) {
+        let now = now_ms();
+        let Some(e) = self.empire.as_mut() else { return };
+        let mut picked = false;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(8.0);
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 4)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Research").font(bold(12.5)).color(RES_COLS[empire::RESEARCH]));
+                    ui.label(egui::RichText::new(format!("{} in stock · {}/h", amount(e.stock[empire::RESEARCH]), per_h(e.per_hour(now)[empire::RESEARCH]))).font(FontId::monospace(10.5)).color(SUB));
+                });
+                ui.label(egui::RichText::new("Pick one card per field; Research fills it. A field left alone picks by itself after 6 h.").size(10.5).color(DIM));
+                for f in 0..3 {
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new(empire::FIELDS[f].to_uppercase()).font(FontId::monospace(10.0)).color(DIMV));
+                    ui.add_space(4.0);
+                    if let Some(t) = e.fields[f].chosen.as_deref().and_then(empire::tech) {
+                        let frac = (e.fields[f].progress / t.cost).clamp(0.0, 1.0) as f32;
+                        tech_card(ui, t, Some(frac), false);
+                    } else if e.fields[f].offers.is_empty() {
+                        ui.label(egui::RichText::new("Everything in this field is researched.").size(11.5).color(DIM));
+                    } else {
+                        let offers = e.fields[f].offers.clone();
+                        for id in offers {
+                            let Some(t) = empire::tech(&id) else { continue };
+                            if tech_card(ui, t, None, true) && e.pick(f, &id) { picked = true; }
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+                if !e.done.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(egui::RichText::new("RESEARCHED").font(FontId::monospace(10.0)).color(DIMV));
+                    for t in e.done.iter().filter_map(|id| empire::tech(id)) {
+                        ui.label(egui::RichText::new(format!("{} · {}", t.name, empire::mods_text(t))).size(11.0).color(SUB));
+                    }
+                }
+                ui.add_space(12.0);
+            });
+        });
+        if picked { self.dirty_at.get_or_insert(now); }
     }
 
     /// Diffs this snapshot against the last one and queues effects. The first snapshot (and the first after the scene was hidden) only records.
@@ -350,6 +397,11 @@ impl GameView {
         ui.scope_builder(egui::UiBuilder::new().max_rect(nb), |ui| {
             if button(ui, "+ New chat", Btn::Primary, false).on_hover_text("Start a chat (Ctrl+N); it opens on the right").clicked() { act = Some(GameAction::New); }
         });
+        let tb = Rect::from_min_size(Pos2::new(nb.left() + 128.0, nb.top()), Vec2::new(86.0, 32.0));
+        let pending = self.empire.as_ref().is_some_and(|e| e.fields.iter().any(|f| !f.offers.is_empty()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(tb), |ui| {
+            if button(ui, if pending { "Tech •" } else { "Tech" }, Btn::Normal, false).on_hover_text("Pick what to research (opens on the right)").clicked() { act = Some(GameAction::Tech); }
+        });
         // Tooltip last, over everything.
         if let (Some(h), Some(q)) = (&hit, scene.hover_pos()) {
             let lines: Vec<(String, FontId, Color32)> = match h {
@@ -508,23 +560,23 @@ impl GameView {
         let rings = slots.last().map_or(0, |s| s.0 + 1);
         for r in 0..rings { orbit(p, c, (34.0 + r as f32 * 20.0) * sc, alpha(col, 0.16)); }
         // Orbiting: fast while working, still while it needs you, a slow drift when finished.
-        let mut planets: Vec<(Pos2, &SessionView)> = mine.iter().zip(&slots).map(|(ch, &(ring, j, k))| {
+        let mut planets: Vec<(Pos2, &SessionView, f32)> = mine.iter().zip(&slots).map(|(ch, &(ring, j, k))| {
             let s = ch.s;
             let ph = self.phase.entry(s.session_id.clone()).or_insert_with(|| hash01(&s.session_id) * TAU * 0.25);
             let speed = match s.level { Level::Busy if s.live => 0.55, Level::You => 0.0, _ if s.live => 0.12, _ => 0.04 } / (1.0 + ring as f32 * 0.35);
             *ph = (*ph + speed * dt) % TAU;
             let a = *ph + TAU * j as f32 / k as f32 + ring as f32 * 0.7;
             let r = (34.0 + ring as f32 * 20.0) * sc;
-            (Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.42), s)
+            (Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.42), s, (0.42 * a.cos()).atan2(-a.sin()))
         }).collect();
-        for (q, s) in &planets { self.planet_at.insert(s.session_id.clone(), *q); }
+        for (q, s, _) in &planets { self.planet_at.insert(s.session_id.clone(), *q); }
         planets.sort_by(|a, b| a.0.y.partial_cmp(&b.0.y).unwrap());
         let labels = mine.len() == 1;
-        for (q, s) in planets.iter().filter(|(q, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t)); }
+        for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t), *h); }
         star(p, c, col, sc, t);
-        for (q, s) in planets.iter().filter(|(q, _)| q.y >= c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t)); }
+        for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y >= c.y) { planet(p, *q, s, sc, t, self.appear(&s.session_id, t), *h); }
         // Names on top of everything: a lone chat's, and any that needs you. Beside the planet, on the side away from the star.
-        for (q, s) in planets.iter().filter(|(_, s)| labels || s.level == Level::You) {
+        for (q, s, _) in planets.iter().filter(|(_, s, _)| labels || s.level == Level::You) {
             let name = fit(p, &s.name, semibold(10.0), 120.0);
             let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 5.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 5.0, Align2::RIGHT_CENTER) };
             let at = *q + Vec2::new(dx, 0.0);
@@ -652,8 +704,8 @@ fn disc(p: &Painter, c: Pos2, r: f32, col: impl Fn(f32) -> Color32) {
     p.add(Shape::mesh(m));
 }
 
-/// A chat: a small shaded world; glows blue while working, pink ring while it needs you, faded when finished.
-fn planet(p: &Painter, c: Pos2, s: &SessionView, sc: f32, t: f32, appear: f32) {
+/// A chat: a little cursor ship pointing along its orbit; glows blue while working, pink ring while it needs you, faded when finished.
+fn planet(p: &Painter, c: Pos2, s: &SessionView, sc: f32, t: f32, appear: f32, heading: f32) {
     let pr = 6.5 * sc.max(0.7) * (0.4 + 0.6 * appear);
     let body = PLANET_COLS[(hash01(&s.session_id) * PLANET_COLS.len() as f32) as usize % PLANET_COLS.len()];
     let fade = if !s.live || s.level == Level::Done { 0.4 } else { 1.0 } * appear;
@@ -669,7 +721,14 @@ fn planet(p: &Painter, c: Pos2, s: &SessionView, sc: f32, t: f32, appear: f32) {
         _ => {}
     }
     let (hi, lo) = (body.lerp_to_gamma(Color32::WHITE, 0.6), body.lerp_to_gamma(Color32::BLACK, 0.6));
-    disc(p, c, pr, |f| alpha(if f < 0.6 { hi.lerp_to_gamma(body, f / 0.6) } else { body.lerp_to_gamma(lo, (f - 0.6) / 0.4) }, fade));
+    let (sn, cs) = heading.sin_cos();
+    let k = pr * 1.7;
+    let pt = |x: f32, y: f32| Pos2::new(c.x + (x * cs - y * sn) * k, c.y + (x * sn + y * cs) * k);
+    let mut m = Mesh::default();
+    for (x, y, col) in [(1.0, 0.0, hi), (-0.9, -0.75, body), (-0.45, 0.0, lo), (-0.9, 0.75, body)] { m.colored_vertex(pt(x, y), alpha(col, fade)); }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(Shape::mesh(m));
 }
 
 /// Point where a lane from `from` meets the outer disk (on the disk's ellipse, toward the system).
@@ -832,6 +891,25 @@ fn amount(v: f64) -> String { if v >= 10_000.0 { format!("{:.1}k", v / 1000.0) }
 fn per_h(v: f64) -> String { if v >= 10.0 || v.fract().abs() < 0.05 { format!("+{v:.0}") } else { format!("+{v:.1}") } }
 
 /// Resource bar: one chip per resource (amount + per hour). Returns the chip rects (for tooltips).
+/// One tech card: name, effect, cost; a progress bar when it is being researched. Returns true when clicked (only if `clickable`).
+fn tech_card(ui: &mut egui::Ui, t: &empire::Tech, progress: Option<f32>, clickable: bool) -> bool {
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 64.0), if clickable { egui::Sense::click() } else { egui::Sense::hover() });
+    let p = ui.painter_at(r);
+    let hot = clickable && resp.hovered();
+    p.rect(r, CornerRadius::same(8), if hot { Color32::from_rgba_unmultiplied(40, 26, 20, 230) } else { PANEL_BG }, Stroke::new(1.0, if hot { alpha(RES_COLS[empire::RESEARCH], 0.7) } else { PANEL_BD }), egui::StrokeKind::Inside);
+    text(&p, Pos2::new(r.left() + 12.0, r.top() + 15.0), Align2::LEFT_CENTER, t.name, bold(12.5), Color32::WHITE);
+    text(&p, Pos2::new(r.right() - 12.0, r.top() + 15.0), Align2::RIGHT_CENTER, &format!("{:.0} Research", t.cost), FontId::monospace(10.5), RES_COLS[empire::RESEARCH]);
+    text(&p, Pos2::new(r.left() + 12.0, r.top() + 33.0), Align2::LEFT_CENTER, &empire::mods_text(t), FontId::monospace(10.5), OK);
+    text(&p, Pos2::new(r.left() + 12.0, r.top() + 49.0), Align2::LEFT_CENTER, t.text, FontId::proportional(10.5), DIM);
+    if let Some(f) = progress {
+        let bar = Rect::from_min_size(Pos2::new(r.left() + 8.0, r.bottom() - 5.0), Vec2::new(r.width() - 16.0, 3.0));
+        p.rect_filled(bar, CornerRadius::same(2), Color32::from_white_alpha(25));
+        p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * f, 3.0)), CornerRadius::same(2), RES_COLS[empire::RESEARCH]);
+    }
+    if clickable { resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() } else { false }
+}
+
 fn resource_bar(p: &Painter, r: Rect, e: &Empire, now: f64) -> Vec<Rect> {
     let rate = e.per_hour(now);
     let gap = 6.0;
