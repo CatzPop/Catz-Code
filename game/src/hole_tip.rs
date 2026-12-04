@@ -42,6 +42,17 @@ pub fn levels_line(levels: impl Iterator<Item = crate::world::Level>) -> String 
     if s.is_empty() { s } else { format!("\n{s}") }
 }
 
+/// Extra tooltip line: the chat that used the most tokens today ("Top chat: name (1.2M)"); empty when none used any.
+pub fn top_chat_line<'a>(chats: impl Iterator<Item = (&'a str, u64)>) -> String {
+    match chats.filter(|c| c.1 > 0).max_by_key(|c| c.1) {
+        Some((name, n)) => {
+            let name: String = if name.chars().count() > 28 { name.chars().take(27).chain(std::iter::once('…')).collect() } else { name.to_string() };
+            format!("\nTop chat today: {name} ({})", crate::look::fmt_tokens(n))
+        }
+        None => String::new(),
+    }
+}
+
 /// Extra tooltip line: systems with a lit Wonder out of all systems; empty at 0 Wonders.
 pub fn wonders_line(lit: usize, systems: usize) -> String {
     if lit == 0 { return String::new(); }
@@ -109,6 +120,15 @@ mod tests {
         use crate::world::Level::*;
         assert_eq!(levels_line([Busy, You, Done].into_iter()), "\n1 busy · 1 needs you · 1 idle");
         assert_eq!(levels_line(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn top_chat_line_picks_the_biggest() {
+        assert_eq!(top_chat_line(std::iter::empty()), "");
+        assert_eq!(top_chat_line([("a", 0u64)].into_iter()), "");
+        let s = top_chat_line([("small", 5u64), ("big", 2_000_000), ("mid", 90)].into_iter());
+        assert!(s.starts_with("\nTop chat today: big (") && !s.contains("small"));
+        assert!(top_chat_line([(&*"x".repeat(60), 1u64)].into_iter()).contains('…'));
     }
 
     #[test]

@@ -288,3 +288,10 @@
 - [x] 287. Comms title shows busy count when nothing needs you.
 - [x] 288. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] S310 cleanup: comms code split out of paint.rs into comms.rs.
+- [x] 289. Hole tooltip: "Top chat today: name (tokens)" from per-chat tokens_today (hole_tip::top_chat_line, tested).
+- [ ] 290. Star tooltip: top chat of that system by tokens today.
+- [ ] 291. Stats card: "Top chat today" row with tooltip.
+- [ ] 292. Roster card tooltip: this chat's share of today's tokens (percent).
+- [ ] 293. Planet tooltip: how long since last activity ("quiet 4m") for live chats.
+- [ ] 294. Comms title tooltip: hover shows counts by level.
+- [ ] 295. Shots at 800x500/1000x600/2200x1200, review overlaps.
