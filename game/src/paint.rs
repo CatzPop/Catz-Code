@@ -350,7 +350,9 @@ pub(crate) fn collapse_repeats(order: Vec<(f64, String, Color32, Color32)>) -> V
 }
 
 /// Comms log: failed / needs-you chats on top, then newest first: what each chat did last.
-pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
+/// Returns each drawn row as (rect, full line, shown line, colour) so the caller can tooltip the cut ones.
+pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) -> Vec<(Rect, String, String, Color32)> {
+    let mut rows = vec![];
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, "COMMS", FontId::monospace(11.0), WARM);
@@ -371,9 +373,12 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
         let when = ago(ts).replace(" ago", "");
         let line = format!("{when:>8} {what}");
         p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 8.0, y + 2.0), Vec2::new(2.0, 10.0)), 1.0, sys_col);
-        text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &fit(p, &line, FontId::monospace(11.0), r.width() - 24.0), FontId::monospace(11.0), col);
+        let shown = fit(p, &line, FontId::monospace(11.0), r.width() - 24.0);
+        text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &shown, FontId::monospace(11.0), col);
+        rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), line, shown, col));
         y += 16.0;
     }
+    rows
 }
 
 /// Painted tooltip box near `at` (kept inside `bounds`): one line per entry.

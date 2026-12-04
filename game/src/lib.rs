@@ -17,6 +17,7 @@ pub mod combo;
 pub mod economy;
 pub mod flare;
 pub mod hole_tip;
+mod comms_tip;
 pub mod meteor;
 pub mod milestones;
 pub mod rate;
@@ -402,7 +403,7 @@ impl GameView {
         }
         achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
         stats::draw(ui, &p, lay.comms.left() - 16.0, tl.y + 70.0, &mut self.stats_open, &self.save); // after the goal bars so the card covers them
-        comms(&p, lay.comms, &chats, &systems);
+        let comms_rows = comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
         if snap.ready && chats.is_empty() {
             let msg = if systems.is_empty() { "No projects or chats yet" } else { "Start a chat to feed the hole" };
@@ -480,6 +481,8 @@ impl GameView {
                 }
             };
             tooltip(&ui.painter_at(rect), q, rect, &lines);
+        } else if let Some(q) = scene.hover_pos().filter(|q| on_panel.is_none() && lay.comms.contains(*q)) {
+            if let Some(lines) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col)| comms_tip::lines(full, shown, *col)) { tooltip(&ui.painter_at(rect), q, rect, &lines); }
         }
         act
     }
