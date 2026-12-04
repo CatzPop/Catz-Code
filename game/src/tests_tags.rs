@@ -75,3 +75,29 @@ fn step_tags_clear_of_own_lane() {
     }
     assert!(seen > 0, "no tag was ever drawn, the test checks nothing");
 }
+
+/// Empty world at 700x500: draws, and a grid of clicks never panics (any action is fine).
+#[test]
+fn empty_world_small_clicks_no_panic() {
+    use egui::{Event, PointerButton};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let snap = World::default();
+    let mut gv = GameView::new().without_save();
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0));
+    let mut t = 0.0;
+    let mut run = |gv: &mut GameView, events: Vec<Event>| {
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        raw.events = events;
+        let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, None); });
+        out.textures_delta.clear();
+        t += 0.02;
+    };
+    run(&mut gv, vec![]);
+    for yi in 0..10 { for xi in 0..14 {
+        let pos = Pos2::new(25.0 + xi as f32 * 50.0, 25.0 + yi as f32 * 50.0);
+        run(&mut gv, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut gv, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+    } }
+}
