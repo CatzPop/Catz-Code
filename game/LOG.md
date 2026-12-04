@@ -218,3 +218,4 @@ S216 2026-12-04 202 Stats card shows 'n to go' on the first unearned count achie
 S217 2026-12-04 203 `--stats` demo flag already opened the card in --shot; verified it at 1600x900 (card readable, no overlap) and made 800x500 shot (not reviewed, task 204). No code change; check, 117 tests ok.
 S218 2026-12-04 204 Stats card shot at 800x500 reviewed (also 1600x900 earlier): card readable, no overlaps, no clipping. No code change; tests not rerun.
 S219 2026-12-04 205 Star hover tooltip (chats, board n/m done, upgrade levels) already existed in lib.rs; no code change; check, 117 tests, 1600x900 shot ok.
+S220 2026-12-04 cleanup: no dead code, warnings, unwrap or file over 500 lines found (largest paint.rs 446); added source_files_stay_small guard test; check, 118 tests, 1600x900 shot ok. Task 206 still open.

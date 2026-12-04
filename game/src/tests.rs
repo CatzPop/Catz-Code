@@ -239,3 +239,16 @@ fn comms_repeats_collapse() {
     let single = paint::collapse_repeats(vec![(1.0, "z: q".to_string(), c, c)]);
     assert_eq!(single[0].1, "z: q");
 }
+
+/// Source files stay under ~500 lines (split into modules instead of growing).
+#[test]
+fn source_files_stay_small() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().map_or(true, |x| x != "rs") { continue; }
+        let n = std::fs::read_to_string(&p).map(|s| s.lines().count()).unwrap_or(0);
+        assert!(n <= 520, "{} has {} lines", p.display(), n);
+    }
+}
