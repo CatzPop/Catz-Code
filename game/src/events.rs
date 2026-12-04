@@ -58,6 +58,15 @@ impl GameView {
                 }
             }
         }
+        if stale || !self.meteor_next.is_finite() { self.meteor_next = t + meteor::gap(self.meteor_seq); }
+        else if snap.ready && meteor::due(self.meteor_next, t) {
+            if let Some(i) = meteor::pick(systems.len(), self.meteor_seq) {
+                self.fx.push(Fx { t0: t, kind: FxKind::Meteors { path: systems[i].path.clone() } });
+                extra += meteor::reward(self.save.lifetime);
+            }
+            self.meteor_seq = self.meteor_seq.wrapping_add(1);
+            self.meteor_next = t + meteor::gap(self.meteor_seq);
+        }
         self.waiting.retain(|id, _| now.level.get(id).is_some_and(|&(l, _)| l == Level::You));
         let gain = economy::income(earned, &mut self.carry).saturating_add(extra);
         let gain = balance::decompressor_gain(gain, self.save.level(panel::GLOBAL_KEY, "decompressor"), &mut self.deco_rem);

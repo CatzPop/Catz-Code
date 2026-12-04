@@ -16,6 +16,7 @@ pub mod balance;
 pub mod combo;
 pub mod economy;
 pub mod flare;
+pub mod meteor;
 pub mod milestones;
 pub mod perks;
 pub mod pressure;
@@ -159,6 +160,8 @@ enum FxKind {
     Done { sid: String },
     /// A new Wonder was earned: gold rings expand over its star.
     Pulse { path: String },
+    /// A meteor shower streaks across a system.
+    Meteors { path: String },
 }
 struct Fx { t0: f32, kind: FxKind }
 
@@ -222,12 +225,15 @@ pub struct GameView {
     pop: u64,
     pop_t: f32,
     stats_open: bool,
+    /// Scene second the next meteor shower is due (non-finite = not scheduled yet) and how many have fired.
+    meteor_next: f32,
+    meteor_seq: u32,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }

@@ -4,7 +4,7 @@ use super::*;
 impl GameView {
     /// Token packets, ping rings and step bursts, drawn over the finished scene.
     pub(crate) fn effects(&mut self, p: &Painter, lay: &Layout, t: f32) {
-        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2, FxKind::Done { .. } => 1.4, FxKind::Pulse { .. } => 2.6 });
+        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2, FxKind::Done { .. } => 1.4, FxKind::Pulse { .. } => 2.6, FxKind::Meteors { .. } => meteor::SHOW });
         self.born.retain(|_, b| t - *b < 2.0);
         let sc = lay.sc.max(0.7);
         for f in &self.fx {
@@ -62,6 +62,19 @@ impl GameView {
                         if !(0.0..2.0).contains(&a) { continue; }
                         let u = a / 2.0;
                         p.circle_stroke(c, (20.0 + 110.0 * (1.0 - (1.0 - u) * (1.0 - u))) * sc, Stroke::new(3.0 * (1.0 - u) + 0.5, alpha(gold, 0.9 * (1.0 - u))));
+                    }
+                }
+                FxKind::Meteors { path } => {
+                    let Some(&c) = self.star_at.get(path) else { continue };
+                    for k in 0..7u32 {
+                        let a = age - hu(k, 7) * 1.2;
+                        if !(0.0..1.0).contains(&a) { continue; }
+                        let head = c + Vec2::new(-90.0 + 230.0 * a + 30.0 * hu(k, 8), -80.0 + 190.0 * a + 70.0 * (hu(k, 9) - 0.5)) * sc;
+                        let fade = 1.0 - a;
+                        for j in 0..6 {
+                            let q = head - Vec2::new(230.0, 190.0).normalized() * (j as f32 * 5.0 * sc);
+                            p.circle_filled(q, (2.0 - j as f32 * 0.28).max(0.5) * sc, alpha(Color32::from_rgb(210, 230, 255), 0.9 * fade * (1.0 - j as f32 / 6.0)));
+                        }
                     }
                 }
                 FxKind::Gain { n } => {

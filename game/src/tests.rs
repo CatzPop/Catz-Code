@@ -35,7 +35,7 @@ fn game_frame_cost() {
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
     let mut total = std::time::Duration::ZERO;
     let frames = 240;
-    let mut kinds = [false; 6];
+    let mut kinds = [false; 7];
     for f in 0..frames {
         if f % 20 == 10 {
             for c in &mut snap.chats { c.tokens_today = Some(f as u64 * 30_000); }
@@ -48,7 +48,7 @@ fn game_frame_cost() {
         let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
         out.textures_delta.clear();
         if f >= 20 { total += t0.elapsed(); }
-        for x in &gv.fx { kinds[match x.kind { FxKind::Packet { .. } => 0, FxKind::Ring { .. } => 1, FxKind::Burst { .. } => 2, FxKind::Gain { .. } => 3, FxKind::Done { .. } => 4, FxKind::Pulse { .. } => 5 }] = true; }
+        for x in &gv.fx { kinds[match x.kind { FxKind::Packet { .. } => 0, FxKind::Ring { .. } => 1, FxKind::Burst { .. } => 2, FxKind::Gain { .. } => 3, FxKind::Done { .. } => 4, FxKind::Pulse { .. } => 5, FxKind::Meteors { .. } => 6 }] = true; }
     }
     let per = total.as_secs_f64() * 1000.0 / (frames - 20) as f64;
     println!("game frame: {per:.2} ms (x60 fps = {:.0}% of one core)", per * 6.0);
@@ -147,4 +147,23 @@ fn ship_trail_is_behind() {
     assert_eq!(tr.len(), 5);
     assert!(tr.iter().all(|&(x, y, _)| x < 0.0 && y.abs() < 1e-4));
     assert!(tr.windows(2).all(|w| w[1].0 < w[0].0 && w[1].2 > w[0].2));
+}
+
+/// A due meteor shower fires over a system and pays a one-off bonus; none before it is due.
+#[test]
+fn meteor_shower_pays_once() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 3);
+    snap.ready = true;
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    assert!(!gv.fx.iter().any(|x| matches!(x.kind, FxKind::Meteors { .. })), "not before it is due");
+    gv.meteor_next = 0.15;
+    frame(&mut gv, &ctx, &snap, 0.2);
+    assert!(gv.fx.iter().any(|x| matches!(x.kind, FxKind::Meteors { .. })), "shower fired");
+    assert_eq!(gv.lifetime(), meteor::reward(0));
+    frame(&mut gv, &ctx, &snap, 0.3);
+    assert_eq!(gv.lifetime(), meteor::reward(0), "paid once");
 }
