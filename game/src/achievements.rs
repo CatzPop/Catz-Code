@@ -49,6 +49,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Combo of 20", s.best_combo >= 20),
         ("300 days played", s.days_played >= 300),
         ("Combo of 30", s.best_combo >= 30),
+        ("500 days played", s.days_played >= 500),
         ("5000 chats finished", s.chats_done >= 5000),
         ("100B Matter", s.lifetime >= 100_000_000_000),
         ("Big spender IV (100M spent)", s.spent >= 100_000_000),

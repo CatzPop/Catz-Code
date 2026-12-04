@@ -151,3 +151,4 @@ S149 2026-12-04 141 Big spender IV (100M spent) achievement + test; check, 142 t
 S150 2026-12-04 cleanup: moved achievements tests to achievements_tests.rs (achievements.rs 479 -> 128 lines), collapsed ~40 per-threshold tests into table tests (names looked up, not indexes); check, 110 tests, 1600x900 shot ok. No dead code or unwraps found.
 S151 2026-12-04 142 100 wonders achievement + test; check, 110 tests, 1600x900 shot ok.
 S152 2026-12-04 143 50000 steps done achievement + test; check, 110 tests, 1600x900 shot ok.
+S153 2026-12-04 144 500 days played achievement + test; check, 110 tests, 1600x900 shot ok.
