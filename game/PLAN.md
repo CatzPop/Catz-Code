@@ -143,4 +143,4 @@
 - [x] 142. Achievement "100 wonders" (wonders.len()).
 - [x] 143. Achievement "50000 steps done" (steps_done).
 - [x] 144. Achievement "500 days played" (days_played).
-- [ ] 145. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 145. Shots at 800x500/1000x600/2200x1200, review overlaps.

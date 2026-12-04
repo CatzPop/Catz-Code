@@ -152,3 +152,4 @@ S150 2026-12-04 cleanup: moved achievements tests to achievements_tests.rs (achi
 S151 2026-12-04 142 100 wonders achievement + test; check, 110 tests, 1600x900 shot ok.
 S152 2026-12-04 143 50000 steps done achievement + test; check, 110 tests, 1600x900 shot ok.
 S153 2026-12-04 144 500 days played achievement + test; check, 110 tests, 1600x900 shot ok.
+S154 2026-12-04 145 shots at 800x500/1000x600/2200x1200 reviewed: no breakage; at 800x500 the comms panel crowds the Website arc and a chat label sits near a ship (minor, left). No code change.
