@@ -21,8 +21,12 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Full house (every system live)", s.full_house),
         ("100 steps done", s.steps_done >= 100),
         ("Five-system empire", s.five_systems),
+        ("Rich (10k unspent)", s.rich),
     ]
 }
+
+/// Unspent Matter that earns "Rich".
+pub const RICH_AT: u64 = 10_000;
 
 /// True when there are 2+ projects and every one has a live chat.
 pub fn is_full_house(w: &world::World) -> bool {
@@ -195,6 +199,12 @@ mod tests {
     fn five_systems_flag_lists() {
         assert!(!list(&save::Save::default())[16].1);
         assert!(list(&save::Save { five_systems: true, ..Default::default() })[16].1);
+    }
+
+    #[test]
+    fn rich_flag_lists() {
+        assert!(!list(&save::Save::default())[17].1);
+        assert!(list(&save::Save { rich: true, ..Default::default() })[17].1);
     }
 
     #[test]

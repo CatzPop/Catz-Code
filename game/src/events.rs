@@ -87,6 +87,7 @@ impl GameView {
             (self.save.last_day, self.save.streak) = streak::earned(self.save.last_day, self.save.streak, streak::today());
             self.save.best_streak = self.save.best_streak.max(self.save.streak);
             self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
+            if self.save.matter >= achievements::RICH_AT { self.save.rich = true; }
             if self.loaded { if let Some(m) = milestones::crossed(before, self.save.lifetime) { self.toast = Some((m, t)); } }
         }
         if self.loaded {

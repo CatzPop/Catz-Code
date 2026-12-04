@@ -91,3 +91,4 @@ S90 2026-12-04 Cleanup: moved paint.rs unit tests into src/paint/tests.rs (498 -
 S91 2026-12-04 Shots at 800x500/2200x1200 (1000x600 taken, not read): step captions now dodge Burn/Stats pills (seeded into captions); remaining: WEEK 18% tag slightly touches a Blog step caption at 800x500; 101 tests + check green.
 S92 2026-12-04 Achievement '100 steps done' (appended last so indices stay); added tasks 89-93 to PLAN.
 S93 2026-12-04 Five-system empire achievement: saved five_systems flag set in events.rs when 5+ projects seen, list entry 16 + test; 102 tests + check green, 1600x900 shot ok (stats card not re-shot).
+S94 2026-12-04 Rich achievement: saved rich flag set in events.rs when unspent Matter >= 10k, list entry 17 + test; 103 tests + check green, 1600x900 shot ok (stats card not re-shot).
