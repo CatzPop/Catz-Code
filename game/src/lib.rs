@@ -372,6 +372,8 @@ impl GameView {
             sub = format!("{} systems · {} worlds · {} today", systems.len(), chats.len(), fmt_tokens(snap.tokens_today));
         }
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
+        let sub_rect = Rect::from_min_size(tl + Vec2::new(2.0, 28.0), Vec2::new((sub.chars().count() as f32 * 6.8).min(room), 16.0));
+        ui.interact(sub_rect, ui.scope_id().with("game_matter_hover"), egui::Sense::hover()).on_hover_text(milestones::hover(self.save.lifetime, self.rate.per_min()));
         if let Some((m, t0)) = self.toast {
             let a = milestones::alpha(t - t0);
             if a <= 0.0 { self.toast = None; } else {

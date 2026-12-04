@@ -19,6 +19,22 @@ pub fn label(m: u64) -> String {
     }
 }
 
+/// The next milestone above `life`, if any.
+pub fn next(life: u64) -> Option<u64> { MARKS.iter().copied().find(|&m| m > life) }
+
+/// Hover text for the Matter counter: the rate and how far the next milestone is.
+pub fn hover(life: u64, per_min: Option<u64>) -> String {
+    let mut s = match per_min { Some(r) if r > 0 => format!("Income: +{r} Matter/min (last 5 min)"), _ => "Income: no recent Matter".to_string() };
+    match next(life) {
+        Some(m) => {
+            s += &format!("\nNext milestone: {} Matter ({} to go)", label(m), m - life);
+            if let Some(r) = per_min.filter(|&r| r > 0) { let mins = (m - life).div_ceil(r); s += &format!(", about {}", if mins >= 120 { format!("{} h", mins / 60) } else { format!("{mins} min") }); }
+        }
+        None => s += "\nEvery milestone reached",
+    }
+    s
+}
+
 /// Toast opacity after `age` seconds: quick fade in, slow fade out, 0 when over.
 pub fn alpha(age: f32) -> f32 { ((age / 0.3).min(1.0) * (1.0 - ((age - (SHOW - 1.0)) / 1.0).clamp(0.0, 1.0))).clamp(0.0, 1.0) }
 
@@ -33,6 +49,17 @@ mod tests {
         assert_eq!(crossed(100, 999), None);
         assert_eq!(crossed(0, 20_000), Some(10_000));
         assert_eq!(crossed(10_000, 10_005), None);
+    }
+
+    #[test]
+    fn hover_text() {
+        assert_eq!(next(0), Some(100));
+        assert_eq!(next(100), Some(1_000));
+        assert_eq!(next(10_000_000_000), None);
+        let h = hover(40, Some(30));
+        assert!(h.contains("+30 Matter/min") && h.contains("100 Matter (60 to go), about 2 min"), "{h}");
+        assert!(hover(40, None).contains("no recent"));
+        assert!(hover(u64::MAX, None).contains("Every milestone"));
     }
 
     #[test]
