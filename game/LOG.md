@@ -179,3 +179,4 @@ S177 2026-12-04 167 save.rs already moved unparsable text aside (tested); found 
 S178 2026-12-04 168 Cleanup audit: largest file 446 lines, no runtime unwrap/expect (only in tests), no warnings; check + 113 tests green; no code change.
 S179 2026-12-04 169 GAME.md updated with an 'implemented' section (docs only, no code change; check/test not rerun).
 S180 2026-12-04 cleanup: audited again (largest file 446 lines, no runtime unwrap/expect, no warnings, no dead code); no code change; check + 113 tests green.
+S181 2026-12-04 170 Achievement 'Combo of 60' added with table test row; check, 113 tests, 1600x900 shot ok. Appended tasks 171-175.

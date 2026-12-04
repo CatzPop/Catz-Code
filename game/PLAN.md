@@ -168,3 +168,9 @@
 - [x] 167. Audit: confirm save.rs handles unparsable save (move aside) with a test.
 - [x] 168. Cleanup audit (files <500 lines, no runtime unwrap, no warnings).
 - [x] 169. Review GAME.md vs. implemented features; update the doc.
+- [x] 170. Achievement "Combo of 60" (best_combo).
+- [ ] 171. Achievement "20T Matter" (lifetime).
+- [ ] 172. Achievement "Big spender VIII (1T spent)" (spent).
+- [ ] 173. Achievement "3000 days played" (days_played).
+- [ ] 174. Achievement "200000 steps done" (steps_done).
+- [ ] 175. Shots at 800x500/1000x600/2200x1200, review overlaps.
