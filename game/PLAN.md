@@ -63,4 +63,4 @@
 - [x] 62. "Prestige" hint: when all upgrades on a system are maxed, show a gold crown on its star.
 - [x] 63. Hover on a Wonder in the gallery shows project name and bonus.
 - [x] 64. Comms log entries colour-coded by level, errors/needs-you first.
-- [ ] 65. Shots at 800x500/1000x600/2200x1200, fix overlaps.
+- [x] 65. Shots at 800x500/1000x600/2200x1200, fix overlaps.
