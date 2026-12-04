@@ -297,6 +297,8 @@ impl GameView {
         self.persist(t);
         self.events(snap, &systems, &chats, t);
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear(); self.captions.clear();
+        // Burn bright and Stats pills count as captions, so step titles dodge them.
+        { let bw = if rect.width() < 900.0 { 128.0 } else { 150.0 }; let y = rect.top() + 16.0 + 46.0; self.captions.push(Rect::from_min_max(Pos2::new(lay.comms.left() - 16.0 - bw, y), Pos2::new(lay.comms.left() - 16.0, y + 56.0))); }
         let p = ui.painter_at(rect);
 
         backdrop(&p, rect, &lay); nebula::draw(&p, rect, self.save.lifetime, t); ambient::draw(&p, rect, self.save.lifetime, t);

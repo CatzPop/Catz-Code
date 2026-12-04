@@ -85,4 +85,4 @@
 - [x] 84. Comms log: hover a line shows the full text (long tool names are cut).
 - [x] 85. Achievement "Full house": all systems have at least one live chat at once.
 - [x] 86. Stats card: lifetime chats finished row (saved). (N/A: "Chats finished" row already in stats.rs, backed by saved chats_done.)
-- [ ] 87. Shots at 800x500/1000x600/2200x1200, fix overlaps.
+- [x] 87. Shots at 800x500/1000x600/2200x1200, fix overlaps.
