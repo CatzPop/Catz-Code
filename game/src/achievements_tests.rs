@@ -140,6 +140,7 @@ fn flag_achievements_follow_their_flags() {
         ("Night owl (chat done 0-5h)", |s| s.night_owl = true),
         ("Quick draw (answered in 10s)", |s| s.quick_draw = true),
         ("Patient (5 answers in one run)", |s| s.patient = true),
+        ("Clean sweep (3 waiting, then none)", |s| s.clean_sweep = true),
         ("Full house (every system live)", |s| s.full_house = true),
         ("Five-system empire", |s| s.five_systems = true),
         ("Rich (10k unspent)", |s| s.rich = true),

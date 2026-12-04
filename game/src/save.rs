@@ -55,6 +55,8 @@ pub struct Save {
     pub best_answered_run: u64,
     /// Five needs-you chats were answered in one run of the game at least once.
     pub patient: bool,
+    /// The needs-you list emptied after 3 or more chats waited at once, at least once.
+    pub clean_sweep: bool,
     /// Every system (2 or more) had a live chat at the same moment at least once.
     pub full_house: bool,
     /// Five or more projects were in the world at the same moment at least once.
@@ -73,7 +75,7 @@ impl Save {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
         s.push_str(&format!("longest_wait {}\nquick_draw {}\nquick_draws {}\npatient {}\n", self.longest_wait, self.quick_draw as u8, self.quick_draws, self.patient as u8));
-        s.push_str(&format!("best_answered_run {}\n", self.best_answered_run));
+        s.push_str(&format!("best_answered_run {}\nclean_sweep {}\n", self.best_answered_run, self.clean_sweep as u8));
         for path in &self.wonders { s.push_str(&format!("wonder {}\n", path.replace('\n', " "))); }
         s
     }
@@ -107,6 +109,7 @@ impl Save {
                 "quick_draws" => out.quick_draws = rest.trim().parse().ok()?,
                 "best_answered_run" => out.best_answered_run = rest.trim().parse().ok()?,
                 "patient" => out.patient = rest.trim() == "1",
+                "clean_sweep" => out.clean_sweep = rest.trim() == "1",
                 "full_house" => out.full_house = rest.trim() == "1",
                 "five_systems" => out.five_systems = rest.trim() == "1",
                 "rich" => out.rich = rest.trim() == "1",
@@ -184,6 +187,7 @@ mod tests {
         s.longest_wait = 95;
         s.quick_draw = true;
         s.patient = true;
+        s.clean_sweep = true;
         s.quick_draws = 4;
         s.best_answered_run = 6;
         s.set_level("D:/Projects/My App", "beacon", 3);

@@ -93,8 +93,12 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("50000 chats finished", s.chats_done >= 50000),
         ("Quick draw (answered in 10s)", s.quick_draw),
         ("Patient (5 answers in one run)", s.patient),
+        ("Clean sweep (3 waiting, then none)", s.clean_sweep),
     ]
 }
+
+/// Chats waiting at once before an empty list counts as a "Clean sweep".
+pub const SWEEP_AT: u32 = 3;
 
 /// Seconds a needs-you chat may wait and still earn "Quick draw".
 pub const QUICK_DRAW_SECS: f32 = 10.0;

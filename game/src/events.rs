@@ -15,6 +15,10 @@ impl GameView {
         let mut earned = economy::Events::default();
         let mut wonder_reward = 0u64;
         let mut extra = 0u64;
+        if !stale && snap.ready && self.seen.is_some() {
+            let n = snap.chats.iter().filter(|c| c.level == Level::You).count() as u32;
+            if n == 0 { if self.peak_waiting >= achievements::SWEEP_AT && !self.save.clean_sweep { self.save.clean_sweep = true; self.dirty = true; } self.peak_waiting = 0; } else { self.peak_waiting = self.peak_waiting.max(n); }
+        }
         if let (Some(old), false, true) = (&self.seen, stale, snap.ready) {
             for ch in chats {
                 let s = ch.s;
