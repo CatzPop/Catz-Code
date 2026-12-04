@@ -99,7 +99,7 @@
 - [x] 98. Stats card: achievements wrap into two columns when the list passes 20 entries at tall sizes.
 - [x] 99. Shots at 800x500/1000x600/2200x1200, fix overlaps (Step 4 label vs Blog lane at 1600x900).
 - [x] 100. Achievement "1B Matter" (lifetime).
-- [ ] 101. Achievement "100-day streak" (best_streak).
+- [x] 101. Achievement "100-day streak" (best_streak).
 - [ ] 102. Achievement "100 days played".
 - [ ] 103. Achievement "Big spender II (100k spent)".
 - [ ] 104. Achievement "50 steps in a day".
