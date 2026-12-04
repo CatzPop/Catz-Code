@@ -387,3 +387,18 @@ fn nan_and_negative_context_and_last_ts_draw() {
     let mut gv = GameView::new().without_save();
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
+
+/// NaN, infinite and negative 5h/week usage percentages: the hole, corona and tooltip must not panic.
+#[test]
+fn nan_and_negative_usage_pct_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let vals = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -50.0, 1e9];
+    for v in vals {
+        let mut snap = demo::world(2, 3);
+        snap.five_hour_pct = Some(v);
+        snap.week_pct = Some(v);
+        let mut gv = GameView::new().without_save();
+        for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    }
+}

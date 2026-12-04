@@ -393,3 +393,4 @@ S391 2026-12-04 363 Test: tokens_today dropping to zero/None then regrowing feed
 S392 2026-12-04 364 Test: projects with empty name/path and duplicate path draw without panic; 203 tests pass, shot viewed fine.
 S393 2026-12-04 365 Test: NaN/inf/negative context_pct and last_ts draw without panic; 204 tests pass, shot viewed fine.
 S394 2026-12-04 366 Shots 800x500/1000x600/2200x1200 reviewed: no overlaps or clipping beyond minor +8 near a planet ring at 800 wide; no code change, no tasks left open.
+S395 2026-12-04 367 Test: NaN/inf/negative five_hour_pct and week_pct draw without panic; appended tasks 368-372; 205 tests pass, shot viewed fine.
