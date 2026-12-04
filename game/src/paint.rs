@@ -440,7 +440,8 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
             if open { Stroke::new(2.0, white(0.9)) } else { Stroke::new(1.0, if wait { ASK } else { alpha(pc, 0.5) }) }, egui::StrokeKind::Inside);
         p.rect_filled(Rect::from_min_size(r.left_top(), Vec2::new(4.0, CARD_H)), CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, pc);
         let proj = ch.sys.map_or("", |k| systems[k].name.as_str());
-        let pw = text_w(p, proj, semibold(9.5)).min(r.width() * 0.42);
+        let name_w = text_w(p, &s.name, bold(12.0));
+        let pw = text_w(p, proj, semibold(9.5)).min((r.width() - 26.0 - name_w).max(r.width() * 0.25));
         let proj = fit(p, proj, semibold(9.5), pw);
         text(p, Pos2::new(r.right() - 8.0, r.top() + 11.0), Align2::RIGHT_CENTER, &proj, semibold(9.5), pc);
         text(p, Pos2::new(r.left() + 12.0, r.top() + 11.0), Align2::LEFT_CENTER, &fit(p, &s.name, bold(12.0), r.width() - 26.0 - pw), bold(12.0), Color32::WHITE);
