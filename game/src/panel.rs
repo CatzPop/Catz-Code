@@ -94,7 +94,7 @@ pub fn draw(p: &Painter, lay: &PanelLayout, name: &str, col: Color32, save: &Sav
     }
     let bc = if has_board { alpha(col, if hover == Some(PanelHit::Board) { 0.55 } else { 0.3 }) } else { white(0.05) };
     p.rect_filled(lay.board, CornerRadius::same(6), bc);
-    p.text(lay.board.center(), Align2::CENTER_CENTER, if has_board { "Open Dev board" } else { "No board yet" }, semibold(11.0), if has_board { Color32::WHITE } else { DIM });
+    p.text(lay.board.center(), Align2::CENTER_CENTER, if has_board { crate::wonders::board_label(save.wonders.contains(path)) } else { "No board yet".to_string() }, semibold(11.0), if has_board { Color32::WHITE } else { DIM });
 }
 
 fn crop(s: &str, max: usize) -> String {

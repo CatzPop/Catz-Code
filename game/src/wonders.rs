@@ -64,10 +64,21 @@ pub fn gallery(p: &Painter, at: Pos2, limit_x: f32, wonders: &std::collections::
     shown
 }
 
+/// Footer label of the upgrade panel: opens the board and says what finishing it gives.
+pub fn board_label(is_wonder: bool) -> String {
+    if is_wonder { "Open Dev board · Wonder earned".to_string() } else { format!("Open Dev board · Wonder +{BONUS_PCT}% +{REWARD} M") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::world::Step;
+
+    #[test]
+    fn board_label_previews_reward() {
+        assert!(board_label(false).contains("+10%") && board_label(false).contains("+10 M"));
+        assert!(board_label(true).contains("earned") && !board_label(true).contains('%'));
+    }
 
     #[test]
     fn short_name_takes_last_folder() {
