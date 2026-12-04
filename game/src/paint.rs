@@ -15,7 +15,7 @@ pub(crate) fn fit(p: &Painter, s: &str, font: FontId, maxw: f32) -> String {
     if wid(s) <= maxw { return s.to_string(); }
     let chars: Vec<char> = s.chars().collect();
     let (mut lo, mut hi) = (0, chars.len());
-    while lo < hi { let mid = (lo + hi + 1) / 2; if wid(&format!("{}…", chars[..mid].iter().collect::<String>().trim_end())) <= maxw { lo = mid; } else { hi = mid - 1; } }
+    while lo < hi { let mid = (lo + hi).div_ceil(2); if wid(&format!("{}…", chars[..mid].iter().collect::<String>().trim_end())) <= maxw { lo = mid; } else { hi = mid - 1; } }
     format!("{}…", chars[..lo].iter().collect::<String>().trim_end())
 }
 

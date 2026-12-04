@@ -458,3 +458,4 @@ S456 2026-12-04 426: test weird_usage_percentages_draw (NaN/neg/inf/1e9; tests_r
 S457 2026-12-04 427: test odd_names_draw (empty/5000-char/newline/emoji names; tests_robust.rs); 235 tests pass, 1600x900 shot clean; test-only change.
 S458 2026-12-04 428: test selected_id_unknown_and_each_chat_draws (tests_robust.rs); 236 tests pass, 1600x900 shot clean; test-only change.
 S459 2026-12-04 429: test clicking_every_system_and_hole_centre_never_panics (tests_robust.rs, 3 sizes); 237 tests pass, 1600x900 shot clean; test-only change.
+S460 2026-12-04 cleanup: clippy fixes (div_ceil in paint.rs, merged identical branches in scene.rs tag placement); 237 tests pass, 1600x900 shot clean; remaining clippy notes are collapsible ifs / arg counts in hand-formatted one-liners, left alone.

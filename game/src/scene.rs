@@ -251,8 +251,7 @@ impl GameView {
             let dy = if !bad(above) && !on_dot(above) && !on_lane(above) { 0.0 }
                 else if !bad(below) && !on_dot(below) && !on_lane(below) { 36.0 }
                 else if !bad(above) && !on_dot(above) { 0.0 }
-                else if !bad(below) && !on_dot(below) { 36.0 }
-                else if bad(above) { 36.0 } else { 0.0 };
+                else if (!bad(below) && !on_dot(below)) || bad(above) { 36.0 } else { 0.0 };
             let tr = above.translate(Vec2::new(0.0, dy));
             // No free spot that clears the constellation: leave the tag out rather than cover a star.
             if !on_dot(tr) && !on_lane(tr) {
