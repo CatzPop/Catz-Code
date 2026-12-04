@@ -221,6 +221,10 @@ impl GameView {
             // Keep the whole name inside the scene (left/right edges of the layout).
             { let w = text_w(p, &name, semibold(10.0)); let (lo, hi) = (lay.roster.left().min(lay.comms.left()) + 4.0, lay.comms.right().max(lay.roster.right()) - 4.0);
               if align == Align2::LEFT_CENTER { at.x = at.x.min(hi - w).max(lo); } else { at.x = at.x.max(lo + w).min(hi); } }
+            // Two names that land on each other (same or neighbouring system): nudge up/down until clear of every caption so far.
+            { let w = text_w(p, &name, semibold(10.0)); let x0 = if align == Align2::LEFT_CENTER { at.x } else { at.x - w };
+              let free = |y: f32| { let r = Rect::from_min_size(Pos2::new(x0, y - 6.0), Vec2::new(w, 12.0)); !self.captions.iter().any(|c| c.intersects(r)) };
+              if !free(at.y) { if let Some(y) = [13.0, -13.0, 26.0, -26.0].into_iter().map(|d| at.y + d).find(|&y| free(y)) { at.y = y; } } }
             text(p, at +Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
             text(p, at, align, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
             // Counts as a caption so the roster status line lifts off it.
