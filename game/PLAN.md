@@ -301,7 +301,7 @@
 - [x] 299. Toast when the closest Wonder is one step away.
 - [x] 300. Shots at 800x500/1000x600/2200x1200, review overlaps (clean, nothing to fix).
 - [x] 301. Comms: hover the "N need you" header shows the oldest waiting chat's name and wait time.
-- [ ] 302. Roster "+N more" card tooltip lists the hidden chats' names.
+- [x] 302. Roster "+N more" card tooltip lists the hidden chats' names. (N/A: already built in commit 60a6cb1, lib.rs hover branch.)
 - [ ] 303. Stats card: "Longest wait for you" row (max seconds a needs-you chat waited, saved).
 - [ ] 304. Achievement "Quick draw": answer a needs-you chat within 10 s.
 - [ ] 305. Shots at 800x500/1000x600/2200x1200, review overlaps.
