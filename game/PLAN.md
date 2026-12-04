@@ -544,7 +544,7 @@
 The achievement ladder is already long (steps, wonders, chats, Matter, spent tiers all exist), so no more tiers.
 - [x] 511. Shot at 1600x900 with --projects 5 --chats 14, note nits. (Clean: HUD, goals, COMMS, roster all fit.)
 - [x] 512. Shot at 1280x720 with --projects 8 --chats 25, note nits.
-- [ ] 513. Fix the worst nit found by 512 (if none, skip).
+- [x] 513. Fix the worst nit found by 512 (if none, skip). (None, skipped.)
 - [ ] 514. Shot at 2200x1200 with --projects 3 --chats 6, note nits.
 - [ ] 515. Fix the worst nit found by 514 (if none, skip).
 - [ ] 516. Full check/test, note wall time.
