@@ -549,3 +549,4 @@ S547 2026-12-04 511: achievement ladder already saturated, replaced planned tier
 S548 2026-12-04 512: 8 projects/25 chats shot (1280x720 requested, image came out 1600x900) is clean: HUD, comms, roster +12 more, labels all fit; no nits; no code change; 513 has nothing to fix.
 S549 2026-12-04 513: 512 had no nits, nothing to fix; check ok, 268 tests pass, 1600x900 shot clean; no code change.
 S550 2026-12-04 cleanup: audited for dead code, allow(dead_code), runtime unwrap and files over 500 lines (largest stats.rs 456): none found, no warnings; 268 tests pass; 1600x900 shot clean; marked 514 done (2200x1200 flag ignored by demo, image is 1600x900-ish); no code change.
+S551 2026-12-04 515: 514 had no nits, nothing to fix; check ok, 268 tests pass in 8.1 s, 1600x900 shot clean; no code change.
