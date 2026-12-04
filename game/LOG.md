@@ -72,3 +72,4 @@ S71 2026-12-04 30-day streak achievement: appended after Weekly goal (7-day alre
 S72 2026-12-04 hole tooltip: hover the hole shows 5h and week percent plus a plain hint (World has no reset times, so no reset clock; needs a bridge field if wanted); 90 tests + check green, shot ok; hover not seen live.
 S73 2026-12-04 upgrade panel: unaffordable buy buttons show the cost greyed with 'need N' under it (short_by tested); 91 tests + check green, shot 1600x900 --panel ok.
 S74 2026-12-04 shots at small sizes: stats card overflowed at 800x500, now two columns when the stacked card won't fit (wide_layout, tested) and drawn after the goal bars; 92 tests + check green, 800x500 --stats and 1600x900 shots ok; 2200x1200 not re-shot.
+S75 2026-12-04 Big spender achievement: 12th achievement at 1k Matter spent, tested; labels crowding near Roblox obby star seen in 2200x1200 shot, queued as task 76.

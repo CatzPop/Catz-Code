@@ -15,6 +15,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("30 days played", s.days_played >= 30),
         ("Weekly goal", s.best_steps_week >= WEEKLY_GOAL),
         ("30-day streak", s.best_streak >= 30),
+        ("Big spender (1k spent)", s.spent >= 1_000),
     ]
 }
 
@@ -126,6 +127,14 @@ mod tests {
         assert!(l[1].1 && !l[10].1);
         s.best_streak = 30;
         assert!(list(&s)[10].1);
+    }
+
+    #[test]
+    fn big_spender_at_1000_spent() {
+        let mut s = save::Save { spent: 999, ..Default::default() };
+        assert!(!list(&s)[11].1);
+        s.spent = 1_000;
+        assert!(list(&s)[11].1);
     }
 
     #[test]
