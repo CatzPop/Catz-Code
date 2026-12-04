@@ -138,6 +138,7 @@ fn wonder_count_thresholds() {
 fn flag_achievements_follow_their_flags() {
     let cases: &[(&str, fn(&mut save::Save))] = &[
         ("Night owl (chat done 0-5h)", |s| s.night_owl = true),
+        ("Quick draw (answered in 10s)", |s| s.quick_draw = true),
         ("Full house (every system live)", |s| s.full_house = true),
         ("Five-system empire", |s| s.five_systems = true),
         ("Rich (10k unspent)", |s| s.rich = true),
@@ -192,6 +193,12 @@ fn list_length_is_stable_across_saves() {
     let a = list(&save::Save::default()).len();
     let b = list(&save::Save { steps_done: 5000, best_combo: 50, ..Default::default() }).len();
     assert_eq!(a, b);
+}
+
+#[test]
+fn quick_draw_needs_a_wait_of_ten_seconds_or_less() {
+    assert!(is_quick_draw(0.0) && is_quick_draw(3.5) && is_quick_draw(10.0));
+    assert!(!is_quick_draw(10.1) && !is_quick_draw(-1.0) && !is_quick_draw(f32::NAN) && !is_quick_draw(f32::INFINITY));
 }
 
 #[test]

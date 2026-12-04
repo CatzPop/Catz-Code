@@ -303,5 +303,5 @@
 - [x] 301. Comms: hover the "N need you" header shows the oldest waiting chat's name and wait time.
 - [x] 302. Roster "+N more" card tooltip lists the hidden chats' names. (N/A: already built in commit 60a6cb1, lib.rs hover branch.)
 - [x] 303. Stats card: "Longest wait for you" row (max seconds a needs-you chat waited, saved).
-- [ ] 304. Achievement "Quick draw": answer a needs-you chat within 10 s.
+- [x] 304. Achievement "Quick draw": answer a needs-you chat within 10 s.
 - [ ] 305. Shots at 800x500/1000x600/2200x1200, review overlaps.
