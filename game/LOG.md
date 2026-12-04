@@ -479,3 +479,4 @@ S477 2026-12-04 446: test wonder_lights_once_stage_none (already-complete board 
 S478 2026-12-04 447: test file_with_extra_fields_loads_and_truncated_file_moves_aside in save.rs (unknown keys load and file stays; truncated file moved to .bad-n); 251 tests pass, 1600x900 shot clean; test-only.
 S479 2026-12-04 448: test selected_chat_of_removed_project_draws (project removed, then selected chat removed; dangling project indices); 252 tests pass, 1600x900 shot clean; test-only.
 S480 2026-12-04 cleanup: two test-only clippy tidies (Save struct init in stats.rs, Case type alias in achievements_tests.rs); 252 tests pass, 1600x900 shot clean; lib.rs is at 500 lines, split draw() next cleanup.
+S481 2026-12-04 449: shots at 1600x900, 1000x700, 700x500 reviewed, all clean except at 700x500 the 5H/WEEK lane labels overlap the Catz Code planet and Website label (added as task 450); no code change.

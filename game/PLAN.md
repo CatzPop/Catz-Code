@@ -459,4 +459,5 @@
 - [x] 446. Test: board stage None with steps all Done lights a Wonder once, not every frame.
 - [x] 447. Test: save file with unknown extra fields and with truncated JSON loads (moves aside) without panic.
 - [x] 448. Test: selecting a chat whose project was just removed draws.
-- [ ] 449. Shots at three sizes (1600x900, 1000x700, 700x500), review, note nits.
+- [x] 449. Shots at three sizes (1600x900, 1000x700, 700x500), review, note nits.
+- [ ] 450. At 700x500 the "5H 42%" / "WEEK 18%" lane labels sit on top of the Catz Code planet and Website label: nudge them along the lane or hide when they collide with a system label.
