@@ -222,3 +222,20 @@ fn two_hundred_chats_ready_in_one_frame_draws() {
     for f in 0..30 { frame(&mut gv, &ctx, &snap, 1.0 + f as f64 / 60.0); }
     assert!(gv.save.chats_done >= before && gv.save.chats_done - before <= 200);
 }
+
+/// A board that shrinks from 10 steps (some done) to 0 steps, then to None, between frames must draw without panic.
+#[test]
+fn board_shrinking_to_zero_between_frames_draws() {
+    use crate::world::{Board, Step, StepStatus};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(3, 6);
+    let steps: Vec<Step> = (0..10).map(|i| Step { id: i, title: format!("step {}", i), status: if i < 6 { StepStatus::Done } else { StepStatus::default() } }).collect();
+    snap.projects[0].board = Some(Board { steps, stage: Some(1) });
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    snap.projects[0].board = Some(Board { steps: vec![], stage: Some(1) });
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, 1.0 + f as f64 / 60.0); }
+    snap.projects[0].board = None;
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, 2.0 + f as f64 / 60.0); }
+}
