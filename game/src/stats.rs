@@ -204,6 +204,15 @@ mod tests {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
         assert_eq!(r.len(), 18);
+        let get = |r: &[(&'static str, String)], k: &str| r.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(get(&r, "Lifetime Matter"), "12");
+        assert_eq!(get(&r, "Tokens fed"), "99");
+        assert_eq!(get(&r, "Upgrades bought"), "0");
+        assert_eq!(get(&r, "Best attention combo"), "2 in a row");
+        let mut labels: Vec<_> = r.iter().map(|(l, _)| *l).collect();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), r.len(), "row labels are unique");
         let mut u = save::Save::default();
         u.upgrades.entry("a".into()).or_default().insert("beacon".into(), 2);
         u.upgrades.entry("b".into()).or_default().insert("relay".into(), 3);
