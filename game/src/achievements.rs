@@ -49,6 +49,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("300 days played", s.days_played >= 300),
         ("Combo of 30", s.best_combo >= 30),
         ("5000 chats finished", s.chats_done >= 5000),
+        ("100B Matter", s.lifetime >= 100_000_000_000),
     ]
 }
 
@@ -422,6 +423,13 @@ mod tests {
     fn steps_2000() {
         assert!(!list(&save::Save { steps_done: 1999, ..Default::default() })[30].1);
         assert!(list(&save::Save { steps_done: 2000, ..Default::default() })[30].1);
+    }
+
+    #[test]
+    fn hundred_billion_matter() {
+        let has = |n: u64| list(&save::Save { lifetime: n, ..Default::default() }).iter().any(|a| a.0 == "100B Matter" && a.1);
+        assert!(!has(99_999_999_999));
+        assert!(has(100_000_000_000));
     }
 
     #[test]
