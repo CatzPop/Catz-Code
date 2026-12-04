@@ -529,4 +529,4 @@
 - [x] 500. Shot at 2200x1200 with --projects 2 --chats 4, note nits.
 - [x] 501. Fix the worst nit found by 499-500.
 - [x] 502. Audit tests for slow ones (cargo test takes ~8 s); report the slowest in LOG. (hover_sweep_over_scene_never_panics 7.4 s alone = nearly the whole suite; game_frame_cost 2.6 s.)
-- [ ] 503. Re-read GAME.md against the code and fix any stale lines.
+- [x] 503. Re-read GAME.md against the code and fix any stale lines. (S540 cleanup audit: nothing stale.)
