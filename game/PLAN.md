@@ -154,5 +154,5 @@
 - [x] 153. Achievement "Big spender VI (10B spent)" (spent).
 - [x] 154. Achievement "Combo of 50" (best_combo).
 - [x] 155. Achievement "100000 steps done" (steps_done).
-- [ ] 156. Achievement "2000 days played" (days_played).
+- [x] 156. Achievement "2000 days played" (days_played).
 - [ ] 157. Shots at 800x500/1000x600/2200x1200, review overlaps.
