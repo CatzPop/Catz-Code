@@ -432,3 +432,24 @@ fn very_long_names_draw() {
     let mut gv = GameView::new().without_save();
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
+
+/// Matter and lifetime near u64::MAX (panel and stats open) must draw, format and take new income without overflow.
+#[test]
+fn huge_matter_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let snap = demo::world(3, 5);
+    let mut gv = GameView::new().without_save();
+    gv.demo_stats();
+    gv.demo_lifetime(u64::MAX - 1);
+    gv.demo_panel(&snap.projects[0].path, u64::MAX - 1);
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    let mut busy = snap.clone();
+    busy.ready = true;
+    for c in busy.chats.iter_mut() { c.level = Level::Busy; }
+    let mut ready = busy.clone();
+    for c in ready.chats.iter_mut() { c.level = Level::Ready; }
+    frame(&mut gv, &ctx, &busy, 1.0);
+    frame(&mut gv, &ctx, &ready, 1.1);
+    for f in 0..5 { frame(&mut gv, &ctx, &ready, 1.2 + f as f64 / 60.0); }
+}
