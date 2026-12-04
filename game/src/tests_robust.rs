@@ -459,3 +459,24 @@ fn odd_pixels_per_point_draws() {
         }
     }
 }
+
+/// NaN, infinite and out-of-range plan percentages must not panic the host.
+#[test]
+fn nan_inf_and_out_of_range_pct_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut gv = GameView::new().without_save();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+    let vals = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -50.0, 250.0, 1e300];
+    for (n, v) in vals.iter().enumerate() {
+        let mut snap = demo::world(5, 14);
+        snap.ready = true;
+        snap.five_hour_pct = Some(*v);
+        snap.week_pct = Some(*v);
+        for f in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some((n * 3 + f) as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, screen, None); });
+            out.textures_delta.clear();
+        }
+    }
+}

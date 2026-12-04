@@ -443,3 +443,10 @@
 - [x] 434. Test: zero-size and negative-size rect passed to draw does not panic.
 - [x] 435. Test: scale factor 0.5 and 3.0 (pixels_per_point) draws at 1000x600.
 - [x] 436. Shots at three sizes, review, note nits.
+
+## Round 46 (S467)
+- [x] 437. Test: NaN, infinite and out-of-range five_hour_pct/week_pct draw without panic.
+- [ ] 438. Test: tokens_today jumping to u64::MAX and back to 0 draws without panic or overflow.
+- [ ] 439. Test: chat token fields at u64::MAX draw without panic.
+- [ ] 440. Test: duplicate project paths and duplicate chat ids draw without panic.
+- [ ] 441. Shots at three sizes, review, note nits.

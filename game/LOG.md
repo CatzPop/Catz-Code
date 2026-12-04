@@ -465,3 +465,4 @@ S463 2026-12-04 432: test chat_levels_cycling_every_frame_never_panic (60 frames
 S464 2026-12-04 433: test huge_mixed_board_draws_and_panel_opens (500 mixed steps, click every system at 1000x600); 240 tests pass, 1600x900 shot clean; test-only change.
 S465 2026-12-04 434+435: tests zero_and_negative_rect_draws and odd_pixels_per_point_draws; the first found a real panic (clamp min>max in layout.rs when rect narrower than 240*sc, fixed with right.max(left)); 242 tests pass, 1600x900 shot clean.
 S466 2026-12-04 436: shots at 1600x900/1000x600/800x500 reviewed, no overlaps or nits; no code change; 242 tests pass.
+S467 2026-12-04 437: test nan_inf_and_out_of_range_pct_draw (NaN/inf/-50/250/1e300 pcts); added round 46 (437-441); 243 tests pass, 1600x900 shot clean; test-only change.
