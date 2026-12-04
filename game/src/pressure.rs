@@ -45,6 +45,20 @@ pub fn near_full_list(chats: &[(&str, bool, Option<f64>)], max: usize) -> Option
     Some(lines.join("\n"))
 }
 
+/// Tooltip lines for the dim roster note: the busy chats' names (at most `max`, then "+N more"), then the near-full list under
+/// its own heading; None when there is nothing to list.
+pub fn note_tip(busy: &[&str], max: usize, near_full: Option<String>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !busy.is_empty() {
+        let mut lines: Vec<String> = vec!["Working:".to_string()];
+        lines.extend(busy.iter().take(max).map(|n| n.to_string()));
+        if busy.len() > max { lines.push(format!("+{} more", busy.len() - max)); }
+        parts.push(lines.join("\n"));
+    }
+    if let Some(n) = near_full { parts.push(format!("Context nearly full:\n{n}")); }
+    if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
+}
+
 /// "1 needs you" / "3 need you"; None when nobody waits.
 pub fn needs_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) }
@@ -212,5 +226,14 @@ mod tests {
         assert_eq!(near_full_list(&cs, 8).as_deref(), Some("b  97%\ne  90%\na  85%"));
         assert_eq!(near_full_list(&cs, 2).as_deref(), Some("b  97%\ne  90%\n+1 more"));
         assert_eq!(near_full_list(&cs[2..4], 8), None);
+    }
+
+    #[test]
+    fn note_tip_lists_busy_then_context() {
+        assert_eq!(note_tip(&[], 8, None), None);
+        assert_eq!(note_tip(&["a", "b"], 8, None).as_deref(), Some("Working:\na\nb"));
+        assert_eq!(note_tip(&["a", "b", "c"], 2, None).as_deref(), Some("Working:\na\nb\n+1 more"));
+        assert_eq!(note_tip(&["a"], 8, Some("x  90%".into())).as_deref(), Some("Working:\na\n\nContext nearly full:\nx  90%"));
+        assert_eq!(note_tip(&[], 8, Some("x  90%".into())).as_deref(), Some("Context nearly full:\nx  90%"));
     }
 }

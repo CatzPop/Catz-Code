@@ -357,8 +357,9 @@ impl GameView {
         }
         if let Some(r) = ctx_rect {
             let items: Vec<(&str, bool, Option<f64>)> = chats.iter().map(|c| (c.s.name.as_str(), c.s.live, c.s.context_pct)).collect();
-            if let Some(tip) = pressure::near_full_list(&items, 8) {
-                ui.interact(r.expand(3.0), ui.scope_id().with("game_ctx_note"), egui::Sense::hover()).on_hover_text(format!("Context nearly full:\n{tip}"));
+            let busy: Vec<&str> = chats.iter().filter(|c| c.s.level == Level::Busy).map(|c| c.s.name.as_str()).collect();
+            if let Some(tip) = pressure::note_tip(&busy, 8, pressure::near_full_list(&items, 8)) {
+                ui.interact(r.expand(3.0), ui.scope_id().with("game_ctx_note"), egui::Sense::hover()).on_hover_text(tip);
             }
         }
         let needs_n = chats.iter().filter(|c| c.s.level == Level::You).count();

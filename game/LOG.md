@@ -591,3 +591,4 @@ S589 2026-12-04 553: comms row tooltip now names the chat (full title) and proje
 S590 2026-12-04 cleanup: check --all-targets has no warnings, no dead_code allows, no runtime unwrap, all files under 500 lines; nothing to change; 288 tests pass; no code touched.
 S591 2026-12-04 554: shots at 1000x600 and 800x500 look right (roster, comms, labels fit, no overlap); 288 tests pass; no code touched; PLAN has no open tasks left.
 S592 2026-12-04 555: hover on the context note lists chats near full with % (pressure::near_full_list, tested); 288 tests pass, shot ok; tooltip is hover-only, not seen; PLAN round 65 added (556-560).
+S593 2026-12-04 556: hover on the dim roster note lists busy chats (Working:) then near-full chats (pressure::note_tip, tested); 289 tests pass, shot ok; tooltip is hover-only, not seen.
