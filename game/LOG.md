@@ -484,3 +484,4 @@ S482 2026-12-04 450: 5H/WEEK labels now dodge the system planets too (64 px box 
 S483 2026-12-04 451: moved hover tooltips and their clicks from draw() into src/hover.rs (lib.rs 439 lines); 252 tests pass, 1600x900 shot unchanged; added tasks 452-456.
 S484 2026-12-04 452: moved title/MATTER/combo/burn pill/subtitle from draw() into src/hud_title.rs (lib.rs 399 lines); 252 tests pass, 1600x900 shot unchanged; hover/clicks not checked.
 S485 2026-12-04 453: added src/tests_hover.rs, a pointer sweep over the scene (5 world sizes incl. empty and 40 chats) that exercises hover_tips with no panic; 253 tests pass, 1600x900 shot clean; clicks not checked.
+S486 2026-12-04 454: click-target picking moved out of draw() into pure hover::pick_hit with 4 tests (lib.rs 394 lines); 257 tests pass, 1600x900 shot unchanged; real clicks not checked.

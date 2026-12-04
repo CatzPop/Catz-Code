@@ -323,17 +323,10 @@ impl GameView {
         if open.is_none() { self.panel = None; }
         let play = open.map(|i| panel::panel_layout(lay.systems[i], rect, upgrades::CATALOGUE.len()));
         let on_panel = match (&play, scene.hover_pos()) { (Some(l), Some(q)) => l.hit(q), _ => None };
-        let hit = scene.hover_pos().filter(|_| on_panel.is_none()).and_then(|q| {
-            if let Some(&(_, i)) = cards.iter().find(|(r, _)| r.contains(q)) { return Some(Hit::Chat(i)); }
-            if lay.roster_rows > 0 && lay.roster.contains(q) { return None; }
-            let near = chats.iter().enumerate().filter_map(|(i, ch)| self.planet_at.get(&ch.s.id).map(|c| (i, c.distance(q))))
-                .filter(|&(_, d)| d <= 16.0).min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((i, _)) = near { return Some(Hit::Chat(i)); }
-            if let Some(i) = systems.iter().position(|s| !s.path.is_empty() && self.name_at.get(&s.path).is_some_and(|r| r.expand(2.0).contains(q))) { return Some(Hit::Star(i)); }
-            systems.iter().enumerate().filter(|(_, s)| !s.path.is_empty())
-                .map(|(i, _)| (i, lay.systems[i].distance(q))).filter(|&(_, d)| d <= (24.0 * lay.sc).max(18.0))
-                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i))
-        });
+        let planets: Vec<(usize, Pos2)> = chats.iter().enumerate().filter_map(|(i, ch)| self.planet_at.get(&ch.s.id).map(|c| (i, *c))).collect();
+        let stars: Vec<(usize, Pos2, Option<Rect>)> = systems.iter().enumerate().filter(|(_, s)| !s.path.is_empty())
+            .map(|(i, s)| (i, lay.systems[i], self.name_at.get(&s.path).copied())).collect();
+        let hit = scene.hover_pos().filter(|_| on_panel.is_none()).and_then(|q| hover::pick_hit(q, &cards, lay.roster, lay.roster_rows, &planets, &stars, lay.sc));
         let mut act = None;
         if let Some(h) = hit.as_ref() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

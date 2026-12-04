@@ -72,3 +72,52 @@ impl GameView {
         }
     }
 }
+
+/// What a pointer at `q` would click, pure: a roster card, else the nearest planet (within 16 px), else a star (caption box, else the nearest star centre).
+/// `planets`: (chat index, centre) of planets drawn this frame; `stars`: (system index, centre, caption box) of systems that have a path (clickable).
+pub(crate) fn pick_hit(q: Pos2, cards: &[(Rect, usize)], roster: Rect, roster_rows: usize, planets: &[(usize, Pos2)], stars: &[(usize, Pos2, Option<Rect>)], sc: f32) -> Option<Hit> {
+    if let Some(&(_, i)) = cards.iter().find(|(r, _)| r.contains(q)) { return Some(Hit::Chat(i)); }
+    if roster_rows > 0 && roster.contains(q) { return None; }
+    let near = planets.iter().map(|&(i, c)| (i, c.distance(q))).filter(|&(_, d)| d <= 16.0).min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((i, _)) = near { return Some(Hit::Chat(i)); }
+    if let Some(&(i, _, _)) = stars.iter().find(|(_, _, r)| r.is_some_and(|r| r.expand(2.0).contains(q))) { return Some(Hit::Star(i)); }
+    stars.iter().map(|&(i, c, _)| (i, c.distance(q))).filter(|&(_, d)| d <= (24.0 * sc).max(18.0)).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn at(x: f32, y: f32) -> Pos2 { Pos2::new(x, y) }
+    fn is_chat(h: Option<Hit>, n: usize) -> bool { matches!(h, Some(Hit::Chat(i)) if i == n) }
+    fn is_star(h: Option<Hit>, n: usize) -> bool { matches!(h, Some(Hit::Star(i)) if i == n) }
+
+    #[test]
+    fn card_beats_planet_and_star() {
+        let card = Rect::from_min_size(at(0.0, 0.0), egui::vec2(50.0, 20.0));
+        let h = pick_hit(at(10.0, 10.0), &[(card, 3)], Rect::NOTHING, 0, &[(1, at(10.0, 10.0))], &[(0, at(10.0, 10.0), None)], 1.0);
+        assert!(is_chat(h, 3));
+    }
+    #[test]
+    fn roster_gap_swallows_clicks_when_rows_exist() {
+        let roster = Rect::from_min_size(at(0.0, 0.0), egui::vec2(100.0, 100.0));
+        assert!(pick_hit(at(50.0, 50.0), &[], roster, 2, &[(1, at(50.0, 50.0))], &[], 1.0).is_none());
+        assert!(is_chat(pick_hit(at(50.0, 50.0), &[], roster, 0, &[(1, at(50.0, 50.0))], &[], 1.0), 1));
+    }
+    #[test]
+    fn nearest_planet_within_16px() {
+        let p = [(0, at(100.0, 100.0)), (1, at(110.0, 100.0))];
+        assert!(is_chat(pick_hit(at(108.0, 100.0), &[], Rect::NOTHING, 0, &p, &[], 1.0), 1));
+        assert!(pick_hit(at(140.0, 100.0), &[], Rect::NOTHING, 0, &p, &[], 1.0).is_none());
+    }
+    #[test]
+    fn star_by_caption_then_by_distance() {
+        let cap = Rect::from_min_size(at(300.0, 300.0), egui::vec2(60.0, 12.0));
+        let stars = [(0, at(100.0, 100.0), None), (1, at(330.0, 250.0), Some(cap))];
+        assert!(is_star(pick_hit(at(330.0, 306.0), &[], Rect::NOTHING, 0, &[], &stars, 1.0), 1));
+        assert!(is_star(pick_hit(at(110.0, 100.0), &[], Rect::NOTHING, 0, &[], &stars, 1.0), 0));
+        assert!(pick_hit(at(200.0, 200.0), &[], Rect::NOTHING, 0, &[], &stars, 1.0).is_none());
+        // Radius shrinks with the scene scale but never below 18 px.
+        assert!(is_star(pick_hit(at(117.0, 100.0), &[], Rect::NOTHING, 0, &[], &stars, 0.2), 0));
+        assert!(pick_hit(at(120.0, 100.0), &[], Rect::NOTHING, 0, &[], &stars, 0.2).is_none());
+    }
+}
