@@ -11,6 +11,7 @@ pub mod balance;
 pub mod combo;
 pub mod economy;
 pub mod flare;
+pub mod milestones;
 pub mod perks;
 pub mod look;
 mod paint;
@@ -197,6 +198,8 @@ pub struct GameView {
     /// "Burn bright" toggle and the smoothed flare of the hole.
     burn: flare::Burn,
     flare_now: f32,
+    /// Milestone toast: the mark crossed and the scene second it appeared.
+    toast: Option<(u64, f32)>,
     /// Matter gained but not yet shown as floating "+N" text, and when the last one was shown.
     pop: u64,
     pop_t: f32,
@@ -205,7 +208,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0, pop: 0, pop_t: f32::NEG_INFINITY } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -299,7 +302,11 @@ impl GameView {
         let gain = self.combo.apply(gain, t);
         let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);
         let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));
-        if gain > 0 { self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain); }
+        if gain > 0 {
+            let before = self.save.lifetime;
+            self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
+            if self.loaded { if let Some(m) = milestones::crossed(before, self.save.lifetime) { self.toast = Some((m, t)); } }
+        }
         if self.pop > 0 && t - self.pop_t >= 0.8 { self.fx.push(Fx { t0: t, kind: FxKind::Gain { n: self.pop } }); self.pop = 0; self.pop_t = t; }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
         self.seen = if snap.ready { Some(now) } else { None };
@@ -379,6 +386,15 @@ impl GameView {
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
         let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
+        if let Some((m, t0)) = self.toast {
+            let a = milestones::alpha(t - t0);
+            if a <= 0.0 { self.toast = None; } else {
+                let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
+                p.rect_filled(r, 12.0, alpha(Color32::from_rgb(40, 24, 8), 0.85 * a));
+                p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 190, 90), 0.8 * a)), egui::StrokeKind::Inside);
+                text(&p, r.center(), Align2::CENTER_CENTER, &format!("Milestone: {} Matter earned", milestones::label(m)), semibold(11.5), alpha(Color32::from_rgb(255, 200, 120), a));
+            }
+        }
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected);
         if snap.ready && chats.is_empty() && systems.is_empty() {
