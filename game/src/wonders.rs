@@ -101,6 +101,12 @@ mod tests {
     fn board(st: &[StepStatus]) -> Board { Board { steps: st.iter().enumerate().map(|(i, &s)| Step { id: i as u32 + 1, title: String::new(), status: s }).collect(), stage: None } }
 
     #[test]
+    fn zero_steps_never_complete() {
+        assert!(!complete(&board(&[])));
+        assert!(!complete(&Board { steps: Vec::new(), stage: Some(0) }));
+    }
+
+    #[test]
     fn complete_needs_all_done_and_size() {
         use StepStatus::*;
         assert!(complete(&board(&[Done, Done, Done])));
