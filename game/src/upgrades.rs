@@ -90,6 +90,11 @@ pub fn invested(save: &crate::save::Save, path: &str) -> u64 {
     of_scope(Scope::System).map(|u| (0..save.level(path, u.key)).filter_map(|l| u.cost(l)).fold(0u64, |a, c| a.saturating_add(c))).fold(0u64, |a, c| a.saturating_add(c))
 }
 
+/// True when buying catalogue entry `idx` would be the first system upgrade ever bought for `path`.
+pub fn is_first_buy(save: &crate::save::Save, path: &str, idx: usize) -> bool {
+    CATALOGUE.get(idx).is_some_and(|u| u.scope == Scope::System) && of_scope(Scope::System).all(|u| save.level(path, u.key) == 0)
+}
+
 /// Matter spent on upgrades across every system (sum of `invested` over all saved paths).
 pub fn invested_total(save: &crate::save::Save) -> u64 { save.upgrades.keys().map(|p| invested(save, p)).fold(0u64, |a, c| a.saturating_add(c)) }
 

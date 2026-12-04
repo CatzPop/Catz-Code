@@ -53,12 +53,41 @@ impl GameView {
     }
 }
 
+impl GameView {
+    /// The first-upgrade toast for a system, shown only when no other toast is up and the goal toast is not fading.
+    pub(crate) fn draw_first_toast(&mut self, p: &Painter, tl: Pos2, t: f32) {
+        let Some((name, t0)) = &self.first_toast else { return };
+        let a = milestones::alpha(t - t0);
+        if a <= 0.0 && t - t0 > 0.3 { self.first_toast = None; return; }
+        if self.toast.is_some() || self.ach_toast.is_some() || self.wonder_toast.is_some() || self.streak_toast.is_some() || self.rate.toast.is_some() || milestones::alpha(t - self.goal_flash) > 0.0 { return; }
+        let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
+        p.rect_filled(r, 12.0, alpha(Color32::from_rgb(10, 36, 28), 0.85 * a));
+        p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(110, 230, 180), 0.8 * a)), egui::StrokeKind::Inside);
+        text(p, r.center(), Align2::CENTER_CENTER, &first_label(name), semibold(11.5), alpha(Color32::from_rgb(150, 240, 200), a));
+    }
+}
+
+/// Text of the first-upgrade toast for system `name`.
+pub(crate) fn first_label(name: &str) -> String { format!("First upgrade: {name}") }
+
 /// Text of the daily-goal toast for a goal of `goal` steps.
 pub(crate) fn goal_label(goal: u32) -> String { format!("Daily goal reached: {goal} steps") }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_label_names_the_system() { assert_eq!(first_label("alpha"), "First upgrade: alpha"); }
+
+    #[test]
+    fn first_buy_only_before_any_system_upgrade() {
+        let mut s = crate::save::Save::default();
+        assert!(crate::upgrades::is_first_buy(&s, "p", 0));
+        s.set_level("p", crate::upgrades::CATALOGUE[0].key, 1);
+        assert!(!crate::upgrades::is_first_buy(&s, "p", 0));
+        assert!(crate::upgrades::is_first_buy(&s, "q", 0));
+    }
 
     #[test]
     fn goal_label_names_the_goal() { assert_eq!(goal_label(5), "Daily goal reached: 5 steps"); }
