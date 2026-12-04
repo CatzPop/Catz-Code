@@ -18,3 +18,11 @@
 - [x] 17. Milestone toasts at lifetime Matter thresholds (100, 1k, 10k) shown in the HUD.
 - [x] 18. Split lib.rs: events() moved to events.rs (lib.rs 754 -> 685 lines).
 - [x] 19. Split lib.rs further: effects(), system(), systems() moved to scene.rs (lib.rs 685 -> 495).
+- [x] 20. Relay star visual: diamond nodes on a faint ring (`perks::relay`), shown in `--perks` demo.
+- [ ] 21. Stats panel (toggle in HUD): lifetime Matter, chats finished, steps done, best combo, saved in `Save`.
+- [ ] 22. Wonder gallery: small row of earned Wonders (project names) under the HUD.
+- [ ] 23. Daily streak: consecutive days with Matter earned, shown in HUD, saved.
+- [ ] 24. Global upgrade "Telescope": reveals dim far constellations on stars (cosmetic + small step bonus).
+- [ ] 25. Hover tooltip on a star: system name, Matter/hour estimate, upgrade levels.
+- [ ] 26. Ambient shooting stars / nebula drift that scales with lifetime Matter tier.
+- [ ] 27. Re-run balance sim with Relay/Telescope and retune.
