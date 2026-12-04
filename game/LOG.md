@@ -398,3 +398,4 @@ S396 2026-12-04 368 Test: degenerate boards (no steps, empty titles, stage usize
 S397 2026-12-04 369 Test: 500-char project, chat and step names draw without panic; no code fix needed; 207 tests pass, shot viewed fine.
 S398 2026-12-04 370 Test: Matter and lifetime near u64::MAX with panel and stats open, plus a chat finish on top, draw without overflow; no code fix needed; 208 tests pass, shot viewed fine.
 S399 2026-12-04 371 Test: chats with empty session id draw and a grid of in-test clicks only yields Chat(""); no code fix needed; 209 tests pass, shot viewed fine.
+S400 2026-12-04 Cleanup: moved rank/roster_order from lib.rs (500 lines) into layout.rs (now ~480); no dead code or warnings found; 209 tests pass, shot viewed fine.

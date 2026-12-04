@@ -1,7 +1,17 @@
 // Where everything goes for a window size (pure, so it can be tested). Split out of lib.rs.
-use super::{CARD_GAP, CARD_H, CARD_MAX_W, CARD_MIN_W, TITLE_H};
+use super::{ChatInfo, Level, CARD_GAP, CARD_H, CARD_MAX_W, CARD_MIN_W, TITLE_H};
 use egui::{Pos2, Rect, Vec2};
 use std::f32::consts::TAU;
+
+/// Order chats by how much they need you: needs you, stopped, working, finished, then the rest; newest first within each.
+pub(crate) fn rank(s: &ChatInfo) -> u8 { match (s.live, s.level) { (_, Level::You) => 0, (_, Level::Failed) => 1, (true, Level::Busy) => 2, (_, Level::Ready) => 3, _ => 4 } }
+
+/// Roster order: by `rank`, then newest activity first; needs-you chats the other way round (longest wait first).
+pub(crate) fn roster_order(a: &ChatInfo, b: &ChatInfo) -> std::cmp::Ordering {
+    let (ta, tb) = (a.last_ts.max(a.started_at), b.last_ts.max(b.started_at));
+    let by_time = if a.level == Level::You && b.level == Level::You { ta.partial_cmp(&tb) } else { tb.partial_cmp(&ta) };
+    rank(a).cmp(&rank(b)).then(by_time.unwrap_or(std::cmp::Ordering::Equal))
+}
 
 /// Where everything goes for a window size and a number of star systems (pure, so it can be tested).
 #[derive(Clone, Debug)]

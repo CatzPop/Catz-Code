@@ -76,6 +76,7 @@ const PLANET_COLS: [Color32; 7] = [Color32::from_rgb(0xf4, 0xa2, 0x61), Color32:
     Color32::from_rgb(0xc6, 0x8b, 0x59), Color32::from_rgb(0xf7, 0xd4, 0x88), Color32::from_rgb(0x9a, 0xa5, 0xb1), Color32::from_rgb(0xe7, 0x6f, 0x51)];
 
 pub use layout::{layout, Layout};
+use layout::{rank, roster_order};
 #[cfg(test)]
 use layout::roster_grid;
 
@@ -85,16 +86,6 @@ struct Chat<'a> { s: &'a ChatInfo, sys: Option<usize> }
 
 /// A star system: a project (or "Other" for chats in no known project).
 struct System<'a> { name: String, path: String, color: Color32, board: Option<&'a Board>, chats: Vec<usize> }
-
-/// Order chats by how much they need you: needs you, stopped, working, finished, then the rest; newest first within each.
-fn rank(s: &ChatInfo) -> u8 { match (s.live, s.level) { (_, Level::You) => 0, (_, Level::Failed) => 1, (true, Level::Busy) => 2, (_, Level::Ready) => 3, _ => 4 } }
-
-/// Roster order: by `rank`, then newest activity first; needs-you chats the other way round (longest wait first).
-fn roster_order(a: &ChatInfo, b: &ChatInfo) -> std::cmp::Ordering {
-    let (ta, tb) = (a.last_ts.max(a.started_at), b.last_ts.max(b.started_at));
-    let by_time = if a.level == Level::You && b.level == Level::You { ta.partial_cmp(&tb) } else { tb.partial_cmp(&ta) };
-    rank(a).cmp(&rank(b)).then(by_time.unwrap_or(std::cmp::Ordering::Equal))
-}
 
 /// What the last snapshot looked like, to see what changed.
 struct Seen { level: HashMap<String, (Level, bool)>, tokens: HashMap<String, u64>, done: HashMap<String, HashSet<u32>> }
