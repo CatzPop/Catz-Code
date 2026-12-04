@@ -541,3 +541,4 @@ S539 2026-12-04 502: test audit, no code change: tests_hover::hover_sweep_over_s
 S540 2026-12-04 cleanup audit (503): no file over 500 lines (largest stats.rs 456), no dead code or allow(dead_code), no runtime unwrap (only in tests), cargo check has no warnings, GAME.md matches code; no code change; 268 tests pass, 1600x900 shot clean; no open tasks left.
 S541 2026-12-04 504: empty-world shot (--projects 0 --chats 0) is clean, no nits; no code change; round 56 planned (505-510).
 S542 2026-12-04 505: 1 project/1 chat shot is clean (labels, comms, bottom card all fit), no nits; no code change; 506 has nothing to fix.
+S543 2026-12-04 507: 12 projects/40 chats shot at 1600x900 is clean (roster +13 more, no overlaps, 506 skipped as no nit); no code change; 508 has nothing to fix.

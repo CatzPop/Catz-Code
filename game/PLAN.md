@@ -534,8 +534,8 @@
 ## Round 56 (S541)
 - [x] 504. Shot with --projects 0 --chats 0 (empty world), note nits. (Clean: black hole, "No projects or chats yet", COMMS "quiet out there"; no nits.)
 - [x] 505. Shot with --projects 1 --chats 1 at 1280x720, note nits.
-- [ ] 506. Fix the worst nit found by 505 (if none, skip to 507).
-- [ ] 507. Shot with --projects 12 --chats 40 at 1600x900, check roster overflow and system crowding, note nits.
+- [x] 506. Fix the worst nit found by 505 (if none, skip to 507). (No nit.)
+- [x] 507. Shot with --projects 12 --chats 40 at 1600x900, check roster overflow and system crowding, note nits. (Clean: roster shows "+13 more", 11 systems fit, no overlaps; only "Chat number 9" label sits close to its ring, cosmetic.)
 - [ ] 508. Fix the worst nit found by 507.
 - [ ] 509. Shot at 900x560 with --projects 4 --chats 10, note nits.
 - [ ] 510. Fix the worst nit found by 509, then run the full test suite and note wall time.
