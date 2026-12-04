@@ -561,3 +561,4 @@ S559 2026-12-04 523: shot 1600x900 with stale chat 9 (12m): ring and 'Chat numbe
 S560 2026-12-04 cleanup: pressure.rs tests tightened (dropped a duplicate assert, added monotonic pressure ramp and exact 10 min wait_fraction edges); no files over 500 lines, no warnings or dead code found; check ok, 270 tests pass, shot ran.
 S561 2026-12-04 524: HUD note reads '2 need you, oldest 12m' once a wait hits 5 min (pressure::needs_text_aged, tested); check ok, 271 tests pass, shot looks right.
 S562 2026-12-04 525: already implemented (layout::roster_order, test roster_needs_you_longest_wait_first); only marked done; check ok, 271 tests pass; no code change so no new shot.
+S563 2026-12-04 526: hover tooltip on a busy chat adds 'working 4m 12s' from started_at (comms_tip::working, tested); check ok, 272 tests pass, shot fine; hover itself not verified (no check covers it).
