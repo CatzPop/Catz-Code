@@ -253,6 +253,6 @@
 - [x] 252. Stats card: "Chats finished today" and "Steps done today" rows (needs per-day counters in Save, tested round-trip).
 - [x] 253. Toast when the day streak grows (new day with Matter), shows the number.
 - [x] 254. Roster: needs-you chats sort first, then busy, then idle (check current order, test the pure sort).
-- [ ] 255. Hole tooltip: show peak Matter/hour today vs now.
+- [x] 255. Hole tooltip: show peak Matter/hour today vs now.
 - [ ] 256. Stats card: tooltip on each row explaining it in one line.
 - [ ] 257. Shots at 800x500/1000x600/2200x1200, review overlaps.

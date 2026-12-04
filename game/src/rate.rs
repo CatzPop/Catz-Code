@@ -7,6 +7,7 @@ pub const WINDOW: f32 = 300.0;
 pub struct Rate {
     samples: Vec<(f32, u64)>,
     gain_t: Option<f32>,
+    peak: (u64, u64),
 }
 
 impl Rate {
@@ -24,6 +25,13 @@ impl Rate {
 
     /// Scene seconds since Matter last grew (None if no gain seen this run).
     pub fn idle(&self, t: f32) -> Option<f32> { self.gain_t.map(|g| (t - g).max(0.0)) }
+
+    /// Highest per-minute rate seen on `day` while the game was on screen (resets on a new day); 0 if none.
+    pub fn peak_today(&mut self, day: u64) -> u64 {
+        if self.peak.0 != day { self.peak = (day, 0); }
+        if let Some(r) = self.per_min() { if r > self.peak.1 { self.peak.1 = r; } }
+        self.peak.1
+    }
 
     /// Matter per minute over the window, None until 20 s of data exist.
     pub fn per_min(&self) -> Option<u64> {
@@ -44,6 +52,18 @@ mod tests {
         assert_eq!(r.per_min(), None);
         for i in 0..=60 { r.sample(i as f32, i as u64 * 2); }
         assert_eq!(r.per_min(), Some(120));
+    }
+
+    #[test]
+    fn peak_today_keeps_max_and_resets_on_a_new_day() {
+        let mut r = Rate::default();
+        assert_eq!(r.peak_today(5), 0);
+        for i in 0..=60 { r.sample(i as f32, i as u64 * 2); }
+        assert_eq!(r.peak_today(5), 120);
+        for i in 61..=400 { r.sample(i as f32, 120); }
+        assert!(r.per_min().unwrap_or(0) < 120);
+        assert_eq!(r.peak_today(5), 120);
+        assert!(r.peak_today(6) < 120);
     }
 
     #[test]

@@ -25,6 +25,12 @@ pub fn idle_line(secs: Option<f32>) -> String {
     }
 }
 
+/// Extra tooltip line: today's peak Matter/hour next to the current pace; empty until a rate was seen.
+pub fn peak_line(peak_per_min: u64, now_per_min: Option<u64>) -> String {
+    if peak_per_min == 0 { return String::new(); }
+    format!("\nPeak today: ~{}/h (now ~{}/h)", peak_per_min.saturating_mul(60), now_per_min.unwrap_or(0).saturating_mul(60))
+}
+
 #[cfg(test)]
 pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
     text_today(five, week, per_min, needs_you, lifetime, 0, 0)
@@ -85,6 +91,14 @@ mod tests {
         assert!(!text_today(None, None, None, 0, 0, 0, 0).contains("working"));
         assert!(text_today(None, None, None, 0, 0, 0, 1).contains("\n1 chat working"));
         assert!(text_today(None, None, None, 0, 0, 0, 4).contains("\n4 chats working"));
+    }
+
+    #[test]
+    fn peak_line_compares_with_now() {
+        assert_eq!(peak_line(0, Some(5)), "");
+        assert_eq!(peak_line(10, Some(2)), "\nPeak today: ~600/h (now ~120/h)");
+        assert_eq!(peak_line(10, None), "\nPeak today: ~600/h (now ~0/h)");
+        assert!(peak_line(u64::MAX, Some(u64::MAX)).contains("Peak today"));
     }
 
     #[test]
