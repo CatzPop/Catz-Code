@@ -533,7 +533,7 @@
 
 ## Round 56 (S541)
 - [x] 504. Shot with --projects 0 --chats 0 (empty world), note nits. (Clean: black hole, "No projects or chats yet", COMMS "quiet out there"; no nits.)
-- [ ] 505. Shot with --projects 1 --chats 1 at 1280x720, note nits.
+- [x] 505. Shot with --projects 1 --chats 1 at 1280x720, note nits.
 - [ ] 506. Fix the worst nit found by 505 (if none, skip to 507).
 - [ ] 507. Shot with --projects 12 --chats 40 at 1600x900, check roster overflow and system crowding, note nits.
 - [ ] 508. Fix the worst nit found by 507.
