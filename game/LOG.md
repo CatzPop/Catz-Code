@@ -76,3 +76,4 @@ S75 2026-12-04 Big spender achievement: 12th achievement at 1k Matter spent, tes
 S76 2026-12-04 Maxed system achievement: 13th, any system with all 4 system upgrades at level 10, tested; 94 tests + check green, 800x500 --stats shot fits (2/13 header).
 S77 2026-12-04 Night owl achievement: 14th, saved night_owl flag set when a chat finishes 00:00-05:00 UTC (no local-time source), tested; 95 tests + check green, 800x500 --stats shot fits (2/14).
 S78 2026-12-04 Comms collapse: identical lines merge into one 'x<n>' at newest time (paint::collapse_repeats), tested; 96 tests + check green, 1600x900 shot ok (demo has no repeats so not visible there).
+S79 2026-12-04 Planet labels: N/A, planets have no always-on labels (hover tooltip only); also closed 77 (stats header n/total already exists). No code change.
