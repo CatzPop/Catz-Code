@@ -332,6 +332,7 @@ impl GameView {
                 text(&p, r.center(), Align2::CENTER_CENTER, &format!("Milestone: {} Matter earned", milestones::label(m)), semibold(11.5), alpha(Color32::from_rgb(255, 200, 120), a));
             }
         }
+        wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders);
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected);
         if snap.ready && chats.is_empty() && systems.is_empty() {

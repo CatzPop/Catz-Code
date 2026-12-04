@@ -37,10 +37,44 @@ pub fn halo(p: &Painter, c: Pos2, sc: f32, t: f32) {
     }
 }
 
+/// Display name of a Wonder from its project path: the last folder, shortened to `max` chars.
+pub fn short_name(path: &str, max: usize) -> String {
+    let n = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    let n = if n.is_empty() { path } else { n };
+    if n.chars().count() > max { let mut s: String = n.chars().take(max.saturating_sub(1)).collect(); s.push('~'); s } else { n.to_string() }
+}
+
+/// Row of small gold pills, one per earned Wonder, starting at `at` and stopping before `limit_x`. Returns how many fit.
+pub fn gallery(p: &Painter, at: Pos2, limit_x: f32, wonders: &std::collections::BTreeSet<String>) -> usize {
+    let gold = Color32::from_rgb(0xff, 0xd7, 0x7a);
+    let mut x = at.x;
+    let mut shown = 0;
+    for path in wonders {
+        let name = short_name(path, 14);
+        let w = name.chars().count() as f32 * 6.4 + 26.0;
+        if x + w > limit_x { break; }
+        let r = egui::Rect::from_min_size(Pos2::new(x, at.y), egui::Vec2::new(w, 18.0));
+        p.rect_filled(r, 9.0, alpha(gold, 0.1));
+        p.rect_stroke(r, 9.0, Stroke::new(1.0, alpha(gold, 0.45)), egui::StrokeKind::Inside);
+        p.circle_filled(Pos2::new(r.left() + 10.0, r.center().y), 2.5, gold);
+        crate::text(p, Pos2::new(r.left() + 18.0, r.center().y), egui::Align2::LEFT_CENTER, &name, semibold(10.5), alpha(gold, 0.9));
+        x += w + 6.0;
+        shown += 1;
+    }
+    shown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::world::Step;
+
+    #[test]
+    fn short_name_takes_last_folder() {
+        assert_eq!(short_name("D:/Projects/My App", 14), "My App");
+        assert_eq!(short_name("D:\\x\\y\\", 14), "y");
+        assert_eq!(short_name("D:/a/averyveryverylongprojectname", 8), "averyve~");
+    }
 
     fn board(st: &[StepStatus]) -> Board { Board { steps: st.iter().enumerate().map(|(i, &s)| Step { id: i as u32 + 1, title: String::new(), status: s }).collect(), stage: None } }
 
