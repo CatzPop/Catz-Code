@@ -365,4 +365,4 @@
 - [x] 363. Test: a chat's tokens_today going down (day rollover) feeds no Matter and never underflows.
 - [x] 364. Test: projects with empty name/path and same path twice draw without panic.
 - [x] 365. Test: NaN/negative context_pct and last_ts draw without panic.
-- [ ] 366. Shots at 800x500/1000x600/2200x1200, view all three, review overlaps.
+- [x] 366. Shots at 800x500/1000x600/2200x1200, view all three, review overlaps.
