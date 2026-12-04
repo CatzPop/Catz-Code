@@ -38,7 +38,10 @@ impl GameView {
                     if !top.is_empty() { v.push((top.trim_start().to_string(), FontId::monospace(10.5), SUB)); }
                     let wl = stats::steps_to_wonder(s.board, self.save.wonders.contains(&s.path));
                     if !wl.is_empty() { v.push((wl, FontId::monospace(10.5), SUB)); }
-                    v.extend([(upgrades::levels_line(&self.save, &s.path), FontId::monospace(10.5), SUB),
+                    let nx = upgrades::next_line(&self.save, &s.path, self.save.matter);
+                    v.push((upgrades::levels_line(&self.save, &s.path), FontId::monospace(10.5), SUB));
+                    if !nx.is_empty() { v.push((nx, FontId::monospace(10.5), SUB)); }
+                    v.extend([
                         (format!("{} Matter invested here", fmt_tokens(upgrades::invested(&self.save, &s.path))), FontId::monospace(10.5), SUB),
                         ("click: upgrades and its Dev board".into(), FontId::proportional(10.0), DIMV)]);
                     v

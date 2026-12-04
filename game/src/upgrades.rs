@@ -85,6 +85,16 @@ pub fn levels_line(save: &crate::save::Save, path: &str) -> String {
     if parts.is_empty() { "no upgrades yet".to_string() } else { parts.join(" · ") }
 }
 
+/// Tooltip line naming the cheapest next system upgrade and whether `matter` covers it; empty when every upgrade here is maxed.
+pub fn next_line(save: &crate::save::Save, path: &str, matter: u64) -> String {
+    let best = of_scope(Scope::System).filter_map(|u| u.cost(save.level(path, u.key)).map(|c| (c, u))).min_by_key(|(c, _)| *c);
+    match best {
+        None => String::new(),
+        Some((c, u)) if c <= matter => format!("can buy: {} for {c} Matter", u.name),
+        Some((c, u)) => format!("next: {} for {c} Matter ({} short)", u.name, c - matter),
+    }
+}
+
 /// Matter spent on a system's upgrades so far (sum of the costs of every level bought).
 pub fn invested(save: &crate::save::Save, path: &str) -> u64 {
     of_scope(Scope::System).map(|u| (0..save.level(path, u.key)).filter_map(|l| u.cost(l)).fold(0u64, |a, c| a.saturating_add(c))).fold(0u64, |a, c| a.saturating_add(c))
@@ -129,6 +139,16 @@ mod tests {
         s.set_level("p", "decompressor", 2);
         assert_eq!(invested(&s, "p"), 0);
         assert_eq!(invested_total(&s), 0);
+    }
+
+    #[test]
+    fn next_line_states_affordability() {
+        let mut s = crate::save::Save::default();
+        let c = of_scope(Scope::System).filter_map(|u| u.cost(0)).min().unwrap_or(0);
+        assert!(next_line(&s, "p", c).starts_with("can buy:"));
+        assert!(next_line(&s, "p", 0).contains("short"));
+        for u in of_scope(Scope::System) { s.set_level("p", u.key, MAX_LEVEL); }
+        assert_eq!(next_line(&s, "p", 999), "");
     }
 
     #[test]

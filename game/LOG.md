@@ -579,3 +579,4 @@ S577 2026-12-04 541: needs-you roster card tooltip adds 'waiting Nm Ns' (you_wai
 S578 2026-12-04 542: comms header tooltip lists need-you/busy/ready counts in words (header_words, tested); 280 tests pass, shot ok; tooltip is hover-only, not seen.
 S579 2026-12-04 543: shots at 1000x600 and 800x500 are clean (no overlap/clipping); 280 tests pass; no code changed; plan has no open tasks left.
 S580 2026-12-04 cleanup: audited — no warnings under check --all-targets, no dead_code allows, no runtime unwrap, every file under 500 lines (max 456); 280 tests pass; no code changed.
+S581 2026-12-04 544: star tooltip adds cheapest-next-upgrade line (upgrades::next_line, tested); 281 tests pass, shot ok; tooltip is hover-only, not seen; round 63 tasks added.
