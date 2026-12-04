@@ -395,4 +395,4 @@
 - [x] 393. Test: no system label rect overlaps the top-left buttons at 700x500 and 900x560.
 - [x] 394. Shots at three sizes, review. (1600x900 fine. 700x500: Space shooter "Step 4" tag hides behind the New chat button; rest clear.)
 - [x] 395. Small sizes: constellation "Step N" tag must stay clear of the HUD buttons (move tag or hide it). (Hidden when it would touch a button.)
-- [ ] 396. Test: no constellation tag rect overlaps the HUD buttons at 700x500 and 900x560.
+- [x] 396. Test: no constellation tag rect overlaps the HUD buttons at 700x500 and 900x560.

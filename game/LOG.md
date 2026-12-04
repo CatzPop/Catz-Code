@@ -422,3 +422,4 @@ S420 2026-12-04 cleanup: no dead code, warnings, unwraps or files over 500 lines
 S421 2026-12-04 392 Chat name labels now count as captions; roster status line lifts off them and hides when no free spot (700x500: line hidden, comms/badge still show it); 216 tests pass, 1600x900 shot fine.
 S422 2026-12-04 394 Reviewed shots at 1600x900 and 700x500: only issue is the Space shooter 'Step 4' tag behind the New chat button at 700x500; added tasks 395-396; no code change.
 S423 2026-12-04 395 Next-step tag in scene.rs is hidden when its box touches a HUD button (flipping it landed on the star caption); 700x500 and 1600x900 shots clean; 216 tests pass; test 396 still open.
+S424 2026-12-04 396 Test step_tags_clear_of_hud_buttons: draws demo worlds (1-6 projects) at 700x500, 900x560, 1600x900 and checks the tags actually painted (new GameView.tags_shown) miss every HUD button; asserts tags were seen; 217 tests pass, 1600x900 shot fine; no tasks left open in PLAN.md.

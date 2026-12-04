@@ -242,6 +242,7 @@ impl GameView {
             p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
             text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
             self.captions.push(tr);
+            self.tags_shown.push(tr);
         }
         self.captions.push(cap);
         if !sys.path.is_empty() { self.name_at.insert(sys.path.clone(), cap); }
