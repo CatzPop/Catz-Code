@@ -313,3 +313,4 @@ S311 2026-12-04 288 Shots at 800x500/1000x600/2200x1200 reviewed: no overlaps or
 S312 2026-12-04 289 Hole tooltip gets 'Top chat today: name (tokens)' (hole_tip::top_chat_line, test); no tasks were left so 290-295 added; check, 166 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
 S313 2026-12-04 290 Star tooltip gets 'Top chat today: name (tokens)' via hole_tip::top_chat_line (reused, tested there); check, 166 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
 S314 2026-12-04 291 Stats card gets 'Top chat today' row (stats::top_chat, tested, tooltip); check, 166 tests, 1600x900 shot ok. Card is closed in the shot, row not seen.
+S315 2026-12-04 292 Roster card tooltip gets 'today: N% of all tokens' (comms_tip::share_line, tested); check, 167 tests, 1600x900 shot ok. Tooltip needs hover, not seen.

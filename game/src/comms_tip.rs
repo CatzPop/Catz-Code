@@ -81,9 +81,30 @@ pub(crate) fn card_tip(name: &str, project: Option<&str>, level: crate::world::L
     s
 }
 
+/// "\ntoday: 12% of all tokens" for a chat's share of the day; "" when either number is unknown or zero.
+pub(crate) fn share_line(chat: Option<u64>, total: u64) -> String {
+    match chat {
+        Some(c) if c > 0 && total > 0 => {
+            let pct = (c as f64 / total as f64 * 100.0).round().min(100.0) as u64;
+            if pct == 0 { "\ntoday: under 1% of all tokens".to_string() } else { format!("\ntoday: {pct}% of all tokens") }
+        }
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_line_percent() {
+        assert_eq!(share_line(None, 100), "");
+        assert_eq!(share_line(Some(0), 100), "");
+        assert_eq!(share_line(Some(5), 0), "");
+        assert_eq!(share_line(Some(25), 100), "\ntoday: 25% of all tokens");
+        assert_eq!(share_line(Some(1), 1000), "\ntoday: under 1% of all tokens");
+        assert_eq!(share_line(Some(300), 100), "\ntoday: 100% of all tokens");
+    }
 
     #[test]
     fn level_counts_words() {
