@@ -167,3 +167,26 @@ fn meteor_shower_pays_once() {
     frame(&mut gv, &ctx, &snap, 0.3);
     assert_eq!(gv.lifetime(), meteor::reward(0), "paid once");
 }
+
+/// After the scene was hidden (a gap over a second) or while the app has no data yet, changes only re-record: nothing scores.
+#[test]
+fn hidden_or_unready_scene_does_not_score() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 3);
+    snap.ready = true;
+    for c in &mut snap.chats { c.level = Level::Ready; }
+    snap.chats[0].level = Level::Busy;
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    snap.chats[0].level = Level::Ready;
+    frame(&mut gv, &ctx, &snap, 5.0);
+    assert_eq!(gv.save.chats_done, 0, "a finish during a hidden gap is not scored");
+    snap.chats[1].level = Level::Busy;
+    frame(&mut gv, &ctx, &snap, 5.1);
+    snap.ready = false;
+    snap.chats[1].level = Level::Ready;
+    frame(&mut gv, &ctx, &snap, 5.2);
+    assert_eq!(gv.save.chats_done, 0, "no scoring while the snapshot is not ready");
+}

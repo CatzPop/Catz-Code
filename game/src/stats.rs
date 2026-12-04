@@ -56,5 +56,11 @@ mod tests {
         assert_eq!(r.len(), 7);
         assert_eq!(r[1].1, "3");
         assert_eq!(r[3].1, "2 in a row");
+        assert_eq!(r[0].1, "12");
+        assert_eq!(r[2].1, "4");
+        assert_eq!(r[4].1, "0", "no wonders yet");
+        let s = save::Save { best_streak: 5, days_played: 9, ..Default::default() };
+        let r = rows(&s);
+        assert_eq!((r[5].1.as_str(), r[6].1.as_str()), ("5 days", "9"));
     }
 }

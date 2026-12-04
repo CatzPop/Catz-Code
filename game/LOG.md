@@ -47,3 +47,4 @@ S46 2026-12-04 more achievements: First chat finished, 100 chats finished, 1M Ma
 S47 2026-12-04 ship trails: 5 fading dots behind busy/needs-you chat ships (paint::trail, tested); 71 tests + check green, shot ok (trails barely visible at this size). Not verified: motion live.
 S48 2026-12-04 meteor shower: meteor.rs (gap 150-330 s, pick system, reward 20+lifetime/500 capped) + Meteors fx streaks + events hook + test; 76 tests + check green, shot ok (shower not in shot). Not verified: shower look/timing live.
 S49 2026-12-04 panel keyboard hints: Esc closes stats card first, else upgrade panel (egui key_pressed in draw); 76 tests + check green, shot ok. Not verified: Esc live.
+S50 2026-12-04 cleanup: no warnings, dead code or unwraps outside tests, all files < 500 lines (lib.rs 473 largest); added hidden/unready-scene-scores-nothing test and full stats rows test; 77 tests + check green, shot ok. Nothing left.
