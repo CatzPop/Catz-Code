@@ -254,3 +254,4 @@ S252 2026-12-04 236 Subtitle now says 'lifetime N Matter' (lib.rs, both variants
 S253 2026-12-04 234 Checked 800x500 shot: need-you strip already lifts above the Roblox obby caption (pressure/lift_above), no overlap; no code change, task closed. 235, 237 still open.
 S254 2026-12-04 235 Constellation nodes under the comms box are pushed just below it (scene.rs); check, 130 tests, 800x500 shot ok (node visible; its title still sits a bit left of it). 237 still open.
 S255 2026-12-04 237 Added layout test captions_clear_of_comms_box (800x500, 1000x600, 1600x900, n=1..9); passes without code change; check, 131 tests, 1600x900 shot ok. No open tasks left.
+S256 2026-12-04 238 System caption mirrors above its star when the supply lane would cross it (scene.rs); check, 131 tests, 1000x600 shot ok (Space shooter); 1600x900 not re-viewed. 239-243 added.
