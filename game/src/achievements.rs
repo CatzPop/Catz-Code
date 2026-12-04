@@ -34,6 +34,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("1000 steps done", s.steps_done >= 1000),
         ("250 chats finished", s.chats_done >= 250),
         ("10 wonders", s.wonders.len() >= 10),
+        ("2000 steps done", s.steps_done >= 2000),
     ]
 }
 
@@ -311,6 +312,12 @@ mod tests {
         assert!(!list(&s)[29].1);
         s.wonders.insert("p9".into());
         assert!(list(&s)[29].1);
+    }
+
+    #[test]
+    fn steps_2000() {
+        assert!(!list(&save::Save { steps_done: 1999, ..Default::default() })[30].1);
+        assert!(list(&save::Save { steps_done: 2000, ..Default::default() })[30].1);
     }
 
     #[test]

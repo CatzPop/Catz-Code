@@ -111,7 +111,7 @@
 - [x] 110. Stats card: best rate row shows when it was set (day count).
 - [x] 111. Achievement "10 wonders" (wonders.len()).
 - [x] 112. Shots at 800x500/1000x600/2200x1200, fix overlaps. (Only the "+8" float touches the Space shooter caption at 1000x600; transient, left.)
-- [ ] 113. Achievement "2000 steps done" (steps_done).
+- [x] 113. Achievement "2000 steps done" (steps_done).
 - [ ] 114. Achievement "500 chats finished".
 - [ ] 115. Achievement "100 wonders-free" placeholder removed; instead: Stats card shows Wonders needed for next achievement.
 - [ ] 116. Float "+N" text nudges clear of the system caption.
