@@ -184,3 +184,4 @@ S182 2026-12-04 171 Achievement '20T Matter' added with table test row; check, 1
 S183 2026-12-04 172 Achievement 'Big spender VIII (1T spent)' added with table test row; check, 113 tests, 1600x900 shot ok.
 S184 2026-12-04 173 Achievement "3000 days played" added with table test row; check, 113 tests, 1600x900 shot ok.
 S185 2026-12-04 174 Achievement "200000 steps done" added with table test row; check, 113 tests, 1600x900 shot ok.
+S186 2026-12-04 175 Shots at 800x500/1000x600/2200x1200 reviewed: no caption/ship overlaps beyond minor chat-label crowding at 800x500; no code change.
