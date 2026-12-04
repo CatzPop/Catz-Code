@@ -4,10 +4,17 @@ fn pct(v: Option<f32>) -> String {
     match v { Some(v) if v.is_finite() => format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32), _ => "no data".to_string() }
 }
 
+/// Name of a lifetime Matter tier (0..=10, as `ambient::tier`); out-of-range clamps to the last.
+pub fn tier_name(tier: usize) -> &'static str {
+    const NAMES: [&str; 11] = ["Void", "Speck", "Dust", "Pebble", "Rock", "Moon", "Planet", "Star", "Giant", "Quasar", "Singularity"];
+    NAMES[tier.min(NAMES.len() - 1)]
+}
+
 /// Tooltip for the hole. `five` and `week` are 0..1 fractions.
 /// `per_min` is the current Matter rate; when positive the tooltip adds what that pace earns in an hour.
 /// `needs_you` is how many chats wait on the user; when positive a line says so.
-pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize) -> String {
+/// `lifetime` is the saved lifetime Matter; its tier name heads the tooltip.
+pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
     let hint = match five {
         Some(v) if v.is_finite() && v >= 0.9 => "Almost at the 5h limit: it resets on its own, wait or slow down.",
         Some(v) if v.is_finite() && v >= 0.7 => "Getting close to the 5h limit.",
@@ -16,7 +23,8 @@ pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_yo
     };
     let earn = match per_min { Some(r) if r > 0 => format!("\nAt this pace: ~{} Matter per hour", r.saturating_mul(60)), _ => String::new() };
     let wait = match needs_you { 0 => String::new(), 1 => "\n1 chat waiting on you".to_string(), n => format!("\n{n} chats waiting on you") };
-    format!("5h limit: {}\nWeek limit: {}\n{hint}{earn}{wait}", pct(five), pct(week))
+    let tier = crate::ambient::tier(lifetime);
+    format!("{} hole (tier {tier})\n5h limit: {}\nWeek limit: {}\n{hint}{earn}{wait}", tier_name(tier), pct(five), pct(week))
 }
 
 #[cfg(test)]
@@ -25,22 +33,30 @@ mod tests {
 
     #[test]
     fn shows_both_percents_and_a_hint() {
-        let s = text(Some(0.5), Some(0.25), Some(10), 0);
+        let s = text(Some(0.5), Some(0.25), Some(10), 0, 0);
         assert!(s.contains("5h limit: 50%") && s.contains("Week limit: 25%") && s.contains("Plenty") && s.contains("~600 Matter per hour"));
-        assert!(text(Some(0.95), None, None, 0).contains("Almost") && text(Some(0.95), None, None, 0).contains("no data"));
-        assert!(!text(Some(0.5), None, Some(0), 0).contains("per hour") && !text(Some(0.5), None, None, 0).contains("per hour"));
+        assert!(text(Some(0.95), None, None, 0, 0).contains("Almost") && text(Some(0.95), None, None, 0, 0).contains("no data"));
+        assert!(!text(Some(0.5), None, Some(0), 0, 0).contains("per hour") && !text(Some(0.5), None, None, 0, 0).contains("per hour"));
     }
 
     #[test]
     fn says_how_many_chats_wait() {
-        assert!(!text(None, None, None, 0).contains("waiting"));
-        assert!(text(None, None, None, 1).ends_with("1 chat waiting on you"));
-        assert!(text(None, None, None, 3).ends_with("3 chats waiting on you"));
+        assert!(!text(None, None, None, 0, 0).contains("waiting"));
+        assert!(text(None, None, None, 1, 0).ends_with("1 chat waiting on you"));
+        assert!(text(None, None, None, 3, 0).ends_with("3 chats waiting on you"));
     }
 
     #[test]
     fn bad_values_are_harmless() {
-        assert!(text(Some(f32::NAN), Some(f32::INFINITY), None, 0).contains("no data"));
-        assert!(text(None, None, Some(u64::MAX), 0).contains("arrive"));
+        assert!(text(Some(f32::NAN), Some(f32::INFINITY), None, 0, 0).contains("no data"));
+        assert!(text(None, None, Some(u64::MAX), 0, u64::MAX).contains("arrive"));
+    }
+
+    #[test]
+    fn heads_with_the_tier_name() {
+        assert!(text(None, None, None, 0, 0).starts_with("Void hole (tier 0)"));
+        assert!(text(None, None, None, 0, 1_000).starts_with("Dust hole (tier 2)"));
+        assert_eq!(tier_name(10), "Singularity");
+        assert_eq!(tier_name(99), "Singularity");
     }
 }
