@@ -198,4 +198,4 @@
 - [x] 197. Achievement "Big spender XII (500T spent)" (spent).
 - [x] 198. Achievement "50000 chats finished" (chats_done).
 - [x] 199. Achievement "7000 days played" (days_played).
-- [ ] 200. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 200. Shots at 800x500/1000x600/2200x1200, review overlaps.

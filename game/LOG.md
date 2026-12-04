@@ -212,3 +212,4 @@ S210 2026-12-04 cleanup: no dead code, warnings or files over 500 lines found; a
 S211 2026-12-04 197 Achievement "Big spender XII (500T spent)" added with table test row; check, 116 tests, 1600x900 shot ok.
 S212 2026-12-04 198 Achievement "50000 chats finished" added with table test row; check, 116 tests, 1600x900 shot ok.
 S213 2026-12-04 199 Achievement "7000 days played" added with table test row; check, 116 tests, 1600x900 shot ok.
+S214 2026-12-04 200 Shots at 800x500, 1000x600, 2200x1200 reviewed: no breakage; only minor label crowding near Roblox obby chat names at small size. No code change; tests not rerun.
