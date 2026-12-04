@@ -295,3 +295,4 @@ S293 2026-12-04 272 Roster card hover tooltip (name, project, status in words; c
 S294 2026-12-04 273 Daily-goal toast ('Daily goal reached: 5 steps', toasts::draw_goal_toast, rides the goal_flash unmet->met edge so once per day, lowest toast priority; label test); check, 152 tests, 1600x900 shot ok. Toast not seen in a shot.
 S295 2026-12-04 274 size shots (800x500, 2200x1200 read; 1000x600 rendered not read): no overlaps, comms rows truncate cleanly at small size; no code changes. Plan has no open tasks: next session should add new ones.
 S296 2026-12-04 275 Star tooltip shows Matter invested there (upgrades::invested, test); plan was empty so tasks 276-281 added.
+S297 2026-12-04 276 Stats card 'Matter invested' row (upgrades::invested_total, tip, tests); check, 154 tests, stats shot ok.

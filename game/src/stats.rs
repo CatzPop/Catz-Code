@@ -22,6 +22,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Next Matter milestone", milestones::next(s.lifetime).map(milestones::label).unwrap_or_else(|| "all reached".to_string())),
         ("Matter per day", look::fmt_tokens(per_day(s.lifetime, s.days_played))),
         ("Upgrades bought", upgrades_bought(s).to_string()),
+        ("Matter invested", look::fmt_tokens(upgrades::invested_total(s))),
         ("Matter per chat", look::fmt_tokens(per_day(s.lifetime, s.chats_done.min(u32::MAX as _) as u32))),
         ("Matter per step", look::fmt_tokens(per_day(s.lifetime, s.steps_done.min(u32::MAX as _) as u32))),
     ]
@@ -54,6 +55,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Next Matter milestone" => "The next lifetime Matter total that earns a toast.",
         "Matter per day" => "Lifetime Matter divided by days played.",
         "Upgrades bought" => "Upgrade levels bought across all systems.",
+        "Matter invested" => "Matter currently sunk into upgrades across all systems (each star's tooltip shows its share).",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
         "Matter per step" => "Lifetime Matter divided by board steps done.",
         _ => "",
@@ -219,7 +221,8 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 20);
+        assert_eq!(r.len(), 21);
+        assert_eq!(r.iter().find(|(l, _)| *l == "Matter invested").map(|(_, v)| v.as_str()), Some("0"));
         let get = |r: &[(&'static str, String)], k: &str| r.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(get(&r, "Lifetime Matter"), "12");
         assert_eq!(get(&r, "Tokens fed"), "99");

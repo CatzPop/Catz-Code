@@ -90,9 +90,22 @@ pub fn invested(save: &crate::save::Save, path: &str) -> u64 {
     of_scope(Scope::System).map(|u| (0..save.level(path, u.key)).filter_map(|l| u.cost(l)).fold(0u64, |a, c| a.saturating_add(c))).fold(0u64, |a, c| a.saturating_add(c))
 }
 
+/// Matter spent on upgrades across every system (sum of `invested` over all saved paths).
+pub fn invested_total(save: &crate::save::Save) -> u64 { save.upgrades.keys().map(|p| invested(save, p)).fold(0u64, |a, c| a.saturating_add(c)) }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invested_total_sums_systems() {
+        let mut s = crate::save::Save::default();
+        assert_eq!(invested_total(&s), 0);
+        s.set_level("p", "beacon", 1);
+        s.set_level("q", "beacon", 1);
+        assert_eq!(invested_total(&s), invested(&s, "p") + invested(&s, "q"));
+        assert!(invested_total(&s) > 0);
+    }
 
     #[test]
     fn invested_sums_costs_of_bought_levels() {

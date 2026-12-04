@@ -274,7 +274,7 @@
 - [x] 273. Toast when daily step goal (5) is reached, once per day.
 - [x] 274. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 275. Star tooltip: "N Matter invested here" line (upgrades::invested, tested).
-- [ ] 276. Stats card: "Matter invested" row (sum over systems) with tooltip, tested.
+- [x] 276. Stats card: "Matter invested" row (sum over systems) with tooltip, tested.
 - [ ] 277. Hole tooltip: show how many systems have a lit Wonder.
 - [ ] 278. Toast when the first upgrade of a new system is bought (once per system).
 - [ ] 279. Roster: tooltip adds how long the chat has been running (started_at).
