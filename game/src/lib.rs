@@ -301,7 +301,7 @@ impl GameView {
         let wtxt = if sd > 0 { format!("{wtxt} · {sd}-day streak") } else { wtxt };
         self.rate.sample(t, self.save.lifetime);
         let wtxt = match self.rate.per_min() {
-            Some(r) if r > 0 => { if r > self.save.best_rate { self.save.best_rate = r; self.dirty = true; } format!("{wtxt} · +{r}/min") }
+            Some(r) if r > 0 => { if r > self.save.best_rate { self.save.best_rate = r; self.save.best_rate_day = streak::today(); self.dirty = true; } format!("{wtxt} · +{r}/min") }
             _ => wtxt,
         };
         let mut sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);

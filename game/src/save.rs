@@ -36,6 +36,8 @@ pub struct Save {
     pub tokens_fed: u64,
     /// Best Matter per minute seen in the HUD rate.
     pub best_rate: u64,
+    /// UTC day (since 1970) the best rate was set; 0 = unknown (older saves).
+    pub best_rate_day: u64,
     /// Matter spent on upgrades over all runs.
     pub spent: u64,
     /// A chat finished between 00:00 and 05:00 (UTC) at least once.
@@ -53,7 +55,7 @@ impl Save {
     pub fn set_level(&mut self, path: &str, key: &str, lv: u32) { self.upgrades.entry(path.to_string()).or_default().insert(key.to_string(), lv); }
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\nsteps_week {}\nsteps_week_n {}\nbest_steps_week {}\ndays_played {}\ntokens_fed {}\nbest_rate {}\nspent {}\nnight_owl {}\nfull_house {}\nfive_systems {}\nrich {}\n",self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.steps_week, self.steps_week_n, self.best_steps_week, self.days_played, self.tokens_fed, self.best_rate, self.spent, self.night_owl as u8, self.full_house as u8, self.five_systems as u8, self.rich as u8);
+        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\nsteps_week {}\nsteps_week_n {}\nbest_steps_week {}\ndays_played {}\ntokens_fed {}\nbest_rate {}\nbest_rate_day {}\nspent {}\nnight_owl {}\nfull_house {}\nfive_systems {}\nrich {}\n",self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.steps_week, self.steps_week_n, self.best_steps_week, self.days_played, self.tokens_fed, self.best_rate, self.best_rate_day, self.spent, self.night_owl as u8, self.full_house as u8, self.five_systems as u8, self.rich as u8);
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
@@ -82,6 +84,7 @@ impl Save {
                 "days_played" => out.days_played = rest.trim().parse().ok()?,
                 "tokens_fed" => out.tokens_fed = rest.trim().parse().ok()?,
                 "best_rate" => out.best_rate = rest.trim().parse().ok()?,
+                "best_rate_day" => out.best_rate_day = rest.trim().parse().ok()?,
                 "spent" => out.spent = rest.trim().parse().ok()?,
                 "night_owl" => out.night_owl = rest.trim() == "1",
                 "full_house" => out.full_house = rest.trim() == "1",
@@ -151,7 +154,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, steps_week: 2900, steps_week_n: 7, best_steps_week: 12, days_played: 4, tokens_fed: 777, best_rate: 55, spent: 31, night_owl: true, full_house: true, five_systems: true, rich: true, ..Default::default() };
+        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, steps_week: 2900, steps_week_n: 7, best_steps_week: 12, days_played: 4, tokens_fed: 777, best_rate: 55, best_rate_day: 19_990, spent: 31, night_owl: true, full_house: true, five_systems: true, rich: true, ..Default::default() };
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);
         s.wonders.insert("D:/Projects/My App".to_string());

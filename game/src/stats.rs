@@ -13,10 +13,16 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Wonders", s.wonders.len().to_string()),
         ("Best day streak", format!("{} days", s.best_streak)),
         ("Days played", s.days_played.to_string()),
-        ("Best Matter rate", format!("{}/min", s.best_rate)),
+        ("Best Matter rate", rate_text(s.best_rate, s.best_rate_day, streak::today())),
         ("Best steps in a day", s.best_steps_day.to_string()),
         ("Best steps in a week", s.best_steps_week.to_string()),
     ]
+}
+
+/// "55/min" plus how long ago it was set ("today", "3 days ago"); no suffix when the day is unknown.
+fn rate_text(rate: u64, day: u64, today: u64) -> String {
+    if rate == 0 || day == 0 || day > today { return format!("{rate}/min"); }
+    match today - day { 0 => format!("{rate}/min · today"), 1 => format!("{rate}/min · 1 day ago"), n => format!("{rate}/min · {n} days ago") }
 }
 
 /// The pill (top-right of `anchor`, `right` edge) and, when `open`, the card under it. Clicking the pill flips `open`.
@@ -81,6 +87,16 @@ mod tests {
     fn wide_only_when_stacked_card_does_not_fit() {
         assert!(!wide_layout(12, 11, 600.0));
         assert!(wide_layout(12, 11, 300.0));
+    }
+
+    #[test]
+    fn rate_text_shows_age() {
+        assert_eq!(rate_text(0, 0, 100), "0/min");
+        assert_eq!(rate_text(55, 0, 100), "55/min");
+        assert_eq!(rate_text(55, 100, 100), "55/min · today");
+        assert_eq!(rate_text(55, 99, 100), "55/min · 1 day ago");
+        assert_eq!(rate_text(55, 90, 100), "55/min · 10 days ago");
+        assert_eq!(rate_text(55, 101, 100), "55/min");
     }
 
     #[test]
