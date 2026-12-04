@@ -167,4 +167,4 @@
 - [x] 166. Audit tests: add a layout test that captions never overlap each other at 5 sizes.
 - [x] 167. Audit: confirm save.rs handles unparsable save (move aside) with a test.
 - [x] 168. Cleanup audit (files <500 lines, no runtime unwrap, no warnings).
-- [ ] 169. Review GAME.md vs. implemented features; update the doc.
+- [x] 169. Review GAME.md vs. implemented features; update the doc.

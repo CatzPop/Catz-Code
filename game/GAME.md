@@ -30,3 +30,10 @@ comms, roster) and layer progress on top: a Matter counter in the title, upgrade
 ## Persistence
 `~/.claude/dashboard/native/game/save.json` (tmp + rename, unparsable file moved aside). Never panics.
 Only deltas seen while the game is on screen count (no offline gain), keeps it honest and simple.
+
+## Implemented since the first draft (reviewed S179)
+- Upgrades per system: Beacon, Observatory, Shipyard, Relay; global: Decompressor, Telescope. Panel shows exact effect and cost gap.
+- Progress layers: Wonders (gallery + halo), many achievement tiers (toast), daily/weekly step goals, daily streak,
+  lifetime-Matter tiers (mass rings, nebula, shooting stars), meteor sector events, milestone toasts.
+- HUD: Matter counter with +N/min rate, stats card, hole tooltip (5h/week, reset, Matter/hour), eclipse corona at week >= 90%.
+- Chat visuals: context-pressure ring (>= 80%), done sparks, ship trails, roster dot for recent finish, colour-coded comms with "xN" collapse.

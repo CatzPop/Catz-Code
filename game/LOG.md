@@ -177,3 +177,4 @@ S175 2026-12-04 165 Shots at 800x500, 1000x600(not viewed), 2200x1200 reviewed: 
 S176 2026-12-04 166 Added layout test captions_never_overlap_at_five_sizes (n=1..9, 5 sizes, 150px-wide captions, passes); check, 112 tests, 1600x900 shot ok.
 S177 2026-12-04 167 save.rs already moved unparsable text aside (tested); found non-UTF8 file was not moved aside, fixed + test non_utf8_file_is_moved_aside; check, 113 tests, 1600x900 shot ok.
 S178 2026-12-04 168 Cleanup audit: largest file 446 lines, no runtime unwrap/expect (only in tests), no warnings; check + 113 tests green; no code change.
+S179 2026-12-04 169 GAME.md updated with an 'implemented' section (docs only, no code change; check/test not rerun).
