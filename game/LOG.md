@@ -156,3 +156,4 @@ S154 2026-12-04 145 shots at 800x500/1000x600/2200x1200 reviewed: no breakage; a
 S155 2026-12-04 146 1T Matter achievement + test (added tasks 147-151); check, 110 tests, 1600x900 shot ok.
 S156 2026-12-04 147 Big spender V (1B spent) achievement + test; check, 110 tests, 1600x900 shot ok.
 S157 2026-12-04 148 Combo of 40 achievement + test row; check, 110 tests, 1600x900 shot ok.
+S158 2026-12-04 149 10000 chats finished achievement + test row; check, 110 tests, 1600x900 shot ok.
