@@ -79,8 +79,15 @@ impl GameView {
                 }
                 FxKind::Gain { n } => {
                     let ta = (age / 0.25).min(1.0) * (1.0 - ((age - 1.4) / 0.8).clamp(0.0, 1.0));
-                    let at = lay.hole + Vec2::new(0.0, -lay.rh * 1.6 - age * 22.0 * sc);
+                    let mut at = lay.hole + Vec2::new(0.0, -lay.rh * 1.6 - age * 22.0 * sc);
                     let s = format!("+{n}");
+                    // Slide sideways off any system caption it would cover.
+                    let hw = text_w(p, &s, bold(15.0)) / 2.0 + 2.0;
+                    for _ in 0..3 {
+                        let r = Rect::from_min_max(Pos2::new(at.x - hw, at.y - 18.0), Pos2::new(at.x + hw, at.y));
+                        let Some(cap) = self.captions.iter().find(|c| c.intersects(r)) else { break };
+                        at.x = if at.x < cap.center().x { cap.left() - hw - 4.0 } else { cap.right() + hw + 4.0 };
+                    }
                     text(p, at + Vec2::new(1.0, 1.0), Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::BLACK, 0.8 * ta));
                     text(p, at, Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::from_rgb(255, 190, 90), ta));
                 }

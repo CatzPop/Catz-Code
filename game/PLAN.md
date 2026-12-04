@@ -114,5 +114,5 @@
 - [x] 113. Achievement "2000 steps done" (steps_done).
 - [x] 114. Achievement "500 chats finished".
 - [x] 115. Achievement "100 wonders-free" placeholder removed; instead: Stats card shows Wonders needed for next achievement.
-- [ ] 116. Float "+N" text nudges clear of the system caption.
+- [x] 116. Float "+N" text nudges clear of the system caption.
 - [ ] 117. Shots at 800x500/1000x600/2200x1200, fix overlaps.
