@@ -256,3 +256,9 @@
 - [x] 255. Hole tooltip: show peak Matter/hour today vs now.
 - [x] 256. Stats card: tooltip on each row explaining it in one line.
 - [x] 257. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 258. Stats card: "Matter per day" row (lifetime / days played) with tooltip, tested.
+- [ ] 259. Stats card: "Upgrades bought" row (count across systems), tested.
+- [ ] 260. Hole tooltip: show time until the 5h limit resets in the same line as the percent (check current text first).
+- [ ] 261. Roster: small "needs you" count badge in the roster header when more than one chat waits.
+- [ ] 262. Toast when best Matter rate is beaten (once per session at most).
+- [ ] 263. Shots at 800x500/1000x600/2200x1200, review overlaps.

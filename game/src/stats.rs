@@ -20,8 +20,12 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Chats finished today", achievements::chats_today(s, streak::today()).to_string()),
         ("Steps done today", achievements::steps_today(s, streak::today()).to_string()),
         ("Next Matter milestone", milestones::next(s.lifetime).map(milestones::label).unwrap_or_else(|| "all reached".to_string())),
+        ("Matter per day", look::fmt_tokens(per_day(s.lifetime, s.days_played))),
     ]
 }
+
+/// Average Matter earned per played day (0 when no day was played yet).
+pub fn per_day(lifetime: u64, days: u32) -> u64 { if days == 0 { 0 } else { lifetime / days as u64 } }
 
 /// One-line explanation of a stats row (hover text); empty for an unknown label.
 pub fn row_tip(label: &str) -> &'static str {
@@ -42,6 +46,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Chats finished today" => "Chats finished since midnight.",
         "Steps done today" => "Board steps finished since midnight.",
         "Next Matter milestone" => "The next lifetime Matter total that earns a toast.",
+        "Matter per day" => "Lifetime Matter divided by days played.",
         _ => "",
     }
 }
@@ -193,7 +198,8 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 16);
+        assert_eq!(r.len(), 17);
+        assert_eq!((per_day(900, 3), per_day(5, 0)), (300, 0));
         assert_eq!(r[15].1, milestones::label(100));
         assert_eq!(r[10].1, "0/min");
         let b = rows(&save::Save { best_steps_day: 7, best_steps_week: 15, ..Default::default() });
