@@ -121,3 +121,4 @@ S120 2026-12-04 cleanup: no warnings, all files <500 lines, no dead code found; 
 S121 2026-12-04 500 chats achievement: list entry 32 + test; 123 tests + check green, 1600x900 shot ok (achievement list not re-shot).
 S122 2026-12-04 stats wonders to go: unearned "10 wonders" row shows "N to go" + test; 124 tests + check green, 1600x900 shot ok (stats card closed in shot, not viewed).
 S123 2026-12-04 float nudge: +N gain float slides sideways off system captions (up to 3 tries); 124 tests + check green, 1600x900 shot ok (collision case at 1000x600 not re-shot).
+S124 2026-12-04 shots at 800/1000/2200: viewed 800x500 and 2200x1200, minor transient overlaps (+8 float vs caption, WEEK pill vs step label) left; no code change, no checks rerun.
