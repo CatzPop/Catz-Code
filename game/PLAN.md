@@ -310,7 +310,7 @@
 - [x] 308. Roster: needs-you cards sort by longest wait first.
 - [x] 309. Achievement "Patient": clear 5 needs-you chats in one session.
 - [x] 310. Shots at 800x500/1000x600/2200x1200, review overlaps (clean, nothing to fix).
-- [ ] 311. Stats card: show best answers-in-one-run (saved max of answered_run).
+- [x] 311. Stats card: show best answers-in-one-run (saved max of answered_run).
 - [ ] 312. Comms feed: header shows the count of stale (10m+) needs-you lines.
 - [ ] 313. Roster: stale needs-you cards get a slow pulse on their border.
 - [ ] 314. Achievement "Clean sweep": zero needs-you chats after at least 3 were waiting.
