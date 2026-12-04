@@ -75,9 +75,12 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
         }).collect()
     };
     // The daily-goal bar sits under the buttons (see draw): no constellation (70*sc wide, 118*sc tall, above its star) may cover it.
+    let btn_area = buttons.iter().fold(Rect::NOTHING, |a, r| a.union(*r));
     let goal = Rect::from_min_size(tl + Vec2::new(0.0, 104.0), Vec2::new(200.0, 29.0));
+    // Nor may a star with its name (70*sc to each side, 76*sc below) sit on the buttons.
     let clear = |ps: &[Pos2]| ps.iter().all(|p| !comms.expand2(Vec2::new(110.0 * sc, 70.0 * sc)).contains(*p)
-        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 118.0 * sc), Pos2::new(p.x + 70.0 * sc, p.y + 10.0 * sc)).intersects(goal));
+        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 118.0 * sc), Pos2::new(p.x + 70.0 * sc, p.y + 10.0 * sc)).intersects(goal)
+        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 14.0 * sc), Pos2::new(p.x + 70.0 * sc, p.y + 76.0 * sc)).intersects(btn_area));
     // Start at the top-left; turn the ring a little at a time until nothing lands under the comms box.
     let start0 = -150f32.to_radians();
     // Offsets 0, +5°, -5°, +10°, -10°, ...
