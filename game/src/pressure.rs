@@ -59,6 +59,17 @@ pub fn note_tip(busy: &[&str], max: usize, near_full: Option<String>) -> Option<
     if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
 }
 
+/// Tooltip for the "all quiet" note: when the most recent chat activity was ("Last activity 12m ago"); None without a timestamp.
+pub fn quiet_tip(latest_ts: f64, now: f64) -> Option<String> {
+    if !latest_ts.is_finite() || latest_ts <= 0.0 { return None; }
+    let s = ((now - latest_ts) / 1000.0).max(0.0);
+    let when = if s < 45.0 { "just now".to_string() }
+        else if s < 3600.0 { format!("{}m ago", (s / 60.0).round() as i64) }
+        else if s < 86400.0 { format!("{}h ago", (s / 3600.0).round() as i64) }
+        else { format!("{}d ago", (s / 86400.0).round() as i64) };
+    Some(format!("Last activity {when}"))
+}
+
 /// "1 needs you" / "3 need you"; None when nobody waits.
 pub fn needs_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) }
@@ -226,6 +237,16 @@ mod tests {
         assert_eq!(near_full_list(&cs, 8).as_deref(), Some("b  97%\ne  90%\na  85%"));
         assert_eq!(near_full_list(&cs, 2).as_deref(), Some("b  97%\ne  90%\n+1 more"));
         assert_eq!(near_full_list(&cs[2..4], 8), None);
+    }
+
+    #[test]
+    fn quiet_tip_says_when() {
+        assert_eq!(quiet_tip(0.0, 1e6), None);
+        assert_eq!(quiet_tip(f64::NAN, 1e6), None);
+        assert_eq!(quiet_tip(1e6, 1e6 + 10_000.0).as_deref(), Some("Last activity just now"));
+        assert_eq!(quiet_tip(1e6, 1e6 + 12.0 * 60_000.0).as_deref(), Some("Last activity 12m ago"));
+        assert_eq!(quiet_tip(1e6, 1e6 + 3.0 * 3_600_000.0).as_deref(), Some("Last activity 3h ago"));
+        assert_eq!(quiet_tip(1e6, 1e6 + 2.0 * 86_400_000.0).as_deref(), Some("Last activity 2d ago"));
     }
 
     #[test]

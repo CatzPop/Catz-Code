@@ -358,7 +358,10 @@ impl GameView {
         if let Some(r) = ctx_rect {
             let items: Vec<(&str, bool, Option<f64>)> = chats.iter().map(|c| (c.s.name.as_str(), c.s.live, c.s.context_pct)).collect();
             let busy: Vec<&str> = chats.iter().filter(|c| c.s.level == Level::Busy).map(|c| c.s.name.as_str()).collect();
-            if let Some(tip) = pressure::note_tip(&busy, 8, pressure::near_full_list(&items, 8)) {
+            let quiet = busy.is_empty() && !chats.iter().any(|c| c.s.level == Level::You);
+            let latest = chats.iter().map(|c| c.s.last_ts).filter(|t| t.is_finite()).fold(0.0, f64::max);
+            let tip = pressure::note_tip(&busy, 8, pressure::near_full_list(&items, 8)).or_else(|| if quiet { pressure::quiet_tip(latest, look::now_ms()) } else { None });
+            if let Some(tip) = tip {
                 ui.interact(r.expand(3.0), ui.scope_id().with("game_ctx_note"), egui::Sense::hover()).on_hover_text(tip);
             }
         }
