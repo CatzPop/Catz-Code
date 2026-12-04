@@ -66,6 +66,11 @@ pub fn badge_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 | 1 => None, n if n > 9 => Some("9+".to_string()), n => Some(n.to_string()) }
 }
 
+/// Tooltip for the roster badge: how many chats need you (the badge itself caps at "9+").
+pub fn badge_tip(needs_you: usize) -> String {
+    if needs_you == 1 { "1 chat needs you".to_string() } else { format!("{needs_you} chats need you") }
+}
+
 /// Tooltip for the "need you" note: one chat name per line, at most `max`, then "+N more".
 pub fn waiting_list(names: &[&str], max: usize) -> String {
     let mut s = String::from("Waiting on you:");
@@ -112,6 +117,12 @@ mod tests {
         assert_eq!(needs_text_aged(1, 720_000.0).as_deref(), Some("1 needs you, oldest 12m"));
         assert_eq!(needs_text_aged(1, 7_300_000.0).as_deref(), Some("1 needs you, oldest 2h"));
         assert_eq!(needs_text_aged(1, f64::NAN).as_deref(), Some("1 needs you"));
+    }
+
+    #[test]
+    fn badge_tip_counts() {
+        assert_eq!(badge_tip(1), "1 chat needs you");
+        assert_eq!(badge_tip(12), "12 chats need you");
     }
 
     #[test]

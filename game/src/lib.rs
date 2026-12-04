@@ -355,6 +355,11 @@ impl GameView {
             let nresp = nresp.on_hover_text(pressure::waiting_list_stale(&waiting, 8, stale));
             if nresp.clicked() { if let Some(c) = chats.iter().find(|c| c.s.level == Level::You) { act = Some(GameAction::Chat(c.s.id.clone())); } }
         }
+        let needs_n = chats.iter().filter(|c| c.s.level == Level::You).count();
+        if pressure::badge_text(needs_n).is_some() && lay.roster_rows > 0 {
+            let c = Pos2::new(lay.roster.right() - 10.0, lay.roster.top() - 12.0);
+            ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), ui.scope_id().with("game_badge"), egui::Sense::hover()).on_hover_text(pressure::badge_tip(needs_n));
+        }
         if let (Some(i), Some(l)) = (open, &play) {
             if on_panel.is_some_and(|h| h != panel::PanelHit::Inside) { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if scene.clicked() {

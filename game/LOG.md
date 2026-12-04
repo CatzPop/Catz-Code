@@ -582,3 +582,4 @@ S580 2026-12-04 cleanup: audited — no warnings under check --all-targets, no d
 S581 2026-12-04 544: star tooltip adds cheapest-next-upgrade line (upgrades::next_line, tested); 281 tests pass, shot ok; tooltip is hover-only, not seen; round 63 tasks added.
 S582 2026-12-04 545: hole tooltip adds 'Can buy: <global upgrade>' line (upgrades::global_line, tested); 282 tests pass, shot ok; tooltip is hover-only, not seen.
 S583 2026-12-04 546: wonder pill tooltip adds 'Board: N steps' (wonders::steps_line, tested); 283 tests pass, shot ok; tooltip is hover-only, not seen.
+S584 2026-12-04 547: roster badge hover tooltip '<N> chats need you' (pressure::badge_tip, tested); 284 tests pass, shot ok; tooltip is hover-only, not seen.
