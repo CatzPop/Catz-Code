@@ -170,6 +170,8 @@ pub struct GameView {
     ach_toast: Option<(&'static str, f32)>,
     /// Wonder toast: the project's short name and the scene second it appeared.
     wonder_toast: Option<(String, f32)>,
+    /// Day-streak toast: the new streak and the scene second it appeared.
+    streak_toast: Option<(u32, f32)>,
     /// Daily-goal bar: whether the goal was already met on the last frame (None = not seen yet) and the scene second it was reached.
     goal_met: Option<bool>,
     goal_flash: f32,
@@ -185,7 +187,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), name_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, wonder_toast: None, goal_met: None, goal_flash: f32::NEG_INFINITY, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), name_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, wonder_toast: None, streak_toast: None, goal_met: None, goal_flash: f32::NEG_INFINITY, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
 
     /// Matter earned over all runs: the score.
     pub fn lifetime(&self) -> u64 { self.save.lifetime }
@@ -349,6 +351,10 @@ impl GameView {
                 p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 215, 90), 0.8 * a)), egui::StrokeKind::Inside);
                 text(&p, r.center(), Align2::CENTER_CENTER, &format!("Wonder lit: {name}"), semibold(11.5), alpha(Color32::from_rgb(255, 225, 130), a));
             }
+        }
+        if let (Some((n, t0)), None, None, None) = (self.streak_toast, self.toast, self.ach_toast, &self.wonder_toast) {
+            let a = milestones::alpha(t - t0);
+            if a <= 0.0 && t - t0 > 0.3 { self.streak_toast = None; } else { streak::draw_toast(&p, tl + Vec2::new(2.0, 48.0), a, n); }
         }
         let wn_all = self.save.wonders.len();
         for (i, (r, path)) in wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders).into_iter().enumerate() {

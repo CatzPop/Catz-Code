@@ -89,7 +89,9 @@ impl GameView {
         if gain > 0 {
             let before = self.save.lifetime;
             if self.save.last_day != today || self.save.days_played == 0 { self.save.days_played = self.save.days_played.saturating_add(1); }
+            let streak_before = self.save.streak;
             (self.save.last_day, self.save.streak) = streak::earned(self.save.last_day, self.save.streak, today);
+            if self.loaded { if let Some(n) = streak::grew(streak_before, self.save.streak) { self.streak_toast = Some((n, t)); } }
             self.save.best_streak = self.save.best_streak.max(self.save.streak);
             self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
             if self.save.matter >= achievements::RICH_AT { self.save.rich = true; }

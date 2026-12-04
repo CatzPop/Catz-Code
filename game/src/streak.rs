@@ -13,9 +13,35 @@ pub fn earned(last_day: u64, streak: u32, today: u64) -> (u64, u32) {
 /// The streak to show: still alive today or yesterday, otherwise 0 (it ended).
 pub fn shown(last_day: u64, streak: u32, today: u64) -> u32 { if streak > 0 && today <= last_day.saturating_add(1) { streak } else { 0 } }
 
+/// The streak length to announce when it went from `before` to `after` (a real growth to 2 or more), else None.
+pub fn grew(before: u32, after: u32) -> Option<u32> { if before > 0 && after > before { Some(after) } else { None } }
+
+/// Toast text for a streak of `n` days.
+pub fn label(n: u32) -> String { format!("Day streak: {n} days") }
+
+/// Draws the streak toast pill at `at` (top-left) with fade `a` (0..1).
+pub fn draw_toast(p: &egui::Painter, at: egui::Pos2, a: f32, n: u32) {
+    use crate::look::{alpha, semibold};
+    use crate::paint::text;
+    use egui::{Align2, Color32, Rect, Stroke, Vec2};
+    let r = Rect::from_min_size(at, Vec2::new(250.0, 24.0));
+    p.rect_filled(r, 12.0, alpha(Color32::from_rgb(40, 16, 12), 0.85 * a));
+    p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 130, 90), 0.8 * a)), egui::StrokeKind::Inside);
+    text(p, r.center(), Align2::CENTER_CENTER, &label(n), semibold(11.5), alpha(Color32::from_rgb(255, 170, 130), a));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grew_only_on_real_growth() {
+        assert_eq!(grew(1, 2), Some(2));
+        assert_eq!(grew(0, 1), None);
+        assert_eq!(grew(3, 3), None);
+        assert_eq!(grew(5, 1), None);
+        assert!(label(4).contains('4'));
+    }
 
     #[test]
     fn grows_by_day_and_resets_on_gap() {
