@@ -498,3 +498,4 @@ S496 2026-12-04 463: test step_tags_clear_of_system_captions (10 projects, 1000x
 S497 2026-12-04 464: title placement, flush_tags and PendingTag moved to src/tags.rs (scene.rs 276 lines); no behaviour change; 258 tests pass, 1600x900 shot unchanged; hover/clicks not checked; tasks 465-466 open.
 S498 2026-12-04 465: shots at 1280x720 (clean) and 900x600 (Space shooter constellation node sits under BURN BRIGHT/STATS pills, cosmetic, left); no code change; 258 tests pass; hover/clicks not checked; task 466 open.
 S499 2026-12-04 466: goal bars already registered as a caption (lib.rs); 1000x700 shot shows no overlap, no code change; 258 tests pass; hover/clicks not checked; no open tasks left.
+S500 2026-12-04 cleanup: removed duplicate SINGULARITY title draw in lib.rs (hud_title.rs already draws it); no dead code/warnings/unwrap found elsewhere, all files <500 lines; 258 tests pass, 1600x900 shot fine; hover/clicks not checked; no open tasks.

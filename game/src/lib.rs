@@ -277,8 +277,6 @@ impl GameView {
 
         // HUD: title, back button, comms log, roster.
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
-        text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
-        text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
         let needs_rect = self.draw_roster_note(&p, &lay, &chats, t);
         self.draw_title_hud(ui, &p, &lay, rect, snap, (systems.len(), chats.len()), five, t);
         // Esc closes the stats card first, else the upgrade panel.
