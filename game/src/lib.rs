@@ -87,6 +87,13 @@ struct System<'a> { name: String, path: String, color: Color32, board: Option<&'
 /// Order chats by how much they need you: needs you, stopped, working, finished, then the rest; newest first within each.
 fn rank(s: &ChatInfo) -> u8 { match (s.live, s.level) { (_, Level::You) => 0, (_, Level::Failed) => 1, (true, Level::Busy) => 2, (_, Level::Ready) => 3, _ => 4 } }
 
+/// Roster order: by `rank`, then newest activity first; needs-you chats the other way round (longest wait first).
+fn roster_order(a: &ChatInfo, b: &ChatInfo) -> std::cmp::Ordering {
+    let (ta, tb) = (a.last_ts.max(a.started_at), b.last_ts.max(b.started_at));
+    let by_time = if a.level == Level::You && b.level == Level::You { ta.partial_cmp(&tb) } else { tb.partial_cmp(&ta) };
+    rank(a).cmp(&rank(b)).then(by_time.unwrap_or(std::cmp::Ordering::Equal))
+}
+
 /// What the last snapshot looked like, to see what changed.
 struct Seen { level: HashMap<String, (Level, bool)>, tokens: HashMap<String, u64>, done: HashMap<String, HashSet<u32>> }
 
@@ -219,7 +226,7 @@ impl GameView {
         if ui.is_rect_visible(rect) && !ui.input(|i| i.viewport().minimized == Some(true)) { ui.ctx().request_repaint_after(Duration::from_millis(16)); }
         // Chats worth showing: open ones and finished ones still listed (closed sessions stay out), most urgent first.
         let mut shown: Vec<&ChatInfo> = snap.chats.iter().filter(|s| s.live || s.level != Level::Done).collect();
-        shown.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.last_ts.max(b.started_at).partial_cmp(&a.last_ts.max(a.started_at)).unwrap_or(std::cmp::Ordering::Equal)));
+        shown.sort_by(|a, b| roster_order(a, b));
         shown.truncate(MAX_CHATS);
         let chats: Vec<Chat> = shown.iter().map(|s| Chat { s, sys: None }).collect();
         let (systems, chats) = scene::systems(snap, chats);

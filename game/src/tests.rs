@@ -279,3 +279,14 @@ fn roster_rank_orders_by_urgency() {
     let idle = rank(&mk(Level::Busy, false));
     assert!(you < failed && failed < busy && busy < ready && ready < idle);
 }
+
+/// Needs-you chats list longest wait (oldest activity) first; other groups stay newest first.
+#[test]
+fn roster_needs_you_longest_wait_first() {
+    let mk = |name: &str, level: Level, ts: f64| ChatInfo { name: name.into(), level, live: true, last_ts: ts, ..Default::default() };
+    let all = [mk("new_you", Level::You, 9000.0), mk("old_you", Level::You, 1000.0), mk("old_busy", Level::Busy, 2000.0), mk("new_busy", Level::Busy, 8000.0), mk("mid_you", Level::You, 5000.0)];
+    let mut v: Vec<&ChatInfo> = all.iter().collect();
+    v.sort_by(|a, b| roster_order(a, b));
+    let names: Vec<&str> = v.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["old_you", "mid_you", "new_you", "new_busy", "old_busy"]);
+}
