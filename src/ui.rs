@@ -51,7 +51,7 @@ fn kind_label(k: &str) -> &str { match k { "dashboard" => "💬 chat", "backgrou
 pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { YOU } else { OK } }
 
 #[derive(Clone, PartialEq)]
-pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** Game mode's tech cards. */ Tech, /** Game mode's events. */ Events }
+pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** Game mode's tech cards. */ Tech, /** Game mode's events. */ Events, /** Game mode's outposts, planets and buildings. */ Planets }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
@@ -283,7 +283,7 @@ impl Ui {
             // (the same views as the classic UI). Esc / ✕ closes it. Toasts and dialogs still show over it.
             self.shortcuts(ui, &snap);
             self.focus_search = false; // no search box here
-            if matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Tech | Sel::Events) {
+            if matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Tech | Sel::Events | Sel::Planets) {
                 let full = ui.ctx().content_rect();
                 let board = matches!(self.sel, Sel::Board(_));
                 let w = (full.width() * if board { 0.55 } else { 0.47 }).clamp(400.0, if board { 900.0 } else { 760.0 }).min(full.width() - 320.0);
@@ -304,6 +304,7 @@ impl Ui {
                 }
                 Some(crate::game::GameAction::Tech) => self.select(if self.sel == Sel::Tech { Sel::None } else { Sel::Tech }),
                 Some(crate::game::GameAction::Events) => self.select(if self.sel == Sel::Events { Sel::None } else { Sel::Events }),
+                Some(crate::game::GameAction::Planets) => self.select(Sel::Planets),
                 Some(crate::game::GameAction::New) => { let p = self.default_project(&snap); self.select(Sel::New(p)); }
                 None => {}
             }
@@ -351,7 +352,7 @@ impl Ui {
                 Sel::New(p) => self.new_chat(ui, &snap, &p),
                 Sel::Board(p) => self.board_view(ui, &snap, &p),
                 Sel::Usage => self.usage_view(ui, &snap),
-                Sel::None | Sel::Tech | Sel::Events => self.overview(ui, &snap),
+                Sel::None | Sel::Tech | Sel::Events | Sel::Planets => self.overview(ui, &snap),
             });
         self.toasts(ui);
         self.add_project_window(ui);
@@ -370,6 +371,7 @@ impl Ui {
             Sel::New(_) => "New chat".to_string(),
             Sel::Tech => "Tech".to_string(),
             Sel::Events => "Events".to_string(),
+            Sel::Planets => "Planets".to_string(),
             Sel::Board(p) => snap.projects.iter().find(|x| &x.path == p).map_or("Dev board".to_string(), |x| format!("Dev board · {}", x.name)),
             _ => String::new(),
         };
@@ -387,6 +389,7 @@ impl Ui {
             Sel::Board(p) => self.board_view(ui, snap, &p),
             Sel::Tech => self.game.tech_panel(ui),
             Sel::Events => self.game.events_panel(ui),
+            Sel::Planets => self.game.planets_panel(ui),
             _ => {}
         }
     }

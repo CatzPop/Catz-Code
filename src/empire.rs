@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod events;
+pub mod expand;
 
 pub const ENERGY: usize = 0;
 pub const MINERALS: usize = 1;
@@ -133,10 +134,14 @@ pub struct Empire {
     pub flags: Vec<String>,
     pub stages: u32,
     pub last_survey: f64,
+    /// Expansion: map seed (unclaimed stars), outposts (star ids), buildings (project path, planet, building).
+    pub seed: u64,
+    pub outposts: Vec<usize>,
+    pub builds: Vec<(String, usize, usize)>,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0 } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![] } }
 }
 
 impl Empire {
@@ -145,13 +150,13 @@ impl Empire {
         if self.last_tick <= 0.0 || now < self.last_tick { self.last_tick = now; return true; } // first run, or the clock went back
         let gap = now - self.last_tick;
         let dt = gap.min(OFFLINE_CAP);
-        for res in 0..6 { self.stock[res] += BASE_RATE[res] * self.mult(res) * dt / HOUR; }
+        self.pay_passive(dt);
         self.last_tick = now;
         self.recent.retain(|&(ts, _, _)| now - ts < HOUR);
         if gap >= AWAY_MS {
             let h = dt / HOUR;
             let what = if gap > OFFLINE_CAP { format!("{h:.0} h away (capped)") } else if h >= 1.0 { format!("{h:.1} h away") } else { format!("{:.0} min away", dt / 60_000.0) };
-            self.note(now, ENERGY, BASE_RATE[ENERGY] * self.mult(ENERGY) * h, what);
+            self.note(now, ENERGY, self.rate()[ENERGY] * h, what);
             return true;
         }
         false
@@ -275,8 +280,7 @@ impl Empire {
 
     /// Income per hour: passive rate plus event income of the last hour.
     pub fn per_hour(&self, now: f64) -> [f64; 6] {
-        let mut r = BASE_RATE;
-        for (res, x) in r.iter_mut().enumerate() { *x *= self.mult(res); }
+        let mut r = self.rate();
         for &(ts, res, a) in &self.recent { if now - ts < HOUR && res < 6 { r[res] += a; } }
         r
     }
@@ -334,6 +338,8 @@ impl Empire {
         e.last_survey = now - HOUR;
         e.open_event("beacon", now - 5.0 * HOUR);
         e.open_event("anomaly", now - 30.0 * 60_000.0);
+        e.seed = 0x5eed_0001;
+        e.outposts = vec![1];
         e
     }
 }

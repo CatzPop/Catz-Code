@@ -5,6 +5,7 @@
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 use crate::backend::{Level, SessionView, Snapshot};
 use crate::empire::{self, Empire, Event, Payout};
+use crate::empire::expand::{self as ex, WILDS};
 use crate::board::{Board, Status};
 use crate::look::*;
 use crate::ui::{project_index, PROJECT_COLORS, BAD, BUSY, DIM, OK, TEXT, YOU};
@@ -64,7 +65,12 @@ pub struct Layout {
     pub roster_rows: usize,
     pub roster_cols: usize,
     pub card_w: f32,
+    /// HUD buttons under the title: Classic view, + New chat, Tech, Events, Planets (wrapping to a second row before the comms box).
+    pub buttons: Vec<Rect>,
 }
+
+/// HUD button widths, in order.
+const BTN_W: [f32; 5] = [120.0, 120.0, 86.0, 96.0, 96.0];
 
 /// Roster columns and card width for `w` pixels.
 fn roster_grid(w: f32) -> (usize, f32) {
@@ -102,7 +108,52 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     // Offsets 0, +5°, -5°, +10°, -10°, ...
     let systems = (0..72).map(|k| place(start0 + (5.0 * ((k + 1) / 2) as f32).to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 }))
         .find(|ps| clear(ps)).unwrap_or_else(|| place(start0));
-    Layout { hole, rh, sc, systems, comms, bar, roster, roster_rows: rows, roster_cols: cols, card_w }
+    let tl = rect.left_top() + Vec2::new(20.0, 16.0 + BAR_H);
+    let (mut x, mut y) = (tl.x, tl.y + 48.0);
+    let buttons = BTN_W.iter().map(|&bw| {
+        if x > tl.x && x + bw > comms.left() - 8.0 { x = tl.x; y += 38.0; }
+        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, 32.0));
+        x += bw + 8.0;
+        r
+    }).collect();
+    Layout { hole, rh, sc, systems, comms, bar, roster, roster_rows: rows, roster_cols: cols, card_w, buttons }
+}
+
+/// Room a project system takes (constellation and step title above, orbits, name and label below).
+fn system_box(c: Pos2, sc: f32) -> Rect {
+    let half = (125.0 * sc).max(100.0);
+    Rect::from_min_max(Pos2::new(c.x - half, c.y - 100.0 * sc - 30.0), Pos2::new(c.x + half, c.y + 40.0 * sc + 46.0))
+}
+
+/// Room an unclaimed star takes (the dot and its name under it).
+fn wild_box(q: Pos2) -> Rect { Rect::from_min_max(Pos2::new(q.x - 52.0, q.y - 12.0), Pos2::new(q.x + 52.0, q.y + 26.0)) }
+
+/// Where the unclaimed stars go (by star id; None = no room at this size). Seeded, so they stay put for a window size and
+/// project count; they keep clear of the systems, the hole and its labels, the HUD, the comms box, the roster and each other.
+pub fn wild_spots(lay: &Layout, rect: Rect, seed: u64) -> Vec<Option<Pos2>> {
+    let hud = lay.buttons.iter().fold(Rect::from_min_size(rect.left_top() + Vec2::new(0.0, BAR_H), Vec2::new(380.0, TITLE_H)), |a, b| a.union(*b)).expand(10.0);
+    let bottom = if lay.roster_rows > 0 { lay.roster.top() - 34.0 } else { rect.bottom() - 40.0 };
+    let area = Rect::from_min_max(Pos2::new(rect.left() + 60.0, rect.top() + BAR_H + 24.0), Pos2::new(rect.right() - 60.0, bottom));
+    let boxes: Vec<Rect> = lay.systems.iter().map(|&c| system_box(c, lay.sc)).collect();
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut r = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 40) as f32 / (1u64 << 24) as f32 };
+    let mut out: Vec<Option<Pos2>> = vec![];
+    for _ in 0..WILDS {
+        let mut got = None;
+        if area.width() > 0.0 && area.height() > 0.0 {
+            for _ in 0..300 {
+                let q = Pos2::new(area.left() + r() * area.width(), area.top() + r() * area.height());
+                let b = wild_box(q);
+                let (dx, dy) = ((q.x - lay.hole.x) / (lay.rh * 4.9 + 70.0), (q.y - lay.hole.y) / (lay.rh * 1.9 + 14.0));
+                if dx * dx + dy * dy <= 1.0 || b.intersects(hud) || b.intersects(lay.comms.expand(12.0)) || boxes.iter().any(|s| s.intersects(b)) { continue; }
+                if out.iter().flatten().any(|o| o.distance(q) < 110.0) { continue; }
+                got = Some(q);
+                break;
+            }
+        }
+        out.push(got);
+    }
+    out
 }
 
 /// A chat drawn in the scene.
@@ -142,10 +193,12 @@ pub enum GameAction {
     Tech,
     /// "Events": open events in the side panel.
     Events,
+    /// "Planets" or an unclaimed star: outposts, planets and buildings in the side panel.
+    Planets,
 }
 
 /// What the pointer is over in the scene.
-enum Hit { Chat(usize), Star(usize), Res(usize) }
+enum Hit { Chat(usize), Star(usize), Res(usize), Wild(usize) }
 
 pub struct GameView {
     /// Each planet's place on its orbit (radians), by session id: advances while it works, stays put when other chats come and go.
@@ -168,16 +221,21 @@ pub struct GameView {
     saved_at: f64,
     /// When each chat started needing you (wall ms), for Influence.
     you_since: HashMap<String, f64>,
+    /// Last frame's project stars (name, path, colour) and unclaimed star spots, for the Planets tab.
+    shown: Vec<(String, String, Color32)>,
+    wild_at: Vec<Option<Pos2>>,
+    /// `--demo empire`: put a few buildings on the first stars once they are known.
+    demo_fill: bool,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, saved_at: 0.0, you_since: HashMap::new() } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, saved_at: 0.0, you_since: HashMap::new(), shown: vec![], wild_at: vec![], demo_fill: false } }
 
     /// `--demo empire`: a sample empire that is never saved.
     pub fn demo_empire(&mut self) {
-        if self.persist || self.empire.is_none() { self.empire = Some(Empire::demo(now_ms())); self.persist = false; }
+        if self.persist || self.empire.is_none() { self.empire = Some(Empire::demo(now_ms())); self.persist = false; self.demo_fill = true; }
     }
 
     /// Loads the empire on first use, pays passive income, and saves (off the UI thread) a few seconds after an event changed it.
@@ -185,6 +243,7 @@ impl GameView {
         let persist = self.persist;
         let e = self.empire.get_or_insert_with(|| if persist { Empire::load(&Empire::path()) } else { Empire::default() });
         if (e.tick(now) && e.log.last().is_some_and(|l| l.ts == now)) || now - self.saved_at > 300_000.0 { self.dirty_at.get_or_insert(now); }
+        if e.seed == 0 { e.seed_at(now); self.dirty_at.get_or_insert(now); }
         if e.tech_step(now) | e.event_step(now) { self.dirty_at.get_or_insert(now); }
         let Some(at) = self.dirty_at else { return };
         if now - at < 3000.0 || !persist || crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { if !persist { self.dirty_at = None; } return; }
@@ -283,6 +342,84 @@ impl GameView {
         if let Some((id, i)) = answer { if e.resolve(&id, i, now) { self.dirty_at.get_or_insert(now); } }
     }
 
+    /// The Planets tab (game side panel): outposts on unclaimed stars (Influence), then each project star's planets with building slots.
+    pub fn planets_panel(&mut self, ui: &mut egui::Ui) {
+        let now = now_ms();
+        let shown = self.shown.clone();
+        let on_map: Vec<bool> = (0..WILDS).map(|k| self.wild_at.get(k).is_some_and(|w| w.is_some())).collect();
+        let Some(e) = self.empire.as_mut() else { return };
+        let seed = e.seed_at(now);
+        let mut changed = false;
+        let mono = |s: String, c: Color32| egui::RichText::new(s).font(FontId::monospace(10.5)).color(c);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(8.0);
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 4)).show(ui, |ui| {
+                let rate = e.per_hour(now);
+                ui.horizontal_wrapped(|ui| {
+                    for r in [empire::INFLUENCE, empire::ENERGY, empire::MINERALS] {
+                        ui.label(egui::RichText::new(empire::NAMES[r]).font(bold(12.0)).color(RES_COLS[r]));
+                        ui.label(mono(format!("{} · {}/h", amount(e.stock[r]), per_h(rate[r])), SUB));
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.label(egui::RichText::new("Outposts and buildings pay every hour, also while the app is closed (up to 8 h).").size(10.5).color(DIM));
+                ui.add_space(12.0);
+                let cost = ex::outpost_cost(e.outposts.len());
+                ui.label(egui::RichText::new(format!("OUTPOSTS · {}/{WILDS} · next {cost:.0} Influence", e.outposts.len())).font(FontId::monospace(10.0)).color(DIMV));
+                ui.add_space(4.0);
+                for (k, &shown_here) in on_map.iter().enumerate() {
+                    let w = ex::wild(seed, k);
+                    let own = e.outposts.contains(&k);
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(28.0);
+                        ui.label(egui::RichText::new(w.name).font(semibold(12.0)).color(if own { WARM } else { TEXT }));
+                        ui.label(mono(format!("+{} {}/h", w.per_h, empire::NAMES[w.res]), RES_COLS[w.res]));
+                        if !shown_here { ui.label(mono("off map".into(), DIMV)).on_hover_text("No room for this star in the scene at this window size"); }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if own { ui.label(mono("OUTPOST".into(), WARM)); return; }
+                            let can = e.stock[empire::INFLUENCE] + 1e-9 >= cost;
+                            let r = button(ui, &format!("Claim · {cost:.0}"), if can { Btn::Normal } else { Btn::Ghost }, true);
+                            if r.on_hover_text(format!("Build an outpost for {cost:.0} Influence{}", if can { "" } else { " (not enough yet)" })).clicked() && can && e.claim(k, now) { changed = true; }
+                        });
+                    });
+                }
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("PLANETS").font(FontId::monospace(10.0)).color(DIMV));
+                if shown.is_empty() { ui.add_space(4.0); ui.label(egui::RichText::new("No project stars yet.").size(11.5).color(DIM)); }
+                for (name, path, col) in &shown {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new(name).font(bold(13.0)).color(*col));
+                    for (i, pl) in ex::planets_of(path).iter().enumerate() {
+                        ui.add_space(6.0);
+                        let built = e.built(path, i);
+                        egui::Frame::new().fill(PANEL_BG).stroke(Stroke::new(1.0, PANEL_BD)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("{name} {}", ex::roman(i))).font(bold(12.0)).color(Color32::WHITE));
+                                ui.label(mono(format!("{} · {}/{} slots", pl.kind, built.len(), pl.slots), DIMV));
+                            });
+                            for &b in &built { ui.label(mono(format!("{} · {}", ex::BUILDINGS[b].name, ex::rate_text(&ex::BUILDINGS[b])), OK)); }
+                            if built.len() < pl.slots {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (bi, bd) in ex::BUILDINGS.iter().enumerate() {
+                                        let can = bd.cost.iter().all(|&(r, a)| e.stock[r] + 1e-9 >= a);
+                                        // Not affordable: a dim borderless button that does nothing (a disabled child ui would break the wrapping).
+                                        let r = button(ui, &format!("{} · {}", bd.name, ex::cost_text(bd)), if can { Btn::Normal } else { Btn::Ghost }, true);
+                                        let tip = format!("{} · {}{}", ex::rate_text(bd), bd.text, if can { "" } else { " (not enough yet)" });
+                                        if r.on_hover_text(tip).clicked() && can && e.build(path, i, bi, now) { changed = true; }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+                ui.add_space(12.0);
+            });
+        });
+        if changed { self.dirty_at.get_or_insert(now); }
+    }
+
     /// Diffs this snapshot against the last one and queues effects. The first snapshot (and the first after the scene was hidden) only records.
     fn events(&mut self, snap: &Snapshot, systems: &[System], chats: &[Chat], t: f32) {
         let mut now = Seen { level: HashMap::new(), tokens: HashMap::new(), done: HashMap::new(), act: HashMap::new() };
@@ -372,6 +509,17 @@ impl GameView {
         let (systems, chats) = systems(snap, chats);
         let lay = layout(systems.len(), chats.len(), rect);
         self.economy(now_ms());
+        let seed = self.empire.as_ref().map_or(1, |e| e.seed);
+        let wilds = wild_spots(&lay, rect, seed);
+        self.shown = systems.iter().filter(|s| !s.path.is_empty()).map(|s| (s.name.clone(), s.path.clone(), s.color)).collect();
+        if self.demo_fill {
+            if let Some(e) = self.empire.as_mut() {
+                for (k, (_, path, _)) in self.shown.iter().take(2).enumerate() {
+                    if k == 0 { e.builds.push((path.clone(), 0, 0)); e.builds.push((path.clone(), 0, 2)); } else { e.builds.push((path.clone(), 0, ex::FOUNDRY)); }
+                }
+            }
+            self.demo_fill = self.shown.is_empty();
+        }
         self.events(snap, &systems, &chats, t);
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear();
         let p = ui.painter_at(rect);
@@ -385,6 +533,11 @@ impl GameView {
             lane(&p, &lay, lay.systems[i], sys.color, busy, t);
         }
         hole(&p, &lay, five, week, t);
+        let owned: Vec<usize> = self.empire.as_ref().map_or(vec![], |e| e.outposts.clone());
+        for (k, q) in wilds.iter().enumerate() {
+            if let Some(q) = q { let w = ex::wild(seed, k); wild_star(&p, *q, w.name, owned.contains(&k), RES_COLS[w.res]); }
+        }
+        self.wild_at = wilds.clone();
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);
         // The chat open in the side panel: a steady ring around its planet.
@@ -420,37 +573,40 @@ impl GameView {
             let near = chats.iter().enumerate().filter_map(|(i, ch)| self.planet_at.get(&ch.s.session_id).map(|c| (i, c.distance(q))))
                 .filter(|&(_, d)| d <= 16.0).min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((i, _)) = near { return Some(Hit::Chat(i)); }
-            systems.iter().enumerate().filter(|(_, s)| !s.path.is_empty())
+            let star = systems.iter().enumerate().filter(|(_, s)| !s.path.is_empty())
                 .map(|(i, _)| (i, lay.systems[i].distance(q))).filter(|&(_, d)| d <= (24.0 * lay.sc).max(18.0))
-                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i))
+                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i));
+            if star.is_some() { return star; }
+            wilds.iter().enumerate().filter_map(|(k, w)| w.map(|w| (k, w.distance(q)))).filter(|&(_, d)| d <= 14.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| Hit::Wild(k))
         });
         let mut act = None;
         if let Some(h) = hit.as_ref().filter(|h| !matches!(h, Hit::Res(_))) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if scene.clicked() {
-                act = match h { Hit::Chat(i) => Some(GameAction::Chat(chats[*i].s.session_id.clone())), Hit::Star(i) => Some(GameAction::Board(systems[*i].path.clone())), Hit::Res(_) => None };
+                act = match h { Hit::Chat(i) => Some(GameAction::Chat(chats[*i].s.session_id.clone())), Hit::Star(i) => Some(GameAction::Board(systems[*i].path.clone())), Hit::Wild(_) => Some(GameAction::Planets), Hit::Res(_) => None };
             }
         }
 
         // Buttons under the title (beside it they run into the comms box once the side panel narrows the scene).
-        let w = 120.0;
-        let btn = Rect::from_min_size(Pos2::new(tl.x, tl.y + 48.0), Vec2::new(w, 32.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(btn), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[0]), |ui| {
             if button(ui, "Classic view", Btn::Normal, false).on_hover_text("Back to the cards and lists").clicked() { act = Some(GameAction::Classic); }
         });
-        let nb = Rect::from_min_size(Pos2::new(btn.left() + w + 8.0, btn.top()), Vec2::new(120.0, 32.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(nb), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[1]), |ui| {
             if button(ui, "+ New chat", Btn::Primary, false).on_hover_text("Start a chat (Ctrl+N); it opens on the right").clicked() { act = Some(GameAction::New); }
         });
-        let tb = Rect::from_min_size(Pos2::new(nb.left() + 128.0, nb.top()), Vec2::new(86.0, 32.0));
         let pending = self.empire.as_ref().is_some_and(|e| e.fields.iter().any(|f| !f.offers.is_empty()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(tb), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[2]), |ui| {
             if button(ui, if pending { "Tech •" } else { "Tech" }, Btn::Normal, false).on_hover_text("Pick what to research (opens on the right)").clicked() { act = Some(GameAction::Tech); }
         });
-        let eb = Rect::from_min_size(Pos2::new(tb.left() + 94.0, tb.top()), Vec2::new(96.0, 32.0));
         let open = self.empire.as_ref().map_or(0, |e| e.open.len());
-        ui.scope_builder(egui::UiBuilder::new().max_rect(eb), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[3]), |ui| {
             if button(ui, &if open > 0 { format!("Events • {open}") } else { "Events".to_string() }, Btn::Normal, false).on_hover_text("Anomalies and choices; unanswered ones pick by themselves after 24 h (opens on the right)").clicked() { act = Some(GameAction::Events); }
+        });
+        // A dot when an outpost is affordable and a star is still free.
+        let claimable = self.empire.as_ref().is_some_and(|e| e.outposts.len() < WILDS && e.stock[empire::INFLUENCE] >= ex::outpost_cost(e.outposts.len()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[4]), |ui| {
+            if button(ui, if claimable { "Planets •" } else { "Planets" }, Btn::Normal, false).on_hover_text("Outposts on unclaimed stars, buildings on your planets (opens on the right)").clicked() { act = Some(GameAction::Planets); }
         });
         // Tooltip last, over everything.
         if let (Some(h), Some(q)) = (&hit, scene.hover_pos()) {
@@ -469,8 +625,19 @@ impl GameView {
                     let s = &systems[*i];
                     let n = s.chats.len();
                     let board = s.board.map_or("no board yet".to_string(), |b| format!("board {}/{} done", b.done(), b.steps.len()));
+                    let pl = ex::planets_of(&s.path);
+                    let built = self.empire.as_ref().map_or(0, |e| e.builds.iter().filter(|b| b.0 == s.path).count());
                     vec![(s.name.clone(), bold(12.5), Color32::WHITE), (format!("{n} chat{} · {board}", if n == 1 { "" } else { "s" }), FontId::monospace(10.5), alpha(s.color, 0.95)),
+                        (format!("{} planet{} · {built}/{} slots built", pl.len(), if pl.len() == 1 { "" } else { "s" }, pl.iter().map(|p| p.slots).sum::<usize>()), FontId::monospace(10.5), SUB),
                         ("click: open its Dev board".into(), FontId::proportional(10.0), DIMV)]
+                }
+                Hit::Wild(k) => {
+                    let w = ex::wild(seed, *k);
+                    let (own, cost) = self.empire.as_ref().map_or((false, ex::outpost_cost(0)), |e| (e.outposts.contains(k), ex::outpost_cost(e.outposts.len())));
+                    vec![(w.name.to_string(), bold(12.5), Color32::WHITE),
+                        (if own { "your outpost".to_string() } else { format!("unclaimed · outpost {cost:.0} Influence") }, FontId::monospace(10.5), if own { WARM } else { SUB }),
+                        (format!("{}+{} {}/h", if own { "" } else { "would yield " }, w.per_h, empire::NAMES[w.res]), FontId::monospace(10.5), RES_COLS[w.res]),
+                        ("click: open Planets".into(), FontId::proportional(10.0), DIMV)]
                 }
                 Hit::Res(i) => {
                     let (have, rate) = self.empire.as_ref().map_or((0.0, 0.0), |e| (e.stock[*i], e.per_hour(now_ms())[*i]));
@@ -929,6 +1096,20 @@ fn tool_col(act: Option<&str>) -> Color32 {
     }
 }
 
+/// An unclaimed star: a small white point with its name; an outpost adds a ring and a marker in the empire's colour.
+fn wild_star(p: &Painter, q: Pos2, name: &str, owned: bool, res_col: Color32) {
+    radial_glow(p, q, Vec2::splat(if owned { 16.0 } else { 11.0 }), if owned { res_col } else { Color32::from_rgb(0xc8, 0xd0, 0xe8) }, if owned { 0.45 } else { 0.3 });
+    p.circle_filled(q, if owned { 3.0 } else { 2.2 }, white(if owned { 1.0 } else { 0.7 }));
+    if owned {
+        p.circle_stroke(q, 7.5, Stroke::new(1.3, alpha(WARM, 0.85)));
+        p.rect_filled(Rect::from_center_size(q + Vec2::new(7.0, -7.0), Vec2::splat(4.5)), 1.0, WARM);
+    } else {
+        p.extend(Shape::dashed_line(&(0..=24).map(|i| q + Vec2::angled(TAU * i as f32 / 24.0) * 7.5).collect::<Vec<_>>(), Stroke::new(1.0, white(0.18)), 2.0, 2.5));
+    }
+    text(p, q + Vec2::new(1.0, 11.0), Align2::CENTER_TOP, name, FontId::monospace(9.5), Color32::from_black_alpha(190));
+    text(p, q + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, name, FontId::monospace(9.5), if owned { alpha(WARM, 0.95) } else { white(0.42) });
+}
+
 /// Small painted "radio" mark (emoji draw flat grey here).
 fn beacon(p: &Painter, c: Pos2, col: Color32) {
     p.circle_filled(c, 2.5, col);
@@ -1103,6 +1284,38 @@ mod tests {
                         assert!(dx * dx + dy * dy > 1.0, "{w}x{h} n={n}: system {i} sits on the disk");
                         for (j, o) in l.systems.iter().enumerate().skip(i + 1) {
                             assert!(s.distance(*o) > 110.0 * l.sc, "{w}x{h} n={n}: systems {i} and {j} overlap ({:.0}px)", s.distance(*o));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Unclaimed stars at 1-10 systems: seeded (same input, same spots), clear of systems, hole, HUD, comms, roster and each other;
+    /// most of them fit at the usual sizes. HUD buttons stay left of the comms box.
+    #[test]
+    fn wild_stars_fit() {
+        for (w, h) in [(1280.0, 720.0), (1600.0, 900.0), (2560.0, 1440.0), (1100.0, 700.0), (680.0, 720.0)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            for n in 1..=MAX_SYSTEMS {
+                for chats in [0, 7, MAX_CHATS] {
+                    let l = layout(n, chats, rect);
+                    for b in &l.buttons { assert!(!b.intersects(l.comms) || b.left() <= l.buttons[0].left() + 0.01, "{w}x{h}: button {b:?} under the comms box"); }
+                    for seed in [1u64, 42, 0x5eed_0001] {
+                        let ws = wild_spots(&l, rect, seed);
+                        assert_eq!(ws, wild_spots(&l, rect, seed), "seeded");
+                        assert_eq!(ws.len(), WILDS);
+                        let placed: Vec<Pos2> = ws.iter().flatten().copied().collect();
+                        if w >= 1280.0 && n <= 6 { assert!(placed.len() >= 3, "{w}x{h} n={n} seed={seed}: only {} unclaimed stars fit", placed.len()); }
+                        for (i, q) in placed.iter().enumerate() {
+                            assert!(rect.contains(*q), "{w}x{h} n={n}: off screen");
+                            assert!(!wild_box(*q).intersects(l.comms), "{w}x{h} n={n}: under the comms box");
+                            assert!(chats == 0 || q.y + 26.0 < l.roster.top(), "{w}x{h} n={n}: runs into the roster");
+                            assert!(l.buttons.iter().all(|b| !wild_box(*q).intersects(*b)), "{w}x{h} n={n}: under a HUD button");
+                            for (j, s) in l.systems.iter().enumerate() { assert!(!system_box(*s, l.sc).intersects(wild_box(*q)), "{w}x{h} n={n}: star {i} on system {j}"); }
+                            let (dx, dy) = ((q.x - l.hole.x) / (l.rh * 4.6), (q.y - l.hole.y) / (l.rh * 1.6));
+                            assert!(dx * dx + dy * dy > 1.0, "{w}x{h} n={n}: on the disk");
+                            for o in placed.iter().skip(i + 1) { assert!(q.distance(*o) >= 110.0); }
                         }
                     }
                 }
