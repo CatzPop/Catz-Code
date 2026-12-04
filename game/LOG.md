@@ -335,3 +335,4 @@ S333 2026-12-04 308 Roster: needs-you cards sort longest wait first (lib.rs rost
 S334 2026-12-04 309 Achievement 'Patient (5 answers in one run)': save.patient flag (saved), GameView.answered_run counter, PATIENT_AT; check, 176 tests (flag + save roundtrip cases extended), 1600x900 shot ok. Unlock toast not seen in shot.
 S335 2026-12-04 310 Shots at 800x500/1000x600/2200x1200: no overlaps or breakage, no code changed; appended tasks 311-315.
 S336 2026-12-04 311 Stats card 'Best answers in a run' (save.best_answered_run, saved, updated in events.rs; tip + tests shifted); check, 176 tests, 1600x900 shot ok. Stats card row not seen in shot.
+S337 2026-12-04 312 Comms header shows '(n stale)' after need-you count: comms_title takes stale arg, test added; check, 176 tests, 1600x900 shot ok. Stale suffix not seen in shot (demo has none).

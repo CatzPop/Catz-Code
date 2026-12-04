@@ -31,8 +31,9 @@ pub(crate) fn comms_order<'a>(chats: &'a [Chat<'a>]) -> Vec<&'a Chat<'a>> {
 }
 
 /// Comms header: "COMMS", plus how many chats need you, or how many are busy when none need you.
-pub(crate) fn comms_title(need: usize, busy: usize) -> String {
-    if need > 0 { format!("COMMS · {need} need you") } else if busy > 0 { format!("COMMS · {busy} busy") } else { "COMMS".into() }
+pub(crate) fn comms_title(need: usize, busy: usize, stale: usize) -> String {
+    if need > 0 && stale > 0 { format!("COMMS · {need} need you ({stale} stale)") }
+    else if need > 0 { format!("COMMS · {need} need you") } else if busy > 0 { format!("COMMS · {busy} busy") } else { "COMMS".into() }
 }
 
 /// Merge identical lines (same text and colour) into one with an " x<n>" suffix; the newest time (first seen) stays.
@@ -55,7 +56,9 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     }).collect();
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
-    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count()), FontId::monospace(11.0), WARM);
+    let now = now_ms();
+    let stale_n = chats.iter().filter(|c| c.s.level == Level::You && is_stale(c.s.last_ts, now)).count();
+    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count(), stale_n), FontId::monospace(11.0), WARM);
     // (time, line, text colour, side mark colour)
     let order: Vec<(f64, String, Color32, Color32)> = comms_order(chats).into_iter().map(|ch| {
         let s = ch.s;
@@ -64,7 +67,6 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
         (s.last_ts, format!("{}: {}", s.name, what), col, ch.sys.map_or(DIM, |i| systems[i].color))
     }).collect();
     let gold = Color32::from_rgb(255, 210, 90);
-    let now = now_ms();
     let mut order = collapse_repeats(order);
     for (ts, line) in notes.iter().filter(|(ts, _)| now - ts < 600_000.0) { order.insert(0, (*ts, line.clone(), gold, gold)); }
     let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
