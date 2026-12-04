@@ -349,3 +349,4 @@ S347 2026-12-04 321 Shots at 800x500/1000x600/2200x1200 reviewed (1600x900 earli
 S348 2026-12-04 322 Stats card 'Matter per upgrade' row; tasks 323-327 added (game is feature-saturated; next sessions should favour visual polish over more stat rows).
 S349 2026-12-04 323 Stats card 'Matter per wonder' row (+tooltip, row count test 27; 180 tests, check ok, 1600x900 shot ok). Row only in open stats card, not seen live.
 S350 2026-12-04 cleanup: clippy fixes (TAU in nebula, div_ceil, redundant cast, range contains); no files over 500 lines, no dead code found; 180 tests ok, 1600x900 shot ok. Left: collapsible-if and too-many-args clippy warnings (style only).
+S351 2026-12-04 324 Hole tooltip pace line (hole_tip::done_pace, UTC day, needs 2+ finished and 1h in; 181 tests, check ok, 1600x900 shot ok). Tooltip not seen live.

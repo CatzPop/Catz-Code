@@ -36,6 +36,15 @@ pub fn done_line(n: u32) -> String {
     match n { 0 => String::new(), 1 => "\n1 chat finished today".to_string(), n => format!("\n{n} chats finished today") }
 }
 
+/// Pace suffix for the done line: " (2.5/h)" with 2+ finished and at least an hour into the (UTC) day; else empty.
+pub fn done_pace(n: u32, secs_into_day: u64) -> String {
+    if n < 2 || secs_into_day < 3600 { return String::new(); }
+    format!("\n  pace {:.1} per hour", n as f64 * 3600.0 / secs_into_day as f64)
+}
+
+/// Seconds since the start of the current (UTC) day.
+pub fn secs_into_day() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 86_400).unwrap_or(0) }
+
 /// Extra tooltip line: "N busy · N need you · N idle" over all chats; empty with no chats.
 pub fn levels_line(levels: impl Iterator<Item = crate::world::Level>) -> String {
     let s = crate::comms_tip::level_counts(levels);
@@ -165,6 +174,13 @@ mod tests {
         let s = top_chat_line([("small", 5u64), ("big", 2_000_000), ("mid", 90)].into_iter());
         assert!(s.starts_with("\nTop chat today: big (") && !s.contains("small"));
         assert!(top_chat_line([(&*"x".repeat(60), 1u64)].into_iter()).contains('…'));
+    }
+
+    #[test]
+    fn done_pace_needs_two_and_an_hour() {
+        assert_eq!(done_pace(1, 7200), "");
+        assert_eq!(done_pace(5, 3599), "");
+        assert_eq!(done_pace(4, 7200), "\n  pace 2.0 per hour");
     }
 
     #[test]
