@@ -22,10 +22,11 @@ pub struct Upgrade {
     pub per_level_pct: u32,
 }
 
-pub const CATALOGUE: [Upgrade; 4] = [
+pub const CATALOGUE: [Upgrade; 5] = [
     Upgrade { key: "beacon", name: "Beacon", blurb: "More packets flow down this system's lanes", scope: Scope::System, base_cost: 5, growth_pct: 150, per_level_pct: 10 },
     Upgrade { key: "observatory", name: "Observatory", blurb: "Finished board steps burst brighter and pay more", scope: Scope::System, base_cost: 8, growth_pct: 160, per_level_pct: 25 },
     Upgrade { key: "shipyard", name: "Shipyard", blurb: "This system's planets launch more ships", scope: Scope::System, base_cost: 12, growth_pct: 160, per_level_pct: 20 },
+    Upgrade { key: "relay", name: "Relay", blurb: "Answering this system's chats counts as fast for longer", scope: Scope::System, base_cost: 15, growth_pct: 160, per_level_pct: 15 },
     Upgrade { key: "decompressor", name: "Decompressor", blurb: "The hole turns every token into more Matter", scope: Scope::Global, base_cost: 40, growth_pct: 180, per_level_pct: 5 },
 ];
 
@@ -52,6 +53,7 @@ impl Upgrade {
             "beacon" => "Matter from tokens here",
             "observatory" => "Matter from steps here",
             "shipyard" => "Matter from chats here",
+            "relay" => "fast-reply time here",
             "decompressor" => "all Matter",
             _ => "Matter",
         }
@@ -125,6 +127,6 @@ mod tests {
     #[test]
     fn scopes_split() {
         assert_eq!(of_scope(Scope::Global).count(), 1);
-        assert_eq!(of_scope(Scope::System).count(), 3);
+        assert_eq!(of_scope(Scope::System).count(), 4);
     }
 }

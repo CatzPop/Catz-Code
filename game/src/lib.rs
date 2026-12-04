@@ -262,7 +262,7 @@ impl GameView {
                     None => { self.born.insert(sid.clone(), t); }
                     Some(&(was, _)) => {
                         if was != Level::You && s.level == Level::You { self.waiting.insert(sid.clone(), t); }
-                        if was == Level::You && s.level != Level::You { if let Some(t0) = self.waiting.remove(sid) { self.combo.answered(t - t0, t); } }
+                        if was == Level::You && s.level != Level::You { if let Some(t0) = self.waiting.remove(sid) { self.combo.answered_wide(t - t0, t, upgrades::find("relay").map_or(0, |u| u.effect_pct(self.save.level(&path, "relay")))); } }
                         if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
                         if was == Level::Busy && s.level == Level::Ready {

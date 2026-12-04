@@ -49,7 +49,8 @@ mod tests {
                 // cheapest affordable next level across everything
                 let mut best: Option<(u64, Option<(usize, usize)>)> = None;
                 for (si, lv) in levels.iter().enumerate() {
-                    for (ui, u) in upgrades::of_scope(Scope::System).enumerate() {
+                    // Relay has no Matter effect, so the sim never buys it
+                    for (ui, u) in upgrades::of_scope(Scope::System).enumerate().filter(|(_, u)| u.key != "relay") {
                         if let Some(c) = u.cost(lv[ui]) { if c <= matter && best.is_none_or(|b| c < b.0) { best = Some((c, Some((si, ui)))); } }
                     }
                 }

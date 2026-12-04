@@ -18,10 +18,14 @@ pub struct Combo { streak: u32, last: f32, /// Hundredths of a Matter not yet pa
 
 impl Combo {
     /// A chat that needed you was answered after `waited` seconds, at time `t`.
-    pub fn answered(&mut self, waited: f32, t: f32) {
+    pub fn answered(&mut self, waited: f32, t: f32) { self.answered_wide(waited, t, 0); }
+
+    /// Same, with the "fast" and "ok" windows widened by `window_pct` percent (the Relay upgrade of that chat's system).
+    pub fn answered_wide(&mut self, waited: f32, t: f32, window_pct: u32) {
         self.expire(t);
-        if waited <= FAST { self.streak = (self.streak + 1).min(MAX_STREAK); self.last = t; }
-        else if waited <= OK_WAIT && self.streak > 0 { self.last = t; }
+        let k = 1.0 + window_pct as f32 / 100.0;
+        if waited <= FAST * k { self.streak = (self.streak + 1).min(MAX_STREAK); self.last = t; }
+        else if waited <= OK_WAIT * k && self.streak > 0 { self.last = t; }
     }
 
     fn expire(&mut self, t: f32) { if self.streak > 0 && t - self.last > HOLD { self.streak = 0; } }
@@ -53,6 +57,15 @@ mod tests {
         for i in 0..3 { c.answered(10.0, i as f32); }
         assert_eq!(c.streak(3.0), 3);
         assert_eq!(c.percent(3.0), 130);
+    }
+
+    #[test]
+    fn wider_window_counts_slower_answers() {
+        let mut c = Combo::default();
+        c.answered(60.0, 0.0);
+        assert_eq!(c.streak(0.0), 0);
+        c.answered_wide(60.0, 1.0, 50); // fast window 45 -> 67.5
+        assert_eq!(c.streak(1.0), 1);
     }
 
     #[test]
