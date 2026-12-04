@@ -201,3 +201,4 @@ S199 2026-12-04 187 Shots at 800x500, 1000x600, 2200x1200 reviewed: no breakage;
 S200 2026-12-04 Cleanup: no file over 500 lines, no dead code/unwrap/TODO found; added save level/set_level test; check, 115 tests, 1600x900 shot ok.
 S201 2026-12-04 188 Achievement "200T Matter" added with table test row; added tasks 189-193; check, 115 tests, 1600x900 shot ok. 1000x600 float/caption overlap already fixed (dodge_y).
 S202 2026-12-04 189 Achievement "Combo of 90" added with table test row; check, 115 tests, 1600x900 shot ok.
+S203 2026-12-04 190 Achievement "Big spender XI (200T spent)" added with table test row; check, 115 tests, 1600x900 shot ok.

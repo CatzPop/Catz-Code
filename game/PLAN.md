@@ -188,7 +188,7 @@
 - [x] 187. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 188. Achievement "200T Matter" (lifetime). (1000x600 '+N' float vs caption already fixed by dodge_y, verified.)
 - [x] 189. Achievement "Combo of 90" (best_combo).
-- [ ] 190. Achievement "Big spender XI (200T spent)" (spent).
+- [x] 190. Achievement "Big spender XI (200T spent)" (spent).
 - [ ] 191. Achievement "25000 chats finished" (chats_done).
 - [ ] 192. Achievement "6000 days played" (days_played).
 - [ ] 193. Shots at 800x500/1000x600/2200x1200, review overlaps.

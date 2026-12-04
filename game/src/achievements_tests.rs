@@ -67,6 +67,7 @@ fn numeric_thresholds_split_exactly() {
         ("Big spender VIII (1T spent)", |s, n| s.spent = n, 1_000_000_000_000),
         ("Big spender IX (10T spent)", |s, n| s.spent = n, 10_000_000_000_000),
         ("Big spender X (100T spent)", |s, n| s.spent = n, 100_000_000_000_000),
+        ("Big spender XI (200T spent)", |s, n| s.spent = n, 200_000_000_000_000),
         ("100 steps done", |s, n| s.steps_done = n as _, 100),
         ("500 steps done", |s, n| s.steps_done = n as _, 500),
         ("1000 steps done", |s, n| s.steps_done = n as _, 1000),
