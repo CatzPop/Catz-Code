@@ -307,14 +307,8 @@ impl GameView {
             Some(r) if r > 0 => { if rate::beaten(self.save.best_rate, r, self.rate.toasted) && self.loaded { self.rate.toast = Some(t); self.rate.toasted = true; } if r > self.save.best_rate { self.save.best_rate = r; self.save.best_rate_day = streak::today(); self.dirty = true; } format!("{wtxt} · +{r}/min") }
             _ => wtxt,
         };
-        let mut sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {} Matter{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), fmt_tokens(self.save.lifetime));
         let room = lay.comms.left() - 16.0 - (tl.x + 2.0);
-        if sub.chars().count() as f32 * 6.8 > room {
-            sub = format!("{} systems · {} worlds · {} today · lifetime {} Matter{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), fmt_tokens(self.save.lifetime));
-        }
-        if sub.chars().count() as f32 * 6.8 > room {
-            sub = format!("{} systems · {} worlds · {} today", systems.len(), chats.len(), fmt_tokens(snap.tokens_today));
-        }
+        let sub = hud::subtitle(systems.len(), chats.len(), snap.tokens_today, self.save.lifetime, &wtxt, room);
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         let sub_rect = Rect::from_min_size(tl + Vec2::new(2.0, 28.0), Vec2::new((sub.chars().count() as f32 * 6.8).min(room), 16.0));
         ui.interact(sub_rect, ui.scope_id().with("game_matter_hover"), egui::Sense::hover()).on_hover_text(milestones::hover(self.save.lifetime, self.rate.per_min()));

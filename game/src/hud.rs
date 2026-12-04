@@ -42,3 +42,28 @@ impl GameView {
         needs_rect
     }
 }
+
+/// Title subtitle: the longest wording that fits `room` px (6.8 px per char), falling back to the short form.
+pub(crate) fn subtitle(systems: usize, worlds: usize, today: u64, lifetime: u64, wtxt: &str, room: f32) -> String {
+    let fits = |s: &str| s.chars().count() as f32 * 6.8 <= room;
+    let long = format!("{systems} systems · {worlds} worlds · {} tokens fed to the hole today · lifetime {} Matter{wtxt}", fmt_tokens(today), fmt_tokens(lifetime));
+    if fits(&long) { return long; }
+    let mid = format!("{systems} systems · {worlds} worlds · {} today · lifetime {} Matter{wtxt}", fmt_tokens(today), fmt_tokens(lifetime));
+    if fits(&mid) { return mid; }
+    format!("{systems} systems · {worlds} worlds · {} today", fmt_tokens(today))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle;
+
+    #[test]
+    fn subtitle_fits_at_1000x600_with_huge_matter() {
+        let room = 560.0;
+        let s = subtitle(12, 40, u64::MAX, u64::MAX, " · 3 wonders +30% · 12-day streak · +999/min", room);
+        assert!(s.chars().count() as f32 * 6.8 <= room, "{s}");
+        assert!(s.contains("systems"));
+        let roomy = subtitle(2, 3, 5_000, 2_500_000, "", 2000.0);
+        assert!(roomy.contains("lifetime 2.5M Matter"));
+    }
+}
