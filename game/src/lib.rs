@@ -157,6 +157,8 @@ enum FxKind {
     Gain { n: u64 },
     /// A chat finished its turn: a ring of sparks flies off its planet.
     Done { sid: String },
+    /// A new Wonder was earned: gold rings expand over its star.
+    Pulse { path: String },
 }
 struct Fx { t0: f32, kind: FxKind }
 

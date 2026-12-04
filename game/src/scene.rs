@@ -4,7 +4,7 @@ use super::*;
 impl GameView {
     /// Token packets, ping rings and step bursts, drawn over the finished scene.
     pub(crate) fn effects(&mut self, p: &Painter, lay: &Layout, t: f32) {
-        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2, FxKind::Done { .. } => 1.4 });
+        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2, FxKind::Done { .. } => 1.4, FxKind::Pulse { .. } => 2.6 });
         self.born.retain(|_, b| t - *b < 2.0);
         let sc = lay.sc.max(0.7);
         for f in &self.fx {
@@ -52,6 +52,16 @@ impl GameView {
                         let r = (5.0 + (14.0 + 22.0 * hu(k, 4)) * (1.0 - (1.0 - u) * (1.0 - u))) * sc;
                         let q = c + Vec2::new(ang.cos(), ang.sin()) * r;
                         p.circle_filled(q, (2.2 * (1.0 - u) + 0.5) * sc, alpha(gold, 0.95 * (1.0 - u)));
+                    }
+                }
+                FxKind::Pulse { path } => {
+                    let Some(&c) = self.star_at.get(path) else { continue };
+                    let gold = Color32::from_rgb(0xff, 0xd7, 0x7a);
+                    for i in 0..2 {
+                        let a = age - i as f32 * 0.5;
+                        if !(0.0..2.0).contains(&a) { continue; }
+                        let u = a / 2.0;
+                        p.circle_stroke(c, (20.0 + 110.0 * (1.0 - (1.0 - u) * (1.0 - u))) * sc, Stroke::new(3.0 * (1.0 - u) + 0.5, alpha(gold, 0.9 * (1.0 - u))));
                     }
                 }
                 FxKind::Gain { n } => {

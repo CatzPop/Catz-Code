@@ -53,7 +53,7 @@ impl GameView {
                 }
                 if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
                     wonder_reward += wonders::REWARD;
-                    self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: String::new(), col: Color32::from_rgb(0xff, 0xd7, 0x7a) } });
+                    self.fx.push(Fx { t0: t, kind: FxKind::Pulse { path: path.clone() } });
                 }
             }
         }
