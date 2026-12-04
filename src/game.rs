@@ -399,6 +399,36 @@ impl GameView {
                         ui.add_space(6.0);
                     }
                 });
+                // Galactic Community and the crisis.
+                head(ui, format!("GALACTIC COMMUNITY · one rule per week, voted when the weekly limit resets · run {}", e.legacy + 1));
+                if let Some(l) = empire::crisis::law(&e.law) {
+                    ui.label(egui::RichText::new(format!("Law of the week: {}", l.name)).font(semibold(12.0)).color(WARM));
+                    ui.label(mono(format!("{} · {}", empire::mods_text_of(l.mods), l.text), SUB));
+                } else if e.vote.is_empty() {
+                    ui.label(egui::RichText::new("No law this week. The next vote opens when the weekly limit resets.").size(11.0).color(DIM));
+                }
+                for id in e.vote.clone() {
+                    let Some(l) = empire::crisis::law(&id) else { continue };
+                    egui::Frame::new().fill(PANEL_BG).stroke(Stroke::new(1.0, PANEL_BD)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new(l.name).font(bold(13.0)).color(Color32::WHITE));
+                        ui.label(egui::RichText::new(format!("{} · {}", empire::mods_text_of(l.mods), l.text)).size(11.0).color(SUB));
+                        ui.add_space(4.0);
+                        if button(ui, "Enact for the week", Btn::Primary, false).clicked() && e.cast(&id, now) { changed = true; }
+                    });
+                    ui.add_space(6.0);
+                }
+                if e.legacy > 0 { ui.label(mono(format!("Legacy of {} finished run{}: +{:.0}% income", e.legacy, if e.legacy == 1 { "" } else { "s" }, e.legacy_pct()), OK)); }
+                if let Some(c) = &e.crisis {
+                    head(ui, "THE CRISIS".into());
+                    ui.label(egui::RichText::new(format!("{} ships out of the black hole · {} hit{} so far · next in {:.1} h", c.power, c.waves, if c.waves == 1 { "" } else { "s" }, ((c.next - now) / 3_600_000.0).max(0.0))).font(semibold(12.0)).color(Color32::from_rgb(0xff, 0x7a, 0x6a)));
+                    ui.label(egui::RichText::new(format!("Ships parked at home ({} now) fight it; build more in the Planets tab. A lost fight wears it down. Beating it ends the run and starts a new empire with a legacy bonus.", e.ships_at(fleet::HOME))).size(10.5).color(SUB));
+                } else if e.crisis_warned() {
+                    head(ui, "WARNING".into());
+                    ui.label(egui::RichText::new(format!("Something is stirring in the black hole: it arrives in {:.1} days with {} ships. Build a fleet at home ({} ships now).", e.crisis_in(now) / 86_400_000.0, empire::crisis::crisis_power(e.legacy), e.ships_at(fleet::HOME))).size(11.0).color(WARM));
+                } else if e.run_start > 0.0 {
+                    ui.label(egui::RichText::new(format!("A crisis is due about {:.0} days into the run; you get a week's warning.", empire::crisis::CRISIS_AFTER / 86_400_000.0)).size(10.5).color(DIM));
+                }
                 // Civic.
                 if e.civic.is_empty() {
                     head(ui, "CHOOSE A CIVIC · how your empire works".into());
@@ -747,6 +777,9 @@ impl GameView {
         let (systems, chats) = systems(snap, chats);
         let lay = layout(systems.len(), chats.len(), rect);
         self.economy(now_ms());
+        if let Some(e) = self.empire.as_mut() {
+            if self.persist && e.week_step(snap.limits.seven_day.as_ref().and_then(|l| l.resets_at), now_ms()) { self.dirty_at.get_or_insert(now_ms()); }
+        }
         let seed = self.empire.as_ref().map_or(1, |e| e.seed);
         let wilds = wild_spots(&lay, rect, seed);
         self.top_path = systems.iter().filter(|s| !s.path.is_empty()).max_by_key(|s| (s.chats.len(), std::cmp::Reverse(s.name.clone()))).map(|s| s.path.clone()).unwrap_or_default();
@@ -776,6 +809,7 @@ impl GameView {
         }
         hole(&p, &lay, five, week, t);
         let now_w = now_ms();
+        if let Some(e) = self.empire.as_ref() { crisis_mark(&p, &lay, e, now_w, t); }
         if let Some(m) = self.empire.as_ref().and_then(|e| e.mega_state("decompressor")) { decompressor(&p, &lay, m.frac(now_w) as f32, m.done, t); }
         if let Some(m) = self.empire.as_ref().and_then(|e| e.mega_state("dyson")) {
             if let Some(i) = systems.iter().position(|s| !s.path.is_empty() && s.path == m.at) { dyson(&p, lay.systems[i], lay.sc, m.frac(now_w) as f32, m.done, t); }
@@ -825,7 +859,8 @@ impl GameView {
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
         let storm = snap.limits.five_hour.as_ref().is_some_and(|l| l.pct > 90.0);
         let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today{}", systems.len(), chats.len(), fmt_tokens(counted(&snap.usage.today)),
-            if storm { " · SOLAR STORM: work pays 25% less" } else { "" });
+            if storm { " · SOLAR STORM: work pays 25% less" } else { "" })
+            + &self.empire.as_ref().map_or(String::new(), |e| match (&e.crisis, e.vote.is_empty()) { (Some(_), _) => " · CRISIS: defend home".to_string(), (None, false) => " · Community vote open (Policy tab)".to_string(), _ => String::new() });
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         let chips = self.empire.as_ref().map(|e| resource_bar(&p, lay.bar, e, now_ms())).unwrap_or_default();
         comms(&p, lay.comms, &chats, &systems, self.empire.as_ref().map_or(&[][..], |e| &e.log[..]), self.empire.as_ref().map_or(0, |e| e.open.len()));
@@ -1425,6 +1460,23 @@ fn leviathan_mark(p: &Painter, q: Pos2, fighting: bool, t: f32) {
 }
 
 const RIVAL_COLS: [Color32; 4] = [Color32::from_rgb(0xe0, 0x5c, 0xc4), Color32::from_rgb(0x5c, 0xc8, 0xe0), Color32::from_rgb(0xa8, 0xe0, 0x5c), Color32::from_rgb(0xe0, 0x9a, 0x5c)];
+
+/// The crisis around the black hole: an amber dashed ring while it is only a warning, a pulsing red ring and its strength once it has come.
+fn crisis_mark(p: &Painter, lay: &Layout, e: &Empire, now: f64, t: f32) {
+    let r = lay.rh * 2.5;
+    let pt = |a: f32| lay.hole + Vec2::new(a.cos() * r, a.sin() * r);
+    if let Some(c) = &e.crisis {
+        let pulse = 0.5 + 0.5 * (t * 3.0).sin();
+        let col = alpha(Color32::from_rgb(0xff, 0x4d, 0x4d), 0.45 + 0.4 * pulse);
+        p.circle_stroke(lay.hole, r + 3.0 * pulse, Stroke::new(2.0, col));
+        for k in 0..8 { let a = TAU * k as f32 / 8.0 + t * 0.35; p.circle_filled(pt(a), 2.2, col); }
+        text(p, lay.hole + Vec2::new(0.0, r + 14.0), Align2::CENTER_TOP, &format!("CRISIS · {} ships · hits in {:.1} h", c.power, ((c.next - now) / 3_600_000.0).max(0.0)), FontId::monospace(10.5), alpha(Color32::from_rgb(0xff, 0x7a, 0x6a), 0.95));
+    } else if e.crisis_warned() {
+        let n = 72;
+        p.extend(Shape::dashed_line(&(0..=n).map(|i| pt(TAU * i as f32 / n as f32 + t * 0.1)).collect::<Vec<_>>(), Stroke::new(1.4, alpha(WARM, 0.7)), 5.0, 6.0));
+        text(p, lay.hole + Vec2::new(0.0, r + 14.0), Align2::CENTER_TOP, &format!("SOMETHING STIRS · {:.1} days", e.crisis_in(now) / 86_400_000.0), FontId::monospace(10.5), alpha(WARM, 0.95));
+    }
+}
 
 /// Matter Decompressor: a thin ring around the black hole, filling clockwise while it is built, closed and pulsing once done.
 fn decompressor(p: &Painter, lay: &Layout, frac: f32, done: bool, t: f32) {

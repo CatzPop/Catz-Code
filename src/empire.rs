@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod crisis;
 pub mod endgame;
 pub mod events;
 pub mod expand;
@@ -158,12 +159,21 @@ pub struct Empire {
     /// Endgame: megastructures (building or built) and rival empires.
     pub megas: Vec<endgame::Mega>,
     pub rivals: Vec<endgame::Rival>,
+    /// Galactic Community + crisis: weeks seen, next weekly reset (ms), this week's law, the open ballot, run start, warning shown, the crisis once it came, finished runs.
+    pub weeks: u32,
+    pub week_at: f64,
+    pub law: String,
+    pub vote: Vec<String>,
+    pub run_start: f64,
+    pub warned: bool,
+    pub crisis: Option<crisis::Crisis>,
+    pub legacy: u32,
     #[serde(skip)]
     pub ctx: policy::Ctx,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![], fleets: vec![], battles: vec![], slain: vec![], civic: String::new(), traditions: vec![], edicts: vec![], megas: vec![], rivals: vec![], ctx: Default::default() } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![], fleets: vec![], battles: vec![], slain: vec![], civic: String::new(), traditions: vec![], edicts: vec![], megas: vec![], rivals: vec![], weeks: 0, week_at: 0.0, law: String::new(), vote: vec![], run_start: 0.0, warned: false, crisis: None, legacy: 0, ctx: Default::default() } }
 }
 
 impl Empire {
@@ -175,7 +185,7 @@ impl Empire {
         self.pay_passive(dt);
         self.last_tick = now;
         self.recent.retain(|&(ts, _, _)| now - ts < HOUR);
-        let fought = self.battle_step(now) | self.edict_step(now) | self.endgame_step(now);
+        let fought = self.battle_step(now) | self.edict_step(now) | self.endgame_step(now) | self.crisis_step(now);
         if gap >= AWAY_MS {
             let h = dt / HOUR;
             let what = if gap > OFFLINE_CAP { format!("{h:.0} h away (capped)") } else if h >= 1.0 { format!("{h:.1} h away") } else { format!("{:.0} min away", dt / 60_000.0) };
@@ -230,7 +240,7 @@ impl Empire {
 
     /// Income multiplier of one resource from the finished techs.
     pub fn mult(&self, res: usize) -> f64 {
-        1.0 + self.done.iter().filter_map(|id| tech(id)).flat_map(|t| t.mods.iter()).filter(|m| m.0 == res).map(|m| m.1).sum::<f64>() / 100.0 + self.policy_pct(res) / 100.0 + self.mega_pct(res) / 100.0
+        1.0 + self.done.iter().filter_map(|id| tech(id)).flat_map(|t| t.mods.iter()).filter(|m| m.0 == res).map(|m| m.1).sum::<f64>() / 100.0 + self.policy_pct(res) / 100.0 + self.mega_pct(res) / 100.0 + self.crisis_pct(res) / 100.0
     }
 
     fn rand(&mut self, now: f64) -> u64 {
@@ -372,6 +382,12 @@ impl Empire {
         e.fleets = vec![fleet::Fleet { at: fleet::HOME, ships: 7 }];
         e.fleets.push(fleet::Fleet { at: 1, ships: 3 });
         if let Some(k) = (0..expand::WILDS).find(|&k| k != 1 && e.leviathan(k).is_some()) { e.battles.push(fleet::Battle { k, ships: 6, start: now - 4.0 * 60_000.0, end: now + 7.0 * 60_000.0 }); }
+        e.run_start = now - 22.0 * 24.0 * HOUR;
+        e.warned = true;
+        e.weeks = 3;
+        e.week_at = now + 2.0 * 24.0 * HOUR;
+        e.vote = vec!["science".into(), "trade".into(), "unity".into()];
+        e.legacy = 1;
         e.done.extend(["scans".to_string(), "cells".to_string()]);
         e.megas.push(endgame::Mega { id: "decompressor".into(), at: String::new(), start: now - 1.3 * 24.0 * HOUR, end: now + 1.7 * 24.0 * HOUR, done: false });
         e.rivals.push(endgame::Rival { id: 0, born: now - 5.0 * 24.0 * HOUR, power: 14.0, turn: 40, next: now + HOUR, pact_until: now + 30.0 * HOUR, stars: vec![(0..expand::WILDS).find(|&k| k != 1 && e.leviathan(k).is_none()).unwrap_or(2)], ..Default::default() });
