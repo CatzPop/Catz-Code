@@ -507,6 +507,7 @@ fn step_tags_clear_of_hud_buttons() {
                 out.textures_delta.clear();
             }
             seen += gv.tags_shown.len();
+            for t in &gv.tags_shown { for d in &gv.tag_dots { assert!(!t.contains(*d), "{w}x{h} projects={projects}: tag {t:?} covers star {d:?}"); } }
             for t in &gv.tags_shown { for b in &buttons { assert!(!t.intersects(*b), "{w}x{h} projects={projects}: tag {t:?} under button {b:?}"); } }
         }
     }
