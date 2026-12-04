@@ -88,6 +88,8 @@ impl GameView {
                         let Some(cap) = self.captions.iter().find(|c| c.intersects(r)) else { break };
                         at.x = if at.x < cap.center().x { cap.left() - hw - 4.0 } else { cap.right() + hw + 4.0 };
                     }
+                    // Still on a caption after sliding (crowded row): move it up or down instead.
+                    at.y += dodge_y(Rect::from_min_max(Pos2::new(at.x - hw, at.y - 18.0), Pos2::new(at.x + hw, at.y)), &self.captions);
                     text(p, at + Vec2::new(1.0, 1.0), Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::BLACK, 0.8 * ta));
                     text(p, at, Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::from_rgb(255, 190, 90), ta));
                 }

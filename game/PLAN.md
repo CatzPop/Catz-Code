@@ -133,7 +133,7 @@
 - [x] 132. Achievement "Combo of 20" (best_combo).
 - [x] 133. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 134. WEEK/5H pills dodge the next-step node circles (node rect added to captions).
-- [ ] 135. Float "+N" text avoids captions at small sizes (use dodge_y with captions).
+- [x] 135. Float "+N" text avoids captions at small sizes (use dodge_y with captions).
 - [ ] 136. Achievement "300 days played" (days_played).
 - [ ] 137. Achievement "Combo of 30" (best_combo).
 - [ ] 138. Achievement "5000 chats finished".
