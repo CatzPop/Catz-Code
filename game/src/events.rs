@@ -66,6 +66,8 @@ impl GameView {
         let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));
         if gain > 0 {
             let before = self.save.lifetime;
+            (self.save.last_day, self.save.streak) = streak::earned(self.save.last_day, self.save.streak, streak::today());
+            self.save.best_streak = self.save.best_streak.max(self.save.streak);
             self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
             if self.loaded { if let Some(m) = milestones::crossed(before, self.save.lifetime) { self.toast = Some((m, t)); } }
         }
