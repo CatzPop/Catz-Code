@@ -84,3 +84,28 @@ fn extreme_project_colours_draw() {
         }
     }
 }
+
+/// A board that is already all Done on first sight lights nothing; finishing it lights one Wonder once, not every frame.
+#[test]
+fn wonder_lights_once_stage_none() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let count = |gv: &GameView| gv.fx.iter().filter(|x| matches!(x.kind, FxKind::Pulse { .. })).count();
+    let mut snap = demo::world(1, 1);
+    snap.projects[0].board = Some(demo::board(4, 4));
+    assert!(snap.projects[0].board.as_ref().is_some_and(|b| b.stage.is_none()));
+    let mut gv = GameView::new().without_save();
+    for f in 0..4 { tests::frame(&mut gv, &ctx, &snap, f as f64 * 0.1); }
+    assert!(gv.save.wonders.is_empty(), "already-complete board is no transition");
+    snap.projects[0].board = Some(demo::board(4, 3));
+    for f in 4..7 { tests::frame(&mut gv, &ctx, &snap, f as f64 * 0.1); }
+    snap.projects[0].board = Some(demo::board(4, 4));
+    tests::frame(&mut gv, &ctx, &snap, 0.7);
+    assert_eq!(gv.save.wonders.len(), 1);
+    assert_eq!(count(&gv), 1, "one pulse");
+    let life = gv.lifetime();
+    for f in 8..40 { tests::frame(&mut gv, &ctx, &snap, f as f64 * 0.1); }
+    assert_eq!(gv.save.wonders.len(), 1);
+    assert_eq!(gv.notes.iter().filter(|(_, s)| s.starts_with("Wonder lit: ")).count(), 1, "one comms note");
+    assert!(gv.lifetime() >= life);
+}

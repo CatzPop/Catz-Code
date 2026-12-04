@@ -475,3 +475,4 @@ S473 2026-12-04 442: MATTER readout shrinks (hud::matter_size, tested) so it cle
 S474 2026-12-04 443: below 700px wide the BURN pill shrinks to 70px ('BURN off') so it clears + New chat; the need-you strip already hides itself when it hits a caption; 247 tests pass, 600x450 and 1600x900 shots clean; clicks not verified.
 S475 2026-12-04 444: added churn test (projects/chats change every frame, then empty world); shots at 1600x900 and 1000x700 clean; added 445-449.
 S476 2026-12-04 445: test extreme_project_colours_draw (black, white, transparent project colours) in tests_tokens.rs; 249 tests pass, 1600x900 shot clean; test-only.
+S477 2026-12-04 446: test wonder_lights_once_stage_none (already-complete board lights nothing; finishing lights one Wonder, one pulse, one note); 250 tests pass, 1600x900 shot clean; test-only.
