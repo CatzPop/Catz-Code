@@ -8,6 +8,7 @@
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 pub mod demo;
 pub mod economy;
+pub mod perks;
 pub mod look;
 pub mod panel;
 pub mod save;
@@ -189,6 +190,11 @@ impl GameView {
 
     /// Opens a star's upgrade panel with some Matter in hand (the demo's `--panel`).
     pub fn demo_panel(&mut self, path: &str, matter: u64) { self.panel = Some(path.to_string()); self.save.matter = matter; }
+
+    /// Demo only (`--perks`): give a system upgrade levels so their look can be checked.
+    pub fn demo_levels(&mut self, path: &str, beacon: u32, observatory: u32, shipyard: u32) {
+        self.save.set_level(path, "beacon", beacon); self.save.set_level(path, "observatory", observatory); self.save.set_level(path, "shipyard", shipyard);
+    }
 
     /// Matter earned over all runs: the score.
     pub fn lifetime(&self) -> u64 { self.save.lifetime }
@@ -472,8 +478,9 @@ impl GameView {
                 let q = pts[k];
                 self.step_at.insert((sys.path.clone(), s.id), q);
                 if s.status == Status::Done {
-                    radial_glow(p, q, Vec2::splat(14.0 * sc.max(0.7)), col, 0.8);
-                    p.circle_filled(q, 2.4, Color32::WHITE);
+                    let og = perks::step_glow(self.save.level(&sys.path, "observatory"));
+                    radial_glow(p, q, Vec2::splat(14.0 * sc.max(0.7) * og), col, (0.8 * og).min(1.0));
+                    p.circle_filled(q, 2.4 * og.sqrt(), Color32::WHITE);
                 } else if Some(from + k) == next {
                     let pu = 0.5 + 0.5 * (t * 4.0).sin();
                     p.circle_stroke(q, 4.0 + pu * 3.0, Stroke::new(1.5, white(0.4 + pu * 0.6)));
@@ -515,7 +522,9 @@ impl GameView {
         planets.sort_by(|a, b| a.0.y.partial_cmp(&b.0.y).unwrap());
         let labels = mine.len() == 1;
         for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
+        perks::beacon_rings(p, c, col, self.save.level(&sys.path, "beacon"), sc, t);
         star(p, c, col, sc, t);
+        perks::escorts(p, c, col, self.save.level(&sys.path, "shipyard"), rings, sc, t, hash01(&sys.path) * TAU);
         for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y >= c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
         // Names on top of everything: a lone chat's, and any that needs you. Beside the planet, on the side away from the star.
         for (q, s, _) in planets.iter().filter(|(_, s, _)| labels || s.level == Level::You) {
