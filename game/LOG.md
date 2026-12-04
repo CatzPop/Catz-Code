@@ -261,3 +261,4 @@ S259 2026-12-04 241 Hole tooltip adds '<n> chats working' (Level::Busy count, ho
 S260 2026-12-04 cleanup: moved demo/test setters from lib.rs (496->475 lines) into demo_hooks.rs; no behaviour change; check, 133 tests, 1600x900 shot ok. 242-243 still open.
 S261 2026-12-04 242+243 242 was already built (lib.rs more-card tooltip, commit 60a6cb1); 243 shots at 800x500 and 2200x1200 reviewed, no overlaps; check, 133 tests ok; hover not verified. No open tasks left: next session adds new ones.
 S262 2026-12-04 244 Roster card gives the chat name priority over the project tag (tag min 25% width); added tasks 245-250; check, 133 tests, 1600x900 shot ok.
+S263 2026-12-04 245 Hover on today/week goal bars shows steps left + day streak (achievements::goal_tip/goal_rects, lib.rs); check, 134 tests, 1600x900 shot ok; hover not verified.
