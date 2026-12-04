@@ -94,9 +94,35 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     rows
 }
 
+/// Session id of the chat whose comms row or roster card the pointer is over.
+pub(crate) fn hovered_chat_id(q: Pos2, rows: &[(Rect, String, String, Color32, Option<String>)], cards: &[(Rect, usize)], chats: &[Chat]) -> Option<String> {
+    rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.clone())
+        .or_else(|| cards.iter().find(|(r, _)| r.contains(q)).and_then(|(_, i)| chats.get(*i)).map(|c| c.s.id.clone()))
+}
+
+/// Rings the planet of the chat under a comms row / roster card the pointer is on.
+pub(crate) fn hover_ring(p: &Painter, q: Pos2, rows: &[(Rect, String, String, Color32, Option<String>)], cards: &[(Rect, usize)], chats: &[Chat], planet_at: &std::collections::HashMap<String, Pos2>, sc: f32, t: f32) {
+    if let Some(&c) = hovered_chat_id(q, rows, cards, chats).as_ref().and_then(|id| planet_at.get(id)) {
+        let r = 6.5 * sc.max(0.7) + 5.0 + 1.5 * (t * 4.0).sin();
+        p.circle_stroke(c, r, Stroke::new(1.5, WARM));
+        p.circle_stroke(c, r + 4.0, Stroke::new(1.0, alpha(WARM, 0.3)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hovered_chat_id_prefers_row_and_ignores_outside() {
+        let row = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(50.0, 16.0));
+        let rows = vec![(row, String::new(), String::new(), WARM, Some("a".to_string()))];
+        assert_eq!(hovered_chat_id(Pos2::new(20.0, 15.0), &rows, &[], &[]), Some("a".to_string()));
+        assert_eq!(hovered_chat_id(Pos2::new(200.0, 15.0), &rows, &[], &[]), None);
+        // A card index that no longer exists is ignored, not a panic.
+        let cards = vec![(Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(20.0)), 9usize)];
+        assert_eq!(hovered_chat_id(Pos2::new(105.0, 105.0), &rows, &cards, &[]), None);
+    }
 
     #[test]
     fn tool_colour_by_tool_name() {

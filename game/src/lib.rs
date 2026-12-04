@@ -346,6 +346,8 @@ impl GameView {
             let proj = ch.sys.map(|k| systems[k].name.as_str());
             ui.interact(*r, ui.scope_id().with(("game_card_hover", *i)), egui::Sense::hover()).on_hover_text(comms_tip::card_tip(&ch.s.name, proj, ch.s.level, ch.s.live, if ch.s.started_at > 0.0 { look::now_ms() - ch.s.started_at } else { 0.0 }) + &comms_tip::share_line(ch.s.tokens_today, snap.tokens_today));
         }
+        // Hovering a comms row or roster card rings that chat's planet.
+        if self.panel.is_none() { if let Some(q) = ui.ctx().pointer_hover_pos() { hover_ring(&p, q, &comms_rows, &cards, &chats, &self.planet_at, lay.sc, t); } }
         if snap.ready && chats.is_empty() {
             let msg = if systems.is_empty() { "No projects or chats yet" } else { "Start a chat to feed the hole" };
             text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, msg, semibold(13.0), DIM);

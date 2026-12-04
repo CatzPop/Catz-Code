@@ -401,3 +401,4 @@ S399 2026-12-04 371 Test: chats with empty session id draw and a grid of in-test
 S400 2026-12-04 Cleanup: moved rank/roster_order from lib.rs (500 lines) into layout.rs (now ~480); no dead code or warnings found; 209 tests pass, shot viewed fine.
 S401 2026-12-04 372 Shots at 800x500/1000x600/2200x1200 reviewed: no overlaps or clipping; no code change; the demo wrote 1000x625 for the small sizes, so I never saw a true 800x500; 209 tests pass.
 S402 2026-12-04 373 HUD subtitle: lifetime Matter now compact via fmt_tokens; added tasks 374-378 (hover highlight, stats card check); 209 tests pass, shot viewed fine.
+S403 2026-12-04 374+375 Hover ring: pointer over a comms row or roster card rings that chat's planet (comms::hover_ring, pointer_hover_pos); added a unit test; 210 tests pass, shot unchanged without hover; the hover itself is not verified by any check.
