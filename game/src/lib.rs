@@ -7,6 +7,7 @@
 // Moving: disk particles, orbiting planets, flowing lane dashes, star rays. Events come from diffing snapshots (see `GameView::events`):
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 pub mod demo;
+pub mod combo;
 pub mod economy;
 pub mod perks;
 pub mod look;
@@ -178,12 +179,18 @@ pub struct GameView {
     carry: u64,
     /// Project path of the star whose upgrade panel is open.
     panel: Option<String>,
+    /// Attention combo, and when each chat started needing you (scene seconds).
+    combo: combo::Combo,
+    waiting: HashMap<String, f32>,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new() } }
+
+    /// Demo only (`--combo`): a live streak of `n` fast answers.
+    pub fn demo_combo(&mut self, n: u32, t: f32) { for _ in 0..n { self.combo.answered(1.0, t); } }
 
     /// Never reads or writes the save file (tests, the demo window).
     pub fn without_save(mut self) -> Self { self.save_path = None; self }
@@ -229,6 +236,8 @@ impl GameView {
                 match old.level.get(sid) {
                     None => { self.born.insert(sid.clone(), t); }
                     Some(&(was, _)) => {
+                        if was != Level::You && s.level == Level::You { self.waiting.insert(sid.clone(), t); }
+                        if was == Level::You && s.level != Level::You { if let Some(t0) = self.waiting.remove(sid) { self.combo.answered(t - t0, t); } }
                         if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
                         if was == Level::Busy && s.level == Level::Ready { earned.chats_done += 1; }
@@ -251,7 +260,9 @@ impl GameView {
                 }
             }
         }
+        self.waiting.retain(|id, _| now.level.get(id).is_some_and(|&(l, _)| l == Level::You));
         let gain = economy::income(earned, &mut self.carry);
+        let gain = self.combo.apply(gain, t);
         if gain > 0 { self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
         self.seen = if snap.ready { Some(now) } else { None };
@@ -300,6 +311,15 @@ impl GameView {
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
         let mt = format!("{} MATTER", self.save.matter);
         text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y), Align2::RIGHT_TOP, &mt, bold(22.0), Color32::from_rgb(255, 170, 70));
+        let streak = self.combo.streak(t);
+        if streak > 0 {
+            let left = self.combo.time_left(t);
+            let at = Pos2::new(lay.comms.left() - 16.0, tl.y + 26.0);
+            let r = text(&p, at, Align2::RIGHT_TOP, &format!("ATTENTION x{}.{}", self.combo.percent(t) / 100, self.combo.percent(t) % 100 / 10), semibold(12.0), alpha(ASK, 0.7 + 0.3 * left));
+            let bar = Rect::from_min_size(Pos2::new(r.left(), r.bottom() + 2.0), Vec2::new(r.width(), 2.0));
+            p.rect_filled(bar, 1.0, alpha(ASK, 0.2));
+            p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * left, 2.0)), 1.0, ASK);
+        }
         let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         comms(&p, lay.comms, &chats, &systems);
