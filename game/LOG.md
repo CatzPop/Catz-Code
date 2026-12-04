@@ -170,3 +170,4 @@ S168 2026-12-04 158 Caption gap under escort ships 14->18 px so project names st
 S169 2026-12-04 159 Dropped "Planet census" (needs new save field); added Big spender VII (100B spent) achievement + test row instead (covers 163); check, 111 tests, 1600x900 shot ok.
 S170 2026-12-04 cleanup: audited all files (<500 lines, no runtime unwrap, no dead code/warnings); no code change needed; check, 111 tests, 1600x900 shot ok.
 S171 2026-12-04 160 Stats panel already has Best attention combo and Days played rows (src/stats.rs:12,15); no code change; marked done.
+S172 2026-12-04 161 Wonder toast already shows the project name (src/events.rs:57 'Wonder lit: <name>'); no code change; marked done.
