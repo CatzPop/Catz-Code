@@ -1,0 +1,191 @@
+use super::*;
+
+fn earned(s: &save::Save, name: &str) -> bool {
+    let l = list(s);
+    assert!(l.iter().any(|a| a.0 == name), "no achievement named {name}");
+    l.iter().any(|a| a.0 == name && a.1)
+}
+
+/// Every number-threshold achievement: name, the Save field setter, and its threshold. One below must not earn, the threshold must.
+#[test]
+fn numeric_thresholds_split_exactly() {
+    type Set = fn(&mut save::Save, u64);
+    let cases: &[(&str, Set, u64)] = &[
+        ("7-day streak", |s, n| s.best_streak = n as _, 7),
+        ("30-day streak", |s, n| s.best_streak = n as _, 30),
+        ("100-day streak", |s, n| s.best_streak = n as _, 100),
+        ("10 steps in a day", |s, n| s.best_steps_day = n as _, 10),
+        ("50 steps in a day", |s, n| s.best_steps_day = n as _, 50),
+        ("100 steps in a day", |s, n| s.best_steps_day = n as _, 100),
+        ("Combo of 5", |s, n| s.best_combo = n as _, 5),
+        ("Combo of 10", |s, n| s.best_combo = n as _, 10),
+        ("Combo of 20", |s, n| s.best_combo = n as _, 20),
+        ("Combo of 30", |s, n| s.best_combo = n as _, 30),
+        ("10k Matter", |s, n| s.lifetime = n, 10_000),
+        ("1M Matter", |s, n| s.lifetime = n, 1_000_000),
+        ("100M Matter", |s, n| s.lifetime = n, 100_000_000),
+        ("1B Matter", |s, n| s.lifetime = n, 1_000_000_000),
+        ("10B Matter", |s, n| s.lifetime = n, 10_000_000_000),
+        ("100B Matter", |s, n| s.lifetime = n, 100_000_000_000),
+        ("First chat finished", |s, n| s.chats_done = n as _, 1),
+        ("100 chats finished", |s, n| s.chats_done = n as _, 100),
+        ("250 chats finished", |s, n| s.chats_done = n as _, 250),
+        ("500 chats finished", |s, n| s.chats_done = n as _, 500),
+        ("1000 chats finished", |s, n| s.chats_done = n as _, 1000),
+        ("5000 chats finished", |s, n| s.chats_done = n as _, 5000),
+        ("30 days played", |s, n| s.days_played = n as _, 30),
+        ("100 days played", |s, n| s.days_played = n as _, 100),
+        ("200 days played", |s, n| s.days_played = n as _, 200),
+        ("300 days played", |s, n| s.days_played = n as _, 300),
+        ("Big spender (1k spent)", |s, n| s.spent = n, 1_000),
+        ("Big spender II (100k spent)", |s, n| s.spent = n, 100_000),
+        ("Big spender III (1M spent)", |s, n| s.spent = n, 1_000_000),
+        ("Big spender IV (100M spent)", |s, n| s.spent = n, 100_000_000),
+        ("100 steps done", |s, n| s.steps_done = n as _, 100),
+        ("500 steps done", |s, n| s.steps_done = n as _, 500),
+        ("1000 steps done", |s, n| s.steps_done = n as _, 1000),
+        ("2000 steps done", |s, n| s.steps_done = n as _, 2000),
+        ("5000 steps done", |s, n| s.steps_done = n as _, 5000),
+        ("10000 steps done", |s, n| s.steps_done = n as _, 10000),
+        ("20000 steps done", |s, n| s.steps_done = n as _, 20000),
+        ("Weekly goal", |s, n| s.best_steps_week = n as _, WEEKLY_GOAL as u64),
+    ];
+    for (name, set, at) in cases {
+        let mut s = save::Save::default();
+        set(&mut s, at - 1);
+        assert!(!earned(&s, name), "{name} earned one below {at}");
+        set(&mut s, *at);
+        assert!(earned(&s, name), "{name} not earned at {at}");
+    }
+}
+
+#[test]
+fn wonder_count_thresholds() {
+    for (name, at) in [("First Wonder", 1), ("10 wonders", 10), ("25 wonders", 25), ("50 wonders", 50)] {
+        let mut s = save::Save::default();
+        for i in 0..at - 1 { s.wonders.insert(format!("p{i}")); }
+        assert!(!earned(&s, name), "{name} one short");
+        s.wonders.insert("last".into());
+        assert!(earned(&s, name), "{name} at {at}");
+    }
+}
+
+#[test]
+fn flag_achievements_follow_their_flags() {
+    let cases: &[(&str, fn(&mut save::Save))] = &[
+        ("Night owl (chat done 0-5h)", |s| s.night_owl = true),
+        ("Full house (every system live)", |s| s.full_house = true),
+        ("Five-system empire", |s| s.five_systems = true),
+        ("Rich (10k unspent)", |s| s.rich = true),
+    ];
+    for (name, set) in cases {
+        let mut s = save::Save::default();
+        assert!(!earned(&s, name));
+        set(&mut s);
+        assert!(earned(&s, name), "{name}");
+    }
+}
+
+#[test]
+fn fresh_reports_new_earned() {
+    let mut s = save::Save::default();
+    let n = list(&s).iter().filter(|a| a.1).count();
+    assert_eq!(fresh(n, &list(&s)), None);
+    s.best_combo = 5;
+    assert_eq!(fresh(n, &list(&s)), Some("Combo of 5"));
+    assert_eq!(fresh(n + 1, &list(&s)), None);
+}
+
+#[test]
+fn fresh_ignores_stale_counts_and_empty_lists() {
+    assert_eq!(fresh(0, &[]), None);
+    assert_eq!(fresh(99, &list(&save::Save::default())), None);
+    let s = save::Save { best_combo: 5, ..Default::default() };
+    assert_eq!(fresh(99, &list(&s)), None, "a count above the earned total reports nothing");
+}
+
+#[test]
+fn list_names_unique_and_fresh_save_earns_none() {
+    let l = list(&save::Save::default());
+    let mut names: Vec<&str> = l.iter().map(|a| a.0).collect();
+    assert!(names.iter().all(|n| !n.is_empty()));
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), l.len(), "duplicate achievement name");
+    assert!(l.iter().all(|a| !a.1), "a fresh save must earn nothing");
+}
+
+#[test]
+fn list_length_is_stable_across_saves() {
+    let a = list(&save::Save::default()).len();
+    let b = list(&save::Save { steps_done: 5000, best_combo: 50, ..Default::default() }).len();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn night_window_is_midnight_to_five_utc() {
+    assert!(is_night(0) && is_night(4 * 3_600 + 3_599) && is_night(86_400 * 7 + 60) && is_night(86_400 + 60));
+    assert!(!is_night(5 * 3_600) && !is_night(86_399));
+}
+
+#[test]
+fn note_steps_zero_changes_nothing() {
+    let mut s = save::Save::default();
+    note_steps(&mut s, 0, 100);
+    assert_eq!((s.steps_day, s.steps_day_n, s.best_steps_day), (0, 0, 0));
+}
+
+#[test]
+fn goal_progress_caps_and_resets() {
+    let mut s = save::Save::default();
+    note_steps(&mut s, 7, 100);
+    assert_eq!(goal_progress(&s, 100), (5, 5));
+    assert_eq!(goal_progress(&s, 101), (0, 5));
+}
+
+#[test]
+fn week_goal_accumulates_and_resets() {
+    let mut s = save::Save::default();
+    note_steps(&mut s, 12, 700);
+    note_steps(&mut s, 12, 704);
+    assert_eq!(week_progress(&s, 705), (20, 20));
+    assert!(earned(&s, "Weekly goal"));
+    assert_eq!(week_progress(&s, 707), (0, 20));
+    note_steps(&mut s, 3, 707);
+    assert_eq!((s.steps_week_n, s.best_steps_week), (3, 24));
+}
+
+#[test]
+fn steps_count_per_day() {
+    let mut s = save::Save::default();
+    note_steps(&mut s, 6, 100);
+    note_steps(&mut s, 5, 100);
+    assert_eq!(s.best_steps_day, 11);
+    note_steps(&mut s, 2, 101);
+    assert_eq!((s.steps_day_n, s.best_steps_day), (2, 11));
+    assert!(earned(&s, "10 steps in a day"));
+}
+
+#[test]
+fn maxed_system_needs_all_four_at_max() {
+    let mut s = save::Save::default();
+    assert!(!earned(&s, "Maxed system"));
+    for k in ["beacon", "observatory", "shipyard"] { s.set_level("p", k, upgrades::MAX_LEVEL); }
+    s.set_level("p", "relay", upgrades::MAX_LEVEL - 1);
+    assert!(!maxed_system(&s));
+    s.set_level("p", "relay", upgrades::MAX_LEVEL);
+    assert!(earned(&s, "Maxed system"));
+}
+
+#[test]
+fn full_house_needs_a_live_chat_per_project() {
+    let mut w = world::World::default();
+    assert!(!is_full_house(&w));
+    w.projects = vec![Default::default(), Default::default()];
+    w.chats = vec![world::Chat { project: Some(0), live: true, ..Default::default() }];
+    assert!(!is_full_house(&w));
+    w.chats.push(world::Chat { project: Some(1), live: false, ..Default::default() });
+    assert!(!is_full_house(&w));
+    w.chats[1].live = true;
+    assert!(is_full_house(&w));
+}
