@@ -366,3 +366,4 @@ S364 2026-12-04 336 Stats card 'Wonders per day' row + tip + test (stats.rs; 186
 S365 2026-12-04 337 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or broken layout. Queued tasks 338-342. No code changed, so check/test not rerun.
 S366 2026-12-04 339 Stats card "Tokens per chat" row + tip + test (stats.rs; 186 tests, check ok, 1600x900 shot ok). Task 338 was already done earlier, ticked. Stats card not seen in shot.
 S367 2026-12-04 340 Already covered: the roster card tooltip (lib.rs Hit::Chat) shows pressure::context_line for the whole card incl. the energy bar. Ticked, no code changed, check/test not rerun.
+S368 2026-12-04 341 Already covered: comms rows show the full wrapped message on hover (comms_tip::lines, lib.rs comms hover) when the row text is truncated. Ticked, no code changed, check/test not rerun.
