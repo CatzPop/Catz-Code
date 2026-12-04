@@ -127,3 +127,4 @@ S125 2026-12-04 (result): 125 tests + check green, 1600x900 shot ok; ignore 'che
 S126 2026-12-04 100B milestone mark (MARKS now 10, tier 0..=10) + tests; task 119 was already done earlier.
 S127 2026-12-04 25 wonders achievement + test; 126 tests, check, 1600x900 shot ok.
 S128 2026-12-04 stats next-milestone row (13 rows) + test; 126 tests, check, shot ran (card closed in shot, not eyeballed).
+S129 2026-12-04 10000 steps achievement + test; 127 tests, check, 1600x900 shot ok.

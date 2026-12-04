@@ -121,5 +121,5 @@
 - [x] 120. Milestone marks: add 100B lifetime Matter mark + label test.
 - [x] 121. Achievement "25 wonders" (wonders.len()).
 - [x] 122. Stats card: show lifetime Matter next-milestone row.
-- [ ] 123. Achievement "5000 chats"-free: "10000 steps done" (steps_done).
+- [x] 123. Achievement "5000 chats"-free: "10000 steps done" (steps_done).
 - [ ] 124. Shots at 800x500/1000x600/2200x1200, review overlaps.
