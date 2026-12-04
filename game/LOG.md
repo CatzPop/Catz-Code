@@ -346,3 +346,4 @@ S344 2026-12-04 318 Roster needs-note tooltip adds 'N waiting 10+ min' (pressure
 S345 2026-12-04 319 'Back from the void' toast when a 10m+ needs-you chat is answered (toasts::is_stale_wait, tested; 180 tests, check ok, 1600x900 shot ok). Toast not seen in shot (needs live wait), not verified live.
 S346 2026-12-04 320 Stats card 'Stale waits cleared' row (save.stale_cleared, saved+round-trip tested, counted in events.rs; 180 tests, check ok, 1600x900 shot ok). Row only in open stats card, not seen live.
 S347 2026-12-04 321 Shots at 800x500/1000x600/2200x1200 reviewed (1600x900 earlier): no overlaps or clipping seen; no code change. Check/test not rerun (no code touched).
+S348 2026-12-04 322 Stats card 'Matter per upgrade' row; tasks 323-327 added (game is feature-saturated; next sessions should favour visual polish over more stat rows).

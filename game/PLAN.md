@@ -321,3 +321,9 @@
 - [x] 319. Toast when a stale (10m+) needs-you chat is finally answered ("Back from the void").
 - [x] 320. Stats card: "Stale waits cleared" saved count row.
 - [x] 321. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 322. Stats card: "Matter per upgrade" row (invested / levels bought).
+- [ ] 323. Stats card: "Matter per wonder" row (lifetime / wonders, 0 without wonders).
+- [ ] 324. Hole tooltip: add today's chats-finished-per-hour pace when 2+ finished today.
+- [ ] 325. Roster: busiest-project name gets a small dot in its card tag (stats::busiest).
+- [ ] 326. Stats card: "Best Matter day" saved max of Matter earned in one day.
+- [ ] 327. Shots at 800x500/1000x600/2200x1200, review overlaps.
