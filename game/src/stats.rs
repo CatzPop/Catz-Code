@@ -265,4 +265,16 @@ mod tests {
         for i in 0..10 { w.insert(format!("/p/x{i}")); }
         assert!(wonders_tip(&w).contains("+4 more"));
     }
+
+    #[test]
+    fn wonders_tip_edges() {
+        let mut w = std::collections::BTreeSet::new();
+        w.insert("/".to_string());
+        assert!(wonders_tip(&w).contains("• /"), "root path falls back to the full path");
+        let mut w = std::collections::BTreeSet::new();
+        for i in 0..8 { w.insert(format!("/p/x{i}")); }
+        let t = wonders_tip(&w);
+        assert_eq!(t.matches('•').count(), 8);
+        assert!(!t.contains("more"), "exactly 8 shows no overflow line");
+    }
 }
