@@ -259,3 +259,4 @@ S257 2026-12-04 239 Added layout test captions_clear_of_own_lane (4 sizes, n=1..
 S258 2026-12-04 240 Goal bars now count as a caption obstacle (lib.rs) so step titles flip below the star instead of grazing them; check, 132 tests, 1000x600 shot ok (Catz Code title clear). 241-243 open.
 S259 2026-12-04 241 Hole tooltip adds '<n> chats working' (Level::Busy count, hole_tip.rs + lib.rs); check, 133 tests, 1600x900 shot ok; hover not verified. 242-243 open.
 S260 2026-12-04 cleanup: moved demo/test setters from lib.rs (496->475 lines) into demo_hooks.rs; no behaviour change; check, 133 tests, 1600x900 shot ok. 242-243 still open.
+S261 2026-12-04 242+243 242 was already built (lib.rs more-card tooltip, commit 60a6cb1); 243 shots at 800x500 and 2200x1200 reviewed, no overlaps; check, 133 tests ok; hover not verified. No open tasks left: next session adds new ones.

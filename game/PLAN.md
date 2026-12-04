@@ -240,5 +240,5 @@
 - [x] 239. Test: captions never intersect their own lane at several sizes.
 - [x] 240. Constellation title "4. Step 4" of Catz Code grazes the weekly goal text at 1000x600: dodge goal bars.
 - [x] 241. Hole tooltip: show chats currently busy count.
-- [ ] 242. Roster "+9 more" card tooltip lists hidden chats' names.
-- [ ] 243. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 242. Roster "+9 more" card tooltip lists hidden chats' names.
+- [x] 243. Shots at 800x500/1000x600/2200x1200, review overlaps.
