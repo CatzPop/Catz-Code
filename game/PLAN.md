@@ -520,5 +520,5 @@
 - [x] 493. Shot at 1440x900 with --projects 7 --chats 30 (many need-you), note nits. (nit: 'Chat number 9' ship label under Website touches the COMMS panel's left edge.)
 - [x] 494. Fix the worst nit found by 492-493. (layout.rs keeps star+name boxes off the STATS pill.)
 - [x] 495. Audit src for files over 450 lines (stats.rs 455) and split the largest cleanly if it is over 480.
-- [ ] 496. Shot with --projects 2 --chats 3 at 1920x1080, note nits.
+- [x] 496. Shot with --projects 2 --chats 3 at 1920x1080, note nits. Nits: ship label "Chat number 1" sits tight against the ship ring; otherwise clean.
 - [ ] 497. Fix the worst nit found by 496, then plan a new round.

@@ -531,3 +531,4 @@ S529 2026-12-04 493: shot 1440x900 (7 projects, 30 chats) reviewed; nit: 'Chat n
 S530 2026-12-04 cleanup: stats::per_day now takes u64 days, removed 6 repeated u32 clamp casts, added large-value test; no files over 500 lines (max stats.rs 455), no dead code/warnings found; 268 tests pass, 1600x900 shot clean; tasks 494-497 still open.
 S531 2026-12-04 494: layout.rs now keeps system star/name boxes off the STATS pill (800x600 'Space shooter' no longer covers it); 268 tests pass, shot checked; 'Chat number 9' label vs COMMS edge nit left; tasks 495-497 open.
 S532 2026-12-04 495: audited src sizes, max stats.rs 456 (under 480 threshold), no split needed; no code change; tasks 496-497 open.
+S533 2026-12-04 496: 1920x1080 shot with 2 projects/3 chats is clean; only nit is the ship label hugging its ring (for 497); no code change; task 497 open.
