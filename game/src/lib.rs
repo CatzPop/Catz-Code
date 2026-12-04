@@ -279,7 +279,8 @@ impl GameView {
         // HUD: title, back button, comms log, roster.
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
         let (needs_rect, ctx_rect) = self.draw_roster_note(&p, &lay, &chats, t);
-        self.draw_title_hud(ui, &p, &lay, rect, snap, (systems.len(), chats.len()), five, t);
+        let sys_counts: Vec<(&str, usize)> = systems.iter().map(|s| (s.name.as_str(), s.chats.len())).collect();
+        self.draw_title_hud(ui, &p, &lay, rect, snap, (systems.len(), chats.len()), &sys_counts, five, t);
         // Esc closes the stats card first, else the upgrade panel.
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) { if self.stats_open { self.stats_open = false; } else { self.panel = None; } }
         self.draw_toasts(&p, tl, t);

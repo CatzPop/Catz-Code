@@ -80,9 +80,26 @@ pub(crate) fn systems_tip(names: &[&str], max: usize) -> String {
     s
 }
 
+/// Tooltip for the "N worlds" part: the `max` busiest systems by chat count (ties keep scene order), empty ones skipped.
+pub(crate) fn worlds_tip(counts: &[(&str, usize)], max: usize) -> String {
+    let mut v: Vec<(&str, usize)> = counts.iter().copied().filter(|c| c.1 > 0).collect();
+    if v.is_empty() { return "No worlds yet: start a chat in Claude Code".to_string(); }
+    v.sort_by_key(|c| std::cmp::Reverse(c.1));
+    let parts: Vec<String> = v.iter().take(max.max(1)).map(|(n, c)| format!("{n} {c}")).collect();
+    format!("Busiest systems: {}", parts.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{matter_size, subtitle, systems_tip};
+    use super::{matter_size, subtitle, systems_tip, worlds_tip};
+
+    #[test]
+    fn worlds_tip_ranks_busiest() {
+        assert!(worlds_tip(&[], 3).starts_with("No worlds"));
+        assert!(worlds_tip(&[("a", 0)], 3).starts_with("No worlds"));
+        assert_eq!(worlds_tip(&[("a", 1), ("b", 4), ("c", 2), ("d", 3)], 3), "Busiest systems: b 4, d 3, c 2");
+        assert_eq!(worlds_tip(&[("a", 2), ("b", 2)], 3), "Busiest systems: a 2, b 2");
+    }
 
     #[test]
     fn systems_tip_lists_and_truncates() {

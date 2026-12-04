@@ -7,7 +7,7 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 
 impl GameView {
     /// Draws the title, MATTER, combo badge, burn pill (a click toggles it) and subtitle; `tl` is the title's top-left.
-    pub(crate) fn draw_title_hud(&mut self, ui: &mut egui::Ui, p: &Painter, lay: &Layout, rect: Rect, snap: &World, (systems, chats): (usize, usize), five: Option<f32>, t: f32) {
+    pub(crate) fn draw_title_hud(&mut self, ui: &mut egui::Ui, p: &Painter, lay: &Layout, rect: Rect, snap: &World, (systems, chats): (usize, usize), sys_counts: &[(&str, usize)], five: Option<f32>, t: f32) {
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
         text(p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
@@ -60,6 +60,12 @@ impl GameView {
         if sub.chars().count() as f32 * 6.8 <= room && sys_w <= sub_rect.width() {
             let names: Vec<&str> = snap.projects.iter().map(|p| p.name.as_str()).collect();
             ui.interact(Rect::from_min_size(sub_rect.min, Vec2::new(sys_w, sub_rect.height())), ui.scope_id().with("game_systems_hover"), egui::Sense::hover()).on_hover_text(hud::systems_tip(&names, 8));
+            // "N worlds" sits after "N systems · ".
+            let wx = (sys_w / 6.8) + 3.0;
+            let wl = (chats.to_string().chars().count() + if chats == 1 { 6 } else { 7 }) as f32;
+            if (wx + wl) * 6.8 <= sub_rect.width() {
+                ui.interact(Rect::from_min_size(sub_rect.min + Vec2::new(wx * 6.8, 0.0), Vec2::new(wl * 6.8, sub_rect.height())), ui.scope_id().with("game_worlds_hover"), egui::Sense::hover()).on_hover_text(hud::worlds_tip(sys_counts, 3));
+            }
         }
     }
 }
