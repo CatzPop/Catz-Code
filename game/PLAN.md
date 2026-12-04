@@ -71,7 +71,7 @@
 - [x] 70. Upgrade panel: show Matter cost of the next level greyed when unaffordable with how much is missing.
 - [x] 71. Shots at 800x500/1000x600/2200x1200, fix overlaps (stats card went two-column when short; drawn over goal bars).
 - [x] 72. Achievement "Big spender" (1k Matter spent on upgrades).
-- [ ] 73. Achievement "Maxed system" (first system with every upgrade maxed / crown).
+- [x] 73. Achievement "Maxed system" (first system with every upgrade maxed / crown).
 - [ ] 74. Achievement "Night owl": finish a chat between 00:00 and 05:00 (needs a saved flag).
 - [ ] 75. Comms: collapse repeated identical lines ("x3") so the log is less noisy.
 - [ ] 76. Planet labels ("Chat number 9") avoid overlapping ships/other labels near a crowded star.

@@ -16,7 +16,13 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Weekly goal", s.best_steps_week >= WEEKLY_GOAL),
         ("30-day streak", s.best_streak >= 30),
         ("Big spender (1k spent)", s.spent >= 1_000),
+        ("Maxed system", maxed_system(s)),
     ]
+}
+
+/// True when some system has every system-scope upgrade at the top level.
+pub fn maxed_system(s: &save::Save) -> bool {
+    s.upgrades.keys().any(|path| upgrades::of_scope(upgrades::Scope::System).all(|u| s.level(path, u.key) >= upgrades::MAX_LEVEL))
 }
 
 /// Name of an achievement earned since `prev` earned ones were known (the last one if several), else None.
@@ -135,6 +141,17 @@ mod tests {
         assert!(!list(&s)[11].1);
         s.spent = 1_000;
         assert!(list(&s)[11].1);
+    }
+
+    #[test]
+    fn maxed_system_needs_all_four_at_max() {
+        let mut s = save::Save::default();
+        assert!(!list(&s)[12].1);
+        for k in ["beacon", "observatory", "shipyard"] { s.set_level("p", k, upgrades::MAX_LEVEL); }
+        s.set_level("p", "relay", upgrades::MAX_LEVEL - 1);
+        assert!(!maxed_system(&s));
+        s.set_level("p", "relay", upgrades::MAX_LEVEL);
+        assert!(list(&s)[12].1);
     }
 
     #[test]
