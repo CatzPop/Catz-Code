@@ -107,7 +107,17 @@ mod tests {
         assert_eq!(c.streak(0.0), 1, "waiting exactly FAST still counts as fast");
         assert_eq!(c.streak(HOLD), 1, "streak lives through exactly HOLD seconds");
         assert_eq!(c.streak(HOLD + 0.01), 0);
-        assert_eq!(c.apply(u64::MAX, 0.0) / 100 > 0, true, "huge gain does not overflow-panic");
+        assert!(c.apply(u64::MAX, 0.0) / 100 > 0, "huge gain does not overflow-panic");
+    }
+
+    #[test]
+    fn rapid_answers_never_pass_the_cap() {
+        let mut c = Combo::default();
+        for _ in 0..1000 { c.answered(0.0, 5.0); assert!(c.streak(5.0) <= MAX_STREAK); }
+        assert_eq!(c.streak(5.0), MAX_STREAK);
+        for _ in 0..1000 { c.answered_wide(100.0, 5.0, 400); }
+        assert_eq!(c.streak(5.0), MAX_STREAK, "wide windows don't lift the cap");
+        assert_eq!(c.percent(5.0), 100 + MAX_STREAK as u64 * PCT_PER_STEP);
     }
 
     #[test]
