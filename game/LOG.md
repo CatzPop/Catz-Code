@@ -286,3 +286,4 @@ S284 2026-12-04 264 lib.rs split: toast block moved to toasts.rs (503 -> 473 lin
 S285 2026-12-04 265 Roster needs-note and count badge moved to hud.rs (draw_roster_note; lib.rs 473 -> 445 lines); check, 146 tests, 1600x900 shot unchanged. Clicks on the note not covered.
 S286 2026-12-04 266 Wonders row tooltip lists earned wonders by folder name (stats::wonders_tip, first 8 + N more, test); check, 147 tests, 1600x900 shot ok. Hover itself not seen (stats card closed in shot).
 S287 2026-12-04 267 Hover a needs-you comms row adds a 'waiting 4m 12s' tooltip line (comms_tip::waited, merged with the cut-row tip, test); check, 148 tests, 1600x900 shot ok. Hover not seen in a shot.
+S288 2026-12-04 268 Shots at 800x500, 1000x600, 2200x1200 read: no overlaps or clipping (comms rows and roster cards cut with ellipsis as designed); no code change, check/test not rerun.
