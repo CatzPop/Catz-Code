@@ -123,6 +123,15 @@ mod tests {
     }
 
     #[test]
+    fn invested_ignores_unknown_and_global_keys() {
+        let mut s = crate::save::Save::default();
+        s.set_level("p", "no-such-upgrade", 5);
+        s.set_level("p", "decompressor", 2);
+        assert_eq!(invested(&s, "p"), 0);
+        assert_eq!(invested_total(&s), 0);
+    }
+
+    #[test]
     fn levels_line_lists_owned() {
         let mut s = crate::save::Save::default();
         assert_eq!(levels_line(&s, "p"), "no upgrades yet");
