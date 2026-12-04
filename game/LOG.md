@@ -174,3 +174,4 @@ S172 2026-12-04 161 Wonder toast already shows the project name (src/events.rs:5
 S173 2026-12-04 162 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps beyond a ship touching the Space shooter caption at 800x500 (minor); no code change.
 S174 2026-12-04 164 Caption gap 18->22 px so escort ships clear it at small sizes; added tasks 165-169 (plan had none left); check, 111 tests, 1600x900 shot ok; 800x500 not re-shot.
 S175 2026-12-04 165 Shots at 800x500, 1000x600(not viewed), 2200x1200 reviewed: no caption/ship overlaps; no code change.
+S176 2026-12-04 166 Added layout test captions_never_overlap_at_five_sizes (n=1..9, 5 sizes, 150px-wide captions, passes); check, 112 tests, 1600x900 shot ok.

@@ -90,6 +90,27 @@ mod tests {
         }
     }
 
+    /// System captions (same y formula as scene.rs, 29 px tall, 150 px wide) never overlap each other.
+    #[test]
+    fn captions_never_overlap_at_five_sizes() {
+        for (w, h) in [(800.0, 500.0), (1000.0, 600.0), (1600.0, 900.0), (2200.0, 1200.0), (1280.0, 720.0)] {
+            for n in 1..=9usize {
+                let l = layout(n, 6, Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+                for rings in [1.0_f32, 4.0] {
+                    let caps: Vec<Rect> = l.systems.iter().map(|c| {
+                        let ny = c.y + (34.0 + rings * 20.0) * l.sc * 0.42 + 22.0 * l.sc.max(0.8);
+                        Rect::from_min_max(Pos2::new(c.x - 75.0, ny), Pos2::new(c.x + 75.0, ny + 29.0))
+                    }).collect();
+                    for i in 0..caps.len() {
+                        for j in i + 1..caps.len() {
+                            assert!(!caps[i].intersects(caps[j]), "{w}x{h} n={n} rings={rings}: captions {i} and {j} overlap");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn roster_cols_grow_with_width() {
         assert!(roster_grid(3000.0).0 >= roster_grid(800.0).0);
