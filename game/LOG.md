@@ -140,3 +140,4 @@ S138 2026-12-04 Big spender III (1M spent) achievement + test; 134 tests, check,
 S139 2026-12-04 Combo of 20 achievement + test; 135 tests, check, 1600x900 shot ok.
 S140 2026-12-04 cleanup: no dead code, no warnings, all files <500 lines; added layout.rs roster_grid tests; 137 tests, check, 1600x900 shot ok.
 S141 2026-12-04 shots review (task 133): 800x500 shows WEEK pill touching a step label and +8 float on a caption; 2200x1200 clean; added tasks 134-137. No code change.
+S142 2026-12-04 134 pills dodge step nodes (scene.rs pushes node rect to captions); S141 had not actually added tasks, added 135-139; check, tests, 800x500 shot ok.

@@ -165,6 +165,8 @@ impl GameView {
                     p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
                     text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
                     self.captions.push(tr);
+                    // The next-step node itself also counts, so the 5H/WEEK pills dodge it.
+                    self.captions.push(Rect::from_center_size(q, Vec2::splat(14.0)));
                 } else if s.status == Status::Working {
                     radial_glow(p, q, Vec2::splat(9.0), STEP, 0.45);
                     p.circle_filled(q, 2.0, alpha(STEP, 0.9));
