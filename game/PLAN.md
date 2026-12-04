@@ -203,5 +203,5 @@
 - [x] 202. Stop adding threshold achievements; show "next goal" progress ("n to go") for the first unearned number achievement in the stats card.
 - [x] 203. Demo flag to open the stats card in `--shot` so the card can be reviewed.
 - [x] 204. Review stats card shot at 800x500 and 1600x900, fix overlaps.
-- [ ] 205. Hover a system star: tooltip with its upgrade levels and board progress.
+- [x] 205. Hover a system star: tooltip with its upgrade levels and board progress. (Already in lib.rs Hit::Star.)
 - [ ] 206. Roster: tooltip with full chat name on hover for truncated names.
