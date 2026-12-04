@@ -249,3 +249,4 @@ S247 2026-12-04 230 Chat/roster-card tooltip already showed full name+project; a
 S248 2026-12-04 231 Wonder toast 'Wonder lit: <project>' (gold pill under the Matter line, after milestone/achievement toasts; events.rs, lib.rs, test); check, 129 tests, 1600x900 shot ok; toast itself not seen in shot.
 S249 2026-12-04 232 Shots at 800x500, 1000x600, 2200x1200 reviewed: no breakage; minor overlaps (lane over caption, need-you strip near caption, node under comms) logged as tasks 233-237. No code change; check/test not rerun (docs only).
 S250 2026-12-04 cleanup: no dead pub fns or warnings found, all files <500 lines; balance.rs test imports tidied, economy test for exact-multiple carry added; check, 130 tests, 1600x900 shot ok. Tasks 233-237 still open.
+S251 2026-12-04 233 System captions now sit on a dark pill so lane glow doesn't cut through (scene.rs); check, 130 tests, 1600x900 shot ok; 1000x600 not viewed.

@@ -220,6 +220,7 @@ impl GameView {
         }
         let name = fit(p, &sys.name, bold(13.0), 200.0);
         let ny = c.y + (34.0 + rings.max(1) as f32 * 20.0) * sc * 0.42 + 22.0 * sc.max(0.8);
+        { let pw = text_w(p, &name, bold(13.0)).max(text_w(p, &lit_label, semibold(10.0))); p.rect_filled(Rect::from_min_max(Pos2::new(c.x - pw / 2.0 - 5.0, ny - 1.0), Pos2::new(c.x + pw / 2.0 + 5.0, ny + 30.0)), 5.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150)); }
         text(p, Pos2::new(c.x + 1.0, ny + 1.0), Align2::CENTER_TOP, &name, bold(13.0), Color32::from_black_alpha(180));
         text(p, Pos2::new(c.x, ny), Align2::CENTER_TOP, &name, bold(13.0), Color32::WHITE);
         text(p, Pos2::new(c.x, ny + 16.0), Align2::CENTER_TOP, &lit_label, semibold(10.0), alpha(col, 0.95));
