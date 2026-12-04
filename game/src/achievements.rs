@@ -20,6 +20,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Night owl (chat done 0-5h)", s.night_owl),
         ("Full house (every system live)", s.full_house),
         ("100 steps done", s.steps_done >= 100),
+        ("Five-system empire", s.five_systems),
     ]
 }
 
@@ -188,6 +189,12 @@ mod tests {
         w.chats[1].live = true;
         assert!(is_full_house(&w));
         assert!(list(&save::Save { full_house: true, ..Default::default() })[14].1);
+    }
+
+    #[test]
+    fn five_systems_flag_lists() {
+        assert!(!list(&save::Save::default())[16].1);
+        assert!(list(&save::Save { five_systems: true, ..Default::default() })[16].1);
     }
 
     #[test]

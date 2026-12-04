@@ -75,6 +75,7 @@ impl GameView {
         achievements::note_steps(&mut self.save, earned.steps_done as u32, streak::today());
         if earned.chats_done > 0 && !self.save.night_owl && achievements::is_night(achievements::now_secs()) { self.save.night_owl = true; }
         if snap.ready && !self.save.full_house && achievements::is_full_house(snap) { self.save.full_house = true; self.dirty = true; }
+        if snap.ready && !self.save.five_systems && snap.projects.len() >= 5 { self.save.five_systems = true; self.dirty = true; }
         self.save.best_combo = self.save.best_combo.max(self.combo.streak(t));
         if earned.chats_done > 0 || earned.steps_done > 0 { self.dirty = true; }
         let gain = self.combo.apply(gain, t);
