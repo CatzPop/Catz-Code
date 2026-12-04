@@ -257,6 +257,13 @@ mod tests {
     }
 
     #[test]
+    fn matter_rows_stay_compact_with_huge_totals() {
+        let mut s = save::Save::default();
+        s.lifetime = u64::MAX; s.spent = u64::MAX; s.tokens_fed = u64::MAX; s.best_matter_day = u64::MAX; s.days_played = 1; s.chats_done = 1;
+        for (k, v) in rows(&s) { if k.contains("Matter") || k.starts_with("Tokens") { assert!(v.len() <= 16, "{k} not compact: {v}"); } }
+    }
+
+    #[test]
     fn achievements_wrap_only_when_long_wide_and_room() {
         assert_eq!(ach_cols(true, 21, 1600.0), 2);
         assert_eq!(ach_cols(true, 20, 1600.0), 1);
