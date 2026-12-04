@@ -125,6 +125,17 @@ mod tests {
     }
 
     #[test]
+    fn hovered_row_without_id_falls_back_to_card() {
+        let at = Pos2::new(20.0, 15.0);
+        let rows = vec![(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(50.0, 16.0)), String::new(), String::new(), WARM, None)];
+        let cards = vec![(Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::splat(40.0)), 0usize)];
+        let info = ChatInfo { id: "c0".to_string(), ..Default::default() };
+        let chats = vec![Chat { s: &info, sys: None }];
+        assert_eq!(hovered_chat_id(at, &rows, &[], &[]), None);
+        assert_eq!(hovered_chat_id(at, &rows, &cards, &chats), Some("c0".to_string()));
+    }
+
+    #[test]
     fn tool_colour_by_tool_name() {
         assert_eq!(tool_col(None), BUSY);
         assert_eq!(tool_col(Some("Thinking")), BUSY);
