@@ -21,6 +21,7 @@ impl GameView {
                     let mut v = vec![(s.name.clone(), bold(12.5), Color32::WHITE), (proj, semibold(10.5), ch.sys.map_or(DIM, |k| systems[k].color)),
                         (tool, FontId::monospace(10.5), tool_col(s.last_activity.as_deref()).lerp_to_gamma(Color32::WHITE, 0.3)), (ctx, FontId::monospace(10.5), SUB)];
                     if !when.is_empty() { v.push((when.join(" · "), FontId::monospace(10.5), SUB)); }
+                    if s.level == Level::You && s.last_ts > 0.0 { v.push((format!("needs you · {}", comms_tip::waited(look::now_ms() - s.last_ts)), FontId::monospace(10.5), ASK)); }
                     v.push(("click: open the chat".into(), FontId::proportional(10.0), DIMV));
                     v
                 }

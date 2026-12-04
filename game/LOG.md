@@ -553,3 +553,4 @@ S551 2026-12-04 515: 514 had no nits, nothing to fix; check ok, 268 tests pass i
 S552 2026-12-04 516: check ok, 268 tests pass in 8.1 s (test cmd wall 8.4 s), 1600x900 shot clean; no code change; plan has no open tasks left.
 S553 2026-12-04 517: needs-you planets get a red arc that fills over 10 min of waiting (pressure::wait_fraction + test); check ok, 269 tests pass, 1600x900 shot shows arcs on the 4m/9m waits; hover/click not verified. Added tasks 518-521.
 S554 2026-12-04 518: needs-you roster cards read "HOLDING · waiting 4m" (comms_tip::orbit_line + test); check ok, 270 tests pass, 1600x900 shot shows 9m/4m fit uncut; unknown ts falls back to old text.
+S555 2026-12-04 519: chat hover tooltip gets a red 'needs you · waiting 4m 12s' line for needs-you chats (hover.rs); check ok, 270 tests pass, shot ran; hover not verified.
