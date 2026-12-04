@@ -5,6 +5,7 @@ use super::*;
 pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
     vec![
         ("Lifetime Matter", s.lifetime.to_string()),
+        ("Tokens fed", s.tokens_fed.to_string()),
         ("Chats finished", s.chats_done.to_string()),
         ("Steps done", s.steps_done.to_string()),
         ("Best attention combo", format!("{} in a row", s.best_combo)),
@@ -51,16 +52,17 @@ mod tests {
 
     #[test]
     fn rows_show_saved_numbers() {
-        let s = save::Save { lifetime: 12, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
+        let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 7);
-        assert_eq!(r[1].1, "3");
-        assert_eq!(r[3].1, "2 in a row");
+        assert_eq!(r.len(), 8);
+        assert_eq!(r[1].1, "99");
+        assert_eq!(r[2].1, "3");
+        assert_eq!(r[4].1, "2 in a row");
         assert_eq!(r[0].1, "12");
-        assert_eq!(r[2].1, "4");
-        assert_eq!(r[4].1, "0", "no wonders yet");
+        assert_eq!(r[3].1, "4");
+        assert_eq!(r[5].1, "0", "no wonders yet");
         let s = save::Save { best_streak: 5, days_played: 9, ..Default::default() };
         let r = rows(&s);
-        assert_eq!((r[5].1.as_str(), r[6].1.as_str()), ("5 days", "9"));
+        assert_eq!((r[6].1.as_str(), r[7].1.as_str()), ("5 days", "9"));
     }
 }

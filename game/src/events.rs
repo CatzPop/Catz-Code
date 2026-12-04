@@ -37,6 +37,7 @@ impl GameView {
                 }
                 if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
                     if is > was {
+                        self.save.tokens_fed = self.save.tokens_fed.saturating_add(is - was); self.dirty = true;
                         earned.tokens = earned.tokens.saturating_add(is - was).saturating_add(balance::system_extra(is - was, "beacon", self.save.level(&path, "beacon"), &mut self.perk_rem[0]));
                         let n = (1 + (is - was) / 20_000).min(4) as usize;
                         for k in 0..n { self.fx.push(Fx { t0: t + k as f32 * 0.18, kind: FxKind::Packet { path: path.clone(), col: tool_col(s.last_activity.as_deref()) } }); }
