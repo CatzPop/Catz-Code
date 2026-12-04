@@ -361,7 +361,7 @@
 - [x] 359. Wonders: test that a project with zero steps never lights a Wonder.
 - [x] 360. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 361. Test: a chat whose project index is out of range draws without panic.
-- [ ] 362. Test: 3x the max systems and chats in one world draws without panic.
+- [x] 362. Test: 3x the max systems and chats in one world draws without panic.
 - [ ] 363. Test: a chat's tokens_today going down (day rollover) feeds no Matter and never underflows.
 - [ ] 364. Test: projects with empty name/path and same path twice draw without panic.
 - [ ] 365. Test: NaN/negative context_pct and last_ts draw without panic.

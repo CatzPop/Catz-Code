@@ -327,3 +327,13 @@ fn chat_with_out_of_range_project_draws() {
     let mut gv = GameView::new().without_save();
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
+
+/// Far more projects and chats than the scene shows: the extras are dropped, nothing panics.
+#[test]
+fn triple_the_max_systems_and_chats_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let snap = demo::world(MAX_SYSTEMS * 3, MAX_CHATS * 3);
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
