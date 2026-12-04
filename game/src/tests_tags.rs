@@ -112,6 +112,26 @@ fn world_boundary_types_default() {
     assert_eq!(StepStatus::default(), StepStatus::Todo);
 }
 
+/// A board with duplicate step ids and a stage index past the end of its steps draws without panic.
+#[test]
+fn duplicate_step_ids_and_stage_past_end_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 4);
+    for p in snap.projects.iter_mut() {
+        let st = |s| Step { id: 1, title: "dup".into(), status: s };
+        p.board = Some(Board { steps: vec![st(StepStatus::Done), st(StepStatus::Working), st(StepStatus::Todo), st(StepStatus::Done)], stage: Some(99) });
+    }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, None); });
+        out.textures_delta.clear();
+    }
+}
+
 /// Chats that started after their last activity (or with both stamps zero): they draw and rank without panic.
 #[test]
 fn started_after_last_ts_draws() {
