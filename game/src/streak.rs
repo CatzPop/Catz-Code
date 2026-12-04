@@ -34,4 +34,11 @@ mod tests {
         assert_eq!(shown(100, 3, 102), 0);
         assert_eq!(shown(0, 0, 5), 0);
     }
+
+    #[test]
+    fn saturates_and_today_is_sane() {
+        assert_eq!(earned(7, u32::MAX, 8), (8, u32::MAX));
+        assert_eq!(shown(u64::MAX, 2, u64::MAX), 2);
+        assert!(today() > 19_000);
+    }
 }
