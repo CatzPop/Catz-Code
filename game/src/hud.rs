@@ -10,6 +10,9 @@ impl GameView {
     pub(crate) fn draw_roster_note(&self, p: &Painter, lay: &Layout, chats: &[Chat], t: f32) -> Option<Rect> {
         let needs = chats.iter().filter(|c| c.s.level == Level::You).count();
         let mut needs_rect = None;
+        let now = now_ms();
+        let oldest = chats.iter().filter(|c| c.s.level == Level::You && c.s.last_ts > 0.0).map(|c| now - c.s.last_ts).fold(0.0_f64, f64::max);
+        let needs_note = pressure::needs_text_aged(needs, oldest);
         {
             // "N need you" in the attention colour, the context note dim after it.
             let busy = chats.iter().filter(|c| c.s.level == Level::Busy).count();
@@ -17,7 +20,7 @@ impl GameView {
             let mut at = Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0);
             // Lift the note when a system caption sits where it would be drawn (never down onto the roster).
             {
-                let full = format!("{}{}{}", pressure::needs_text(needs).unwrap_or_default(), if needs > 0 && ctx_note.is_some() { " · " } else { "" }, ctx_note.clone().unwrap_or_default());
+                let full = format!("{}{}{}", needs_note.clone().unwrap_or_default(), if needs > 0 && ctx_note.is_some() { " · " } else { "" }, ctx_note.clone().unwrap_or_default());
                 if !full.is_empty() {
                     let w = p.layout_no_wrap(full, semibold(11.0), DIM).size().x;
                     let nr = Rect::from_min_size(Pos2::new(at.x, at.y - 14.0), Vec2::new(w, 14.0));
@@ -27,7 +30,7 @@ impl GameView {
                     if self.captions.iter().any(|a| nr.translate(Vec2::new(0.0, dy)).intersects(*a)) { return None; }
                 }
             }
-            if let Some(n) = pressure::needs_text(needs) {
+            if let Some(n) = needs_note {
                 let r = text(p, at, Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
                 at.x = r.right();
                 needs_rect = Some(r);

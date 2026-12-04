@@ -39,6 +39,15 @@ pub fn needs_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) }
 }
 
+/// `needs_text` plus ", oldest 12m" when the longest wait is 5+ min (ms in; whole minutes, hours from 60 min).
+pub fn needs_text_aged(needs_you: usize, oldest_wait_ms: f64) -> Option<String> {
+    let base = needs_text(needs_you)?;
+    if !oldest_wait_ms.is_finite() || oldest_wait_ms < 300_000.0 { return Some(base); }
+    let mins = (oldest_wait_ms / 60_000.0) as u64;
+    let age = if mins >= 60 { format!("{}h", mins / 60) } else { format!("{mins}m") };
+    Some(format!("{base}, oldest {age}"))
+}
+
 /// "3 busy" next to the needs count; None when nothing is working.
 pub fn busy_text(busy: usize) -> Option<String> { if busy == 0 { None } else { Some(format!("{busy} busy")) } }
 
@@ -88,6 +97,16 @@ mod tests {
         assert_eq!(wait_fraction(1e12, 1e12 + 9e6), 1.0);
         assert_eq!(wait_fraction(1e12, 1e12 + 600_000.0), 1.0);
         assert!(wait_fraction(1e12, 1e12 + 599_000.0) < 1.0);
+    }
+
+    #[test]
+    fn needs_text_shows_oldest_after_five_minutes() {
+        assert_eq!(needs_text_aged(0, 9e6), None);
+        assert_eq!(needs_text_aged(2, 299_000.0).as_deref(), Some("2 need you"));
+        assert_eq!(needs_text_aged(2, 300_000.0).as_deref(), Some("2 need you, oldest 5m"));
+        assert_eq!(needs_text_aged(1, 720_000.0).as_deref(), Some("1 needs you, oldest 12m"));
+        assert_eq!(needs_text_aged(1, 7_300_000.0).as_deref(), Some("1 needs you, oldest 2h"));
+        assert_eq!(needs_text_aged(1, f64::NAN).as_deref(), Some("1 needs you"));
     }
 
     #[test]
