@@ -186,3 +186,4 @@ S184 2026-12-04 173 Achievement "3000 days played" added with table test row; ch
 S185 2026-12-04 174 Achievement "200000 steps done" added with table test row; check, 113 tests, 1600x900 shot ok.
 S186 2026-12-04 175 Shots at 800x500/1000x600/2200x1200 reviewed: no caption/ship overlaps beyond minor chat-label crowding at 800x500; no code change.
 S187 2026-12-04 176 Achievement "50T Matter" added with table test row; added tasks 176-181; check, 113 tests, 1600x900 shot ok.
+S188 2026-12-04 177 Achievement "Combo of 70" added with table test row; check, 113 tests, 1600x900 shot ok.
