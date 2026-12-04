@@ -169,3 +169,4 @@ S167 2026-12-04 157 Shots at 800x500/1000x600/2200x1200 reviewed: no broken layo
 S168 2026-12-04 158 Caption gap under escort ships 14->18 px so project names stop touching ships at small sizes; new tasks 159-163 added.
 S169 2026-12-04 159 Dropped "Planet census" (needs new save field); added Big spender VII (100B spent) achievement + test row instead (covers 163); check, 111 tests, 1600x900 shot ok.
 S170 2026-12-04 cleanup: audited all files (<500 lines, no runtime unwrap, no dead code/warnings); no code change needed; check, 111 tests, 1600x900 shot ok.
+S171 2026-12-04 160 Stats panel already has Best attention combo and Days played rows (src/stats.rs:12,15); no code change; marked done.
