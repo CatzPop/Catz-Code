@@ -7,6 +7,7 @@
 // Moving: disk particles, orbiting planets, flowing lane dashes, star rays. Events come from diffing snapshots (see `GameView::events`):
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 pub mod demo;
+pub mod balance;
 pub mod combo;
 pub mod economy;
 pub mod flare;
@@ -188,6 +189,7 @@ pub struct GameView {
     waiting: HashMap<String, f32>,
     /// Hundredths of Matter left over from the Wonder bonus.
     wonder_rem: u64,
+    deco_rem: u64,
     /// "Burn bright" toggle and the smoothed flare of the hole.
     burn: flare::Burn,
     flare_now: f32,
@@ -196,7 +198,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, burn: flare::Burn::default(), flare_now: 0.0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, burn: flare::Burn::default(), flare_now: 0.0 } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -281,6 +283,7 @@ impl GameView {
         }
         self.waiting.retain(|id, _| now.level.get(id).is_some_and(|&(l, _)| l == Level::You));
         let gain = economy::income(earned, &mut self.carry);
+        let gain = balance::decompressor_gain(gain, self.save.level(panel::GLOBAL_KEY, "decompressor"), &mut self.deco_rem);
         let gain = self.combo.apply(gain, t);
         let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);
         let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));

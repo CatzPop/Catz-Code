@@ -1,0 +1,73 @@
+// Pacing check: a made-up work day fed through the real economy and upgrade tables with a greedy buyer.
+// Pure, test-only numbers; the game itself only uses `decompressor_gain`.
+
+use crate::upgrades;
+
+/// Decompressor (global) bonus on a gain, rounded down but never below the plain gain. `rem` keeps the fraction.
+pub fn decompressor_gain(gain: u64, level: u32, rem: &mut u64) -> u64 {
+    let pct = upgrades::find("decompressor").map(|u| u.effect_pct(level) as u64).unwrap_or(0);
+    let scaled = gain.saturating_mul(pct).saturating_add(*rem);
+    *rem = scaled % 100;
+    gain.saturating_add(scaled / 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::economy::{income, Events};
+    use crate::upgrades::Scope;
+
+    /// One typical work day: ~12M tokens, 25 chats finished, 4 board steps.
+    const DAY: Events = Events { tokens: 12_000_000, chats_done: 25, steps_done: 4 };
+
+    /// Plays `days` days with `systems` systems; buys the cheapest next upgrade each time. Returns (matter spent, upgrades bought, day of first buy).
+    fn play(days: u32, systems: usize) -> (u64, u32, Option<u32>) {
+        let (mut matter, mut carry, mut rem, mut deco) = (0u64, 0u64, 0u64, 0u32);
+        let mut levels = vec![[0u32; 3]; systems];
+        let (mut spent, mut bought, mut first) = (0u64, 0u32, None);
+        for day in 1..=days {
+            let g = income(DAY, &mut carry);
+            matter += decompressor_gain(g, deco, &mut rem);
+            loop {
+                // cheapest affordable next level across everything
+                let mut best: Option<(u64, Option<(usize, usize)>)> = None;
+                for (si, lv) in levels.iter().enumerate() {
+                    for (ui, u) in upgrades::of_scope(Scope::System).enumerate() {
+                        if let Some(c) = u.cost(lv[ui]) { if c <= matter && best.is_none_or(|b| c < b.0) { best = Some((c, Some((si, ui)))); } }
+                    }
+                }
+                if let Some(u) = upgrades::find("decompressor") { if let Some(c) = u.cost(deco) { if c <= matter && best.is_none_or(|b| c < b.0) { best = Some((c, None)); } } }
+                let Some((c, which)) = best else { break };
+                matter -= c; spent += c; bought += 1; first.get_or_insert(day);
+                match which { Some((si, ui)) => levels[si][ui] += 1, None => deco += 1 }
+            }
+        }
+        (spent, bought, first)
+    }
+
+    #[test]
+    fn decompressor_gain_keeps_fractions() {
+        let mut rem = 0;
+        assert_eq!(decompressor_gain(10, 0, &mut rem), 10);
+        let total: u64 = (0..20).map(|_| decompressor_gain(1, 1, &mut rem)).sum();
+        assert_eq!(total, 21); // 20 base + 20 * 5% = 1
+        assert_eq!(decompressor_gain(u64::MAX, 10, &mut rem), u64::MAX);
+    }
+
+    #[test]
+    fn first_upgrade_comes_on_day_one() { assert_eq!(play(1, 3).2, Some(1)); }
+
+    #[test]
+    fn a_week_feels_like_progress_but_not_everything() {
+        let (_, bought, _) = play(7, 3);
+        assert!(bought >= 10, "a week should buy a good few levels, got {bought}");
+        assert!(bought < 3 * 3 * 10 + 10, "a week must not max everything");
+    }
+
+    #[test]
+    fn maxing_a_small_empire_takes_weeks_not_years() {
+        let full = 3 * 3 * 10 + 10;
+        assert!(play(20, 3).1 < full, "3 systems maxed in 20 days is too fast");
+        assert_eq!(play(365, 3).1, full, "3 systems should be maxed within a year");
+    }
+}

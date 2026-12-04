@@ -8,5 +8,5 @@
 - [x] 7. Attention combo: multiplier rises when a "needs you" chat is answered fast, shown in the HUD.
 - [x] 8. Wonders: fully lit constellation grants a permanent bonus and a halo; saved.
 - [x] 9. Hole flare + "burn bright" toggle tied to 5h/week %.
-- [ ] 10. Balance sim test (fake work day) so upgrades pace sensibly; tune costs.
+- [x] 10. Balance sim test (fake work day) so upgrades pace sensibly; tune costs.
 - [ ] 11. Narrow-size layout pass (shots at 1000x600, 800x500, 2200x1200), fix overlaps.
