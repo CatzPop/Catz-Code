@@ -1,16 +1,17 @@
 // What the game is given each frame: a plain copy of the dashboard's state (projects, chats, boards, usage).
 // The app fills this in (src/game_bridge.rs at the repo root); the game never sees the app's own types.
-// Changing these structs means the app's bridge has to change too: add fields, don't rename or remove them.
+// Every struct is Default and the bridge fills them with `..Default::default()`: adding a field is safe (the app leaves it
+// at its default until the bridge sets it); renaming or removing one breaks the app's build.
 use egui::Color32;
 
 /// How a chat is doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Level { You, Ready, Busy, Done, Failed }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Level { You, Ready, Busy, #[default] Done, Failed }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepStatus { Todo, Working, Done }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepStatus { #[default] Todo, Working, Done }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Step { pub id: u32, pub title: String, pub status: StepStatus }
 
 /// A project's BOARD.md.
@@ -25,7 +26,7 @@ impl Board {
     pub fn done(&self) -> usize { self.steps.iter().filter(|s| s.status == StepStatus::Done).count() }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Project {
     pub name: String,
     /// Folder path (also what `GameAction::Board` hands back).
@@ -35,7 +36,7 @@ pub struct Project {
     pub board: Option<Board>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Chat {
     /// Session id (what `GameAction::Chat` hands back).
     pub id: String,

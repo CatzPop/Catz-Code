@@ -154,6 +154,8 @@ pub struct Ui {
     board_plan_proj_last: String,
     /// Game mode's scene and its animation state.
     game: catz_game::GameView,
+    /// The game's copy of the snapshot it was built from (rebuilt only when the snapshot changes, not every frame).
+    game_world: Option<(Arc<Snapshot>, catz_game::World)>,
 }
 
 /// The project a folder belongs to: the one with the longest path that is `cwd` or holds it.
@@ -219,7 +221,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
-            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new() }
+            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new(), game_world: None }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -293,7 +295,10 @@ impl Ui {
             }
             let sel_id = match &self.sel { Sel::Session(id) => Some(id.clone()), _ => None };
             let mut act = None;
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| { let r = ui.max_rect(); act = self.game.draw(ui, &crate::game_bridge::world(&snap), r, sel_id.as_deref()); });
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| { let r = ui.max_rect(); 
+                if !self.game_world.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, &snap)) { self.game_world = Some((snap.clone(), crate::game_bridge::world(&snap))); }
+                let world = &self.game_world.as_ref().unwrap().1;
+                act = self.game.draw(ui, world, r, sel_id.as_deref()); });
             match act {
                 Some(catz_game::GameAction::Classic) => { self.prefs.game = false; self.prefs.save(); }
                 Some(catz_game::GameAction::Chat(id)) => self.select(Sel::Session(id)),
