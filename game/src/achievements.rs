@@ -28,6 +28,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("500 steps done", s.steps_done >= 500),
         ("1B Matter", s.lifetime >= 1_000_000_000),
         ("100-day streak", s.best_streak >= 100),
+        ("100 days played", s.days_played >= 100),
     ]
 }
 
@@ -266,6 +267,12 @@ mod tests {
     fn hundred_day_streak() {
         assert!(!list(&save::Save { best_streak: 99, ..Default::default() })[23].1);
         assert!(list(&save::Save { best_streak: 100, ..Default::default() })[23].1);
+    }
+
+    #[test]
+    fn hundred_days_played() {
+        assert!(!list(&save::Save { days_played: 99, ..Default::default() })[24].1);
+        assert!(list(&save::Save { days_played: 100, ..Default::default() })[24].1);
     }
 
     #[test]
