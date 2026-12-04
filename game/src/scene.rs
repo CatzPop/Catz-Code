@@ -1,0 +1,196 @@
+//! Per-frame drawing of the scene: token/ping/burst effects, one star system with its orbits, and the project -> system grouping.
+use super::*;
+
+impl GameView {
+    /// Token packets, ping rings and step bursts, drawn over the finished scene.
+    pub(crate) fn effects(&mut self, p: &Painter, lay: &Layout, t: f32) {
+        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2 });
+        self.born.retain(|_, b| t - *b < 2.0);
+        let sc = lay.sc.max(0.7);
+        for f in &self.fx {
+            let age = t - f.t0;
+            if age < 0.0 { continue; }
+            match &f.kind {
+                FxKind::Packet { path, col } => {
+                    let Some(&s) = self.star_at.get(path) else { continue };
+                    let (ctrl, e, a) = lane_geom(lay, s);
+                    // 62% of the trip along the lane, then a spiral (1.5 turns) down onto the shadow.
+                    let at = |u: f32| -> Pos2 {
+                        let u = u.clamp(0.0, 1.0);
+                        if u < 0.62 { bez(s, ctrl, e, (u / 0.62).powf(1.2)) } else {
+                            let v = (u - 0.62) / 0.38;
+                            let (th, r) = (a + v * TAU * 1.5, lay.rh * (3.4 + (0.7 - 3.4) * v.powf(0.8)));
+                            Pos2::new(lay.hole.x + th.cos() * r, lay.hole.y + th.sin() * r * 0.28)
+                        }
+                    };
+                    let u = age / 3.0;
+                    let fade = (1.0 - ((u - 0.9) / 0.1).clamp(0.0, 1.0)) * (u / 0.05).min(1.0);
+                    let size = if u > 0.62 { 1.0 - (u - 0.62) / 0.38 * 0.7 } else { 1.0 };
+                    for k in (0..6).rev() {
+                        let q = at(u - k as f32 * 0.013);
+                        let f2 = 1.0 - k as f32 / 6.0;
+                        p.circle_filled(q, (2.6 * sc * f2 + 0.6) * size, alpha(*col, 0.85 * f2 * fade));
+                    }
+                    radial_glow(p, at(u), Vec2::splat(12.0 * sc * size), *col, 0.5 * fade);
+                    p.circle_filled(at(u), 1.6 * size, alpha(Color32::WHITE, fade));
+                }
+                FxKind::Ring { sid, col } => {
+                    let Some(&c) = self.planet_at.get(sid) else { continue };
+                    for i in 0..3 {
+                        let a = age - i as f32 * 0.25;
+                        if !(0.0..1.2).contains(&a) { continue; }
+                        let u = a / 1.2;
+                        p.circle_stroke(c, (6.0 + 30.0 * (1.0 - (1.0 - u) * (1.0 - u))) * sc, Stroke::new(2.0 - u, alpha(*col, 0.9 * (1.0 - u))));
+                    }
+                }
+                FxKind::Gain { n } => {
+                    let ta = (age / 0.25).min(1.0) * (1.0 - ((age - 1.4) / 0.8).clamp(0.0, 1.0));
+                    let at = lay.hole + Vec2::new(0.0, -lay.rh * 1.6 - age * 22.0 * sc);
+                    let s = format!("+{n}");
+                    text(p, at + Vec2::new(1.0, 1.0), Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::BLACK, 0.8 * ta));
+                    text(p, at, Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::from_rgb(255, 190, 90), ta));
+                }
+                FxKind::Burst { path, step, title } => {
+                    let Some(&c) = self.step_at.get(&(path.clone(), *step)).or_else(|| self.star_at.get(path)) else { continue };
+                    let u = (age / 1.6).min(1.0);
+                    if u < 1.0 {
+                        radial_glow(p, c, Vec2::splat(46.0 * sc * (0.4 + u)), STEP, 0.6 * (1.0 - u));
+                        p.circle_stroke(c, 4.0 + 34.0 * sc * u, Stroke::new(1.5, alpha(STEP, 0.8 * (1.0 - u))));
+                        for k in 0..18u32 {
+                            let (ang, spd) = (TAU * k as f32 / 18.0 + hu(k, 5) * 0.3, 0.55 + hu(k, 6) * 0.45);
+                            let d = (1.0 - (1.0 - u) * (1.0 - u)) * 58.0 * sc * spd;
+                            p.circle_filled(c + Vec2::angled(ang) * d, 1.8 * (1.0 - u * 0.6), alpha(if k % 3 == 0 { Color32::WHITE } else { STEP }, 1.0 - u));
+                        }
+                    }
+                    let ta = (age / 0.3).min(1.0) * (1.0 - ((age - 3.0) / 1.0).clamp(0.0, 1.0));
+                    let at = c + Vec2::new(0.0, -16.0 * sc - (age * 6.0).min(14.0));
+                    let name = fit(p, title, bold(12.0), 260.0);
+                    text(p, at + Vec2::new(1.0, 1.0), Align2::CENTER_BOTTOM, &name, bold(12.0), alpha(Color32::BLACK, 0.8 * ta));
+                    text(p, at, Align2::CENTER_BOTTOM, &name, bold(12.0), alpha(STEP, ta));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn system(&mut self, p: &Painter, lay: &Layout, c: Pos2, sys: &System, chats: &[Chat], t: f32, dt: f32) {
+        let sc = lay.sc;
+        self.star_at.insert(sys.path.clone(), c);
+        let col = sys.color;
+        // Constellation over the star.
+        let mut lit_label = format!("{} chat{}", sys.chats.len(), if sys.chats.len() == 1 { "" } else { "s" });
+        if let Some(b) = sys.board.filter(|b| !b.steps.is_empty()) {
+            let n = b.steps.len();
+            let next = b.steps.iter().position(|s| s.status != Status::Done);
+            let from = match next { Some(i) if n > MAX_STARS => i.saturating_sub(MAX_STARS / 2 - 1).min(n - MAX_STARS), _ => n.saturating_sub(MAX_STARS) };
+            let steps = &b.steps[from..(from + MAX_STARS).min(n)];
+            let m = steps.len();
+            let mut seed = (sys.name.len() as u32).wrapping_mul(7) + 3;
+            let mut r2 = || { seed = (seed.wrapping_mul(9301) + 49297) % 233280; seed as f32 / 233280.0 };
+            let pts: Vec<Pos2> = (0..m).map(|k| {
+                let a = if m == 1 { -PI / 2.0 } else { -PI * 0.92 + k as f32 * (PI * 0.84 / (m - 1) as f32) } + (r2() - 0.5) * 0.16;
+                let r = (112.0 + (r2() - 0.5) * 26.0) * sc;
+                Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.78 - 8.0 * sc)
+            }).collect();
+            for k in 0..m.saturating_sub(1) {
+                let lit = steps[k].status == Status::Done && steps[k + 1].status == Status::Done;
+                if lit { p.line_segment([pts[k], pts[k + 1]], Stroke::new(1.2, alpha(col, 0.8))); }
+                else { p.extend(Shape::dashed_line(&[pts[k], pts[k + 1]], Stroke::new(1.0, white(0.12)), 2.0, 4.0)); }
+            }
+            for (k, s) in steps.iter().enumerate() {
+                let q = pts[k];
+                self.step_at.insert((sys.path.clone(), s.id), q);
+                if s.status == Status::Done {
+                    let og = perks::step_glow(self.save.level(&sys.path, "observatory"));
+                    radial_glow(p, q, Vec2::splat(14.0 * sc.max(0.7) * og), col, (0.8 * og).min(1.0));
+                    p.circle_filled(q, 2.4 * og.sqrt(), Color32::WHITE);
+                } else if Some(from + k) == next {
+                    let pu = 0.5 + 0.5 * (t * 4.0).sin();
+                    p.circle_stroke(q, 4.0 + pu * 3.0, Stroke::new(1.5, white(0.4 + pu * 0.6)));
+                    let title = fit(p, &format!("{}. {}", s.id, s.title), semibold(10.5), 170.0 * sc.max(0.8));
+                    // Keep the title out from under the comms box and inside the window.
+                    let tw = text_w(p, &title, semibold(10.5));
+                    let mut x = q.x.max(lay.roster.left() - 16.0 + tw / 2.0);
+                    let band = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 26.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
+                    if band.intersects(lay.comms.expand(4.0)) { x = x.min(lay.comms.left() - 6.0 - tw / 2.0); }
+                    text(p, Pos2::new(x, q.y - 11.0), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
+                } else if s.status == Status::Working {
+                    radial_glow(p, q, Vec2::splat(9.0), STEP, 0.45);
+                    p.circle_filled(q, 2.0, alpha(STEP, 0.9));
+                } else {
+                    p.circle_filled(q, 1.6, white(0.28));
+                }
+            }
+            let stage = b.stage.map(|i| format!("stage {} · ", i + 1)).unwrap_or_default();
+            lit_label = format!("{stage}{}/{n} stars lit", b.done());
+        }
+        // Orbits: up to 3 rings holding 3, 5, 7+ planets.
+        let mine: Vec<&Chat> = sys.chats.iter().map(|&i| &chats[i]).collect();
+        let mut slots: Vec<(usize, usize, usize)> = vec![]; // (ring, index on ring, planets on ring)
+        { let (mut left, mut ring) = (mine.len(), 0);
+          while left > 0 { let cap = if ring == 2 { left } else { 3 + ring * 2 }; let k = cap.min(left); for j in 0..k { slots.push((ring, j, k)); } left -= k; ring += 1; } }
+        let rings = slots.last().map_or(0, |s| s.0 + 1);
+        for r in 0..rings { orbit(p, c, (34.0 + r as f32 * 20.0) * sc, alpha(col, 0.16)); }
+        // Orbiting: fast while working, still while it needs you, a slow drift when finished.
+        let mut planets: Vec<(Pos2, &ChatInfo, f32)> = mine.iter().zip(&slots).map(|(ch, &(ring, j, k))| {
+            let s = ch.s;
+            let ph = self.phase.entry(s.id.clone()).or_insert_with(|| hash01(&s.id) * TAU * 0.25);
+            let speed = match s.level { Level::Busy if s.live => 0.55, Level::You => 0.0, _ if s.live => 0.12, _ => 0.04 } / (1.0 + ring as f32 * 0.35);
+            *ph = (*ph + speed * dt) % TAU;
+            let a = *ph + TAU * j as f32 / k as f32 + ring as f32 * 0.7;
+            let r = (34.0 + ring as f32 * 20.0) * sc;
+            (Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.42), s, (0.42 * a.cos()).atan2(-a.sin()))
+        }).collect();
+        for (q, s, _) in &planets { self.planet_at.insert(s.id.clone(), *q); }
+        planets.sort_by(|a, b| a.0.y.partial_cmp(&b.0.y).unwrap());
+        let labels = mine.len() == 1;
+        for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
+        if self.save.wonders.contains(&sys.path) { wonders::halo(p, c, sc, t); }
+        perks::beacon_rings(p, c, col, self.save.level(&sys.path, "beacon"), sc, t);
+        star(p, c, col, sc, t);
+        perks::escorts(p, c, col, self.save.level(&sys.path, "shipyard"), rings, sc, t, hash01(&sys.path) * TAU);
+        for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y >= c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
+        // Names on top of everything: a lone chat's, and any that needs you. Beside the planet, on the side away from the star.
+        for (q, s, _) in planets.iter().filter(|(_, s, _)| labels || s.level == Level::You) {
+            let name = fit(p, &s.name, semibold(10.0), 120.0);
+            let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 5.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 5.0, Align2::RIGHT_CENTER) };
+            let at = *q + Vec2::new(dx, 0.0);
+            text(p, at + Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
+            text(p, at, align, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
+        }
+        let name = fit(p, &sys.name, bold(13.0), 200.0);
+        let ny = c.y + (34.0 + rings.max(1) as f32 * 20.0) * sc * 0.42 + 14.0 * sc.max(0.8);
+        text(p, Pos2::new(c.x + 1.0, ny + 1.0), Align2::CENTER_TOP, &name, bold(13.0), Color32::from_black_alpha(180));
+        text(p, Pos2::new(c.x, ny), Align2::CENTER_TOP, &name, bold(13.0), Color32::WHITE);
+        text(p, Pos2::new(c.x, ny + 16.0), Align2::CENTER_TOP, &lit_label, semibold(10.0), alpha(col, 0.95));
+    }
+}
+
+/// Projects -> systems (busiest kept when there are more than MAX_SYSTEMS), and each chat's system.
+pub(crate) fn systems<'a>(snap: &'a World, mut chats: Vec<Chat<'a>>) -> (Vec<System<'a>>, Vec<Chat<'a>>) {
+    let mut by_proj: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut other = vec![];
+    for (i, ch) in chats.iter().enumerate() {
+        match ch.s.project.filter(|&k| k < snap.projects.len()) { Some(k) => by_proj.entry(k).or_default().push(i), None => other.push(i) }
+    }
+    // A project shows when it has chats or a board with work left; with nothing at all, the first few still show.
+    let work = |k: usize| snap.projects[k].board.as_ref().is_some_and(|b| b.done() < b.steps.len());
+    let mut keep: Vec<usize> = (0..snap.projects.len()).filter(|&k| by_proj.contains_key(&k) || work(k)).collect();
+    if keep.is_empty() { keep = (0..snap.projects.len().min(3)).collect(); }
+    let room = MAX_SYSTEMS - usize::from(!other.is_empty());
+    if keep.len() > room {
+        let mut by_need = keep.clone();
+        by_need.sort_by_key(|k| (std::cmp::Reverse(by_proj.get(k).map_or(0, |v| v.len())), !work(*k), *k));
+        by_need.truncate(room);
+        keep.retain(|k| by_need.contains(k));
+    }
+    let mut out: Vec<System> = keep.iter().map(|&k| System {
+        name: snap.projects[k].name.clone(), path: snap.projects[k].path.clone(), color: snap.projects[k].color,
+        board: snap.projects[k].board.as_ref(), chats: by_proj.remove(&k).unwrap_or_default(),
+    }).collect();
+    // Chats of projects left out go to "Other" too.
+    let mut rest: Vec<usize> = by_proj.into_values().flatten().chain(other).collect();
+    rest.sort();
+    if !rest.is_empty() { out.push(System { name: "Other".into(), path: String::new(), color: DIM, board: None, chats: rest }); }
+    for (si, s) in out.iter().enumerate() { for &c in &s.chats { chats[c].sys = Some(si); } }
+    (out, chats)
+}

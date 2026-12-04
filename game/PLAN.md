@@ -17,4 +17,4 @@
 - [x] 16. Fourth system upgrade "Relay": raises the attention combo window for that system's chats.
 - [x] 17. Milestone toasts at lifetime Matter thresholds (100, 1k, 10k) shown in the HUD.
 - [x] 18. Split lib.rs: events() moved to events.rs (lib.rs 754 -> 685 lines).
-- [ ] 19. Split lib.rs further: system() and effects() into their own module(s) to get under ~500 lines.
+- [x] 19. Split lib.rs further: effects(), system(), systems() moved to scene.rs (lib.rs 685 -> 495).
