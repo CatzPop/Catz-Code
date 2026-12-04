@@ -8,6 +8,7 @@
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 pub mod demo;
 pub mod look;
+pub mod save;
 pub mod world;
 
 use look::*;

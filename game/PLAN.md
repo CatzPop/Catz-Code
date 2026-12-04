@@ -1,0 +1,12 @@
+# Plan
+- [x] 1. `save.rs`: `Save` struct (matter, lifetime score, per-system upgrade levels by project path), load/save to the game folder with tmp+rename, corrupt file moved aside, unit tests (use a temp dir, path injectable).
+- [ ] 2. Wire Save into GameView: load on first draw, `score` becomes lifetime matter earned; throttled save (every ~10 s when dirty).
+- [ ] 3. `economy.rs`: pure fn income from events (packet tokens, chat done, step done) with tests; Matter counter in the title.
+- [ ] 4. Upgrade catalogue (`upgrades.rs`): data table, cost curve, effect lookup, tests.
+- [ ] 5. Click a star: small panel listing its upgrades with cost, buy button (Matter), hit-testing tested via layout fn.
+- [ ] 6. Visual effect of Beacon/Observatory/Shipyard levels on the star (rings, brighter bursts, extra ships).
+- [ ] 7. Attention combo: multiplier rises when a "needs you" chat is answered fast, shown in the HUD.
+- [ ] 8. Wonders: fully lit constellation grants a permanent bonus and a halo; saved.
+- [ ] 9. Hole flare + "burn bright" toggle tied to 5h/week %.
+- [ ] 10. Balance sim test (fake work day) so upgrades pace sensibly; tune costs.
+- [ ] 11. Narrow-size layout pass (shots at 1000x600, 800x500, 2200x1200), fix overlaps.

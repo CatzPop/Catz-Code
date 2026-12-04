@@ -1,0 +1,136 @@
+// What the game keeps between runs: one small text file under `~/.claude/dashboard/native/game/` (nothing else there is ours).
+// Plain `key value` lines, no extra crates. Writes go to a per-process tmp file then rename; a file we can't parse is moved
+// aside (never overwritten), and nothing here panics.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Save {
+    /// Matter you can spend.
+    pub matter: u64,
+    /// Matter earned over all runs (never goes down).
+    pub lifetime: u64,
+    /// Upgrade levels: project path -> upgrade key -> level.
+    pub upgrades: BTreeMap<String, BTreeMap<String, u32>>,
+}
+
+impl Save {
+    pub fn level(&self, path: &str, key: &str) -> u32 { self.upgrades.get(path).and_then(|m| m.get(key)).copied().unwrap_or(0) }
+    pub fn set_level(&mut self, path: &str, key: &str, lv: u32) { self.upgrades.entry(path.to_string()).or_default().insert(key.to_string(), lv); }
+
+    pub fn to_text(&self) -> String {
+        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\n", self.matter, self.lifetime);
+        for (path, m) in &self.upgrades {
+            for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
+        }
+        s
+    }
+
+    /// None when the text isn't a save (wrong header or a broken line).
+    pub fn from_text(text: &str) -> Option<Save> {
+        let mut lines = text.lines();
+        if lines.next()?.trim() != "catz-game-save 1" { return None; }
+        let mut out = Save::default();
+        for line in lines {
+            if line.trim().is_empty() { continue; }
+            let mut parts = line.splitn(2, ' ');
+            let (k, rest) = (parts.next()?, parts.next()?);
+            match k {
+                "matter" => out.matter = rest.trim().parse().ok()?,
+                "lifetime" => out.lifetime = rest.trim().parse().ok()?,
+                "up" => {
+                    let mut f = rest.splitn(3, ' ');
+                    let lv: u32 = f.next()?.parse().ok()?;
+                    let key = f.next()?;
+                    let path = f.next()?;
+                    out.set_level(path, key, lv);
+                }
+                _ => {} // newer file with extra keys: keep what we understand
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `~/.claude/dashboard/native/game/save.txt`, None when the home folder is unknown.
+pub fn default_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".claude").join("dashboard").join("native").join("game").join("save.txt"))
+}
+
+/// Loads the save; a missing file gives the default, an unreadable one is moved aside to `save.txt.bad-<n>` and gives the default.
+pub fn load(path: &Path) -> Save {
+    let Ok(text) = std::fs::read_to_string(path) else { return Save::default() };
+    match Save::from_text(&text) {
+        Some(s) => s,
+        None => {
+            let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(format!(".bad-{n}"));
+            let _ = std::fs::rename(path, PathBuf::from(bad));
+            Save::default()
+        }
+    }
+}
+
+/// Writes via tmp + rename. Errors are returned for the caller to ignore (a failed save must never stop the game).
+pub fn store(path: &Path, save: &Save) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, save.to_text())?;
+    std::fs::rename(&tmp, path).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("catz-game-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut s = Save { matter: 42, lifetime: 1000, ..Default::default() };
+        s.set_level("D:/Projects/My App", "beacon", 3);
+        s.set_level("D:/Projects/My App", "shipyard", 1);
+        assert_eq!(Save::from_text(&s.to_text()), Some(s.clone()));
+        assert_eq!(s.level("D:/Projects/My App", "beacon"), 3);
+        assert_eq!(s.level("nope", "beacon"), 0);
+    }
+
+    #[test]
+    fn store_and_load() {
+        let d = dir("store");
+        let p = d.join("game").join("save.txt");
+        assert_eq!(load(&p), Save::default());
+        let s = Save { matter: 7, lifetime: 9, ..Default::default() };
+        store(&p, &s).expect("store");
+        assert_eq!(load(&p), s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn corrupt_file_is_moved_aside() {
+        let d = dir("bad");
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let p = d.join("save.txt");
+        std::fs::write(&p, "garbage\nmatter x").expect("write");
+        assert_eq!(load(&p), Save::default());
+        assert!(!p.exists());
+        let moved = std::fs::read_dir(&d).map(|r| r.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count()).unwrap_or(0);
+        assert_eq!(moved, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_broken_values_reject() {
+        assert!(Save::from_text("catz-game-save 1\nfuture 5\nmatter 3\n").is_some_and(|s| s.matter == 3));
+        assert!(Save::from_text("catz-game-save 1\nmatter -3\n").is_none());
+        assert!(Save::from_text("").is_none());
+    }
+}
