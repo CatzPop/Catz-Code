@@ -141,9 +141,32 @@ pub(crate) fn share_line(chat: Option<u64>, total: u64) -> String {
     }
 }
 
+/// "\n2nd of 14 chats today" rank by tokens among chats that used any today; "" when this chat used none or is the only one.
+pub(crate) fn rank_line(chat: Option<u64>, all: impl Iterator<Item = Option<u64>>) -> String {
+    let c = match chat { Some(c) if c > 0 => c, _ => return String::new() };
+    let (mut n, mut above) = (0usize, 0usize);
+    for t in all.flatten().filter(|t| *t > 0) { n += 1; if t > c { above += 1; } }
+    if n < 2 { return String::new(); }
+    let r = above + 1;
+    let suffix = match (r % 100, r % 10) { (11..=13, _) => "th", (_, 1) => "st", (_, 2) => "nd", (_, 3) => "rd", _ => "th" };
+    format!("\n{r}{suffix} of {n} chats today")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_line_orders_and_suffixes() {
+        let all = [Some(50u64), Some(30), None, Some(0), Some(10)];
+        assert_eq!(rank_line(Some(50), all.iter().copied()), "\n1st of 3 chats today");
+        assert_eq!(rank_line(Some(30), all.iter().copied()), "\n2nd of 3 chats today");
+        assert_eq!(rank_line(Some(10), all.iter().copied()), "\n3rd of 3 chats today");
+        assert_eq!(rank_line(None, all.iter().copied()), "");
+        assert_eq!(rank_line(Some(5), [Some(5u64)].into_iter()), "");
+        let many: Vec<Option<u64>> = (1..=14).map(Some).collect();
+        assert_eq!(rank_line(Some(3), many.iter().copied()), "\n12th of 14 chats today");
+    }
 
     #[test]
     fn chat_lines_name_then_project() {

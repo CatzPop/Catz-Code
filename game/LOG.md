@@ -601,3 +601,4 @@ S599 2026-12-04 562: BURN pill tooltip when off now says what it would pay at th
 S600 2026-12-04 cleanup: audit found no dead code, no file over 500 lines (largest stats.rs 484), no runtime unwrap; added mass::rings_are_spaced_outward test; 293 tests pass, shot ok.
 S601 2026-12-04 563: hovering "N systems" in the subtitle lists system names (hud::systems_tip, tested); 294 tests pass, shot ok; tooltip hover-only, not seen.
 S602 2026-12-04 564: hovering "N worlds" lists the 3 busiest systems by chat count (hud::worlds_tip, tested); 295 tests pass, shot ok; tooltip hover-only, not seen.
+S603 2026-12-04 565: roster card tooltip adds rank by tokens today (comms_tip::rank_line, tested); 296 tests pass, shot ok; tooltip hover-only, not seen.
