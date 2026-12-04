@@ -247,6 +247,25 @@ mod tests {
     }
 
     #[test]
+    fn file_with_extra_fields_loads_and_truncated_file_moves_aside() {
+        let d = dir("extra");
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let p = d.join("save.txt");
+        std::fs::write(&p, "catz-game-save 1\nmatter 11\nfuture_field 99\nanother thing here\nlifetime 20\n").expect("write");
+        let s = load(&p);
+        assert_eq!((s.matter, s.lifetime), (11, 20));
+        assert!(p.exists(), "a loadable file stays put");
+        let full = Save { matter: 5, lifetime: 9, ..Default::default() }.to_text();
+        let cut = &full[..full.len() - 4];
+        std::fs::write(&p, &cut[..cut.rfind('\n').map(|i| i + 3).unwrap_or(cut.len())]).expect("write");
+        assert_eq!(load(&p), Save::default());
+        assert!(!p.exists(), "truncated file moved aside");
+        let moved = std::fs::read_dir(&d).map(|r| r.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count()).unwrap_or(0);
+        assert_eq!(moved, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn minimal_old_save_loads_with_defaults() {
         let s = Save::from_text("catz-game-save 1\nmatter 5\nlifetime 9\n");
         assert_eq!(s, Some(Save { matter: 5, lifetime: 9, ..Default::default() }));

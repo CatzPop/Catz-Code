@@ -457,6 +457,6 @@
 - [x] 444. Test: chats and projects appearing/vanishing every frame draw without panic.
 - [x] 445. Test: project colours that are black, white or fully transparent still draw readable labels.
 - [x] 446. Test: board stage None with steps all Done lights a Wonder once, not every frame.
-- [ ] 447. Test: save file with unknown extra fields and with truncated JSON loads (moves aside) without panic.
+- [x] 447. Test: save file with unknown extra fields and with truncated JSON loads (moves aside) without panic.
 - [ ] 448. Test: selecting a chat whose project was just removed draws.
 - [ ] 449. Shots at three sizes (1600x900, 1000x700, 700x500), review, note nits.
