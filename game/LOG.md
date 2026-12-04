@@ -232,3 +232,4 @@ S230 2026-12-04 cleanup: no file over 500 lines, no warnings or dead code; added
 S231 2026-12-04 215 Hover on the roster 'need you' note lists waiting chat names (pressure::waiting_list, tested); check, 123 tests, 1600x900 shot ok; hover itself not verified.
 S232 2026-12-04 216 Needs-you planets get a slow wide breathing halo (paint::planet); check, 123 tests, 1600x900 shot ok (halo subtle, not separately inspected).
 S233 2026-12-04 217 Hole tooltip now heads with lifetime tier name (hole_tip::tier_name, 11 names, tested); check, 124 tests, 1600x900 shot ok; hover itself not verified.
+S234 2026-12-04 218 Comms rows carry session ids (paint::comms 5th tuple field, matched through xN collapse); click opens that chat, hand cursor; check, 124 tests, 1600x900 shot ok; click itself not verified, note rows have no id.

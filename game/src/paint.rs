@@ -346,8 +346,13 @@ pub(crate) fn collapse_repeats(order: Vec<(f64, String, Color32, Color32)>) -> V
 
 /// Comms log: failed / needs-you chats on top, then newest first: what each chat did last.
 /// Returns each drawn row as (rect, full line, shown line, colour) so the caller can tooltip the cut ones.
-pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], notes: &[(f64, String)]) -> Vec<(Rect, String, String, Color32)> {
+pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], notes: &[(f64, String)]) -> Vec<(Rect, String, String, Color32, Option<String>)> {
     let mut rows = vec![];
+    // Session id per chat line, to find the chat a (possibly collapsed "xN") row belongs to.
+    let ids: Vec<(String, String)> = comms_order(chats).into_iter().map(|ch| {
+        let what = ch.s.last_activity.as_deref().filter(|a| !a.is_empty()).unwrap_or(&ch.s.label);
+        (format!("{}: {}", ch.s.name, what), ch.s.id.clone())
+    }).collect();
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, "COMMS", FontId::monospace(11.0), WARM);
@@ -377,7 +382,8 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
         p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 8.0, y + 2.0), Vec2::new(2.0, 10.0)), 1.0, sys_col);
         let shown = fit(p, &line, FontId::monospace(11.0), r.width() - 24.0);
         text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &shown, FontId::monospace(11.0), col);
-        rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), line, shown, col));
+        let id = ids.iter().find(|(l, _)| what == *l || what.strip_prefix(l.as_str()).is_some_and(|t| t.starts_with(" x"))).map(|(_, id)| id.clone());
+        rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), line, shown, col, id));
         y += 16.0;
     }
     rows

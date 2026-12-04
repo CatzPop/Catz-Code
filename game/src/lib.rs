@@ -446,7 +446,11 @@ impl GameView {
             };
             tooltip(&ui.painter_at(rect), q, rect, &lines);
         } else if let Some(q) = scene.hover_pos().filter(|q| on_panel.is_none() && lay.comms.contains(*q)) {
-            if let Some(lines) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col)| comms_tip::lines(full, shown, *col)) { tooltip(&ui.painter_at(rect), q, rect, &lines); }
+            if let Some(lines) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col, _)| comms_tip::lines(full, shown, *col)) { tooltip(&ui.painter_at(rect), q, rect, &lines); }
+            if let Some(id) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.as_ref()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if scene.clicked() { act = Some(GameAction::Chat(id.clone())); }
+            }
         }
         act
     }

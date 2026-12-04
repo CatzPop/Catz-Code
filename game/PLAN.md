@@ -216,5 +216,5 @@
 - [x] 215. Hover on a roster "need you" note shows which chats (names) wait.
 - [x] 216. Needs-you planets get a slow pulsing halo so they stand out from far away.
 - [x] 217. Hole tooltip: show lifetime Matter tier name.
-- [ ] 218. Comms log: click a line opens that chat (GameAction::Chat), if rows carry session ids.
+- [x] 218. Comms log: click a line opens that chat (GameAction::Chat), if rows carry session ids.
 - [ ] 219. Shots at 800x500/1000x600/2200x1200, review overlaps.
