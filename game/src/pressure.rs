@@ -67,6 +67,13 @@ pub fn waiting_list(names: &[&str], max: usize) -> String {
     s
 }
 
+/// `waiting_list` plus a "N waiting 10+ min" line when some of the waits are stale.
+pub fn waiting_list_stale(names: &[&str], max: usize, stale: usize) -> String {
+    let mut s = waiting_list(names, max);
+    if stale > 0 { s.push_str(&format!("\n{stale} waiting 10+ min")); }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +99,8 @@ mod tests {
     fn waiting_list_caps() {
         assert_eq!(waiting_list(&["a", "b"], 5), "Waiting on you:\n- a\n- b\nClick to open the first");
         assert!(waiting_list(&["a", "b", "c"], 2).contains("+1 more"));
+        assert!(!waiting_list_stale(&["a"], 5, 0).contains("10+"));
+        assert!(waiting_list_stale(&["a", "b"], 5, 2).ends_with("\n2 waiting 10+ min"));
     }
 
     #[test]

@@ -342,3 +342,4 @@ S340 2026-12-04 cleanup: no dead code, warnings, unwraps or files over 500 lines
 S341 2026-12-04 315 shots at 800x500/1000x600/2200x1200 reviewed: no overlaps or clipping found, no code change. PLAN has no open tasks left; next session adds new ones.
 S342 2026-12-04 316 Stats card 'Needs you now' row (waiting_now, tested; 178 tests, check ok, 1600x900 shot ok). Row only appears with stats open, not seen in shot. Added tasks 317-321.
 S343 2026-12-04 317 Hole tooltip 'Oldest wait' line (hole_tip::oldest_wait_line, tested; 179 tests, check ok, 1600x900 shot ok). Hover text not visible in shot, not verified live.
+S344 2026-12-04 318 Roster needs-note tooltip adds 'N waiting 10+ min' (pressure::waiting_list_stale, tested; 179 tests, check ok, 1600x900 shot ok). Hover text not seen live.
