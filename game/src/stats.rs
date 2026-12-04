@@ -168,7 +168,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
     if resp.clicked() { *open = !*open; }
     if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    let resp = resp.on_hover_text(if *open { "Click to close the lifetime numbers" } else { "Click for lifetime numbers" });
+    let resp = resp.on_hover_text(pill_tip(*open, s.lifetime));
     let col = if *open { Color32::from_rgb(0xff, 0xc8, 0x70) } else { DIM };
     p.rect_filled(pill, 10.0, alpha(col, if *open { 0.2 } else { 0.08 }));
     p.rect_stroke(pill, 10.0, Stroke::new(1.0, alpha(col, if resp.hovered() { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
@@ -217,6 +217,12 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     }
 }
 
+/// Tooltip for the STATS pill: what a click does, plus the current lifetime Matter tier name.
+pub fn pill_tip(open: bool, lifetime: u64) -> String {
+    let base = if open { "Click to close the lifetime numbers" } else { "Click for lifetime numbers" };
+    format!("{base}\nMatter tier: {}", crate::hole_tip::tier_name(crate::ambient::tier(lifetime)))
+}
+
 /// Tooltip for the ACHIEVEMENTS header: how many are still left to earn.
 pub fn achievements_left_tip(got: usize, total: usize) -> String {
     match total.saturating_sub(got) { 0 => "Every achievement earned".to_string(), 1 => "1 achievement left to earn".to_string(), n => format!("{n} achievements left to earn") }
@@ -257,6 +263,13 @@ pub fn ach_cols(wide: bool, ach: usize, width: f32) -> usize { if wide && ach > 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pill_tip_names_tier() {
+        assert_eq!(pill_tip(false, 0), "Click for lifetime numbers\nMatter tier: Void");
+        assert!(pill_tip(true, u64::MAX).starts_with("Click to close"));
+        assert!(pill_tip(true, u64::MAX).ends_with("Singularity"));
+    }
 
     #[test]
     fn achievements_left_tip_counts() {

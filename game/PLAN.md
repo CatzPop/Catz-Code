@@ -616,3 +616,12 @@ Shot at 1600x900 is clean. Still hover-only polish, no new rows.
 - [x] 558. STATS card header tooltip: achievements left to earn (count only, pure fn, tested).
 - [x] 559. Weekly goal bar colours shift gold once the goal is met (pure fn, tested).
 - [x] 560. Shots 1000x600/800x500, check nothing changed.
+
+## Round 66 (S598)
+Shot at 1600x900 is clean. More hover polish plus one look task.
+- [x] 561. STATS pill tooltip also names the current Matter tier (`stats::pill_tip`, tested).
+- [ ] 562. BURN pill tooltip when off: say what the best multiplier would be at the current 5h % (pure fn, tested).
+- [ ] 563. Hover on "N systems" in the subtitle: list system names (pure fn, tested).
+- [ ] 564. Hover on the "N worlds" part: busiest 3 systems by chat count (pure fn, tested).
+- [ ] 565. Roster card tooltip: add the chat's share of tokens as a rank ("2nd of 14 today") (pure fn, tested).
+- [ ] 566. Shots 1000x600/800x500, check nothing changed.
