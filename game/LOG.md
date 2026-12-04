@@ -429,3 +429,4 @@ S427 2026-12-04 399 Test step_tags_clear_of_hud_buttons now also checks tags mis
 S428 2026-12-04 400 Comms panel now shrinks to its rows (panel_height in comms.rs, min 70px, max the layout rect); 217 tests pass, 1600x900 shot fine (14 chats still fill it); test 401 open.
 S429 2026-12-04 401 Test panel_height_fits_three_chats_at_2200x1200 in comms.rs (3 rows = 92px, empty = MIN_H, many = layout max); 218 tests pass, 1600x900 shot fine.
 S430 2026-12-04 cleanup: tests.rs was 515 lines, moved step_tags_clear_of_hud_buttons to tests_tags.rs (489 now) and tightened source_files_stay_small to 500; no dead code or warnings found; 218 tests pass, 1600x900 shot fine; tasks 402-403 still open.
+S431 2026-12-04 402: roster '+N more' hover already lists hidden chat names (lib.rs, 60a6cb1) with summary and click-to-open; no code change; task 403 open.

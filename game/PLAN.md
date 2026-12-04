@@ -401,5 +401,5 @@
 - [x] 399. Test: step tags never overlap constellation star dots at 1000x600 and 1600x900.
 - [x] 400. Comms panel shrinks to its rows (min height) when fewer rows than space, at large sizes.
 - [x] 401. Test: comms panel height equals rows needed for 3 chats at 2200x1200.
-- [ ] 402. Roster "+N more" chip: hover lists the hidden chat names.
+- [x] 402. Roster "+N more" chip: hover lists the hidden chat names. (Already built in lib.rs, commit 60a6cb1; verified.)
 - [ ] 403. Shots at three sizes, review.
