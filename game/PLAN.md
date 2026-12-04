@@ -522,3 +522,11 @@
 - [x] 495. Audit src for files over 450 lines (stats.rs 455) and split the largest cleanly if it is over 480.
 - [x] 496. Shot with --projects 2 --chats 3 at 1920x1080, note nits. Nits: ship label "Chat number 1" sits tight against the ship ring; otherwise clean.
 - [x] 497. Fix the worst nit found by 496, then plan a new round. (Ship label offset widened; new round not planned yet, next session plans it.)
+
+## Round 55 (S535)
+- [x] 498. Fix the ship label ("Chat number 4") running under the COMMS panel edge (scene.rs clamps it to the panel's left edge when level with it).
+- [ ] 499. Shot at 1100x650 with --projects 6 --chats 20, note nits.
+- [ ] 500. Shot at 2200x1200 with --projects 2 --chats 4, note nits.
+- [ ] 501. Fix the worst nit found by 499-500.
+- [ ] 502. Audit tests for slow ones (cargo test takes ~8 s); report the slowest in LOG.
+- [ ] 503. Re-read GAME.md against the code and fix any stale lines.
