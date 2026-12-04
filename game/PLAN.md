@@ -233,6 +233,6 @@
 - [x] 232. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 233. Lane glow should not cross system name captions (Space shooter at 1000x600): draw captions on a dark pill or after lanes.
 - [x] 234. At 800x500 the "N need you" strip overlaps Roblox obby caption area: shift strip or hide near-context part when cramped.
-- [ ] 235. Stray constellation node hides under the comms panel at small sizes: clamp constellation positions out of the panel rect.
+- [x] 235. Stray constellation node hides under the comms panel at small sizes: clamp constellation positions out of the panel rect.
 - [x] 236. Lifetime Matter line shows "lifetime 8" with no unit; add "Matter".
 - [ ] 237. Test: layout keeps system captions clear of comms panel at 800x500.

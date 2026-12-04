@@ -132,7 +132,10 @@ impl GameView {
             let pts: Vec<Pos2> = (0..m).map(|k| {
                 let a = if m == 1 { -PI / 2.0 } else { -PI * 0.92 + k as f32 * (PI * 0.84 / (m - 1) as f32) } + (r2() - 0.5) * 0.16;
                 let r = (112.0 + (r2() - 0.5) * 26.0) * sc;
-                Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.78 - 8.0 * sc)
+                let q = Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.78 - 8.0 * sc);
+                // A node under the comms box would hide behind it: push it just below the box.
+                let cr = lay.comms.expand(12.0);
+                if cr.contains(q) { Pos2::new(q.x, cr.bottom() + 6.0) } else { q }
             }).collect();
             for k in 0..m.saturating_sub(1) {
                 let lit = steps[k].status == Status::Done && steps[k + 1].status == Status::Done;
