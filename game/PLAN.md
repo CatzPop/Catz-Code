@@ -388,5 +388,5 @@
 - [x] 386. Roster: when more cards than fit, show a "+N more" chip instead of clipping.
 - [x] 387. Hole tooltip: show how many chats are busy right now. (Already done: hole_tip::text_today "N chats working" and levels_line.)
 - [x] 388. Test: comms rows never draw wider than the panel at 800x500.
-- [ ] 389. Stats card: add "best day" Matter line.
+- [x] 389. Stats card: add "best day" Matter line. (Already existed as "Best Matter day".)
 - [ ] 390. Shots at three sizes, review.
