@@ -391,3 +391,4 @@ S389 2026-12-04 361 Added tasks 361-366; test that chats with out-of-range proje
 S390 2026-12-04 cleanup: no dead code, warnings, unwrap or oversized files found (lib.rs at 500); added 362 test (3x max systems/chats draws); 201 tests pass, shot viewed fine.
 S391 2026-12-04 363 Test: tokens_today dropping to zero/None then regrowing feeds nothing for the drop and only new growth; 202 tests pass, shot viewed fine.
 S392 2026-12-04 364 Test: projects with empty name/path and duplicate path draw without panic; 203 tests pass, shot viewed fine.
+S393 2026-12-04 365 Test: NaN/inf/negative context_pct and last_ts draw without panic; 204 tests pass, shot viewed fine.

@@ -371,3 +371,19 @@ fn empty_and_duplicate_projects_draw() {
     let mut gv = GameView::new().without_save();
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
+
+/// NaN, infinite and negative context_pct / last_ts from a corrupt transcript: the ring and roster must not panic.
+#[test]
+fn nan_and_negative_context_and_last_ts_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 5);
+    let ctxs = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -50.0, 1e9];
+    let tss = [f64::NAN, -1.0, f64::INFINITY, 0.0, f64::MAX];
+    for (i, c) in snap.chats.iter_mut().enumerate() {
+        c.context_pct = Some(ctxs[i % 5]);
+        c.last_ts = tss[i % 5];
+    }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
