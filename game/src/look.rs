@@ -166,3 +166,35 @@ pub fn fmt_tokens(n: u64) -> String {
     else if n >= 1000 { format!("{:.0}k", n as f64 / 1e3) }
     else { n.to_string() }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_tokens_picks_units() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(999), "999");
+        assert_eq!(fmt_tokens(1_000), "1k");
+        assert_eq!(fmt_tokens(2_500_000), "2.5M");
+        assert_eq!(fmt_tokens(3_000_000_000), "3.00B");
+        assert!(!fmt_tokens(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn ago_buckets() {
+        assert_eq!(ago(0.0), "");
+        assert_eq!(ago(-5.0), "");
+        assert_eq!(ago(now_ms() + 60_000.0), "just now");
+        assert_eq!(ago(now_ms() - 10.0 * 60_000.0), "10m ago");
+        assert_eq!(ago(now_ms() - 3.0 * 3_600_000.0), "3h ago");
+        assert_eq!(ago(now_ms() - 2.0 * 86_400_000.0), "2d ago");
+    }
+
+    #[test]
+    fn alpha_clamps() {
+        assert_eq!(alpha(Color32::WHITE, 2.0).a(), 255);
+        assert_eq!(alpha(Color32::WHITE, -1.0).a(), 0);
+        assert_eq!(white(0.0).a(), 0);
+    }
+}
