@@ -209,3 +209,4 @@ S207 2026-12-04 194 Achievement "Combo of 100" added with table test row; check,
 S208 2026-12-04 195 Achievement "400000 steps done" added with table test row; check, 115 tests, 1600x900 shot ok.
 S209 2026-12-04 196 Achievement "500T Matter" added with table test row; check, 115 tests, 1600x900 shot ok.
 S210 2026-12-04 cleanup: no dead code, warnings or files over 500 lines found; added achievement-name length/trim test; check, 116 tests, shot ok.
+S211 2026-12-04 197 Achievement "Big spender XII (500T spent)" added with table test row; check, 116 tests, 1600x900 shot ok.
