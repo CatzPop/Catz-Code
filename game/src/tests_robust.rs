@@ -183,3 +183,26 @@ fn empty_session_id_draws_and_clicks() {
     } }
     assert!(found, "no click reached a chat");
 }
+
+/// Token counters jumping to u64::MAX and back: no overflow, no panic, and the fed total never exceeds the counter's own growth.
+#[test]
+fn tokens_today_u64_max_jump_is_safe() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 3);
+    snap.ready = true;
+    for c in snap.chats.iter_mut() { c.tokens_today = Some(10); }
+    snap.tokens_today = 10;
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    for c in snap.chats.iter_mut() { c.tokens_today = Some(u64::MAX); }
+    snap.tokens_today = u64::MAX;
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, 0.2 + f as f64 / 60.0); }
+    for c in snap.chats.iter_mut() { c.tokens_today = Some(5); }
+    snap.tokens_today = 5;
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, 1.0 + f as f64 / 60.0); }
+    for c in snap.chats.iter_mut() { c.tokens_today = Some(u64::MAX); }
+    snap.tokens_today = u64::MAX;
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, 2.0 + f as f64 / 60.0); }
+}

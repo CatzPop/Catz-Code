@@ -449,3 +449,4 @@ S447 2026-12-04 417: test duplicate step ids + stage past end draws (tests_tags.
 S448 2026-12-04 418: test ready_flip_does_not_score_backlog (tests_tags.rs); 229 tests pass, 1600x900 shot clean; test-only change.
 S449 2026-12-04 419: shots at 1600x900, 900x600, 2200x1200 reviewed, clean; 229 tests pass; no code change. All plan tasks done: next session must add a new round.
 S450 2026-12-04 cleanup: moved 11 robustness tests from tests.rs (500 lines, at cap) to tests_robust.rs; tests.rs now 317 lines; 229 tests pass, 1600x900 shot clean; no behaviour change.
+S451 2026-12-04 421: test tokens_today_u64_max_jump_is_safe (tests_robust.rs); added round 43 (421-425) to PLAN.md; 230 tests pass, 1600x900 shot clean; test-only change.

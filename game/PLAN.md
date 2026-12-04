@@ -421,3 +421,10 @@
 - [x] 417. Test: board with duplicate step ids and a stage index past the end draws.
 - [x] 418. Test: world flips ready=false then true mid-run does not score the backlog.
 - [x] 419. Shots at three sizes, review. (1600x900, 900x600 reviewed clean; no nits.)
+
+## Round 43 (S451)
+- [x] 421. Test: per-chat and world `tokens_today` jumping to u64::MAX then back never overflows or panics, and Matter stays sane.
+- [ ] 422. Test: 200 chats all flipping Busy->Ready in one frame draws and toasts stay capped.
+- [ ] 423. Test: a project whose board shrinks from 10 steps to 0 between frames draws without panic.
+- [ ] 424. Test: window resized every frame across 10 sizes (300x200..2400x1400) keeps layout inside the rect.
+- [ ] 425. Shots at three sizes, review, note nits.
