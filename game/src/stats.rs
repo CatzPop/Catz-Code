@@ -35,6 +35,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Chats per day", per_day(s.chats_done, s.days_played).to_string()),
         ("Steps per day", per_day(s.steps_done, s.days_played).to_string()),
         ("Upgrades per day", per_day(upgrades_bought(s), s.days_played).to_string()),
+        ("Wonders per day", per_day(s.wonders.len() as u64, s.days_played).to_string()),
     ]
 }
 
@@ -137,6 +138,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Chats per day" => "Chats finished divided by days played.",
         "Steps per day" => "Board steps finished divided by days played.",
         "Upgrades per day" => "Upgrade levels bought divided by days played.",
+        "Wonders per day" => "Wonders lit divided by days played (whole numbers, so usually 0).",
         _ => "",
     }
 }
@@ -305,7 +307,7 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 31);
+        assert_eq!(r.len(), 32);
         assert_eq!(r.iter().find(|(l, _)| *l == "Matter invested").map(|(_, v)| v.as_str()), Some("0"));
         let get = |r: &[(&'static str, String)], k: &str| r.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(get(&r, "Lifetime Matter"), "12");
@@ -327,7 +329,11 @@ mod tests {
         assert_eq!(get(&cd, "Chats per day"), "3");
         let sd = rows(&save::Save { steps_done: 10, days_played: 2, ..Default::default() });
         assert_eq!(get(&sd, "Steps per day"), "5");
-        assert_eq!(sd.last().map(|r| (r.0, r.1.clone())), Some(("Upgrades per day", "0".to_string())));
+        assert_eq!(get(&sd, "Upgrades per day"), "0");
+        let mut wd = save::Save { days_played: 2, ..Default::default() };
+        for p in ["a", "b", "c", "d"] { wd.wonders.insert(p.to_string()); }
+        assert_eq!(sd.last().map(|r| (r.0, r.1.clone())), Some(("Wonders per day", "0".to_string())));
+        assert_eq!(get(&rows(&wd), "Wonders per day"), "2");
         assert_eq!(get(&mc, "Matter per chat"), look::fmt_tokens(300));
         assert_eq!(r[20].1, milestones::label(100));
         assert_eq!(r[10].1, "0/min");
