@@ -130,6 +130,19 @@ pub fn note_steps(s: &mut save::Save, n: u32, today: u64) {
     s.best_steps_week = s.best_steps_week.max(s.steps_week_n);
 }
 
+/// Counts `n` finished chats toward today's total (a count from an earlier day resets).
+pub fn note_chats(s: &mut save::Save, n: u32, today: u64) {
+    if n == 0 { return; }
+    if s.chats_day != today { s.chats_day = today; s.chats_day_n = 0; }
+    s.chats_day_n = s.chats_day_n.saturating_add(n);
+}
+
+/// Chats finished today; 0 when the stored count is from another day.
+pub fn chats_today(s: &save::Save, today: u64) -> u32 { if s.chats_day == today { s.chats_day_n } else { 0 } }
+
+/// Steps finished today; 0 when the stored count is from another day.
+pub fn steps_today(s: &save::Save, today: u64) -> u32 { if s.steps_day == today { s.steps_day_n } else { 0 } }
+
 /// Steps to finish per week for the weekly goal bar.
 pub const WEEKLY_GOAL: u32 = 20;
 

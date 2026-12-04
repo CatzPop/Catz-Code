@@ -250,7 +250,7 @@
 - [x] 249. Daily goal bar turns gold with a brief flash when reached.
 - [x] 250. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 251. Stats card: add "Current day streak" row (streak::shown).
-- [ ] 252. Stats card: "Chats finished today" and "Steps done today" rows (needs per-day counters in Save, tested round-trip).
+- [x] 252. Stats card: "Chats finished today" and "Steps done today" rows (needs per-day counters in Save, tested round-trip).
 - [ ] 253. Toast when the day streak grows (new day with Matter), shows the number.
 - [ ] 254. Roster: needs-you chats sort first, then busy, then idle (check current order, test the pure sort).
 - [ ] 255. Hole tooltip: show peak Matter/hour today vs now.

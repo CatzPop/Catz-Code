@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn chats_and_steps_today_reset_on_a_new_day() {
+    let mut s = save::Save::default();
+    note_chats(&mut s, 2, 100);
+    note_chats(&mut s, 1, 100);
+    note_chats(&mut s, 0, 100);
+    assert_eq!(chats_today(&s, 100), 3);
+    assert_eq!(chats_today(&s, 101), 0);
+    note_chats(&mut s, 1, 101);
+    assert_eq!(chats_today(&s, 101), 1);
+    note_steps(&mut s, 4, 101);
+    assert_eq!((steps_today(&s, 101), steps_today(&s, 102)), (4, 0));
+}
+
+#[test]
 fn goal_tip_says_steps_left_and_streak() {
     let mut s = save::Save { steps_day: 100, steps_day_n: 4, last_day: 100, streak: 3, ..Default::default() };
     let t = goal_tip(&s, 100, false);
