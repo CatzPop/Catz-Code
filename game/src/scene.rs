@@ -232,6 +232,8 @@ impl GameView {
         text(p, Pos2::new(c.x, ny + 16.0), Align2::CENTER_TOP, &lit_label, semibold(10.0), alpha(col, 0.95));
         let cw = text_w(p, &name, bold(13.0)).max(text_w(p, &lit_label, semibold(10.0)));
         let cap = Rect::from_min_max(Pos2::new(c.x - cw / 2.0, ny), Pos2::new(c.x + cw / 2.0, ny + 29.0));
+        // Behind a HUD button the tag is hidden (it would be unreadable, and a flipped one lands on the star's caption).
+        let pending_title = pending_title.filter(|(q, x, tw, _)| !lay.buttons.iter().any(|r| r.intersects(Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0)).expand(4.0))));
         if let Some((q, x, tw, title)) = pending_title {
             // Collides with another caption (this system's own included): flip below the star.
             let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));

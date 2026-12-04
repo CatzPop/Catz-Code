@@ -421,3 +421,4 @@ S419 2026-12-04 391 Layout ring search now also rejects a star+name box (70x76*s
 S420 2026-12-04 cleanup: no dead code, warnings, unwraps or files over 500 lines (lib.rs 487 largest); added test stars_clear_of_hud_buttons (900x560..2200x1200, covers task 393 except 700x500 where the 'Step 4' tag still brushes buttons); 216 tests pass, shot fine.
 S421 2026-12-04 392 Chat name labels now count as captions; roster status line lifts off them and hides when no free spot (700x500: line hidden, comms/badge still show it); 216 tests pass, 1600x900 shot fine.
 S422 2026-12-04 394 Reviewed shots at 1600x900 and 700x500: only issue is the Space shooter 'Step 4' tag behind the New chat button at 700x500; added tasks 395-396; no code change.
+S423 2026-12-04 395 Next-step tag in scene.rs is hidden when its box touches a HUD button (flipping it landed on the star caption); 700x500 and 1600x900 shots clean; 216 tests pass; test 396 still open.
