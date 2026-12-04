@@ -235,4 +235,4 @@
 - [x] 234. At 800x500 the "N need you" strip overlaps Roblox obby caption area: shift strip or hide near-context part when cramped.
 - [x] 235. Stray constellation node hides under the comms panel at small sizes: clamp constellation positions out of the panel rect.
 - [x] 236. Lifetime Matter line shows "lifetime 8" with no unit; add "Matter".
-- [ ] 237. Test: layout keeps system captions clear of comms panel at 800x500.
+- [x] 237. Test: layout keeps system captions clear of comms panel at 800x500.

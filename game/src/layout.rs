@@ -111,6 +111,21 @@ mod tests {
         }
     }
 
+    /// System captions stay clear of the comms box, also at the smallest size.
+    #[test]
+    fn captions_clear_of_comms_box() {
+        for (w, h) in [(800.0, 500.0), (1000.0, 600.0), (1600.0, 900.0)] {
+            for n in 1..=9usize {
+                let l = layout(n, 6, Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+                for c in &l.systems {
+                    let ny = c.y + (34.0 + 4.0 * 20.0) * l.sc * 0.42 + 22.0 * l.sc.max(0.8);
+                    let cap = Rect::from_min_max(Pos2::new(c.x - 75.0, ny), Pos2::new(c.x + 75.0, ny + 29.0));
+                    assert!(!cap.intersects(l.comms), "{w}x{h} n={n}: caption {cap:?} under comms {:?}", l.comms);
+                }
+            }
+        }
+    }
+
     #[test]
     fn roster_cols_grow_with_width() {
         assert!(roster_grid(3000.0).0 >= roster_grid(800.0).0);
