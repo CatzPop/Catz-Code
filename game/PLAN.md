@@ -238,7 +238,7 @@
 - [x] 237. Test: layout keeps system captions clear of comms panel at 800x500.
 - [x] 238. Caption flips above the star when the supply lane leaves through it (Space shooter at 1000x600).
 - [x] 239. Test: captions never intersect their own lane at several sizes.
-- [ ] 240. Constellation title "4. Step 4" of Catz Code grazes the weekly goal text at 1000x600: dodge goal bars.
+- [x] 240. Constellation title "4. Step 4" of Catz Code grazes the weekly goal text at 1000x600: dodge goal bars.
 - [ ] 241. Hole tooltip: show chats currently busy count.
 - [ ] 242. Roster "+9 more" card tooltip lists hidden chats' names.
 - [ ] 243. Shots at 800x500/1000x600/2200x1200, review overlaps.

@@ -256,3 +256,4 @@ S254 2026-12-04 235 Constellation nodes under the comms box are pushed just belo
 S255 2026-12-04 237 Added layout test captions_clear_of_comms_box (800x500, 1000x600, 1600x900, n=1..9); passes without code change; check, 131 tests, 1600x900 shot ok. No open tasks left.
 S256 2026-12-04 238 System caption mirrors above its star when the supply lane would cross it (scene.rs); check, 131 tests, 1000x600 shot ok (Space shooter); 1600x900 not re-viewed. 239-243 added.
 S257 2026-12-04 239 Added layout test captions_clear_of_own_lane (4 sizes, n=1..9, below or mirrored above); passes without code change; check, 132 tests, 1600x900 shot ok. 240-243 still open.
+S258 2026-12-04 240 Goal bars now count as a caption obstacle (lib.rs) so step titles flip below the star instead of grazing them; check, 132 tests, 1000x600 shot ok (Catz Code title clear). 241-243 open.

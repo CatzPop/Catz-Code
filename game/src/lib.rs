@@ -236,7 +236,9 @@ impl GameView {
         self.events(snap, &systems, &chats, t);
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear(); self.captions.clear(); self.name_at.clear();
         // Burn bright and Stats pills count as captions, so step titles dodge them.
-        { let bw = if rect.width() < 900.0 { 128.0 } else { 150.0 }; let y = rect.top() + 16.0 + 46.0; let gx = lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 }; self.captions.push(Rect::from_min_max(Pos2::new(gx - bw, y), Pos2::new(gx, y + 56.0))); }
+        { let bw = if rect.width() < 900.0 { 128.0 } else { 150.0 }; let y = rect.top() + 16.0 + 46.0; let gx = lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 }; self.captions.push(Rect::from_min_max(Pos2::new(gx - bw, y), Pos2::new(gx, y + 56.0)));
+          // The today / this-week goal bars (under the buttons) count too.
+          let g0 = rect.left_top() + Vec2::new(20.0, 16.0 + 101.0); self.captions.push(Rect::from_min_size(g0, Vec2::new(215.0, 28.0))); }
         let p = ui.painter_at(rect);
 
         backdrop(&p, rect, &lay); nebula::draw(&p, rect, self.save.lifetime, t); ambient::draw(&p, rect, self.save.lifetime, t);
