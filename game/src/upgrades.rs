@@ -75,9 +75,23 @@ impl Upgrade {
 /// Try to buy the next level: Some(new matter) when `matter` covers it, None when maxed or too poor.
 pub fn buy(u: &Upgrade, level: u32, matter: u64) -> Option<u64> { u.cost(level).filter(|c| *c <= matter).map(|c| matter - c) }
 
+/// One tooltip line with a system's upgrade levels, e.g. "Beacon 3 · Relay 1"; "no upgrades yet" when all are 0.
+pub fn levels_line(save: &crate::save::Save, path: &str) -> String {
+    let parts: Vec<String> = of_scope(Scope::System).filter_map(|u| { let l = save.level(path, u.key); (l > 0).then(|| format!("{} {}", u.name, l)) }).collect();
+    if parts.is_empty() { "no upgrades yet".to_string() } else { parts.join(" · ") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_line_lists_owned() {
+        let mut s = crate::save::Save::default();
+        assert_eq!(levels_line(&s, "p"), "no upgrades yet");
+        s.set_level("p", "beacon", 3); s.set_level("p", "relay", 1);
+        assert_eq!(levels_line(&s, "p"), "Beacon 3 · Relay 1");
+    }
 
     #[test]
     fn keys_are_unique_and_found() {
