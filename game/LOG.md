@@ -400,3 +400,4 @@ S398 2026-12-04 370 Test: Matter and lifetime near u64::MAX with panel and stats
 S399 2026-12-04 371 Test: chats with empty session id draw and a grid of in-test clicks only yields Chat(""); no code fix needed; 209 tests pass, shot viewed fine.
 S400 2026-12-04 Cleanup: moved rank/roster_order from lib.rs (500 lines) into layout.rs (now ~480); no dead code or warnings found; 209 tests pass, shot viewed fine.
 S401 2026-12-04 372 Shots at 800x500/1000x600/2200x1200 reviewed: no overlaps or clipping; no code change; the demo wrote 1000x625 for the small sizes, so I never saw a true 800x500; 209 tests pass.
+S402 2026-12-04 373 HUD subtitle: lifetime Matter now compact via fmt_tokens; added tasks 374-378 (hover highlight, stats card check); 209 tests pass, shot viewed fine.

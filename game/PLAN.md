@@ -372,3 +372,9 @@
 - [x] 370. Test: save with huge Matter (u64 near max) draws and formats without overflow.
 - [x] 371. Test: chat with session id empty string draws and clicks map to GameAction::Chat("").
 - [x] 372. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 373. HUD subtitle shows lifetime Matter compact (fmt_tokens) instead of a raw integer.
+- [ ] 374. Comms rows: hovering a row highlights that chat's planet in the scene.
+- [ ] 375. Roster card hover shows the same planet highlight.
+- [ ] 376. Test: compact lifetime text fits the subtitle width at 1000x600 with huge Matter.
+- [ ] 377. Stats card: show lifetime Matter compact too (check for raw integers).
+- [ ] 378. Shots at 1000x600/1600x900 review after the highlight work.
