@@ -154,3 +154,4 @@ S152 2026-12-04 143 50000 steps done achievement + test; check, 110 tests, 1600x
 S153 2026-12-04 144 500 days played achievement + test; check, 110 tests, 1600x900 shot ok.
 S154 2026-12-04 145 shots at 800x500/1000x600/2200x1200 reviewed: no breakage; at 800x500 the comms panel crowds the Website arc and a chat label sits near a ship (minor, left). No code change.
 S155 2026-12-04 146 1T Matter achievement + test (added tasks 147-151); check, 110 tests, 1600x900 shot ok.
+S156 2026-12-04 147 Big spender V (1B spent) achievement + test; check, 110 tests, 1600x900 shot ok.
