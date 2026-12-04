@@ -33,10 +33,18 @@ mod tests {
     fn play(days: u32, systems: usize) -> (u64, u32, Option<u32>) {
         let (mut matter, mut carry, mut rem, mut deco) = (0u64, 0u64, 0u64, 0u32);
         let mut levels = vec![[0u32; 3]; systems];
+        let mut perk_rem = vec![[0u64; 3]; systems];
         let (mut spent, mut bought, mut first) = (0u64, 0u32, None);
         for day in 1..=days {
             let g = income(DAY, &mut carry);
-            matter += decompressor_gain(g, deco, &mut rem);
+            // the day's work is spread evenly over the systems; each system's perks add extra on its share
+            let n = systems.max(1) as u64;
+            let shares = [DAY.tokens / crate::economy::TOKENS_PER_MATTER / n, crate::economy::STEP_DONE * DAY.steps_done as u64 / n, crate::economy::CHAT_DONE * DAY.chats_done as u64 / n];
+            let mut extra = 0u64;
+            for (si, lv) in levels.iter().enumerate() {
+                for k in 0..3 { extra += system_extra(shares[k], upgrades::CATALOGUE[k].key, lv[k], &mut perk_rem[si][k]); }
+            }
+            matter += decompressor_gain(g.saturating_add(extra), deco, &mut rem);
             loop {
                 // cheapest affordable next level across everything
                 let mut best: Option<(u64, Option<(usize, usize)>)> = None;
