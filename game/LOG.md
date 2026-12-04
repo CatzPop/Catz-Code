@@ -221,3 +221,4 @@ S219 2026-12-04 205 Star hover tooltip (chats, board n/m done, upgrade levels) a
 S220 2026-12-04 cleanup: no dead code, warnings, unwrap or file over 500 lines found (largest paint.rs 446); added source_files_stay_small guard test; check, 118 tests, 1600x900 shot ok. Task 206 still open.
 S221 2026-12-04 206 Roster hover tooltip already shows the full chat name (Hit::Chat in lib.rs); no code change; check, 118 tests, 1600x900 shot ok (hover not verified).
 S222 2026-12-04 207 (new tasks 208-212 added) Roster note now leads with 'N need you' (pressure::hud_line + test); check, 119 tests, 1600x900 shot ok.
+S223 2026-12-04 208 Roster note: 'N need you' in attention colour, context part dim (pressure::needs_text); check, 119 tests, 1600x900 shot ok.

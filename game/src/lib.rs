@@ -264,8 +264,16 @@ impl GameView {
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
         let needs = chats.iter().filter(|c| c.s.level == Level::You).count();
-        if let Some(n) = pressure::hud_line(needs, pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct)))) {
-            text(&p, Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0), Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
+        {
+            // "N need you" in the attention colour, the context note dim after it.
+            let ctx_note = pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct)));
+            let mut at = Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0);
+            if let Some(n) = pressure::needs_text(needs) {
+                let r = text(&p, at, Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
+                at.x = r.right();
+                if ctx_note.is_some() { let r = text(&p, at, Align2::LEFT_BOTTOM, " · ", semibold(11.0), alpha(DIM, 0.8)); at.x = r.right(); }
+            }
+            if let Some(c) = ctx_note { text(&p, at, Align2::LEFT_BOTTOM, &c, semibold(11.0), alpha(DIM, 0.9)); }
         }
         let mt = format!("{} MATTER", self.save.matter);
         text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y), Align2::RIGHT_TOP, &mt, bold(22.0), Color32::from_rgb(255, 170, 70));

@@ -206,7 +206,7 @@
 - [x] 205. Hover a system star: tooltip with its upgrade levels and board progress. (Already in lib.rs Hit::Star.)
 - [x] 206. Roster: tooltip with full chat name on hover for truncated names. (Already in lib.rs Hit::Chat: bold full name first line.)
 - [x] 207. Roster note leads with "N need you" (pressure::hud_line).
-- [ ] 208. Colour the "need you" part of the roster note in the attention colour, context part dim.
+- [x] 208. Colour the "need you" part of the roster note in the attention colour, context part dim.
 - [ ] 209. Click the roster note to jump the selection to the first "needs you" chat.
 - [ ] 210. Hole tooltip: add "N chats waiting on you".
 - [ ] 211. Comms log: pin "needs you" lines at the top regardless of age.

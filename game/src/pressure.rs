@@ -27,9 +27,14 @@ pub fn hud_note(chats: impl Iterator<Item = (bool, Option<f64>)>) -> Option<Stri
     match n { 0 => None, 1 => Some("1 chat near full context".into()), n => Some(format!("{n} chats near full context")) }
 }
 
+/// "1 needs you" / "3 need you"; None when nobody waits.
+pub fn needs_text(needs_you: usize) -> Option<String> {
+    match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) }
+}
+
 /// Joins the "needs you" count and the context note: "2 need you · 1 chat near full context".
 pub fn hud_line(needs_you: usize, context: Option<String>) -> Option<String> {
-    let n = match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) };
+    let n = needs_text(needs_you);
     match (n, context) { (Some(a), Some(b)) => Some(format!("{a} · {b}")), (a, b) => a.or(b) }
 }
 
