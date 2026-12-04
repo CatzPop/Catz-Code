@@ -403,3 +403,9 @@
 - [x] 401. Test: comms panel height equals rows needed for 3 chats at 2200x1200.
 - [x] 402. Roster "+N more" chip: hover lists the hidden chat names. (Already built in lib.rs, commit 60a6cb1; verified.)
 - [ ] 403. Shots at three sizes, review.
+- [x] 403. Shots at three sizes, review. (1600x900, 900x600, 2200x1200: clean. Nits: at 900x600 the Space shooter step ring sits right next to the BURN BRIGHT/STATS buttons; at 1600x900 the Blog "Step 4" tag touches its own lane line.)
+- [ ] 404. Small sizes: step ring marker must keep 8px from the BURN BRIGHT and STATS buttons (hide ring+tag together if not).
+- [ ] 405. Test: step ring markers clear of all HUD buttons at 900x600 and 700x500.
+- [ ] 406. Step tag: avoid sitting on its own planet's lane line (try the other side of the ring).
+- [ ] 407. Test: step tag rects never cross the lane polyline at 1600x900.
+- [ ] 408. Shots at three sizes, review.
