@@ -181,3 +181,4 @@ S179 2026-12-04 169 GAME.md updated with an 'implemented' section (docs only, no
 S180 2026-12-04 cleanup: audited again (largest file 446 lines, no runtime unwrap/expect, no warnings, no dead code); no code change; check + 113 tests green.
 S181 2026-12-04 170 Achievement 'Combo of 60' added with table test row; check, 113 tests, 1600x900 shot ok. Appended tasks 171-175.
 S182 2026-12-04 171 Achievement '20T Matter' added with table test row; check, 113 tests, 1600x900 shot ok.
+S183 2026-12-04 172 Achievement 'Big spender VIII (1T spent)' added with table test row; check, 113 tests, 1600x900 shot ok.
