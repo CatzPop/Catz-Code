@@ -59,6 +59,11 @@ pub fn wonders_line(lit: usize, systems: usize) -> String {
     format!("\nWonders lit: {} of {} system{}", lit, systems.max(lit), if systems.max(lit) == 1 { "" } else { "s" })
 }
 
+/// Extra tooltip line from `stats::closest_wonder` ("Closest Wonder: name · N left"); empty when None.
+pub fn closest_wonder_line(c: Option<String>) -> String {
+    match c { Some(c) => format!("\nClosest Wonder: {c}"), None => String::new() }
+}
+
 #[cfg(test)]
 pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
     text_today(five, week, per_min, needs_you, lifetime, 0, 0)
@@ -113,6 +118,12 @@ mod tests {
         assert_eq!(wonders_line(2, 5), "\nWonders lit: 2 of 5 systems");
         assert_eq!(wonders_line(1, 1), "\nWonders lit: 1 of 1 system");
         assert_eq!(wonders_line(3, 2), "\nWonders lit: 3 of 3 systems");
+    }
+
+    #[test]
+    fn closest_wonder_line_formats() {
+        assert_eq!(closest_wonder_line(None), "");
+        assert_eq!(closest_wonder_line(Some("a · 2 left".into())), "\nClosest Wonder: a · 2 left");
     }
 
     #[test]
