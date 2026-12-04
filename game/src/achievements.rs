@@ -23,6 +23,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Five-system empire", s.five_systems),
         ("Rich (10k unspent)", s.rich),
         ("100M Matter", s.lifetime >= 100_000_000),
+        ("Combo of 10", s.best_combo >= 10),
     ]
 }
 
@@ -212,6 +213,12 @@ mod tests {
     fn hundred_million_matter() {
         assert!(!list(&save::Save { lifetime: 99_999_999, ..Default::default() })[18].1);
         assert!(list(&save::Save { lifetime: 100_000_000, ..Default::default() })[18].1);
+    }
+
+    #[test]
+    fn combo_of_ten() {
+        assert!(!list(&save::Save { best_combo: 9, ..Default::default() })[19].1);
+        assert!(list(&save::Save { best_combo: 10, ..Default::default() })[19].1);
     }
 
     #[test]
