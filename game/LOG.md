@@ -82,3 +82,4 @@ S81 2026-12-04 Shots 800x500/1000x600/2200x1200 reviewed: all fit; only the WEEK
 S82 2026-12-04 Hole labels dodge captions: GameView.captions filled in scene::system, paint::dodge_y shifts 5H/WEEK vertically, tested; 97 tests + check green, 1600x900 and 800x500 shots ok (WEEK now clear of Website; grazes a next-step title at 800x500, task 80).
 S83 2026-12-04 Hole labels dodge next-step titles: scene.rs pushes the title rect into captions; 97 tests + check green, 800x500 shot shows WEEK clear of Blog's '4. Step 4' (1600x900 shot ran, not re-read).
 S84 2026-12-04 Next-step title backing: dark pill behind the title in scene.rs (Blog's lane no longer cuts through '4. Step 4'); added tasks 82-87.
+S85 2026-12-04 Next-step title flips below its star when it collides with an earlier caption (scene.rs); 97 tests + check green, 1600x900 shot ok (no collision visible there, flip path not exercised by a test).

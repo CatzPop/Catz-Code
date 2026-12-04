@@ -146,9 +146,13 @@ impl GameView {
                     let mut x = q.x.max(lay.roster.left() - 16.0 + tw / 2.0);
                     let band = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 26.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
                     if band.intersects(lay.comms.expand(4.0)) { x = x.min(lay.comms.left() - 6.0 - tw / 2.0); }
-                    p.rect_filled(Rect::from_min_max(Pos2::new(x - tw / 2.0 - 3.0, q.y - 25.0), Pos2::new(x + tw / 2.0 + 3.0, q.y - 10.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
-                    text(p, Pos2::new(x, q.y - 11.0), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
-                    self.captions.push(Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0)));
+                    // Collides with another caption: flip below the star.
+                    let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
+                    let dy = if self.captions.iter().any(|r| r.intersects(above)) { 36.0 } else { 0.0 };
+                    let tr = above.translate(Vec2::new(0.0, dy));
+                    p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
+                    text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
+                    self.captions.push(tr);
                 } else if s.status == Status::Working {
                     radial_glow(p, q, Vec2::splat(9.0), STEP, 0.45);
                     p.circle_filled(q, 2.0, alpha(STEP, 0.9));
