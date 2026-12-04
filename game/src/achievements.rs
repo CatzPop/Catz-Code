@@ -104,7 +104,7 @@ pub const SWEEP_AT: u32 = 3;
 pub const QUICK_DRAW_SECS: f32 = 10.0;
 
 /// True when a wait of `secs` is a quick draw (finite, under the limit).
-pub fn is_quick_draw(secs: f32) -> bool { secs.is_finite() && secs >= 0.0 && secs <= QUICK_DRAW_SECS }
+pub fn is_quick_draw(secs: f32) -> bool { secs.is_finite() && (0.0..=QUICK_DRAW_SECS).contains(&secs) }
 
 /// Needs-you chats answered in one run that earn "Patient".
 pub const PATIENT_AT: u32 = 5;

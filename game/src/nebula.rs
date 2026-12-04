@@ -3,7 +3,7 @@ use crate::paint::hu;
 use egui::{Color32, Painter, Pos2, Rect, Vec2};
 
 /// Clouds for a tier: none at tier 0, then one per two tiers (1..=5).
-pub fn clouds(tier: usize) -> usize { if tier == 0 { 0 } else { (tier + 1) / 2 } }
+pub fn clouds(tier: usize) -> usize { if tier == 0 { 0 } else { (tier + 1).div_ceil(2) } }
 
 /// Puffs per cloud.
 const PUFFS: usize = 6;
@@ -14,7 +14,7 @@ pub fn puff(rect: Rect, c: usize, i: usize, t: f32) -> (Pos2, f32, Color32) {
     let (cu, iu) = (c as u32, i as u32);
     let base = Vec2::new(0.1 + 0.8 * hu(cu, 101), 0.1 + 0.8 * hu(cu, 103));
     // the whole cloud slides slowly, puffs wobble around its centre
-    let drift = Vec2::new((t * 0.02 + hu(cu, 107) * 6.28).sin() * 0.05, (t * 0.015 + hu(cu, 109) * 6.28).cos() * 0.04);
+    let drift = Vec2::new((t * 0.02 + hu(cu, 107) * std::f32::consts::TAU).sin() * 0.05, (t * 0.015 + hu(cu, 109) * std::f32::consts::TAU).cos() * 0.04);
     let spread = rect.width().min(rect.height() * 1.6) * 0.09;
     let off = Vec2::new(hu(iu + 40 * cu, 113) - 0.5, hu(iu + 40 * cu, 127) - 0.5) * spread * 2.0;
     let wob = Vec2::new((t * 0.05 + iu as f32).sin(), (t * 0.04 + iu as f32 * 1.7).cos()) * spread * 0.15;

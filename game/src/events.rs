@@ -82,7 +82,7 @@ impl GameView {
         self.save.chats_done += earned.chats_done as u64; self.save.steps_done += earned.steps_done as u64;
         let today = streak::today();
         achievements::note_chats(&mut self.save, earned.chats_done, today);
-        achievements::note_steps(&mut self.save, earned.steps_done as u32, today);
+        achievements::note_steps(&mut self.save, earned.steps_done, today);
         if earned.chats_done > 0 && !self.save.night_owl && achievements::is_night(achievements::now_secs()) { self.save.night_owl = true; }
         if snap.ready && !self.save.full_house && achievements::is_full_house(snap) { self.save.full_house = true; self.dirty = true; }
         if snap.ready && !self.save.five_systems && snap.projects.len() >= 5 { self.save.five_systems = true; self.dirty = true; }
