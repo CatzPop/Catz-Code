@@ -14,6 +14,17 @@ pub fn tier_name(tier: usize) -> &'static str {
 /// `per_min` is the current Matter rate; when positive the tooltip adds what that pace earns in an hour.
 /// `needs_you` is how many chats wait on the user; when positive a line says so.
 /// `lifetime` is the saved lifetime Matter; its tier name heads the tooltip.
+/// Extra tooltip line: time since Matter last grew ("idle 12m"); empty when unknown or under 10 s.
+pub fn idle_line(secs: Option<f32>) -> String {
+    match secs {
+        Some(s) if s.is_finite() && s >= 10.0 => {
+            let s = s as u64;
+            if s < 60 { format!("\nLast Matter: idle {s}s") } else if s < 3600 { format!("\nLast Matter: idle {}m", s / 60) } else { format!("\nLast Matter: idle {}h", s / 3600) }
+        }
+        _ => String::new(),
+    }
+}
+
 #[cfg(test)]
 pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
     text_today(five, week, per_min, needs_you, lifetime, 0, 0)
@@ -74,6 +85,16 @@ mod tests {
         assert!(!text_today(None, None, None, 0, 0, 0, 0).contains("working"));
         assert!(text_today(None, None, None, 0, 0, 0, 1).contains("\n1 chat working"));
         assert!(text_today(None, None, None, 0, 0, 0, 4).contains("\n4 chats working"));
+    }
+
+    #[test]
+    fn idle_line_formats() {
+        assert_eq!(idle_line(None), "");
+        assert_eq!(idle_line(Some(5.0)), "");
+        assert_eq!(idle_line(Some(30.0)), "\nLast Matter: idle 30s");
+        assert_eq!(idle_line(Some(720.0)), "\nLast Matter: idle 12m");
+        assert_eq!(idle_line(Some(7300.0)), "\nLast Matter: idle 2h");
+        assert_eq!(idle_line(Some(f32::NAN)), "");
     }
 
     #[test]

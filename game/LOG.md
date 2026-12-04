@@ -263,3 +263,4 @@ S261 2026-12-04 242+243 242 was already built (lib.rs more-card tooltip, commit 
 S262 2026-12-04 244 Roster card gives the chat name priority over the project tag (tag min 25% width); added tasks 245-250; check, 133 tests, 1600x900 shot ok.
 S263 2026-12-04 245 Hover on today/week goal bars shows steps left + day streak (achievements::goal_tip/goal_rects, lib.rs); check, 134 tests, 1600x900 shot ok; hover not verified.
 S264 2026-12-04 246 Already built (roster cards hit Hit::Chat tooltip: name, project, activity, context, tokens); plan closed only, no code change; hover not verified. 247-250 open.
+S265 2026-12-04 247 Hole tooltip adds 'Last Matter: idle Nm' (Rate::idle, hole_tip::idle_line); check, 136 tests, 1600x900 shot ok; hover not verified.

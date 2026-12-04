@@ -6,19 +6,24 @@ pub const WINDOW: f32 = 300.0;
 #[derive(Clone, Debug, Default)]
 pub struct Rate {
     samples: Vec<(f32, u64)>,
+    gain_t: Option<f32>,
 }
 
 impl Rate {
     /// Record lifetime Matter `life` at scene time `t` (call every frame; stores about one sample a second).
     pub fn sample(&mut self, t: f32, life: u64) {
         if let Some(&(lt, _)) = self.samples.last() {
-            if t < lt { self.samples.clear(); } else if t - lt < 1.0 { return; }
+            if t < lt { self.samples.clear(); self.gain_t = None; } else if t - lt < 1.0 { return; }
+            if let Some(&(_, lm)) = self.samples.last() { if life > lm { self.gain_t = Some(t); } }
         }
         self.samples.push((t, life));
         let cut = t - WINDOW;
         let keep = self.samples.iter().position(|s| s.0 >= cut).unwrap_or(0);
         if keep > 1 { self.samples.drain(..keep - 1); }
     }
+
+    /// Scene seconds since Matter last grew (None if no gain seen this run).
+    pub fn idle(&self, t: f32) -> Option<f32> { self.gain_t.map(|g| (t - g).max(0.0)) }
 
     /// Matter per minute over the window, None until 20 s of data exist.
     pub fn per_min(&self) -> Option<u64> {
@@ -49,5 +54,14 @@ mod tests {
         assert_eq!(r.per_min(), Some(60));
         r.sample(0.0, 5);
         assert_eq!(r.per_min(), None);
+    }
+
+    #[test]
+    fn idle_counts_since_last_gain() {
+        let mut r = Rate::default();
+        assert_eq!(r.idle(10.0), None);
+        for i in 0..=5 { r.sample(i as f32, i as u64); }
+        for i in 6..=40 { r.sample(i as f32, 5); }
+        assert_eq!(r.idle(45.0), Some(40.0));
     }
 }
