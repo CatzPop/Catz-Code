@@ -37,6 +37,13 @@ pub fn steps_line(n: u32) -> String {
     match n { 0 => String::new(), 1 => "\n1 step done today".to_string(), n => format!("\n{n} steps done today") }
 }
 
+/// Extra tooltip line: lifetime Matter earned per 1k tokens fed (the upgrade multiplier in practice); empty below 1k tokens.
+pub fn yield_line(lifetime: u64, tokens_fed: u64) -> String {
+    if tokens_fed < 1000 { return String::new(); }
+    let per_k = (lifetime as u128 * 1000 / tokens_fed as u128) as u64;
+    format!("\nYield: {} Matter per 1k tokens", crate::look::fmt_tokens(per_k))
+}
+
 /// Pace suffix for the done line: " (2.5/h)" with 2+ finished and at least an hour into the (UTC) day; else empty.
 pub fn done_pace(n: u32, secs_into_day: u64) -> String {
     if n < 2 || secs_into_day < 3600 { return String::new(); }
@@ -197,6 +204,13 @@ mod tests {
     }
 
     #[test]
+    fn yield_line_needs_tokens_and_survives_huge_values() {
+        assert_eq!(yield_line(50, 999), "");
+        assert_eq!(yield_line(500, 1000), "\nYield: 500 Matter per 1k tokens");
+        assert!(yield_line(u64::MAX, 1000).starts_with("\nYield: "));
+    }
+
+    #[test]
     fn steps_line_counts_steps() {
         assert_eq!((steps_line(0), steps_line(1), steps_line(3)), (String::new(), "\n1 step done today".to_string(), "\n3 steps done today".to_string()));
     }
@@ -277,6 +291,7 @@ impl crate::GameView {
         s += &oldest_wait_line(chats.iter().filter(|c| c.s.level == Level::You).map(|c| c.s.last_ts), crate::look::now_ms());
         s += &peak_line(self.rate.peak_today(today), self.rate.per_min());
         s += &idle_line(self.rate.idle(t));
+        s += &yield_line(self.save.lifetime, self.save.tokens_fed);
         s
     }
 }

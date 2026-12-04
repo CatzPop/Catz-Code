@@ -582,3 +582,11 @@ Shot at 1600x900 is clean and 533 left nothing open. Small feedback polish on go
 - [x] 536. Comms hover on the "+N more" line shows how many are busy vs ready.
 - [x] 537. Weekly goal tooltip names the day count left in the week (pure fn from days since epoch, tested).
 - [x] 538. Shots 1000x600/800x500, check rows added in 534-537.
+
+## Round 62 (S576)
+Shot at 1600x900 is clean; the stats card is already long (33 rows), so new numbers go to tooltips, not rows.
+- [x] 539. Hole tooltip shows lifetime Matter per 1k tokens ("Yield", pure fn, tested).
+- [ ] 540. Star tooltip shows that system's share of lifetime tokens fed if tracked per system, else skip and note why.
+- [ ] 541. Roster card tooltip for a needs-you chat shows how long it has waited (reuse wait_text), if not already there.
+- [ ] 542. Comms: hovering the header shows the busy/ready/need-you counts in words.
+- [ ] 543. Shots 1000x600/800x500, check nothing changed.
