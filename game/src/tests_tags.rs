@@ -101,3 +101,13 @@ fn empty_world_small_clicks_no_panic() {
         run(&mut gv, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
     } }
 }
+
+/// The app builds `World` with `..Default::default()`: the boundary types must stay `Default` and an empty world must be empty.
+#[test]
+fn world_boundary_types_default() {
+    let w = World::default();
+    assert!(w.projects.is_empty() && w.chats.is_empty());
+    let _ = (Project::default(), Board::default(), Step::default());
+    assert_eq!(Level::default(), Level::Done);
+    assert_eq!(StepStatus::default(), StepStatus::Todo);
+}
