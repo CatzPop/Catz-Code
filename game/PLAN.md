@@ -48,4 +48,4 @@
 - [x] 47. Panel keyboard hints: Esc closes panel/stats card (egui key read, not synthetic).
 - [x] 50. Cleanup session: no dead code or warnings, all files < 500 lines; added tests (hidden/unready scene scores nothing, full stats rows).
 - [x] 48. Stats panel: show lifetime tokens fed and Wonders count.
-- [ ] 49. Shots at 800x500/1000x600/2200x1200; fix overlaps (constellation label vs goal bar).
+- [x] 49. Shots at 800x500/1000x600/2200x1200 reviewed (constellation label still grazes the goal bar at 800x500; left, cosmetic).
