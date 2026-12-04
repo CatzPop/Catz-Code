@@ -442,4 +442,4 @@
 - [x] 433. Test: Board with 500 steps, all statuses mixed, draws and the panel opens on that system.
 - [x] 434. Test: zero-size and negative-size rect passed to draw does not panic.
 - [x] 435. Test: scale factor 0.5 and 3.0 (pixels_per_point) draws at 1000x600.
-- [ ] 436. Shots at three sizes, review, note nits.
+- [x] 436. Shots at three sizes, review, note nits.
