@@ -198,7 +198,7 @@ pub struct GameView {
     wonder_rem: u64,
     deco_rem: u64,
     /// Fractions left over from the per-system Beacon / Observatory / Shipyard bonuses.
-    perk_rem: [u64; 3],
+    perk_rem: [u64; 4],
     /// "Burn bright" toggle and the smoothed flare of the hole.
     burn: flare::Burn,
     flare_now: f32,
@@ -213,7 +213,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -233,7 +233,7 @@ impl GameView {
     /// Demo only (`--perks`): give a system upgrade levels so their look can be checked.
     pub fn demo_levels(&mut self, path: &str, beacon: u32, observatory: u32, shipyard: u32) {
         self.save.set_level(path, "beacon", beacon); self.save.set_level(path, "observatory", observatory); self.save.set_level(path, "shipyard", shipyard);
-        self.save.set_level(path, "relay", beacon.min(10));
+        self.save.set_level(path, "relay", beacon.min(10)); self.save.set_level(panel::GLOBAL_KEY, "telescope", beacon.min(10));
     }
 
     /// Matter earned over all runs: the score.

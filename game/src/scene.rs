@@ -146,6 +146,7 @@ impl GameView {
         for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
         if self.save.wonders.contains(&sys.path) { wonders::halo(p, c, sc, t); }
         perks::beacon_rings(p, c, col, self.save.level(&sys.path, "beacon"), sc, t);
+        perks::telescope(p, c, col, self.save.level(panel::GLOBAL_KEY, "telescope"), sc, t, hash01(&sys.path) * TAU + 2.0);
         star(p, c, col, sc, t);
         perks::escorts(p, c, col, self.save.level(&sys.path, "shipyard"), rings, sc, t, hash01(&sys.path) * TAU);
         perks::relay(p, c, col, self.save.level(&sys.path, "relay"), rings, sc, t, hash01(&sys.path) * TAU + 1.0);

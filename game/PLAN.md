@@ -22,7 +22,7 @@
 - [x] 21. Stats panel (toggle in HUD): lifetime Matter, chats finished, steps done, best combo, saved in `Save`.
 - [x] 22. Wonder gallery: small row of earned Wonders (project names) under the HUD.
 - [x] 23. Daily streak: consecutive days with Matter earned, shown in HUD, saved.
-- [ ] 24. Global upgrade "Telescope": reveals dim far constellations on stars (cosmetic + small step bonus).
+- [x] 24. Global upgrade "Telescope": reveals dim far constellations on stars (cosmetic + small step bonus).
 - [ ] 25. Hover tooltip on a star: system name, Matter/hour estimate, upgrade levels.
 - [ ] 26. Ambient shooting stars / nebula drift that scales with lifetime Matter tier.
 - [ ] 27. Re-run balance sim with Relay/Telescope and retune.

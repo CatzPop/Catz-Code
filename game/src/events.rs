@@ -48,6 +48,7 @@ impl GameView {
                     self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
                     earned.steps_done += 1;
                     extra += balance::system_extra(economy::STEP_DONE, "observatory", self.save.level(path, "observatory"), &mut self.perk_rem[1]);
+                    extra += balance::system_extra(economy::STEP_DONE, "telescope", self.save.level(panel::GLOBAL_KEY, "telescope"), &mut self.perk_rem[3]);
                 }
                 if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
                     wonder_reward += wonders::REWARD;

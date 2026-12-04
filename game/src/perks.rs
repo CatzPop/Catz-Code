@@ -52,11 +52,33 @@ pub fn relay(p: &Painter, c: Pos2, col: Color32, level: u32, rings: usize, sc: f
     }
 }
 
+/// Telescope: how many dim far stars it reveals around each star (2 per level, up to 20).
+pub fn telescope_stars(level: u32) -> u32 { (level.min(crate::upgrades::MAX_LEVEL) * 2).min(20) }
+
+/// Telescope: faint twinkling dots in a wide halo far outside the planet orbits, joined by hairlines like a constellation.
+pub fn telescope(p: &Painter, c: Pos2, col: Color32, level: u32, sc: f32, t: f32, salt: f32) {
+    let n = telescope_stars(level);
+    if n == 0 { return; }
+    let mut prev: Option<Pos2> = None;
+    for k in 0..n {
+        let f = k as f32;
+        let a = salt + f * 2.399; // golden angle spread
+        let r = (120.0 + (f * 37.0) % 90.0) * sc.max(0.6);
+        let q = c + Vec2::new(a.cos() * r, a.sin() * r * 0.6);
+        let tw = 0.5 + 0.5 * (t * 1.3 + f * 2.1).sin();
+        if let Some(pq) = prev { if k % 3 != 0 { p.line_segment([pq, q], Stroke::new(0.6, alpha(col, 0.07))); } }
+        p.circle_filled(q, 1.1 * sc.max(0.7), alpha(col.lerp_to_gamma(Color32::WHITE, 0.5), 0.18 + 0.22 * tw));
+        prev = Some(q);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn relay_nodes_scale_and_cap() { assert_eq!(relay_nodes(0), 0); assert_eq!(relay_nodes(1), 1); assert_eq!(relay_nodes(4), 2); assert_eq!(relay_nodes(10), 4); }
+    #[test]
+    fn telescope_stars_scale_and_cap() { assert_eq!(telescope_stars(0), 0); assert_eq!(telescope_stars(3), 6); assert_eq!(telescope_stars(99), 20); }
     #[test]
     fn glow_grows_with_level() { assert_eq!(step_glow(0), 1.0); assert!(step_glow(5) > step_glow(1)); assert_eq!(step_glow(99), step_glow(10)); }
 }
