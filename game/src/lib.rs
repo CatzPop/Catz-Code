@@ -334,7 +334,14 @@ impl GameView {
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
         let sd = streak::shown(self.save.last_day, self.save.streak, streak::today());
         let wtxt = if sd > 0 { format!("{wtxt} · {sd}-day streak") } else { wtxt };
-        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
+        let mut sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
+        let room = lay.comms.left() - 16.0 - (tl.x + 2.0);
+        if sub.chars().count() as f32 * 6.8 > room {
+            sub = format!("{} systems · {} worlds · {} today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
+        }
+        if sub.chars().count() as f32 * 6.8 > room {
+            sub = format!("{} systems · {} worlds · {} today", systems.len(), chats.len(), fmt_tokens(snap.tokens_today));
+        }
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         if let Some((m, t0)) = self.toast {
             let a = milestones::alpha(t - t0);
