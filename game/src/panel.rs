@@ -66,6 +66,7 @@ pub fn buy(save: &mut Save, path: &str, idx: usize) -> bool {
     let Some(u) = CATALOGUE.get(idx) else { return false };
     let lv = level_of(save, u, path);
     let Some(left) = upgrades::buy(u, lv, save.matter) else { return false };
+    save.spent = save.spent.saturating_add(save.matter - left);
     save.matter = left;
     save.set_level(owner(u, path), u.key, lv + 1);
     true
@@ -131,6 +132,7 @@ mod tests {
         assert_eq!((s.matter, s.level("/p", "beacon")), (7, 1));
         assert!(buy(&mut s, "/p", 0)); // 7
         assert_eq!((s.matter, s.level("/p", "beacon")), (0, 2));
+        assert_eq!(s.spent, 12);
         assert!(!buy(&mut s, "/p", 0));
         assert!(!buy(&mut s, "/p", 99));
         assert_eq!(s.level("/q", "beacon"), 0);

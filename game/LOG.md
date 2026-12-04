@@ -60,3 +60,4 @@ S59 2026-12-04 shots at 3 sizes: added dark backdrop behind 5H/WEEK labels (WEEK
 S60 2026-12-04 cleanup: audit found no warnings, dead code, non-test unwraps or files >500 lines (lib.rs 487 largest); added token_delta_feeds_and_fx_capped test for events.rs; 82 tests + check green, shot ok. Nothing left.
 S61 2026-12-04 hole labels: 5H/WEEK readouts now drawn last (paint::hole_labels) so the lane no longer covers 5H at 800x500; added tasks 60-65 to PLAN; 82 tests + check green, shots 800x500 and 1600x900 ok.
 S62 2026-12-04 weekly goal: second bar '0/20 steps this week' under the daily one (saved steps_week fields, 'Weekly goal' achievement, constellation clearance enlarged); 83 tests + check green, shot 1600x900 ok.
+S63 2026-12-04 matter spent: Save.spent (saved, bumped in panel::buy) shown as 'Matter spent' row in stats card; 83 tests + check green, shot 1600x900 ok (card closed in shot, row not seen live).
