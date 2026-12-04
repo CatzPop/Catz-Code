@@ -29,6 +29,7 @@ fn numeric_thresholds_split_exactly() {
         ("10B Matter", |s, n| s.lifetime = n, 10_000_000_000),
         ("100B Matter", |s, n| s.lifetime = n, 100_000_000_000),
         ("1T Matter", |s, n| s.lifetime = n, 1_000_000_000_000),
+        ("10T Matter", |s, n| s.lifetime = n, 10_000_000_000_000),
         ("First chat finished", |s, n| s.chats_done = n as _, 1),
         ("100 chats finished", |s, n| s.chats_done = n as _, 100),
         ("250 chats finished", |s, n| s.chats_done = n as _, 250),
