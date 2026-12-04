@@ -20,9 +20,35 @@ pub fn note_steps(s: &mut save::Save, n: u32, today: u64) {
     s.best_steps_day = s.best_steps_day.max(s.steps_day_n);
 }
 
+/// Steps to finish per day for the daily goal bar.
+pub const DAILY_GOAL: u32 = 5;
+
+/// `(steps done today, goal)`; a count from an earlier day doesn't carry over.
+pub fn goal_progress(s: &save::Save, today: u64) -> (u32, u32) {
+    (if s.steps_day == today { s.steps_day_n.min(DAILY_GOAL) } else { 0 }, DAILY_GOAL)
+}
+
+/// Daily goal bar under the HUD: thin bar plus "n/5 steps today"; gold once reached.
+pub fn draw_goal(p: &egui::Painter, at: egui::Pos2, s: &save::Save, today: u64) {
+    let (n, goal) = goal_progress(s, today);
+    let col = if n >= goal { egui::Color32::from_rgb(0xff, 0xd7, 0x7a) } else { egui::Color32::from_rgb(0x7a, 0xc0, 0xff) };
+    let bar = egui::Rect::from_min_size(at + egui::Vec2::new(0.0, 5.0), egui::Vec2::new(90.0, 4.0));
+    p.rect_filled(bar, 2.0, look::alpha(col, 0.2));
+    p.rect_filled(egui::Rect::from_min_size(bar.min, egui::Vec2::new(bar.width() * n as f32 / goal.max(1) as f32, 4.0)), 2.0, col);
+    crate::text(p, at + egui::Vec2::new(98.0, 7.0), egui::Align2::LEFT_CENTER, &format!("{n}/{goal} steps today"), look::semibold(10.5), look::alpha(col, 0.9));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_progress_caps_and_resets() {
+        let mut s = save::Save::default();
+        note_steps(&mut s, 7, 100);
+        assert_eq!(goal_progress(&s, 100), (5, 5));
+        assert_eq!(goal_progress(&s, 101), (0, 5));
+    }
 
     #[test]
     fn steps_count_per_day() {

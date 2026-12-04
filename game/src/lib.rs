@@ -355,6 +355,7 @@ impl GameView {
             }
         }
         wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders);
+        achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected);
         if snap.ready && chats.is_empty() && systems.is_empty() {
