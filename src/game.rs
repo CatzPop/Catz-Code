@@ -5,6 +5,7 @@
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 use crate::backend::{Level, SessionView, Snapshot};
 use crate::empire::{self, Empire, Event, Payout};
+use crate::empire::leaders::{Act, Leader};
 use crate::empire::expand::{self as ex, WILDS};
 use crate::board::{Board, Status};
 use crate::look::*;
@@ -428,6 +429,8 @@ impl GameView {
             if let Some(a) = &s.last_activity { now.act.insert(s.session_id.clone(), a.clone()); }
         }
         let mut work: Vec<Event> = vec![];
+        // (session id, chat name, model, what it did) for the leaders.
+        let mut lead: Vec<(String, String, Option<String>, Act)> = vec![];
         let wall = now_ms();
         for (sid, (o, i)) in &snap.usage.per_session_today { now.tokens.insert(sid.clone(), o + i); }
         for (path, b) in &snap.boards { now.done.insert(path.clone(), b.steps.iter().filter(|s| s.status == Status::Done).map(|s| s.id).collect()); }
@@ -449,12 +452,12 @@ impl GameView {
                         if was == Level::You && s.level != Level::You {
                             if let Some(since) = self.you_since.remove(sid) { if s.level == Level::Busy { work.push(Event::Answered { chat: s.name.clone(), secs: (wall - since) / 1000.0 }); } }
                         }
-                        if was == Level::Busy && s.level == Level::Ready { work.push(Event::ChatFinished { chat: s.name.clone() }); }
+                        if was == Level::Busy && s.level == Level::Ready { work.push(Event::ChatFinished { chat: s.name.clone() }); lead.push((sid.clone(), s.name.clone(), s.model.clone(), Act::Finish)); }
                     }
                 }
                 // A new tool run (sampled: a tool that starts and ends between two snapshots isn't seen).
                 if let Some(a) = s.last_activity.as_deref().filter(|a| old.act.get(sid).map(String::as_str) != Some(*a)) {
-                    if let Some(tool) = empire::tool_kind(a) { work.push(Event::ToolRun { chat: s.name.clone(), tool }); }
+                    if let Some(tool) = empire::tool_kind(a) { work.push(Event::ToolRun { chat: s.name.clone(), tool }); lead.push((sid.clone(), s.name.clone(), s.model.clone(), Act::Tool(tool))); }
                 }
                 if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
                     if is > was {
@@ -486,6 +489,7 @@ impl GameView {
             if let Some(e) = self.empire.as_mut() {
                 let day = ((wall + crate::history::local_offset_ms()) / 86_400_000.0).floor() as i64;
                 let storm = snap.limits.five_hour.as_ref().is_some_and(|l| l.pct > 90.0);
+                for (sid, name, model, act) in &lead { e.leader_note(sid, name, model.as_deref(), *act, wall); }
                 for ev in &work { e.apply(ev, wall, day, storm); }
                 self.dirty_at.get_or_insert(wall);
             }
@@ -558,7 +562,7 @@ impl GameView {
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         let chips = self.empire.as_ref().map(|e| resource_bar(&p, lay.bar, e, now_ms())).unwrap_or_default();
         comms(&p, lay.comms, &chats, &systems, self.empire.as_ref().map_or(&[][..], |e| &e.log[..]), self.empire.as_ref().map_or(0, |e| e.open.len()));
-        let cards = roster(&p, &lay, &chats, &systems, t, selected);
+        let cards = roster(&p, &lay, &chats, &systems, t, selected, self.empire.as_ref().map_or(&[][..], |e| &e.leaders[..]));
         if snap.ready && chats.is_empty() && systems.is_empty() {
             text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, "No projects or chats yet", semibold(13.0), DIM);
         }
@@ -617,9 +621,14 @@ impl GameView {
                     let proj = ch.sys.map_or("Other".to_string(), |k| systems[k].name.clone());
                     let tool = s.last_activity.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| s.label.clone());
                     let ctx = s.context_pct.map_or("context —".to_string(), |c| format!("context {}%", c.round() as i64));
-                    vec![(s.name.clone(), bold(12.5), Color32::WHITE), (proj, semibold(10.5), ch.sys.map_or(DIM, |k| systems[k].color)),
-                        (tool, FontId::monospace(10.5), tool_col(s.last_activity.as_deref()).lerp_to_gamma(Color32::WHITE, 0.3)), (ctx, FontId::monospace(10.5), SUB),
-                        ("click: open the chat".into(), FontId::proportional(10.0), DIMV)]
+                    let mut v = vec![(s.name.clone(), bold(12.5), Color32::WHITE), (proj, semibold(10.5), ch.sys.map_or(DIM, |k| systems[k].color)),
+                        (tool, FontId::monospace(10.5), tool_col(s.last_activity.as_deref()).lerp_to_gamma(Color32::WHITE, 0.3)), (ctx, FontId::monospace(10.5), SUB)];
+                    if let Some(l) = self.empire.as_ref().and_then(|e| e.leaders.iter().find(|l| l.sid == s.session_id)) {
+                        v.push((format!("Leader: {}", l.title()), FontId::monospace(10.5), l.trait_().map_or(SUB, |t| RES_COLS[t.res()])));
+                        v.push((l.perks(), FontId::monospace(10.0), DIMV));
+                    }
+                    v.push(("click: open the chat".into(), FontId::proportional(10.0), DIMV));
+                    v
                 }
                 Hit::Star(i) => {
                     let s = &systems[*i];
@@ -1209,7 +1218,7 @@ fn tooltip(p: &Painter, at: Pos2, bounds: Rect, lines: &[(String, FontId, Color3
 }
 
 /// Chat cards along the bottom (most urgent first); a "+N more" card when they don't all fit. Returns each card's rect and chat index.
-fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32, selected: Option<&str>) -> Vec<(Rect, usize)> {
+fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32, selected: Option<&str>, leaders: &[Leader]) -> Vec<(Rect, usize)> {
     let mut out = vec![];
     if lay.roster_rows == 0 { return out; }
     let cap = lay.roster_rows * lay.roster_cols;
@@ -1242,7 +1251,14 @@ fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32,
             Level::Ready => ("DORMANT · done".to_string(), STEP),
             _ => ("DORMANT".to_string(), DIMV),
         };
-        text(p, Pos2::new(r.left() + 12.0, r.top() + 28.0), Align2::LEFT_CENTER, &fit(p, &line, FontId::monospace(10.0), r.width() - 20.0), FontId::monospace(10.0), col);
+        // Leader badge on the activity row: trait (or L for a recruit) and level.
+        let badge = leaders.iter().find(|l| l.sid == s.session_id).map(|l| match l.trait_() {
+            Some(tr) => (format!("{}·{}", tr.short(), l.level()), RES_COLS[tr.res()]),
+            None => (format!("L{}", l.level()), DIMV),
+        });
+        let bw = badge.as_ref().map_or(0.0, |(b, _)| text_w(p, b, FontId::monospace(9.5)) + 8.0);
+        if let Some((b, bc)) = &badge { text(p, Pos2::new(r.right() - 8.0, r.top() + 28.0), Align2::RIGHT_CENTER, b, FontId::monospace(9.5), *bc); }
+        text(p, Pos2::new(r.left() + 12.0, r.top() + 28.0), Align2::LEFT_CENTER, &fit(p, &line, FontId::monospace(10.0), r.width() - 20.0 - bw), FontId::monospace(10.0), col);
         text(p, Pos2::new(r.left() + 12.0, r.top() + 45.0), Align2::LEFT_CENTER, "ENERGY", FontId::monospace(8.5), DIMV);
         let m = Rect::from_min_size(Pos2::new(r.left() + 54.0, r.top() + 42.0), Vec2::new(r.width() - 66.0, 6.0));
         p.rect_filled(m, 3.0, white(0.08));

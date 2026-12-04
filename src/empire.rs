@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub mod events;
 pub mod expand;
+pub mod leaders;
 
 pub const ENERGY: usize = 0;
 pub const MINERALS: usize = 1;
@@ -138,10 +139,12 @@ pub struct Empire {
     pub seed: u64,
     pub outposts: Vec<usize>,
     pub builds: Vec<(String, usize, usize)>,
+    /// Leaders: one per chat seen (trait from its tool mix, level from finishes).
+    pub leaders: Vec<leaders::Leader>,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![] } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![] } }
 }
 
 impl Empire {
@@ -192,6 +195,8 @@ impl Empire {
                 (UNITY, 20.0, format!("stage cleared: {stage}"))
             }
         };
+        let who = match ev { Event::ChatFinished { chat } | Event::ToolRun { chat, .. } | Event::Answered { chat, .. } => Some(chat.as_str()), _ => None };
+        let amount = amount * who.map_or(1.0, |c| self.leader_mult(c, res));
         out.push(self.gain(now, res, if storm { amount * STORM } else { amount }, what));
         out
     }
@@ -340,6 +345,11 @@ impl Empire {
         e.open_event("anomaly", now - 30.0 * 60_000.0);
         e.seed = 0x5eed_0001;
         e.outposts = vec![1];
+        // (session id, chat name, model, edits, shells, subagents, finishes): ids match `--demo empire` sessions.
+        for (sid, name, model, ed, sh, su, fi) in [("demo-1", "Owner-only view toggle", "Opus", 14, 3, 0, 7), ("demo-2", "Shop UI polish", "Sonnet", 2, 9, 1, 4), ("demo-6", "Refactor the bot commands", "Sonnet", 6, 1, 0, 2),
+            ("demo-3", "Weekly VOD highlights", "Haiku", 1, 0, 8, 10), ("demo-8", "Drone upgrade tree design", "Opus", 3, 2, 1, 1), ("demo-0", "Fix the drone pathing bug", "Opus", 8, 6, 2, 3)] {
+            e.leaders.push(leaders::Leader { sid: sid.into(), name: name.into(), model: model.into(), edits: ed, shells: sh, subs: su, finishes: fi, seen: now });
+        }
         e
     }
 }
