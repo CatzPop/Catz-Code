@@ -26,6 +26,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Combo of 10", s.best_combo >= 10),
         ("1000 chats finished", s.chats_done >= 1000),
         ("500 steps done", s.steps_done >= 500),
+        ("1B Matter", s.lifetime >= 1_000_000_000),
     ]
 }
 
@@ -252,6 +253,12 @@ mod tests {
     fn five_hundred_steps() {
         assert!(!list(&save::Save { steps_done: 499, ..Default::default() })[21].1);
         assert!(list(&save::Save { steps_done: 500, ..Default::default() })[21].1);
+    }
+
+    #[test]
+    fn one_billion_matter() {
+        assert!(!list(&save::Save { lifetime: 999_999_999, ..Default::default() })[22].1);
+        assert!(list(&save::Save { lifetime: 1_000_000_000, ..Default::default() })[22].1);
     }
 
     #[test]

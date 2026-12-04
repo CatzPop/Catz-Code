@@ -102,3 +102,4 @@ S101 2026-12-04 1000 chats finished achievement: list entry 20 + test; 108 tests
 S102 2026-12-04 500 steps done achievement: list entry 21 + test; 109 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S103 2026-12-04 Stats card achievements wrap to 2 columns (>20 entries, wide card, >=650px, `stats::ach_cols`) + test; 110 tests + check green, 1600x900 shot ok (stats card closed in shot, two-column layout not seen).
 S104 2026-12-04 Shots at 800x500/1000x600/1600x900 reviewed (2200x1200 not shot): no layout breaks; only lane packets pass over the Step 4 label at 1600x900 (label has backing, left as is); no code change.
+S105 2026-12-04 1B Matter achievement: list entry 22 + test; PLAN tasks 100-105 added (more achievements, size shots); 111 tests + check green, 1600x900 shot ok (taken before the change; stats card not re-shot).
