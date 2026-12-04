@@ -214,3 +214,4 @@ S212 2026-12-04 198 Achievement "50000 chats finished" added with table test row
 S213 2026-12-04 199 Achievement "7000 days played" added with table test row; check, 116 tests, 1600x900 shot ok.
 S214 2026-12-04 200 Shots at 800x500, 1000x600, 2200x1200 reviewed: no breakage; only minor label crowding near Roblox obby chat names at small size. No code change; tests not rerun.
 S215 2026-12-04 201 Stats card now shows last 3 earned + next 8 unearned achievements (full count in header), with test; check, 117 tests, 1600x900 shot ok (card closed in shot, not visually checked open). Added tasks 202-206; achievements list stays frozen.
+S216 2026-12-04 202 Stats card shows 'n to go' on the first unearned count achievement (to_go replaces wonders_left; chats/steps/days/streak/combo/wonders) with test; check, 117 tests, 1600x900 shot ok (card closed in shot, new text not visually checked).

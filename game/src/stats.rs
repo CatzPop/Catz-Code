@@ -59,13 +59,15 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     // header y: stacked = under the rows (+4); two columns = top of the right column
     let (ax, hy) = if wide { (card.left() + 210.0, card.top() + 8.0) } else { (card.left(), card.top() + 8.0 + rows.len() as f32 * 18.0 + 4.0) };
     text(p, Pos2::new(ax + 10.0, hy), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {got_n}/{total_n}"), semibold(9.5), col);
+    let next_goal = ach.iter().position(|(n, got)| !*got && to_go(n, s).is_some());
     for (i, (name, got)) in ach.iter().enumerate() {
-        let (ax, i) = (ax + 210.0 * (i / per) as f32, i % per);
+        let i_all = i;
+        let (ax, i) =(ax + 210.0 * (i / per) as f32, i % per);
         let y = hy - 4.0 + 18.0 + i as f32 * 18.0;
         let c = if *got { Color32::from_rgb(0xff, 0xd7, 0x7a) } else { DIM };
         p.circle_filled(Pos2::new(ax + 15.0, y + 6.0), 3.5, alpha(c, if *got { 1.0 } else { 0.35 }));
         text(p, Pos2::new(ax + 26.0, y), Align2::LEFT_TOP, name, semibold(10.5), if *got { Color32::WHITE } else { DIM });
-        if let (false, Some(n)) = (*got, wonders_left(name, s)) { text(p, Pos2::new(ax + 200.0, y), Align2::RIGHT_TOP, &format!("{n} to go"), semibold(9.5), DIM); }
+        if let (false, true, Some(n)) = (*got, next_goal == Some(i_all), to_go(name, s)) { text(p, Pos2::new(ax + 200.0, y), Align2::RIGHT_TOP, &format!("{n} to go"), semibold(9.5), DIM); }
     }
 }
 
@@ -77,8 +79,23 @@ pub fn visible_achievements(all: &[(&'static str, bool)]) -> Vec<(&'static str, 
     v
 }
 
-/// Wonders still missing for the "10 wonders" achievement (None for any other entry).
-pub fn wonders_left(name: &str, s: &save::Save) -> Option<usize> { if name == "10 wonders" { Some(10usize.saturating_sub(s.wonders.len())) } else { None } }
+/// How many are still missing for a count-style achievement ("500 steps done", "30-day streak", "10 wonders", ...); None for the rest
+/// (Matter and spending names use units like "1M"/"T", which don't parse as a plain number).
+pub fn to_go(name: &str, s: &save::Save) -> Option<u64> {
+    if let Some(n) = name.strip_prefix("Combo of ") { return Some(n.parse::<u64>().ok()?.saturating_sub(s.best_combo as u64)); }
+    let digits = name.len() - name.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let n = name[..digits].parse::<u64>().ok()?;
+    let have = match &name[digits..] {
+        " chats finished" => s.chats_done,
+        " steps done" => s.steps_done,
+        " days played" => s.days_played as u64,
+        "-day streak" => s.best_streak as u64,
+        " steps in a day" => s.best_steps_day as u64,
+        " wonders" => s.wonders.len() as u64,
+        _ => return None,
+    };
+    Some(n.saturating_sub(have))
+}
 
 /// True when the single-column card (rows + achievements stacked) would not fit in `avail` px, so two columns are used.
 pub fn wide_layout(rows: usize, ach: usize, avail: f32) -> bool { 12.0 + (rows + ach + 1) as f32 * 18.0 > avail }
@@ -114,12 +131,19 @@ mod tests {
     }
 
     #[test]
-    fn wonders_left_counts_down() {
+    fn to_go_counts_down() {
         let mut s = save::Save::default();
-        assert_eq!(wonders_left("10 wonders", &s), Some(10));
-        assert_eq!(wonders_left("Combo of 5", &s), None);
+        assert_eq!(to_go("10 wonders", &s), Some(10));
+        assert_eq!(to_go("Combo of 5", &s), Some(5));
+        assert_eq!(to_go("30-day streak", &s), Some(30));
+        assert_eq!(to_go("1M Matter", &s), None);
+        assert_eq!(to_go("Maxed system", &s), None);
+        s.steps_done = 480;
+        assert_eq!(to_go("500 steps done", &s), Some(20));
+        s.chats_done = 120;
+        assert_eq!(to_go("100 chats finished", &s), Some(0));
         for i in 0..12 { s.wonders.insert(format!("p{i}")); }
-        assert_eq!(wonders_left("10 wonders", &s), Some(0));
+        assert_eq!(to_go("10 wonders", &s), Some(0));
     }
 
     #[test]
