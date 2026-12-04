@@ -47,6 +47,11 @@ pub(crate) fn collapse_repeats(order: Vec<(f64, String, Color32, Color32)>) -> V
     out.into_iter().map(|(ts, line, col, sys, n)| (ts, if n > 1 { format!("{line} x{n}") } else { line }, col, sys)).collect()
 }
 
+const MIN_H: f32 = 70.0;
+
+/// Height the comms panel needs for `rows` rows, at most the `max` the layout reserved.
+pub(crate) fn panel_height(rows: usize, max: f32) -> f32 { (44.0 + 16.0 * rows as f32).max(MIN_H).min(max) }
+
 /// Comms log: failed / needs-you chats on top, then newest first: what each chat did last.
 /// Returns each drawn row as (rect, full line, shown line, colour) so the caller can tooltip the cut ones.
 pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], notes: &[(f64, String)]) -> Vec<(Rect, String, String, Color32, Option<String>)> {
@@ -56,11 +61,8 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
         let what = ch.s.last_activity.as_deref().filter(|a| !a.is_empty()).unwrap_or(&ch.s.label);
         (format!("{}: {}", ch.s.name, what), ch.s.id.clone())
     }).collect();
-    p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
-    beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     let now = now_ms();
     let stale_n = chats.iter().filter(|c| c.s.level == Level::You && is_stale(c.s.last_ts, now)).count();
-    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count(), stale_n), FontId::monospace(11.0), WARM);
     // (time, line, text colour, side mark colour)
     let order: Vec<(f64, String, Color32, Color32)> = comms_order(chats).into_iter().map(|ch| {
         let s = ch.s;
@@ -73,6 +75,11 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     for (ts, line) in notes.iter().filter(|(ts, _)| now - ts < 600_000.0) { order.insert(0, (*ts, line.clone(), gold, gold)); }
     let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
     order.truncate(fits);
+    // The panel shrinks to its rows (never below MIN_H), so a big window doesn't show an empty box.
+    let r = Rect::from_min_size(r.min, Vec2::new(r.width(), panel_height(order.len(), r.height())));
+    p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
+    beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
+    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count(), stale_n), FontId::monospace(11.0), WARM);
     let mut y = r.top() + 38.0;
     if order.is_empty() { text(p, Pos2::new(r.left() + 12.0, y), Align2::LEFT_TOP, "quiet out there", FontId::monospace(11.0), DIMV); }
     for (ts, what, col, sys_col) in order {
