@@ -597,4 +597,4 @@ Shot at 1600x900 is clean. More hover feedback, no new rows.
 - [x] 545. Global upgrades (Decompressor/Telescope) get a "can buy" hint in the hole tooltip (pure fn, tested).
 - [x] 546. Wonder gallery tooltip shows steps count of that board (pure fn, tested).
 - [x] 547. Roster "+N" badge tooltip says how many need you (pure fn, tested).
-- [ ] 548. Shots 1000x600/800x500, check nothing changed.
+- [x] 548. Shots 1000x600/800x500, check nothing changed.
