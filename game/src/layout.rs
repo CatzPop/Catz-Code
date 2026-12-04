@@ -174,6 +174,21 @@ mod tests {
         }
     }
 
+    /// A star with its name (70*sc to each side, 14*sc above to 76*sc below) never touches the HUD buttons.
+    #[test]
+    fn stars_clear_of_hud_buttons() {
+        for (w, h) in [(900.0, 560.0), (1000.0, 600.0), (1600.0, 900.0), (2200.0, 1200.0)] {
+            for n in 1..=9usize {
+                let l = layout(n, 6, Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+                let area = l.buttons.iter().fold(Rect::NOTHING, |a, r| a.union(*r));
+                for p in &l.systems {
+                    let b = Rect::from_min_max(Pos2::new(p.x - 70.0 * l.sc, p.y - 14.0 * l.sc), Pos2::new(p.x + 70.0 * l.sc, p.y + 76.0 * l.sc));
+                    assert!(!b.intersects(area), "{w}x{h} n={n}: star {p:?} box {b:?} on buttons {area:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn roster_cols_grow_with_width() {
         assert!(roster_grid(3000.0).0 >= roster_grid(800.0).0);

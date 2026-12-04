@@ -392,5 +392,5 @@
 - [x] 390. Shots at three sizes, review. (1600x900 fine. 700x500: top system label hides behind the New chat button; the "2 need you" status line overlaps the Roblox planet label.)
 - [x] 391. Small sizes: keep planet labels clear of the New chat / Classic buttons (nudge planets or labels down).
 - [ ] 392. Small sizes: roster status line moves or hides when a planet label sits on it.
-- [ ] 393. Test: no system label rect overlaps the top-left buttons at 700x500 and 900x560.
+- [x] 393. Test: no system label rect overlaps the top-left buttons at 700x500 and 900x560.
 - [ ] 394. Shots at three sizes, review.
