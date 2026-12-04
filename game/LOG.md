@@ -282,3 +282,4 @@ S280 2026-12-04 cleanup: no dead code, no warnings, all files under 500 lines; s
 S281 2026-12-04 261 Roster needs-you count badge (pressure::badge_text, pulsing pill at roster right end when 2+ wait, test); check, 145 tests, 1600x900 shot ok (badge seen). lib.rs now 502 lines, split next cleanup.
 S282 2026-12-04 262 New-best-rate toast (rate::beaten/draw_toast, once per session, only when an earlier record exists, test); check, 146 tests, 1600x900 shot ok (toast itself not seen, needs a real record beaten). lib.rs 503 lines, split still due.
 S283 2026-12-04 263 Shots at 800x500/1000x600/2200x1200 reviewed (800 and 2200 read): no overlaps or clipping found; no code change. lib.rs split still due.
+S284 2026-12-04 264 lib.rs split: toast block moved to toasts.rs (503 -> 473 lines); check, 146 tests, 1600x900 shot unchanged. Added tasks 265-268.

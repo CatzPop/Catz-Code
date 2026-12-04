@@ -11,6 +11,7 @@ mod demo_hooks;
 mod events;
 mod layout;
 mod scene;
+mod toasts;
 pub mod ambient;
 pub mod nebula;
 pub mod mass;
@@ -333,38 +334,7 @@ impl GameView {
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         let sub_rect = Rect::from_min_size(tl + Vec2::new(2.0, 28.0), Vec2::new((sub.chars().count() as f32 * 6.8).min(room), 16.0));
         ui.interact(sub_rect, ui.scope_id().with("game_matter_hover"), egui::Sense::hover()).on_hover_text(milestones::hover(self.save.lifetime, self.rate.per_min()));
-        if let Some((m, t0)) = self.toast {
-            let a = milestones::alpha(t - t0);
-            if a <= 0.0 { self.toast = None; } else {
-                let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
-                p.rect_filled(r, 12.0, alpha(Color32::from_rgb(40, 24, 8), 0.85 * a));
-                p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 190, 90), 0.8 * a)), egui::StrokeKind::Inside);
-                text(&p, r.center(), Align2::CENTER_CENTER, &format!("Milestone: {} Matter earned", milestones::label(m)), semibold(11.5), alpha(Color32::from_rgb(255, 200, 120), a));
-            }
-        }
-        if let (Some((name, t0)), None) = (self.ach_toast, self.toast) {
-            let a = milestones::alpha(t - t0);
-            if a <= 0.0 { self.ach_toast = None; } else {
-                let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
-                p.rect_filled(r, 12.0, alpha(Color32::from_rgb(8, 30, 40), 0.85 * a));
-                p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(120, 200, 255), 0.8 * a)), egui::StrokeKind::Inside);
-                text(&p, r.center(), Align2::CENTER_CENTER, &format!("Achievement: {name}"), semibold(11.5), alpha(Color32::from_rgb(160, 220, 255), a));
-            }
-        }
-        if let (Some((name, t0)), None, None) = (&self.wonder_toast, self.toast, self.ach_toast) {
-            let a = milestones::alpha(t - t0);
-            if a <= 0.0 && t - t0 > 0.3 { self.wonder_toast = None; } else {
-                let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
-                p.rect_filled(r, 12.0, alpha(Color32::from_rgb(40, 32, 8), 0.85 * a));
-                p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 215, 90), 0.8 * a)), egui::StrokeKind::Inside);
-                text(&p, r.center(), Align2::CENTER_CENTER, &format!("Wonder lit: {name}"), semibold(11.5), alpha(Color32::from_rgb(255, 225, 130), a));
-            }
-        }
-        if let (Some((n, t0)), None, None, None) = (self.streak_toast, self.toast, self.ach_toast, &self.wonder_toast) {
-            let a = milestones::alpha(t - t0);
-            if a <= 0.0 && t - t0 > 0.3 { self.streak_toast = None; } else { streak::draw_toast(&p, tl + Vec2::new(2.0, 48.0), a, n); }
-        }
-        if let (Some(t0), None, None, None, None) = (self.rate.toast, self.toast, self.ach_toast, &self.wonder_toast, self.streak_toast) { let a = milestones::alpha(t - t0); if a <= 0.0 && t - t0 > 0.3 { self.rate.toast = None; } else { rate::draw_toast(&p, tl + Vec2::new(2.0, 48.0), a, self.save.best_rate); } }
+        self.draw_toasts(&p, tl, t);
         let wn_all = self.save.wonders.len();
         for (i, (r, path)) in wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders).into_iter().enumerate() {
             ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all));
