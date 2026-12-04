@@ -132,6 +132,8 @@ pub struct GameView {
     step_at: HashMap<(String, u32), Pos2>,
     /// System caption boxes of this frame; the 5H/WEEK labels slide off them.
     captions: Vec<Rect>,
+    /// Name caption box per system path this frame (hover/click target like the star).
+    name_at: HashMap<String, Rect>,
     last_t: f32,
     /// What is kept between runs (Matter, lifetime Matter, upgrades); loaded on the first draw.
     save: save::Save,
@@ -177,7 +179,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), name_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -230,7 +232,7 @@ impl GameView {
         let lay = layout(systems.len(), chats.len(), rect);
         self.persist(t);
         self.events(snap, &systems, &chats, t);
-        self.planet_at.clear(); self.star_at.clear(); self.step_at.clear(); self.captions.clear();
+        self.planet_at.clear(); self.star_at.clear(); self.step_at.clear(); self.captions.clear(); self.name_at.clear();
         // Burn bright and Stats pills count as captions, so step titles dodge them.
         { let bw = if rect.width() < 900.0 { 128.0 } else { 150.0 }; let y = rect.top() + 16.0 + 46.0; let gx = lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 }; self.captions.push(Rect::from_min_max(Pos2::new(gx - bw, y), Pos2::new(gx, y + 56.0))); }
         let p = ui.painter_at(rect);
@@ -380,6 +382,7 @@ impl GameView {
             let near = chats.iter().enumerate().filter_map(|(i, ch)| self.planet_at.get(&ch.s.id).map(|c| (i, c.distance(q))))
                 .filter(|&(_, d)| d <= 16.0).min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((i, _)) = near { return Some(Hit::Chat(i)); }
+            if let Some(i) = systems.iter().position(|s| !s.path.is_empty() && self.name_at.get(&s.path).is_some_and(|r| r.expand(2.0).contains(q))) { return Some(Hit::Star(i)); }
             systems.iter().enumerate().filter(|(_, s)| !s.path.is_empty())
                 .map(|(i, _)| (i, lay.systems[i].distance(q))).filter(|&(_, d)| d <= (24.0 * lay.sc).max(18.0))
                 .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i))
