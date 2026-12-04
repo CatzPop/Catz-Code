@@ -233,3 +233,4 @@ S231 2026-12-04 215 Hover on the roster 'need you' note lists waiting chat names
 S232 2026-12-04 216 Needs-you planets get a slow wide breathing halo (paint::planet); check, 123 tests, 1600x900 shot ok (halo subtle, not separately inspected).
 S233 2026-12-04 217 Hole tooltip now heads with lifetime tier name (hole_tip::tier_name, 11 names, tested); check, 124 tests, 1600x900 shot ok; hover itself not verified.
 S234 2026-12-04 218 Comms rows carry session ids (paint::comms 5th tuple field, matched through xN collapse); click opens that chat, hand cursor; check, 124 tests, 1600x900 shot ok; click itself not verified, note rows have no id.
+S235 2026-12-04 219 Shots at 800x500/1000x600/2200x1200 reviewed, no breakage; nits logged in PLAN (orbit label over ship at 2200, tight spacing at 800); no code change.

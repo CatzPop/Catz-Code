@@ -217,4 +217,5 @@
 - [x] 216. Needs-you planets get a slow pulsing halo so they stand out from far away.
 - [x] 217. Hole tooltip: show lifetime Matter tier name.
 - [x] 218. Comms log: click a line opens that chat (GameAction::Chat), if rows carry session ids.
-- [ ] 219. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 219. Shots at 800x500/1000x600/2200x1200, review overlaps. (Nits: at 800x500 comms panel is close to the BURN BRIGHT/STATS buttons and "Catz Code" step label sits tight under the steps bars; at 2200x1200 the orbiting-chat name label "Chat number 4" overlaps its ship.)
+- [ ] 220. Orbit chat name labels: offset away from the ship so text never overlaps it.
