@@ -444,3 +444,4 @@ S442 2026-12-04 412: comms panel shows a '+N more' footer when rows are cut (com
 S443 2026-12-04 413: N/A, no hourly Matter history exists (rate.rs keeps a 5-minute window), tooltip already shows projected per-hour pace; docs-only change, no code touched.
 S444 2026-12-04 414: shots at 800x500, 1600x900 and empty 1000x600 reviewed, all clean; no code touched. No open tasks left, next session should append new ones.
 S445 2026-12-04 415: test one project owning all chats draws (226 tests pass); shot at 1600x900 reviewed, clean; appended tasks 416-419.
+S446 2026-12-04 416: test started_after_last_ts_draws (tests_tags.rs, tests.rs was at the 500-line cap); 227 tests pass, 1600x900 shot clean; test-only change.

@@ -111,3 +111,22 @@ fn world_boundary_types_default() {
     assert_eq!(Level::default(), Level::Done);
     assert_eq!(StepStatus::default(), StepStatus::Todo);
 }
+
+/// Chats that started after their last activity (or with both stamps zero): they draw and rank without panic.
+#[test]
+fn started_after_last_ts_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 6);
+    for (i, c) in snap.chats.iter_mut().enumerate() {
+        if i % 2 == 0 { c.started_at = 9.0e9; c.last_ts = 1.0; } else { c.started_at = 0.0; c.last_ts = 0.0; }
+    }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, None); });
+        out.textures_delta.clear();
+    }
+}
