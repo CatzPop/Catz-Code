@@ -207,3 +207,4 @@ S205 2026-12-04 192 Achievement "6000 days played" added with table test row; ch
 S206 2026-12-04 193 Shots at 800x500 and 2200x1200 reviewed: no overlaps or clipping (800x500 is dense but readable); no code change.
 S207 2026-12-04 194 Achievement "Combo of 100" added with table test row; check, tests, 1600x900 shot ok.
 S208 2026-12-04 195 Achievement "400000 steps done" added with table test row; check, 115 tests, 1600x900 shot ok.
+S209 2026-12-04 196 Achievement "500T Matter" added with table test row; check, 115 tests, 1600x900 shot ok.

@@ -194,7 +194,7 @@
 - [x] 193. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 194. Achievement "Combo of 100" (best_combo).
 - [x] 195. Achievement "400000 steps done" (steps_done).
-- [ ] 196. Achievement "500T Matter" (lifetime).
+- [x] 196. Achievement "500T Matter" (lifetime).
 - [ ] 197. Achievement "Big spender XII (500T spent)" (spent).
 - [ ] 198. Achievement "50000 chats finished" (chats_done).
 - [ ] 199. Achievement "7000 days played" (days_played).
