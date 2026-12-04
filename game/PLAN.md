@@ -381,6 +381,6 @@
 - [x] 379. Test: a hovered comms row with no chat id falls back to the roster card under the pointer.
 - [x] 380. Comms rows: right-align the age column so "just now" lines up with "4m".
 - [x] 381. Remove the unused-mut warning in toasts.rs.
-- [ ] 382. Test: hover_ring draws nothing when the hovered chat has no planet position.
+- [x] 382. Test: hover_ring draws nothing when the hovered chat has no planet position.
 - [ ] 383. Roster: show a tiny "!" badge on cards that need you and are stale.
 - [ ] 384. Shots at 800x500/1600x900/2200x1200, review overlaps.

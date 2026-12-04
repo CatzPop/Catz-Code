@@ -136,6 +136,26 @@ mod tests {
     }
 
     #[test]
+    fn hover_ring_draws_only_with_a_planet_position() {
+        let info = ChatInfo { id: "c0".to_string(), ..Default::default() };
+        let chats = vec![Chat { s: &info, sys: None }];
+        let cards = vec![(Rect::from_min_size(Pos2::ZERO, Vec2::splat(40.0)), 0usize)];
+        let shapes = |planets: &std::collections::HashMap<String, Pos2>| {
+            let ctx = egui::Context::default();
+            crate::look::fonts(&ctx);
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 200.0));
+            let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| { hover_ring(ui.painter(), Pos2::new(5.0, 5.0), &[], &cards, &chats, planets, 1.0, 0.0); });
+            out.textures_delta.clear();
+            out.shapes.len()
+        };
+        let none = shapes(&std::collections::HashMap::new());
+        let mut with = std::collections::HashMap::new();
+        with.insert("c0".to_string(), Pos2::new(100.0, 100.0));
+        assert!(shapes(&with) > none, "ring should add shapes only when the planet has a position");
+    }
+
+    #[test]
     fn tool_colour_by_tool_name() {
         assert_eq!(tool_col(None), BUSY);
         assert_eq!(tool_col(Some("Thinking")), BUSY);
