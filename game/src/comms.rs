@@ -156,6 +156,29 @@ mod tests {
     }
 
     #[test]
+    fn comms_rows_stay_inside_a_narrow_panel() {
+        let long = "a very long chat activity line that cannot possibly fit in a tiny comms panel at all".to_string();
+        let infos: Vec<ChatInfo> = (0..6).map(|i| ChatInfo { id: format!("c{i}"), name: format!("Chat number {i}"), last_ts: 1.0e12 + i as f64, last_activity: Some(long.clone()), ..Default::default() }).collect();
+        let chats: Vec<Chat> = infos.iter().map(|s| Chat { s, sys: None }).collect();
+        let panel = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(180.0, 140.0));
+        let ctx = egui::Context::default();
+        crate::look::fonts(&ctx);
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))), ..Default::default() };
+        let mut rows = vec![];
+        let mut widest = 0.0f32;
+        let mut out = ctx.run_ui(raw, |ui| {
+            rows = comms(ui.painter(), panel, &chats, &[], &[]);
+            for r in &rows { widest = widest.max(ui.painter().layout_no_wrap(r.2.clone(), FontId::monospace(11.0), Color32::WHITE).size().x); }
+        });
+        out.textures_delta.clear();
+        assert!(!rows.is_empty());
+        for r in &rows {
+            assert!(r.0.left() >= panel.left() && r.0.right() <= panel.right() && r.0.bottom() <= panel.bottom(), "row {:?} outside {:?}", r.0, panel);
+        }
+        assert!(widest + 16.0 <= panel.width(), "text {widest} too wide for panel");
+    }
+
+    #[test]
     fn tool_colour_by_tool_name() {
         assert_eq!(tool_col(None), BUSY);
         assert_eq!(tool_col(Some("Thinking")), BUSY);

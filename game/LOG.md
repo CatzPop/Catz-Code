@@ -414,3 +414,4 @@ S412 2026-12-04 384 Shots at 800x500/1600x900/2200x1200 reviewed: no overlaps; o
 S413 2026-12-04 385 Comms text moved 2px right of the colour bar, fit width trimmed to match; 214 tests pass, shot fine. Added tasks 386-390.
 S414 2026-12-04 386 Roster '+N more' card with hover summary already existed (paint::more_card, lib.rs tooltip); marked done, no code change.
 S415 2026-12-04 387 Hole tooltip busy count already existed (hole_tip::text_today + levels_line); marked done, no code change.
+S416 2026-12-04 388 Test: comms rows and text stay inside a 180px panel (long lines are cut by fit); 215 tests pass, shot unchanged (test-only).
