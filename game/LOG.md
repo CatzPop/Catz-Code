@@ -251,3 +251,4 @@ S249 2026-12-04 232 Shots at 800x500, 1000x600, 2200x1200 reviewed: no breakage;
 S250 2026-12-04 cleanup: no dead pub fns or warnings found, all files <500 lines; balance.rs test imports tidied, economy test for exact-multiple carry added; check, 130 tests, 1600x900 shot ok. Tasks 233-237 still open.
 S251 2026-12-04 233 System captions now sit on a dark pill so lane glow doesn't cut through (scene.rs); check, 130 tests, 1600x900 shot ok; 1000x600 not viewed.
 S252 2026-12-04 236 Subtitle now says 'lifetime N Matter' (lib.rs, both variants); check, 130 tests, 1600x900 shot ok. Did 236 before 234 (smaller); 234, 235, 237 still open.
+S253 2026-12-04 234 Checked 800x500 shot: need-you strip already lifts above the Roblox obby caption (pressure/lift_above), no overlap; no code change, task closed. 235, 237 still open.
