@@ -172,5 +172,5 @@
 - [x] 171. Achievement "20T Matter" (lifetime).
 - [x] 172. Achievement "Big spender VIII (1T spent)" (spent).
 - [x] 173. Achievement "3000 days played" (days_played).
-- [ ] 174. Achievement "200000 steps done" (steps_done).
+- [x] 174. Achievement "200000 steps done" (steps_done).
 - [ ] 175. Shots at 800x500/1000x600/2200x1200, review overlaps.
