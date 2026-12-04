@@ -377,7 +377,7 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
         if finished.get(&s.id).is_some_and(|&t0| t >= t0 && t - t0 < 60.0) { p.circle_filled(Pos2::new(r.right() - 9.0, r.bottom() - 9.0), 3.5, Color32::from_rgb(0xff, 0xd2, 0x4a)); }
         if wait && comms::is_stale(s.last_ts, look::now_ms()) { text(p, Pos2::new(r.right() - 9.0, r.bottom() - 9.0), Align2::CENTER_CENTER, "!", bold(11.0), ASK); }
         let (line, col) = match s.level {
-            Level::You => ("HOLDING ORBIT · needs you".to_string(), ASK),
+            Level::You => (crate::comms_tip::orbit_line(s.last_ts, look::now_ms()), ASK),
             Level::Busy if s.live => (s.last_activity.clone().unwrap_or_else(|| s.label.clone()), BUSY.lerp_to_gamma(Color32::WHITE, 0.25)),
             Level::Failed => (s.label.clone(), BAD),
             Level::Ready => ("DORMANT · done".to_string(), STEP),

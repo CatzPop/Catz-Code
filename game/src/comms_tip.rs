@@ -42,6 +42,14 @@ pub(crate) fn waited(ms: f64) -> String {
     else { format!("waiting {}d {}h", s / 86400, (s % 86400) / 3600) }
 }
 
+/// Roster card line for a needs-you chat: "HOLDING ORBIT · waiting 4m"; just the status when `last_ts` is unknown (<= 0).
+pub(crate) fn orbit_line(last_ts: f64, now: f64) -> String {
+    if !(last_ts > 0.0) || !now.is_finite() { return "HOLDING ORBIT · needs you".to_string(); }
+    let s = ((now - last_ts) / 1000.0).max(0.0) as u64;
+    let short = if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else if s < 86400 { format!("{}h {:02}m", s / 3600, (s % 3600) / 60) } else { format!("{}d {}h", s / 86400, (s % 86400) / 3600) };
+    format!("HOLDING · waiting {short}")
+}
+
 /// "2 busy · 1 needs you · 3 idle" for a system's chat levels; empty when there are none.
 pub(crate) fn level_counts(levels: impl Iterator<Item = crate::world::Level>) -> String {
     use crate::world::Level;
@@ -146,6 +154,15 @@ mod tests {
         assert_eq!(running(30_000.0), "running 30s");
         assert_eq!(running(125.0 * 60_000.0), "running 2h 05m");
         assert_eq!(running(50.0 * 3_600_000.0), "running 2d 2h");
+    }
+
+    #[test]
+    fn orbit_line_shows_short_wait() {
+        assert_eq!(orbit_line(0.0, 1e6), "HOLDING ORBIT · needs you");
+        assert_eq!(orbit_line(1000.0, 1000.0 + 252_000.0), "HOLDING · waiting 4m");
+        assert_eq!(orbit_line(1000.0, 1000.0 + 9_000.0), "HOLDING · waiting 9s");
+        assert_eq!(orbit_line(1000.0, 1000.0 + 3_900_000.0), "HOLDING · waiting 1h 05m");
+        assert_eq!(orbit_line(5000.0, 1000.0), "HOLDING · waiting 0s");
     }
 
     #[test]
