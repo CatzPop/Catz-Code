@@ -490,3 +490,4 @@ S488 2026-12-04 456: hole tooltip string moved from draw() into GameView::hole_t
 S489 2026-12-04 457: goal bars hidden when scene <800x560 (achievements::bars_fit, tested); 258 tests pass, 700x500 and 1600x900 shots checked; hover not checked.
 S490 2026-12-04 cleanup: split tests_robust.rs (496 -> 397 lines) by moving the 3 click tests into tests_clicks.rs with one shared click_frame helper, dropped duplicate weird_usage_percentages_draw (covered by two other pct tests); no dead code or warnings found; 257 tests pass, 1600x900 shot clean; tasks 458-460 still open.
 S491 2026-12-04 458: burn pill and STATS pill hidden when scene <800x560 (same bars_fit rule); 257 tests pass, 700x500 and 1600x900 shots checked; clicks/hover not checked; tasks 459-460 still open.
+S492 2026-12-04 459: chat name labels beside planets clamped inside the layout edges (scene.rs); 257 tests pass, 700x500 shot checked, 1600x900 renders; hover not checked; task 460 still open.

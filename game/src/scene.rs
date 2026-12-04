@@ -217,8 +217,11 @@ impl GameView {
             let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 12.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 12.0, Align2::RIGHT_CENTER) };
             // Also lift it off the orbit line (up on the far side, down on the near side) so the ship's body never sits under the text.
             let dy = if q.y < c.y { -7.0 } else { 7.0 };
-            let at = *q + Vec2::new(dx + dx.signum() * 4.0, dy);
-            text(p, at + Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
+            let mut at = *q + Vec2::new(dx + dx.signum() * 4.0, dy);
+            // Keep the whole name inside the scene (left/right edges of the layout).
+            { let w = text_w(p, &name, semibold(10.0)); let (lo, hi) = (lay.roster.left().min(lay.comms.left()) + 4.0, lay.comms.right().max(lay.roster.right()) - 4.0);
+              if align == Align2::LEFT_CENTER { at.x = at.x.min(hi - w).max(lo); } else { at.x = at.x.max(lo + w).min(hi); } }
+            text(p, at +Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
             text(p, at, align, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
             // Counts as a caption so the roster status line lifts off it.
             { let w = text_w(p, &name, semibold(10.0)); let x0 = if align == Align2::LEFT_CENTER { at.x } else { at.x - w }; self.captions.push(Rect::from_min_size(Pos2::new(x0, at.y - 6.0), Vec2::new(w, 12.0))); }

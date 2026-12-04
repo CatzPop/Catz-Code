@@ -471,5 +471,5 @@
 - [x] 456. Hole tooltip: build its string in hole_tip.rs (one function) instead of a 1-line chain in `draw()`.
 - [x] 457. At 700x500 with 10 projects the "steps today / this week" bars (left) overlap the Catz Code / Space shooter labels: hide them or move them when they collide.
 - [x] 458. At 700x500 the burn pill and STATS button collide with the Website label: hide STATS/pill below a width or dodge system labels.
-- [ ] 459. Chat names beside planets (e.g. "Chat number 19") get clipped at the left screen edge at 700x500: clamp the label rects inside the scene.
+- [x] 459. Chat names beside planets (e.g. "Chat number 19") get clipped at the left screen edge at 700x500: clamp the label rects inside the scene.
 - [ ] 460. At 700x500 the "N need you / busy" status line sits on top of the Synth system: drop it at small sizes or give it a fixed slot above the roster.
