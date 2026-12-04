@@ -470,3 +470,4 @@ S468 2026-12-04 438: test tokens_today_extremes_draw (world + chat tokens cyclin
 S469 2026-12-04 439: test chat_tokens_max_draw (all chats u64::MAX with small world total, then mixed MAX/None/0) in tests_tokens.rs; 245 tests pass, 1600x900 shot clean; test-only.
 S470 2026-12-04 cleanup: fixed 4 test-side clippy warnings (bool assert, range contains, is_none_or); no file over 500 lines, no dead code found by clippy; non-test clippy style warnings (collapsible if, many-arg fns) left as is; 245 tests pass, 1600x900 shot clean.
 S471 2026-12-04 440: test duplicate_paths_and_ids_draw (same/empty project paths and chat ids, selected id set) in tests_tokens.rs; 246 tests pass, 1600x900 shot clean; test-only.
+S472 2026-12-04 441: shots at 1600x900, 900x600, 600x450 reviewed; big sizes clean; at 600x450 title overlaps MATTER readout and HUD text collides with buttons/labels; added 442-443; 246 tests pass; no code change.
