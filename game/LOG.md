@@ -406,3 +406,4 @@ S404 2026-12-04 376 Subtitle wording choice moved to hud::subtitle (pure) with a
 S405 2026-12-04 377 Stats card: audit found every Matter/token row already uses fmt_tokens; added test that u64::MAX totals stay <=16 chars; 212 tests pass, shot fine.
 S406 2026-12-04 378 Shots at 1000x600/1600x900 reviewed after hover-ring work: no overlaps or clipping; no code change; 212 tests pass. PLAN has no open tasks left, next session adds new ones.
 S407 2026-12-04 379 Added test: comms row without id falls back to roster card (hovered_chat_id); added tasks 380-384; 213 tests pass, 1000x600 shot viewed fine.
+S408 2026-12-04 380 Comms age column: already right-aligned via {when:>8} in monospace, no code change; 213 tests pass.

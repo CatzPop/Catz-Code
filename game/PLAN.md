@@ -379,7 +379,7 @@
 - [x] 377. Stats card: show lifetime Matter compact too (check for raw integers).
 - [x] 378. Shots at 1000x600/1600x900 review after the highlight work.
 - [x] 379. Test: a hovered comms row with no chat id falls back to the roster card under the pointer.
-- [ ] 380. Comms rows: right-align the age column so "just now" lines up with "4m".
+- [x] 380. Comms rows: right-align the age column so "just now" lines up with "4m".
 - [ ] 381. Remove the unused-mut warning in toasts.rs.
 - [ ] 382. Test: hover_ring draws nothing when the hovered chat has no planet position.
 - [ ] 383. Roster: show a tiny "!" badge on cards that need you and are stale.
