@@ -131,4 +131,4 @@
 - [x] 130. Achievement "10B Matter" (lifetime).
 - [x] 131. Achievement "Big spender III (1M spent)" (spent).
 - [x] 132. Achievement "Combo of 20" (best_combo).
-- [ ] 133. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 133. Shots at 800x500/1000x600/2200x1200, review overlaps.
