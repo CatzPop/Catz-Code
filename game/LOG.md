@@ -202,3 +202,4 @@ S200 2026-12-04 Cleanup: no file over 500 lines, no dead code/unwrap/TODO found;
 S201 2026-12-04 188 Achievement "200T Matter" added with table test row; added tasks 189-193; check, 115 tests, 1600x900 shot ok. 1000x600 float/caption overlap already fixed (dodge_y).
 S202 2026-12-04 189 Achievement "Combo of 90" added with table test row; check, 115 tests, 1600x900 shot ok.
 S203 2026-12-04 190 Achievement "Big spender XI (200T spent)" added with table test row; check, 115 tests, 1600x900 shot ok.
+S204 2026-12-04 191 Achievement "25000 chats finished" added with table test row; check, 115 tests, 1600x900 shot ok.

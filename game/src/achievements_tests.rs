@@ -47,6 +47,7 @@ fn numeric_thresholds_split_exactly() {
         ("5000 chats finished", |s, n| s.chats_done = n as _, 5000),
         ("10000 chats finished", |s, n| s.chats_done = n as _, 10000),
         ("20000 chats finished", |s, n| s.chats_done = n as _, 20000),
+        ("25000 chats finished", |s, n| s.chats_done = n as _, 25000),
         ("30 days played", |s, n| s.days_played = n as _, 30),
         ("100 days played", |s, n| s.days_played = n as _, 100),
         ("200 days played", |s, n| s.days_played = n as _, 200),
