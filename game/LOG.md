@@ -147,3 +147,4 @@ S145 2026-12-04 137 Combo of 30 achievement + test; check, 139 tests, 1600x900 s
 S146 2026-12-04 138 5000 chats finished achievement + test; check, 140 tests, 1600x900 shot ok.
 S147 2026-12-04 139 Shot review at 800x500/1000x600/2200x1200: no new overlaps; no code change.
 S148 2026-12-04 140 100B Matter achievement + test; shot ok at 1600x900; added tasks 141-145.
+S149 2026-12-04 141 Big spender IV (100M spent) achievement + test; check, 142 tests, 1600x900 shot ok.

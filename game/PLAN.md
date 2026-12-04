@@ -139,7 +139,7 @@
 - [x] 138. Achievement "5000 chats finished".
 - [x] 139. Shots at 800x500/1000x600/2200x1200, review overlaps. (No new overlaps seen.)
 - [x] 140. Achievement "100B Matter" (lifetime).
-- [ ] 141. Achievement "Big spender IV (100M spent)" (spent).
+- [x] 141. Achievement "Big spender IV (100M spent)" (spent).
 - [ ] 142. Achievement "100 wonders" (wonders.len()).
 - [ ] 143. Achievement "50000 steps done" (steps_done).
 - [ ] 144. Achievement "500 days played" (days_played).

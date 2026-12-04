@@ -50,6 +50,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Combo of 30", s.best_combo >= 30),
         ("5000 chats finished", s.chats_done >= 5000),
         ("100B Matter", s.lifetime >= 100_000_000_000),
+        ("Big spender IV (100M spent)", s.spent >= 100_000_000),
     ]
 }
 
@@ -430,6 +431,13 @@ mod tests {
         let has = |n: u64| list(&save::Save { lifetime: n, ..Default::default() }).iter().any(|a| a.0 == "100B Matter" && a.1);
         assert!(!has(99_999_999_999));
         assert!(has(100_000_000_000));
+    }
+
+    #[test]
+    fn big_spender_iv() {
+        let has = |n: u64| list(&save::Save { spent: n, ..Default::default() }).iter().any(|a| a.0 == "Big spender IV (100M spent)" && a.1);
+        assert!(!has(99_999_999));
+        assert!(has(100_000_000));
     }
 
     #[test]
