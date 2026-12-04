@@ -190,3 +190,27 @@ fn hidden_or_unready_scene_does_not_score() {
     frame(&mut gv, &ctx, &snap, 5.2);
     assert_eq!(gv.save.chats_done, 0, "no scoring while the snapshot is not ready");
 }
+
+/// Token growth on a chat is counted as tokens fed and fires packets; a falling counter scores nothing; the effect list stays capped.
+#[test]
+fn token_delta_feeds_and_fx_capped() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 3);
+    snap.ready = true;
+    for c in &mut snap.chats { c.tokens_today = Some(1_000); }
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    assert_eq!(gv.save.tokens_fed, 0);
+    snap.chats[0].tokens_today = Some(41_000);
+    frame(&mut gv, &ctx, &snap, 0.2);
+    assert_eq!(gv.save.tokens_fed, 40_000);
+    assert!(gv.fx.iter().any(|x| matches!(x.kind, FxKind::Packet { .. })), "packets fired");
+    snap.chats[0].tokens_today = Some(500);
+    frame(&mut gv, &ctx, &snap, 0.3);
+    assert_eq!(gv.save.tokens_fed, 40_000, "a lower counter is not income");
+    for k in 0..100 { gv.fx.push(Fx { t0: 0.3, kind: FxKind::Gain { n: k } }); }
+    frame(&mut gv, &ctx, &snap, 0.4);
+    assert!(gv.fx.len() <= 80, "fx capped, got {}", gv.fx.len());
+}

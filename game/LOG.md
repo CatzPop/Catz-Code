@@ -57,3 +57,4 @@ S56 2026-12-04 Matter hover: hovering the HUD subtitle shows rate + next milesto
 S57 2026-12-04 idle hint: 'Start a chat to feed the hole' shows when systems exist but no chats; 80 tests + check green, shot (5 projects, 0 chats) ok.
 S58 2026-12-04 wonder preview: panel footer shows 'Open Dev board · Wonder +10% +10 M' (or 'Wonder earned'), wonders::board_label tested; 81 tests + check green, panel shot ok. Not verified: click on footer live.
 S59 2026-12-04 shots at 3 sizes: added dark backdrop behind 5H/WEEK labels (WEEK clean); at 800x500 the Catz Code lane still draws over the 5H label (drawn after the hole); 81 tests + check green.
+S60 2026-12-04 cleanup: audit found no warnings, dead code, non-test unwraps or files >500 lines (lib.rs 487 largest); added token_delta_feeds_and_fx_capped test for events.rs; 82 tests + check green, shot ok. Nothing left.
