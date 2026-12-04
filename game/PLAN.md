@@ -397,7 +397,7 @@
 - [x] 395. Small sizes: constellation "Step N" tag must stay clear of the HUD buttons (move tag or hide it). (Hidden when it would touch a button.)
 - [x] 396. Test: no constellation tag rect overlaps the HUD buttons at 700x500 and 900x560.
 - [x] 397. Shots at 1600x900, 1000x600, 2200x1200 reviewed. Clean except: at 1000x600 the Catz Code "Step 4" tag sits on its own constellation dots; at 2200x1200 the comms panel is mostly empty when few chats.
-- [ ] 398. Step tag: when it overlaps its own constellation stars (small sizes), shift it to the other side of the ring marker.
+- [x] 398. Step tag: when it overlaps its own constellation stars (small sizes), shift it to the other side of the ring marker.
 - [ ] 399. Test: step tags never overlap constellation star dots at 1000x600 and 1600x900.
 - [ ] 400. Comms panel shrinks to its rows (min height) when fewer rows than space, at large sizes.
 - [ ] 401. Test: comms panel height equals rows needed for 3 chats at 2200x1200.

@@ -121,6 +121,7 @@ impl GameView {
         let col = sys.color;
         // Constellation over the star.
         let mut pending_title: Option<(Pos2, f32, f32, String)> = None;
+        let mut dots: Vec<Pos2> = Vec::new();
         let mut lit_label = format!("{} chat{}", sys.chats.len(), if sys.chats.len() == 1 { "" } else { "s" });
         if let Some(b) = sys.board.filter(|b| !b.steps.is_empty()) {
             let n = b.steps.len();
@@ -138,6 +139,7 @@ impl GameView {
                 let cr = lay.comms.expand(12.0);
                 if cr.contains(q) { Pos2::new(q.x, cr.bottom() + 6.0) } else { q }
             }).collect();
+            dots = pts.clone();
             for k in 0..m.saturating_sub(1) {
                 let lit = steps[k].status == Status::Done && steps[k + 1].status == Status::Done;
                 if lit { p.line_segment([pts[k], pts[k + 1]], Stroke::new(1.2, alpha(col, 0.8))); }
@@ -237,7 +239,13 @@ impl GameView {
         if let Some((q, x, tw, title)) = pending_title {
             // Collides with another caption (this system's own included): flip below the star.
             let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
-            let dy = if self.captions.iter().chain(std::iter::once(&cap)).any(|r| r.intersects(above.expand(2.0))) { 36.0 } else { 0.0 };
+            // Also off its own constellation's other stars: the other side of the ring marker when that is free.
+            let bad = |r: Rect| self.captions.iter().chain(std::iter::once(&cap)).any(|c| c.intersects(r.expand(2.0)));
+            let on_dot = |r: Rect| dots.iter().any(|d| (d.x - q.x).abs() + (d.y - q.y).abs() > 1.0 && r.expand(3.0).contains(*d));
+            let below = above.translate(Vec2::new(0.0, 36.0));
+            let dy = if !bad(above) && !on_dot(above) { 0.0 }
+                else if !bad(below) && !on_dot(below) { 36.0 }
+                else if bad(above) { 36.0 } else { 0.0 };
             let tr = above.translate(Vec2::new(0.0, dy));
             p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
             text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
