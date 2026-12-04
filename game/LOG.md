@@ -560,3 +560,4 @@ S558 2026-12-04 522: demo needs-you chats wait 80s per index (chat 9 = 12 min, s
 S559 2026-12-04 523: shot 1600x900 with stale chat 9 (12m): ring and 'Chat number 9' label sit clear of the context ring and other labels, nothing overlaps; no code changed so check/test not rerun (270 passed in S556); pulse is animation, not visible in a still.
 S560 2026-12-04 cleanup: pressure.rs tests tightened (dropped a duplicate assert, added monotonic pressure ramp and exact 10 min wait_fraction edges); no files over 500 lines, no warnings or dead code found; check ok, 270 tests pass, shot ran.
 S561 2026-12-04 524: HUD note reads '2 need you, oldest 12m' once a wait hits 5 min (pressure::needs_text_aged, tested); check ok, 271 tests pass, shot looks right.
+S562 2026-12-04 525: already implemented (layout::roster_order, test roster_needs_you_longest_wait_first); only marked done; check ok, 271 tests pass; no code change so no new shot.

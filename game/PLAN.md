@@ -562,6 +562,6 @@ Small waiting/attention polish; the demo should show every state.
 - [x] 522. Demo: needs-you chats wait longer (chat 9 waits 12 min) so the stale pulse shows in the demo shot.
 - [x] 523. Shot 1600x900 with the stale chat, check the pulsing ring against the context ring and labels.
 - [x] 524. HUD "N need you" note adds "oldest 12m" when any chat waits 5+ min (pure fn in pressure.rs, tested).
-- [ ] 525. Roster sorts needs-you chats first, longest wait on top (pure sort fn, tested).
+- [x] 525. Roster sorts needs-you chats first, longest wait on top (pure sort fn, tested).
 - [ ] 526. Hover tooltip on a busy chat shows how long it has been working (reuse comms_tip::waited).
 - [ ] 527. Shot 1280x720 8 projects 25 chats, check HUD note and roster order.
