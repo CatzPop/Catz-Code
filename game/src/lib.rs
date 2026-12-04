@@ -493,3 +493,5 @@ impl GameView {
 mod tests;
 #[cfg(test)]
 mod tests_tags;
+#[cfg(test)]
+mod tests_robust;

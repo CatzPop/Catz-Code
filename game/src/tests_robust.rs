@@ -1,0 +1,185 @@
+use super::*;
+use super::tests::frame;
+
+/// The app fills `Chat::project` from its own lists: an index past the end of `World::projects` must not panic the host.
+#[test]
+fn chat_with_out_of_range_project_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 4);
+    snap.chats[0].project = Some(99);
+    snap.chats[1].project = Some(usize::MAX);
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
+/// Far more projects and chats than the scene shows: the extras are dropped, nothing panics.
+#[test]
+fn triple_the_max_systems_and_chats_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let snap = demo::world(MAX_SYSTEMS * 3, MAX_CHATS * 3);
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
+/// One project owning every chat (plus chats in no project): draws and the extra planets do not panic.
+#[test]
+fn one_project_owns_all_chats_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(1, MAX_CHATS * 2);
+    for (i, c) in snap.chats.iter_mut().enumerate() { c.project = if i % 5 == 4 { None } else { Some(0) }; }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
+/// Day rollover: the counter drops to zero, then grows again. The drop feeds nothing and never underflows; only the new growth counts.
+#[test]
+fn tokens_today_rollover_feeds_nothing() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(1, 1);
+    snap.ready = true;
+    snap.chats[0].tokens_today = Some(5_000);
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    snap.chats[0].tokens_today = Some(0);
+    frame(&mut gv, &ctx, &snap, 0.2);
+    assert_eq!(gv.save.tokens_fed, 0, "a drop to zero is not income");
+    snap.chats[0].tokens_today = None;
+    frame(&mut gv, &ctx, &snap, 0.3);
+    snap.chats[0].tokens_today = Some(700);
+    frame(&mut gv, &ctx, &snap, 0.4);
+    assert!(gv.save.tokens_fed <= 700, "only new growth counts, got {}", gv.save.tokens_fed);
+}
+
+/// Projects with empty name and path, and the same path twice: the save key collides, nothing panics.
+#[test]
+fn empty_and_duplicate_projects_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(3, 4);
+    snap.projects[0].name = String::new();
+    snap.projects[0].path = String::new();
+    snap.projects[1].path = snap.projects[2].path.clone();
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
+/// NaN, infinite and negative context_pct / last_ts from a corrupt transcript: the ring and roster must not panic.
+#[test]
+fn nan_and_negative_context_and_last_ts_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 5);
+    let ctxs = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -50.0, 1e9];
+    let tss = [f64::NAN, -1.0, f64::INFINITY, 0.0, f64::MAX];
+    for (i, c) in snap.chats.iter_mut().enumerate() {
+        c.context_pct = Some(ctxs[i % 5]);
+        c.last_ts = tss[i % 5];
+    }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
+/// NaN, infinite and negative 5h/week usage percentages: the hole, corona and tooltip must not panic.
+#[test]
+fn nan_and_negative_usage_pct_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let vals = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -50.0, 1e9];
+    for v in vals {
+        let mut snap = demo::world(2, 3);
+        snap.five_hour_pct = Some(v);
+        snap.week_pct = Some(v);
+        let mut gv = GameView::new().without_save();
+        for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    }
+}
+
+/// Boards with no steps but a stage index, empty step titles and a stage far past the end must draw without panic.
+#[test]
+fn degenerate_boards_draw() {
+    use crate::world::{Board, Step, StepStatus};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(3, 3);
+    let st = |t: &str, s| Step { id: 0, title: t.to_string(), status: s };
+    snap.projects[0].board = Some(Board { steps: vec![], stage: Some(0) });
+    snap.projects[1].board = Some(Board { steps: vec![st("", StepStatus::Done), st("", StepStatus::default())], stage: Some(usize::MAX) });
+    snap.projects[2].board = Some(Board { steps: vec![], stage: None });
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
+/// 500-character project and chat names (and a long path and board step title) must truncate, not panic or overflow the layout.
+#[test]
+fn very_long_names_draw() {
+    use crate::world::{Board, Step, StepStatus};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let long = "W".repeat(500);
+    let mut snap = demo::world(3, 5);
+    for p in snap.projects.iter_mut() { p.name = long.clone(); }
+    for c in snap.chats.iter_mut() { c.name = long.clone(); }
+    snap.projects[0].board = Some(Board { steps: vec![Step { id: 1, title: long.clone(), status: StepStatus::default() }], stage: Some(0) });
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
+/// Matter and lifetime near u64::MAX (panel and stats open) must draw, format and take new income without overflow.
+#[test]
+fn huge_matter_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let snap = demo::world(3, 5);
+    let mut gv = GameView::new().without_save();
+    gv.demo_stats();
+    gv.demo_lifetime(u64::MAX - 1);
+    gv.demo_panel(&snap.projects[0].path, u64::MAX - 1);
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    let mut busy = snap.clone();
+    busy.ready = true;
+    for c in busy.chats.iter_mut() { c.level = Level::Busy; }
+    let mut ready = busy.clone();
+    for c in ready.chats.iter_mut() { c.level = Level::Ready; }
+    frame(&mut gv, &ctx, &busy, 1.0);
+    frame(&mut gv, &ctx, &ready, 1.1);
+    for f in 0..5 { frame(&mut gv, &ctx, &ready, 1.2 + f as f64 / 60.0); }
+}
+
+/// Chats with an empty session id draw, and any click on the scene only ever yields `GameAction::Chat` with that empty id.
+#[test]
+fn empty_session_id_draws_and_clicks() {
+    use egui::{Event, PointerButton};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 3);
+    snap.ready = true;
+    for c in snap.chats.iter_mut() { c.id = String::new(); c.level = Level::Busy; }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0));
+    let mut found = false;
+    let mut t = 1.0;
+    let run = |gv: &mut GameView, events: Vec<Event>, t: f64| {
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        raw.events = events;
+        let mut act = None;
+        let mut out = ctx.run_ui(raw, |ui| { act = gv.draw(ui, &snap, rect, None); });
+        out.textures_delta.clear();
+        act
+    };
+    for yi in 0..14 { for xi in 0..24 {
+        let pos = Pos2::new(25.0 + xi as f32 * 50.0, 25.0 + yi as f32 * 50.0);
+        run(&mut gv, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], t);
+        t += 0.02;
+        let act = run(&mut gv, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], t);
+        t += 0.02;
+        if let Some(crate::GameAction::Chat(id)) = act { assert_eq!(id, ""); found = true; }
+    } }
+    assert!(found, "no click reached a chat");
+}
