@@ -19,6 +19,14 @@ pub fn grew(before: u32, after: u32) -> Option<u32> { if before > 0 && after > b
 /// Toast text for a streak of `n` days.
 pub fn label(n: u32) -> String { format!("Day streak: {n} days") }
 
+/// Hover text for the subtitle streak: current and best streak, and days to the next streak milestone (7, 30, 100).
+pub fn tip(cur: u32, best: u32) -> String {
+    let mut s = format!("Day streak: {cur} day{}", if cur == 1 { "" } else { "s" });
+    s += &format!("\nLongest streak: {} days", best.max(cur));
+    if let Some(m) = [7u32, 30, 100].into_iter().find(|&m| m > cur) { let d = m - cur; s += &format!("\n{d} more day{} to the {m}-day streak", if d == 1 { "" } else { "s" }); }
+    s
+}
+
 /// Draws the streak toast pill at `at` (top-left) with fade `a` (0..1).
 pub fn draw_toast(p: &egui::Painter, at: egui::Pos2, a: f32, n: u32) {
     use crate::look::{alpha, semibold};
@@ -33,6 +41,15 @@ pub fn draw_toast(p: &egui::Painter, at: egui::Pos2, a: f32, n: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tip_shows_best_and_next_milestone() {
+        let t = tip(3, 9);
+        assert!(t.contains("Day streak: 3 days") && t.contains("Longest streak: 9 days") && t.contains("4 more days to the 7-day"), "{t}");
+        assert!(tip(6, 2).contains("Longest streak: 6 days") && tip(6, 2).contains("1 more day to"));
+        assert!(tip(100, 100).contains("Day streak: 100") && !tip(100, 100).contains("more day"));
+        let _ = tip(u32::MAX, 0);
+    }
 
     #[test]
     fn grew_only_on_real_growth() {

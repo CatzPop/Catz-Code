@@ -74,5 +74,15 @@ impl GameView {
                 }
             }
         }
+        // The "N-day streak" words: current/best streak and the next milestone (registered last so it wins over the whole-line hover).
+        if sd > 0 {
+            if let Some(b) = sub.find("-day streak") {
+                let sx = sub[..b].chars().count() as f32 - sd.to_string().chars().count() as f32;
+                let sw = (sd.to_string().chars().count() + 11) as f32;
+                if (sx + sw) * 6.8 <= sub_rect.width() {
+                    ui.interact(Rect::from_min_size(sub_rect.min + Vec2::new(sx * 6.8, 0.0), Vec2::new(sw * 6.8, sub_rect.height())), ui.scope_id().with("game_streak_hover"), egui::Sense::hover()).on_hover_text(streak::tip(sd, self.save.best_streak));
+                }
+            }
+        }
     }
 }
