@@ -237,3 +237,4 @@ S235 2026-12-04 219 Shots at 800x500/1000x600/2200x1200 reviewed, no breakage; n
 S236 2026-12-04 220 Orbit chat labels offset 4px further and 7px off the orbit line (scene.rs); check, 124 tests, 1600x900 + 2200x1200 shots ok, no overlap with ships; 800x500 not re-checked.
 S237 2026-12-04 221 Hover the roster '+N more' card lists hidden chat names (paint::more_card + card_cell refactor, test); check, 125 tests, 1600x900 shot ok (no overflow card in it); hover itself not verified; added tasks 222-226.
 S238 2026-12-04 222 Click the '+N more' card opens the first hidden needs-you chat (else first hidden) + pointing-hand cursor (lib.rs); check, 125 tests, 1600x900 shot ok; click itself not verified.
+S239 2026-12-04 223 BURN BRIGHT/STATS pills sit 28px (was 16) off the comms box below 900 wide (lib.rs, 3 spots); check, 125 tests, 1600x900 shot ok; 800x500 shot taken but not re-read.

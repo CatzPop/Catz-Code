@@ -232,7 +232,7 @@ impl GameView {
         self.events(snap, &systems, &chats, t);
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear(); self.captions.clear();
         // Burn bright and Stats pills count as captions, so step titles dodge them.
-        { let bw = if rect.width() < 900.0 { 128.0 } else { 150.0 }; let y = rect.top() + 16.0 + 46.0; self.captions.push(Rect::from_min_max(Pos2::new(lay.comms.left() - 16.0 - bw, y), Pos2::new(lay.comms.left() - 16.0, y + 56.0))); }
+        { let bw = if rect.width() < 900.0 { 128.0 } else { 150.0 }; let y = rect.top() + 16.0 + 46.0; let gx = lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 }; self.captions.push(Rect::from_min_max(Pos2::new(gx - bw, y), Pos2::new(gx, y + 56.0))); }
         let p = ui.painter_at(rect);
 
         backdrop(&p, rect, &lay); nebula::draw(&p, rect, self.save.lifetime, t); ambient::draw(&p, rect, self.save.lifetime, t);
@@ -299,7 +299,7 @@ impl GameView {
         }
         // Burn bright pill under the combo badge: opt in to more Matter near the limit. Only the game's Matter; real usage is untouched.
         let burn_w = if rect.width() < 900.0 { 128.0 } else { 150.0 };
-        let burn_rect = Rect::from_min_size(Pos2::new(lay.comms.left() - 16.0 - burn_w, tl.y + 46.0), Vec2::new(burn_w, 20.0));
+        let burn_rect = Rect::from_min_size(Pos2::new(lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 } - burn_w, tl.y + 46.0), Vec2::new(burn_w, 20.0));
         let bresp = ui.interact(burn_rect, ui.scope_id().with("game_burn"), egui::Sense::click());
         if bresp.clicked() { self.burn.toggle(); }
         if bresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -358,7 +358,7 @@ impl GameView {
             ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all));
         }
         achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
-        stats::draw(ui, &p, lay.comms.left() - 16.0, tl.y + 70.0, &mut self.stats_open, &self.save); // after the goal bars so the card covers them
+        stats::draw(ui, &p, lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 },tl.y + 70.0, &mut self.stats_open, &self.save); // after the goal bars so the card covers them
         let comms_rows = comms(&p, lay.comms, &chats, &systems, &self.notes);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
         if snap.ready && chats.is_empty() {
