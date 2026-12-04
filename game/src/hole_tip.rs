@@ -36,6 +36,11 @@ pub fn done_line(n: u32) -> String {
     match n { 0 => String::new(), 1 => "\n1 chat finished today".to_string(), n => format!("\n{n} chats finished today") }
 }
 
+/// Extra tooltip line: board steps done today; empty at 0.
+pub fn steps_line(n: u32) -> String {
+    match n { 0 => String::new(), 1 => "\n1 step done today".to_string(), n => format!("\n{n} steps done today") }
+}
+
 /// Pace suffix for the done line: " (2.5/h)" with 2+ finished and at least an hour into the (UTC) day; else empty.
 pub fn done_pace(n: u32, secs_into_day: u64) -> String {
     if n < 2 || secs_into_day < 3600 { return String::new(); }
@@ -181,6 +186,11 @@ mod tests {
         assert_eq!(done_pace(1, 7200), "");
         assert_eq!(done_pace(5, 3599), "");
         assert_eq!(done_pace(4, 7200), "\n  pace 2.0 per hour");
+    }
+
+    #[test]
+    fn steps_line_counts_steps() {
+        assert_eq!((steps_line(0), steps_line(1), steps_line(3)), (String::new(), "\n1 step done today".to_string(), "\n3 steps done today".to_string()));
     }
 
     #[test]

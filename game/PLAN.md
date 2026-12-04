@@ -331,6 +331,6 @@
 - [x] 329. Stats card: "Chats per day" row (chats finished / days played).
 - [x] 330. Stats card: "Steps per day" row.
 - [x] 331. Stats card: "Upgrades per day" row (upgrades bought / days played).
-- [ ] 332. Hole tooltip: show today's steps-done count next to the chat pace.
+- [x] 332. Hole tooltip: show today's steps-done count next to the chat pace.
 - [ ] 333. Roster "+N more" tooltip: say how many hidden chats are busy vs need you.
 - [ ] 334. Shots at 800x500/1000x600/2200x1200, review overlaps.
