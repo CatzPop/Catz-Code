@@ -447,3 +447,4 @@ S445 2026-12-04 415: test one project owning all chats draws (226 tests pass); s
 S446 2026-12-04 416: test started_after_last_ts_draws (tests_tags.rs, tests.rs was at the 500-line cap); 227 tests pass, 1600x900 shot clean; test-only change.
 S447 2026-12-04 417: test duplicate step ids + stage past end draws (tests_tags.rs); 228 tests pass, 1600x900 shot clean; test-only change.
 S448 2026-12-04 418: test ready_flip_does_not_score_backlog (tests_tags.rs); 229 tests pass, 1600x900 shot clean; test-only change.
+S449 2026-12-04 419: shots at 1600x900, 900x600, 2200x1200 reviewed, clean; 229 tests pass; no code change. All plan tasks done: next session must add a new round.

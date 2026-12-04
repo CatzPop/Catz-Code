@@ -420,4 +420,4 @@
 - [x] 416. Test: chats whose `started_at` is after `last_ts` (or both 0) draw and rank without panic.
 - [x] 417. Test: board with duplicate step ids and a stage index past the end draws.
 - [x] 418. Test: world flips ready=false then true mid-run does not score the backlog.
-- [ ] 419. Shots at three sizes, review.
+- [x] 419. Shots at three sizes, review. (1600x900, 900x600 reviewed clean; no nits.)
