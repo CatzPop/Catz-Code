@@ -35,7 +35,7 @@ fn game_frame_cost() {
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
     let mut total = std::time::Duration::ZERO;
     let frames = 240;
-    let mut kinds = [false; 4];
+    let mut kinds = [false; 5];
     for f in 0..frames {
         if f % 20 == 10 {
             for c in &mut snap.chats { c.tokens_today = Some(f as u64 * 30_000); }
@@ -48,12 +48,12 @@ fn game_frame_cost() {
         let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
         out.textures_delta.clear();
         if f >= 20 { total += t0.elapsed(); }
-        for x in &gv.fx { kinds[match x.kind { FxKind::Packet { .. } => 0, FxKind::Ring { .. } => 1, FxKind::Burst { .. } => 2, FxKind::Gain { .. } => 3 }] = true; }
+        for x in &gv.fx { kinds[match x.kind { FxKind::Packet { .. } => 0, FxKind::Ring { .. } => 1, FxKind::Burst { .. } => 2, FxKind::Gain { .. } => 3, FxKind::Done { .. } => 4 }] = true; }
     }
     let per = total.as_secs_f64() * 1000.0 / (frames - 20) as f64;
     println!("game frame: {per:.2} ms (x60 fps = {:.0}% of one core)", per * 6.0);
     assert!(gv.fx.len() <= 80);
-    assert_eq!(kinds, [true; 4], "packets, rings, bursts and gains should all have fired");
+    assert_eq!(kinds[..4], [true; 4], "packets, rings, bursts and gains should all have fired");
     assert!(gv.lifetime() >= 3, "a done board step scores");
 }
 

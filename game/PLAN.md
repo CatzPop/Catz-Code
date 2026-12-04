@@ -33,3 +33,10 @@
 - [x] 32. Hole "mass" ring count grows with lifetime Matter tier (cosmetic prestige feel).
 - [x] 33. Achievements list (first wonder, 7-day streak, 10 steps in a day) in the stats panel, saved.
 - [x] 34. Shots at 1000x600 and 800x500 with all new visuals; fix overlaps.
+- [x] 35. Chat-finished sparks: ring of gold sparks on the planet when a chat goes Busy->Ready (`FxKind::Done`).
+- [ ] 36. Daily steps goal: small progress bar under the HUD (target 5 steps/day from `steps_day_n`), saved achievement-style.
+- [ ] 37. Eclipse corona: when week_pct >= 90 the hole gets a thin white corona ring (pure fn, tested).
+- [ ] 38. Wonder halo pulse when a new Wonder is earned (one-off expanding ring over the star).
+- [ ] 39. Stats panel: show days played (distinct days with income) and best streak.
+- [ ] 40. Roster card shows a tiny gold dot for chats that finished in the last minute.
+- [ ] 41. Re-run shots at 800x500/1000x600/2200x1200 and fix overlaps from tasks 36-40.

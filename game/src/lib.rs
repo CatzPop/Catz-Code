@@ -155,6 +155,8 @@ enum FxKind {
     Burst { path: String, step: u32, title: String },
     /// "+N" Matter text floating up from the hole.
     Gain { n: u64 },
+    /// A chat finished its turn: a ring of sparks flies off its planet.
+    Done { sid: String },
 }
 struct Fx { t0: f32, kind: FxKind }
 

@@ -4,7 +4,7 @@ use super::*;
 impl GameView {
     /// Token packets, ping rings and step bursts, drawn over the finished scene.
     pub(crate) fn effects(&mut self, p: &Painter, lay: &Layout, t: f32) {
-        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2 });
+        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2, FxKind::Done { .. } => 1.4 });
         self.born.retain(|_, b| t - *b < 2.0);
         let sc = lay.sc.max(0.7);
         for f in &self.fx {
@@ -41,6 +41,17 @@ impl GameView {
                         if !(0.0..1.2).contains(&a) { continue; }
                         let u = a / 1.2;
                         p.circle_stroke(c, (6.0 + 30.0 * (1.0 - (1.0 - u) * (1.0 - u))) * sc, Stroke::new(2.0 - u, alpha(*col, 0.9 * (1.0 - u))));
+                    }
+                }
+                FxKind::Done { sid } => {
+                    let Some(&c) = self.planet_at.get(sid) else { continue };
+                    let u = (age / 1.4).clamp(0.0, 1.0);
+                    let gold = Color32::from_rgb(0xff, 0xd7, 0x7a);
+                    for k in 0..10u32 {
+                        let ang = TAU * k as f32 / 10.0 + hu(k, 3) * 0.4;
+                        let r = (5.0 + (14.0 + 22.0 * hu(k, 4)) * (1.0 - (1.0 - u) * (1.0 - u))) * sc;
+                        let q = c + Vec2::new(ang.cos(), ang.sin()) * r;
+                        p.circle_filled(q, (2.2 * (1.0 - u) + 0.5) * sc, alpha(gold, 0.95 * (1.0 - u)));
                     }
                 }
                 FxKind::Gain { n } => {

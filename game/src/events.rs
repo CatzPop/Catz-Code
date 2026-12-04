@@ -29,6 +29,7 @@ impl GameView {
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
                         if was == Level::Busy && s.level == Level::Ready {
                             earned.chats_done += 1;
+                            self.fx.push(Fx { t0: t, kind: FxKind::Done { sid: sid.clone() } });
                             extra += balance::system_extra(economy::CHAT_DONE, "shipyard", self.save.level(&path, "shipyard"), &mut self.perk_rem[2]);
                         }
                     }
