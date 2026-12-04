@@ -209,5 +209,5 @@
 - [x] 208. Colour the "need you" part of the roster note in the attention colour, context part dim.
 - [x] 209. Click the roster note to jump the selection to the first "needs you" chat.
 - [x] 210. Hole tooltip: add "N chats waiting on you".
-- [ ] 211. Comms log: pin "needs you" lines at the top regardless of age.
+- [x] 211. Comms log: pin "needs you" lines at the top regardless of age. (Already done: `paint::comms_order`, test `comms_failed_and_you_first`.)
 - [ ] 212. Shots at 800x500/1000x600/2200x1200, review overlaps (note vs roster).

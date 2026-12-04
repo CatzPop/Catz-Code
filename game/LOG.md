@@ -224,3 +224,4 @@ S222 2026-12-04 207 (new tasks 208-212 added) Roster note now leads with 'N need
 S223 2026-12-04 208 Roster note: 'N need you' in attention colour, context part dim (pressure::needs_text); check, 119 tests, 1600x900 shot ok.
 S224 2026-12-04 209 Clicking 'N need you' note opens the first needs-you chat (GameAction::Chat); check, 119 tests, 1600x900 shot ok (click not verified).
 S225 2026-12-04 210 Hole tooltip adds 'N chats waiting on you' (hole_tip::text takes needs_you, tested); check, 120 tests, 1600x900 shot ok (hover not verified).
+S226 2026-12-04 211 Comms needs-you pinning already exists (paint::comms_order, tested); no code change; check/120 tests ok.
