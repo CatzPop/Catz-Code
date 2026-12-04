@@ -13,6 +13,8 @@ pub mod expand;
 pub mod fleet;
 pub mod leaders;
 pub mod policy;
+#[cfg(test)]
+mod sim;
 
 pub const ENERGY: usize = 0;
 pub const MINERALS: usize = 1;

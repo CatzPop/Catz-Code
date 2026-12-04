@@ -90,7 +90,17 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     let roster = Rect::from_min_max(Pos2::new(rect.left() + 20.0, rect.bottom() - roster_h), Pos2::new(rect.right() - 20.0, rect.bottom() - 6.0));
     let bar = Rect::from_min_max(Pos2::new(rect.left() + 14.0, rect.top() + 8.0), Pos2::new(rect.right() - 14.0, rect.top() + BAR_H - 4.0));
     let comms = Rect::from_min_size(Pos2::new(rect.right() - 14.0 - (w * 0.24).clamp(240.0, 340.0), rect.top() + BAR_H + 14.0), Vec2::new((w * 0.24).clamp(240.0, 340.0), (h * 0.26).clamp(120.0, 230.0)));
-    let scene = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + BAR_H + TITLE_H), Pos2::new(rect.right(), rect.bottom() - roster_h - 8.0));
+    // Buttons wrap to more rows when narrow; the scene starts below the last row.
+    let tl = rect.left_top() + Vec2::new(20.0, 16.0 + BAR_H);
+    let (mut x, mut y) = (tl.x, tl.y + 48.0);
+    let buttons: Vec<Rect> = BTN_W.iter().map(|&bw| {
+        if x > tl.x && x + bw > comms.left() - 8.0 { x = tl.x; y += 38.0; }
+        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, 32.0));
+        x += bw + 8.0;
+        r
+    }).collect();
+    let extra = buttons.last().map_or(0.0, |r| r.bottom() - (tl.y + 48.0 + 32.0));
+    let scene = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + BAR_H + TITLE_H + extra), Pos2::new(rect.right(), rect.bottom() - roster_h - 8.0));
     let base = (w / 1600.0).min(h / 900.0).clamp(0.65, 1.3);
     let crowd = if n <= 5 { 1.0 } else { (5.0 / n as f32).sqrt() };
     let sc = (base * crowd).max(0.5);
@@ -98,7 +108,8 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     let hole = Pos2::new(rect.left() + w * 0.45, scene.center().y);
     let (rx, ry) = ((w * 0.36).min(w * 0.45 - 140.0 * sc), scene.height() * 0.38);
     // A system needs ~130*sc above the star (constellation) and ~75*sc below (name), ~120*sc to each side.
-    let (top, bottom, left, right) = (scene.top() + 118.0 * sc, scene.bottom() - 76.0 * sc, rect.left() + 120.0 * sc, rect.right() - 120.0 * sc);
+    let (top, left, right) = (scene.top() + 118.0 * sc, rect.left() + 120.0 * sc, rect.right() - 120.0 * sc);
+    let bottom = (scene.bottom() - 76.0 * sc).max(top);
     let place = |start: f32| -> Vec<Pos2> {
         (0..n).map(|i| {
             let a = start + TAU * i as f32 / n.max(1) as f32;
@@ -111,14 +122,6 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     // Offsets 0, +5°, -5°, +10°, -10°, ...
     let systems = (0..72).map(|k| place(start0 + (5.0 * ((k + 1) / 2) as f32).to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 }))
         .find(|ps| clear(ps)).unwrap_or_else(|| place(start0));
-    let tl = rect.left_top() + Vec2::new(20.0, 16.0 + BAR_H);
-    let (mut x, mut y) = (tl.x, tl.y + 48.0);
-    let buttons = BTN_W.iter().map(|&bw| {
-        if x > tl.x && x + bw > comms.left() - 8.0 { x = tl.x; y += 38.0; }
-        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, 32.0));
-        x += bw + 8.0;
-        r
-    }).collect();
     Layout { hole, rh, sc, systems, comms, bar, roster, roster_rows: rows, roster_cols: cols, card_w, buttons }
 }
 
