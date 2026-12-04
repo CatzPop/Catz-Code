@@ -41,6 +41,12 @@ pub fn busiest(w: &World) -> Option<(String, usize)> {
     best.and_then(|(i, n)| w.projects.get(i).map(|p| (p.name.clone(), n)))
 }
 
+/// The chat with the most tokens today as "name · 1.2M" (name cut to 16 chars); None when no chat used any.
+pub fn top_chat(w: &World) -> Option<String> {
+    let c = w.chats.iter().filter(|c| c.tokens_today.unwrap_or(0) > 0).max_by_key(|c| c.tokens_today.unwrap_or(0))?;
+    Some(format!("{} · {}", c.name.chars().take(16).collect::<String>(), look::fmt_tokens(c.tokens_today.unwrap_or(0))))
+}
+
 /// Chats busy right now and the "N busy · N need you · N idle" breakdown of all chats (tooltip text).
 pub fn running_now(w: &World) -> (usize, String) {
     let busy = w.chats.iter().filter(|c| c.level == crate::world::Level::Busy).count();
@@ -73,6 +79,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Upgrades bought" => "Upgrade levels bought across all systems.",
         "Matter invested" => "Matter currently sunk into upgrades across all systems (each star's tooltip shows its share).",
         "Busiest system" => "The project with the most chats right now.",
+        "Top chat today" => "The chat that used the most tokens today.",
         "Chats running now" => "Chats working at this moment.",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
         "Matter per step" => "Lifetime Matter divided by board steps done.",
@@ -98,7 +105,7 @@ fn rate_text(rate: u64, day: u64, today: u64) -> String {
 }
 
 /// The pill (top-right of `anchor`, `right` edge) and, when `open`, the card under it. Clicking the pill flips `open`.
-pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>, now: (usize, String)) {
+pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>, now: (usize, String), chat_top: Option<String>) {
     let pill = Rect::from_min_size(Pos2::new(right - 64.0, top), Vec2::new(64.0, 20.0));
     let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
     if resp.clicked() { *open = !*open; }
@@ -111,6 +118,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     if !*open { return; }
     let mut rows = rows(s);
     if let Some((name, n)) = busiest { rows.push(("Busiest system", format!("{} · {n}", name.chars().take(14).collect::<String>()))); }
+    if let Some(t) = chat_top { rows.push(("Top chat today", t)); }
     rows.push(("Chats running now", now.0.to_string()));
     let all = achievements::list(s);
     let (got_n, total_n) = (all.iter().filter(|a| a.1).count(), all.len());
@@ -289,6 +297,11 @@ mod tests {
         assert_eq!(busiest(&w), Some(("b".to_string(), 2)));
         assert!(!row_tip("Busiest system").is_empty());
         assert!(!row_tip("Chats running now").is_empty());
+        assert!(!row_tip("Top chat today").is_empty());
+        assert_eq!(top_chat(&w), None);
+        w.chats[1].name = "big".into();
+        w.chats[1].tokens_today = Some(2_000_000);
+        assert!(top_chat(&w).is_some_and(|s| s.starts_with("big · ")));
         w.chats[0].level = crate::world::Level::Busy;
         assert_eq!(running_now(&w), (1, "1 busy · 3 idle".to_string()));
     }
