@@ -46,6 +46,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("10B Matter", s.lifetime >= 10_000_000_000),
         ("Big spender III (1M spent)", s.spent >= 1_000_000),
         ("Combo of 20", s.best_combo >= 20),
+        ("300 days played", s.days_played >= 300),
     ]
 }
 
@@ -372,6 +373,13 @@ mod tests {
         let has = |n: u32| list(&save::Save { days_played: n, ..Default::default() }).iter().any(|a| a.0 == "200 days played" && a.1);
         assert!(!has(199));
         assert!(has(200));
+    }
+
+    #[test]
+    fn days_played_300() {
+        let has = |n: u32| list(&save::Save { days_played: n, ..Default::default() }).iter().any(|a| a.0 == "300 days played" && a.1);
+        assert!(!has(299));
+        assert!(has(300));
     }
 
     #[test]
