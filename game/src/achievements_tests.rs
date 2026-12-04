@@ -82,6 +82,7 @@ fn numeric_thresholds_split_exactly() {
         ("100000 steps done", |s, n| s.steps_done = n as _, 100000),
         ("200000 steps done", |s, n| s.steps_done = n as _, 200000),
         ("300000 steps done", |s, n| s.steps_done = n as _, 300000),
+        ("400000 steps done", |s, n| s.steps_done = n as _, 400000),
         ("Weekly goal", |s, n| s.best_steps_week = n as _, WEEKLY_GOAL as u64),
     ];
     for (name, set, at) in cases {
