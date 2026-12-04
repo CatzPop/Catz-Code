@@ -153,6 +153,11 @@ impl GameView {
                     let mut x = q.x.max(lay.roster.left() - 16.0 + tw / 2.0);
                     let band = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 26.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
                     if band.intersects(lay.comms.expand(4.0)) { x = x.min(lay.comms.left() - 6.0 - tw / 2.0); }
+                    // Sits on this system's supply lane: slide sideways until it clears it.
+                    { let (ctrl, e, _) = paint::lane_geom(lay, c);
+                      let lane: Vec<Pos2> = (0..=32).map(|i| paint::bez(c, ctrl, e, i as f32 / 32.0)).collect();
+                      let hits = |x: f32| { let r = Rect::from_min_max(Pos2::new(x - tw / 2.0 - 4.0, q.y - 27.0), Pos2::new(x + tw / 2.0 + 4.0, q.y - 9.0)); lane.iter().any(|&a| r.contains(a)) };
+                      if hits(x) { let step = tw / 2.0 + 14.0; if let Some(nx) = [x - step, x + step].into_iter().find(|&nx| !hits(nx) && nx - tw / 2.0 > lay.roster.left() - 16.0 && nx + tw / 2.0 < lay.comms.right()) { x = nx; } } }
                     // Collides with another caption: flip below the star.
                     let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
                     let dy = if self.captions.iter().any(|r| r.intersects(above)) { 36.0 } else { 0.0 };
