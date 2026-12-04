@@ -512,3 +512,4 @@ S510 2026-12-04 cleanup: deduped subtitle format strings in hud.rs and fixed '1 
 S511 2026-12-04 476: 1366x768 --projects 12 --chats 40 shot viewed, clean; nit: Roblox obby's unlit star ring touches its '3/10 stars lit' label (for 477); no code change; hover/clicks not checked; task 477 open.
 S512 2026-12-04 477: next-step ring is skipped when it would touch another system's caption (scene.rs); 1366x768 12-project shot clean, 261 tests pass; hover/clicks not checked; no open tasks left (next session: new tasks).
 S513 2026-12-04 478: empty-world 1280x720 shot viewed, clean; added round 52 (tasks 478-483); no code change so check/test not rerun; hover/clicks not checked.
+S514 2026-12-04 479: 2560x1440 --projects 6 --chats 16 shot viewed, clean, no nits; no code change so check/test not rerun; hover/clicks not checked; tasks 480-483 open.
