@@ -339,3 +339,4 @@ S337 2026-12-04 312 Comms header shows '(n stale)' after need-you count: comms_t
 S338 2026-12-04 313 Roster: stale needs-you cards pulse border alpha (comms::stale_pulse, 3 s period; paint.rs roster); check, 177 tests, 1600x900 shot ok. Pulse not visible in shot (demo has no stale cards).
 S339 2026-12-04 314 Achievement 'Clean sweep' (peak_waiting in GameView, save.clean_sweep saved; SWEEP_AT=3, set in events.rs when list empties); check, 177 tests, 1600x900 shot ok. Not seen live in shot.
 S340 2026-12-04 cleanup: no dead code, warnings, unwraps or files over 500 lines found (lib.rs 492); added comms::tool_col unit test (178 tests); check/test/1600x900 shot ok. Task 315 still open.
+S341 2026-12-04 315 shots at 800x500/1000x600/2200x1200 reviewed: no overlaps or clipping found, no code change. PLAN has no open tasks left; next session adds new ones.

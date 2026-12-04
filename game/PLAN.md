@@ -314,4 +314,4 @@
 - [x] 312. Comms feed: header shows the count of stale (10m+) needs-you lines.
 - [x] 313. Roster: stale needs-you cards get a slow pulse on their border.
 - [x] 314. Achievement "Clean sweep": zero needs-you chats after at least 3 were waiting.
-- [ ] 315. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 315. Shots at 800x500/1000x600/2200x1200, review overlaps.
