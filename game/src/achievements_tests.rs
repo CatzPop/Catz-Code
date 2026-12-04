@@ -301,3 +301,9 @@ fn flash_fades_out_and_ignores_never_started() {
     assert!(flash_k(0.0) > 0.99 && flash_k(0.75) > 0.0 && flash_k(0.75) < 1.0);
     assert_eq!(flash_k(FLASH_SECS), 0.0);
 }
+
+#[test]
+fn goal_bars_hidden_on_small_scenes() {
+    assert!(bars_fit(1600.0, 900.0) && bars_fit(1000.0, 700.0));
+    assert!(!bars_fit(700.0, 500.0) && !bars_fit(1000.0, 500.0) && !bars_fit(700.0, 900.0));
+}

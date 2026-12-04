@@ -291,14 +291,17 @@ impl GameView {
           self.goal_met = Some(met);
           let age = t - self.goal_flash;
           if age < achievements::FLASH_SECS { ui.ctx().request_repaint(); }
-          achievements::draw_goal(&p, at, &self.save, td, age);
+          let bars = achievements::bars_fit(rect.width(), rect.height());
+          if bars { achievements::draw_goal(&p, at, &self.save, td, age); }
           self.draw_goal_toast(&p, tl, t);
           self.draw_first_toast(&p, tl, t);
           self.draw_one_step_toast(&p, tl, t);
           self.draw_void_toast(&p, tl, t);
-          let (rd, rw) = achievements::goal_rects(at);
-          ui.interact(rd, ui.scope_id().with("game_goal_day"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, false));
-          ui.interact(rw, ui.scope_id().with("game_goal_week"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, true)); }
+          if bars {
+            let (rd, rw) = achievements::goal_rects(at);
+            ui.interact(rd, ui.scope_id().with("game_goal_day"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, false));
+            ui.interact(rw, ui.scope_id().with("game_goal_week"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, true));
+          } }
         stats::draw(ui, &p, lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 },tl.y + 70.0, &mut self.stats_open, &self.save, stats::busiest(snap), stats::running_now(snap), stats::top_chat(snap), stats::closest_wonder(snap, &self.save.wonders), stats::waiting_now(snap)); // after the goal bars so the card covers them
         let comms_rows = comms(&p, lay.comms, &chats, &systems, &self.notes);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);

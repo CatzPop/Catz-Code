@@ -487,3 +487,4 @@ S485 2026-12-04 453: added src/tests_hover.rs, a pointer sweep over the scene (5
 S486 2026-12-04 454: click-target picking moved out of draw() into pure hover::pick_hit with 4 tests (lib.rs 394 lines); 257 tests pass, 1600x900 shot unchanged; real clicks not checked.
 S487 2026-12-04 455: shots at 1600x900/1000x700/700x500 (10 projects, 30 chats); 1600x900 clean, 700x500 has overlaps (steps bars, STATS vs label, clipped chat names, status line); added tasks 457-460; no code changed.
 S488 2026-12-04 456: hole tooltip string moved from draw() into GameView::hole_tip_string in hole_tip.rs; 257 tests pass, 1600x900 shot unchanged; hover not checked.
+S489 2026-12-04 457: goal bars hidden when scene <800x560 (achievements::bars_fit, tested); 258 tests pass, 700x500 and 1600x900 shots checked; hover not checked.

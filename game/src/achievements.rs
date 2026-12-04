@@ -182,6 +182,9 @@ pub fn goal_progress(s: &save::Save, today: u64) -> (u32, u32) {
     (if s.steps_day == today { s.steps_day_n.min(DAILY_GOAL) } else { 0 }, DAILY_GOAL)
 }
 
+/// Whether the goal bars have room: on a small scene they sit on top of the system labels, so they are hidden.
+pub fn bars_fit(w: f32, h: f32) -> bool { w >= 800.0 && h >= 560.0 }
+
 /// Daily goal bar under the HUD: thin bar plus "n/5 steps today"; gold once reached.
 pub fn draw_goal(p: &egui::Painter, at: egui::Pos2, s: &save::Save, today: u64, flash_age: f32) {
     bar(p, at, goal_progress(s, today), "today");
