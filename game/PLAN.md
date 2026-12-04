@@ -196,6 +196,6 @@
 - [x] 195. Achievement "400000 steps done" (steps_done).
 - [x] 196. Achievement "500T Matter" (lifetime).
 - [x] 197. Achievement "Big spender XII (500T spent)" (spent).
-- [ ] 198. Achievement "50000 chats finished" (chats_done).
+- [x] 198. Achievement "50000 chats finished" (chats_done).
 - [ ] 199. Achievement "7000 days played" (days_played).
 - [ ] 200. Shots at 800x500/1000x600/2200x1200, review overlaps.
