@@ -412,3 +412,4 @@ S410 2026-12-04 cleanup: no dead code or files over 500 lines found (lib.rs 487 
 S411 2026-12-04 383 Roster: stale needs-you cards show a "!" bottom-right; demo chats are under 10m so the badge is not visible in the shot (unverified visually); 214 tests pass.
 S412 2026-12-04 384 Shots at 800x500/1600x900/2200x1200 reviewed: no overlaps; only nit is the comms 'just now' row sits tight to its bar; 214 tests pass. No unchecked tasks left, next session should add new ones.
 S413 2026-12-04 385 Comms text moved 2px right of the colour bar, fit width trimmed to match; 214 tests pass, shot fine. Added tasks 386-390.
+S414 2026-12-04 386 Roster '+N more' card with hover summary already existed (paint::more_card, lib.rs tooltip); marked done, no code change.
