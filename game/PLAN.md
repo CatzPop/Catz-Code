@@ -199,3 +199,9 @@
 - [x] 198. Achievement "50000 chats finished" (chats_done).
 - [x] 199. Achievement "7000 days played" (days_played).
 - [x] 200. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 201. Stats card lists only the last 3 earned + next 8 unearned achievements (header keeps n/total); list was 90+ rows.
+- [ ] 202. Stop adding threshold achievements; show "next goal" progress ("n to go") for the first unearned number achievement in the stats card.
+- [ ] 203. Demo flag to open the stats card in `--shot` so the card can be reviewed.
+- [ ] 204. Review stats card shot at 800x500 and 1600x900, fix overlaps.
+- [ ] 205. Hover a system star: tooltip with its upgrade levels and board progress.
+- [ ] 206. Roster: tooltip with full chat name on hover for truncated names.

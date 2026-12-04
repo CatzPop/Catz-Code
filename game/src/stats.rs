@@ -39,7 +39,9 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     text(p, pill.center(), Align2::CENTER_CENTER, "STATS", semibold(10.5), col);
     if !*open { return; }
     let rows = rows(s);
-    let ach = achievements::list(s);
+    let all = achievements::list(s);
+    let (got_n, total_n) = (all.iter().filter(|a| a.1).count(), all.len());
+    let ach = visible_achievements(&all);
     let top = pill.bottom() + 6.0;
     let wide = wide_layout(rows.len(), ach.len(), ui.clip_rect().bottom() - top - 90.0);
     let cols = ach_cols(wide, ach.len(), ui.clip_rect().width());
@@ -56,7 +58,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     }
     // header y: stacked = under the rows (+4); two columns = top of the right column
     let (ax, hy) = if wide { (card.left() + 210.0, card.top() + 8.0) } else { (card.left(), card.top() + 8.0 + rows.len() as f32 * 18.0 + 4.0) };
-    text(p, Pos2::new(ax + 10.0, hy), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {}/{}", ach.iter().filter(|a| a.1).count(), ach.len()), semibold(9.5), col);
+    text(p, Pos2::new(ax + 10.0, hy), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {got_n}/{total_n}"), semibold(9.5), col);
     for (i, (name, got)) in ach.iter().enumerate() {
         let (ax, i) = (ax + 210.0 * (i / per) as f32, i % per);
         let y = hy - 4.0 + 18.0 + i as f32 * 18.0;
@@ -65,6 +67,14 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
         text(p, Pos2::new(ax + 26.0, y), Align2::LEFT_TOP, name, semibold(10.5), if *got { Color32::WHITE } else { DIM });
         if let (false, Some(n)) = (*got, wonders_left(name, s)) { text(p, Pos2::new(ax + 200.0, y), Align2::RIGHT_TOP, &format!("{n} to go"), semibold(9.5), DIM); }
     }
+}
+
+/// The achievements the card lists: the last 3 earned, then the next 8 not yet earned (the full list is too long to show).
+pub fn visible_achievements(all: &[(&'static str, bool)]) -> Vec<(&'static str, bool)> {
+    let earned: Vec<_> = all.iter().filter(|a| a.1).copied().collect();
+    let mut v: Vec<_> = earned[earned.len().saturating_sub(3)..].to_vec();
+    v.extend(all.iter().filter(|a| !a.1).take(8).copied());
+    v
 }
 
 /// Wonders still missing for the "10 wonders" achievement (None for any other entry).
@@ -86,6 +96,15 @@ mod tests {
         assert_eq!(ach_cols(true, 20, 1600.0), 1);
         assert_eq!(ach_cols(false, 30, 1600.0), 1);
         assert_eq!(ach_cols(true, 30, 500.0), 1);
+    }
+
+    #[test]
+    fn visible_list_is_short_and_ordered() {
+        let all: Vec<(&'static str, bool)> = vec![("a", true), ("b", true), ("c", true), ("d", true), ("e", false), ("f", false)];
+        assert_eq!(visible_achievements(&all), vec![("b", true), ("c", true), ("d", true), ("e", false), ("f", false)]);
+        let none: Vec<(&'static str, bool)> = (0..20).map(|_| ("x", false)).collect();
+        assert_eq!(visible_achievements(&none).len(), 8);
+        assert!(visible_achievements(&[]).is_empty());
     }
 
     #[test]
