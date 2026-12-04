@@ -47,6 +47,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Big spender III (1M spent)", s.spent >= 1_000_000),
         ("Combo of 20", s.best_combo >= 20),
         ("300 days played", s.days_played >= 300),
+        ("Combo of 30", s.best_combo >= 30),
     ]
 }
 
@@ -352,6 +353,13 @@ mod tests {
         let has = |n: u32| list(&save::Save { best_combo: n, ..Default::default() }).iter().any(|a| a.0 == "Combo of 20" && a.1);
         assert!(!has(19));
         assert!(has(20));
+    }
+
+    #[test]
+    fn combo_of_30() {
+        let has = |n: u32| list(&save::Save { best_combo: n, ..Default::default() }).iter().any(|a| a.0 == "Combo of 30" && a.1);
+        assert!(!has(29));
+        assert!(has(30));
     }
 
     #[test]
