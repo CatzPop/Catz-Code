@@ -26,3 +26,10 @@
 - [x] 25. Hover tooltip on a star: system name, upgrade levels (Matter/hour estimate dropped: no honest source).
 - [x] 26. Ambient shooting stars that scale with lifetime Matter tier (nebula drift not done).
 - [x] 27. Re-run balance sim with Relay/Telescope and retune (Telescope added to sim, no retune needed; Relay has no Matter effect so stays unbought).
+- [x] 28. Context pressure: planets of chats with context >= 80% wear a dashed amber ring (`pressure.rs`, tested).
+- [ ] 29. Context-pressure line in the planet hover/tooltip and a small "N chats near full" HUD note.
+- [ ] 30. Relay gets a real effect in the sim/panel text check (combo window shown in blurb), tests.
+- [ ] 31. Nebula drift: slow coloured clouds in the backdrop that grow with lifetime Matter tier.
+- [ ] 32. Hole "mass" ring count grows with lifetime Matter tier (cosmetic prestige feel).
+- [ ] 33. Achievements list (first wonder, 7-day streak, 10 steps in a day) in the stats panel, saved.
+- [ ] 34. Shots at 1000x600 and 800x500 with all new visuals; fix overlaps.

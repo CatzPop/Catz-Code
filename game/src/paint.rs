@@ -101,6 +101,17 @@ pub(crate) fn planet(p: &Painter, c: Pos2, s: &ChatInfo, sc: f32, t: f32, appear
         Level::Failed => radial_glow(p, c, Vec2::splat(pr * 3.0), BAD, 0.45),
         _ => {}
     }
+    let press = if s.live { crate::pressure::pressure(s.context_pct) } else { 0.0 };
+    if press > 0.0 {
+        // Dashed amber ring that turns and tightens a little as the context fills.
+        let (r, n) = (pr + 4.5, 10);
+        let pulse = 0.7 + 0.3 * (t * (2.0 + 4.0 * press)).sin();
+        for i in 0..n {
+            let a0 = t * 0.6 + TAU * i as f32 / n as f32;
+            let pts: Vec<Pos2> = (0..=4).map(|k| { let a = a0 + 0.35 * k as f32 / 4.0; Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r) }).collect();
+            p.add(Shape::line(pts, Stroke::new(1.0 + 1.2 * press, alpha(Color32::from_rgb(0xff, 0xb3, 0x47), (0.25 + 0.65 * press) * pulse * appear))));
+        }
+    }
     let (hi, lo) = (body.lerp_to_gamma(Color32::WHITE, 0.6), body.lerp_to_gamma(Color32::BLACK, 0.6));
     let (sn, cs) = heading.sin_cos();
     let k = pr * 1.7;
