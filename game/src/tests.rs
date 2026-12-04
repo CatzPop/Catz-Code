@@ -417,3 +417,18 @@ fn degenerate_boards_draw() {
     let mut gv = GameView::new().without_save();
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
+
+/// 500-character project and chat names (and a long path and board step title) must truncate, not panic or overflow the layout.
+#[test]
+fn very_long_names_draw() {
+    use crate::world::{Board, Step, StepStatus};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let long = "W".repeat(500);
+    let mut snap = demo::world(3, 5);
+    for p in snap.projects.iter_mut() { p.name = long.clone(); }
+    for c in snap.chats.iter_mut() { c.name = long.clone(); }
+    snap.projects[0].board = Some(Board { steps: vec![Step { id: 1, title: long.clone(), status: StepStatus::default() }], stage: Some(0) });
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
