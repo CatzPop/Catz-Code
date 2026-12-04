@@ -52,6 +52,13 @@ mod tests {
     }
 
     #[test]
+    fn two_marks_in_one_frame_toast_only_the_highest_once() {
+        assert_eq!(crossed(50, 1_500), Some(1_000));
+        assert_eq!(crossed(1_500, 1_600), None);
+        assert_eq!(crossed(0, u64::MAX), Some(100_000_000_000));
+    }
+
+    #[test]
     fn hover_text() {
         assert_eq!(next(0), Some(100));
         assert_eq!(next(100), Some(1_000));

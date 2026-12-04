@@ -377,3 +377,4 @@ S375 2026-12-04 347 Layout test: zero chats gives empty roster inside rect, comm
 S376 2026-12-04 348 Shots at 800x500/1000x600/2200x1200 viewed: no overlaps or clipping; only tight spots are 800x500 chat labels near Roblox obby and the top-right comms panel close to the BURN BRIGHT chip (acceptable). No code changed.
 S377 2026-12-04 349 Streak test: clock set back restarts at 1, old streak still shows; added tasks 350-354 (192 tests, check ok, 1600x900 shot ok).
 S378 2026-12-04 350 Rate test: empty/single sample gives None (0 via unwrap_or) and peak 0 (193 tests, check ok, shot generated).
+S379 2026-12-04 351 Milestone test: two marks in one frame toast only the highest, no re-toast next frame (194 tests, check ok, shot generated; task reworded since design is one toast).
