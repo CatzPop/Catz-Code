@@ -409,3 +409,4 @@ S407 2026-12-04 379 Added test: comms row without id falls back to roster card (
 S408 2026-12-04 380 Comms age column: already right-aligned via {when:>8} in monospace, no code change; 213 tests pass.
 S409 2026-12-04 381 Removed unused mut in toasts.rs test; check has no warnings, 213 tests pass, shot fine.
 S410 2026-12-04 cleanup: no dead code or files over 500 lines found (lib.rs 487 largest); added test hover_ring draws only when the planet has a position (task 382); 214 tests pass, shot fine.
+S411 2026-12-04 383 Roster: stale needs-you cards show a "!" bottom-right; demo chats are under 10m so the badge is not visible in the shot (unverified visually); 214 tests pass.
