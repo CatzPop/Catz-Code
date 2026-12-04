@@ -308,3 +308,4 @@ S306 2026-12-04 284 Roster note shows 'N busy' after need-you (pressure::busy_te
 S307 2026-12-04 285 Stats card gets 'Chats running now' row + level breakdown tooltip (stats::running_now, test); check, 165 tests, 1600x900 shot ok. Card is closed in the shot and the tooltip needs hover, so neither was seen.
 S308 2026-12-04 286 Planet tooltip context line gets a 10-cell [####------] bar (pressure::context_bar, test); check, 165 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
 S309 2026-12-04 287 Comms title shows 'COMMS · N busy' when nothing needs you (paint::comms_title(need, busy), test); check, 165 tests, 1600x900 shot ok. Busy form not seen in shot (demo has need-you chats).
+S310 2026-12-04 cleanup: comms painting/helpers moved paint.rs (481) -> comms.rs (paint 396, comms 87), tests repointed; no dead code or warnings found; check, 165 tests, 1600x900 shot ok.

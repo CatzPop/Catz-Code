@@ -29,6 +29,7 @@ pub mod perks;
 pub mod pressure;
 pub mod look;
 mod paint;
+mod comms;
 pub mod panel;
 pub mod save;
 pub mod stats;
@@ -40,6 +41,7 @@ pub mod world;
 
 use look::*;
 use paint::*;
+use comms::*;
 pub use world::{Board, Chat as ChatInfo, Level, Project, Step, StepStatus, World};
 use world::StepStatus as Status;
 use egui::{Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};

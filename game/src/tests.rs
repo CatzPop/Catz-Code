@@ -223,28 +223,28 @@ fn comms_failed_and_you_first() {
     let mk = |name: &str, level: Level, ts: f64| ChatInfo { name: name.into(), level, last_ts: ts, ..Default::default() };
     let infos = [mk("old-busy", Level::Busy, 5.0), mk("new-busy", Level::Busy, 9.0), mk("you", Level::You, 1.0), mk("bad", Level::Failed, 2.0), mk("silent", Level::Busy, 0.0)];
     let chats: Vec<Chat> = infos.iter().map(|s| Chat { s, sys: None }).collect();
-    let names: Vec<&str> = paint::comms_order(&chats).iter().map(|c| c.s.name.as_str()).collect();
+    let names: Vec<&str> = comms::comms_order(&chats).iter().map(|c| c.s.name.as_str()).collect();
     assert_eq!(names, ["bad", "you", "new-busy", "old-busy"]);
 }
 
 /// Identical comms lines merge into one "x<n>" line at the newest time; different ones stay.
 #[test]
 fn comms_title_counts_needs_you() {
-    assert_eq!(crate::paint::comms_title(0, 0), "COMMS");
-    assert_eq!(crate::paint::comms_title(0, 2), "COMMS · 2 busy");
-    assert_eq!(crate::paint::comms_title(3, 2), "COMMS · 3 need you");
+    assert_eq!(crate::comms::comms_title(0, 0), "COMMS");
+    assert_eq!(crate::comms::comms_title(0, 2), "COMMS · 2 busy");
+    assert_eq!(crate::comms::comms_title(3, 2), "COMMS · 3 need you");
 }
 
 #[test]
 fn comms_repeats_collapse() {
     let c = Color32::WHITE;
     let o = vec![(9.0, "a: x".to_string(), c, c), (8.0, "b: y".to_string(), c, c), (7.0, "a: x".to_string(), c, c), (6.0, "a: x".to_string(), c, c)];
-    let r = paint::collapse_repeats(o);
+    let r = comms::collapse_repeats(o);
     assert_eq!(r.len(), 2);
     assert_eq!((r[0].0, r[0].1.as_str()), (9.0, "a: x x3"));
     assert_eq!(r[1].1, "b: y");
-    assert!(paint::collapse_repeats(Vec::new()).is_empty());
-    let single = paint::collapse_repeats(vec![(1.0, "z: q".to_string(), c, c)]);
+    assert!(comms::collapse_repeats(Vec::new()).is_empty());
+    let single = comms::collapse_repeats(vec![(1.0, "z: q".to_string(), c, c)]);
     assert_eq!(single[0].1, "z: q");
 }
 
