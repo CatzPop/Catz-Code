@@ -239,3 +239,26 @@ fn board_shrinking_to_zero_between_frames_draws() {
     snap.projects[0].board = None;
     for f in 0..5 { frame(&mut gv, &ctx, &snap, 2.0 + f as f64 / 60.0); }
 }
+
+/// The window is resized every frame across ten sizes (tiny to huge): drawing never panics, and the layout's
+/// systems, roster and comms box stay inside the rect.
+#[test]
+fn resize_every_frame_keeps_layout_inside() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let snap = demo::world(5, 14);
+    let mut gv = GameView::new().without_save();
+    let sizes = [(300.0, 200.0), (640.0, 360.0), (800.0, 500.0), (1100.0, 700.0), (1600.0, 900.0), (2400.0, 1400.0), (400.0, 1400.0), (2400.0, 300.0), (1280.0, 720.0), (320.0, 240.0)];
+    for (f, &(w, h)) in sizes.iter().cycle().take(30).enumerate() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, None); });
+        out.textures_delta.clear();
+        let l = layout(snap.projects.len(), snap.chats.len(), rect);
+        let slack = rect.expand(1.0);
+        assert!(slack.contains_rect(l.roster), "{w}x{h}: roster {:?} outside", l.roster);
+        assert!(slack.contains_rect(l.comms), "{w}x{h}: comms {:?} outside", l.comms);
+        for s in &l.systems { assert!(slack.contains(*s), "{w}x{h}: system {s:?} outside"); }
+    }
+}
