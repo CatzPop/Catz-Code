@@ -274,3 +274,4 @@ S272 2026-12-04 253 Streak toast: events sets streak_toast via streak::grew (bef
 S273 2026-12-04 254 Roster order already needs-you, failed, busy, ready, idle (lib.rs rank, newest first within a group); added roster_rank_orders_by_urgency test; check, 141 tests, 1600x900 shot ok. No code change besides the test.
 S274 2026-12-04 255 Hole tooltip shows 'Peak today: ~N/h (now ~M/h)' (Rate::peak_today, session-only, resets on new day; hole_tip::peak_line); check, 143 tests, 1600x900 shot ok (tooltip hover-only, not seen).
 S275 2026-12-04 256 Stats card rows: hover tooltip per row (stats::row_tip, one line each, test that every row has one); check, 144 tests, 1600x900 shot ok (card closed and tooltips hover-only, not seen).
+S276 2026-12-04 257 Shots at 800x500, 1000x600, 2200x1200 reviewed: no clipping or overlap beyond the '+8' popup near the top system label at small size (cosmetic, transient). No code change; check ok.
