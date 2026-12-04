@@ -32,6 +32,14 @@ pub fn needs_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) }
 }
 
+/// "3 busy" next to the needs count; None when nothing is working.
+pub fn busy_text(busy: usize) -> Option<String> { if busy == 0 { None } else { Some(format!("{busy} busy")) } }
+
+/// Joins the busy count and the context note into the dim part of the HUD note.
+pub fn dim_note(busy: usize, context: Option<String>) -> Option<String> {
+    match (busy_text(busy), context) { (Some(a), Some(b)) => Some(format!("{a} · {b}")), (a, b) => a.or(b) }
+}
+
 /// Roster badge label: only when more than one chat waits; capped at "9+".
 pub fn badge_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 | 1 => None, n if n > 9 => Some("9+".to_string()), n => Some(n.to_string()) }
@@ -63,6 +71,14 @@ mod tests {
         assert_eq!(badge_text(2).as_deref(), Some("2"));
         assert_eq!(badge_text(9).as_deref(), Some("9"));
         assert_eq!(badge_text(10).as_deref(), Some("9+"));
+    }
+
+    #[test]
+    fn busy_note_joins() {
+        assert_eq!(dim_note(0, None), None);
+        assert_eq!(dim_note(2, None).as_deref(), Some("2 busy"));
+        assert_eq!(dim_note(0, Some("x".into())).as_deref(), Some("x"));
+        assert_eq!(dim_note(2, Some("x".into())).as_deref(), Some("2 busy · x"));
     }
 
     #[test]

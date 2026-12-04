@@ -12,7 +12,8 @@ impl GameView {
         let mut needs_rect = None;
         {
             // "N need you" in the attention colour, the context note dim after it.
-            let ctx_note = pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct)));
+            let busy = chats.iter().filter(|c| c.s.level == Level::Busy).count();
+            let ctx_note = pressure::dim_note(busy, pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct))));
             let mut at = Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0);
             // Lift the note when a system caption sits where it would be drawn (never down onto the roster).
             {

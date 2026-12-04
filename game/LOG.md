@@ -304,3 +304,4 @@ S302 2026-12-04 280 Stats card 'Busiest system' row (stats::busiest from World c
 S303 2026-12-04 281 Shots at 800x500, 2200x1200 reviewed: no overlaps or clipping found, no code change. Plan has no open tasks left; next session adds new ones.
 S304 2026-12-04 282 Star tooltip adds 'N busy · N need you · N idle' (comms_tip::level_counts, test); added tasks 283-288; check, 163 tests, 1600x900 shot ok. Tooltip not seen in a shot (needs hover).
 S305 2026-12-04 283 Hole tooltip adds 'N busy · N need you · N idle' (hole_tip::levels_line, test); check, 164 tests, 1600x900 shot ok. Tooltip not seen in a shot (needs hover).
+S306 2026-12-04 284 Roster note shows 'N busy' after need-you (pressure::busy_text/dim_note, test); check, 165 tests, 1600x900 shot ok.
