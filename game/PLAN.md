@@ -581,4 +581,4 @@ Shot at 1600x900 is clean and 533 left nothing open. Small feedback polish on go
 - [x] 535. (already present) Stats card: "Current streak" row next to best streak.
 - [x] 536. Comms hover on the "+N more" line shows how many are busy vs ready.
 - [x] 537. Weekly goal tooltip names the day count left in the week (pure fn from days since epoch, tested).
-- [ ] 538. Shots 1000x600/800x500, check rows added in 534-537.
+- [x] 538. Shots 1000x600/800x500, check rows added in 534-537.

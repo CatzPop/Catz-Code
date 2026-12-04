@@ -573,3 +573,4 @@ S571 2026-12-04 533: shots 1000x600/800x500 showed comms header cut ('12 b'); ad
 S572 2026-12-04 534: goal-bar tooltip adds 'Best streak: N days.' when best beats current (tested); 275 tests pass; round 61 tasks added; tooltip is hover-only, not seen in a shot.
 S573 2026-12-04 536: '+N more' footer is now a hoverable row; tooltip gives need you/failed/busy/ready split of hidden lines (more_counts, tested); 535 was already in stats.rs; 276 tests pass, shot ok; tooltip is hover-only, not seen.
 S574 2026-12-04 537: weekly goal tooltip adds days left in the week (week_days_left, tested); 277 tests pass, shot ok; tooltip is hover-only, not seen.
+S575 2026-12-04 538: shots at 1000x600, 800x500, 1600x900 look fine (no overlap/clipping); 277 tests pass; no code changed; plan has no open tasks left.
