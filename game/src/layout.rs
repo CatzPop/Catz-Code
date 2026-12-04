@@ -126,6 +126,25 @@ mod tests {
         }
     }
 
+    /// A caption (below its star, or mirrored above when the lane would cross it) never sits on its own supply lane.
+    #[test]
+    fn captions_clear_of_own_lane() {
+        for (w, h) in [(800.0, 500.0), (1000.0, 600.0), (1600.0, 900.0), (2200.0, 1200.0)] {
+            for n in 1..=9usize {
+                let l = layout(n, 6, Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+                for c in &l.systems {
+                    let (ctrl, e, _) = crate::paint::lane_geom(&l, *c);
+                    let pts: Vec<Pos2> = (0..=24).map(|i| crate::paint::bez(*c, ctrl, e, i as f32 / 40.0)).collect();
+                    let ny = c.y + (34.0 + 4.0 * 20.0) * l.sc * 0.42 + 22.0 * l.sc.max(0.8);
+                    let rect = |y: f32| Rect::from_min_max(Pos2::new(c.x - 75.0, y - 1.0), Pos2::new(c.x + 75.0, y + 30.0));
+                    let below = rect(ny);
+                    let shown = if pts.iter().any(|p| below.contains(*p)) { rect(c.y - (ny - c.y) - 29.0) } else { below };
+                    assert!(!pts.iter().any(|p| shown.contains(*p)), "{w}x{h} n={n}: caption {shown:?} on lane of {c:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn roster_cols_grow_with_width() {
         assert!(roster_grid(3000.0).0 >= roster_grid(800.0).0);
