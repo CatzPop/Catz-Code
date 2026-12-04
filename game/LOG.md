@@ -230,3 +230,4 @@ S228 2026-12-04 213 Roster note now lifts upward clear of system captions (dodge
 S229 2026-12-04 214 lift_above moved to paint.rs with test (lib.rs uses it); check, 121 tests, 1600x900 shot ok.
 S230 2026-12-04 cleanup: no file over 500 lines, no warnings or dead code; added lift_above boundary test (stepped, bounded, keeps 2px gap); check, 122 tests, 1600x900 shot ok.
 S231 2026-12-04 215 Hover on the roster 'need you' note lists waiting chat names (pressure::waiting_list, tested); check, 123 tests, 1600x900 shot ok; hover itself not verified.
+S232 2026-12-04 216 Needs-you planets get a slow wide breathing halo (paint::planet); check, 123 tests, 1600x900 shot ok (halo subtle, not separately inspected).

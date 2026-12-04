@@ -102,6 +102,9 @@ pub(crate) fn planet(p: &Painter, c: Pos2, s: &ChatInfo, sc: f32, t: f32, appear
             let u = (t * 1.2).fract();
             p.circle_stroke(c, pr + 3.0 + u * 14.0, Stroke::new(2.0, alpha(Color32::from_rgb(0xff, 0x4d, 0x6d), 0.9 * (1.0 - u))));
             radial_glow(p, c, Vec2::splat(pr * 3.5), YOU, 0.5 * appear);
+            // Slow wide halo (about a 3 s breath) so a waiting chat reads from across the scene.
+            let breath = 0.5 + 0.5 * (t * 2.1 + hash01(&s.id) * TAU).sin();
+            radial_glow(p, c, Vec2::splat(pr * (6.0 + 3.0 * breath)), YOU, (0.12 + 0.2 * breath) * appear);
         }
         Level::Ready => radial_glow(p, c, Vec2::splat(pr * 3.0), OK, 0.35),
         Level::Failed => radial_glow(p, c, Vec2::splat(pr * 3.0), BAD, 0.45),
