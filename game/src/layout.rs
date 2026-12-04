@@ -64,7 +64,7 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     let sc = (base * crowd).max(0.5);
     let rh = (w.min(h) / 15.0).clamp(26.0, 70.0).min(scene.height() / 9.0);
     let hole = Pos2::new(rect.left() + w * 0.45, scene.center().y);
-    let (rx, ry) = ((w * 0.36).min(w * 0.45 - 140.0 * sc), scene.height() * 0.38);
+    let (rx, ry) = ((w * 0.36 + (w - 1600.0).max(0.0) * 0.1).min(w * 0.45 - 140.0 * sc), scene.height() * 0.38);
     // A system needs ~130*sc above the star (constellation) and ~75*sc below (name), ~120*sc to each side.
     let (top, left) = (scene.top() + 118.0 * sc, rect.left() + 120.0 * sc);
     let right = (rect.right() - 120.0 * sc).max(left);
