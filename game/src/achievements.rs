@@ -92,6 +92,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Big spender XII (500T spent)", s.spent >= 500_000_000_000_000),
         ("50000 chats finished", s.chats_done >= 50000),
         ("Quick draw (answered in 10s)", s.quick_draw),
+        ("Patient (5 answers in one run)", s.patient),
     ]
 }
 
@@ -100,6 +101,9 @@ pub const QUICK_DRAW_SECS: f32 = 10.0;
 
 /// True when a wait of `secs` is a quick draw (finite, under the limit).
 pub fn is_quick_draw(secs: f32) -> bool { secs.is_finite() && secs >= 0.0 && secs <= QUICK_DRAW_SECS }
+
+/// Needs-you chats answered in one run that earn "Patient".
+pub const PATIENT_AT: u32 = 5;
 
 /// Unspent Matter that earns "Rich".
 pub const RICH_AT: u64 = 10_000;

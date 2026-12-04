@@ -332,3 +332,4 @@ S330 2026-12-04 cleanup: removed duplicate open task 305 line from PLAN.md; audi
 S331 2026-12-04 306 Stats card 'Quick draws' row (save.quick_draws counter, saved, incremented on each fast answer; tests updated); check, 174 tests, 1600x900 shot ok. Stats card row itself not seen in shot.
 S332 2026-12-04 307 Comms feed: needs-you line older than 10 min draws at 55% alpha (comms::is_stale, tested); check, 175 tests, 1600x900 shot ok. Stale tint not seen in shot (demo waits are under 10m).
 S333 2026-12-04 308 Roster: needs-you cards sort longest wait first (lib.rs roster_order, tested); check, 176 tests, 1600x900 shot ok (chat 9 at 9m before chat 4 at 4m). Hover/click not covered.
+S334 2026-12-04 309 Achievement 'Patient (5 answers in one run)': save.patient flag (saved), GameView.answered_run counter, PATIENT_AT; check, 176 tests (flag + save roundtrip cases extended), 1600x900 shot ok. Unlock toast not seen in shot.

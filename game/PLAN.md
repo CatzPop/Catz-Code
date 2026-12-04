@@ -308,5 +308,5 @@
 - [x] 306. Stats card: "Quick draws" count row (save.quick_draw total, not just a flag).
 - [x] 307. Comms feed: a needs-you line older than 10 min shows a darker "stale" tint.
 - [x] 308. Roster: needs-you cards sort by longest wait first.
-- [ ] 309. Achievement "Patient": clear 5 needs-you chats in one session.
+- [x] 309. Achievement "Patient": clear 5 needs-you chats in one session.
 - [ ] 310. Shots at 800x500/1000x600/2200x1200, review overlaps.
