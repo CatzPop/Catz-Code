@@ -595,3 +595,4 @@ S593 2026-12-04 556: hover on the dim roster note lists busy chats (Working:) th
 S594 2026-12-04 557: hover on the 'all quiet' note says 'Last activity 12m ago' (pressure::quiet_tip, tested); 290 tests pass, shot ok; tooltip is hover-only, not seen.
 S595 2026-12-04 558: hover on the ACHIEVEMENTS header says 'N achievements left to earn' (stats::achievements_left_tip, tested); 291 tests pass, shot ok; tooltip is hover-only, not seen.
 S596 2026-12-04 559: already in place (bar_color gold at goal, used by both bars, tested); no code change, marked done; 291 tests pass, shot ok.
+S597 2026-12-04 560: shots at 1000x600 and 800x500 clean, nothing changed; no code change (check/test not rerun).

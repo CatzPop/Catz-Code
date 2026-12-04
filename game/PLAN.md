@@ -615,4 +615,4 @@ Shot at 1600x900 is clean. Still hover-only polish, no new rows.
 - [x] 557. Roster "all quiet" note tooltip shows when the last chat finished.
 - [x] 558. STATS card header tooltip: achievements left to earn (count only, pure fn, tested).
 - [x] 559. Weekly goal bar colours shift gold once the goal is met (pure fn, tested).
-- [ ] 560. Shots 1000x600/800x500, check nothing changed.
+- [x] 560. Shots 1000x600/800x500, check nothing changed.
