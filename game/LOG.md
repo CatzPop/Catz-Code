@@ -225,3 +225,4 @@ S223 2026-12-04 208 Roster note: 'N need you' in attention colour, context part 
 S224 2026-12-04 209 Clicking 'N need you' note opens the first needs-you chat (GameAction::Chat); check, 119 tests, 1600x900 shot ok (click not verified).
 S225 2026-12-04 210 Hole tooltip adds 'N chats waiting on you' (hole_tip::text takes needs_you, tested); check, 120 tests, 1600x900 shot ok (hover not verified).
 S226 2026-12-04 211 Comms needs-you pinning already exists (paint::comms_order, tested); no code change; check/120 tests ok.
+S227 2026-12-04 212 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps except roster note end brushes Roblox obby label at 800x500 (minor, not fixed); no code change.
