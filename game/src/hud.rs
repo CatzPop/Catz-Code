@@ -21,7 +21,10 @@ impl GameView {
                 if !full.is_empty() {
                     let w = p.layout_no_wrap(full, semibold(11.0), DIM).size().x;
                     let nr = Rect::from_min_size(Pos2::new(at.x, at.y - 14.0), Vec2::new(w, 14.0));
-                    at.y += paint::lift_above(nr, &self.captions);
+                    let dy = paint::lift_above(nr, &self.captions);
+                    at.y += dy;
+                    // No free spot within reach: hide the line rather than print over a caption (the comms log and badge still say it).
+                    if self.captions.iter().any(|a| nr.translate(Vec2::new(0.0, dy)).intersects(*a)) { return None; }
                 }
             }
             if let Some(n) = pressure::needs_text(needs) {

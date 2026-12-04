@@ -216,6 +216,8 @@ impl GameView {
             let at = *q + Vec2::new(dx + dx.signum() * 4.0, dy);
             text(p, at + Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
             text(p, at, align, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
+            // Counts as a caption so the roster status line lifts off it.
+            { let w = text_w(p, &name, semibold(10.0)); let x0 = if align == Align2::LEFT_CENTER { at.x } else { at.x - w }; self.captions.push(Rect::from_min_size(Pos2::new(x0, at.y - 6.0), Vec2::new(w, 12.0))); }
         }
         let name = fit(p, &sys.name, bold(13.0), 200.0);
         let mut ny = c.y + (34.0 + rings.max(1) as f32 * 20.0) * sc * 0.42 + 22.0 * sc.max(0.8);

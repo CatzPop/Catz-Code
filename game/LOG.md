@@ -419,3 +419,4 @@ S417 2026-12-04 389 'Best Matter day' row already in stats.rs; marked done, no c
 S418 2026-12-04 390 Reviewed shots at 1600x900, 1000x600, 700x500: fine except 700x500 label overlaps (button, status line). Added tasks 391-394; no code change.
 S419 2026-12-04 391 Layout ring search now also rejects a star+name box (70x76*sc) that touches the HUD buttons; 700x500 shot: Space shooter name clear of buttons, its 'Step 4' constellation tag still brushes the New chat button; 215 tests pass.
 S420 2026-12-04 cleanup: no dead code, warnings, unwraps or files over 500 lines (lib.rs 487 largest); added test stars_clear_of_hud_buttons (900x560..2200x1200, covers task 393 except 700x500 where the 'Step 4' tag still brushes buttons); 216 tests pass, shot fine.
+S421 2026-12-04 392 Chat name labels now count as captions; roster status line lifts off them and hides when no free spot (700x500: line hidden, comms/badge still show it); 216 tests pass, 1600x900 shot fine.
