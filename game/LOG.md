@@ -115,3 +115,4 @@ S114 2026-12-04 hole tooltip matter per hour: hole_tip::text takes per_min, adds
 S115 2026-12-04 wonder lit comms line: GameView.notes (max 3, 10 min) shown gold on top of comms; test extended; 117 tests + check green, 1600x900 shot ok (no wonder in demo, line not seen on screen).
 S116 2026-12-04 best rate day: Save.best_rate_day (new key, old saves load as unknown), stats row shows 'N/min · today / N days ago'; test added. 118 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S117 2026-12-04 10 wonders achievement: list entry 30 + test; 119 tests + check green, 1600x900 shot ok (stats card not re-shot).
+S118 2026-12-04 size shots review 112: 800x500, 1000x600 viewed, no real overlaps (+8 float grazes a caption briefly); 5 new tasks added. No code changed (check/test not re-run).
