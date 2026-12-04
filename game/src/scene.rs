@@ -141,7 +141,7 @@ impl GameView {
             (Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r * 0.42), s, (0.42 * a.cos()).atan2(-a.sin()))
         }).collect();
         for (q, s, _) in &planets { self.planet_at.insert(s.id.clone(), *q); }
-        planets.sort_by(|a, b| a.0.y.partial_cmp(&b.0.y).unwrap());
+        planets.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
         let labels = mine.len() == 1;
         for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
         if self.save.wonders.contains(&sys.path) { wonders::halo(p, c, sc, t); }
