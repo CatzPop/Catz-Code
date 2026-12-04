@@ -320,4 +320,4 @@
 - [x] 318. Roster: hover the "N need you" header text shows the stale count.
 - [x] 319. Toast when a stale (10m+) needs-you chat is finally answered ("Back from the void").
 - [x] 320. Stats card: "Stale waits cleared" saved count row.
-- [ ] 321. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 321. Shots at 800x500/1000x600/2200x1200, review overlaps.
