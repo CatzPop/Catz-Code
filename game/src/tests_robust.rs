@@ -295,3 +295,21 @@ fn odd_names_draw() {
     let mut gv = GameView::new().without_save();
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
+
+/// `selected` naming no chat (and every real chat in turn) draws without panic.
+#[test]
+fn selected_id_unknown_and_each_chat_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let snap = demo::world(3, 6);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0));
+    let mut gv = GameView::new().without_save();
+    let mut ids: Vec<String> = vec!["no-such-chat".into(), String::new()];
+    ids.extend(snap.chats.iter().map(|c| c.id.clone()));
+    for (i, id) in ids.iter().enumerate() {
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(i as f64 / 60.0), ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, Some(id.as_str())); });
+        out.textures_delta.clear();
+    }
+}
