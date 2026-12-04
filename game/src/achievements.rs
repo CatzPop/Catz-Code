@@ -152,6 +152,14 @@ pub fn note_chats(s: &mut save::Save, n: u32, today: u64) {
     s.chats_day_n = s.chats_day_n.saturating_add(n);
 }
 
+/// Counts `n` earned Matter toward day `today`; a new day restarts the daily count. Updates the best day.
+pub fn note_matter(s: &mut save::Save, n: u64, today: u64) {
+    if n == 0 { return; }
+    if s.matter_day != today { s.matter_day = today; s.matter_day_n = 0; }
+    s.matter_day_n = s.matter_day_n.saturating_add(n);
+    s.best_matter_day = s.best_matter_day.max(s.matter_day_n);
+}
+
 /// Chats finished today; 0 when the stored count is from another day.
 pub fn chats_today(s: &save::Save, today: u64) -> u32 { if s.chats_day == today { s.chats_day_n } else { 0 } }
 

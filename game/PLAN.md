@@ -325,5 +325,5 @@
 - [x] 323. Stats card: "Matter per wonder" row (lifetime / wonders, 0 without wonders).
 - [x] 324. Hole tooltip: add today's chats-finished-per-hour pace when 2+ finished today.
 - [x] 325. Roster: busiest-project name gets a small dot in its card tag (stats::busiest).
-- [ ] 326. Stats card: "Best Matter day" saved max of Matter earned in one day.
+- [x] 326. Stats card: "Best Matter day" saved max of Matter earned in one day.
 - [ ] 327. Shots at 800x500/1000x600/2200x1200, review overlaps.

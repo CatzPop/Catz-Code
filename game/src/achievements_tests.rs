@@ -217,6 +217,18 @@ fn note_steps_zero_changes_nothing() {
 }
 
 #[test]
+fn note_matter_tracks_best_day() {
+    let mut s = save::Save::default();
+    note_matter(&mut s, 0, 100);
+    assert_eq!((s.matter_day, s.best_matter_day), (0, 0));
+    note_matter(&mut s, 40, 100);
+    note_matter(&mut s, 60, 100);
+    assert_eq!((s.matter_day_n, s.best_matter_day), (100, 100));
+    note_matter(&mut s, 30, 101);
+    assert_eq!((s.matter_day_n, s.best_matter_day), (30, 100));
+}
+
+#[test]
 fn goal_progress_caps_and_resets() {
     let mut s = save::Save::default();
     note_steps(&mut s, 7, 100);

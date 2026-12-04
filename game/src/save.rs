@@ -28,6 +28,10 @@ pub struct Save {
     pub steps_day: u64,
     pub steps_day_n: u32,
     pub best_steps_day: u32,
+    /// Matter earned on `matter_day` (UTC day) and the best single day.
+    pub matter_day: u64,
+    pub matter_day_n: u64,
+    pub best_matter_day: u64,
     /// Chats finished on `chats_day` (UTC day).
     pub chats_day: u64,
     pub chats_day_n: u32,
@@ -72,7 +76,7 @@ impl Save {
     pub fn set_level(&mut self, path: &str, key: &str, lv: u32) { self.upgrades.entry(path.to_string()).or_default().insert(key.to_string(), lv); }
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\nsteps_week {}\nsteps_week_n {}\nbest_steps_week {}\ndays_played {}\ntokens_fed {}\nbest_rate {}\nbest_rate_day {}\nspent {}\nnight_owl {}\nfull_house {}\nfive_systems {}\nrich {}\nchats_day {}\nchats_day_n {}\n",self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.steps_week, self.steps_week_n, self.best_steps_week, self.days_played, self.tokens_fed, self.best_rate, self.best_rate_day, self.spent, self.night_owl as u8, self.full_house as u8, self.five_systems as u8, self.rich as u8, self.chats_day, self.chats_day_n);
+        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\nsteps_week {}\nsteps_week_n {}\nbest_steps_week {}\ndays_played {}\ntokens_fed {}\nbest_rate {}\nbest_rate_day {}\nspent {}\nnight_owl {}\nfull_house {}\nfive_systems {}\nrich {}\nchats_day {}\nchats_day_n {}\nmatter_day {}\nmatter_day_n {}\nbest_matter_day {}\n",self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.steps_week, self.steps_week_n, self.best_steps_week, self.days_played, self.tokens_fed, self.best_rate, self.best_rate_day, self.spent, self.night_owl as u8, self.full_house as u8, self.five_systems as u8, self.rich as u8, self.chats_day, self.chats_day_n, self.matter_day, self.matter_day_n, self.best_matter_day);
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
@@ -119,6 +123,9 @@ impl Save {
                 "steps_day" => out.steps_day = rest.trim().parse().ok()?,
                 "steps_day_n" => out.steps_day_n = rest.trim().parse().ok()?,
                 "best_steps_day" => out.best_steps_day = rest.trim().parse().ok()?,
+                "matter_day" => out.matter_day = rest.trim().parse().ok()?,
+                "matter_day_n" => out.matter_day_n = rest.trim().parse().ok()?,
+                "best_matter_day" => out.best_matter_day = rest.trim().parse().ok()?,
                 "chats_day" => out.chats_day = rest.trim().parse().ok()?,
                 "chats_day_n" => out.chats_day_n = rest.trim().parse().ok()?,
                 "steps_week" => out.steps_week = rest.trim().parse().ok()?,
@@ -186,7 +193,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, steps_week: 2900, steps_week_n: 7, best_steps_week: 12, days_played: 4, tokens_fed: 777, best_rate: 55, best_rate_day: 19_990, spent: 31, night_owl: true, full_house: true, five_systems: true, rich: true, chats_day: 20_000, chats_day_n: 3, ..Default::default() };
+        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, steps_week: 2900, steps_week_n: 7, best_steps_week: 12, days_played: 4, tokens_fed: 777, best_rate: 55, best_rate_day: 19_990, spent: 31, night_owl: true, full_house: true, five_systems: true, rich: true, chats_day: 20_000, chats_day_n: 3, matter_day: 20_000, matter_day_n: 120, best_matter_day: 900, ..Default::default() };
         s.longest_wait = 95;
         s.quick_draw = true;
         s.patient = true;

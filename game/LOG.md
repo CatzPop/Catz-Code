@@ -351,3 +351,4 @@ S349 2026-12-04 323 Stats card 'Matter per wonder' row (+tooltip, row count test
 S350 2026-12-04 cleanup: clippy fixes (TAU in nebula, div_ceil, redundant cast, range contains); no files over 500 lines, no dead code found; 180 tests ok, 1600x900 shot ok. Left: collapsible-if and too-many-args clippy warnings (style only).
 S351 2026-12-04 324 Hole tooltip pace line (hole_tip::done_pace, UTC day, needs 2+ finished and 1h in; 181 tests, check ok, 1600x900 shot ok). Tooltip not seen live.
 S352 2026-12-04 325 Roster: busiest system's chat cards get a dot before the project tag (paint::busiest_system, tag width shrinks 8px; 182 tests, check ok, 1600x900 shot ok).
+S353 2026-12-04 326 Stats card 'Best Matter day' (save matter_day/_n/best_matter_day, achievements::note_matter; 183 tests, check ok, 1600x900 shot ok). Stats card not seen open.
