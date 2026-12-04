@@ -315,3 +315,15 @@ fn roster_needs_you_longest_wait_first() {
     let names: Vec<&str> = v.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["old_you", "mid_you", "new_you", "new_busy", "old_busy"]);
 }
+
+/// The app fills `Chat::project` from its own lists: an index past the end of `World::projects` must not panic the host.
+#[test]
+fn chat_with_out_of_range_project_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 4);
+    snap.chats[0].project = Some(99);
+    snap.chats[1].project = Some(usize::MAX);
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
