@@ -472,3 +472,4 @@ S470 2026-12-04 cleanup: fixed 4 test-side clippy warnings (bool assert, range c
 S471 2026-12-04 440: test duplicate_paths_and_ids_draw (same/empty project paths and chat ids, selected id set) in tests_tokens.rs; 246 tests pass, 1600x900 shot clean; test-only.
 S472 2026-12-04 441: shots at 1600x900, 900x600, 600x450 reviewed; big sizes clean; at 600x450 title overlaps MATTER readout and HUD text collides with buttons/labels; added 442-443; 246 tests pass; no code change.
 S473 2026-12-04 442: MATTER readout shrinks (hud::matter_size, tested) so it clears the title at 600x450; subtitle already fell back; BURN BRIGHT pill still overlaps New chat button at 600x450 (left for 443); 247 tests pass, 1600x900 shot clean.
+S474 2026-12-04 443: below 700px wide the BURN pill shrinks to 70px ('BURN off') so it clears + New chat; the need-you strip already hides itself when it hits a caption; 247 tests pass, 600x450 and 1600x900 shots clean; clicks not verified.

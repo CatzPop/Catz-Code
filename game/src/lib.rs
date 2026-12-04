@@ -288,7 +288,7 @@ impl GameView {
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * left, 2.0)), 1.0, ASK);
         }
         // Burn bright pill under the combo badge: opt in to more Matter near the limit. Only the game's Matter; real usage is untouched.
-        let burn_w = if rect.width() < 900.0 { 128.0 } else { 150.0 };
+        let (tiny, burn_w) = (rect.width() < 700.0, if rect.width() < 700.0 { 70.0 } else if rect.width() < 900.0 { 128.0 } else { 150.0 });
         let burn_rect = Rect::from_min_size(Pos2::new(lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 } - burn_w, tl.y + 46.0), Vec2::new(burn_w, 20.0));
         let bresp = ui.interact(burn_rect, ui.scope_id().with("game_burn"), egui::Sense::click());
         if bresp.clicked() { self.burn.toggle(); }
@@ -298,11 +298,11 @@ impl GameView {
             let col = if on { Color32::from_rgb(0xff, 0xc8, 0x70) } else { DIM };
             p.rect_filled(burn_rect, 10.0, alpha(col, if on { 0.2 } else { 0.08 }));
             p.rect_stroke(burn_rect, 10.0, Stroke::new(1.0, alpha(col, if bresp.hovered() { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
-            let label = if on { format!("BURN BRIGHT x{}.{:02}", self.burn.percent(five) / 100, self.burn.percent(five) % 100) } else { "BURN BRIGHT off".to_string() };
+            let word = if tiny { "BURN" } else { "BURN BRIGHT" };
+            let label = if on { format!("{word} x{}.{:02}", self.burn.percent(five) / 100, self.burn.percent(five) % 100) } else { format!("{word} off") };
             text(&p, burn_rect.center(), Align2::CENTER_CENTER, &label, semibold(10.5), col);
         }
-        let bresp = bresp.on_hover_text("Burn bright: more Matter the closer the 5h limit. Only the game's Matter; your real usage is not changed.");
-        let _ = bresp;
+        let _ = bresp.on_hover_text("Burn bright: more Matter the closer the 5h limit. Only the game's Matter; your real usage is not changed.");
         // Esc closes the stats card first, else the upgrade panel.
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) { if self.stats_open { self.stats_open = false; } else { self.panel = None; } }
         let wn = self.save.wonders.len();
