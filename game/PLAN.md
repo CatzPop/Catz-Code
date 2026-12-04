@@ -410,7 +410,7 @@
 - [x] 408. Shots at three sizes, review. (1600x900, 900x600 clean; no nits.)
 - [x] 409. Test: HUD subtitle never overflows its room across widths 300..2400.
 - [x] 410. Test: empty world (0 projects, 0 chats) draws at 700x500 and clicks do not panic.
-- [ ] 411. Test: roster with 60 chats at 1000x600 keeps cards inside the screen and shows the "+N more" chip.
+- [x] 411. Test: roster with 60 chats at 1000x600 keeps cards inside the screen and shows the "+N more" chip.
 - [ ] 412. Comms panel: when more rows than fit, last line says "+N more" (check if it exists first).
 - [ ] 413. Hole tooltip: show Matter earned in the last hour next to the per-hour rate (check first).
 - [ ] 414. Shots at three sizes, review.

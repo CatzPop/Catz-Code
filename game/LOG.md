@@ -439,3 +439,4 @@ S437 2026-12-04 408: reviewed shots at 1600x900 and 900x600; clean, no nits; no 
 S438 2026-12-04 409: test subtitle_never_overflows_across_widths (hud.rs); 221 tests pass; empty-world 1000x600 shot fine, 1600x900 shot fine; PLAN got 410-414.
 S439 2026-12-04 410: test empty_world_small_clicks_no_panic (tests_tags.rs; 700x500 empty world, click grid); 222 tests pass; test-only change, shot generated.
 S440 2026-12-04 cleanup: audit clean (no warnings, no dead code, all files < 500 lines); added test world_boundary_types_default (tests_tags.rs); 223 tests pass, 1600x900 shot fine; no new features.
+S441 2026-12-04 411: test many_chats_roster_inside_screen_with_more_card (layout.rs; 60 chats at 1000x600/800x500/1600x900, more card inside roster, none when exactly full); 224 tests pass, 1600x900 shot fine; test-only change.

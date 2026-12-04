@@ -189,6 +189,22 @@ mod tests {
         }
     }
 
+    /// 60 chats don't all fit: the roster stays inside the rect, the "+N more" card exists and is the last cell, and cells never overlap.
+    #[test]
+    fn many_chats_roster_inside_screen_with_more_card() {
+        for (w, h) in [(1000.0, 600.0), (800.0, 500.0), (1600.0, 900.0)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let l = layout(5, 60, rect);
+            assert!(rect.contains_rect(l.roster), "{w}x{h}: roster {:?}", l.roster);
+            let cap = l.roster_rows * l.roster_cols;
+            assert!(cap > 0 && cap < 60, "{w}x{h}: cap {cap}");
+            let (r, first) = crate::paint::more_card(&l, 60).expect("more card");
+            assert_eq!(first, cap - 1, "{w}x{h}");
+            assert!(rect.contains_rect(r) && l.roster.expand(1.0).contains_rect(r), "{w}x{h}: more card {r:?} roster {:?}", l.roster);
+            assert!(crate::paint::more_card(&l, cap).is_none(), "{w}x{h}: exactly full needs no chip");
+        }
+    }
+
     #[test]
     fn roster_cols_grow_with_width() {
         assert!(roster_grid(3000.0).0 >= roster_grid(800.0).0);
