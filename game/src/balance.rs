@@ -23,7 +23,7 @@ pub fn system_extra(base: u64, key: &str, level: u32, rem: &mut u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::economy::{income, Events};
+    use crate::economy::{income, Events, CHAT_DONE, STEP_DONE, TOKENS_PER_MATTER};
     use crate::upgrades::Scope;
 
     /// One typical work day: ~12M tokens, 25 chats finished, 4 board steps.
@@ -39,13 +39,13 @@ mod tests {
             let g = income(DAY, &mut carry);
             // the day's work is spread evenly over the systems; each system's perks add extra on its share
             let n = systems.max(1) as u64;
-            let shares = [DAY.tokens / crate::economy::TOKENS_PER_MATTER / n, crate::economy::STEP_DONE * DAY.steps_done as u64 / n, crate::economy::CHAT_DONE * DAY.chats_done as u64 / n];
+            let shares = [DAY.tokens / TOKENS_PER_MATTER / n, STEP_DONE * DAY.steps_done as u64 / n, CHAT_DONE * DAY.chats_done as u64 / n];
             let mut extra = 0u64;
             for (si, lv) in levels.iter().enumerate() {
                 for k in 0..3 { extra += system_extra(shares[k], upgrades::CATALOGUE[k].key, lv[k], &mut perk_rem[si][k]); }
             }
             // Telescope: global, extra on every finished step
-            extra += system_extra(crate::economy::STEP_DONE * DAY.steps_done as u64, "telescope", tele, &mut tele_rem);
+            extra += system_extra(STEP_DONE * DAY.steps_done as u64, "telescope", tele, &mut tele_rem);
             matter += decompressor_gain(g.saturating_add(extra), deco, &mut rem);
             loop {
                 // cheapest affordable next level across everything

@@ -46,5 +46,14 @@ mod tests {
     }
 
     #[test]
+    fn exact_multiple_leaves_no_carry() {
+        let mut c = 0;
+        assert_eq!(income(Events { tokens: TOKENS_PER_MATTER * 2, ..Default::default() }, &mut c), 2);
+        assert_eq!(c, 0);
+        assert_eq!(income(Events { tokens: TOKENS_PER_MATTER - 1, ..Default::default() }, &mut c), 0);
+        assert_eq!(c, TOKENS_PER_MATTER - 1);
+    }
+
+    #[test]
     fn no_overflow() { let mut c = u64::MAX; let _ = income(Events { tokens: u64::MAX, chats_done: u32::MAX, steps_done: u32::MAX }, &mut c); assert!(c < TOKENS_PER_MATTER); }
 }
