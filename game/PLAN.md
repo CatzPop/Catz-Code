@@ -79,3 +79,10 @@
 - [x] 78. Shots at 800x500/1000x600/2200x1200, fix overlaps. (Only WEEK label grazes Website "3/10 stars lit" at 800x500; left.)
 - [x] 79. At small sizes nudge hole_labels (5H/WEEK) off system captions when they intersect.
 - [x] 80. Also let hole_labels dodge the "next step" title text (WEEK label now grazes Blog's "4. Step 4" at 800x500).
+- [x] 81. Dark backing pill behind the next-step title so lanes/ships never make it hard to read.
+- [ ] 82. Next-step title: if it still collides with another system's caption, flip it below its star.
+- [ ] 83. Roster cards: tiny dot showing the chat's project colour at the left edge (readable when the project name is cut).
+- [ ] 84. Comms log: hover a line shows the full text (long tool names are cut).
+- [ ] 85. Achievement "Full house": all systems have at least one live chat at once.
+- [ ] 86. Stats card: lifetime chats finished row (saved).
+- [ ] 87. Shots at 800x500/1000x600/2200x1200, fix overlaps.

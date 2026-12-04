@@ -146,6 +146,7 @@ impl GameView {
                     let mut x = q.x.max(lay.roster.left() - 16.0 + tw / 2.0);
                     let band = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 26.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
                     if band.intersects(lay.comms.expand(4.0)) { x = x.min(lay.comms.left() - 6.0 - tw / 2.0); }
+                    p.rect_filled(Rect::from_min_max(Pos2::new(x - tw / 2.0 - 3.0, q.y - 25.0), Pos2::new(x + tw / 2.0 + 3.0, q.y - 10.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
                     text(p, Pos2::new(x, q.y - 11.0), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
                     self.captions.push(Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0)));
                 } else if s.status == Status::Working {
