@@ -263,7 +263,8 @@ impl GameView {
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
-        if let Some(n) = pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct))) {
+        let needs = chats.iter().filter(|c| c.s.level == Level::You).count();
+        if let Some(n) = pressure::hud_line(needs, pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct)))) {
             text(&p, Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0), Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
         }
         let mt = format!("{} MATTER", self.save.matter);
