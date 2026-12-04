@@ -25,3 +25,28 @@ fn step_tags_clear_of_hud_buttons() {
     }
     assert!(seen > 0, "no tag was ever drawn, the test checks nothing");
 }
+
+/// Next-step ring markers (radius up to 7) keep 8px from every HUD button, also at the smallest sizes.
+#[test]
+fn step_rings_clear_of_hud_buttons() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    for (w, h) in [(900.0, 600.0), (700.0, 500.0)] {
+        for projects in 1..=6 {
+            let snap = demo::world(projects, 8);
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let buttons = layout(0, 0, rect).buttons;
+            let mut gv = GameView::new().without_save();
+            for f in 0..3 {
+                let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
+                raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+                let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, None); });
+                out.textures_delta.clear();
+            }
+            // A ring node pushes a 14x14 caption rect centred on the ring.
+            for c in gv.captions.iter().filter(|r| (r.width() - 14.0).abs() < 0.01 && (r.height() - 14.0).abs() < 0.01) {
+                for b in &buttons { assert!(!b.expand(15.0).contains(c.center()), "{w}x{h} projects={projects}: ring at {:?} within 15px of button {b:?}", c.center()); }
+            }
+        }
+    }
+}
