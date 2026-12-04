@@ -305,3 +305,9 @@
 - [x] 303. Stats card: "Longest wait for you" row (max seconds a needs-you chat waited, saved).
 - [x] 304. Achievement "Quick draw": answer a needs-you chat within 10 s.
 - [ ] 305. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 305. Shots at 800x500/1000x600/2200x1200, review overlaps (clean at all three, nothing to fix).
+- [ ] 306. Stats card: "Quick draws" count row (save.quick_draw total, not just a flag).
+- [ ] 307. Comms feed: a needs-you line older than 10 min shows a darker "stale" tint.
+- [ ] 308. Roster: needs-you cards sort by longest wait first.
+- [ ] 309. Achievement "Patient": clear 5 needs-you chats in one session.
+- [ ] 310. Shots at 800x500/1000x600/2200x1200, review overlaps.
