@@ -93,3 +93,20 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     }
     rows
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_colour_by_tool_name() {
+        assert_eq!(tool_col(None), BUSY);
+        assert_eq!(tool_col(Some("Thinking")), BUSY);
+        assert_eq!(tool_col(Some("Running Edit: a.rs")), WARM);
+        assert_eq!(tool_col(Some("Running write")), WARM);
+        assert_eq!(tool_col(Some("Running Bash: ls")), PURPLE);
+        assert_eq!(tool_col(Some("Running Agent")), ASK);
+        assert_eq!(tool_col(Some("Running Unknown: x")), BUSY);
+        assert_eq!(tool_col(Some("Running ")), BUSY);
+    }
+}
