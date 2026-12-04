@@ -295,3 +295,8 @@
 - [x] 293. Planet tooltip: how long since last activity ("quiet 4m") for live chats. (N/A: tooltip already shows "active <ago>" from last_ts.)
 - [x] 294. Comms title tooltip: hover shows counts by level.
 - [x] 295. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 296. Stats card: "Closest Wonder" row (unfinished board with fewest steps left, earned Wonders skipped; closest_wonder, tested).
+- [ ] 297. Star tooltip: show "N steps to Wonder" for that system's board.
+- [ ] 298. Hole tooltip: show the closest Wonder line (reuse stats::closest_wonder).
+- [ ] 299. Toast when the closest Wonder is one step away.
+- [ ] 300. Shots at 800x500/1000x600/2200x1200, review overlaps.

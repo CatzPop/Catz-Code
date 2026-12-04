@@ -317,3 +317,4 @@ S315 2026-12-04 292 Roster card tooltip gets 'today: N% of all tokens' (comms_ti
 S316 2026-12-04 293 N/A: planet tooltip already shows "active <ago>" (lib.rs Hit::Chat); no code changed, nothing re-run.
 S317 2026-12-04 294 Comms title hover (top 36px of card, no row under cursor) shows level counts via comms_tip::level_counts; check, 167 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
 S318 2026-12-04 295 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or clipping found; no code changed. PLAN has no open tasks left, next session adds new ones.
+S319 2026-12-04 296 Stats card has a Closest Wonder row (stats::closest_wonder, tested); check, 167 tests, 1600x900 shot ok (card closed in shot, row not seen). Added tasks 297-300.

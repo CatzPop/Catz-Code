@@ -47,6 +47,17 @@ pub fn top_chat(w: &World) -> Option<String> {
     Some(format!("{} · {}", c.name.chars().take(16).collect::<String>(), look::fmt_tokens(c.tokens_today.unwrap_or(0))))
 }
 
+/// The unfinished board closest to a Wonder as "name · N left" (name cut to 14 chars); None when no open board has steps.
+/// Projects whose Wonder is already earned (`wonders` holds project paths) are skipped.
+pub fn closest_wonder(w: &World, wonders: &std::collections::BTreeSet<String>) -> Option<String> {
+    let (p, left) = w.projects.iter()
+        .filter(|p| !wonders.contains(&p.path))
+        .filter_map(|p| p.board.as_ref().map(|b| (p, b.steps.len() - b.done())))
+        .filter(|(_, left)| *left > 0)
+        .min_by_key(|(_, left)| *left)?;
+    Some(format!("{} · {left} left", p.name.chars().take(14).collect::<String>()))
+}
+
 /// Chats busy right now and the "N busy · N need you · N idle" breakdown of all chats (tooltip text).
 pub fn running_now(w: &World) -> (usize, String) {
     let busy = w.chats.iter().filter(|c| c.level == crate::world::Level::Busy).count();
@@ -81,6 +92,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Busiest system" => "The project with the most chats right now.",
         "Top chat today" => "The chat that used the most tokens today.",
         "Chats running now" => "Chats working at this moment.",
+        "Closest Wonder" => "The unfinished board with the fewest steps left; finish them all to light its Wonder.",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
         "Matter per step" => "Lifetime Matter divided by board steps done.",
         _ => "",
@@ -105,7 +117,7 @@ fn rate_text(rate: u64, day: u64, today: u64) -> String {
 }
 
 /// The pill (top-right of `anchor`, `right` edge) and, when `open`, the card under it. Clicking the pill flips `open`.
-pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>, now: (usize, String), chat_top: Option<String>) {
+pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>, now: (usize, String), chat_top: Option<String>, closest: Option<String>) {
     let pill = Rect::from_min_size(Pos2::new(right - 64.0, top), Vec2::new(64.0, 20.0));
     let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
     if resp.clicked() { *open = !*open; }
@@ -119,6 +131,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     let mut rows = rows(s);
     if let Some((name, n)) = busiest { rows.push(("Busiest system", format!("{} · {n}", name.chars().take(14).collect::<String>()))); }
     if let Some(t) = chat_top { rows.push(("Top chat today", t)); }
+    if let Some(c) = closest { rows.push(("Closest Wonder", c)); }
     rows.push(("Chats running now", now.0.to_string()));
     let all = achievements::list(s);
     let (got_n, total_n) = (all.iter().filter(|a| a.1).count(), all.len());
@@ -298,6 +311,17 @@ mod tests {
         assert!(!row_tip("Busiest system").is_empty());
         assert!(!row_tip("Chats running now").is_empty());
         assert!(!row_tip("Top chat today").is_empty());
+        assert!(!row_tip("Closest Wonder").is_empty());
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(closest_wonder(&w, &none), None);
+        let step = |d| crate::world::Step { status: if d { crate::world::StepStatus::Done } else { crate::world::StepStatus::Todo }, ..Default::default() };
+        w.projects[0].path = "a".into();
+        w.projects[0].board = Some(crate::world::Board { steps: vec![step(true), step(false), step(false)], stage: None });
+        w.projects[1].board = Some(crate::world::Board { steps: vec![step(false)], stage: None });
+        assert_eq!(closest_wonder(&w, &none), Some("b · 1 left".to_string()));
+        w.projects[1].path = "b".into();
+        let earned: std::collections::BTreeSet<String> = ["b".to_string()].into();
+        assert_eq!(closest_wonder(&w, &earned), Some("a · 2 left".to_string()));
         assert_eq!(top_chat(&w), None);
         w.chats[1].name = "big".into();
         w.chats[1].tokens_today = Some(2_000_000);
