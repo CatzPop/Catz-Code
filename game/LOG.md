@@ -370,3 +370,4 @@ S368 2026-12-04 341 Already covered: comms rows show the full wrapped message on
 S369 2026-12-04 342 Shots at 800x500, 1000x600 (taken, not viewed), 2200x1200 reviewed: no overlaps found. No code changed, check/test not rerun.
 S370 2026-12-04 cleanup: no dead code, warnings or unwrap found; all files <=500 lines (lib.rs at 500). Added empty-iterator case to hidden_summary test (186 tests, check ok, 1600x900 shot ok).
 S371 2026-12-04 343 Save test: minimal old save loads with defaults (see check/test result in commit).
+S372 2026-12-04 344 Save test: duplicated key keeps last value, duplicate wonder dedupes (188 tests, check ok, 1600x900 shot ok).

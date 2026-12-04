@@ -253,6 +253,15 @@ mod tests {
     }
 
     #[test]
+    fn duplicated_key_keeps_last_value() {
+        let s = Save::from_text("catz-game-save 1\nmatter 5\nmatter 8\nup 1 beacon p\nup 3 beacon p\nwonder w\nwonder w\n");
+        let s = s.expect("parses");
+        assert_eq!(s.matter, 8);
+        assert_eq!(s.level("p", "beacon"), 3);
+        assert_eq!(s.wonders.len(), 1);
+    }
+
+    #[test]
     fn unknown_keys_are_ignored_broken_values_reject() {
         assert!(Save::from_text("catz-game-save 1\nfuture 5\nmatter 3\n").is_some_and(|s| s.matter == 3));
         assert!(Save::from_text("catz-game-save 1\nmatter -3\n").is_none());
