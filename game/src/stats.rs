@@ -23,6 +23,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Matter per day", look::fmt_tokens(per_day(s.lifetime, s.days_played))),
         ("Upgrades bought", upgrades_bought(s).to_string()),
         ("Matter per chat", look::fmt_tokens(per_day(s.lifetime, s.chats_done.min(u32::MAX as _) as u32))),
+        ("Matter per step", look::fmt_tokens(per_day(s.lifetime, s.steps_done.min(u32::MAX as _) as u32))),
     ]
 }
 
@@ -54,6 +55,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Matter per day" => "Lifetime Matter divided by days played.",
         "Upgrades bought" => "Upgrade levels bought across all systems.",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
+        "Matter per step" => "Lifetime Matter divided by board steps done.",
         _ => "",
     }
 }
@@ -217,7 +219,7 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 19);
+        assert_eq!(r.len(), 20);
         let get = |r: &[(&'static str, String)], k: &str| r.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(get(&r, "Lifetime Matter"), "12");
         assert_eq!(get(&r, "Tokens fed"), "99");
@@ -232,8 +234,9 @@ mod tests {
         u.upgrades.entry("b".into()).or_default().insert("relay".into(), 3);
         assert_eq!((upgrades_bought(&u), upgrades_bought(&s)), (5, 0));
         assert_eq!((per_day(900, 3), per_day(5, 0)), (300, 0));
-        let mc = rows(&save::Save { lifetime: 900, chats_done: 3, ..Default::default() });
-        assert_eq!(mc.last().map(|r| (r.0, r.1.clone())), Some(("Matter per chat", look::fmt_tokens(300))));
+        let mc = rows(&save::Save { lifetime: 900, chats_done: 3, steps_done: 9, ..Default::default() });
+        assert_eq!(mc.last().map(|r| (r.0, r.1.clone())), Some(("Matter per step", look::fmt_tokens(100))));
+        assert_eq!(get(&mc, "Matter per chat"), look::fmt_tokens(300));
         assert_eq!(r[15].1, milestones::label(100));
         assert_eq!(r[10].1, "0/min");
         let b = rows(&save::Save { best_steps_day: 7, best_steps_week: 15, ..Default::default() });
