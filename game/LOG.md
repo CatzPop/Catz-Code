@@ -525,3 +525,4 @@ S523 2026-12-04 487: Wonder hover shows 'Lit today / N days ago' from new save f
 S524 2026-12-04 488: panel shows 'N Matter earned here' per system (save field earned_by, line 'earned_by <n> <path>', gain split by event weights in new attrib.rs; old saves load empty, hidden at 0); 268 tests pass, 1600x900 shot clean but panel closed so the line is not seen on screen; tasks 489-490 open.
 S525 2026-12-04 489: shots at 1280x720 and 1920x1080 (6 projects, 20 chats) reviewed; only nit: at 1280x720 goal text '0/20 steps this week' overlapped by a constellation spark, 1920 clean; no code change; task 490 open.
 S526 2026-12-04 490: widened goal-bar keep-out rect in layout.rs (250x40); 268 tests pass, 1280x720 shot clean (goal text no longer covered); no open tasks left, next session plans a new round.
+S527 2026-12-04 491: no open tasks; 1600x900 shot clean; added round 54 (492-497), no code change.
