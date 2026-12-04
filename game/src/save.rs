@@ -281,6 +281,16 @@ mod tests {
     }
 
     #[test]
+    fn negative_nan_and_float_values_reject() {
+        for bad in ["-1", "NaN", "nan", "inf", "-inf", "1.5", "1e3", ""] {
+            for key in ["matter", "lifetime", "best_rate", "streak", "best_combo", "longest_wait"] {
+                assert!(Save::from_text(&format!("catz-game-save 1\n{key} {bad}\n")).is_none(), "{key} {bad:?} must reject");
+            }
+        }
+        assert!(Save::from_text("catz-game-save 1\nup -2 beacon p\n").is_none(), "negative level");
+    }
+
+    #[test]
     fn level_defaults_to_zero_and_set_level_overwrites() {
         let mut s = Save::default();
         assert_eq!(s.level("nope", "beacon"), 0);
