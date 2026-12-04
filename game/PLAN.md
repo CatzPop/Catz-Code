@@ -285,5 +285,5 @@
 - [x] 284. Roster header note: busy count next to "need you".
 - [x] 285. Stats card: "Chats running now" row with tooltip.
 - [x] 286. Planet tooltip: show context percent as a short bar of blocks.
-- [ ] 287. Comms title shows busy count when nothing needs you.
+- [x] 287. Comms title shows busy count when nothing needs you.
 - [ ] 288. Shots at 800x500/1000x600/2200x1200, review overlaps.

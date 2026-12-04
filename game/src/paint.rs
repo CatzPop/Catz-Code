@@ -335,8 +335,10 @@ pub(crate) fn comms_order<'a>(chats: &'a [Chat<'a>]) -> Vec<&'a Chat<'a>> {
     v
 }
 
-/// Comms header: "COMMS", plus how many chats need you.
-pub(crate) fn comms_title(need: usize) -> String { if need == 0 { "COMMS".into() } else { format!("COMMS · {need} need you") } }
+/// Comms header: "COMMS", plus how many chats need you, or how many are busy when none need you.
+pub(crate) fn comms_title(need: usize, busy: usize) -> String {
+    if need > 0 { format!("COMMS · {need} need you") } else if busy > 0 { format!("COMMS · {busy} busy") } else { "COMMS".into() }
+}
 
 /// Merge identical lines (same text and colour) into one with an " x<n>" suffix; the newest time (first seen) stays.
 pub(crate) fn collapse_repeats(order: Vec<(f64, String, Color32, Color32)>) -> Vec<(f64, String, Color32, Color32)> {
@@ -358,7 +360,7 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     }).collect();
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
-    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count()), FontId::monospace(11.0), WARM);
+    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count()), FontId::monospace(11.0), WARM);
     // (time, line, text colour, side mark colour)
     let order: Vec<(f64, String, Color32, Color32)> = comms_order(chats).into_iter().map(|ch| {
         let s = ch.s;

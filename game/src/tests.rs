@@ -230,8 +230,9 @@ fn comms_failed_and_you_first() {
 /// Identical comms lines merge into one "x<n>" line at the newest time; different ones stay.
 #[test]
 fn comms_title_counts_needs_you() {
-    assert_eq!(crate::paint::comms_title(0), "COMMS");
-    assert_eq!(crate::paint::comms_title(3), "COMMS · 3 need you");
+    assert_eq!(crate::paint::comms_title(0, 0), "COMMS");
+    assert_eq!(crate::paint::comms_title(0, 2), "COMMS · 2 busy");
+    assert_eq!(crate::paint::comms_title(3, 2), "COMMS · 3 need you");
 }
 
 #[test]
