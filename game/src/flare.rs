@@ -51,6 +51,18 @@ impl Burn {
         100 + BURN_MIN_PCT + ((BURN_MAX_PCT - BURN_MIN_PCT) as f32 * u).round() as u64
     }
 
+    /// Hover text for the pill: the current multiplier and the 5h usage driving it.
+    pub fn tip(&self, usage: Option<f32>) -> String {
+        let pct = match usage { Some(u) if u.is_finite() => format!("{}%", (u.clamp(0.0, 1.0) * 100.0).round() as u32), _ => "unknown".to_string() };
+        if self.on {
+            let m = self.percent(usage);
+            format!("Burning bright: x{}.{:02} Matter at 5h usage {pct}. Click to turn off. Only the game's Matter; your real usage is not changed.", m / 100, m % 100)
+        } else {
+            let m = BURN_MIN_PCT.max(0) + 100;
+            format!("Burn bright is off (5h usage {pct}). On, it pays from x{}.{:02} up to x{}.{:02} as you near the limit. Click to turn on.", m / 100, m % 100, (100 + BURN_MAX_PCT) / 100, (100 + BURN_MAX_PCT) % 100)
+        }
+    }
+
     /// `gain` with the bonus applied; the part of a Matter that doesn't fit is kept for the next call.
     pub fn apply(&mut self, gain: u64, usage: Option<f32>) -> u64 {
         let total = gain.saturating_mul(self.percent(usage)).saturating_add(self.frac);
@@ -79,6 +91,15 @@ mod tests {
         assert!(corona(Some(0.9)) > 0.0);
         assert_eq!(corona(Some(1.0)), 1.0);
         assert_eq!(corona(Some(f32::NAN)), 0.0);
+    }
+
+    #[test]
+    fn tip_shows_multiplier_and_usage() {
+        let mut b = Burn::default();
+        assert!(b.tip(Some(0.5)).contains("50%") && b.tip(Some(0.5)).contains("off"));
+        b.toggle();
+        assert!(b.tip(Some(1.0)).contains("x1.80") && b.tip(Some(1.0)).contains("100%"));
+        assert!(b.tip(None).contains("unknown") && b.tip(Some(f32::NAN)).contains("x1.20"));
     }
 
     #[test]

@@ -40,7 +40,7 @@ impl GameView {
             let label = if on { format!("{word} x{}.{:02}", self.burn.percent(five) / 100, self.burn.percent(five) % 100) } else { format!("{word} off") };
             text(p, burn_rect.center(), Align2::CENTER_CENTER, &label, semibold(10.5), col);
         }
-        let _ = bresp.on_hover_text("Burn bright: more Matter the closer the 5h limit. Only the game's Matter; your real usage is not changed.");
+        let _ = bresp.on_hover_text(self.burn.tip(five));
         let wn = self.save.wonders.len();
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
         let sd = streak::shown(self.save.last_day, self.save.streak, streak::today());
