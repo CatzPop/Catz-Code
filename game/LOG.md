@@ -205,3 +205,4 @@ S203 2026-12-04 190 Achievement "Big spender XI (200T spent)" added with table t
 S204 2026-12-04 191 Achievement "25000 chats finished" added with table test row; check, 115 tests, 1600x900 shot ok.
 S205 2026-12-04 192 Achievement "6000 days played" added with table test row; check, 115 tests, 1600x900 shot ok.
 S206 2026-12-04 193 Shots at 800x500 and 2200x1200 reviewed: no overlaps or clipping (800x500 is dense but readable); no code change.
+S207 2026-12-04 194 Achievement "Combo of 100" added with table test row; check, tests, 1600x900 shot ok.
