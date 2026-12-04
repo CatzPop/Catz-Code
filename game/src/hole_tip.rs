@@ -121,13 +121,21 @@ pub fn text_today(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, ne
     let earn = match per_min { Some(r) if r > 0 => format!("\nAt this pace: ~{} Matter per hour", r.saturating_mul(60)), _ => String::new() };
     let wait = match needs_you { 0 => String::new(), 1 => "\n1 chat waiting on you".to_string(), n => format!("\n{n} chats waiting on you") };
     let tier = crate::ambient::tier(lifetime);
-    let next = match crate::milestones::next(lifetime) { Some(m) => format!("\nNext tier at {m} Matter"), None => String::new() };
+    let next = match crate::milestones::next(lifetime) { Some(m) => format!("\nNext tier at {m} Matter ({} to go)", m.saturating_sub(lifetime)), None => String::new() };
     format!("{} hole (tier {tier})\n5h limit: {}\nWeek limit: {}{fed}\n{hint}{earn}{work}{wait}{next}", tier_name(tier), pct(five), pct(week))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_tier_line_shows_gap() {
+        let m = crate::milestones::next(0).unwrap_or(1000);
+        let s = text_today(Some(0.5), None, None, 0, m - 10, 0, 0);
+        assert!(s.contains(&format!("Next tier at {m} Matter (10 to go)")));
+        assert!(!text_today(Some(0.5), None, None, 0, u64::MAX, 0, 0).contains("Next tier"));
+    }
 
     #[test]
     fn shows_both_percents_and_a_hint() {
@@ -146,8 +154,8 @@ mod tests {
 
     #[test]
     fn names_the_next_tier_threshold() {
-        assert!(text(None, None, None, 0, 0).ends_with("Next tier at 100 Matter"));
-        assert!(text(None, None, None, 0, 100).ends_with("Next tier at 1000 Matter"));
+        assert!(text(None, None, None, 0, 0).ends_with("Next tier at 100 Matter (100 to go)"));
+        assert!(text(None, None, None, 0, 100).ends_with("Next tier at 1000 Matter (900 to go)"));
         assert!(!text(None, None, None, 0, u64::MAX).contains("Next tier"));
     }
 
