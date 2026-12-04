@@ -477,3 +477,4 @@ S475 2026-12-04 444: added churn test (projects/chats change every frame, then e
 S476 2026-12-04 445: test extreme_project_colours_draw (black, white, transparent project colours) in tests_tokens.rs; 249 tests pass, 1600x900 shot clean; test-only.
 S477 2026-12-04 446: test wonder_lights_once_stage_none (already-complete board lights nothing; finishing lights one Wonder, one pulse, one note); 250 tests pass, 1600x900 shot clean; test-only.
 S478 2026-12-04 447: test file_with_extra_fields_loads_and_truncated_file_moves_aside in save.rs (unknown keys load and file stays; truncated file moved to .bad-n); 251 tests pass, 1600x900 shot clean; test-only.
+S479 2026-12-04 448: test selected_chat_of_removed_project_draws (project removed, then selected chat removed; dangling project indices); 252 tests pass, 1600x900 shot clean; test-only.

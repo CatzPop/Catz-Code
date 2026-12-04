@@ -109,3 +109,31 @@ fn wonder_lights_once_stage_none() {
     assert_eq!(gv.notes.iter().filter(|(_, s)| s.starts_with("Wonder lit: ")).count(), 1, "one comms note");
     assert!(gv.lifetime() >= life);
 }
+
+/// Selecting a chat whose project was just removed (and whose chat vanished) must draw without panic.
+#[test]
+fn selected_chat_of_removed_project_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut gv = GameView::new().without_save();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+    let mut snap = demo::world(5, 14);
+    snap.ready = true;
+    let sel = snap.chats.first().map(|c| c.id.clone()).unwrap_or_default();
+    let gone = snap.chats.first().and_then(|c| c.project).unwrap_or(0);
+    for f in 0..3 {
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f as f64 * 0.05), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, screen, Some(&sel)); });
+        out.textures_delta.clear();
+    }
+    // chats keep their (now dangling or shifted) project indices
+    if gone < snap.projects.len() { snap.projects.remove(gone); }
+    for step in 0..2 {
+        if step == 1 { snap.chats.retain(|c| c.id != sel); }
+        for f in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some((4 + step * 3 + f) as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, screen, Some(&sel)); });
+            out.textures_delta.clear();
+        }
+    }
+}
