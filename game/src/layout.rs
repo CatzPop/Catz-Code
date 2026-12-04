@@ -81,13 +81,16 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     let goal = Rect::from_min_size(tl + Vec2::new(0.0, 104.0), Vec2::new(200.0, 29.0));
     // Nor may a star with its name (70*sc to each side, 76*sc below) sit on the buttons.
     let clear = |ps: &[Pos2]| ps.iter().all(|p| !comms.expand2(Vec2::new(110.0 * sc, 70.0 * sc)).contains(*p)
+        && { let ny = p.y + (34.0 + 4.0 * 20.0) * sc * 0.42 + 22.0 * sc.max(0.8); !Rect::from_min_max(Pos2::new(p.x - 75.0, ny), Pos2::new(p.x + 75.0, ny + 29.0)).intersects(comms) }
         && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 118.0 * sc), Pos2::new(p.x + 70.0 * sc, p.y + 10.0 * sc)).intersects(goal)
         && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 66.0 * sc.max(0.8)), Pos2::new(p.x + 70.0 * sc, p.y + 76.0 * sc)).intersects(btn_area.expand2(Vec2::new(0.0, 4.0))));
     // Start at the top-left; turn the ring a little at a time until nothing lands under the comms box.
     let start0 = -150f32.to_radians();
     // Offsets 0, +5°, -5°, +10°, -10°, ...
-    let systems = (0..72).map(|k| place(start0 + (5.0 * ((k + 1) / 2) as f32).to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 }))
-        .find(|ps| clear(ps)).unwrap_or_else(|| place(start0));
+    let cands: Vec<Vec<Pos2>> = (0..72).map(|k| place(start0 + (5.0 * ((k + 1) / 2) as f32).to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 })).collect();
+    // Nothing fully clear (tiny/tall scenes): at least keep the captions off the comms box.
+    let cap_ok = |ps: &[Pos2]| ps.iter().all(|p| { let ny = p.y + (34.0 + 4.0 * 20.0) * sc * 0.42 + 22.0 * sc.max(0.8); !Rect::from_min_max(Pos2::new(p.x - 75.0, ny), Pos2::new(p.x + 75.0, ny + 29.0)).intersects(comms) });
+    let systems = cands.iter().find(|ps| clear(ps)).or_else(|| cands.iter().find(|ps| cap_ok(ps))).cloned().unwrap_or_else(|| place(start0));
     Layout { hole, rh, sc, systems, comms, roster, roster_rows: rows, roster_cols: cols, card_w, buttons }
 }
 
@@ -129,7 +132,7 @@ mod tests {
     /// System captions stay clear of the comms box, also at the smallest size.
     #[test]
     fn captions_clear_of_comms_box() {
-        for (w, h) in [(800.0, 500.0), (1000.0, 600.0), (1600.0, 900.0)] {
+        for (w, h) in [(800.0, 500.0), (1000.0, 600.0), (1600.0, 900.0), (600.0, 800.0)] {
             for n in 1..=9usize {
                 let l = layout(n, 6, Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
                 for c in &l.systems {

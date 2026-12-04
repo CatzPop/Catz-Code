@@ -491,7 +491,7 @@
 
 ## Round 51 (S506)
 - [x] 472. Try to clear the 600x800 Space shooter name from the COMMS box edge by widening the comms clearance in layout.rs (126*sc: no visible change, reverted; the name label is the wider thing, not the star point).
-- [ ] 473. At 600x800 measure the star-name label rect (name width at font size) against `comms` and add a test; fix by shifting the ring start angle or clamping the label x.
+- [x] 473. At 600x800 measure the star-name label rect (name width at font size) against `comms` and add a test; fix by shifting the ring start angle or clamping the label x.
 - [ ] 474. Shots at 1000x1000 (square) with --projects 8 --chats 20, note nits.
 - [ ] 475. Shots at 1920x1080 with --projects 1 --chats 1 (almost empty), note nits.
 - [ ] 476. Shots at 1366x768 with --projects 12 --chats 40, note nits.
