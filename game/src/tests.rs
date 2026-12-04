@@ -259,3 +259,15 @@ fn source_files_stay_small() {
         assert!(n <= 520, "{} has {} lines", p.display(), n);
     }
 }
+
+/// Roster order: needs-you first, then failed, then live busy, then ready, then the rest.
+#[test]
+fn roster_rank_orders_by_urgency() {
+    let mk = |level: Level, live: bool| ChatInfo { level, live, ..Default::default() };
+    let you = rank(&mk(Level::You, true));
+    let failed = rank(&mk(Level::Failed, true));
+    let busy = rank(&mk(Level::Busy, true));
+    let ready = rank(&mk(Level::Ready, true));
+    let idle = rank(&mk(Level::Busy, false));
+    assert!(you < failed && failed < busy && busy < ready && ready < idle);
+}
