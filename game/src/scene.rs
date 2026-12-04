@@ -199,6 +199,8 @@ impl GameView {
         text(p, Pos2::new(c.x + 1.0, ny + 1.0), Align2::CENTER_TOP, &name, bold(13.0), Color32::from_black_alpha(180));
         text(p, Pos2::new(c.x, ny), Align2::CENTER_TOP, &name, bold(13.0), Color32::WHITE);
         text(p, Pos2::new(c.x, ny + 16.0), Align2::CENTER_TOP, &lit_label, semibold(10.0), alpha(col, 0.95));
+        let cw = text_w(p, &name, bold(13.0)).max(text_w(p, &lit_label, semibold(10.0)));
+        self.captions.push(Rect::from_min_max(Pos2::new(c.x - cw / 2.0, ny), Pos2::new(c.x + cw / 2.0, ny + 29.0)));
     }
 }
 

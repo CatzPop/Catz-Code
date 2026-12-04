@@ -240,17 +240,44 @@ pub(crate) fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f3
 }
 
 /// The 5H / WEEK readouts beside the hole; drawn after the systems so lanes and ships never cover them.
-pub(crate) fn hole_labels(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>) {
+pub(crate) fn hole_labels(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>, avoid: &[Rect]) {
     let (c, rh) = (lay.hole, lay.rh);
     let u = five.unwrap_or(0.0);
     let pct =|v: Option<f32>| v.map_or("—".to_string(), |v| format!("{}%", (v * 100.0).round() as i32));
     let (t5, tw) = (format!("5H {}", pct(five)), format!("WEEK {}", pct(week)));
     let back = Color32::from_rgba_unmultiplied(6, 6, 14, 190);
     let (w5, ww) = (t5.chars().count() as f32 * 6.8 + 8.0, tw.chars().count() as f32 * 6.8 + 8.0);
-    p.rect_filled(Rect::from_center_size(c + Vec2::new(-rh * 4.9 - w5 / 2.0 + 3.0, 0.0), Vec2::new(w5, 16.0)), 4.0, back);
-    p.rect_filled(Rect::from_center_size(c + Vec2::new(rh * 4.9 + ww / 2.0 - 3.0, 0.0), Vec2::new(ww, 16.0)), 4.0, back);
-    text(p, c + Vec2::new(-rh * 4.9, 0.0), Align2::RIGHT_CENTER, &t5, FontId::monospace(11.0), if u >= 0.8 { BAD } else { WARM });
-    text(p, c + Vec2::new(rh * 4.9, 0.0), Align2::LEFT_CENTER, &tw, FontId::monospace(11.0), ASK);
+    let dy5 = dodge_y(Rect::from_center_size(c + Vec2::new(-rh * 4.9 - w5 / 2.0 + 3.0, 0.0), Vec2::new(w5, 16.0)), avoid);
+    let dyw = dodge_y(Rect::from_center_size(c + Vec2::new(rh * 4.9 + ww / 2.0 - 3.0, 0.0), Vec2::new(ww, 16.0)), avoid);
+    p.rect_filled(Rect::from_center_size(c + Vec2::new(-rh * 4.9 - w5 / 2.0 + 3.0, dy5), Vec2::new(w5, 16.0)), 4.0, back);
+    p.rect_filled(Rect::from_center_size(c + Vec2::new(rh * 4.9 + ww / 2.0 - 3.0, dyw), Vec2::new(ww, 16.0)), 4.0, back);
+    text(p, c + Vec2::new(-rh * 4.9, dy5), Align2::RIGHT_CENTER, &t5, FontId::monospace(11.0), if u >= 0.8 { BAD } else { WARM });
+    text(p, c + Vec2::new(rh * 4.9, dyw), Align2::LEFT_CENTER, &tw, FontId::monospace(11.0), ASK);
+}
+
+/// Vertical shift (0 when free) that moves `r` off every rect in `avoid`: tries up/down in 6 px steps, smallest move first.
+pub(crate) fn dodge_y(r: Rect, avoid: &[Rect]) -> f32 {
+    let hit = |dy: f32| avoid.iter().any(|a| r.translate(Vec2::new(0.0, dy)).intersects(a.expand(2.0)));
+    if !hit(0.0) { return 0.0; }
+    for k in 1..=12 {
+        let d = k as f32 * 6.0;
+        if !hit(-d) { return -d; }
+        if !hit(d) { return d; }
+    }
+    0.0
+}
+
+#[cfg(test)]
+mod dodge_tests {
+    use super::*;
+    #[test]
+    fn dodge_moves_off_caption() {
+        let r = Rect::from_center_size(Pos2::new(100.0, 100.0), Vec2::new(40.0, 16.0));
+        assert_eq!(dodge_y(r, &[]), 0.0);
+        let a = Rect::from_min_max(Pos2::new(90.0, 95.0), Pos2::new(130.0, 125.0));
+        let dy = dodge_y(r, &[a]);
+        assert!(dy != 0.0 && !r.translate(Vec2::new(0.0, dy)).intersects(a));
+    }
 }
 
 /// Cheap hash of (k, salt) -> 0..1.
