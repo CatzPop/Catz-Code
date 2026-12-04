@@ -269,6 +269,16 @@ impl GameView {
             // "N need you" in the attention colour, the context note dim after it.
             let ctx_note = pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct)));
             let mut at = Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0);
+            // Lift the note when a system caption sits where it would be drawn (never down onto the roster).
+            {
+                let full = format!("{}{}{}", pressure::needs_text(needs).unwrap_or_default(), if needs > 0 && ctx_note.is_some() { " · " } else { "" }, ctx_note.clone().unwrap_or_default());
+                if !full.is_empty() {
+                    let w = p.layout_no_wrap(full, semibold(11.0), DIM).size().x;
+                    let nr = Rect::from_min_size(Pos2::new(at.x, at.y - 14.0), Vec2::new(w, 14.0));
+                    let up = (0..=12).map(|k| -(k as f32) * 6.0).find(|&dy| !self.captions.iter().any(|a| nr.translate(Vec2::new(0.0, dy)).intersects(a.expand(2.0))));
+                    at.y += up.unwrap_or(0.0);
+                }
+            }
             if let Some(n) = pressure::needs_text(needs) {
                 let r = text(&p, at, Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
                 at.x = r.right();
