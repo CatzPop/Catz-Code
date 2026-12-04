@@ -179,4 +179,4 @@
 - [x] 178. Achievement "Big spender IX (10T spent)" (spent).
 - [x] 179. Achievement "20000 chats finished" (chats_done).
 - [x] 180. Achievement "4000 days played" (days_played).
-- [ ] 181. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 181. Shots at 800x500/1000x600/2200x1200, review overlaps.
