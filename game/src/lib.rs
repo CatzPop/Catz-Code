@@ -11,6 +11,7 @@ mod events;
 mod scene;
 pub mod ambient;
 pub mod nebula;
+pub mod mass;
 pub mod balance;
 pub mod combo;
 pub mod economy;
@@ -283,6 +284,7 @@ impl GameView {
         let target = (flare::flare(five) + if self.burn.on { 0.35 } else { 0.0 }).min(1.0);
         self.flare_now += (target - self.flare_now) * (dt * 2.5).min(1.0);
         hole(&p, &lay, five, week, t, self.flare_now);
+        mass::draw(&p, lay.hole, lay.rh, self.save.lifetime, t);
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);
         // The chat open in the side panel: a steady ring around its planet.

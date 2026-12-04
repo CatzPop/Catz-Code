@@ -30,6 +30,6 @@
 - [x] 29. Context-pressure line in the planet hover/tooltip and a small "N chats near full" HUD note.
 - [x] 30. Relay panel text shows the real fast-reply window in seconds (effect already real in events.rs), tested.
 - [x] 31. Nebula drift: slow coloured clouds in the backdrop that grow with lifetime Matter tier.
-- [ ] 32. Hole "mass" ring count grows with lifetime Matter tier (cosmetic prestige feel).
+- [x] 32. Hole "mass" ring count grows with lifetime Matter tier (cosmetic prestige feel).
 - [ ] 33. Achievements list (first wonder, 7-day streak, 10 steps in a day) in the stats panel, saved.
 - [ ] 34. Shots at 1000x600 and 800x500 with all new visuals; fix overlaps.
