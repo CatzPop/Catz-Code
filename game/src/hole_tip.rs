@@ -64,6 +64,31 @@ pub fn closest_wonder_line(c: Option<String>) -> String {
     match c { Some(c) => format!("\nClosest Wonder: {c}"), None => String::new() }
 }
 
+/// Extra tooltip line: how long the longest-waiting needs-you chat has waited ("Oldest wait: 12m"). `last_ts` are ms stamps (0 = unknown); empty when none known.
+pub fn oldest_wait_line(last_ts: impl Iterator<Item = f64>, now: f64) -> String {
+    let oldest = last_ts.filter(|&t| t > 0.0 && t.is_finite() && t <= now).fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.min(t))));
+    match oldest {
+        Some(t) => {
+            let s = ((now - t) / 1000.0) as u64;
+            if s < 60 { format!("\nOldest wait: {s}s") } else if s < 3600 { format!("\nOldest wait: {}m", s / 60) } else { format!("\nOldest wait: {}h {}m", s / 3600, s % 3600 / 60) }
+        }
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod oldest_wait_tests {
+    use super::*;
+    #[test]
+    fn oldest_wait_picks_the_earliest_and_skips_unknown() {
+        assert_eq!(oldest_wait_line(std::iter::empty(), 1e6), "");
+        assert_eq!(oldest_wait_line([0.0].into_iter(), 1e6), "");
+        assert_eq!(oldest_wait_line([990_000.0, 400_000.0, 0.0].into_iter(), 1_000_000.0), "\nOldest wait: 10m");
+        assert_eq!(oldest_wait_line([970_000.0].into_iter(), 1_000_000.0), "\nOldest wait: 30s");
+        assert_eq!(oldest_wait_line([0.5].into_iter(), 3_960_000.0), "\nOldest wait: 1h 5m");
+    }
+}
+
 #[cfg(test)]
 pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
     text_today(five, week, per_min, needs_you, lifetime, 0, 0)
