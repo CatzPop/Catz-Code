@@ -1,0 +1,53 @@
+//! Matter income rate: lifetime Matter sampled over a sliding window, shown as "+N/min" in the HUD.
+
+/// Window length in scene seconds.
+pub const WINDOW: f32 = 300.0;
+
+#[derive(Clone, Debug, Default)]
+pub struct Rate {
+    samples: Vec<(f32, u64)>,
+}
+
+impl Rate {
+    /// Record lifetime Matter `life` at scene time `t` (call every frame; stores about one sample a second).
+    pub fn sample(&mut self, t: f32, life: u64) {
+        if let Some(&(lt, _)) = self.samples.last() {
+            if t < lt { self.samples.clear(); } else if t - lt < 1.0 { return; }
+        }
+        self.samples.push((t, life));
+        let cut = t - WINDOW;
+        let keep = self.samples.iter().position(|s| s.0 >= cut).unwrap_or(0);
+        if keep > 1 { self.samples.drain(..keep - 1); }
+    }
+
+    /// Matter per minute over the window, None until 20 s of data exist.
+    pub fn per_min(&self) -> Option<u64> {
+        let (t0, m0) = *self.samples.first()?;
+        let (t1, m1) = *self.samples.last()?;
+        if t1 - t0 < 20.0 { return None; }
+        Some((m1.saturating_sub(m0) as f32 * 60.0 / (t1 - t0)).round() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_data_then_averages() {
+        let mut r = Rate::default();
+        assert_eq!(r.per_min(), None);
+        for i in 0..=60 { r.sample(i as f32, i as u64 * 2); }
+        assert_eq!(r.per_min(), Some(120));
+    }
+
+    #[test]
+    fn window_slides_and_time_reset_clears() {
+        let mut r = Rate::default();
+        for i in 0..=1000 { r.sample(i as f32, if i < 500 { 0 } else { (i - 500) as u64 }); }
+        assert!(r.samples.len() < 320);
+        assert_eq!(r.per_min(), Some(60));
+        r.sample(0.0, 5);
+        assert_eq!(r.per_min(), None);
+    }
+}

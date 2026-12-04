@@ -18,6 +18,7 @@ pub mod economy;
 pub mod flare;
 pub mod meteor;
 pub mod milestones;
+pub mod rate;
 pub mod perks;
 pub mod pressure;
 pub mod look;
@@ -218,6 +219,8 @@ pub struct GameView {
     flare_now: f32,
     /// Milestone toast: the mark crossed and the scene second it appeared.
     toast: Option<(u64, f32)>,
+    /// Lifetime Matter samples for the "+N/min" HUD note.
+    rate: rate::Rate,
     /// Achievements earned when last checked (None until the save is loaded) and the achievement toast.
     ach_n: Option<usize>,
     ach_toast: Option<(&'static str, f32)>,
@@ -233,7 +236,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -352,6 +355,8 @@ impl GameView {
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
         let sd = streak::shown(self.save.last_day, self.save.streak, streak::today());
         let wtxt = if sd > 0 { format!("{wtxt} · {sd}-day streak") } else { wtxt };
+        self.rate.sample(t, self.save.lifetime);
+        let wtxt = match self.rate.per_min() { Some(r) if r > 0 => format!("{wtxt} · +{r}/min"), _ => wtxt };
         let mut sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         let room = lay.comms.left() - 16.0 - (tl.x + 2.0);
         if sub.chars().count() as f32 * 6.8 > room {

@@ -50,3 +50,4 @@ S49 2026-12-04 panel keyboard hints: Esc closes stats card first, else upgrade p
 S50 2026-12-04 cleanup: no warnings, dead code or unwraps outside tests, all files < 500 lines (lib.rs 473 largest); added hidden/unready-scene-scores-nothing test and full stats rows test; 77 tests + check green, shot ok. Nothing left.
 S51 2026-12-04 stats tokens fed: Save.tokens_fed (raw token deltas, saved/loaded) + 'Tokens fed' row (Wonders row already existed); 77 tests + check green, shot ok (card closed in shot). Not verified: card live.
 S52 2026-12-04 shot review: shots at 800x500/1000x600 look fine, only a constellation label grazes the goal bar at 800x500 (left, cosmetic); 77 tests + check green. Not verified: 2200x1200 not viewed.
+S53 2026-12-04 Matter rate: rate.rs sliding 5-min window, '+N/min' in HUD subtitle, 2 tests, 79 tests + check green, shot ok. Not verified: rate text live (needs 20 s of data, not in shot). Added tasks 51-57.
