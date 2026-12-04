@@ -109,5 +109,5 @@
 - [x] 108. Hole tooltip: show how many Matter per hour the current rate would earn.
 - [x] 109. Comms: a "Wonder lit" line in the log when a constellation completes (if missing).
 - [x] 110. Stats card: best rate row shows when it was set (day count).
-- [ ] 111. Achievement "10 wonders" (wonders.len()).
+- [x] 111. Achievement "10 wonders" (wonders.len()).
 - [ ] 112. Shots at 800x500/1000x600/2200x1200, fix overlaps.
