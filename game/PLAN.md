@@ -281,7 +281,7 @@
 - [x] 280. Stats card: "Busiest system" row (most chats) with tooltip.
 - [x] 281. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 282. Star tooltip adds "N busy · N need you · N idle" (comms_tip::level_counts, tested).
-- [ ] 283. Hole tooltip: show "N busy · N need you · N idle" across all chats (reuse level_counts).
+- [x] 283. Hole tooltip: show "N busy · N need you · N idle" across all chats (reuse level_counts).
 - [ ] 284. Roster header note: busy count next to "need you".
 - [ ] 285. Stats card: "Chats running now" row with tooltip.
 - [ ] 286. Planet tooltip: show context percent as a short bar of blocks.

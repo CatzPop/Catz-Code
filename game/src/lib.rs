@@ -246,7 +246,7 @@ impl GameView {
         self.effects(&p, &lay, t);
         paint::hole_labels(&p, &lay, five, week, &self.captions);
         let peak_tip = hole_tip::peak_line(self.rate.peak_today(streak::today()), self.rate.per_min());
-        ui.interact(Rect::from_center_size(lay.hole, Vec2::splat(lay.rh * 2.4)), ui.scope_id().with("game_hole_hover"), egui::Sense::hover()).on_hover_text(hole_tip::text_today(five, week, self.rate.per_min(), chats.iter().filter(|c| c.s.level == Level::You).count(), self.save.lifetime, snap.tokens_today, chats.iter().filter(|c| c.s.level == Level::Busy).count()) + &hole_tip::done_line(achievements::chats_today(&self.save, streak::today())) + &hole_tip::wonders_line(systems.iter().filter(|s| self.save.wonders.contains(&s.path)).count(), systems.len()) + &peak_tip + &hole_tip::idle_line(self.rate.idle(t)));
+        ui.interact(Rect::from_center_size(lay.hole, Vec2::splat(lay.rh * 2.4)), ui.scope_id().with("game_hole_hover"), egui::Sense::hover()).on_hover_text(hole_tip::text_today(five, week, self.rate.per_min(), chats.iter().filter(|c| c.s.level == Level::You).count(), self.save.lifetime, snap.tokens_today, chats.iter().filter(|c| c.s.level == Level::Busy).count()) + &hole_tip::levels_line(chats.iter().map(|c| c.s.level)) + &hole_tip::done_line(achievements::chats_today(&self.save, streak::today())) + &hole_tip::wonders_line(systems.iter().filter(|s| self.save.wonders.contains(&s.path)).count(), systems.len()) + &peak_tip + &hole_tip::idle_line(self.rate.idle(t)));
         // The chat open in the side panel: a steady ring around its planet.
         if let Some(&c) = selected.and_then(|id| self.planet_at.get(id)) {
             let r = 6.5 * lay.sc.max(0.7) + 6.0 + 1.5 * (t * 2.0).sin();

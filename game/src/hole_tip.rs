@@ -36,6 +36,12 @@ pub fn done_line(n: u32) -> String {
     match n { 0 => String::new(), 1 => "\n1 chat finished today".to_string(), n => format!("\n{n} chats finished today") }
 }
 
+/// Extra tooltip line: "N busy · N need you · N idle" over all chats; empty with no chats.
+pub fn levels_line(levels: impl Iterator<Item = crate::world::Level>) -> String {
+    let s = crate::comms_tip::level_counts(levels);
+    if s.is_empty() { s } else { format!("\n{s}") }
+}
+
 /// Extra tooltip line: systems with a lit Wonder out of all systems; empty at 0 Wonders.
 pub fn wonders_line(lit: usize, systems: usize) -> String {
     if lit == 0 { return String::new(); }
@@ -96,6 +102,13 @@ mod tests {
         assert_eq!(wonders_line(2, 5), "\nWonders lit: 2 of 5 systems");
         assert_eq!(wonders_line(1, 1), "\nWonders lit: 1 of 1 system");
         assert_eq!(wonders_line(3, 2), "\nWonders lit: 3 of 3 systems");
+    }
+
+    #[test]
+    fn levels_line_counts_all_chats() {
+        use crate::world::Level::*;
+        assert_eq!(levels_line([Busy, You, Done].into_iter()), "\n1 busy · 1 needs you · 1 idle");
+        assert_eq!(levels_line(std::iter::empty()), "");
     }
 
     #[test]
