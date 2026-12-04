@@ -48,6 +48,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Combo of 20", s.best_combo >= 20),
         ("300 days played", s.days_played >= 300),
         ("Combo of 30", s.best_combo >= 30),
+        ("5000 chats finished", s.chats_done >= 5000),
     ]
 }
 
@@ -381,6 +382,13 @@ mod tests {
         let has = |n: u32| list(&save::Save { days_played: n, ..Default::default() }).iter().any(|a| a.0 == "200 days played" && a.1);
         assert!(!has(199));
         assert!(has(200));
+    }
+
+    #[test]
+    fn chats_5000() {
+        let has = |n: u64| list(&save::Save { chats_done: n, ..Default::default() }).iter().any(|a| a.0 == "5000 chats finished" && a.1);
+        assert!(!has(4999));
+        assert!(has(5000));
     }
 
     #[test]

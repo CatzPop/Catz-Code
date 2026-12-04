@@ -136,5 +136,5 @@
 - [x] 135. Float "+N" text avoids captions at small sizes (use dodge_y with captions).
 - [x] 136. Achievement "300 days played" (days_played).
 - [x] 137. Achievement "Combo of 30" (best_combo).
-- [ ] 138. Achievement "5000 chats finished".
+- [x] 138. Achievement "5000 chats finished".
 - [ ] 139. Shots at 800x500/1000x600/2200x1200, review overlaps.

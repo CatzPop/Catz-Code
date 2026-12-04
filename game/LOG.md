@@ -144,3 +144,4 @@ S142 2026-12-04 134 pills dodge step nodes (scene.rs pushes node rect to caption
 S143 2026-12-04 135 float "+N" also dodges captions vertically (dodge_y after the sideways slide in scene.rs); check, 137 tests, 1600x900 shot ok; 800x500 not re-shot.
 S144 2026-12-04 136 300 days played achievement + test; check, 138 tests, 1600x900 shot ok.
 S145 2026-12-04 137 Combo of 30 achievement + test; check, 139 tests, 1600x900 shot ok.
+S146 2026-12-04 138 5000 chats finished achievement + test; check, 140 tests, 1600x900 shot ok.
