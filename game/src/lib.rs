@@ -311,7 +311,7 @@ impl GameView {
         for (r, i) in &cards {
             let ch = &chats[*i];
             let proj = ch.sys.map(|k| systems[k].name.as_str());
-            ui.interact(*r, ui.scope_id().with(("game_card_hover", *i)), egui::Sense::hover()).on_hover_text(comms_tip::card_tip(&ch.s.name, proj, ch.s.level, ch.s.live, if ch.s.started_at > 0.0 { look::now_ms() - ch.s.started_at } else { 0.0 }) + &comms_tip::share_line(ch.s.tokens_today, snap.tokens_today));
+            ui.interact(*r, ui.scope_id().with(("game_card_hover", *i)), egui::Sense::hover()).on_hover_text(comms_tip::card_tip(&ch.s.name, proj, ch.s.level, ch.s.live, if ch.s.started_at > 0.0 { look::now_ms() - ch.s.started_at } else { 0.0 }) + &(if ch.s.level == Level::Ready && ch.s.last_ts > 0.0 { let w = comms_tip::idle(look::now_ms() - ch.s.last_ts); if w.is_empty() { w } else { format!("\n{w}") } } else { String::new() }) + &comms_tip::share_line(ch.s.tokens_today, snap.tokens_today));
         }
         // Hovering a comms row or roster card rings that chat's planet.
         if self.panel.is_none() { if let Some(q) = ui.ctx().pointer_hover_pos() { hover_ring(&p, q, &comms_rows, &cards, &chats, &self.planet_at, lay.sc, t); } }

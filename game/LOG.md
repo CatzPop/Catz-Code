@@ -564,3 +564,4 @@ S562 2026-12-04 525: already implemented (layout::roster_order, test roster_need
 S563 2026-12-04 526: hover tooltip on a busy chat adds 'working 4m 12s' from started_at (comms_tip::working, tested); check ok, 272 tests pass, shot fine; hover itself not verified (no check covers it).
 S564 2026-12-04 527: shot (8 projects, 25 chats) shows HUD '5 need you, oldest 32m' and roster longest-wait first, no overlap; no code change, no test run needed; shot saved at 1600x900 despite --size 1280x720 (not investigated).
 S565 2026-12-04 528: --size is logical points, PNG scales by DPI (not a bug), noted in demo.rs header; added tasks 529-533; shot at 1600x900 clean.
+S566 2026-12-04 529: ready chat tooltips (roster card + planet hover) add 'idle 4m 12s' from last_ts (comms_tip::idle, tested); check ok, 273 tests pass, shot fine; hover itself not verified.

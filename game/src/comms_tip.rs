@@ -48,6 +48,12 @@ pub(crate) fn working(ms: f64) -> String {
     waited(ms).replacen("waiting", "working", 1)
 }
 
+/// "idle 4m 12s" for a ready chat that finished `ms` ms ago; empty when unknown (ms <= 0).
+pub(crate) fn idle(ms: f64) -> String {
+    if !(ms > 0.0) || !ms.is_finite() { return String::new(); }
+    waited(ms).replacen("waiting", "idle", 1)
+}
+
 /// Roster card line for a needs-you chat: "HOLDING ORBIT · waiting 4m"; just the status when `last_ts` is unknown (<= 0).
 pub(crate) fn orbit_line(last_ts: f64, now: f64) -> String {
     if !(last_ts > 0.0) || !now.is_finite() { return "HOLDING ORBIT · needs you".to_string(); }
@@ -177,6 +183,13 @@ mod tests {
         assert_eq!(waited(252_000.0), "waiting 4m 12s");
         assert_eq!(waited(3_900_000.0), "waiting 1h 05m");
         assert_eq!(waited(-1.0), "waiting 0s");
+    }
+
+    #[test]
+    fn idle_formats_and_skips_unknown() {
+        assert_eq!(idle(252_000.0), "idle 4m 12s");
+        assert_eq!(idle(0.0), "");
+        assert_eq!(idle(f64::INFINITY), "");
     }
 
     #[test]

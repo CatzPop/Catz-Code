@@ -23,6 +23,7 @@ impl GameView {
                     if !when.is_empty() { v.push((when.join(" · "), FontId::monospace(10.5), SUB)); }
                     if s.level == Level::You && s.last_ts > 0.0 { v.push((format!("needs you · {}", comms_tip::waited(look::now_ms() - s.last_ts)), FontId::monospace(10.5), ASK)); }
                     if s.level == Level::Busy && s.started_at > 0.0 { let w = comms_tip::working(look::now_ms() - s.started_at); if !w.is_empty() { v.push((w, FontId::monospace(10.5), SUB)); } }
+                    if s.level == Level::Ready && s.last_ts > 0.0 { let w = comms_tip::idle(look::now_ms() - s.last_ts); if !w.is_empty() { v.push((w, FontId::monospace(10.5), SUB)); } }
                     v.push(("click: open the chat".into(), FontId::proportional(10.0), DIMV));
                     v
                 }
