@@ -267,19 +267,6 @@ pub(crate) fn dodge_y(r: Rect, avoid: &[Rect]) -> f32 {
     0.0
 }
 
-#[cfg(test)]
-mod dodge_tests {
-    use super::*;
-    #[test]
-    fn dodge_moves_off_caption() {
-        let r = Rect::from_center_size(Pos2::new(100.0, 100.0), Vec2::new(40.0, 16.0));
-        assert_eq!(dodge_y(r, &[]), 0.0);
-        let a = Rect::from_min_max(Pos2::new(90.0, 95.0), Pos2::new(130.0, 125.0));
-        let dy = dodge_y(r, &[a]);
-        assert!(dy != 0.0 && !r.translate(Vec2::new(0.0, dy)).intersects(a));
-    }
-}
-
 /// Cheap hash of (k, salt) -> 0..1.
 pub(crate) fn hu(k: u32, salt: u32) -> f32 {
     let mut x = k.wrapping_mul(0x9E37_79B1) ^ salt.wrapping_mul(0x85EB_CA6B);
@@ -449,50 +436,4 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
 pub(crate) fn text_w(p: &Painter, s: &str, font: FontId) -> f32 { p.layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hashes_stay_in_unit_range_and_are_stable() {
-        for s in ["", "a", "session-1", "ü"] { let h = hash01(s); assert!((0.0..1.0).contains(&h), "{s}: {h}"); assert_eq!(h, hash01(s)); }
-        for k in 0..500 { for salt in 0..5 { let v = hu(k, salt); assert!((0.0..=1.0).contains(&v)); } }
-    }
-
-    #[test]
-    fn bezier_hits_its_ends() {
-        let (s, c, e) = (Pos2::new(0.0, 0.0), Pos2::new(50.0, 80.0), Pos2::new(100.0, 10.0));
-        assert!(bez(s, c, e, 0.0).distance(s) < 1e-4);
-        assert!(bez(s, c, e, 1.0).distance(e) < 1e-4);
-    }
-
-    #[test]
-    fn tool_colours() {
-        assert_eq!(tool_col(None), BUSY);
-        assert_eq!(tool_col(Some("Thinking")), BUSY);
-        assert_eq!(tool_col(Some("Running Edit: a.rs")), WARM);
-        assert_eq!(tool_col(Some("Running Bash")), PURPLE);
-        assert_eq!(tool_col(Some("Running Task: x")), ASK);
-    }
-
-    #[test]
-    fn fit_and_dashes_survive_odd_input() {
-        let ctx = egui::Context::default();
-        look::fonts(&ctx);
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
-        let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
-        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
-        let mut out = ctx.run_ui(raw, |ui| {
-            let p = ui.painter().clone();
-            assert_eq!(fit(&p, "short", FontId::monospace(11.0), 500.0), "short");
-            let cut = fit(&p, "a very long chat name that cannot fit in here", FontId::monospace(11.0), 60.0);
-            assert!(cut.ends_with('…') && text_w(&p, &cut, FontId::monospace(11.0)) <= 60.5, "{cut}");
-            assert_eq!(fit(&p, "", FontId::monospace(11.0), 0.0), "");
-            let st = Stroke::new(1.0, Color32::WHITE);
-            flow_dashes(&p, &[], st, 3.0, 9.0, 5.0);
-            flow_dashes(&p, &[Pos2::ZERO], st, 3.0, 9.0, 5.0);
-            flow_dashes(&p, &[Pos2::ZERO, Pos2::ZERO], st, 3.0, 9.0, -5.0);
-            flow_dashes(&p, &[Pos2::ZERO, Pos2::new(100.0, 0.0)], st, 3.0, 9.0, 1e6);
-        });
-        out.textures_delta.clear();
-    }
-}
+mod tests;
