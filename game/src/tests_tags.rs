@@ -50,3 +50,28 @@ fn step_rings_clear_of_hud_buttons() {
         }
     }
 }
+
+/// A next-step tag never sits on the supply lane of its own system (the nearest star), at 1600x900.
+#[test]
+fn step_tags_clear_of_own_lane() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let (w, h) = (1600.0, 900.0);
+    let mut seen = 0;
+    for projects in 1..=6 {
+        let snap = demo::world(projects, 8);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+        let mut gv = GameView::new().without_save();
+        for f in 0..3 {
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+            let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, None); });
+            out.textures_delta.clear();
+        }
+        for (t, lane) in gv.tags_shown.iter().zip(&gv.tag_lanes) {
+            seen += 1;
+            for pt in lane { assert!(!t.contains(*pt), "projects={projects}: tag {t:?} sits on its lane at {pt:?}"); }
+        }
+    }
+    assert!(seen > 0, "no tag was ever drawn, the test checks nothing");
+}

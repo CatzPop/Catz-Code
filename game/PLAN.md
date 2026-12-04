@@ -406,5 +406,5 @@
 - [x] 404. Small sizes: step ring marker must keep 8px from the BURN BRIGHT and STATS buttons (hide ring+tag together if not).
 - [x] 405. Test: step ring markers clear of all HUD buttons at 900x600 and 700x500.
 - [x] 406. Step tag: avoid sitting on its own planet's lane line (try the other side of the ring).
-- [ ] 407. Test: step tag rects never cross the lane polyline at 1600x900.
+- [x] 407. Test: step tag rects never cross the lane polyline at 1600x900.
 - [ ] 408. Shots at three sizes, review.

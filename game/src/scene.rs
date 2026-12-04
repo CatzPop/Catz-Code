@@ -245,16 +245,22 @@ impl GameView {
             let bad = |r: Rect| self.captions.iter().chain(std::iter::once(&cap)).any(|c| c.intersects(r.expand(2.0)));
             let on_dot = |r: Rect| dots.iter().any(|d| (d.x - q.x).abs() + (d.y - q.y).abs() > 1.0 && r.expand(3.0).contains(*d));
             let below = above.translate(Vec2::new(0.0, 36.0));
-            let dy = if !bad(above) && !on_dot(above) { 0.0 }
+            // Also off this system's supply lane (the flipped spot can land on it).
+            let lane: Vec<Pos2> = { let (ctrl, e, _) = paint::lane_geom(lay, c); (0..=32).map(|i| paint::bez(c, ctrl, e, i as f32 / 32.0)).collect() };
+            let on_lane = |r: Rect| lane.iter().any(|&a| r.contains(a));
+            let dy = if !bad(above) && !on_dot(above) && !on_lane(above) { 0.0 }
+                else if !bad(below) && !on_dot(below) && !on_lane(below) { 36.0 }
+                else if !bad(above) && !on_dot(above) { 0.0 }
                 else if !bad(below) && !on_dot(below) { 36.0 }
                 else if bad(above) { 36.0 } else { 0.0 };
             let tr = above.translate(Vec2::new(0.0, dy));
             // No free spot that clears the constellation: leave the tag out rather than cover a star.
-            if !on_dot(tr) {
+            if !on_dot(tr) && !on_lane(tr) {
             p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
             text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
             self.captions.push(tr);
             self.tags_shown.push(tr);
+            self.tag_lanes.push(lane.clone());
             self.tag_dots.extend(dots.iter().filter(|d| (d.x - q.x).abs() + (d.y - q.y).abs() > 1.0).copied());
             }
         }
