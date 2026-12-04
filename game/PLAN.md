@@ -24,5 +24,5 @@
 - [x] 23. Daily streak: consecutive days with Matter earned, shown in HUD, saved.
 - [x] 24. Global upgrade "Telescope": reveals dim far constellations on stars (cosmetic + small step bonus).
 - [x] 25. Hover tooltip on a star: system name, upgrade levels (Matter/hour estimate dropped: no honest source).
-- [ ] 26. Ambient shooting stars / nebula drift that scales with lifetime Matter tier.
+- [x] 26. Ambient shooting stars that scale with lifetime Matter tier (nebula drift not done).
 - [ ] 27. Re-run balance sim with Relay/Telescope and retune.

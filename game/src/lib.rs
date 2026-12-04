@@ -9,6 +9,7 @@
 pub mod demo;
 mod events;
 mod scene;
+pub mod ambient;
 pub mod balance;
 pub mod combo;
 pub mod economy;
@@ -268,7 +269,7 @@ impl GameView {
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear();
         let p = ui.painter_at(rect);
 
-        backdrop(&p, rect, &lay);
+        backdrop(&p, rect, &lay); ambient::draw(&p, rect, self.save.lifetime, t);
         let five = snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0));
         let week = snap.week_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0));
         // Warp lanes first (under everything), then the hole, then the systems.
