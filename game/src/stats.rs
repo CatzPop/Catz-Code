@@ -12,6 +12,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Wonders", s.wonders.len().to_string()),
         ("Best day streak", format!("{} days", s.best_streak)),
         ("Days played", s.days_played.to_string()),
+        ("Best Matter rate", format!("{}/min", s.best_rate)),
     ]
 }
 
@@ -54,7 +55,8 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 8);
+        assert_eq!(r.len(), 9);
+        assert_eq!(r[8].1, "0/min");
         assert_eq!(r[1].1, "99");
         assert_eq!(r[2].1, "3");
         assert_eq!(r[4].1, "2 in a row");

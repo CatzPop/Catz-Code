@@ -52,3 +52,4 @@ S51 2026-12-04 stats tokens fed: Save.tokens_fed (raw token deltas, saved/loaded
 S52 2026-12-04 shot review: shots at 800x500/1000x600 look fine, only a constellation label grazes the goal bar at 800x500 (left, cosmetic); 77 tests + check green. Not verified: 2200x1200 not viewed.
 S53 2026-12-04 Matter rate: rate.rs sliding 5-min window, '+N/min' in HUD subtitle, 2 tests, 79 tests + check green, shot ok. Not verified: rate text live (needs 20 s of data, not in shot). Added tasks 51-57.
 S54 2026-12-04 goal-bar overlap: layout() ring rotation now also avoids constellations covering the goal bar (800x500 shot clean, 1600x900 ok); 79 tests + check green. Not verified: other sizes/counts beyond these two shots.
+S55 2026-12-04 best Matter rate: Save.best_rate (saved), 'Best Matter rate' row in stats card, updated from HUD rate; 79 tests + check green, shot ok. Not verified: card live (closed in shot).

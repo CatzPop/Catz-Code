@@ -30,6 +30,8 @@ pub struct Save {
     pub best_steps_day: u32,
     /// Raw tokens seen fed to the hole while the game was on screen.
     pub tokens_fed: u64,
+    /// Best Matter per minute seen in the HUD rate.
+    pub best_rate: u64,
 }
 
 impl Save {
@@ -37,7 +39,7 @@ impl Save {
     pub fn set_level(&mut self, path: &str, key: &str, lv: u32) { self.upgrades.entry(path.to_string()).or_default().insert(key.to_string(), lv); }
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\ndays_played {}\ntokens_fed {}\n", self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.days_played, self.tokens_fed);
+        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\ndays_played {}\ntokens_fed {}\nbest_rate {}\n", self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.days_played, self.tokens_fed, self.best_rate);
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
@@ -65,6 +67,7 @@ impl Save {
                 "best_streak" => out.best_streak = rest.trim().parse().ok()?,
                 "days_played" => out.days_played = rest.trim().parse().ok()?,
                 "tokens_fed" => out.tokens_fed = rest.trim().parse().ok()?,
+                "best_rate" => out.best_rate = rest.trim().parse().ok()?,
                 "steps_day" => out.steps_day = rest.trim().parse().ok()?,
                 "steps_day_n" => out.steps_day_n = rest.trim().parse().ok()?,
                 "best_steps_day" => out.best_steps_day = rest.trim().parse().ok()?,
@@ -126,7 +129,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, days_played: 4, tokens_fed: 777, ..Default::default() };
+        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, days_played: 4, tokens_fed: 777, best_rate: 55, ..Default::default() };
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);
         s.wonders.insert("D:/Projects/My App".to_string());
