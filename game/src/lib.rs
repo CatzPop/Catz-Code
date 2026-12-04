@@ -7,6 +7,7 @@
 // Moving: disk particles, orbiting planets, flowing lane dashes, star rays. Events come from diffing snapshots (see `GameView::events`):
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 pub mod demo;
+mod events;
 pub mod balance;
 pub mod combo;
 pub mod economy;
@@ -242,76 +243,6 @@ impl GameView {
         }
     }
 
-
-    /// Diffs this snapshot against the last one and queues effects. The first snapshot (and the first after the scene was hidden) only records.
-    fn events(&mut self, snap: &World, systems: &[System], chats: &[Chat], t: f32) {
-        let mut now = Seen { level: HashMap::new(), tokens: HashMap::new(), done: HashMap::new() };
-        for s in &snap.chats {
-            now.level.insert(s.id.clone(), (s.level, s.live));
-            if let Some(n) = s.tokens_today { now.tokens.insert(s.id.clone(), n); }
-        }
-        for p in &snap.projects { if let Some(b) = &p.board { now.done.insert(p.path.clone(), b.steps.iter().filter(|s| s.status == Status::Done).map(|s| s.id).collect()); } }
-        let stale = t - self.last_t > 1.0;
-        if stale { self.fx.clear(); self.born.clear(); }
-        let mut earned = economy::Events::default();
-        let mut wonder_reward = 0u64;
-        let mut extra = 0u64;
-        if let (Some(old), false, true) = (&self.seen, stale, snap.ready) {
-            for ch in chats {
-                let s = ch.s;
-                let sid = &s.id;
-                let path = ch.sys.map(|i| systems[i].path.clone()).unwrap_or_default();
-                match old.level.get(sid) {
-                    None => { self.born.insert(sid.clone(), t); }
-                    Some(&(was, _)) => {
-                        if was != Level::You && s.level == Level::You { self.waiting.insert(sid.clone(), t); }
-                        if was == Level::You && s.level != Level::You { if let Some(t0) = self.waiting.remove(sid) { self.combo.answered_wide(t - t0, t, upgrades::find("relay").map_or(0, |u| u.effect_pct(self.save.level(&path, "relay")))); } }
-                        if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
-                        if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
-                        if was == Level::Busy && s.level == Level::Ready {
-                            earned.chats_done += 1;
-                            extra += balance::system_extra(economy::CHAT_DONE, "shipyard", self.save.level(&path, "shipyard"), &mut self.perk_rem[2]);
-                        }
-                    }
-                }
-                if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
-                    if is > was {
-                        earned.tokens = earned.tokens.saturating_add(is - was).saturating_add(balance::system_extra(is - was, "beacon", self.save.level(&path, "beacon"), &mut self.perk_rem[0]));
-                        let n = (1 + (is - was) / 20_000).min(4) as usize;
-                        for k in 0..n { self.fx.push(Fx { t0: t + k as f32 * 0.18, kind: FxKind::Packet { path: path.clone(), col: tool_col(s.last_activity.as_deref()) } }); }
-                    }
-                }
-            }
-            for (path, ids) in &now.done {
-                let Some(was) = old.done.get(path) else { continue };
-                let Some(b) = snap.projects.iter().find(|p| &p.path == path).and_then(|p| p.board.as_ref()) else { continue };
-                for st in b.steps.iter().filter(|st| ids.contains(&st.id) && !was.contains(&st.id)) {
-                    self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
-                    earned.steps_done += 1;
-                    extra += balance::system_extra(economy::STEP_DONE, "observatory", self.save.level(path, "observatory"), &mut self.perk_rem[1]);
-                }
-                if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
-                    wonder_reward += wonders::REWARD;
-                    self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: String::new(), col: Color32::from_rgb(0xff, 0xd7, 0x7a) } });
-                }
-            }
-        }
-        self.waiting.retain(|id, _| now.level.get(id).is_some_and(|&(l, _)| l == Level::You));
-        let gain = economy::income(earned, &mut self.carry).saturating_add(extra);
-        let gain = balance::decompressor_gain(gain, self.save.level(panel::GLOBAL_KEY, "decompressor"), &mut self.deco_rem);
-        let gain = self.combo.apply(gain, t);
-        let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);
-        let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));
-        if gain > 0 {
-            let before = self.save.lifetime;
-            self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
-            if self.loaded { if let Some(m) = milestones::crossed(before, self.save.lifetime) { self.toast = Some((m, t)); } }
-        }
-        if self.pop > 0 && t - self.pop_t >= 0.8 { self.fx.push(Fx { t0: t, kind: FxKind::Gain { n: self.pop } }); self.pop = 0; self.pop_t = t; }
-        if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
-        self.seen = if snap.ready { Some(now) } else { None };
-        self.last_t = t;
-    }
 
     /// Draws the scene into `rect`; `selected` = the chat open in the side panel (ringed). Returns what was clicked.
     pub fn draw(&mut self, ui: &mut egui::Ui, snap: &World, rect: Rect, selected: Option<&str>) -> Option<GameAction> {
