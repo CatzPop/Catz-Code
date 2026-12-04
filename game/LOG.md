@@ -565,3 +565,4 @@ S563 2026-12-04 526: hover tooltip on a busy chat adds 'working 4m 12s' from sta
 S564 2026-12-04 527: shot (8 projects, 25 chats) shows HUD '5 need you, oldest 32m' and roster longest-wait first, no overlap; no code change, no test run needed; shot saved at 1600x900 despite --size 1280x720 (not investigated).
 S565 2026-12-04 528: --size is logical points, PNG scales by DPI (not a bug), noted in demo.rs header; added tasks 529-533; shot at 1600x900 clean.
 S566 2026-12-04 529: ready chat tooltips (roster card + planet hover) add 'idle 4m 12s' from last_ts (comms_tip::idle, tested); check ok, 273 tests pass, shot fine; hover itself not verified.
+S567 2026-12-04 530: HUD note shows 'all quiet' when chats exist and none busy/need you (pressure::quiet_note, tested); check ok, 273 tests pass, shot fine; quiet state itself not seen in a shot.

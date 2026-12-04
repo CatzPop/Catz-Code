@@ -56,6 +56,11 @@ pub fn dim_note(busy: usize, context: Option<String>) -> Option<String> {
     match (busy_text(busy), context) { (Some(a), Some(b)) => Some(format!("{a} · {b}")), (a, b) => a.or(b) }
 }
 
+/// "all quiet" when chats exist but none is busy and none needs you; None otherwise.
+pub fn quiet_note(needs_you: usize, busy: usize, total: usize) -> Option<String> {
+    if total > 0 && needs_you == 0 && busy == 0 { Some("all quiet".to_string()) } else { None }
+}
+
 /// Roster badge label: only when more than one chat waits; capped at "9+".
 pub fn badge_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 | 1 => None, n if n > 9 => Some("9+".to_string()), n => Some(n.to_string()) }
@@ -120,6 +125,10 @@ mod tests {
 
     #[test]
     fn busy_note_joins() {
+        assert_eq!(quiet_note(0, 0, 3).as_deref(), Some("all quiet"));
+        assert_eq!(quiet_note(0, 0, 0), None);
+        assert_eq!(quiet_note(1, 0, 3), None);
+        assert_eq!(quiet_note(0, 2, 3), None);
         assert_eq!(dim_note(0, None), None);
         assert_eq!(dim_note(2, None).as_deref(), Some("2 busy"));
         assert_eq!(dim_note(0, Some("x".into())).as_deref(), Some("x"));
