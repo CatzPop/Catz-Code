@@ -371,4 +371,4 @@
 - [x] 369. Test: 500-char project and chat names draw and truncate without panic.
 - [x] 370. Test: save with huge Matter (u64 near max) draws and formats without overflow.
 - [x] 371. Test: chat with session id empty string draws and clicks map to GameAction::Chat("").
-- [ ] 372. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 372. Shots at 800x500/1000x600/2200x1200, review overlaps.
