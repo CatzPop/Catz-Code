@@ -66,7 +66,8 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     let hole = Pos2::new(rect.left() + w * 0.45, scene.center().y);
     let (rx, ry) = ((w * 0.36).min(w * 0.45 - 140.0 * sc), scene.height() * 0.38);
     // A system needs ~130*sc above the star (constellation) and ~75*sc below (name), ~120*sc to each side.
-    let (top, left, right) = (scene.top() + 118.0 * sc, rect.left() + 120.0 * sc, rect.right() - 120.0 * sc);
+    let (top, left) = (scene.top() + 118.0 * sc, rect.left() + 120.0 * sc);
+    let right = (rect.right() - 120.0 * sc).max(left);
     let bottom = (scene.bottom() - 76.0 * sc).max(top);
     let place = |start: f32| -> Vec<Pos2> {
         (0..n).map(|i| {

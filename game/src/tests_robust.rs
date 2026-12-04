@@ -416,3 +416,46 @@ fn huge_mixed_board_draws_and_panel_opens() {
         }
     }
 }
+
+/// A zero-size or negative-size rect handed to `draw` must not panic the host.
+#[test]
+fn zero_and_negative_rect_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(5, 14);
+    snap.ready = true;
+    let mut gv = GameView::new().without_save();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+    let rects = [
+        Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+        Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(0.0, 300.0)),
+        Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(300.0, 0.0)),
+        Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(50.0, 40.0)),
+    ];
+    for (n, rect) in rects.iter().enumerate() {
+        for f in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some((n * 3 + f) as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, *rect, None); });
+            out.textures_delta.clear();
+        }
+    }
+}
+
+/// Pixels-per-point of 0.5 and 3.0 at 1000x600 draw without panicking.
+#[test]
+fn odd_pixels_per_point_draws() {
+    let mut snap = demo::world(5, 14);
+    snap.ready = true;
+    for ppp in [0.5f32, 3.0] {
+        let ctx = egui::Context::default();
+        look::fonts(&ctx);
+        let mut gv = GameView::new().without_save();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+        for f in 0..4 {
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 * 0.05), ..Default::default() };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, rect, None); });
+            out.textures_delta.clear();
+        }
+    }
+}
