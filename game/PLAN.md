@@ -156,3 +156,9 @@
 - [x] 155. Achievement "100000 steps done" (steps_done).
 - [x] 156. Achievement "2000 days played" (days_played).
 - [x] 157. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 158. Fix: system caption gap below escort ships at small sizes (14 -> 18 px).
+- [ ] 159. Achievement "20T Matter"? No: replace with "Planet census": 100 chats seen at once (max_chats).
+- [ ] 160. Stats panel: show best combo and days played rows if missing.
+- [ ] 161. Toast when a Wonder is completed shows the project name.
+- [ ] 162. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [ ] 163. Achievement "Big spender VII (100B spent)" (spent).

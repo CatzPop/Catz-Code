@@ -166,3 +166,4 @@ S164 2026-12-04 154 Combo of 50 achievement + test row; check, 111 tests, 1600x9
 S165 2026-12-04 155 100000 steps done achievement + test row; check, 111 tests, 1600x900 shot ok.
 S166 2026-12-04 156 2000 days played achievement + test row; check, 111 tests, 1600x900 shot ok.
 S167 2026-12-04 157 Shots at 800x500/1000x600/2200x1200 reviewed: no broken layout; minor: "Space shooter" label touches its ships at 800x500/1000x600 (not fixed). No code change; PLAN has no open tasks left, next session adds new ones.
+S168 2026-12-04 158 Caption gap under escort ships 14->18 px so project names stop touching ships at small sizes; new tasks 159-163 added.
