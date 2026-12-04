@@ -336,4 +336,9 @@
 - [x] 334. Shots at 800x500/1000x600/2200x1200, review overlaps (none found).
 - [x] 335. Split lib.rs (508 lines) under 500: move hidden_summary and its test into its own module.
 - [x] 336. Stats card: "Wonders per day" row.
-- [ ] 337. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 337. Shots at 800x500/1000x600/2200x1200, review overlaps (none found).
+- [ ] 338. Stats card: "Matter per day" row (lifetime Matter / days played).
+- [ ] 339. Stats card: "Tokens per chat" row (lifetime tokens fed / chats finished).
+- [ ] 340. Roster card: tooltip on the energy bar saying context used in percent.
+- [ ] 341. Comms panel: tooltip on a row giving full untruncated message at narrow sizes.
+- [ ] 342. Shots at 800x500/1000x600/2200x1200 again, review overlaps.

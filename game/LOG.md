@@ -363,3 +363,4 @@ S361 2026-12-04 333 Roster '+N more' tooltip shows 'N need you, M working' (lib.
 S362 2026-12-04 334 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or broken layout. Added tasks 335-337 (lib.rs split first). No code changed, so check/test not rerun.
 S363 2026-12-04 335 hidden_summary + test moved to hidden.rs (lib.rs 508 -> 500; 186 tests, check ok, 1600x900 shot ok). No behaviour change.
 S364 2026-12-04 336 Stats card 'Wonders per day' row + tip + test (stats.rs; 186 tests, check ok, 1600x900 shot ok). Stats card itself not seen in shot.
+S365 2026-12-04 337 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or broken layout. Queued tasks 338-342. No code changed, so check/test not rerun.
