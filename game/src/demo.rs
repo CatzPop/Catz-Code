@@ -21,7 +21,7 @@ pub fn world(projects: usize, chats: usize) -> World {
         chats: (0..chats).map(|i| Chat {
             id: format!("sid-{i}"), name: format!("Chat number {i}"), project: (projects > 0).then(|| i % projects), live: true,
             level: if i % 5 == 4 { Level::You } else { Level::Busy }, label: "working".into(), last_activity: Some(ACTS[i % 5].into()),
-            last_ts: now - i as f64 * 60_000.0, started_at: now - i as f64 * 60_000.0, context_pct: Some(if i % 3 == 2 { 82.0 + (i % 9) as f64 * 2.0 } else { 30.0 }), tokens_today: None,
+            last_ts: now - i as f64 * if i % 5 == 4 { 80_000.0 } else { 60_000.0 }, started_at: now - i as f64 * 60_000.0, context_pct: Some(if i % 3 == 2 { 82.0 + (i % 9) as f64 * 2.0 } else { 30.0 }), tokens_today: None,
         }).collect(),
         five_hour_pct: Some(42.0), week_pct: Some(18.0), tokens_today: 1_234_567,
     }

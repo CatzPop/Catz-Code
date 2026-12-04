@@ -556,3 +556,12 @@ Rounds of audit-only shots found nothing; back to small features that make waiti
 - [x] 519. Hover tooltip on a needs-you planet states how long it has waited.
 - [x] 520. Stale (10+ min) needs-you planets: arc closes into a full ring that pulses (reuse `comms::stale_pulse`).
 - [x] 521. Shot at 1600x900 and 1000x600, check the arc does not collide with the context ring or labels.
+
+## Round 59 (S558)
+Small waiting/attention polish; the demo should show every state.
+- [x] 522. Demo: needs-you chats wait longer (chat 9 waits 12 min) so the stale pulse shows in the demo shot.
+- [ ] 523. Shot 1600x900 with the stale chat, check the pulsing ring against the context ring and labels.
+- [ ] 524. HUD "N need you" note adds "oldest 12m" when any chat waits 5+ min (pure fn in pressure.rs, tested).
+- [ ] 525. Roster sorts needs-you chats first, longest wait on top (pure sort fn, tested).
+- [ ] 526. Hover tooltip on a busy chat shows how long it has been working (reuse comms_tip::waited).
+- [ ] 527. Shot 1280x720 8 projects 25 chats, check HUD note and roster order.
