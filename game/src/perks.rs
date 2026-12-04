@@ -31,9 +31,32 @@ pub fn escorts(p: &Painter, c: Pos2, col: Color32, level: u32, rings: usize, sc:
     }
 }
 
+/// Relay: how many relay nodes show on a star (one per three levels, at least one from level 1, at most 4).
+pub fn relay_nodes(level: u32) -> u32 { if level == 0 { 0 } else { level.div_ceil(3).min(4) } }
+
+/// Relay: small diamond nodes on a faint steep ring around the star, turning against the escorts.
+pub fn relay(p: &Painter, c: Pos2, col: Color32, level: u32, rings: usize, sc: f32, t: f32, salt: f32) {
+    let n = relay_nodes(level);
+    if n == 0 { return; }
+    let rx = (34.0 + rings as f32 * 20.0 + 24.0) * sc;
+    let ry = rx * 0.75;
+    let pts: Vec<Pos2> = (0..48).map(|i| { let a = i as f32 / 48.0 * TAU; c + Vec2::new(a.cos() * rx * 0.55, a.sin() * ry) }).collect();
+    p.add(egui::Shape::closed_line(pts, Stroke::new(0.8, alpha(col, 0.16))));
+    for k in 0..n {
+        let a = -t * 0.45 + salt + k as f32 * TAU / n as f32;
+        let q = c + Vec2::new(a.cos() * rx * 0.55, a.sin() * ry);
+        let s = 3.0 * sc.max(0.7);
+        let glow = 0.6 + 0.4 * (t * 2.0 + k as f32 * 1.7).sin();
+        p.circle_filled(q, s * 2.2, alpha(col, 0.12 * glow));
+        p.add(egui::Shape::convex_polygon(vec![q + Vec2::new(0.0, -s), q + Vec2::new(s, 0.0), q + Vec2::new(0.0, s), q + Vec2::new(-s, 0.0)], alpha(col.lerp_to_gamma(Color32::WHITE, 0.6), 0.9), Stroke::NONE));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relay_nodes_scale_and_cap() { assert_eq!(relay_nodes(0), 0); assert_eq!(relay_nodes(1), 1); assert_eq!(relay_nodes(4), 2); assert_eq!(relay_nodes(10), 4); }
     #[test]
     fn glow_grows_with_level() { assert_eq!(step_glow(0), 1.0); assert!(step_glow(5) > step_glow(1)); assert_eq!(step_glow(99), step_glow(10)); }
 }

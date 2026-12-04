@@ -229,6 +229,7 @@ impl GameView {
     /// Demo only (`--perks`): give a system upgrade levels so their look can be checked.
     pub fn demo_levels(&mut self, path: &str, beacon: u32, observatory: u32, shipyard: u32) {
         self.save.set_level(path, "beacon", beacon); self.save.set_level(path, "observatory", observatory); self.save.set_level(path, "shipyard", shipyard);
+        self.save.set_level(path, "relay", beacon.min(10));
     }
 
     /// Matter earned over all runs: the score.
