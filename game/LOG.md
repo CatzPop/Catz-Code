@@ -482,3 +482,4 @@ S480 2026-12-04 cleanup: two test-only clippy tidies (Save struct init in stats.
 S481 2026-12-04 449: shots at 1600x900, 1000x700, 700x500 reviewed, all clean except at 700x500 the 5H/WEEK lane labels overlap the Catz Code planet and Website label (added as task 450); no code change.
 S482 2026-12-04 450: 5H/WEEK labels now dodge the system planets too (64 px box per system added to the avoid list in lib.rs); 252 tests pass, 700x500 and 1600x900 shots clean; lib.rs still 500 lines, split draw() next cleanup.
 S483 2026-12-04 451: moved hover tooltips and their clicks from draw() into src/hover.rs (lib.rs 439 lines); 252 tests pass, 1600x900 shot unchanged; added tasks 452-456.
+S484 2026-12-04 452: moved title/MATTER/combo/burn pill/subtitle from draw() into src/hud_title.rs (lib.rs 399 lines); 252 tests pass, 1600x900 shot unchanged; hover/clicks not checked.
