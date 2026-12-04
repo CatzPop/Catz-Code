@@ -42,7 +42,19 @@ pub(crate) fn waited(ms: f64) -> String {
     else { format!("waiting {}d {}h", s / 86400, (s % 86400) / 3600) }
 }
 
-/// "running 4m" / "running 2h 05m" for a chat started `ms` ms ago; empty when the start is unknown (`ms` not positive).
+/// "2 busy · 1 needs you · 3 idle" for a system's chat levels; empty when there are none.
+pub(crate) fn level_counts(levels: impl Iterator<Item = crate::world::Level>) -> String {
+    use crate::world::Level;
+    let (mut busy, mut you, mut idle) = (0, 0, 0);
+    for l in levels { match l { Level::Busy => busy += 1, Level::You => you += 1, _ => idle += 1 } }
+    let mut parts = vec![];
+    if busy > 0 { parts.push(format!("{busy} busy")); }
+    if you > 0 { parts.push(format!("{you} {}", if you == 1 { "needs you" } else { "need you" })); }
+    if idle > 0 { parts.push(format!("{idle} idle")); }
+    parts.join(" · ")
+}
+
+/// "running 4m" /"running 2h 05m" for a chat started `ms` ms ago; empty when the start is unknown (`ms` not positive).
 pub(crate) fn running(ms: f64) -> String {
     if ms <= 0.0 { return String::new(); }
     let s = (ms / 1000.0) as u64;
@@ -72,6 +84,14 @@ pub(crate) fn card_tip(name: &str, project: Option<&str>, level: crate::world::L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_counts_words() {
+        use crate::world::Level::*;
+        assert_eq!(level_counts([Busy, Busy, You, Done].into_iter()), "2 busy · 1 needs you · 1 idle");
+        assert_eq!(level_counts([You, You].into_iter()), "2 need you");
+        assert_eq!(level_counts(std::iter::empty()), "");
+    }
 
     #[test]
     fn card_tip_words_each_level() {
