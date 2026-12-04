@@ -1,0 +1,77 @@
+// Where everything goes for a window size (pure, so it can be tested). Split out of lib.rs.
+use super::{CARD_GAP, CARD_H, CARD_MAX_W, CARD_MIN_W, TITLE_H};
+use egui::{Pos2, Rect, Vec2};
+use std::f32::consts::TAU;
+
+/// Where everything goes for a window size and a number of star systems (pure, so it can be tested).
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub hole: Pos2,
+    /// Black hole (shadow) radius; the disk reaches ~4.5x this sideways.
+    pub rh: f32,
+    /// Size of one star system (1 = the mockup's size).
+    pub sc: f32,
+    pub systems: Vec<Pos2>,
+    pub comms: Rect,
+    pub roster: Rect,
+    pub roster_rows: usize,
+    pub roster_cols: usize,
+    pub card_w: f32,
+    /// HUD buttons under the title: Classic view, + New chat (wrapping to a second row before the comms box).
+    pub buttons: Vec<Rect>,
+}
+
+/// HUD button widths, in order.
+const BTN_W: [f32; 2] = [120.0, 120.0];
+
+/// Roster columns and card width for `w` pixels.
+pub(crate) fn roster_grid(w: f32) -> (usize, f32) {
+    let cols = (((w - 40.0 + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
+    (cols, ((w - 40.0 + CARD_GAP) / cols as f32 - CARD_GAP).min(CARD_MAX_W))
+}
+
+/// Systems sit on an ellipse around the hole, skipping the comms box in the top-right corner.
+pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
+    let (w, h) = (rect.width(), rect.height());
+    let (cols, card_w) = roster_grid(w);
+    let rows = if chats == 0 { 0 } else if chats <= cols || h < 640.0 { 1 } else { 2 };
+    let roster_h = if rows == 0 { 0.0 } else { rows as f32 * (CARD_H + CARD_GAP) + 6.0 };
+    let roster = Rect::from_min_max(Pos2::new(rect.left() + 20.0, rect.bottom() - roster_h), Pos2::new(rect.right() - 20.0, rect.bottom() - 6.0));
+    let comms = Rect::from_min_size(Pos2::new(rect.right() - 14.0 - (w * 0.24).clamp(240.0, 340.0), rect.top() + 14.0), Vec2::new((w * 0.24).clamp(240.0, 340.0), (h * 0.26).clamp(120.0, 230.0)));
+    // Buttons wrap to more rows when narrow; the scene starts below the last row.
+    let tl = rect.left_top() + Vec2::new(20.0, 16.0);
+    let (mut x, mut y) = (tl.x, tl.y + 48.0);
+    let buttons: Vec<Rect> = BTN_W.iter().map(|&bw| {
+        if x > tl.x && x + bw > comms.left() - 8.0 { x = tl.x; y += 38.0; }
+        let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, 32.0));
+        x += bw + 8.0;
+        r
+    }).collect();
+    let extra = buttons.last().map_or(0.0, |r| r.bottom() - (tl.y + 48.0 + 32.0));
+    let scene = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + TITLE_H + extra), Pos2::new(rect.right(), rect.bottom() - roster_h - 8.0));
+    let base = (w / 1600.0).min(h / 900.0).clamp(0.65, 1.3);
+    let crowd = if n <= 5 { 1.0 } else { (5.0 / n as f32).sqrt() };
+    let sc = (base * crowd).max(0.5);
+    let rh = (w.min(h) / 15.0).clamp(26.0, 70.0).min(scene.height() / 9.0);
+    let hole = Pos2::new(rect.left() + w * 0.45, scene.center().y);
+    let (rx, ry) = ((w * 0.36).min(w * 0.45 - 140.0 * sc), scene.height() * 0.38);
+    // A system needs ~130*sc above the star (constellation) and ~75*sc below (name), ~120*sc to each side.
+    let (top, left, right) = (scene.top() + 118.0 * sc, rect.left() + 120.0 * sc, rect.right() - 120.0 * sc);
+    let bottom = (scene.bottom() - 76.0 * sc).max(top);
+    let place = |start: f32| -> Vec<Pos2> {
+        (0..n).map(|i| {
+            let a = start + TAU * i as f32 / n.max(1) as f32;
+            Pos2::new((hole.x + a.cos() * rx).clamp(left, right), (hole.y + a.sin() * ry).clamp(top, bottom))
+        }).collect()
+    };
+    // The daily-goal bar sits under the buttons (see draw): no constellation (70*sc wide, 118*sc tall, above its star) may cover it.
+    let goal = Rect::from_min_size(tl + Vec2::new(0.0, 104.0), Vec2::new(200.0, 29.0));
+    let clear = |ps: &[Pos2]| ps.iter().all(|p| !comms.expand2(Vec2::new(110.0 * sc, 70.0 * sc)).contains(*p)
+        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 118.0 * sc), Pos2::new(p.x + 70.0 * sc, p.y + 10.0 * sc)).intersects(goal));
+    // Start at the top-left; turn the ring a little at a time until nothing lands under the comms box.
+    let start0 = -150f32.to_radians();
+    // Offsets 0, +5°, -5°, +10°, -10°, ...
+    let systems = (0..72).map(|k| place(start0 + (5.0 * ((k + 1) / 2) as f32).to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 }))
+        .find(|ps| clear(ps)).unwrap_or_else(|| place(start0));
+    Layout { hole, rh, sc, systems, comms, roster, roster_rows: rows, roster_cols: cols, card_w, buttons }
+}

@@ -107,3 +107,4 @@ S106 2026-12-04 100-day streak achievement: list entry 23 + test; 112 tests + ch
 S107 2026-12-04 100 days played achievement: list entry 24 + test; 113 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S108 2026-12-04 Big spender II (100k spent) achievement: list entry 25 + test; 114 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S109 2026-12-04 50 steps in a day achievement: list entry 26 + test; 115 tests + check green, 1600x900 shot ok (stats card not re-shot).
+S110 2026-12-04 cleanup: moved Layout/layout()/roster_grid from lib.rs (500 lines) to src/layout.rs (lib.rs now 432); no dead code or warnings found, no runtime unwraps; 115 tests + check green, 1600x900 shot ok.
