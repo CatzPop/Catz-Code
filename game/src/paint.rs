@@ -116,7 +116,10 @@ pub(crate) fn planet(p: &Painter, c: Pos2, s: &ChatInfo, sc: f32, t: f32, appear
         if f > 0.0 {
             let (r, n) = (pr + 8.0, 28.max((f * 28.0) as usize + 2));
             let pts: Vec<Pos2> = (0..=n).map(|k| { let a = -TAU / 4.0 + TAU * f * k as f32 / n as f32; Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r) }).collect();
-            p.add(Shape::line(pts, Stroke::new(1.5, alpha(Color32::from_rgb(0xff, 0x4d, 0x6d), (0.35 + 0.5 * f) * appear))));
+            // Stale (10+ min): the closed ring is thicker and pulses like the stale roster card border.
+            let stale = f >= 1.0;
+            let (w, k) = if stale { (2.2, comms::stale_pulse(t)) } else { (1.5, 1.0) };
+            p.add(Shape::line(pts, Stroke::new(w, alpha(Color32::from_rgb(0xff, 0x4d, 0x6d), (0.35 + 0.5 * f) * k * appear))));
         }
     }
     let press = if s.live { crate::pressure::pressure(s.context_pct) } else { 0.0 };
