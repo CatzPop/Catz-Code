@@ -108,6 +108,25 @@ mod tests {
     }
 
     #[test]
+    fn list_names_unique_and_fresh_save_earns_none() {
+        let l = list(&save::Save::default());
+        let mut names: Vec<&str> = l.iter().map(|a| a.0).collect();
+        assert!(names.iter().all(|n| !n.is_empty()));
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), l.len(), "duplicate achievement name");
+        assert!(l.iter().all(|a| !a.1), "a fresh save must earn nothing");
+    }
+
+    #[test]
+    fn night_window_and_note_steps_zero() {
+        assert!(is_night(0) && is_night(5 * 3_600 - 1) && !is_night(5 * 3_600) && is_night(86_400 + 60));
+        let mut s = save::Save::default();
+        note_steps(&mut s, 0, 100);
+        assert_eq!((s.steps_day, s.steps_day_n, s.best_steps_day), (0, 0, 0));
+    }
+
+    #[test]
     fn goal_progress_caps_and_resets() {
         let mut s = save::Save::default();
         note_steps(&mut s, 7, 100);
