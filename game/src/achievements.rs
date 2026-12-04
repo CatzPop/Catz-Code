@@ -37,6 +37,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("2000 steps done", s.steps_done >= 2000),
         ("500 chats finished", s.chats_done >= 500),
         ("5000 steps done", s.steps_done >= 5000),
+        ("25 wonders", s.wonders.len() >= 25),
     ]
 }
 
@@ -314,6 +315,16 @@ mod tests {
         assert!(!list(&s)[29].1);
         s.wonders.insert("p9".into());
         assert!(list(&s)[29].1);
+    }
+
+    #[test]
+    fn wonders_25() {
+        let has = |s: &save::Save| list(s).iter().any(|a| a.0 == "25 wonders" && a.1);
+        let mut s = save::Save::default();
+        for i in 0..24 { s.wonders.insert(format!("p{i}")); }
+        assert!(!has(&s));
+        s.wonders.insert("p24".into());
+        assert!(has(&s));
     }
 
     #[test]
