@@ -14,7 +14,14 @@ pub fn tier_name(tier: usize) -> &'static str {
 /// `per_min` is the current Matter rate; when positive the tooltip adds what that pace earns in an hour.
 /// `needs_you` is how many chats wait on the user; when positive a line says so.
 /// `lifetime` is the saved lifetime Matter; its tier name heads the tooltip.
+#[cfg(test)]
 pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
+    text_today(five, week, per_min, needs_you, lifetime, 0)
+}
+
+/// Like `text`, plus `today` (tokens fed to the hole today); a line shows when it is above 0.
+pub fn text_today(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64, today: u64) -> String {
+    let fed = if today > 0 { format!("\nFed today: {} tokens", crate::look::fmt_tokens(today)) } else { String::new() };
     let hint = match five {
         Some(v) if v.is_finite() && v >= 0.9 => "Almost at the 5h limit: it resets on its own, wait or slow down.",
         Some(v) if v.is_finite() && v >= 0.7 => "Getting close to the 5h limit.",
@@ -25,7 +32,7 @@ pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_yo
     let wait = match needs_you { 0 => String::new(), 1 => "\n1 chat waiting on you".to_string(), n => format!("\n{n} chats waiting on you") };
     let tier = crate::ambient::tier(lifetime);
     let next = match crate::milestones::next(lifetime) { Some(m) => format!("\nNext tier at {m} Matter"), None => String::new() };
-    format!("{} hole (tier {tier})\n5h limit: {}\nWeek limit: {}\n{hint}{earn}{wait}{next}", tier_name(tier), pct(five), pct(week))
+    format!("{} hole (tier {tier})\n5h limit: {}\nWeek limit: {}{fed}\n{hint}{earn}{wait}{next}", tier_name(tier), pct(five), pct(week))
 }
 
 #[cfg(test)]
@@ -52,6 +59,13 @@ mod tests {
         assert!(text(None, None, None, 0, 0).ends_with("Next tier at 100 Matter"));
         assert!(text(None, None, None, 0, 100).ends_with("Next tier at 1000 Matter"));
         assert!(!text(None, None, None, 0, u64::MAX).contains("Next tier"));
+    }
+
+    #[test]
+    fn shows_tokens_fed_today() {
+        assert!(!text(None, None, None, 0, 0).contains("Fed today"));
+        assert!(text_today(None, None, None, 0, 0, 1_234_567).contains("Fed today: "));
+        assert!(!text_today(None, None, None, 0, 0, 0).contains("Fed today"));
     }
 
     #[test]

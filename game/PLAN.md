@@ -226,7 +226,7 @@
 - [x] 225. Hole tooltip: add "next tier at N Matter" line.
 - [x] 226. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 227. Comms header shows "COMMS · N need you" when chats wait (paint::comms_title, tested).
-- [ ] 228. Hole tooltip: add tokens fed today.
+- [x] 228. Hole tooltip: add tokens fed today.
 - [ ] 229. System caption tooltip: list owned upgrades and levels.
 - [ ] 230. Roster card: tooltip with project and last activity when the name is cut.
 - [ ] 231. Toast when a Wonder completes shows project name.
