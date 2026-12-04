@@ -364,3 +364,4 @@ S362 2026-12-04 334 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps 
 S363 2026-12-04 335 hidden_summary + test moved to hidden.rs (lib.rs 508 -> 500; 186 tests, check ok, 1600x900 shot ok). No behaviour change.
 S364 2026-12-04 336 Stats card 'Wonders per day' row + tip + test (stats.rs; 186 tests, check ok, 1600x900 shot ok). Stats card itself not seen in shot.
 S365 2026-12-04 337 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or broken layout. Queued tasks 338-342. No code changed, so check/test not rerun.
+S366 2026-12-04 339 Stats card "Tokens per chat" row + tip + test (stats.rs; 186 tests, check ok, 1600x900 shot ok). Task 338 was already done earlier, ticked. Stats card not seen in shot.
