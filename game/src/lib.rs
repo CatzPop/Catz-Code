@@ -19,6 +19,7 @@ pub mod look;
 mod paint;
 pub mod panel;
 pub mod save;
+pub mod stats;
 pub mod upgrades;
 pub mod wonders;
 pub mod world;
@@ -205,12 +206,13 @@ pub struct GameView {
     /// Matter gained but not yet shown as floating "+N" text, and when the last one was shown.
     pop: u64,
     pop_t: f32,
+    stats_open: bool,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -218,6 +220,7 @@ impl GameView {
     pub fn demo_wonder(&mut self, path: &str) { self.save.wonders.insert(path.to_string()); }
 
     /// Demo only (`--combo`): a live streak of `n` fast answers.
+    pub fn demo_stats(&mut self) { self.stats_open = true; self.save.chats_done = 42; self.save.steps_done = 17; self.save.best_combo = 6; }
     pub fn demo_combo(&mut self, n: u32, t: f32) { for _ in 0..n { self.combo.answered(1.0, t); } }
 
     /// Never reads or writes the save file (tests, the demo window).
@@ -315,6 +318,7 @@ impl GameView {
         }
         let bresp = bresp.on_hover_text("Burn bright: more Matter the closer the 5h limit. Only the game's Matter; your real usage is not changed.");
         let _ = bresp;
+        stats::draw(ui, &p, lay.comms.left() - 16.0, tl.y + 70.0, &mut self.stats_open, &self.save);
         let wn = self.save.wonders.len();
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
         let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);

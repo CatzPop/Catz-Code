@@ -50,6 +50,7 @@ fn main() -> eframe::Result {
         if args.iter().any(|a| a == "--perks") { game.demo_levels("D:/p0", 6, 8, 8); game.demo_levels("D:/p1", 2, 3, 2); }
         if args.iter().any(|a| a == "--wonders") { game.demo_wonder("D:/p0"); game.demo_wonder("D:/p2"); }
         if args.iter().any(|a| a == "--burn") { game.demo_burn(); }
+        if args.iter().any(|a| a == "--stats") { game.demo_stats(); }
         if args.iter().any(|a| a == "--combo") { game.demo_combo(5, 0.0); }
         if args.iter().any(|a| a == "--panel") { game.demo_panel("D:/p1", 20); }
         Ok(Box::new(Demo { game, world: catz_game::demo::world(projects, chats), shot, start: std::time::Instant::now(), asked: false, last: String::new() }))

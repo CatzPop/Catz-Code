@@ -14,6 +14,10 @@ pub struct Save {
     pub upgrades: BTreeMap<String, BTreeMap<String, u32>>,
     /// Project paths whose board was completed (Wonders).
     pub wonders: std::collections::BTreeSet<String>,
+    /// Stats shown in the stats panel.
+    pub chats_done: u64,
+    pub steps_done: u64,
+    pub best_combo: u32,
 }
 
 impl Save {
@@ -21,7 +25,7 @@ impl Save {
     pub fn set_level(&mut self, path: &str, key: &str, lv: u32) { self.upgrades.entry(path.to_string()).or_default().insert(key.to_string(), lv); }
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\n", self.matter, self.lifetime);
+        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\n", self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo);
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
@@ -41,6 +45,9 @@ impl Save {
             match k {
                 "matter" => out.matter = rest.trim().parse().ok()?,
                 "lifetime" => out.lifetime = rest.trim().parse().ok()?,
+                "chats_done" => out.chats_done = rest.trim().parse().ok()?,
+                "steps_done" => out.steps_done = rest.trim().parse().ok()?,
+                "best_combo" => out.best_combo = rest.trim().parse().ok()?,
                 "up" => {
                     let mut f = rest.splitn(3, ' ');
                     let lv: u32 = f.next()?.parse().ok()?;
@@ -99,7 +106,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut s = Save { matter: 42, lifetime: 1000, ..Default::default() };
+        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, ..Default::default() };
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);
         s.wonders.insert("D:/Projects/My App".to_string());

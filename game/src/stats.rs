@@ -1,0 +1,49 @@
+//! Stats panel: a small pill in the HUD toggles a card with lifetime numbers (kept in `Save`).
+use super::*;
+
+/// Label/value rows of the card.
+pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
+    vec![
+        ("Lifetime Matter", s.lifetime.to_string()),
+        ("Chats finished", s.chats_done.to_string()),
+        ("Steps done", s.steps_done.to_string()),
+        ("Best attention combo", format!("{} in a row", s.best_combo)),
+        ("Wonders", s.wonders.len().to_string()),
+    ]
+}
+
+/// The pill (top-right of `anchor`, `right` edge) and, when `open`, the card under it. Clicking the pill flips `open`.
+pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save) {
+    let pill = Rect::from_min_size(Pos2::new(right - 64.0, top), Vec2::new(64.0, 20.0));
+    let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
+    if resp.clicked() { *open = !*open; }
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let col = if *open { Color32::from_rgb(0xff, 0xc8, 0x70) } else { DIM };
+    p.rect_filled(pill, 10.0, alpha(col, if *open { 0.2 } else { 0.08 }));
+    p.rect_stroke(pill, 10.0, Stroke::new(1.0, alpha(col, if resp.hovered() { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
+    text(p, pill.center(), Align2::CENTER_CENTER, "STATS", semibold(10.5), col);
+    if !*open { return; }
+    let rows = rows(s);
+    let card = Rect::from_min_size(Pos2::new(right - 210.0, pill.bottom() + 6.0), Vec2::new(210.0, 12.0 + rows.len() as f32 * 18.0));
+    p.rect_filled(card, 8.0, alpha(Color32::from_rgb(12, 10, 20), 0.92));
+    p.rect_stroke(card, 8.0, Stroke::new(1.0, alpha(col, 0.5)), egui::StrokeKind::Inside);
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let y = card.top() + 8.0 + i as f32 * 18.0;
+        text(p, Pos2::new(card.left() + 10.0, y), Align2::LEFT_TOP, k, semibold(10.5), SUB);
+        text(p, Pos2::new(card.right() - 10.0, y), Align2::RIGHT_TOP, v, semibold(10.5), Color32::WHITE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_show_saved_numbers() {
+        let s = save::Save { lifetime: 12, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
+        let r = rows(&s);
+        assert_eq!(r.len(), 5);
+        assert_eq!(r[1].1, "3");
+        assert_eq!(r[3].1, "2 in a row");
+    }
+}
