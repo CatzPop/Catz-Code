@@ -100,3 +100,4 @@ S99 2026-12-04 Combo of 10 achievement: list entry 19 + test; 105 tests + check 
 S100 2026-12-04 Cleanup: no dead code or warnings found, all files <=500 lines (lib.rs at 500); added 2 achievement tests (unique names, fresh save earns none, night window, zero-step no-op); 107 tests + check green, 1600x900 shot ok.
 S101 2026-12-04 1000 chats finished achievement: list entry 20 + test; 108 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S102 2026-12-04 500 steps done achievement: list entry 21 + test; 109 tests + check green, 1600x900 shot ok (stats card not re-shot).
+S103 2026-12-04 Stats card achievements wrap to 2 columns (>20 entries, wide card, >=650px, `stats::ach_cols`) + test; 110 tests + check green, 1600x900 shot ok (stats card closed in shot, two-column layout not seen).

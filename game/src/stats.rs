@@ -35,8 +35,10 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     let ach = achievements::list(s);
     let top = pill.bottom() + 6.0;
     let wide = wide_layout(rows.len(), ach.len(), ui.clip_rect().bottom() - top - 90.0);
-    let w = if wide { 420.0 } else { 210.0 };
-    let n = if wide { rows.len().max(ach.len() + 1) } else { rows.len() + ach.len() + 1 };
+    let cols = ach_cols(wide, ach.len(), ui.clip_rect().width());
+    let per = ach.len().div_ceil(cols);
+    let w = if wide { 210.0 + 210.0 * cols as f32 } else { 210.0 };
+    let n = if wide { rows.len().max(per + 1) } else { rows.len() + ach.len() + 1 };
     let card = Rect::from_min_size(Pos2::new((right - w).max(ui.clip_rect().left() + 4.0), top), Vec2::new(w, 12.0 + n as f32 * 18.0));
     p.rect_filled(card, 8.0, alpha(Color32::from_rgb(12, 10, 20), 0.92));
     p.rect_stroke(card, 8.0, Stroke::new(1.0, alpha(col, 0.5)), egui::StrokeKind::Inside);
@@ -49,6 +51,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     let (ax, hy) = if wide { (card.left() + 210.0, card.top() + 8.0) } else { (card.left(), card.top() + 8.0 + rows.len() as f32 * 18.0 + 4.0) };
     text(p, Pos2::new(ax + 10.0, hy), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {}/{}", ach.iter().filter(|a| a.1).count(), ach.len()), semibold(9.5), col);
     for (i, (name, got)) in ach.iter().enumerate() {
+        let (ax, i) = (ax + 210.0 * (i / per) as f32, i % per);
         let y = hy - 4.0 + 18.0 + i as f32 * 18.0;
         let c = if *got { Color32::from_rgb(0xff, 0xd7, 0x7a) } else { DIM };
         p.circle_filled(Pos2::new(ax + 15.0, y + 6.0), 3.5, alpha(c, if *got { 1.0 } else { 0.35 }));
@@ -59,9 +62,20 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
 /// True when the single-column card (rows + achievements stacked) would not fit in `avail` px, so two columns are used.
 pub fn wide_layout(rows: usize, ach: usize, avail: f32) -> bool { 12.0 + (rows + ach + 1) as f32 * 18.0 > avail }
 
+/// Achievement columns: 2 only in the wide card, with more than 20 entries and room for 630 px (else 1).
+pub fn ach_cols(wide: bool, ach: usize, width: f32) -> usize { if wide && ach > 20 && width >= 650.0 { 2 } else { 1 } }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn achievements_wrap_only_when_long_wide_and_room() {
+        assert_eq!(ach_cols(true, 21, 1600.0), 2);
+        assert_eq!(ach_cols(true, 20, 1600.0), 1);
+        assert_eq!(ach_cols(false, 30, 1600.0), 1);
+        assert_eq!(ach_cols(true, 30, 500.0), 1);
+    }
 
     #[test]
     fn wide_only_when_stacked_card_does_not_fit() {
