@@ -397,3 +397,4 @@ S395 2026-12-04 367 Test: NaN/inf/negative five_hour_pct and week_pct draw witho
 S396 2026-12-04 368 Test: degenerate boards (no steps, empty titles, stage usize::MAX) draw; found and fixed overflow panic in scene.rs stage label (saturating_add); 206 tests pass, shot viewed fine.
 S397 2026-12-04 369 Test: 500-char project, chat and step names draw without panic; no code fix needed; 207 tests pass, shot viewed fine.
 S398 2026-12-04 370 Test: Matter and lifetime near u64::MAX with panel and stats open, plus a chat finish on top, draw without overflow; no code fix needed; 208 tests pass, shot viewed fine.
+S399 2026-12-04 371 Test: chats with empty session id draw and a grid of in-test clicks only yields Chat(""); no code fix needed; 209 tests pass, shot viewed fine.

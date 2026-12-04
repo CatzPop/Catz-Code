@@ -370,5 +370,5 @@
 - [x] 368. Test: Board with step count 0 and stage empty string draws without panic.
 - [x] 369. Test: 500-char project and chat names draw and truncate without panic.
 - [x] 370. Test: save with huge Matter (u64 near max) draws and formats without overflow.
-- [ ] 371. Test: chat with session id empty string draws and clicks map to GameAction::Chat("").
+- [x] 371. Test: chat with session id empty string draws and clicks map to GameAction::Chat("").
 - [ ] 372. Shots at 800x500/1000x600/2200x1200, review overlaps.

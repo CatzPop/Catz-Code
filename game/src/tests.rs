@@ -453,3 +453,37 @@ fn huge_matter_draws() {
     frame(&mut gv, &ctx, &ready, 1.1);
     for f in 0..5 { frame(&mut gv, &ctx, &ready, 1.2 + f as f64 / 60.0); }
 }
+
+/// Chats with an empty session id draw, and any click on the scene only ever yields `GameAction::Chat` with that empty id.
+#[test]
+fn empty_session_id_draws_and_clicks() {
+    use egui::{Event, PointerButton};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 3);
+    snap.ready = true;
+    for c in snap.chats.iter_mut() { c.id = String::new(); c.level = Level::Busy; }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0));
+    let mut found = false;
+    let mut t = 1.0;
+    let run = |gv: &mut GameView, events: Vec<Event>, t: f64| {
+        let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+        raw.events = events;
+        let mut act = None;
+        let mut out = ctx.run_ui(raw, |ui| { act = gv.draw(ui, &snap, rect, None); });
+        out.textures_delta.clear();
+        act
+    };
+    for yi in 0..14 { for xi in 0..24 {
+        let pos = Pos2::new(25.0 + xi as f32 * 50.0, 25.0 + yi as f32 * 50.0);
+        run(&mut gv, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }], t);
+        t += 0.02;
+        let act = run(&mut gv, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }], t);
+        t += 0.02;
+        if let Some(crate::GameAction::Chat(id)) = act { assert_eq!(id, ""); found = true; }
+    } }
+    assert!(found, "no click reached a chat");
+}
