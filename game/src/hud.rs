@@ -69,4 +69,15 @@ mod tests {
         let roomy = subtitle(2, 3, 5_000, 2_500_000, "", 2000.0);
         assert!(roomy.contains("lifetime 2.5M Matter"));
     }
+
+    #[test]
+    fn subtitle_never_overflows_across_widths() {
+        let wtxt = " · 3 wonders +30% · 12-day streak · +999/min";
+        let mut room = 300.0;
+        while room <= 2400.0 {
+            let s = subtitle(12, 40, 1_234_567_890, 987_654_321_000, wtxt, room);
+            assert!(s.chars().count() as f32 * 6.8 <= room, "room {room}: {s}");
+            room += 25.0;
+        }
+    }
 }
