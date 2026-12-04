@@ -352,5 +352,5 @@
 - [x] 350. Rate: test that an empty or single-sample window reports 0 Matter/min.
 - [x] 351. Milestones: test that crossing two thresholds in one frame toasts only the highest, once (design: one toast per frame).
 - [x] 352. Combo: test that the combo never exceeds its cap under rapid answers.
-- [ ] 353. Pressure: test that a chat at exactly 80% context wears the ring and 79% does not.
+- [x] 353. Pressure: test that a chat at exactly 80% context wears the ring and 79% does not (smooth ramp: ring starts just past 80).
 - [ ] 354. Shots at 800x500/1000x600/2200x1200, review overlaps.

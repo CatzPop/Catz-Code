@@ -379,3 +379,4 @@ S377 2026-12-04 349 Streak test: clock set back restarts at 1, old streak still 
 S378 2026-12-04 350 Rate test: empty/single sample gives None (0 via unwrap_or) and peak 0 (193 tests, check ok, shot generated).
 S379 2026-12-04 351 Milestone test: two marks in one frame toast only the highest, no re-toast next frame (194 tests, check ok, shot generated; task reworded since design is one toast).
 S380 2026-12-04 352 Cleanup: combo rapid-answer cap test (also under widened windows), assert_eq(.., true) tidied to assert!; no dead code or warnings found, lib.rs at 500 lines left alone (195 tests, check ok, 1600x900 shot ok).
+S381 2026-12-04 353 Pressure test: 79% and exactly 80% give 0 (smooth ramp), 80.5% rings; wording flips at 80, HUD count just after (196 tests, check ok, 1600x900 shot generated, not viewed).

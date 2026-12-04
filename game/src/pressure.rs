@@ -133,4 +133,17 @@ mod tests {
         let (a, b) = (pressure(Some(85.0)), pressure(Some(95.0)));
         assert!(a > 0.0 && a < b && b < 1.0);
     }
+
+    #[test]
+    fn ring_starts_at_eighty() {
+        // The ramp is smooth, so exactly 80% is the zero point: the ring appears the moment it is passed, never below.
+        assert_eq!(pressure(Some(79.0)), 0.0);
+        assert_eq!(pressure(Some(80.0)), 0.0);
+        assert!(pressure(Some(80.5)) > 0.0);
+        // The wording flips at exactly 80, the HUD count just after.
+        assert!(!context_line(Some(79.0)).contains("nearly full"));
+        assert!(context_line(Some(80.0)).contains("nearly full"));
+        assert_eq!(hud_note([(true, Some(79.0))].into_iter()), None);
+        assert_eq!(hud_note([(true, Some(80.5))].into_iter()).as_deref(), Some("1 chat near full context"));
+    }
 }
