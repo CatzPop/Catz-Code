@@ -69,6 +69,7 @@ impl GameView {
         let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));
         if gain > 0 {
             let before = self.save.lifetime;
+            if self.save.last_day != streak::today() || self.save.days_played == 0 { self.save.days_played = self.save.days_played.saturating_add(1); }
             (self.save.last_day, self.save.streak) = streak::earned(self.save.last_day, self.save.streak, streak::today());
             self.save.best_streak = self.save.best_streak.max(self.save.streak);
             self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
