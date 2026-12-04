@@ -328,3 +328,4 @@ S326 2026-12-04 302 N/A: +N more card tooltip already exists (60a6cb1); plan mar
 S327 2026-12-04 303 Stats card 'Longest wait for you' row (save.longest_wait, stats::note_wait/wait_text, tested; row tooltip); check, 173 tests, 1600x900 shot ok. Open stats card not seen in shot.
 S328 2026-12-04 304 Achievement 'Quick draw (answered in 10s)' (save.quick_draw saved, achievements::is_quick_draw, set in events on answering a needs-you chat; tested); check, 174 tests, 1600x900 shot ok. Live answer path not seen.
 S329 2026-12-04 305 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or breakage, no code change; added tasks 306-310.
+S330 2026-12-04 cleanup: removed duplicate open task 305 line from PLAN.md; audited src/ (largest file lib.rs 481 lines, no dead_code allows, no warnings, new helpers already tested); no code change.

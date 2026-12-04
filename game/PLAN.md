@@ -304,7 +304,6 @@
 - [x] 302. Roster "+N more" card tooltip lists the hidden chats' names. (N/A: already built in commit 60a6cb1, lib.rs hover branch.)
 - [x] 303. Stats card: "Longest wait for you" row (max seconds a needs-you chat waited, saved).
 - [x] 304. Achievement "Quick draw": answer a needs-you chat within 10 s.
-- [ ] 305. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 305. Shots at 800x500/1000x600/2200x1200, review overlaps (clean at all three, nothing to fix).
 - [ ] 306. Stats card: "Quick draws" count row (save.quick_draw total, not just a flag).
 - [ ] 307. Comms feed: a needs-you line older than 10 min shows a darker "stale" tint.
