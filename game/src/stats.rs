@@ -62,8 +62,12 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
         let c = if *got { Color32::from_rgb(0xff, 0xd7, 0x7a) } else { DIM };
         p.circle_filled(Pos2::new(ax + 15.0, y + 6.0), 3.5, alpha(c, if *got { 1.0 } else { 0.35 }));
         text(p, Pos2::new(ax + 26.0, y), Align2::LEFT_TOP, name, semibold(10.5), if *got { Color32::WHITE } else { DIM });
+        if let (false, Some(n)) = (*got, wonders_left(name, s)) { text(p, Pos2::new(ax + 200.0, y), Align2::RIGHT_TOP, &format!("{n} to go"), semibold(9.5), DIM); }
     }
 }
+
+/// Wonders still missing for the "10 wonders" achievement (None for any other entry).
+pub fn wonders_left(name: &str, s: &save::Save) -> Option<usize> { if name == "10 wonders" { Some(10usize.saturating_sub(s.wonders.len())) } else { None } }
 
 /// True when the single-column card (rows + achievements stacked) would not fit in `avail` px, so two columns are used.
 pub fn wide_layout(rows: usize, ach: usize, avail: f32) -> bool { 12.0 + (rows + ach + 1) as f32 * 18.0 > avail }
@@ -87,6 +91,15 @@ mod tests {
     fn wide_only_when_stacked_card_does_not_fit() {
         assert!(!wide_layout(12, 11, 600.0));
         assert!(wide_layout(12, 11, 300.0));
+    }
+
+    #[test]
+    fn wonders_left_counts_down() {
+        let mut s = save::Save::default();
+        assert_eq!(wonders_left("10 wonders", &s), Some(10));
+        assert_eq!(wonders_left("Combo of 5", &s), None);
+        for i in 0..12 { s.wonders.insert(format!("p{i}")); }
+        assert_eq!(wonders_left("10 wonders", &s), Some(0));
     }
 
     #[test]

@@ -119,3 +119,4 @@ S118 2026-12-04 size shots review 112: 800x500, 1000x600 viewed, no real overlap
 S119 2026-12-04 2000 steps achievement: list entry 31 + test; 120 tests green, 1600x900 shot ok (achievement list not re-shot).
 S120 2026-12-04 cleanup: no warnings, all files <500 lines, no dead code found; added 2 achievements tests (fresh edge cases, list length stable). 122 tests + check green, 1600x900 shot ok.
 S121 2026-12-04 500 chats achievement: list entry 32 + test; 123 tests + check green, 1600x900 shot ok (achievement list not re-shot).
+S122 2026-12-04 stats wonders to go: unearned "10 wonders" row shows "N to go" + test; 124 tests + check green, 1600x900 shot ok (stats card closed in shot, not viewed).
