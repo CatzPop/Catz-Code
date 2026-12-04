@@ -534,3 +534,4 @@ S532 2026-12-04 495: audited src sizes, max stats.rs 456 (under 480 threshold), 
 S533 2026-12-04 496: 1920x1080 shot with 2 projects/3 chats is clean; only nit is the ship label hugging its ring (for 497); no code change; task 497 open.
 S534 2026-12-04 497: ship/planet name label pushed 4px further from its ring (scene.rs); 268 tests pass, 1600x900 shot checked; no open tasks, next session plans a new round.
 S535 2026-12-04 498: ship/planet label level with COMMS now stops at the panel's left edge (scene.rs); 268 tests pass, 1280x720 shot checked (label sits close to the ship, fine); tasks 499-503 planned.
+S536 2026-12-04 499: 1100x650 6 projects/20 chats shot clean; only nit is 'Chat number 14' label overlapping Website's ship ring (for 501); no code change; tasks 500-503 open.
