@@ -547,4 +547,4 @@ The achievement ladder is already long (steps, wonders, chats, Matter, spent tie
 - [x] 513. Fix the worst nit found by 512 (if none, skip). (None, skipped.)
 - [x] 514. Shot at 2200x1200 with --projects 3 --chats 6, note nits.
 - [x] 515. Fix the worst nit found by 514 (if none, skip). (None, skipped.)
-- [ ] 516. Full check/test, note wall time.
+- [x] 516. Full check/test, note wall time.
