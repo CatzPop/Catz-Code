@@ -292,6 +292,7 @@ impl crate::GameView {
         s += &peak_line(self.rate.peak_today(today), self.rate.per_min());
         s += &idle_line(self.rate.idle(t));
         s += &yield_line(self.save.lifetime, self.save.tokens_fed);
+        s += &crate::upgrades::global_line(&self.save, self.save.matter);
         s
     }
 }

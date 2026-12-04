@@ -95,6 +95,12 @@ pub fn next_line(save: &crate::save::Save, path: &str, matter: u64) -> String {
     }
 }
 
+/// Tooltip line (leading newline) naming the cheapest global upgrade `matter` can buy right now; empty when none is affordable.
+pub fn global_line(save: &crate::save::Save, matter: u64) -> String {
+    let best = of_scope(Scope::Global).filter_map(|u| u.cost(save.level(crate::panel::GLOBAL_KEY, u.key)).map(|c| (c, u))).filter(|(c, _)| *c <= matter).min_by_key(|(c, _)| *c);
+    match best { Some((c, u)) => format!("\nCan buy: {} for {c} Matter", u.name), None => String::new() }
+}
+
 /// Matter spent on a system's upgrades so far (sum of the costs of every level bought).
 pub fn invested(save: &crate::save::Save, path: &str) -> u64 {
     of_scope(Scope::System).map(|u| (0..save.level(path, u.key)).filter_map(|l| u.cost(l)).fold(0u64, |a, c| a.saturating_add(c))).fold(0u64, |a, c| a.saturating_add(c))
@@ -149,6 +155,15 @@ mod tests {
         assert!(next_line(&s, "p", 0).contains("short"));
         for u in of_scope(Scope::System) { s.set_level("p", u.key, MAX_LEVEL); }
         assert_eq!(next_line(&s, "p", 999), "");
+    }
+
+    #[test]
+    fn global_line_needs_matter() {
+        let mut s = crate::save::Save::default();
+        assert_eq!(global_line(&s, 0), "");
+        assert_eq!(global_line(&s, 40), "\nCan buy: Decompressor for 40 Matter");
+        for u in of_scope(Scope::Global) { s.set_level(crate::panel::GLOBAL_KEY, u.key, MAX_LEVEL); }
+        assert_eq!(global_line(&s, 999_999), "");
     }
 
     #[test]
