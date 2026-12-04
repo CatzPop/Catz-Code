@@ -451,6 +451,10 @@ impl GameView {
                     tip.push((comms_tip::waited(look::now_ms() - c.s.last_ts), FontId::monospace(11.0), ASK));
                 }
             }
+            if tip.is_empty() && q.y < lay.comms.top() + 36.0 {
+                let counts = comms_tip::level_counts(chats.iter().map(|c| c.s.level));
+                if !counts.is_empty() { tip.push((counts, FontId::monospace(11.0), Color32::WHITE)); }
+            }
             if !tip.is_empty() { tooltip(&ui.painter_at(rect), q, rect, &tip); }
             if let Some(id) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.as_ref()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

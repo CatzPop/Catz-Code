@@ -315,3 +315,4 @@ S313 2026-12-04 290 Star tooltip gets 'Top chat today: name (tokens)' via hole_t
 S314 2026-12-04 291 Stats card gets 'Top chat today' row (stats::top_chat, tested, tooltip); check, 166 tests, 1600x900 shot ok. Card is closed in the shot, row not seen.
 S315 2026-12-04 292 Roster card tooltip gets 'today: N% of all tokens' (comms_tip::share_line, tested); check, 167 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
 S316 2026-12-04 293 N/A: planet tooltip already shows "active <ago>" (lib.rs Hit::Chat); no code changed, nothing re-run.
+S317 2026-12-04 294 Comms title hover (top 36px of card, no row under cursor) shows level counts via comms_tip::level_counts; check, 167 tests, 1600x900 shot ok. Tooltip needs hover, not seen.

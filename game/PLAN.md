@@ -293,5 +293,5 @@
 - [x] 291. Stats card: "Top chat today" row with tooltip.
 - [x] 292. Roster card tooltip: this chat's share of today's tokens (percent).
 - [x] 293. Planet tooltip: how long since last activity ("quiet 4m") for live chats. (N/A: tooltip already shows "active <ago>" from last_ts.)
-- [ ] 294. Comms title tooltip: hover shows counts by level.
+- [x] 294. Comms title tooltip: hover shows counts by level.
 - [ ] 295. Shots at 800x500/1000x600/2200x1200, review overlaps.
