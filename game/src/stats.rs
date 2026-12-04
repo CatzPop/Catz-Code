@@ -25,18 +25,18 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Chats finished today", achievements::chats_today(s, streak::today()).to_string()),
         ("Steps done today", achievements::steps_today(s, streak::today()).to_string()),
         ("Next Matter milestone", milestones::next(s.lifetime).map(milestones::label).unwrap_or_else(|| "all reached".to_string())),
-        ("Matter per day", look::fmt_tokens(per_day(s.lifetime, s.days_played))),
+        ("Matter per day", look::fmt_tokens(per_day(s.lifetime, s.days_played as u64))),
         ("Upgrades bought", upgrades_bought(s).to_string()),
         ("Matter invested", look::fmt_tokens(upgrades::invested_total(s))),
-        ("Matter per upgrade", look::fmt_tokens(per_day(upgrades::invested_total(s), upgrades_bought(s).min(u32::MAX as _) as u32))),
-        ("Matter per wonder", look::fmt_tokens(per_day(s.lifetime, s.wonders.len().min(u32::MAX as _) as u32))),
-        ("Matter per chat", look::fmt_tokens(per_day(s.lifetime, s.chats_done.min(u32::MAX as _) as u32))),
-        ("Matter per step", look::fmt_tokens(per_day(s.lifetime, s.steps_done.min(u32::MAX as _) as u32))),
-        ("Chats per day", per_day(s.chats_done, s.days_played).to_string()),
-        ("Steps per day", per_day(s.steps_done, s.days_played).to_string()),
-        ("Upgrades per day", per_day(upgrades_bought(s), s.days_played).to_string()),
-        ("Wonders per day", per_day(s.wonders.len() as u64, s.days_played).to_string()),
-        ("Tokens per chat", look::fmt_tokens(per_day(s.tokens_fed, s.chats_done.min(u32::MAX as _) as u32))),
+        ("Matter per upgrade", look::fmt_tokens(per_day(upgrades::invested_total(s), upgrades_bought(s)))),
+        ("Matter per wonder", look::fmt_tokens(per_day(s.lifetime, s.wonders.len() as u64))),
+        ("Matter per chat", look::fmt_tokens(per_day(s.lifetime, s.chats_done))),
+        ("Matter per step", look::fmt_tokens(per_day(s.lifetime, s.steps_done))),
+        ("Chats per day", per_day(s.chats_done, s.days_played as u64).to_string()),
+        ("Steps per day", per_day(s.steps_done, s.days_played as u64).to_string()),
+        ("Upgrades per day", per_day(upgrades_bought(s), s.days_played as u64).to_string()),
+        ("Wonders per day", per_day(s.wonders.len() as u64, s.days_played as u64).to_string()),
+        ("Tokens per chat", look::fmt_tokens(per_day(s.tokens_fed, s.chats_done))),
     ]
 }
 
@@ -98,7 +98,7 @@ pub fn wait_text(secs: u64) -> String {
 }
 
 /// Average Matter earned per played day (0 when no day was played yet).
-pub fn per_day(lifetime: u64, days: u32) -> u64 { if days == 0 { 0 } else { lifetime / days as u64 } }
+pub fn per_day(lifetime: u64, days: u64) -> u64 { if days == 0 { 0 } else { lifetime / days } }
 
 /// One-line explanation of a stats row (hover text); empty for an unknown label.
 pub fn row_tip(label: &str) -> &'static str {
@@ -331,6 +331,7 @@ mod tests {
         u.upgrades.entry("b".into()).or_default().insert("relay".into(), 3);
         assert_eq!((upgrades_bought(&u), upgrades_bought(&s)), (5, 0));
         assert_eq!((per_day(900, 3), per_day(5, 0)), (300, 0));
+        assert_eq!(per_day(u64::MAX, u32::MAX as u64 + 1), u64::MAX / (u32::MAX as u64 + 1));
         let mc = rows(&save::Save { lifetime: 900, chats_done: 3, steps_done: 9, ..Default::default() });
         assert_eq!(get(&mc, "Matter per step"), look::fmt_tokens(100));
         let cd = rows(&save::Save { chats_done: 9, days_played: 3, ..Default::default() });
