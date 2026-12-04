@@ -150,6 +150,8 @@ pub struct GameView {
     finished: HashMap<String, f32>,
     /// Hundredths of Matter left over from the Wonder bonus.
     wonder_rem: u64,
+    /// Event lines for the comms log (time in ms, text): newest last, at most 3, shown for 10 minutes.
+    notes: Vec<(f64, String)>,
     deco_rem: u64,
     /// Fractions left over from the per-system Beacon / Observatory / Shipyard bonuses.
     perk_rem: [u64; 4],
@@ -175,7 +177,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -337,7 +339,7 @@ impl GameView {
         }
         achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
         stats::draw(ui, &p, lay.comms.left() - 16.0, tl.y + 70.0, &mut self.stats_open, &self.save); // after the goal bars so the card covers them
-        let comms_rows = comms(&p, lay.comms, &chats, &systems);
+        let comms_rows = comms(&p, lay.comms, &chats, &systems, &self.notes);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
         if snap.ready && chats.is_empty() {
             let msg = if systems.is_empty() { "No projects or chats yet" } else { "Start a chat to feed the hole" };

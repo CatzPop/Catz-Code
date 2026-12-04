@@ -338,7 +338,7 @@ pub(crate) fn collapse_repeats(order: Vec<(f64, String, Color32, Color32)>) -> V
 
 /// Comms log: failed / needs-you chats on top, then newest first: what each chat did last.
 /// Returns each drawn row as (rect, full line, shown line, colour) so the caller can tooltip the cut ones.
-pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) -> Vec<(Rect, String, String, Color32)> {
+pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], notes: &[(f64, String)]) -> Vec<(Rect, String, String, Color32)> {
     let mut rows = vec![];
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
@@ -350,7 +350,10 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) ->
         let what = s.last_activity.as_deref().filter(|a| !a.is_empty()).unwrap_or(&s.label);
         (s.last_ts, format!("{}: {}", s.name, what), col, ch.sys.map_or(DIM, |i| systems[i].color))
     }).collect();
+    let gold = Color32::from_rgb(255, 210, 90);
+    let now = now_ms();
     let mut order = collapse_repeats(order);
+    for (ts, line) in notes.iter().filter(|(ts, _)| now - ts < 600_000.0) { order.insert(0, (*ts, line.clone(), gold, gold)); }
     let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
     order.truncate(fits);
     let mut y = r.top() + 38.0;

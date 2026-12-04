@@ -138,6 +138,7 @@ fn wonder_fires_pulse() {
     frame(&mut gv, &ctx, &snap, 0.2);
     assert!(gv.save.wonders.contains("D:/p0"));
     assert!(gv.fx.iter().any(|x| matches!(x.kind, FxKind::Pulse { .. })), "pulse fired");
+    assert!(gv.notes.iter().any(|(_, s)| s.starts_with("Wonder lit: ")), "comms note added");
 }
 
 /// Ship trail dots sit behind the heading and fade outward.
