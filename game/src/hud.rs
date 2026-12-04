@@ -57,11 +57,12 @@ pub(crate) fn matter_size(avail: f32, chars: usize) -> f32 {
 /// Title subtitle: the longest wording that fits `room` px (6.8 px per char), falling back to the short form.
 pub(crate) fn subtitle(systems: usize, worlds: usize, today: u64, lifetime: u64, wtxt: &str, room: f32) -> String {
     let fits = |s: &str| s.chars().count() as f32 * 6.8 <= room;
-    let long = format!("{systems} systems · {worlds} worlds · {} tokens fed to the hole today · lifetime {} Matter{wtxt}", fmt_tokens(today), fmt_tokens(lifetime));
+    let counts = format!("{systems} {} · {worlds} {}", if systems == 1 { "system" } else { "systems" }, if worlds == 1 { "world" } else { "worlds" });
+    let long = format!("{counts} · {} tokens fed to the hole today · lifetime {} Matter{wtxt}", fmt_tokens(today), fmt_tokens(lifetime));
     if fits(&long) { return long; }
-    let mid = format!("{systems} systems · {worlds} worlds · {} today · lifetime {} Matter{wtxt}", fmt_tokens(today), fmt_tokens(lifetime));
+    let mid = format!("{counts} · {} today · lifetime {} Matter{wtxt}", fmt_tokens(today), fmt_tokens(lifetime));
     if fits(&mid) { return mid; }
-    format!("{systems} systems · {worlds} worlds · {} today", fmt_tokens(today))
+    format!("{counts} · {} today", fmt_tokens(today))
 }
 
 #[cfg(test)]
@@ -86,6 +87,14 @@ mod tests {
         assert!(s.contains("systems"));
         let roomy = subtitle(2, 3, 5_000, 2_500_000, "", 2000.0);
         assert!(roomy.contains("lifetime 2.5M Matter"));
+    }
+
+    #[test]
+    fn subtitle_singular_counts() {
+        let s = subtitle(1, 1, 5, 5, "", 2000.0);
+        assert!(s.starts_with("1 system · 1 world · "), "{s}");
+        let p = subtitle(2, 0, 5, 5, "", 2000.0);
+        assert!(p.starts_with("2 systems · 0 worlds · "), "{p}");
     }
 
     #[test]
