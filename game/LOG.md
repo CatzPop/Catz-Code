@@ -292,3 +292,4 @@ S290 2026-12-04 cleanup: audited src (no warnings, no dead_code allows, largest 
 S291 2026-12-04 270 Stats card gets 'Matter per step' row + tip (20 rows, test); check, 149 tests, 1600x900 shot ok (card closed in shot).
 S292 2026-12-04 271 Hole tooltip gets '"n chats finished today"' line (hole_tip::done_line, test); check, 150 tests, 1600x900 shot ok. Hover not seen in a shot.
 S293 2026-12-04 272 Roster card hover tooltip (name, project, status in words; comms_tip::card_tip, test); check, 151 tests, 1600x900 shot ok. Hover not seen in a shot.
+S294 2026-12-04 273 Daily-goal toast ('Daily goal reached: 5 steps', toasts::draw_goal_toast, rides the goal_flash unmet->met edge so once per day, lowest toast priority; label test); check, 152 tests, 1600x900 shot ok. Toast not seen in a shot.

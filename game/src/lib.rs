@@ -319,6 +319,7 @@ impl GameView {
           let age = t - self.goal_flash;
           if age < achievements::FLASH_SECS { ui.ctx().request_repaint(); }
           achievements::draw_goal(&p, at, &self.save, td, age);
+          self.draw_goal_toast(&p, tl, t);
           let (rd, rw) = achievements::goal_rects(at);
           ui.interact(rd, ui.scope_id().with("game_goal_day"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, false));
           ui.interact(rw, ui.scope_id().with("game_goal_week"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, true)); }

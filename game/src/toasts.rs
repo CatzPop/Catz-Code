@@ -40,4 +40,26 @@ impl GameView {
         }
         if let (Some(t0), None, None, None, None) = (self.rate.toast, self.toast, self.ach_toast, &self.wonder_toast, self.streak_toast) { let a = milestones::alpha(t - t0); if a <= 0.0 && t - t0 > 0.3 { self.rate.toast = None; } else { rate::draw_toast(p, tl + Vec2::new(2.0, 48.0), a, self.save.best_rate); } }
     }
+
+    /// The daily-goal toast: shown for a few seconds after the goal bar flashes (it fires only on the unmet -> met change, so once per day), below every other toast.
+    pub(crate) fn draw_goal_toast(&self, p: &Painter, tl: Pos2, t: f32) {
+        if self.toast.is_some() || self.ach_toast.is_some() || self.wonder_toast.is_some() || self.streak_toast.is_some() || self.rate.toast.is_some() { return; }
+        let a = milestones::alpha(t - self.goal_flash);
+        if a <= 0.0 { return; }
+        let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
+        p.rect_filled(r, 12.0, alpha(Color32::from_rgb(40, 32, 8), 0.85 * a));
+        p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 215, 90), 0.8 * a)), egui::StrokeKind::Inside);
+        text(p, r.center(), Align2::CENTER_CENTER, &goal_label(crate::achievements::DAILY_GOAL), semibold(11.5), alpha(Color32::from_rgb(255, 225, 130), a));
+    }
+}
+
+/// Text of the daily-goal toast for a goal of `goal` steps.
+pub(crate) fn goal_label(goal: u32) -> String { format!("Daily goal reached: {goal} steps") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goal_label_names_the_goal() { assert_eq!(goal_label(5), "Daily goal reached: 5 steps"); }
 }
