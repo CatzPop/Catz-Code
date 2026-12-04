@@ -462,3 +462,4 @@ S460 2026-12-04 cleanup: clippy fixes (div_ceil in paint.rs, merged identical br
 S461 2026-12-04 430: shots at 1600x900/1000x600/800x500 reviewed, no overlaps or nits; no code change (check/test not rerun, last green S460: 237 tests).
 S462 2026-12-04 431: test clicking_a_dense_grid_never_panics (16x12 grid, 3 sizes); added round 45 (432-436); 238 tests pass, 1600x900 shot clean; test-only change.
 S463 2026-12-04 432: test chat_levels_cycling_every_frame_never_panic (60 frames, levels rotated per chat); 239 tests pass, 1600x900 shot clean; test-only change.
+S464 2026-12-04 433: test huge_mixed_board_draws_and_panel_opens (500 mixed steps, click every system at 1000x600); 240 tests pass, 1600x900 shot clean; test-only change.
