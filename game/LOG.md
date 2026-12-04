@@ -83,3 +83,4 @@ S82 2026-12-04 Hole labels dodge captions: GameView.captions filled in scene::sy
 S83 2026-12-04 Hole labels dodge next-step titles: scene.rs pushes the title rect into captions; 97 tests + check green, 800x500 shot shows WEEK clear of Blog's '4. Step 4' (1600x900 shot ran, not re-read).
 S84 2026-12-04 Next-step title backing: dark pill behind the title in scene.rs (Blog's lane no longer cuts through '4. Step 4'); added tasks 82-87.
 S85 2026-12-04 Next-step title flips below its star when it collides with an earlier caption (scene.rs); 97 tests + check green, 1600x900 shot ok (no collision visible there, flip path not exercised by a test).
+S86 2026-12-04 Roster project-colour marker: already present as the 4px left bar on every card (paint.rs roster); no code change, task closed as N/A.

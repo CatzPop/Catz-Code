@@ -81,7 +81,7 @@
 - [x] 80. Also let hole_labels dodge the "next step" title text (WEEK label now grazes Blog's "4. Step 4" at 800x500).
 - [x] 81. Dark backing pill behind the next-step title so lanes/ships never make it hard to read.
 - [x] 82. Next-step title: if it still collides with another system's caption, flip it below its star.
-- [ ] 83. Roster cards: tiny dot showing the chat's project colour at the left edge (readable when the project name is cut).
+- [x] 83. Roster cards: tiny dot showing the chat's project colour at the left edge (readable when the project name is cut). (N/A: every card already has a 4px project-colour bar on its left edge, paint.rs roster.)
 - [ ] 84. Comms log: hover a line shows the full text (long tool names are cut).
 - [ ] 85. Achievement "Full house": all systems have at least one live chat at once.
 - [ ] 86. Stats card: lifetime chats finished row (saved).
