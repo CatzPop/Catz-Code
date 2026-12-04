@@ -68,9 +68,25 @@ pub fn waiting_list_stale(names: &[&str], max: usize, stale: usize) -> String {
     s
 }
 
+/// How far a wait has run toward the 10 minute "stale" mark: 0 (just now / unknown time) .. 1 (10+ min). ms in, no panics on junk.
+pub fn wait_fraction(last_ts: f64, now: f64) -> f32 {
+    if !(last_ts > 0.0) || !now.is_finite() { return 0.0; }
+    (((now - last_ts) / 600_000.0).clamp(0.0, 1.0)) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_fraction_runs_to_ten_minutes() {
+        assert_eq!(wait_fraction(0.0, 1e12), 0.0);
+        assert_eq!(wait_fraction(f64::NAN, 1e12), 0.0);
+        assert_eq!(wait_fraction(1e12, f64::NAN), 0.0);
+        assert_eq!(wait_fraction(1e12, 1e12 - 5.0), 0.0);
+        assert!((wait_fraction(1e12, 1e12 + 300_000.0) - 0.5).abs() < 1e-6);
+        assert_eq!(wait_fraction(1e12, 1e12 + 9e6), 1.0);
+    }
 
     #[test]
     fn badge_only_when_several_wait() {
