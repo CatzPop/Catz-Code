@@ -396,8 +396,9 @@ impl GameView {
         achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
-        if snap.ready && chats.is_empty() && systems.is_empty() {
-            text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, "No projects or chats yet", semibold(13.0), DIM);
+        if snap.ready && chats.is_empty() {
+            let msg = if systems.is_empty() { "No projects or chats yet" } else { "Start a chat to feed the hole" };
+            text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, msg, semibold(13.0), DIM);
         }
 
         // Clicks: one sense over the whole scene, the target picked from the pointer (roster card, else the nearest planet, else a star).

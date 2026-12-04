@@ -54,3 +54,4 @@ S53 2026-12-04 Matter rate: rate.rs sliding 5-min window, '+N/min' in HUD subtit
 S54 2026-12-04 goal-bar overlap: layout() ring rotation now also avoids constellations covering the goal bar (800x500 shot clean, 1600x900 ok); 79 tests + check green. Not verified: other sizes/counts beyond these two shots.
 S55 2026-12-04 best Matter rate: Save.best_rate (saved), 'Best Matter rate' row in stats card, updated from HUD rate; 79 tests + check green, shot ok. Not verified: card live (closed in shot).
 S56 2026-12-04 Matter hover: hovering the HUD subtitle shows rate + next milestone with ETA (milestones::next/hover, tested); 80 tests + check green, shot ok. Not verified: hover live.
+S57 2026-12-04 idle hint: 'Start a chat to feed the hole' shows when systems exist but no chats; 80 tests + check green, shot (5 projects, 0 chats) ok.
