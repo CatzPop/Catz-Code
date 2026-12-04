@@ -328,10 +328,10 @@ impl GameView {
             Some(r) if r > 0 => { if r > self.save.best_rate { self.save.best_rate = r; self.save.best_rate_day = streak::today(); self.dirty = true; } format!("{wtxt} · +{r}/min") }
             _ => wtxt,
         };
-        let mut sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
+        let mut sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {} Matter{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         let room = lay.comms.left() - 16.0 - (tl.x + 2.0);
         if sub.chars().count() as f32 * 6.8 > room {
-            sub = format!("{} systems · {} worlds · {} today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
+            sub = format!("{} systems · {} worlds · {} today · lifetime {} Matter{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         }
         if sub.chars().count() as f32 * 6.8 > room {
             sub = format!("{} systems · {} worlds · {} today", systems.len(), chats.len(), fmt_tokens(snap.tokens_today));
