@@ -407,4 +407,4 @@
 - [x] 405. Test: step ring markers clear of all HUD buttons at 900x600 and 700x500.
 - [x] 406. Step tag: avoid sitting on its own planet's lane line (try the other side of the ring).
 - [x] 407. Test: step tag rects never cross the lane polyline at 1600x900.
-- [ ] 408. Shots at three sizes, review.
+- [x] 408. Shots at three sizes, review. (1600x900, 900x600 clean; no nits.)

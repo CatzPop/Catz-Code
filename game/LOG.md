@@ -435,3 +435,4 @@ S433 2026-12-04 404: next-step ring and tag are both skipped when the ring is wi
 S434 2026-12-04 405: test step_rings_clear_of_hud_buttons (ring caption rects vs buttons at 900x600, 700x500); 219 tests pass, 1600x900 shot fine; task 406 (lane dodge) looks already built in scene.rs, verify next.
 S435 2026-12-04 406: lane dodge for the step tag already in scene.rs (slides sideways off the lane polyline); verified by code read, tests and 1600x900 shot; no code change; 407 (test) open.
 S436 2026-12-04 407: test step_tags_clear_of_own_lane (tags vs own lane polyline, 1600x900); also scene.rs now keeps the flipped-below tag off the lane (tag_lanes field for tests); 220 tests pass, 1600x900 shot fine; 408 (shots review) open.
+S437 2026-12-04 408: reviewed shots at 1600x900 and 900x600; clean, no nits; no code change; PLAN has no open tasks, next session adds new ones.
