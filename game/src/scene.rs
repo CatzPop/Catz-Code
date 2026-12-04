@@ -120,6 +120,7 @@ impl GameView {
         self.star_at.insert(sys.path.clone(), c);
         let col = sys.color;
         // Constellation over the star.
+        let mut pending_title: Option<(Pos2, f32, f32, String)> = None;
         let mut lit_label = format!("{} chat{}", sys.chats.len(), if sys.chats.len() == 1 { "" } else { "s" });
         if let Some(b) = sys.board.filter(|b| !b.steps.is_empty()) {
             let n = b.steps.len();
@@ -163,13 +164,8 @@ impl GameView {
                       let lane: Vec<Pos2> = (0..=32).map(|i| paint::bez(c, ctrl, e, i as f32 / 32.0)).collect();
                       let hits = |x: f32| { let r = Rect::from_min_max(Pos2::new(x - tw / 2.0 - 4.0, q.y - 27.0), Pos2::new(x + tw / 2.0 + 4.0, q.y - 9.0)); lane.iter().any(|&a| r.contains(a)) };
                       if hits(x) { let step = tw / 2.0 + 14.0; if let Some(nx) = [x - step, x + step].into_iter().find(|&nx| !hits(nx) && nx - tw / 2.0 > lay.roster.left() - 16.0 && nx + tw / 2.0 < lay.comms.right()) { x = nx; } } }
-                    // Collides with another caption: flip below the star.
-                    let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
-                    let dy = if self.captions.iter().any(|r| r.intersects(above)) { 36.0 } else { 0.0 };
-                    let tr = above.translate(Vec2::new(0.0, dy));
-                    p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
-                    text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
-                    self.captions.push(tr);
+                    // Painted after this system's own caption is known (below), so it can dodge it too.
+                    pending_title = Some((q, x, tw, title));
                     // The next-step node itself also counts, so the 5H/WEEK pills dodge it.
                     self.captions.push(Rect::from_center_size(q, Vec2::splat(14.0)));
                 } else if s.status == Status::Working {
@@ -234,6 +230,15 @@ impl GameView {
         text(p, Pos2::new(c.x, ny + 16.0), Align2::CENTER_TOP, &lit_label, semibold(10.0), alpha(col, 0.95));
         let cw = text_w(p, &name, bold(13.0)).max(text_w(p, &lit_label, semibold(10.0)));
         let cap = Rect::from_min_max(Pos2::new(c.x - cw / 2.0, ny), Pos2::new(c.x + cw / 2.0, ny + 29.0));
+        if let Some((q, x, tw, title)) = pending_title {
+            // Collides with another caption (this system's own included): flip below the star.
+            let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
+            let dy = if self.captions.iter().chain(std::iter::once(&cap)).any(|r| r.intersects(above.expand(2.0))) { 36.0 } else { 0.0 };
+            let tr = above.translate(Vec2::new(0.0, dy));
+            p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
+            text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
+            self.captions.push(tr);
+        }
         self.captions.push(cap);
         if !sys.path.is_empty() { self.name_at.insert(sys.path.clone(), cap); }
     }

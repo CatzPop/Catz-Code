@@ -327,4 +327,4 @@
 - [x] 325. Roster: busiest-project name gets a small dot in its card tag (stats::busiest).
 - [x] 326. Stats card: "Best Matter day" saved max of Matter earned in one day.
 - [x] 327. Shots at 800x500/1000x600/2200x1200, review overlaps (only Space shooter "4. Step 4" title grazes its caption at 1000x600; left).
-- [ ] 328. Space shooter-style next-step title: at 1000x600 nudge it off the system caption when they touch.
+- [x] 328. Space shooter-style next-step title: at 1000x600 nudge it off the system caption when they touch.

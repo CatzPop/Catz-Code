@@ -353,3 +353,4 @@ S351 2026-12-04 324 Hole tooltip pace line (hole_tip::done_pace, UTC day, needs 
 S352 2026-12-04 325 Roster: busiest system's chat cards get a dot before the project tag (paint::busiest_system, tag width shrinks 8px; 182 tests, check ok, 1600x900 shot ok).
 S353 2026-12-04 326 Stats card 'Best Matter day' (save matter_day/_n/best_matter_day, achievements::note_matter; 183 tests, check ok, 1600x900 shot ok). Stats card not seen open.
 S354 2026-12-04 327 Shots 800x500/1000x600/2200x1200 reviewed: no breakage; next-step title grazes Space shooter caption at 1000x600 (added task 328). No code change.
+S355 2026-12-04 328 Next-step title now painted after its own system caption is known, so it dodges it too (scene.rs pending_title; 183 tests, check ok, 1600x900 shot ok). 1000x600 not re-viewed.
