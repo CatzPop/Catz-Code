@@ -193,4 +193,16 @@ mod tests {
         assert!(Save::from_text("catz-game-save 1\nmatter -3\n").is_none());
         assert!(Save::from_text("").is_none());
     }
+
+    #[test]
+    fn malformed_lines_reject_and_odd_paths_survive() {
+        assert!(Save::from_text("catz-game-save 1\nmatter\n").is_none(), "key without a value");
+        assert!(Save::from_text("catz-game-save 1\nup x beacon p\n").is_none(), "non-numeric level");
+        assert!(Save::from_text("catz-game-save 1\nup 2 beacon\n").is_none(), "missing path");
+        assert!(Save::from_text("catz-game-save 2\nmatter 3\n").is_none(), "unknown version");
+        let mut s = Save::default();
+        s.set_level("C:/a b/c  d", "beacon", 2);
+        s.wonders.insert("C:/with space/x".to_string());
+        assert_eq!(Save::from_text(&s.to_text()), Some(s));
+    }
 }

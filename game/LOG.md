@@ -158,3 +158,4 @@ S156 2026-12-04 147 Big spender V (1B spent) achievement + test; check, 110 test
 S157 2026-12-04 148 Combo of 40 achievement + test row; check, 110 tests, 1600x900 shot ok.
 S158 2026-12-04 149 10000 chats finished achievement + test row; check, 110 tests, 1600x900 shot ok.
 S159 2026-12-04 150 1000 days played achievement + test row; check, 110 tests, 1600x900 shot ok.
+S160 2026-12-04 cleanup: no dead code, no unwrap, all files <500 lines; added save.rs malformed-line/odd-path test; check, 111 tests, 1600x900 shot ok.
