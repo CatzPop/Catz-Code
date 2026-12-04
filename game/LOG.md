@@ -454,3 +454,4 @@ S452 2026-12-04 422: test two_hundred_chats_ready_in_one_frame_draws (tests_robu
 S453 2026-12-04 423: test board_shrinking_to_zero_between_frames_draws (tests_robust.rs); 232 tests pass, 1600x900 shot clean; test-only change.
 S454 2026-12-04 424: test resize_every_frame_keeps_layout_inside (tests_robust.rs, 10 sizes incl. 300x200 and 2400x1400); 233 tests pass, 1600x900 shot clean; test-only change.
 S455 2026-12-04 425: shots at 1600x900, 1000x600, 800x500 reviewed, clean, no nits; 233 tests pass; no code change.
+S456 2026-12-04 426: test weird_usage_percentages_draw (NaN/neg/inf/1e9; tests_robust.rs); added round 44 (426-430) to PLAN.md; 234 tests pass, 1600x900 shot clean; test-only change.

@@ -428,3 +428,10 @@
 - [x] 423. Test: a project whose board shrinks from 10 steps to 0 between frames draws without panic.
 - [x] 424. Test: window resized every frame across 10 sizes (300x200..2400x1400) keeps layout inside the rect.
 - [x] 425. Shots at three sizes, review, note nits. (1600x900, 1000x600, 800x500 clean; no nits.)
+
+## Round 44 (S456)
+- [x] 426. Test: five_hour_pct / week_pct set to NaN, negative, infinity and 1e9 draw without panic.
+- [ ] 427. Test: project and chat names that are empty, very long (5000 chars) or contain newlines/emoji draw.
+- [ ] 428. Test: selected id that matches no chat draws; selecting every chat in turn draws.
+- [ ] 429. Test: clicking the centre of every layout system and the hole never panics (no input beyond pointer events).
+- [ ] 430. Shots at three sizes, review, note nits.

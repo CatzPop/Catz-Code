@@ -240,6 +240,21 @@ fn board_shrinking_to_zero_between_frames_draws() {
     for f in 0..5 { frame(&mut gv, &ctx, &snap, 2.0 + f as f64 / 60.0); }
 }
 
+/// Usage percentages from the app can be NaN, negative, infinite or absurd: drawing must not panic.
+#[test]
+fn weird_usage_percentages_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut gv = GameView::new().without_save();
+    let vals = [f64::NAN, -50.0, f64::INFINITY, f64::NEG_INFINITY, 1e9, 0.0, 100.0];
+    for (i, &v) in vals.iter().enumerate() {
+        let mut snap = demo::world(3, 6);
+        snap.five_hour_pct = Some(v);
+        snap.week_pct = Some(vals[(i + 1) % vals.len()]);
+        for f in 0..4 { frame(&mut gv, &ctx, &snap, i as f64 + f as f64 / 60.0); }
+    }
+}
+
 /// The window is resized every frame across ten sizes (tiny to huge): drawing never panics, and the layout's
 /// systems, roster and comms box stay inside the rect.
 #[test]
