@@ -11,6 +11,15 @@ pub fn decompressor_gain(gain: u64, level: u32, rem: &mut u64) -> u64 {
     gain.saturating_add(scaled / 100)
 }
 
+/// Extra Matter on `base` for a system upgrade `key` at `level` (Beacon: token Matter, Observatory: steps, Shipyard: chats).
+/// Returns only the extra; `rem` keeps the fraction (in hundredths).
+pub fn system_extra(base: u64, key: &str, level: u32, rem: &mut u64) -> u64 {
+    let pct = upgrades::find(key).map(|u| u.effect_pct(level) as u64).unwrap_or(0);
+    let scaled = base.saturating_mul(pct).saturating_add(*rem);
+    *rem = scaled % 100;
+    scaled / 100
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +61,17 @@ mod tests {
         let total: u64 = (0..20).map(|_| decompressor_gain(1, 1, &mut rem)).sum();
         assert_eq!(total, 21); // 20 base + 20 * 5% = 1
         assert_eq!(decompressor_gain(u64::MAX, 10, &mut rem), u64::MAX);
+    }
+
+    #[test]
+    fn system_extra_scales_and_keeps_fraction() {
+        let mut rem = 0;
+        assert_eq!(system_extra(10, "beacon", 0, &mut rem), 0);
+        assert_eq!(system_extra(10, "nope", 5, &mut rem), 0);
+        assert_eq!(system_extra(10, "beacon", 5, &mut rem), 5); // +50%
+        let total: u64 = (0..10).map(|_| system_extra(1, "beacon", 1, &mut rem)).sum();
+        assert_eq!(total, 1); // 10 x 10%
+        assert_eq!(system_extra(u64::MAX, "shipyard", 10, &mut rem), u64::MAX / 100);
     }
 
     #[test]

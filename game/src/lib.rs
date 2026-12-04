@@ -190,6 +190,8 @@ pub struct GameView {
     /// Hundredths of Matter left over from the Wonder bonus.
     wonder_rem: u64,
     deco_rem: u64,
+    /// Fractions left over from the per-system Beacon / Observatory / Shipyard bonuses.
+    perk_rem: [u64; 3],
     /// "Burn bright" toggle and the smoothed flare of the hole.
     burn: flare::Burn,
     flare_now: f32,
@@ -198,7 +200,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, burn: flare::Burn::default(), flare_now: 0.0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0 } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -245,6 +247,7 @@ impl GameView {
         if stale { self.fx.clear(); self.born.clear(); }
         let mut earned = economy::Events::default();
         let mut wonder_reward = 0u64;
+        let mut extra = 0u64;
         if let (Some(old), false, true) = (&self.seen, stale, snap.ready) {
             for ch in chats {
                 let s = ch.s;
@@ -257,12 +260,15 @@ impl GameView {
                         if was == Level::You && s.level != Level::You { if let Some(t0) = self.waiting.remove(sid) { self.combo.answered(t - t0, t); } }
                         if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
-                        if was == Level::Busy && s.level == Level::Ready { earned.chats_done += 1; }
+                        if was == Level::Busy && s.level == Level::Ready {
+                            earned.chats_done += 1;
+                            extra += balance::system_extra(economy::CHAT_DONE, "shipyard", self.save.level(&path, "shipyard"), &mut self.perk_rem[2]);
+                        }
                     }
                 }
                 if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
                     if is > was {
-                        earned.tokens += is - was;
+                        earned.tokens = earned.tokens.saturating_add(is - was).saturating_add(balance::system_extra(is - was, "beacon", self.save.level(&path, "beacon"), &mut self.perk_rem[0]));
                         let n = (1 + (is - was) / 20_000).min(4) as usize;
                         for k in 0..n { self.fx.push(Fx { t0: t + k as f32 * 0.18, kind: FxKind::Packet { path: path.clone(), col: tool_col(s.last_activity.as_deref()) } }); }
                     }
@@ -274,6 +280,7 @@ impl GameView {
                 for st in b.steps.iter().filter(|st| ids.contains(&st.id) && !was.contains(&st.id)) {
                     self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
                     earned.steps_done += 1;
+                    extra += balance::system_extra(economy::STEP_DONE, "observatory", self.save.level(path, "observatory"), &mut self.perk_rem[1]);
                 }
                 if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
                     wonder_reward += wonders::REWARD;
@@ -282,7 +289,7 @@ impl GameView {
             }
         }
         self.waiting.retain(|id, _| now.level.get(id).is_some_and(|&(l, _)| l == Level::You));
-        let gain = economy::income(earned, &mut self.carry);
+        let gain = economy::income(earned, &mut self.carry).saturating_add(extra);
         let gain = balance::decompressor_gain(gain, self.save.level(panel::GLOBAL_KEY, "decompressor"), &mut self.deco_rem);
         let gain = self.combo.apply(gain, t);
         let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);
