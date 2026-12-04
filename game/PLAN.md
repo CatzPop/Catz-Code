@@ -137,4 +137,4 @@
 - [x] 136. Achievement "300 days played" (days_played).
 - [x] 137. Achievement "Combo of 30" (best_combo).
 - [x] 138. Achievement "5000 chats finished".
-- [ ] 139. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 139. Shots at 800x500/1000x600/2200x1200, review overlaps. (No new overlaps seen.)

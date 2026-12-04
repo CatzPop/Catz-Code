@@ -145,3 +145,4 @@ S143 2026-12-04 135 float "+N" also dodges captions vertically (dodge_y after th
 S144 2026-12-04 136 300 days played achievement + test; check, 138 tests, 1600x900 shot ok.
 S145 2026-12-04 137 Combo of 30 achievement + test; check, 139 tests, 1600x900 shot ok.
 S146 2026-12-04 138 5000 chats finished achievement + test; check, 140 tests, 1600x900 shot ok.
+S147 2026-12-04 139 Shot review at 800x500/1000x600/2200x1200: no new overlaps; no code change.
