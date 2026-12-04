@@ -443,3 +443,4 @@ S441 2026-12-04 411: test many_chats_roster_inside_screen_with_more_card (layout
 S442 2026-12-04 412: comms panel shows a '+N more' footer when rows are cut (comms::split_more, tested); 225 tests pass, 1600x900 shot fine (+4 more visible).
 S443 2026-12-04 413: N/A, no hourly Matter history exists (rate.rs keeps a 5-minute window), tooltip already shows projected per-hour pace; docs-only change, no code touched.
 S444 2026-12-04 414: shots at 800x500, 1600x900 and empty 1000x600 reviewed, all clean; no code touched. No open tasks left, next session should append new ones.
+S445 2026-12-04 415: test one project owning all chats draws (226 tests pass); shot at 1600x900 reviewed, clean; appended tasks 416-419.

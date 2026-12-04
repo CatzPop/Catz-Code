@@ -414,3 +414,10 @@
 - [x] 412. Comms panel: when more rows than fit, last line says "+N more" (check if it exists first).
 - [x] 413. Hole tooltip: show Matter earned in the last hour next to the per-hour rate (check first). (N/A: only a 5-minute rate window exists, no hourly history; the tooltip already shows the projected per-hour pace.)
 - [x] 414. Shots at three sizes, review. (800x500, 1600x900, empty 1000x600: clean, no nits.)
+
+## Round 42 (S445)
+- [x] 415. Test: one project owning all chats (plus chats in no project) draws without panic.
+- [ ] 416. Test: chats whose `started_at` is after `last_ts` (or both 0) draw and rank without panic.
+- [ ] 417. Test: board with duplicate step ids and a stage index past the end draws.
+- [ ] 418. Test: world flips ready=false then true mid-run does not score the backlog.
+- [ ] 419. Shots at three sizes, review.

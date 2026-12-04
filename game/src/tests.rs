@@ -338,6 +338,17 @@ fn triple_the_max_systems_and_chats_draws() {
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
 
+/// One project owning every chat (plus chats in no project): draws and the extra planets do not panic.
+#[test]
+fn one_project_owns_all_chats_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(1, MAX_CHATS * 2);
+    for (i, c) in snap.chats.iter_mut().enumerate() { c.project = if i % 5 == 4 { None } else { Some(0) }; }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
+
 /// Day rollover: the counter drops to zero, then grows again. The drop feeds nothing and never underflows; only the new growth counts.
 #[test]
 fn tokens_today_rollover_feeds_nothing() {
