@@ -214,3 +214,13 @@ fn token_delta_feeds_and_fx_capped() {
     frame(&mut gv, &ctx, &snap, 0.4);
     assert!(gv.fx.len() <= 80, "fx capped, got {}", gv.fx.len());
 }
+
+/// Comms log: failed first, then needs-you, then the rest; newest first inside each group; silent chats left out.
+#[test]
+fn comms_failed_and_you_first() {
+    let mk = |name: &str, level: Level, ts: f64| ChatInfo { name: name.into(), level, last_ts: ts, ..Default::default() };
+    let infos = [mk("old-busy", Level::Busy, 5.0), mk("new-busy", Level::Busy, 9.0), mk("you", Level::You, 1.0), mk("bad", Level::Failed, 2.0), mk("silent", Level::Busy, 0.0)];
+    let chats: Vec<Chat> = infos.iter().map(|s| Chat { s, sys: None }).collect();
+    let names: Vec<&str> = paint::comms_order(&chats).iter().map(|c| c.s.name.as_str()).collect();
+    assert_eq!(names, ["bad", "you", "new-busy", "old-busy"]);
+}

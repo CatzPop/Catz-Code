@@ -63,3 +63,4 @@ S62 2026-12-04 weekly goal: second bar '0/20 steps this week' under the daily on
 S63 2026-12-04 matter spent: Save.spent (saved, bumped in panel::buy) shown as 'Matter spent' row in stats card; 83 tests + check green, shot 1600x900 ok (card closed in shot, row not seen live).
 S64 2026-12-04 prestige crown: perks::maxed/crown, gold crown over a star with all system upgrades at max (unit-tested); 84 tests + check green, shot 1600x900 ok but crown not seen live (no maxed system in default demo).
 S65 2026-12-04 wonder hover: gallery pills return rects, hover shows name, path and total bonus (wonders::hover, tested); 85 tests + check green, shot 1600x900 ok, hover itself not seen live (no wonders in demo).
+S66 2026-12-04 comms order: failed then needs-you chats listed first, newest first inside each group (paint::comms_order, tested); level colours already existed; 86 tests + check green, shot 1600x900 ok (needs-you rows on top).

@@ -305,20 +305,27 @@ pub(crate) fn beacon(p: &Painter, c: Pos2, col: Color32) {
     p.circle_stroke(c, 5.0, Stroke::new(1.2, alpha(col, 0.6)));
 }
 
-/// Comms log, newest first: what each chat did last.
+/// Chats with activity for the comms log: failed and needs-you first, each group newest first.
+pub(crate) fn comms_order<'a>(chats: &'a [Chat<'a>]) -> Vec<&'a Chat<'a>> {
+    let mut v: Vec<&Chat> = chats.iter().filter(|c| c.s.last_ts > 0.0).collect();
+    let rank = |l: Level| match l { Level::Failed => 0, Level::You => 1, _ => 2 };
+    v.sort_by(|a, b| rank(a.s.level).cmp(&rank(b.s.level)).then(b.s.last_ts.partial_cmp(&a.s.last_ts).unwrap_or(std::cmp::Ordering::Equal)));
+    v
+}
+
+/// Comms log: failed / needs-you chats on top, then newest first: what each chat did last.
 pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, "COMMS", FontId::monospace(11.0), WARM);
     // (time, line, text colour, side mark colour)
-    let mut order: Vec<(f64, String, Color32, Color32)> = chats.iter().filter(|c| c.s.last_ts > 0.0).map(|ch| {
+    let mut order: Vec<(f64, String, Color32, Color32)> = comms_order(chats).into_iter().map(|ch| {
         let s = ch.s;
         let col = match s.level { Level::You => ASK, Level::Failed => BAD, Level::Ready => OK, _ if !s.live => DIMV, _ => Color32::from_rgb(0xd8, 0xc8, 0xdc) };
         let what = s.last_activity.as_deref().filter(|a| !a.is_empty()).unwrap_or(&s.label);
         (s.last_ts, format!("{}: {}", s.name, what), col, ch.sys.map_or(DIM, |i| systems[i].color))
     }).collect();
     let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
-    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     order.truncate(fits);
     let mut y = r.top() + 38.0;
     if order.is_empty() { text(p, Pos2::new(r.left() + 12.0, y), Align2::LEFT_TOP, "quiet out there", FontId::monospace(11.0), DIMV); }
