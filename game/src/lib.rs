@@ -285,7 +285,7 @@ impl GameView {
         self.draw_toasts(&p, tl, t);
         let wn_all = self.save.wonders.len();
         for (i, (r, path)) in wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders).into_iter().enumerate() {
-            ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all, self.save.wonder_days.get(path).copied().unwrap_or(0), streak::today()));
+            ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all, self.save.wonder_days.get(path).copied().unwrap_or(0), streak::today()) + &wonders::steps_line(snap.projects.iter().find(|pr| pr.path == path).and_then(|pr| pr.board.as_ref()).map(|b| b.steps.len())));
         }
         { let at = tl + Vec2::new(2.0, if rect.width() < 900.0 { 101.0 } else { 106.0 }); let td = streak::today();
           let (gn, gg) = achievements::goal_progress(&self.save, td);

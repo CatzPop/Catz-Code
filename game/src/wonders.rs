@@ -49,6 +49,11 @@ pub fn hover(path: &str, n: usize, lit_day: u64, today: u64) -> String {
     format!("{}\n{path}\nWonder: all {n} give +{}% Matter{}", short_name(path, 60), bonus_pct(n), lit_text(lit_day, today))
 }
 
+/// Extra hover line with the step count of the project's board; empty when the board is gone or has no steps.
+pub fn steps_line(steps: Option<usize>) -> String {
+    match steps { Some(1) => "\nBoard: 1 step".to_string(), Some(n) if n > 1 => format!("\nBoard: {n} steps"), _ => String::new() }
+}
+
 /// Extra hover line with when the Wonder was lit; empty when the day is unknown (0) or in the future.
 pub fn lit_text(day: u64, today: u64) -> String {
     if day == 0 || day > today { return String::new(); }
@@ -96,6 +101,14 @@ mod tests {
         let h = hover("D:/Projects/My App", 3, 0, 100);
         assert!(h.contains("My App") && h.contains("D:/Projects/My App") && h.contains("+30%") && !h.contains("Lit"));
         assert!(hover("D:/p", 1, 98, 100).ends_with("Lit 2 days ago"));
+    }
+
+    #[test]
+    fn steps_line_counts() {
+        assert_eq!(steps_line(None), "");
+        assert_eq!(steps_line(Some(0)), "");
+        assert_eq!(steps_line(Some(1)), "\nBoard: 1 step");
+        assert_eq!(steps_line(Some(12)), "\nBoard: 12 steps");
     }
 
     #[test]

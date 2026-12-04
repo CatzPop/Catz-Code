@@ -595,6 +595,6 @@ Shot at 1600x900 is clean; the stats card is already long (33 rows), so new numb
 Shot at 1600x900 is clean. More hover feedback, no new rows.
 - [x] 544. Star tooltip names the cheapest next upgrade and whether Matter covers it (`upgrades::next_line`, tested).
 - [x] 545. Global upgrades (Decompressor/Telescope) get a "can buy" hint in the hole tooltip (pure fn, tested).
-- [ ] 546. Wonder gallery tooltip shows steps count of that board (pure fn, tested).
+- [x] 546. Wonder gallery tooltip shows steps count of that board (pure fn, tested).
 - [ ] 547. Roster "+N" badge tooltip says how many need you (pure fn, tested).
 - [ ] 548. Shots 1000x600/800x500, check nothing changed.
