@@ -85,7 +85,7 @@ pub fn draw(p: &Painter, lay: &PanelLayout, name: &str, col: Color32, save: &Sav
         p.rect_filled(*r, CornerRadius::same(6), white(0.05));
         let tag = if u.scope == upgrades::Scope::Global { " (global)" } else { "" };
         p.text(r.left_top() + Vec2::new(8.0, 5.0), Align2::LEFT_TOP, format!("{}{}  Lv {}", u.name, tag, lv), semibold(11.5), TEXT);
-        p.text(r.left_top() + Vec2::new(8.0, 22.0), Align2::LEFT_TOP, crop(u.blurb, 34), egui::FontId::proportional(9.5), DIM);
+        p.text(r.left_top() + Vec2::new(8.0, 22.0), Align2::LEFT_TOP, crop(&u.effect_text(lv), 40), egui::FontId::proportional(9.5), DIM);
         let (label, can) = match u.cost(lv) { Some(c) => (format!("{c} M"), c <= save.matter), None => ("MAX".to_string(), false) };
         let hot = can && hover == Some(PanelHit::Buy(i));
         let fill = if can { alpha(Color32::from_rgb(255, 150, 60), if hot { 0.9 } else { 0.6 }) } else { white(0.07) };

@@ -46,6 +46,24 @@ impl Upgrade {
     /// Bonus in percent at `level` (0 at level 0), e.g. 30 means +30%.
     pub fn effect_pct(&self, level: u32) -> u32 { self.per_level_pct.saturating_mul(level.min(MAX_LEVEL)) }
 
+    /// What the bonus applies to, as a short phrase.
+    pub fn what(&self) -> &'static str {
+        match self.key {
+            "beacon" => "Matter from tokens here",
+            "observatory" => "Matter from steps here",
+            "shipyard" => "Matter from chats here",
+            "decompressor" => "all Matter",
+            _ => "Matter",
+        }
+    }
+
+    /// Exact effect for the panel: "+30% Matter from tokens here" and, below max, " > +40%".
+    pub fn effect_text(&self, level: u32) -> String {
+        let now = self.effect_pct(level);
+        if level >= MAX_LEVEL { format!("+{}% {} (max)", now, self.what()) }
+        else { format!("+{}% {} > +{}%", now, self.what(), self.effect_pct(level + 1)) }
+    }
+
     /// Multiplier at `level`, 1.0 at level 0.
     pub fn multiplier(&self, level: u32) -> f32 { 1.0 + self.effect_pct(level) as f32 / 100.0 }
 }
@@ -85,6 +103,14 @@ mod tests {
         assert_eq!(b.multiplier(0), 1.0);
         assert_eq!(b.effect_pct(3), 30);
         assert_eq!(b.effect_pct(99), b.effect_pct(MAX_LEVEL));
+    }
+
+    #[test]
+    fn effect_text_shows_now_and_next() {
+        let b = CATALOGUE[0];
+        assert_eq!(b.effect_text(0), "+0% Matter from tokens here > +10%");
+        assert_eq!(b.effect_text(MAX_LEVEL), "+100% Matter from tokens here (max)");
+        assert!(CATALOGUE.iter().all(|u| u.what() != "Matter"));
     }
 
     #[test]

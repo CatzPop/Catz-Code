@@ -11,7 +11,7 @@
 - [x] 10. Balance sim test (fake work day) so upgrades pace sensibly; tune costs.
 - [x] 11. Narrow-size layout pass (shots at 1000x600, 800x500, 2200x1200), fix overlaps.
 - [x] 12. Beacon (token Matter), Observatory (step Matter) and Shipyard (chat Matter) now really boost income per system (`balance::system_extra`); panel blurbs should state the real effect.
-- [ ] 13. Panel: show the exact effect (e.g. "+30% Matter from tokens here") and next-level preview in each upgrade row.
+- [x] 13. Panel: show the exact effect (e.g. "+30% Matter from tokens here") and next-level preview in each upgrade row.
 - [ ] 14. Add the new perks to the balance sim (per-system bonuses) and retune costs so a year still maxes 3 systems.
 - [ ] 15. Matter "+N" floating text above the hole/star when income lands.
 - [ ] 16. Fourth system upgrade "Relay": raises the attention combo window for that system's chats.
