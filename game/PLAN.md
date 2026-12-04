@@ -13,7 +13,7 @@
 - [x] 12. Beacon (token Matter), Observatory (step Matter) and Shipyard (chat Matter) now really boost income per system (`balance::system_extra`); panel blurbs should state the real effect.
 - [x] 13. Panel: show the exact effect (e.g. "+30% Matter from tokens here") and next-level preview in each upgrade row.
 - [x] 14. Add the new perks to the balance sim (per-system bonuses) and retune costs so a year still maxes 3 systems.
-- [ ] 15. Matter "+N" floating text above the hole/star when income lands.
+- [x] 15. Matter "+N" floating text above the hole/star when income lands.
 - [ ] 16. Fourth system upgrade "Relay": raises the attention combo window for that system's chats.
 - [ ] 17. Milestone toasts at lifetime Matter thresholds (100, 1k, 10k) shown in the HUD.
 - [ ] 18. Split lib.rs (events() and system() into modules) to get under ~500 lines.

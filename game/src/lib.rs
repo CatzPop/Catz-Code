@@ -143,6 +143,8 @@ enum FxKind {
     Ring { sid: String, col: Color32 },
     /// A board step turned done: burst on its star plus its title.
     Burst { path: String, step: u32, title: String },
+    /// "+N" Matter text floating up from the hole.
+    Gain { n: u64 },
 }
 struct Fx { t0: f32, kind: FxKind }
 
@@ -195,12 +197,15 @@ pub struct GameView {
     /// "Burn bright" toggle and the smoothed flare of the hole.
     burn: flare::Burn,
     flare_now: f32,
+    /// Matter gained but not yet shown as floating "+N" text, and when the last one was shown.
+    pop: u64,
+    pop_t: f32,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 3], burn: flare::Burn::default(), flare_now: 0.0, pop: 0, pop_t: f32::NEG_INFINITY } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -294,7 +299,8 @@ impl GameView {
         let gain = self.combo.apply(gain, t);
         let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);
         let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));
-        if gain > 0 { self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; }
+        if gain > 0 { self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain); }
+        if self.pop > 0 && t - self.pop_t >= 0.8 { self.fx.push(Fx { t0: t, kind: FxKind::Gain { n: self.pop } }); self.pop = 0; self.pop_t = t; }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
         self.seen = if snap.ready { Some(now) } else { None };
         self.last_t = t;
@@ -460,7 +466,7 @@ impl GameView {
 
     /// Token packets, ping rings and step bursts, drawn over the finished scene.
     fn effects(&mut self, p: &Painter, lay: &Layout, t: f32) {
-        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0 });
+        self.fx.retain(|f| t - f.t0 < match f.kind { FxKind::Packet { .. } => 3.0, FxKind::Ring { .. } => 1.9, FxKind::Burst { .. } => 4.0, FxKind::Gain { .. } => 2.2 });
         self.born.retain(|_, b| t - *b < 2.0);
         let sc = lay.sc.max(0.7);
         for f in &self.fx {
@@ -498,6 +504,13 @@ impl GameView {
                         let u = a / 1.2;
                         p.circle_stroke(c, (6.0 + 30.0 * (1.0 - (1.0 - u) * (1.0 - u))) * sc, Stroke::new(2.0 - u, alpha(*col, 0.9 * (1.0 - u))));
                     }
+                }
+                FxKind::Gain { n } => {
+                    let ta = (age / 0.25).min(1.0) * (1.0 - ((age - 1.4) / 0.8).clamp(0.0, 1.0));
+                    let at = lay.hole + Vec2::new(0.0, -lay.rh * 1.6 - age * 22.0 * sc);
+                    let s = format!("+{n}");
+                    text(p, at + Vec2::new(1.0, 1.0), Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::BLACK, 0.8 * ta));
+                    text(p, at, Align2::CENTER_BOTTOM, &s, bold(15.0), alpha(Color32::from_rgb(255, 190, 90), ta));
                 }
                 FxKind::Burst { path, step, title } => {
                     let Some(&c) = self.step_at.get(&(path.clone(), *step)).or_else(|| self.star_at.get(path)) else { continue };
@@ -682,7 +695,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
         let mut total = std::time::Duration::ZERO;
         let frames = 240;
-        let mut kinds = [false; 3];
+        let mut kinds = [false; 4];
         for f in 0..frames {
             if f % 20 == 10 {
                 for c in &mut snap.chats { c.tokens_today = Some(f as u64 * 30_000); }
@@ -695,12 +708,12 @@ mod tests {
             let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
             out.textures_delta.clear();
             if f >= 20 { total += t0.elapsed(); }
-            for x in &gv.fx { kinds[match x.kind { FxKind::Packet { .. } => 0, FxKind::Ring { .. } => 1, FxKind::Burst { .. } => 2 }] = true; }
+            for x in &gv.fx { kinds[match x.kind { FxKind::Packet { .. } => 0, FxKind::Ring { .. } => 1, FxKind::Burst { .. } => 2, FxKind::Gain { .. } => 3 }] = true; }
         }
         let per = total.as_secs_f64() * 1000.0 / (frames - 20) as f64;
         println!("game frame: {per:.2} ms (x60 fps = {:.0}% of one core)", per * 6.0);
         assert!(gv.fx.len() <= 80);
-        assert_eq!(kinds, [true; 3], "packets, rings and bursts should all have fired");
+        assert_eq!(kinds, [true; 4], "packets, rings, bursts and gains should all have fired");
         assert!(gv.lifetime() >= 3, "a done board step scores");
     }
 
