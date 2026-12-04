@@ -58,7 +58,7 @@
 - [x] 57. Shots at 800x500/1000x600/2200x1200 and fix overlaps.
 - [x] 58. Cleanup session S60: audit clean, added events token-delta/fx-cap test.
 - [x] 59. Draw the 5H/WEEK labels after systems/effects so lanes and ships never cover them (`paint::hole_labels`).
-- [ ] 60. Weekly goal: a second goal bar (steps this week) beside the daily one, saved, with an achievement.
+- [x] 60. Weekly goal: a second goal bar (steps this week) beside the daily one, saved, with an achievement.
 - [ ] 61. Matter spent counter in the stats card (lifetime spent on upgrades), saved.
 - [ ] 62. "Prestige" hint: when all upgrades on a system are maxed, show a gold crown on its star.
 - [ ] 63. Hover on a Wonder in the gallery shows project name and bonus.

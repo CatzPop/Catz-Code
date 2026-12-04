@@ -13,6 +13,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("100 chats finished", s.chats_done >= 100),
         ("1M Matter", s.lifetime >= 1_000_000),
         ("30 days played", s.days_played >= 30),
+        ("Weekly goal", s.best_steps_week >= WEEKLY_GOAL),
     ]
 }
 
@@ -27,6 +28,18 @@ pub fn note_steps(s: &mut save::Save, n: u32, today: u64) {
     if s.steps_day != today { s.steps_day = today; s.steps_day_n = 0; }
     s.steps_day_n = s.steps_day_n.saturating_add(n);
     s.best_steps_day = s.best_steps_day.max(s.steps_day_n);
+    let week = today / 7;
+    if s.steps_week != week { s.steps_week = week; s.steps_week_n = 0; }
+    s.steps_week_n = s.steps_week_n.saturating_add(n);
+    s.best_steps_week = s.best_steps_week.max(s.steps_week_n);
+}
+
+/// Steps to finish per week for the weekly goal bar.
+pub const WEEKLY_GOAL: u32 = 20;
+
+/// `(steps done this week, goal)`; a count from an earlier week doesn't carry over.
+pub fn week_progress(s: &save::Save, today: u64) -> (u32, u32) {
+    (if s.steps_week == today / 7 { s.steps_week_n.min(WEEKLY_GOAL) } else { 0 }, WEEKLY_GOAL)
 }
 
 /// Steps to finish per day for the daily goal bar.
@@ -39,12 +52,16 @@ pub fn goal_progress(s: &save::Save, today: u64) -> (u32, u32) {
 
 /// Daily goal bar under the HUD: thin bar plus "n/5 steps today"; gold once reached.
 pub fn draw_goal(p: &egui::Painter, at: egui::Pos2, s: &save::Save, today: u64) {
-    let (n, goal) = goal_progress(s, today);
+    bar(p, at, goal_progress(s, today), "today");
+    bar(p, at + egui::Vec2::new(0.0, 13.0), week_progress(s, today), "this week");
+}
+
+fn bar(p: &egui::Painter, at: egui::Pos2, (n, goal): (u32, u32), label: &str) {
     let col = if n >= goal { egui::Color32::from_rgb(0xff, 0xd7, 0x7a) } else { egui::Color32::from_rgb(0x7a, 0xc0, 0xff) };
     let bar = egui::Rect::from_min_size(at + egui::Vec2::new(0.0, 5.0), egui::Vec2::new(90.0, 4.0));
     p.rect_filled(bar, 2.0, look::alpha(col, 0.2));
     p.rect_filled(egui::Rect::from_min_size(bar.min, egui::Vec2::new(bar.width() * n as f32 / goal.max(1) as f32, 4.0)), 2.0, col);
-    crate::text(p, at + egui::Vec2::new(98.0, 7.0), egui::Align2::LEFT_CENTER, &format!("{n}/{goal} steps today"), look::semibold(10.5), look::alpha(col, 0.9));
+    crate::text(p, at + egui::Vec2::new(98.0, 7.0), egui::Align2::LEFT_CENTER, &format!("{n}/{goal} steps {label}"), look::semibold(10.5), look::alpha(col, 0.9));
 }
 
 #[cfg(test)]
@@ -70,6 +87,18 @@ mod tests {
     }
 
     #[test]
+    fn week_goal_accumulates_and_resets() {
+        let mut s = save::Save::default();
+        note_steps(&mut s, 12, 700);
+        note_steps(&mut s, 12, 704);
+        assert_eq!(week_progress(&s, 705), (20, 20));
+        assert!(list(&s)[9].1);
+        assert_eq!(week_progress(&s, 707), (0, 20));
+        note_steps(&mut s, 3, 707);
+        assert_eq!((s.steps_week_n, s.best_steps_week), (3, 24));
+    }
+
+    #[test]
     fn steps_count_per_day() {
         let mut s = save::Save::default();
         note_steps(&mut s, 6, 100);
@@ -86,7 +115,7 @@ mod tests {
         let l = list(&s);
         assert!(l[5].1 && !l[6].1 && !l[7].1 && !l[8].1);
         s.chats_done = 100; s.lifetime = 1_000_000; s.days_played = 30;
-        assert!(list(&s)[5..].iter().all(|a| a.1));
+        assert!(list(&s)[5..9].iter().all(|a| a.1));
     }
 
     #[test]
