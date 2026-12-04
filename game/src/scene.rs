@@ -185,6 +185,7 @@ impl GameView {
         perks::escorts(p, c, col, self.save.level(&sys.path, "shipyard"), rings, sc, t, hash01(&sys.path) * TAU);
         perks::relay(p, c, col, self.save.level(&sys.path, "relay"), rings, sc, t, hash01(&sys.path) * TAU + 1.0);
         for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y >= c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
+        if perks::maxed(&self.save, &sys.path) { perks::crown(p, c, sc, t); }
         // Names on top of everything: a lone chat's, and any that needs you. Beside the planet, on the side away from the star.
         for (q, s, _) in planets.iter().filter(|(_, s, _)| labels || s.level == Level::You) {
             let name = fit(p, &s.name, semibold(10.0), 120.0);

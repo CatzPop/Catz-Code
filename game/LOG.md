@@ -61,3 +61,4 @@ S60 2026-12-04 cleanup: audit found no warnings, dead code, non-test unwraps or 
 S61 2026-12-04 hole labels: 5H/WEEK readouts now drawn last (paint::hole_labels) so the lane no longer covers 5H at 800x500; added tasks 60-65 to PLAN; 82 tests + check green, shots 800x500 and 1600x900 ok.
 S62 2026-12-04 weekly goal: second bar '0/20 steps this week' under the daily one (saved steps_week fields, 'Weekly goal' achievement, constellation clearance enlarged); 83 tests + check green, shot 1600x900 ok.
 S63 2026-12-04 matter spent: Save.spent (saved, bumped in panel::buy) shown as 'Matter spent' row in stats card; 83 tests + check green, shot 1600x900 ok (card closed in shot, row not seen live).
+S64 2026-12-04 prestige crown: perks::maxed/crown, gold crown over a star with all system upgrades at max (unit-tested); 84 tests + check green, shot 1600x900 ok but crown not seen live (no maxed system in default demo).

@@ -52,6 +52,23 @@ pub fn relay(p: &Painter, c: Pos2, col: Color32, level: u32, rings: usize, sc: f
     }
 }
 
+/// Prestige: true when every system-scoped upgrade is at max level on this system.
+pub fn maxed(save: &crate::save::Save, path: &str) -> bool {
+    let mut any = false;
+    for u in crate::upgrades::of_scope(crate::upgrades::Scope::System) { any = true; if save.level(path, u.key) < crate::upgrades::MAX_LEVEL { return false; } }
+    any
+}
+
+/// Prestige: small gold crown floating above a fully upgraded star.
+pub fn crown(p: &Painter, c: Pos2, sc: f32, t: f32) {
+    let s = 6.0 * sc.max(0.7);
+    let base = c + Vec2::new(0.0, -22.0 * sc.max(0.7) + (t * 1.5).sin() * 1.0);
+    let gold = Color32::from_rgb(255, 207, 90);
+    p.circle_filled(base, s * 2.4, alpha(gold, 0.10));
+    let pts = vec![base + Vec2::new(-s, s * 0.6), base + Vec2::new(-s, -s * 0.5), base + Vec2::new(-s * 0.5, 0.0), base + Vec2::new(0.0, -s * 0.8), base + Vec2::new(s * 0.5, 0.0), base + Vec2::new(s, -s * 0.5), base + Vec2::new(s, s * 0.6)];
+    p.add(egui::Shape::convex_polygon(pts, alpha(gold, 0.95), Stroke::new(0.8, alpha(Color32::WHITE, 0.6))));
+}
+
 /// Telescope: how many dim far stars it reveals around each star (2 per level, up to 20).
 pub fn telescope_stars(level: u32) -> u32 { (level.min(crate::upgrades::MAX_LEVEL) * 2).min(20) }
 
@@ -79,6 +96,15 @@ mod tests {
     fn relay_nodes_scale_and_cap() { assert_eq!(relay_nodes(0), 0); assert_eq!(relay_nodes(1), 1); assert_eq!(relay_nodes(4), 2); assert_eq!(relay_nodes(10), 4); }
     #[test]
     fn telescope_stars_scale_and_cap() { assert_eq!(telescope_stars(0), 0); assert_eq!(telescope_stars(3), 6); assert_eq!(telescope_stars(99), 20); }
+    #[test]
+    fn maxed_needs_every_system_upgrade() {
+        let mut s = crate::save::Save::default();
+        assert!(!maxed(&s, "p"));
+        for u in crate::upgrades::of_scope(crate::upgrades::Scope::System) { s.set_level("p", u.key, crate::upgrades::MAX_LEVEL); }
+        assert!(maxed(&s, "p"));
+        s.set_level("p", "relay", 9);
+        assert!(!maxed(&s, "p"));
+    }
     #[test]
     fn glow_grows_with_level() { assert_eq!(step_glow(0), 1.0); assert!(step_glow(5) > step_glow(1)); assert_eq!(step_glow(99), step_glow(10)); }
 }
