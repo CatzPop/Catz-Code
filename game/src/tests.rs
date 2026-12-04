@@ -402,3 +402,18 @@ fn nan_and_negative_usage_pct_draw() {
         for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
     }
 }
+
+/// Boards with no steps but a stage index, empty step titles and a stage far past the end must draw without panic.
+#[test]
+fn degenerate_boards_draw() {
+    use crate::world::{Board, Step, StepStatus};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(3, 3);
+    let st = |t: &str, s| Step { id: 0, title: t.to_string(), status: s };
+    snap.projects[0].board = Some(Board { steps: vec![], stage: Some(0) });
+    snap.projects[1].board = Some(Board { steps: vec![st("", StepStatus::Done), st("", StepStatus::default())], stage: Some(usize::MAX) });
+    snap.projects[2].board = Some(Board { steps: vec![], stage: None });
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}

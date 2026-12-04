@@ -394,3 +394,4 @@ S392 2026-12-04 364 Test: projects with empty name/path and duplicate path draw 
 S393 2026-12-04 365 Test: NaN/inf/negative context_pct and last_ts draw without panic; 204 tests pass, shot viewed fine.
 S394 2026-12-04 366 Shots 800x500/1000x600/2200x1200 reviewed: no overlaps or clipping beyond minor +8 near a planet ring at 800 wide; no code change, no tasks left open.
 S395 2026-12-04 367 Test: NaN/inf/negative five_hour_pct and week_pct draw without panic; appended tasks 368-372; 205 tests pass, shot viewed fine.
+S396 2026-12-04 368 Test: degenerate boards (no steps, empty titles, stage usize::MAX) draw; found and fixed overflow panic in scene.rs stage label (saturating_add); 206 tests pass, shot viewed fine.

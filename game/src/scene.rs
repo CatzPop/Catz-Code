@@ -175,7 +175,7 @@ impl GameView {
                     p.circle_filled(q, 1.6, white(0.28));
                 }
             }
-            let stage = b.stage.map(|i| format!("stage {} · ", i + 1)).unwrap_or_default();
+            let stage = b.stage.map(|i| format!("stage {} · ", i.saturating_add(1))).unwrap_or_default();
             lit_label = format!("{stage}{}/{n} stars lit", b.done());
         }
         // Orbits: up to 3 rings holding 3, 5, 7+ planets.
