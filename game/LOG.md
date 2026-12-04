@@ -407,3 +407,4 @@ S405 2026-12-04 377 Stats card: audit found every Matter/token row already uses 
 S406 2026-12-04 378 Shots at 1000x600/1600x900 reviewed after hover-ring work: no overlaps or clipping; no code change; 212 tests pass. PLAN has no open tasks left, next session adds new ones.
 S407 2026-12-04 379 Added test: comms row without id falls back to roster card (hovered_chat_id); added tasks 380-384; 213 tests pass, 1000x600 shot viewed fine.
 S408 2026-12-04 380 Comms age column: already right-aligned via {when:>8} in monospace, no code change; 213 tests pass.
+S409 2026-12-04 381 Removed unused mut in toasts.rs test; check has no warnings, 213 tests pass, shot fine.

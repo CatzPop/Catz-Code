@@ -177,7 +177,7 @@ mod tests {
         let mut v = GameView::new().without_save();
         v.ach_toast = Some(("", 0.0));
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
-        let mut run = |v: &mut GameView, t: f32| {
+        let run = |v: &mut GameView, t: f32| {
             let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
             raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
             let mut out = ctx.run_ui(raw, |ui| { let p = ui.painter().clone(); v.draw_toasts(&p, Pos2::ZERO, t); });
