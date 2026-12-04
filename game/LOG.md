@@ -517,3 +517,4 @@ S515 2026-12-04 480: 1100x650 --projects 9 --chats 25 shot viewed, clean; nit: C
 S516 2026-12-04 481: system caption drops below the next-step ring when it would touch it (scene.rs); 261 tests pass, 1600x900 shot clean; hover/clicks not checked; tasks 482-483 open.
 S517 2026-12-04 482: audited src; every unwrap/expect is in #[cfg(test)] code, slice indexing (paint fit/flow_dashes, scene constellation, arc) is bounded by construction; no code change, check/test not rerun; task 483 open.
 S518 2026-12-04 483: wc -l shows largest src file stats.rs at 455 (<500), no split needed; no code change, check/test not rerun; round 52 plan complete.
+S519 2026-12-04 484: 1600x900 shot reviewed, clean; no code change, check/test not rerun; round 53 added (485-490).

@@ -504,3 +504,12 @@
 - [x] 481. Fix the worst nit found by 478-480.
 - [x] 482. Audit src (not tests) for runtime `unwrap`/`expect`/slice indexing that can panic; fix any found, add a test.
 - [x] 483. Check no src file is over 500 lines; split stats.rs (455) if it grew. (Largest is stats.rs at 455; no split needed.)
+
+## Round 53 (S519)
+- [x] 484. Shot at 1600x900 with --projects 5 --chats 14, note nits. (Clean: HUD, comms, roster, constellations all readable, no overlaps.)
+- [ ] 485. Hole tooltip: add "next Matter tier in N" line using milestones data, with a test.
+- [ ] 486. Roster: a chat needing you for over 10 min gets a slow pulse on its card border (scene/roster draw), capped frame cost test.
+- [ ] 487. Wonder gallery: show the date a Wonder was lit (save field, default 0 hides it), with a save round-trip test.
+- [ ] 488. Panel: show per-system lifetime Matter earned (save field per path), test with old save without the field.
+- [ ] 489. Shots at 1280x720 and 1920x1080 busy world, note nits.
+- [ ] 490. Fix the worst nit found by 489.
