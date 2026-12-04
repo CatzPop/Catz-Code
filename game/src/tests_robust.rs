@@ -277,3 +277,21 @@ fn resize_every_frame_keeps_layout_inside() {
         for s in &l.systems { assert!(slack.contains(*s), "{w}x{h}: system {s:?} outside"); }
     }
 }
+
+/// Project and chat names that are empty, huge (5000 chars) or hold newlines/emoji: drawing never panics.
+#[test]
+fn odd_names_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(3, 6);
+    let long = "w".repeat(5000);
+    let odd = ["", long.as_str(), "line1\nline2\r\n\ttab", "🚀🐱 emoji ✨", "   "];
+    for (i, p) in snap.projects.iter_mut().enumerate() { p.name = odd[i % odd.len()].to_string(); }
+    for (i, c) in snap.chats.iter_mut().enumerate() {
+        c.name = odd[(i + 1) % odd.len()].to_string();
+        c.label = odd[(i + 2) % odd.len()].to_string();
+        c.last_activity = Some(odd[(i + 3) % odd.len()].to_string());
+    }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
