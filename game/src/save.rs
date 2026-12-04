@@ -51,6 +51,8 @@ pub struct Save {
     pub quick_draw: bool,
     /// How many needs-you chats were answered that fast, over all runs.
     pub quick_draws: u64,
+    /// How many stale (10m+) needs-you chats were finally answered, over all runs.
+    pub stale_cleared: u64,
     /// Most needs-you chats answered in one run of the game.
     pub best_answered_run: u64,
     /// Five needs-you chats were answered in one run of the game at least once.
@@ -75,7 +77,7 @@ impl Save {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
         s.push_str(&format!("longest_wait {}\nquick_draw {}\nquick_draws {}\npatient {}\n", self.longest_wait, self.quick_draw as u8, self.quick_draws, self.patient as u8));
-        s.push_str(&format!("best_answered_run {}\nclean_sweep {}\n", self.best_answered_run, self.clean_sweep as u8));
+        s.push_str(&format!("best_answered_run {}\nclean_sweep {}\nstale_cleared {}\n", self.best_answered_run, self.clean_sweep as u8, self.stale_cleared));
         for path in &self.wonders { s.push_str(&format!("wonder {}\n", path.replace('\n', " "))); }
         s
     }
@@ -107,6 +109,7 @@ impl Save {
                 "night_owl" => out.night_owl = rest.trim() == "1",
                 "quick_draw" => out.quick_draw = rest.trim() == "1",
                 "quick_draws" => out.quick_draws = rest.trim().parse().ok()?,
+                "stale_cleared" => out.stale_cleared = rest.trim().parse().ok()?,
                 "best_answered_run" => out.best_answered_run = rest.trim().parse().ok()?,
                 "patient" => out.patient = rest.trim() == "1",
                 "clean_sweep" => out.clean_sweep = rest.trim() == "1",
@@ -189,6 +192,7 @@ mod tests {
         s.patient = true;
         s.clean_sweep = true;
         s.quick_draws = 4;
+        s.stale_cleared = 2;
         s.best_answered_run = 6;
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);

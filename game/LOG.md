@@ -344,3 +344,4 @@ S342 2026-12-04 316 Stats card 'Needs you now' row (waiting_now, tested; 178 tes
 S343 2026-12-04 317 Hole tooltip 'Oldest wait' line (hole_tip::oldest_wait_line, tested; 179 tests, check ok, 1600x900 shot ok). Hover text not visible in shot, not verified live.
 S344 2026-12-04 318 Roster needs-note tooltip adds 'N waiting 10+ min' (pressure::waiting_list_stale, tested; 179 tests, check ok, 1600x900 shot ok). Hover text not seen live.
 S345 2026-12-04 319 'Back from the void' toast when a 10m+ needs-you chat is answered (toasts::is_stale_wait, tested; 180 tests, check ok, 1600x900 shot ok). Toast not seen in shot (needs live wait), not verified live.
+S346 2026-12-04 320 Stats card 'Stale waits cleared' row (save.stale_cleared, saved+round-trip tested, counted in events.rs; 180 tests, check ok, 1600x900 shot ok). Row only in open stats card, not seen live.
