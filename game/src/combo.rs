@@ -101,6 +101,16 @@ mod tests {
     }
 
     #[test]
+    fn exact_edges_and_saturation() {
+        let mut c = Combo::default();
+        c.answered(FAST, 0.0);
+        assert_eq!(c.streak(0.0), 1, "waiting exactly FAST still counts as fast");
+        assert_eq!(c.streak(HOLD), 1, "streak lives through exactly HOLD seconds");
+        assert_eq!(c.streak(HOLD + 0.01), 0);
+        assert_eq!(c.apply(u64::MAX, 0.0) / 100 > 0, true, "huge gain does not overflow-panic");
+    }
+
+    #[test]
     fn time_left_falls() {
         let mut c = Combo::default();
         assert_eq!(c.time_left(0.0), 0.0);
