@@ -60,6 +60,7 @@ impl GameView {
                 if self.loaded && !self.save.wonders.contains(path) && crate::toasts::one_step_left(was.len(), ids.len(), b.steps.len()) { self.one_step_toast = Some((wonders::short_name(path, 22), t)); }
                 if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
                     wonder_reward += wonders::REWARD;
+                    self.save.wonder_days.insert(path.clone(), streak::today());
                     self.notes.push((look::now_ms(), format!("Wonder lit: {}", wonders::short_name(path, 22))));
                     self.wonder_toast = Some((wonders::short_name(path, 22), t));
                     if self.notes.len() > 3 { self.notes.remove(0); }

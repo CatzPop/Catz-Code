@@ -45,8 +45,14 @@ pub fn short_name(path: &str, max: usize) -> String {
 }
 
 /// Hover text of a gallery pill: full project name, path and the permanent bonus all Wonders give together.
-pub fn hover(path: &str, n: usize) -> String {
-    format!("{}\n{path}\nWonder: all {n} give +{}% Matter", short_name(path, 60), bonus_pct(n))
+pub fn hover(path: &str, n: usize, lit_day: u64, today: u64) -> String {
+    format!("{}\n{path}\nWonder: all {n} give +{}% Matter{}", short_name(path, 60), bonus_pct(n), lit_text(lit_day, today))
+}
+
+/// Extra hover line with when the Wonder was lit; empty when the day is unknown (0) or in the future.
+pub fn lit_text(day: u64, today: u64) -> String {
+    if day == 0 || day > today { return String::new(); }
+    match today - day { 0 => "\nLit today".to_string(), 1 => "\nLit 1 day ago".to_string(), n => format!("\nLit {n} days ago") }
 }
 
 /// Row of small gold pills, one per earned Wonder, starting at `at` and stopping before `limit_x`. Returns the pills that fit (rect, project path).
@@ -87,8 +93,17 @@ mod tests {
 
     #[test]
     fn hover_names_project_and_bonus() {
-        let h = hover("D:/Projects/My App", 3);
-        assert!(h.contains("My App") && h.contains("D:/Projects/My App") && h.contains("+30%"));
+        let h = hover("D:/Projects/My App", 3, 0, 100);
+        assert!(h.contains("My App") && h.contains("D:/Projects/My App") && h.contains("+30%") && !h.contains("Lit"));
+        assert!(hover("D:/p", 1, 98, 100).ends_with("Lit 2 days ago"));
+    }
+
+    #[test]
+    fn lit_text_ages() {
+        assert_eq!(lit_text(0, 100), "");
+        assert_eq!(lit_text(101, 100), "");
+        assert_eq!(lit_text(100, 100), "\nLit today");
+        assert_eq!(lit_text(99, 100), "\nLit 1 day ago");
     }
 
     #[test]

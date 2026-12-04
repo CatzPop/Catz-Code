@@ -14,6 +14,8 @@ pub struct Save {
     pub upgrades: BTreeMap<String, BTreeMap<String, u32>>,
     /// Project paths whose board was completed (Wonders).
     pub wonders: std::collections::BTreeSet<String>,
+    /// UTC day (since 1970) each Wonder was lit; missing = unknown (older saves), hidden in the UI.
+    pub wonder_days: BTreeMap<String, u64>,
     /// Stats shown in the stats panel.
     pub chats_done: u64,
     pub steps_done: u64,
@@ -83,6 +85,7 @@ impl Save {
         s.push_str(&format!("longest_wait {}\nquick_draw {}\nquick_draws {}\npatient {}\n", self.longest_wait, self.quick_draw as u8, self.quick_draws, self.patient as u8));
         s.push_str(&format!("best_answered_run {}\nclean_sweep {}\nstale_cleared {}\n", self.best_answered_run, self.clean_sweep as u8, self.stale_cleared));
         for path in &self.wonders { s.push_str(&format!("wonder {}\n", path.replace('\n', " "))); }
+        for (path, day) in &self.wonder_days { s.push_str(&format!("wonder_day {day} {}\n", path.replace('\n', " "))); }
         s
     }
 
@@ -139,6 +142,11 @@ impl Save {
                     out.set_level(path, key, lv);
                 }
                 "wonder" => { out.wonders.insert(rest.to_string()); }
+                "wonder_day" => {
+                    let mut f = rest.splitn(2, ' ');
+                    let day: u64 = f.next()?.parse().ok()?;
+                    out.wonder_days.insert(f.next()?.to_string(), day);
+                }
                 _ => {} // newer file with extra keys: keep what we understand
             }
         }
@@ -296,7 +304,15 @@ mod tests {
         let mut s = Save::default();
         s.set_level("C:/a b/c  d", "beacon", 2);
         s.wonders.insert("C:/with space/x".to_string());
+        s.wonder_days.insert("C:/with space/x".to_string(), 20_000);
         assert_eq!(Save::from_text(&s.to_text()), Some(s));
+    }
+
+    #[test]
+    fn old_save_without_wonder_days_loads() {
+        let s = Save::from_text("catz-game-save 1\nwonder D:/p\n").expect("parses");
+        assert!(s.wonders.contains("D:/p") && s.wonder_days.is_empty());
+        assert!(Save::from_text("catz-game-save 1\nwonder_day x D:/p\n").is_none());
     }
 
     #[test]

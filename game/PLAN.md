@@ -509,7 +509,7 @@
 - [x] 484. Shot at 1600x900 with --projects 5 --chats 14, note nits. (Clean: HUD, comms, roster, constellations all readable, no overlaps.)
 - [x] 485. Hole tooltip: add "next Matter tier in N" line using milestones data, with a test.
 - [x] 486. Roster: a chat needing you for over 10 min gets a slow pulse on its card border (scene/roster draw), capped frame cost test. (Already in paint.rs roster via comms::stale_pulse, tested in tests.rs.)
-- [ ] 487. Wonder gallery: show the date a Wonder was lit (save field, default 0 hides it), with a save round-trip test.
+- [x] 487. Wonder gallery: show the date a Wonder was lit (save field, default 0 hides it), with a save round-trip test.
 - [ ] 488. Panel: show per-system lifetime Matter earned (save field per path), test with old save without the field.
 - [ ] 489. Shots at 1280x720 and 1920x1080 busy world, note nits.
 - [ ] 490. Fix the worst nit found by 489.
