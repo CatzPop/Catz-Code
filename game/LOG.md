@@ -265,3 +265,4 @@ S263 2026-12-04 245 Hover on today/week goal bars shows steps left + day streak 
 S264 2026-12-04 246 Already built (roster cards hit Hit::Chat tooltip: name, project, activity, context, tokens); plan closed only, no code change; hover not verified. 247-250 open.
 S265 2026-12-04 247 Hole tooltip adds 'Last Matter: idle Nm' (Rate::idle, hole_tip::idle_line); check, 136 tests, 1600x900 shot ok; hover not verified.
 S266 2026-12-04 248 Split paint::tag_width (pure) + test that roster name/tag never overlap across card widths; check, 137 tests, 1600x900 shot ok. 249-250 open.
+S267 2026-12-04 249 Daily goal bar flashes gold for 1.5s when reached (achievements::flash_k, goal_met/goal_flash in GameView); check, 138 tests, 1600x900 shot ok; flash itself not seen (needs live step).

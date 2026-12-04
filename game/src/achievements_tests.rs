@@ -257,3 +257,11 @@ fn full_house_needs_a_live_chat_per_project() {
     w.chats[1].live = true;
     assert!(is_full_house(&w));
 }
+
+#[test]
+fn flash_fades_out_and_ignores_never_started() {
+    assert_eq!(flash_k(f32::INFINITY), 0.0);
+    assert_eq!(flash_k(-1.0), 0.0);
+    assert!(flash_k(0.0) > 0.99 && flash_k(0.75) > 0.0 && flash_k(0.75) < 1.0);
+    assert_eq!(flash_k(FLASH_SECS), 0.0);
+}

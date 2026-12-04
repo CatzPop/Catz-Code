@@ -147,10 +147,21 @@ pub fn goal_progress(s: &save::Save, today: u64) -> (u32, u32) {
 }
 
 /// Daily goal bar under the HUD: thin bar plus "n/5 steps today"; gold once reached.
-pub fn draw_goal(p: &egui::Painter, at: egui::Pos2, s: &save::Save, today: u64) {
+pub fn draw_goal(p: &egui::Painter, at: egui::Pos2, s: &save::Save, today: u64, flash_age: f32) {
     bar(p, at, goal_progress(s, today), "today");
+    let k = flash_k(flash_age);
+    if k > 0.0 {
+        let r = egui::Rect::from_min_size(at + egui::Vec2::new(0.0, 5.0), egui::Vec2::new(90.0, 4.0)).expand(1.0 + 4.0 * (1.0 - k));
+        p.rect_filled(r, 4.0, look::alpha(egui::Color32::from_rgb(0xff, 0xe8, 0xa8), 0.55 * k));
+    }
     bar(p, at + egui::Vec2::new(0.0, 13.0), week_progress(s, today), "this week");
 }
+
+/// Seconds the gold flash lasts after the daily goal is reached.
+pub const FLASH_SECS: f32 = 1.5;
+
+/// Flash strength 0..1 for a flash that started `age` seconds ago (0 before it starts or after it ends).
+pub fn flash_k(age: f32) -> f32 { if (0.0..FLASH_SECS).contains(&age) { 1.0 - age / FLASH_SECS } else { 0.0 } }
 
 /// Hover text for a goal bar: steps left and the current day streak. `week` picks the weekly bar.
 pub fn goal_tip(s: &save::Save, today: u64, week: bool) -> String {
