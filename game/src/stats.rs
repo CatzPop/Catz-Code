@@ -41,6 +41,12 @@ pub fn busiest(w: &World) -> Option<(String, usize)> {
     best.and_then(|(i, n)| w.projects.get(i).map(|p| (p.name.clone(), n)))
 }
 
+/// Chats busy right now and the "N busy · N need you · N idle" breakdown of all chats (tooltip text).
+pub fn running_now(w: &World) -> (usize, String) {
+    let busy = w.chats.iter().filter(|c| c.level == crate::world::Level::Busy).count();
+    (busy, crate::comms_tip::level_counts(w.chats.iter().map(|c| c.level)))
+}
+
 /// Average Matter earned per played day (0 when no day was played yet).
 pub fn per_day(lifetime: u64, days: u32) -> u64 { if days == 0 { 0 } else { lifetime / days as u64 } }
 
@@ -67,6 +73,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Upgrades bought" => "Upgrade levels bought across all systems.",
         "Matter invested" => "Matter currently sunk into upgrades across all systems (each star's tooltip shows its share).",
         "Busiest system" => "The project with the most chats right now.",
+        "Chats running now" => "Chats working at this moment.",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
         "Matter per step" => "Lifetime Matter divided by board steps done.",
         _ => "",
@@ -91,7 +98,7 @@ fn rate_text(rate: u64, day: u64, today: u64) -> String {
 }
 
 /// The pill (top-right of `anchor`, `right` edge) and, when `open`, the card under it. Clicking the pill flips `open`.
-pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>) {
+pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>, now: (usize, String)) {
     let pill = Rect::from_min_size(Pos2::new(right - 64.0, top), Vec2::new(64.0, 20.0));
     let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
     if resp.clicked() { *open = !*open; }
@@ -104,6 +111,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     if !*open { return; }
     let mut rows = rows(s);
     if let Some((name, n)) = busiest { rows.push(("Busiest system", format!("{} · {n}", name.chars().take(14).collect::<String>()))); }
+    rows.push(("Chats running now", now.0.to_string()));
     let all = achievements::list(s);
     let (got_n, total_n) = (all.iter().filter(|a| a.1).count(), all.len());
     let ach = visible_achievements(&all);
@@ -121,7 +129,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
         text(p, Pos2::new(card.left() + 10.0, y), Align2::LEFT_TOP, k, semibold(10.5), SUB);
         text(p, Pos2::new(card.left() + 200.0, y), Align2::RIGHT_TOP, v, semibold(10.5), Color32::WHITE);
         let row = Rect::from_min_size(Pos2::new(card.left(), y - 1.0), Vec2::new(210.0, 18.0));
-        let tip = if *k == "Wonders" { wonders_tip(&s.wonders) } else { row_tip(k).to_string() };
+        let tip = if *k == "Wonders" { wonders_tip(&s.wonders) } else if *k == "Chats running now" && !now.1.is_empty() { format!("{}\n{}", row_tip(k), now.1) } else { row_tip(k).to_string() };
         ui.interact(row, ui.scope_id().with(("game_stats_row", i)), egui::Sense::hover()).on_hover_text(tip);
     }
     // header y: stacked = under the rows (+4); two columns = top of the right column
@@ -280,6 +288,9 @@ mod tests {
         w.chats = vec![ChatInfo { project: Some(1), ..Default::default() }, ChatInfo { project: Some(1), ..Default::default() }, ChatInfo { project: Some(0), ..Default::default() }, ChatInfo::default()];
         assert_eq!(busiest(&w), Some(("b".to_string(), 2)));
         assert!(!row_tip("Busiest system").is_empty());
+        assert!(!row_tip("Chats running now").is_empty());
+        w.chats[0].level = crate::world::Level::Busy;
+        assert_eq!(running_now(&w), (1, "1 busy · 3 idle".to_string()));
     }
 
     #[test]
