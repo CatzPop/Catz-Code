@@ -34,6 +34,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Matter per step", look::fmt_tokens(per_day(s.lifetime, s.steps_done.min(u32::MAX as _) as u32))),
         ("Chats per day", per_day(s.chats_done, s.days_played).to_string()),
         ("Steps per day", per_day(s.steps_done, s.days_played).to_string()),
+        ("Upgrades per day", per_day(upgrades_bought(s), s.days_played).to_string()),
     ]
 }
 
@@ -135,6 +136,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Matter per step" => "Lifetime Matter divided by board steps done.",
         "Chats per day" => "Chats finished divided by days played.",
         "Steps per day" => "Board steps finished divided by days played.",
+        "Upgrades per day" => "Upgrade levels bought divided by days played.",
         _ => "",
     }
 }
@@ -303,7 +305,7 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 30);
+        assert_eq!(r.len(), 31);
         assert_eq!(r.iter().find(|(l, _)| *l == "Matter invested").map(|(_, v)| v.as_str()), Some("0"));
         let get = |r: &[(&'static str, String)], k: &str| r.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(get(&r, "Lifetime Matter"), "12");
@@ -324,7 +326,8 @@ mod tests {
         let cd = rows(&save::Save { chats_done: 9, days_played: 3, ..Default::default() });
         assert_eq!(get(&cd, "Chats per day"), "3");
         let sd = rows(&save::Save { steps_done: 10, days_played: 2, ..Default::default() });
-        assert_eq!(sd.last().map(|r| (r.0, r.1.clone())), Some(("Steps per day", "5".to_string())));
+        assert_eq!(get(&sd, "Steps per day"), "5");
+        assert_eq!(sd.last().map(|r| (r.0, r.1.clone())), Some(("Upgrades per day", "0".to_string())));
         assert_eq!(get(&mc, "Matter per chat"), look::fmt_tokens(300));
         assert_eq!(r[20].1, milestones::label(100));
         assert_eq!(r[10].1, "0/min");
