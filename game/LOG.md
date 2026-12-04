@@ -162,3 +162,4 @@ S160 2026-12-04 cleanup: no dead code, no unwrap, all files <500 lines; added sa
 S161 2026-12-04 151 shots 800x500 and 2200x1200 reviewed: no overlaps that break reading (800 wide: planet labels near ships, acceptable); no code change.
 S162 2026-12-04 152 10T Matter achievement + test row; added tasks 153-157; check, 111 tests, 1600x900 shot ok.
 S163 2026-12-04 153 Big spender VI (10B spent) achievement + test row; check, 111 tests, 1600x900 shot ok.
+S164 2026-12-04 154 Combo of 50 achievement + test row; check, 111 tests, 1600x900 shot ok.
