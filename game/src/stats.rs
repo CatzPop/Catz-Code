@@ -67,6 +67,9 @@ pub fn running_now(w: &World) -> (usize, String) {
     (busy, crate::comms_tip::level_counts(w.chats.iter().map(|c| c.level)))
 }
 
+/// Chats waiting for the user right now (level You).
+pub fn waiting_now(w: &World) -> usize { w.chats.iter().filter(|c| c.level == crate::world::Level::You).count() }
+
 /// Star tooltip line "N steps to Wonder" (empty when the Wonder is earned, there is no board, or nothing is left).
 pub fn steps_to_wonder(board: Option<&crate::world::Board>, earned: bool) -> String {
     let left = match board { Some(b) if !earned && !b.steps.is_empty() => b.steps.len() - b.done(), _ => 0 };
@@ -116,6 +119,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Busiest system" => "The project with the most chats right now.",
         "Top chat today" => "The chat that used the most tokens today.",
         "Chats running now" => "Chats working at this moment.",
+        "Needs you now" => "Chats waiting for your answer right now.",
         "Closest Wonder" => "The unfinished board with the fewest steps left; finish them all to light its Wonder.",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
         "Matter per step" => "Lifetime Matter divided by board steps done.",
@@ -141,7 +145,7 @@ fn rate_text(rate: u64, day: u64, today: u64) -> String {
 }
 
 /// The pill (top-right of `anchor`, `right` edge) and, when `open`, the card under it. Clicking the pill flips `open`.
-pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>, now: (usize, String), chat_top: Option<String>, closest: Option<String>) {
+pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>, now: (usize, String), chat_top: Option<String>, closest: Option<String>, waiting: usize) {
     let pill = Rect::from_min_size(Pos2::new(right - 64.0, top), Vec2::new(64.0, 20.0));
     let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
     if resp.clicked() { *open = !*open; }
@@ -157,6 +161,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     if let Some(t) = chat_top { rows.push(("Top chat today", t)); }
     if let Some(c) = closest { rows.push(("Closest Wonder", c)); }
     rows.push(("Chats running now", now.0.to_string()));
+    if waiting > 0 { rows.push(("Needs you now", waiting.to_string())); }
     let all = achievements::list(s);
     let (got_n, total_n) = (all.iter().filter(|a| a.1).count(), all.len());
     let ach = visible_achievements(&all);
@@ -352,6 +357,10 @@ mod tests {
         assert!(top_chat(&w).is_some_and(|s| s.starts_with("big · ")));
         w.chats[0].level = crate::world::Level::Busy;
         assert_eq!(running_now(&w), (1, "1 busy · 3 idle".to_string()));
+        assert_eq!(waiting_now(&w), 0);
+        w.chats[1].level = crate::world::Level::You;
+        assert_eq!(waiting_now(&w), 1);
+        assert!(!row_tip("Needs you now").is_empty());
     }
 
     #[test]

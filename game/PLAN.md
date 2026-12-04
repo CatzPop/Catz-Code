@@ -315,3 +315,9 @@
 - [x] 313. Roster: stale needs-you cards get a slow pulse on their border.
 - [x] 314. Achievement "Clean sweep": zero needs-you chats after at least 3 were waiting.
 - [x] 315. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 316. Stats card: "Needs you now" row (shown only when chats are waiting; waiting_now, tested).
+- [ ] 317. Hole tooltip: add the oldest waiting chat's wait time when any chat needs you.
+- [ ] 318. Roster: hover the "N need you" header text shows the stale count.
+- [ ] 319. Toast when a stale (10m+) needs-you chat is finally answered ("Back from the void").
+- [ ] 320. Stats card: "Stale waits cleared" saved count row.
+- [ ] 321. Shots at 800x500/1000x600/2200x1200, review overlaps.
