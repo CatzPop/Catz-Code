@@ -566,3 +566,4 @@ S564 2026-12-04 527: shot (8 projects, 25 chats) shows HUD '5 need you, oldest 3
 S565 2026-12-04 528: --size is logical points, PNG scales by DPI (not a bug), noted in demo.rs header; added tasks 529-533; shot at 1600x900 clean.
 S566 2026-12-04 529: ready chat tooltips (roster card + planet hover) add 'idle 4m 12s' from last_ts (comms_tip::idle, tested); check ok, 273 tests pass, shot fine; hover itself not verified.
 S567 2026-12-04 530: HUD note shows 'all quiet' when chats exist and none busy/need you (pressure::quiet_note, tested); check ok, 273 tests pass, shot fine; quiet state itself not seen in a shot.
+S568 2026-12-04 531: comms header adds '· N busy' after 'need you' when both exist (comms_title, tested); check ok, 273 tests pass, shot 1600x900 shows 'COMMS · 2 need you (1 stale) · 12 busy' fits.

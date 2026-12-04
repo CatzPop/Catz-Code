@@ -263,8 +263,9 @@ fn stale_pulse_stays_in_range_and_moves() {
 fn comms_title_counts_needs_you() {
     assert_eq!(crate::comms::comms_title(0, 0, 0), "COMMS");
     assert_eq!(crate::comms::comms_title(0, 2, 0), "COMMS · 2 busy");
-    assert_eq!(crate::comms::comms_title(3, 2, 0), "COMMS · 3 need you");
-    assert_eq!(crate::comms::comms_title(3, 2, 2), "COMMS · 3 need you (2 stale)");
+    assert_eq!(crate::comms::comms_title(3, 2, 0), "COMMS · 3 need you · 2 busy");
+    assert_eq!(crate::comms::comms_title(3, 0, 0), "COMMS · 3 need you");
+    assert_eq!(crate::comms::comms_title(3, 2, 2), "COMMS · 3 need you (2 stale) · 2 busy");
 }
 
 #[test]

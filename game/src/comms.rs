@@ -34,8 +34,9 @@ pub(crate) fn comms_order<'a>(chats: &'a [Chat<'a>]) -> Vec<&'a Chat<'a>> {
 
 /// Comms header: "COMMS", plus how many chats need you, or how many are busy when none need you.
 pub(crate) fn comms_title(need: usize, busy: usize, stale: usize) -> String {
-    if need > 0 && stale > 0 { format!("COMMS · {need} need you ({stale} stale)") }
-    else if need > 0 { format!("COMMS · {need} need you") } else if busy > 0 { format!("COMMS · {busy} busy") } else { "COMMS".into() }
+    let b = if need > 0 && busy > 0 { format!(" · {busy} busy") } else { String::new() };
+    if need > 0 && stale > 0 { format!("COMMS · {need} need you ({stale} stale){b}") }
+    else if need > 0 { format!("COMMS · {need} need you{b}") } else if busy > 0 { format!("COMMS · {busy} busy") } else { "COMMS".into() }
 }
 
 /// Merge identical lines (same text and colour) into one with an " x<n>" suffix; the newest time (first seen) stays.

@@ -571,6 +571,6 @@ Audit shot at 1600x900 looks clean. Next: small readability and feedback polish.
 - [x] 528. Check why `--size 1280x720` shot is bigger: `--size` is logical points and the shot is scaled by the display DPI (1600x900 -> 1920x1080 at 1.2), so nothing to fix; note it in the demo header comment.
 - [x] 529. Roster card tooltip for a ready (idle) chat shows how long it has been idle (reuse comms_tip helpers, pure fn, tested).
 - [x] 530. HUD note: "N busy" part drops to "all quiet" wording when no chat is busy and none need you (pure fn, tested).
-- [ ] 531. Comms header shows the count of busy chats next to "need you".
+- [x] 531. Comms header shows the count of busy chats next to "need you".
 - [ ] 532. Daily goal bar turns gold with a tick when the target is reached (pure fn for colour, tested).
 - [ ] 533. Shot 1000x600 and 800x500, check the new notes for overlap.
