@@ -18,7 +18,13 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Big spender (1k spent)", s.spent >= 1_000),
         ("Maxed system", maxed_system(s)),
         ("Night owl (chat done 0-5h)", s.night_owl),
+        ("Full house (every system live)", s.full_house),
     ]
+}
+
+/// True when there are 2+ projects and every one has a live chat.
+pub fn is_full_house(w: &world::World) -> bool {
+    w.projects.len() >= 2 && (0..w.projects.len()).all(|i| w.chats.iter().any(|c| c.live && c.project == Some(i)))
 }
 
 /// True when `secs` since 1970 falls between 00:00 and 05:00 UTC.
@@ -167,6 +173,20 @@ mod tests {
         assert!(!is_night(5 * 3_600) && !is_night(86_399));
         assert!(!list(&save::Save::default())[13].1);
         assert!(list(&save::Save { night_owl: true, ..Default::default() })[13].1);
+    }
+
+    #[test]
+    fn full_house_needs_a_live_chat_per_project() {
+        let mut w = world::World::default();
+        assert!(!is_full_house(&w));
+        w.projects = vec![Default::default(), Default::default()];
+        w.chats = vec![world::Chat { project: Some(0), live: true, ..Default::default() }];
+        assert!(!is_full_house(&w));
+        w.chats.push(world::Chat { project: Some(1), live: false, ..Default::default() });
+        assert!(!is_full_house(&w));
+        w.chats[1].live = true;
+        assert!(is_full_house(&w));
+        assert!(list(&save::Save { full_house: true, ..Default::default() })[14].1);
     }
 
     #[test]

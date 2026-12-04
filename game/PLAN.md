@@ -83,6 +83,6 @@
 - [x] 82. Next-step title: if it still collides with another system's caption, flip it below its star.
 - [x] 83. Roster cards: tiny dot showing the chat's project colour at the left edge (readable when the project name is cut). (N/A: every card already has a 4px project-colour bar on its left edge, paint.rs roster.)
 - [x] 84. Comms log: hover a line shows the full text (long tool names are cut).
-- [ ] 85. Achievement "Full house": all systems have at least one live chat at once.
+- [x] 85. Achievement "Full house": all systems have at least one live chat at once.
 - [ ] 86. Stats card: lifetime chats finished row (saved).
 - [ ] 87. Shots at 800x500/1000x600/2200x1200, fix overlaps.
