@@ -104,3 +104,10 @@
 - [x] 103. Achievement "Big spender II (100k spent)".
 - [x] 104. Achievement "50 steps in a day".
 - [x] 105. Shots at 800x500/1000x600/2200x1200, fix overlaps.
+- [x] 106. Achievement "1000 steps done" (steps_done).
+- [ ] 107. Achievement "250 chats finished".
+- [ ] 108. Hole tooltip: show how many Matter per hour the current rate would earn.
+- [ ] 109. Comms: a "Wonder lit" line in the log when a constellation completes (if missing).
+- [ ] 110. Stats card: best rate row shows when it was set (day count).
+- [ ] 111. Achievement "10 wonders" (wonders.len()).
+- [ ] 112. Shots at 800x500/1000x600/2200x1200, fix overlaps.
