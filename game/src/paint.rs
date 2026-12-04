@@ -345,6 +345,7 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
     let more = chats.len().saturating_sub(cap);
     let n = if more > 0 { cap - 1 } else { chats.len() };
     let cell = |i: usize| card_cell(lay, chats.len(), i);
+    let busiest_sys = busiest_system(chats);
     for (i, ch) in chats.iter().take(n).enumerate() {
         let r = cell(i);
         out.push((r, i));
@@ -358,9 +359,11 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
         p.rect_filled(Rect::from_min_size(r.left_top(), Vec2::new(4.0, CARD_H)), CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, pc);
         let proj = ch.sys.map_or("", |k| systems[k].name.as_str());
         let name_w = text_w(p, &s.name, bold(12.0));
-        let pw = tag_width(r.width(), name_w, text_w(p, proj, semibold(9.5)));
+        let is_busiest = ch.sys.is_some() && ch.sys == busiest_sys;
+        let pw = tag_width(r.width() - if is_busiest { 8.0 } else { 0.0 }, name_w, text_w(p, proj, semibold(9.5)));
         let proj = fit(p, proj, semibold(9.5), pw);
         text(p, Pos2::new(r.right() - 8.0, r.top() + 11.0), Align2::RIGHT_CENTER, &proj, semibold(9.5), pc);
+        if is_busiest { p.circle_filled(Pos2::new(r.right() - 8.0 - text_w(p, &proj, semibold(9.5)) - 5.0, r.top() + 11.0), 2.0, pc); }
         text(p, Pos2::new(r.left() + 12.0, r.top() + 11.0), Align2::LEFT_CENTER, &fit(p, &s.name, bold(12.0), r.width() - 26.0 - pw), bold(12.0), Color32::WHITE);
         if finished.get(&s.id).is_some_and(|&t0| t >= t0 && t - t0 < 60.0) { p.circle_filled(Pos2::new(r.right() - 9.0, r.bottom() - 9.0), 3.5, Color32::from_rgb(0xff, 0xd2, 0x4a)); }
         let (line, col) = match s.level {
@@ -385,6 +388,13 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
         text(p, r.center(), Align2::CENTER_CENTER, &format!("+{} more", more + 1), bold(13.0), TEXT);
     }
     out
+}
+
+/// The system index holding the most chats (ties go to the lowest index); None without placed chats. Matches stats::busiest.
+pub(crate) fn busiest_system(chats: &[Chat]) -> Option<usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for k in chats.iter().filter_map(|c| c.sys) { *counts.entry(k).or_insert(0usize) += 1; }
+    counts.into_iter().fold(None, |best: Option<(usize, usize)>, (k, n)| if best.is_none_or(|b| n > b.1) { Some((k, n)) } else { best }).map(|b| b.0)
 }
 
 /// Width the project tag may take on a roster card: the chat name keeps its room first, the tag never drops below a quarter card.

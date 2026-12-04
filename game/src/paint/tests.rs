@@ -105,3 +105,13 @@ fn roster_title_and_tag_never_overlap() {
         }
     }
 }
+
+#[test]
+fn busiest_system_most_chats_first_on_tie() {
+    let info = crate::world::Chat::default();
+    let mk = |sys| Chat { s: &info, sys };
+    assert_eq!(busiest_system(&[]), None);
+    assert_eq!(busiest_system(&[mk(None)]), None);
+    assert_eq!(busiest_system(&[mk(Some(2)), mk(Some(1)), mk(Some(2)), mk(Some(1))]), Some(1));
+    assert_eq!(busiest_system(&[mk(Some(0)), mk(Some(3)), mk(Some(3))]), Some(3));
+}
