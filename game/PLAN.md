@@ -278,5 +278,5 @@
 - [x] 277. Hole tooltip: show how many systems have a lit Wonder.
 - [x] 278. Toast when the first upgrade of a new system is bought (once per system).
 - [x] 279. Roster: tooltip adds how long the chat has been running (started_at).
-- [ ] 280. Stats card: "Busiest system" row (most chats) with tooltip.
+- [x] 280. Stats card: "Busiest system" row (most chats) with tooltip.
 - [ ] 281. Shots at 800x500/1000x600/2200x1200, review overlaps.

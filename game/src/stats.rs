@@ -31,6 +31,16 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
 /// Total upgrade levels bought across all systems.
 pub fn upgrades_bought(s: &save::Save) -> u64 { s.upgrades.values().flat_map(|m| m.values()).map(|&l| l as u64).sum() }
 
+/// The project with the most chats right now: (name, chat count); None without chats. Ties go to the first project.
+pub fn busiest(w: &World) -> Option<(String, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for (i, _) in w.projects.iter().enumerate() {
+        let n = w.chats.iter().filter(|c| c.project == Some(i)).count();
+        if n > 0 && best.is_none_or(|b| n > b.1) { best = Some((i, n)); }
+    }
+    best.and_then(|(i, n)| w.projects.get(i).map(|p| (p.name.clone(), n)))
+}
+
 /// Average Matter earned per played day (0 when no day was played yet).
 pub fn per_day(lifetime: u64, days: u32) -> u64 { if days == 0 { 0 } else { lifetime / days as u64 } }
 
@@ -56,6 +66,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Matter per day" => "Lifetime Matter divided by days played.",
         "Upgrades bought" => "Upgrade levels bought across all systems.",
         "Matter invested" => "Matter currently sunk into upgrades across all systems (each star's tooltip shows its share).",
+        "Busiest system" => "The project with the most chats right now.",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
         "Matter per step" => "Lifetime Matter divided by board steps done.",
         _ => "",
@@ -80,7 +91,7 @@ fn rate_text(rate: u64, day: u64, today: u64) -> String {
 }
 
 /// The pill (top-right of `anchor`, `right` edge) and, when `open`, the card under it. Clicking the pill flips `open`.
-pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save) {
+pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s: &save::Save, busiest: Option<(String, usize)>) {
     let pill = Rect::from_min_size(Pos2::new(right - 64.0, top), Vec2::new(64.0, 20.0));
     let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
     if resp.clicked() { *open = !*open; }
@@ -91,7 +102,8 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     p.rect_stroke(pill, 10.0, Stroke::new(1.0, alpha(col, if resp.hovered() { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
     text(p, pill.center(), Align2::CENTER_CENTER, "STATS", semibold(10.5), col);
     if !*open { return; }
-    let rows = rows(s);
+    let mut rows = rows(s);
+    if let Some((name, n)) = busiest { rows.push(("Busiest system", format!("{} · {n}", name.chars().take(14).collect::<String>()))); }
     let all = achievements::list(s);
     let (got_n, total_n) = (all.iter().filter(|a| a.1).count(), all.len());
     let ach = visible_achievements(&all);
@@ -258,6 +270,16 @@ mod tests {
         let s = save::Save { best_streak: 5, days_played: 9, spent: 40, ..Default::default() };
         let r = rows(&s);
         assert_eq!((r[7].1.as_str(), r[9].1.as_str(), r[1].1.as_str()), ("5 days", "9", "40"));
+    }
+
+    #[test]
+    fn busiest_picks_most_chats() {
+        let mut w = World::default();
+        assert_eq!(busiest(&w), None);
+        w.projects = vec![Project { name: "a".into(), ..Default::default() }, Project { name: "b".into(), ..Default::default() }];
+        w.chats = vec![ChatInfo { project: Some(1), ..Default::default() }, ChatInfo { project: Some(1), ..Default::default() }, ChatInfo { project: Some(0), ..Default::default() }, ChatInfo::default()];
+        assert_eq!(busiest(&w), Some(("b".to_string(), 2)));
+        assert!(!row_tip("Busiest system").is_empty());
     }
 
     #[test]
