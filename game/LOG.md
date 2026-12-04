@@ -194,3 +194,4 @@ S192 2026-12-04 180 Achievement "4000 days played" added with table test row; ch
 S193 2026-12-04 181 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or clipping (small sizes truncate comms text with ellipsis as intended); no code change. PLAN has no open tasks left, next session adds some.
 S194 2026-12-04 182 Achievement "100T Matter" added with table test row; added tasks 183-187; check, 114 tests, 1600x900 shot ok.
 S195 2026-12-04 183 Achievement "Combo of 80" added with table test row; check, 114 tests, 1600x900 shot ok.
+S196 2026-12-04 184 Achievement "Big spender X (100T spent)" added with table test row; check, 114 tests, 1600x900 shot ok.
