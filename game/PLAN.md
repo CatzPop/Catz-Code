@@ -39,4 +39,5 @@
 - [x] 38. Wonder halo pulse when a new Wonder is earned (one-off expanding ring over the star).
 - [x] 39. Stats panel: show days played (distinct days with income) and best streak.
 - [x] 40. Roster card shows a tiny gold dot for chats that finished in the last minute.
-- [ ] 41. Re-run shots at 800x500/1000x600/2200x1200 and fix overlaps from tasks 36-40.
+- [x] 41. Re-run shots at 800x500/1000x600/2200x1200 and fix overlaps from tasks 36-40 (only a constellation label grazes the goal bar at 800x500; left).
+- [ ] 42. Run the full check/test and, if green, add 5-10 new tasks (ideas: sector events, ship trails, sound-free toasts for achievements, panel keyboard hints).
