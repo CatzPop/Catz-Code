@@ -10,6 +10,7 @@ pub mod demo;
 mod events;
 mod scene;
 pub mod ambient;
+pub mod nebula;
 pub mod balance;
 pub mod combo;
 pub mod economy;
@@ -224,6 +225,7 @@ impl GameView {
 
     /// Demo only (`--combo`): a live streak of `n` fast answers.
     pub fn demo_stats(&mut self) { self.stats_open = true; self.save.chats_done = 42; self.save.steps_done = 17; self.save.best_combo = 6; }
+    pub fn demo_lifetime(&mut self, n: u64) { self.save.lifetime = n; }
     pub fn demo_combo(&mut self, n: u32, t: f32) { for _ in 0..n { self.combo.answered(1.0, t); } }
 
     /// Never reads or writes the save file (tests, the demo window).
@@ -270,7 +272,7 @@ impl GameView {
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear();
         let p = ui.painter_at(rect);
 
-        backdrop(&p, rect, &lay); ambient::draw(&p, rect, self.save.lifetime, t);
+        backdrop(&p, rect, &lay); nebula::draw(&p, rect, self.save.lifetime, t); ambient::draw(&p, rect, self.save.lifetime, t);
         let five = snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0));
         let week = snap.week_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0));
         // Warp lanes first (under everything), then the hole, then the systems.
