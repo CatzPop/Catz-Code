@@ -150,3 +150,32 @@ fn started_after_last_ts_draws() {
         out.textures_delta.clear();
     }
 }
+
+/// World flips ready=false then true mid-run while chats finished meanwhile: the backlog is not scored.
+#[test]
+fn ready_flip_does_not_score_backlog() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 6);
+    for c in snap.chats.iter_mut() { c.level = Level::Busy; }
+    let mut gv = GameView::new().without_save();
+    let mut frame = 0u32;
+    let mut run = |gv: &mut GameView, snap: &World, n: u32| {
+        for _ in 0..n {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(frame as f64 / 60.0), ..Default::default() };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+            let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, snap, rect, None); });
+            out.textures_delta.clear();
+            frame += 1;
+        }
+    };
+    run(&mut gv, &snap, 5);
+    let before = gv.save.chats_done;
+    snap.ready = false;
+    run(&mut gv, &snap, 3);
+    for c in snap.chats.iter_mut() { c.level = Level::Ready; }
+    snap.ready = true;
+    run(&mut gv, &snap, 3);
+    assert_eq!(gv.save.chats_done, before, "backlog finished while not ready must not score");
+}
