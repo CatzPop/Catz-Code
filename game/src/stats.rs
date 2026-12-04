@@ -21,8 +21,12 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Steps done today", achievements::steps_today(s, streak::today()).to_string()),
         ("Next Matter milestone", milestones::next(s.lifetime).map(milestones::label).unwrap_or_else(|| "all reached".to_string())),
         ("Matter per day", look::fmt_tokens(per_day(s.lifetime, s.days_played))),
+        ("Upgrades bought", upgrades_bought(s).to_string()),
     ]
 }
+
+/// Total upgrade levels bought across all systems.
+pub fn upgrades_bought(s: &save::Save) -> u64 { s.upgrades.values().flat_map(|m| m.values()).map(|&l| l as u64).sum() }
 
 /// Average Matter earned per played day (0 when no day was played yet).
 pub fn per_day(lifetime: u64, days: u32) -> u64 { if days == 0 { 0 } else { lifetime / days as u64 } }
@@ -47,6 +51,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Steps done today" => "Board steps finished since midnight.",
         "Next Matter milestone" => "The next lifetime Matter total that earns a toast.",
         "Matter per day" => "Lifetime Matter divided by days played.",
+        "Upgrades bought" => "Upgrade levels bought across all systems.",
         _ => "",
     }
 }
@@ -198,7 +203,11 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 17);
+        assert_eq!(r.len(), 18);
+        let mut u = save::Save::default();
+        u.upgrades.entry("a".into()).or_default().insert("beacon".into(), 2);
+        u.upgrades.entry("b".into()).or_default().insert("relay".into(), 3);
+        assert_eq!((upgrades_bought(&u), upgrades_bought(&s)), (5, 0));
         assert_eq!((per_day(900, 3), per_day(5, 0)), (300, 0));
         assert_eq!(r[15].1, milestones::label(100));
         assert_eq!(r[10].1, "0/min");

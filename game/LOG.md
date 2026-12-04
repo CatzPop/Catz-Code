@@ -276,3 +276,4 @@ S274 2026-12-04 255 Hole tooltip shows 'Peak today: ~N/h (now ~M/h)' (Rate::peak
 S275 2026-12-04 256 Stats card rows: hover tooltip per row (stats::row_tip, one line each, test that every row has one); check, 144 tests, 1600x900 shot ok (card closed and tooltips hover-only, not seen).
 S276 2026-12-04 257 Shots at 800x500, 1000x600, 2200x1200 reviewed: no clipping or overlap beyond the '+8' popup near the top system label at small size (cosmetic, transient). No code change; check ok.
 S277 2026-12-04 258 Stats card 'Matter per day' row (stats::per_day, tip, test); added tasks 258-263; check, 144 tests, 1600x900 shot ok (card closed in shot, row not seen).
+S278 2026-12-04 259 Stats card 'Upgrades bought' row (stats::upgrades_bought, tip, test); check, 144 tests, 1600x900 shot ok (card closed in shot, row not seen).
