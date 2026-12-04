@@ -325,6 +325,11 @@ impl GameView {
         stats::draw(ui, &p, lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 },tl.y + 70.0, &mut self.stats_open, &self.save); // after the goal bars so the card covers them
         let comms_rows = comms(&p, lay.comms, &chats, &systems, &self.notes);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
+        for (r, i) in &cards {
+            let ch = &chats[*i];
+            let proj = ch.sys.map(|k| systems[k].name.as_str());
+            ui.interact(*r, ui.scope_id().with(("game_card_hover", *i)), egui::Sense::hover()).on_hover_text(comms_tip::card_tip(&ch.s.name, proj, ch.s.level, ch.s.live));
+        }
         if snap.ready && chats.is_empty() {
             let msg = if systems.is_empty() { "No projects or chats yet" } else { "Start a chat to feed the hole" };
             text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, msg, semibold(13.0), DIM);

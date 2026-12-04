@@ -42,9 +42,32 @@ pub(crate) fn waited(ms: f64) -> String {
     else { format!("waiting {}d {}h", s / 86400, (s % 86400) / 3600) }
 }
 
+/// Roster card tooltip: "name\nproject: <project>\nstatus: <level in words>".
+pub(crate) fn card_tip(name: &str, project: Option<&str>, level: crate::world::Level, live: bool) -> String {
+    use crate::world::Level;
+    let word = match level {
+        Level::You => "needs you",
+        Level::Busy if live => "working",
+        Level::Busy => "busy (not live)",
+        Level::Ready => "done, ready for you",
+        Level::Failed => "failed",
+        Level::Done => "dormant",
+    };
+    format!("{name}\nproject: {}\nstatus: {word}", project.filter(|p| !p.is_empty()).unwrap_or("none"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_tip_words_each_level() {
+        use crate::world::Level;
+        assert_eq!(card_tip("fix", Some("app"), Level::You, true), "fix\nproject: app\nstatus: needs you");
+        assert!(card_tip("fix", None, Level::Busy, true).ends_with("working"));
+        assert!(card_tip("fix", Some(""), Level::Busy, false).contains("project: none"));
+        assert!(card_tip("fix", None, Level::Failed, false).ends_with("failed"));
+    }
 
     #[test]
     fn waited_formats_each_range() {
