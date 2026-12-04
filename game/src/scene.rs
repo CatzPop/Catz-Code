@@ -212,7 +212,9 @@ impl GameView {
         for (q, s, _) in planets.iter().filter(|(_, s, _)| labels || s.level == Level::You) {
             let name = fit(p, &s.name, semibold(10.0), 120.0);
             let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 12.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 12.0, Align2::RIGHT_CENTER) };
-            let at = *q + Vec2::new(dx, 0.0);
+            // Also lift it off the orbit line (up on the far side, down on the near side) so the ship's body never sits under the text.
+            let dy = if q.y < c.y { -7.0 } else { 7.0 };
+            let at = *q + Vec2::new(dx + dx.signum() * 4.0, dy);
             text(p, at + Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
             text(p, at, align, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
         }
