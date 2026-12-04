@@ -294,6 +294,9 @@ impl GameView {
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
+        if let Some(n) = pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct))) {
+            text(&p, Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0), Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
+        }
         let mt = format!("{} MATTER", self.save.matter);
         text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y), Align2::RIGHT_TOP, &mt, bold(22.0), Color32::from_rgb(255, 170, 70));
         let streak = self.combo.streak(t);
@@ -400,7 +403,7 @@ impl GameView {
                     let s = ch.s;
                     let proj = ch.sys.map_or("Other".to_string(), |k| systems[k].name.clone());
                     let tool = s.last_activity.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| s.label.clone());
-                    let ctx = s.context_pct.map_or("context —".to_string(), |c| format!("context {}%", c.round() as i64));
+                    let ctx = pressure::context_line(s.context_pct);
                     vec![(s.name.clone(), bold(12.5), Color32::WHITE), (proj, semibold(10.5), ch.sys.map_or(DIM, |k| systems[k].color)),
                         (tool, FontId::monospace(10.5), tool_col(s.last_activity.as_deref()).lerp_to_gamma(Color32::WHITE, 0.3)), (ctx, FontId::monospace(10.5), SUB),
                         ("click: open the chat".into(), FontId::proportional(10.0), DIMV)]

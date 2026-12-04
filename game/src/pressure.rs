@@ -10,9 +10,36 @@ pub fn pressure(context_pct: Option<f64>) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Tooltip line for a chat's context: plain percent, plus a hint once it is near full.
+pub fn context_line(context_pct: Option<f64>) -> String {
+    match context_pct {
+        Some(c) if c.is_finite() => {
+            let n = c.round() as i64;
+            if c >= WARN_FROM { format!("context {n}% - nearly full, start a fresh chat soon") } else { format!("context {n}%") }
+        }
+        _ => "context —".to_string(),
+    }
+}
+
+/// HUD note like "2 chats near full context"; None when no live chat is past the threshold.
+pub fn hud_note(chats: impl Iterator<Item = (bool, Option<f64>)>) -> Option<String> {
+    let n = chats.filter(|(live, c)| *live && pressure(*c) > 0.0).count();
+    match n { 0 => None, 1 => Some("1 chat near full context".into()), n => Some(format!("{n} chats near full context")) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_and_note() {
+        assert_eq!(context_line(None), "context —");
+        assert_eq!(context_line(Some(40.0)), "context 40%");
+        assert!(context_line(Some(92.0)).contains("nearly full"));
+        assert_eq!(hud_note([(true, Some(10.0)), (false, Some(99.0))].into_iter()), None);
+        assert_eq!(hud_note([(true, Some(90.0)), (true, Some(95.0))].into_iter()).as_deref(), Some("2 chats near full context"));
+        assert_eq!(hud_note([(true, Some(90.0))].into_iter()).as_deref(), Some("1 chat near full context"));
+    }
 
     #[test]
     fn ramps_from_threshold() {
