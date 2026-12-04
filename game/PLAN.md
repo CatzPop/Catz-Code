@@ -267,3 +267,9 @@
 - [x] 266. Stats card: "Wonders per project" tooltip listing earned wonders.
 - [x] 267. Comms: hover a "needs you" row shows how long it has waited.
 - [x] 268. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 269. Stats card: "Matter per chat" row (lifetime / chats finished) with tooltip.
+- [ ] 270. Stats card: "Matter per step" row with tooltip.
+- [ ] 271. Hole tooltip: show today's chats finished count.
+- [ ] 272. Roster: tooltip on a card shows the chat's project and level in words.
+- [ ] 273. Toast when daily step goal (5) is reached, once per day.
+- [ ] 274. Shots at 800x500/1000x600/2200x1200, review overlaps.
