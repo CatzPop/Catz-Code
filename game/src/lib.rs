@@ -126,7 +126,10 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
             Pos2::new((hole.x + a.cos() * rx).clamp(left, right), (hole.y + a.sin() * ry).clamp(top, bottom))
         }).collect()
     };
-    let clear = |ps: &[Pos2]| ps.iter().all(|p| !comms.expand2(Vec2::new(110.0 * sc, 70.0 * sc)).contains(*p));
+    // The daily-goal bar sits under the buttons (see draw): no constellation (70*sc wide, 118*sc tall, above its star) may cover it.
+    let goal = Rect::from_min_size(tl + Vec2::new(0.0, 104.0), Vec2::new(200.0, 16.0));
+    let clear = |ps: &[Pos2]| ps.iter().all(|p| !comms.expand2(Vec2::new(110.0 * sc, 70.0 * sc)).contains(*p)
+        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 118.0 * sc), Pos2::new(p.x + 70.0 * sc, p.y + 10.0 * sc)).intersects(goal));
     // Start at the top-left; turn the ring a little at a time until nothing lands under the comms box.
     let start0 = -150f32.to_radians();
     // Offsets 0, +5°, -5°, +10°, -10°, ...

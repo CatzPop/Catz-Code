@@ -50,7 +50,7 @@
 - [x] 48. Stats panel: show lifetime tokens fed and Wonders count.
 - [x] 49. Shots at 800x500/1000x600/2200x1200 reviewed (constellation label still grazes the goal bar at 800x500; left, cosmetic).
 - [x] 51. HUD subtitle shows Matter income "+N/min" over the last 5 minutes (`rate.rs`, tested).
-- [ ] 52. Fix constellation label grazing the daily goal bar at 800x500.
+- [x] 52. Fix constellation label grazing the daily goal bar at 800x500.
 - [ ] 53. Stats card: show best Matter/min seen (saved).
 - [ ] 54. Hover on the HUD Matter counter shows the rate and the next milestone.
 - [ ] 55. Idle hint: when no chats exist, a faint "start a chat to feed the hole" note near the hole.
