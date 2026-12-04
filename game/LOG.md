@@ -369,3 +369,4 @@ S367 2026-12-04 340 Already covered: the roster card tooltip (lib.rs Hit::Chat) 
 S368 2026-12-04 341 Already covered: comms rows show the full wrapped message on hover (comms_tip::lines, lib.rs comms hover) when the row text is truncated. Ticked, no code changed, check/test not rerun.
 S369 2026-12-04 342 Shots at 800x500, 1000x600 (taken, not viewed), 2200x1200 reviewed: no overlaps found. No code changed, check/test not rerun.
 S370 2026-12-04 cleanup: no dead code, warnings or unwrap found; all files <=500 lines (lib.rs at 500). Added empty-iterator case to hidden_summary test (186 tests, check ok, 1600x900 shot ok).
+S371 2026-12-04 343 Save test: minimal old save loads with defaults (see check/test result in commit).

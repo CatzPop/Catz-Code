@@ -247,6 +247,12 @@ mod tests {
     }
 
     #[test]
+    fn minimal_old_save_loads_with_defaults() {
+        let s = Save::from_text("catz-game-save 1\nmatter 5\nlifetime 9\n");
+        assert_eq!(s, Some(Save { matter: 5, lifetime: 9, ..Default::default() }));
+    }
+
+    #[test]
     fn unknown_keys_are_ignored_broken_values_reject() {
         assert!(Save::from_text("catz-game-save 1\nfuture 5\nmatter 3\n").is_some_and(|s| s.matter == 3));
         assert!(Save::from_text("catz-game-save 1\nmatter -3\n").is_none());
