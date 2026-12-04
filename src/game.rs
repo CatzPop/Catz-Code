@@ -8,7 +8,7 @@ use crate::empire::{self, Empire, Event, Payout};
 use crate::empire::leaders::{Act, Leader};
 use crate::empire::expand::{self as ex, WILDS};
 use crate::empire::fleet;
-use crate::empire::policy;
+use crate::empire::{endgame, policy};
 use crate::board::{Board, Status};
 use crate::look::*;
 use crate::ui::{project_index, PROJECT_COLORS, BAD, BUSY, DIM, OK, TEXT, YOU};
@@ -16,7 +16,7 @@ use crate::util::*;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Most star systems drawn (projects beyond this are left out, the busiest kept).
 pub const MAX_SYSTEMS: usize = 10;
@@ -159,6 +159,35 @@ pub fn wild_spots(lay: &Layout, rect: Rect, seed: u64) -> Vec<Option<Pos2>> {
     out
 }
 
+/// Where the rival empires sit: at the left and right edges of the scene (rival 0 left, 1 right), clear of the systems, unclaimed
+/// stars, hole, HUD, comms and roster. Seeded; None = no room at this size.
+pub fn rival_spots(lay: &Layout, rect: Rect, seed: u64, wilds: &[Option<Pos2>], n: usize) -> Vec<Option<Pos2>> {
+    let hud = lay.buttons.iter().fold(Rect::from_min_size(rect.left_top() + Vec2::new(0.0, BAR_H), Vec2::new(380.0, TITLE_H)), |a, b| a.union(*b)).expand(10.0);
+    let bottom = if lay.roster_rows > 0 { lay.roster.top() - 40.0 } else { rect.bottom() - 46.0 };
+    let (top, boxes) = (rect.top() + BAR_H + 30.0, lay.systems.iter().map(|&c| system_box(c, lay.sc)).collect::<Vec<Rect>>());
+    let mut out: Vec<Option<Pos2>> = vec![];
+    for i in 0..n.min(2) {
+        let x = if i == 0 { rect.left() + 54.0 } else { rect.right() - 54.0 };
+        let off = ((seed >> (8 * i)) % 11) as f32 / 11.0;
+        let mut got = None;
+        for s in 0..40 {
+            let f = (off + s as f32 / 40.0).fract();
+            let q = Pos2::new(x, top + f * (bottom - top).max(0.0));
+            let b = rival_box(q);
+            let (dx, dy) = ((q.x - lay.hole.x) / (lay.rh * 4.9 + 70.0), (q.y - lay.hole.y) / (lay.rh * 1.9 + 14.0));
+            if q.y > bottom || dx * dx + dy * dy <= 1.0 || b.intersects(hud) || b.intersects(lay.comms.expand(12.0)) || boxes.iter().any(|s| s.intersects(b))
+                || wilds.iter().flatten().any(|w| wild_box(*w).intersects(b)) || out.iter().flatten().any(|o| rival_box(*o).intersects(b)) { continue; }
+            got = Some(q);
+            break;
+        }
+        out.push(got);
+    }
+    out
+}
+
+/// Room a rival's mark takes (hexagon, name and status under it).
+fn rival_box(q: Pos2) -> Rect { Rect::from_min_max(Pos2::new(q.x - 50.0, q.y - 18.0), Pos2::new(q.x + 50.0, q.y + 38.0)) }
+
 /// A chat drawn in the scene.
 struct Chat<'a> { s: &'a SessionView, sys: Option<usize> }
 
@@ -203,7 +232,7 @@ pub enum GameAction {
 }
 
 /// What the pointer is over in the scene.
-enum Hit { Chat(usize), Star(usize), Res(usize), Wild(usize) }
+enum Hit { Chat(usize), Star(usize), Res(usize), Wild(usize), Rival(usize) }
 
 pub struct GameView {
     /// Each planet's place on its orbit (radians), by session id: advances while it works, stays put when other chats come and go.
@@ -229,6 +258,9 @@ pub struct GameView {
     /// Last frame's project stars (name, path, colour) and unclaimed star spots, for the Planets tab.
     shown: Vec<(String, String, Color32)>,
     wild_at: Vec<Option<Pos2>>,
+    /// Rival empires' spots at the map edge, and the busiest project's path (where a Dyson Sphere goes; "" = none).
+    rival_at: Vec<Option<Pos2>>,
+    top_path: String,
     /// `--demo empire`: put a few buildings on the first stars once they are known.
     demo_fill: bool,
     /// The civic picker was opened automatically this run.
@@ -238,7 +270,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, saved_at: 0.0, you_since: HashMap::new(), shown: vec![], wild_at: vec![], demo_fill: false, civic_asked: false } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, saved_at: 0.0, you_since: HashMap::new(), shown: vec![], wild_at: vec![], rival_at: vec![], top_path: String::new(), demo_fill: false, civic_asked: false } }
 
     /// `--demo empire`: a sample empire that is never saved.
     pub fn demo_empire(&mut self) {
@@ -442,6 +474,8 @@ impl GameView {
     pub fn planets_panel(&mut self, ui: &mut egui::Ui) {
         let now = now_ms();
         let shown = self.shown.clone();
+        let top = self.top_path.clone();
+        let top_name = shown.iter().find(|s| s.1 == top).map_or(String::new(), |s| s.0.clone());
         let on_map: Vec<bool> = (0..WILDS).map(|k| self.wild_at.get(k).is_some_and(|w| w.is_some())).collect();
         let Some(e) = self.empire.as_mut() else { return };
         let seed = e.seed_at(now);
@@ -515,6 +549,70 @@ impl GameView {
                             let tip = if home == 0 { "No ships at home".to_string() } else if home <= g.power { format!("Risky: it counts as {} ships, you have {home}", g.power) } else { format!("{home} ships against power {}", g.power) };
                             if r.on_hover_text(tip).clicked() && can && e.attack(k, home, now) { changed = true; }
                         });
+                    });
+                }
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new("MEGASTRUCTURES · take days, finish by themselves").font(FontId::monospace(10.0)).color(DIMV));
+                for d in endgame::MEGAS.iter() {
+                    ui.add_space(4.0);
+                    egui::Frame::new().fill(PANEL_BG).stroke(Stroke::new(1.0, PANEL_BD)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let cost = d.cost.iter().map(|&(r, a)| format!("{a:.0} {}", empire::NAMES[r])).collect::<Vec<_>>().join(" + ");
+                        ui.label(egui::RichText::new(d.name).font(bold(12.5)).color(Color32::WHITE));
+                        ui.label(mono(format!("{} · {}", d.text, empire::mods_text_of(d.mods)), SUB));
+                        match e.mega_state(d.id).cloned() {
+                            Some(m) => {
+                                let f = m.frac(now) as f32;
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), egui::Sense::hover());
+                                ui.painter().rect_filled(r, CornerRadius::same(4), white(0.08));
+                                ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * f, r.height())), CornerRadius::same(4), if m.done { OK } else { RES_COLS[empire::ENERGY] });
+                                let left = (m.end - now).max(0.0) / 3_600_000.0;
+                                let at = if d.top && !top_name.is_empty() && m.at == top { format!(" on {top_name}") } else { String::new() };
+                                ui.label(mono(if m.done { format!("BUILT{at}") } else { format!("{:.0}% · {}{at}", f * 100.0, if left >= 24.0 { format!("{:.1} days left", left / 24.0) } else { format!("{left:.0} h left") }) }, if m.done { OK } else { WARM }));
+                            }
+                            None => {
+                                let why = e.mega_block(d.id, !top.is_empty());
+                                ui.horizontal(|ui| {
+                                    let r = button(ui, &format!("Build · {cost}"), if why.is_none() { Btn::Normal } else { Btn::Ghost }, true);
+                                    let tip = why.clone().unwrap_or_else(|| format!("{:.0} days{}", d.days, if d.top { format!(", on {top_name}") } else { String::new() }));
+                                    if r.on_hover_text(tip).clicked() && why.is_none() && e.start_mega(d.id, &top, now) { changed = true; }
+                                });
+                                ui.label(mono(why.unwrap_or_else(|| format!("{:.0} days", d.days)), DIMV));
+                            }
+                        }
+                    });
+                }
+                ui.add_space(14.0);
+                ui.label(egui::RichText::new(format!("RIVALS · {} at the map edge", e.rivals.len())).font(FontId::monospace(10.0)).color(DIMV));
+                ui.label(egui::RichText::new("They grow on their own timers (also while the app is closed), claim free stars and may declare war. A war is settled 6 h later by your ships at home; with none, nothing is lost. A trade pact keeps the peace.").size(10.5).color(DIM));
+                if e.rivals.is_empty() { ui.add_space(4.0); ui.label(egui::RichText::new("Nobody has shown up yet.").size(11.5).color(DIM)); }
+                for i in 0..e.rivals.len() {
+                    ui.add_space(6.0);
+                    let (name, c) = endgame::rival_info(seed, i);
+                    let r = e.rivals[i].clone();
+                    let (pact, war) = (e.pact_on(i, now), r.war_end > 0.0);
+                    egui::Frame::new().fill(PANEL_BG).stroke(Stroke::new(1.0, if war { red } else { PANEL_BD })).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(name).font(bold(12.5)).color(RIVAL_COLS[c]));
+                            ui.label(mono(format!("power {:.0} · {} star{}", r.power, r.stars.len(), if r.stars.len() == 1 { "" } else { "s" }), SUB));
+                        });
+                        for &k in &r.stars { ui.label(mono(format!("holds {}", ex::wild(seed, k).name), DIM)); }
+                        let home = e.ships_at(fleet::HOME);
+                        if war {
+                            let n = endgame::strength(r.power);
+                            ui.label(mono(format!("WAR: {n} ships attack in {:.1} h · {home} at home", ((r.war_end - now) / 3_600_000.0).max(0.0)), red)).on_hover_text("Ships at home defend, win and the rival loses a star and power; lose and the home fleet is gone. Build more ships in the Fleet section.");
+                        } else if pact {
+                            ui.label(mono(format!("trade pact · {:.0} h left · no war while it holds", ((r.pact_until - now) / 3_600_000.0).max(0.0)), OK));
+                        } else {
+                            ui.horizontal(|ui| {
+                                let can = e.stock[empire::INFLUENCE] + 1e-9 >= endgame::PACT_COST;
+                                let b = button(ui, &format!("Trade pact · {:.0} Influence", endgame::PACT_COST), if can { Btn::Normal } else { Btn::Ghost }, true);
+                                let tip = format!("{:.0} h: +{} per hour and no war from {name}{}", endgame::PACT_MS / 3_600_000.0, endgame::PACT_RATE.iter().map(|&(r, a)| format!("{a} {}", empire::NAMES[r])).collect::<Vec<_>>().join(", "), if can { "" } else { " (not enough Influence yet)" });
+                                if b.on_hover_text(tip).clicked() && can && e.trade(i, now) { changed = true; }
+                                if r.truce > now { ui.label(mono(format!("truce {:.0} h", (r.truce - now) / 3_600_000.0), DIMV)); }
+                            });
+                        }
                     });
                 }
                 ui.add_space(14.0);
@@ -651,12 +749,16 @@ impl GameView {
         self.economy(now_ms());
         let seed = self.empire.as_ref().map_or(1, |e| e.seed);
         let wilds = wild_spots(&lay, rect, seed);
+        self.top_path = systems.iter().filter(|s| !s.path.is_empty()).max_by_key(|s| (s.chats.len(), std::cmp::Reverse(s.name.clone()))).map(|s| s.path.clone()).unwrap_or_default();
         self.shown = systems.iter().filter(|s| !s.path.is_empty()).map(|s| (s.name.clone(), s.path.clone(), s.color)).collect();
         if self.demo_fill {
             if let Some(e) = self.empire.as_mut() {
                 for (k, (_, path, _)) in self.shown.iter().take(2).enumerate() {
                     if k == 0 { e.builds.push((path.clone(), 0, 0)); e.builds.push((path.clone(), 0, 2)); } else { e.builds.push((path.clone(), 0, ex::FOUNDRY)); }
                 }
+            }
+            if let (Some(e), Some((_, path, _))) = (self.empire.as_mut(), self.shown.first()) {
+                if !e.megas.iter().any(|m| m.id == "dyson") { let now = now_ms(); e.megas.push(endgame::Mega { id: "dyson".into(), at: path.clone(), start: now - 2.6 * 86_400_000.0, end: now + 1.4 * 86_400_000.0, done: false }); }
             }
             self.demo_fill = self.shown.is_empty();
         }
@@ -673,12 +775,18 @@ impl GameView {
             lane(&p, &lay, lay.systems[i], sys.color, busy, t);
         }
         hole(&p, &lay, five, week, t);
+        let now_w = now_ms();
+        if let Some(m) = self.empire.as_ref().and_then(|e| e.mega_state("decompressor")) { decompressor(&p, &lay, m.frac(now_w) as f32, m.done, t); }
+        if let Some(m) = self.empire.as_ref().and_then(|e| e.mega_state("dyson")) {
+            if let Some(i) = systems.iter().position(|s| !s.path.is_empty() && s.path == m.at) { dyson(&p, lay.systems[i], lay.sc, m.frac(now_w) as f32, m.done, t); }
+        }
         let owned: Vec<usize> = self.empire.as_ref().map_or(vec![], |e| e.outposts.clone());
         for (k, q) in wilds.iter().enumerate() {
             if let Some(q) = q {
                 let w = ex::wild(seed, k);
                 wild_star(&p, *q, w.name, owned.contains(&k), RES_COLS[w.res]);
                 if let Some(e) = self.empire.as_ref() {
+                    if let Some(r) = e.rival_holds(k) { rival_claim(&p, *q, RIVAL_COLS[endgame::rival_info(seed, r).1]); }
                     if e.leviathan(k).is_some() { leviathan_mark(&p, *q, e.battle_at(k).is_some(), t); }
                     let n = e.ships_at(k) + e.battle_at(k).map_or(0, |b| b.ships);
                     if n > 0 { chevrons(&p, *q + Vec2::new(0.0, -17.0), n, if e.battle_at(k).is_some() { Color32::from_rgb(0xff, 0x7a, 0x6a) } else { WARM }, e.battle_at(k).is_some(), t); }
@@ -690,6 +798,17 @@ impl GameView {
             if n > 0 { chevrons(&p, lay.hole + Vec2::new(0.0, -lay.rh * 1.9 - 20.0), n, WARM, false, t); }
         }
         self.wild_at = wilds.clone();
+        let rivals = self.empire.as_ref().map_or(0, |e| e.rivals.len());
+        let rival_at = rival_spots(&lay, rect, seed, &wilds, rivals);
+        if let Some(e) = self.empire.as_ref() {
+            for (i, q) in rival_at.iter().enumerate() {
+                let (Some(q), Some(r)) = (q, e.rivals.get(i)) else { continue };
+                let (name, c) = endgame::rival_info(seed, i);
+                for &k in &r.stars { if let Some(Some(w)) = wilds.get(k) { p.extend(Shape::dashed_line(&[*q, *w], Stroke::new(1.0, alpha(RIVAL_COLS[c], 0.28)), 3.0, 5.0)); } }
+                rival_mark(&p, *q, name, r, e.pact_on(i, now_w), RIVAL_COLS[c], t);
+            }
+        }
+        self.rival_at = rival_at.clone();
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);
         // The chat open in the side panel: a steady ring around its planet.
@@ -729,6 +848,7 @@ impl GameView {
                 .map(|(i, _)| (i, lay.systems[i].distance(q))).filter(|&(_, d)| d <= (24.0 * lay.sc).max(18.0))
                 .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| Hit::Star(i));
             if star.is_some() { return star; }
+            if let Some(i) = rival_at.iter().position(|r| r.is_some_and(|r| r.distance(q) <= 16.0)) { return Some(Hit::Rival(i)); }
             wilds.iter().enumerate().filter_map(|(k, w)| w.map(|w| (k, w.distance(q)))).filter(|&(_, d)| d <= 14.0)
                 .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| Hit::Wild(k))
         });
@@ -736,7 +856,7 @@ impl GameView {
         if let Some(h) = hit.as_ref().filter(|h| !matches!(h, Hit::Res(_))) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if scene.clicked() {
-                act = match h { Hit::Chat(i) => Some(GameAction::Chat(chats[*i].s.session_id.clone())), Hit::Star(i) => Some(GameAction::Board(systems[*i].path.clone())), Hit::Wild(_) => Some(GameAction::Planets), Hit::Res(_) => None };
+                act = match h { Hit::Chat(i) => Some(GameAction::Chat(chats[*i].s.session_id.clone())), Hit::Star(i) => Some(GameAction::Board(systems[*i].path.clone())), Hit::Wild(_) | Hit::Rival(_) => Some(GameAction::Planets), Hit::Res(_) => None };
             }
         }
 
@@ -794,6 +914,17 @@ impl GameView {
                     vec![(s.name.clone(), bold(12.5), Color32::WHITE), (format!("{n} chat{} · {board}", if n == 1 { "" } else { "s" }), FontId::monospace(10.5), alpha(s.color, 0.95)),
                         (format!("{} planet{} · {built}/{} slots built", pl.len(), if pl.len() == 1 { "" } else { "s" }, pl.iter().map(|p| p.slots).sum::<usize>()), FontId::monospace(10.5), SUB),
                         ("click: open its Dev board".into(), FontId::proportional(10.0), DIMV)]
+                }
+                Hit::Rival(i) => {
+                    let (name, c) = endgame::rival_info(seed, *i);
+                    let mut v = vec![(name.to_string(), bold(12.5), Color32::WHITE)];
+                    if let Some(r) = self.empire.as_ref().and_then(|e| e.rivals.get(*i)) {
+                        let st = if r.war_end > 0.0 { format!("WAR: {} ships attack in {:.1} h", endgame::strength(r.power), ((r.war_end - now_ms()) / 3_600_000.0).max(0.0)) } else if self.empire.as_ref().is_some_and(|e| e.pact_on(*i, now_ms())) { "trade pact".to_string() } else { "at peace".to_string() };
+                        v.push((format!("power {:.0} · {} star{} held", r.power, r.stars.len(), if r.stars.len() == 1 { "" } else { "s" }), FontId::monospace(10.5), RIVAL_COLS[c]));
+                        v.push((st, FontId::monospace(10.5), SUB));
+                    }
+                    v.push(("click: open Planets (trade, defence)".into(), FontId::proportional(10.0), DIMV));
+                    v
                 }
                 Hit::Wild(k) => {
                     let w = ex::wild(seed, *k);
@@ -1293,6 +1424,62 @@ fn leviathan_mark(p: &Painter, q: Pos2, fighting: bool, t: f32) {
     p.add(Shape::closed_line(vec![c + Vec2::new(0.0, -10.0), c + Vec2::new(8.0, 0.0), c + Vec2::new(0.0, 10.0), c + Vec2::new(-8.0, 0.0)], Stroke::new(1.4, alpha(red, 0.9))));
 }
 
+const RIVAL_COLS: [Color32; 4] = [Color32::from_rgb(0xe0, 0x5c, 0xc4), Color32::from_rgb(0x5c, 0xc8, 0xe0), Color32::from_rgb(0xa8, 0xe0, 0x5c), Color32::from_rgb(0xe0, 0x9a, 0x5c)];
+
+/// Matter Decompressor: a thin ring around the black hole, filling clockwise while it is built, closed and pulsing once done.
+fn decompressor(p: &Painter, lay: &Layout, frac: f32, done: bool, t: f32) {
+    let (rx, ry) = (lay.rh * 4.9, lay.rh * 1.9);
+    let pt = |a: f32| lay.hole + Vec2::new(a.cos() * rx, a.sin() * ry);
+    let n = 96;
+    let upto = (n as f32 * frac).round() as usize;
+    p.extend(Shape::dashed_line(&(0..=n).map(|i| pt(TAU * i as f32 / n as f32)).collect::<Vec<_>>(), Stroke::new(1.0, white(0.14)), 3.0, 4.0));
+    if upto > 0 {
+        let col = if done { alpha(RES_COLS[empire::MINERALS], 0.55 + 0.25 * (t * 1.5).sin()) } else { alpha(RES_COLS[empire::MINERALS], 0.85) };
+        p.add(Shape::line((0..=upto).map(|i| pt(-FRAC_PI_2 + TAU * i as f32 / n as f32)).collect::<Vec<_>>(), Stroke::new(if done { 2.4 } else { 1.8 }, col)));
+    }
+    for k in 0..12 { let a = TAU * k as f32 / 12.0 + if done { t * 0.2 } else { 0.0 }; p.circle_filled(pt(a), 1.6, alpha(RES_COLS[empire::MINERALS], if done { 0.9 } else { 0.35 })); }
+    if !done { text(p, pt(-FRAC_PI_2) + Vec2::new(0.0, -6.0), Align2::CENTER_BOTTOM, &format!("Matter Decompressor {:.0}%", frac * 100.0), FontId::monospace(9.5), alpha(RES_COLS[empire::MINERALS], 0.9)); }
+}
+
+/// Dyson Sphere around a project's star: 24 panels fill in as it is built, a pulsing shell once done.
+fn dyson(p: &Painter, c: Pos2, sc: f32, frac: f32, done: bool, t: f32) {
+    let r = (38.0 * sc).max(28.0);
+    let n = 24;
+    let upto = (n as f32 * frac).floor() as usize;
+    let col = RES_COLS[empire::ENERGY];
+    for i in 0..n {
+        let a0 = TAU * i as f32 / n as f32 - FRAC_PI_2;
+        let on = i < upto || done;
+        let seg: Vec<Pos2> = (0..=3).map(|j| c + Vec2::angled(a0 + TAU / n as f32 * (0.12 + 0.76 * j as f32 / 3.0)) * r).collect();
+        let a = if done { 0.6 + 0.25 * (t * 1.4 + i as f32 * 0.3).sin() } else if on { 0.85 } else { 0.18 };
+        p.add(Shape::line(seg, Stroke::new(if on { 2.2 } else { 1.0 }, alpha(col, a))));
+    }
+    if done { radial_glow(p, c, Vec2::splat(r * 1.5), col, 0.12); }
+    else { text(p, c + Vec2::new(0.0, -r - 4.0), Align2::CENTER_BOTTOM, &format!("Dyson Sphere {:.0}%", frac * 100.0), FontId::monospace(9.5), alpha(col, 0.9)); }
+}
+
+/// A star held by a rival: a ring and a small flag in its colour.
+fn rival_claim(p: &Painter, q: Pos2, col: Color32) {
+    p.circle_stroke(q, 9.5, Stroke::new(1.4, alpha(col, 0.9)));
+    p.add(Shape::convex_polygon(vec![q + Vec2::new(7.0, -9.0), q + Vec2::new(13.0, -6.0), q + Vec2::new(7.0, -3.0)], col, Stroke::NONE));
+}
+
+/// A rival empire at the map edge: a hexagon in its colour, name, power and what it is doing (a red pulse while a war is on).
+fn rival_mark(p: &Painter, q: Pos2, name: &str, r: &endgame::Rival, pact: bool, col: Color32, t: f32) {
+    let war = r.war_end > 0.0;
+    let red = Color32::from_rgb(0xff, 0x5a, 0x4a);
+    radial_glow(p, q, Vec2::splat(30.0), if war { red } else { col }, if war { 0.2 + 0.12 * (t * 5.0).sin().abs() } else { 0.22 });
+    let hex = |rad: f32| (0..6).map(|i| q + Vec2::angled(TAU * i as f32 / 6.0 + FRAC_PI_2 / 3.0) * rad).collect::<Vec<_>>();
+    p.add(Shape::closed_line(hex(11.0), Stroke::new(1.6, alpha(col, 0.95))));
+    p.add(Shape::convex_polygon(hex(5.0), alpha(col, 0.7), Stroke::NONE));
+    if war { p.circle_stroke(q, 16.0 + 2.0 * (t * 5.0).sin().abs(), Stroke::new(1.2, alpha(red, 0.8))); }
+    if pact { p.add(Shape::line(vec![q + Vec2::new(-5.0, 20.0), q + Vec2::new(5.0, 20.0)], Stroke::new(1.6, OK))); }
+    let status = if war { "WAR".to_string() } else if pact { "trade pact".to_string() } else { format!("power {:.0}", r.power) };
+    text(p, q + Vec2::new(1.0, 17.0), Align2::CENTER_TOP, name, FontId::monospace(9.5), Color32::from_black_alpha(190));
+    text(p, q + Vec2::new(0.0, 16.0), Align2::CENTER_TOP, name, FontId::monospace(9.5), alpha(col, 0.95));
+    text(p, q + Vec2::new(0.0, 28.0), Align2::CENTER_TOP, &status, FontId::monospace(9.0), if war { red } else { white(0.45) });
+}
+
 /// Parked ships: up to five small chevrons side by side, "+N" past that; they flicker while fighting.
 fn chevrons(p: &Painter, c: Pos2, n: u32, col: Color32, fighting: bool, t: f32) {
     let shown = n.min(5) as usize;
@@ -1519,6 +1706,34 @@ mod tests {
                             let (dx, dy) = ((q.x - l.hole.x) / (l.rh * 4.6), (q.y - l.hole.y) / (l.rh * 1.6));
                             assert!(dx * dx + dy * dy > 1.0, "{w}x{h} n={n}: on the disk");
                             for o in placed.iter().skip(i + 1) { assert!(q.distance(*o) >= 110.0); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rival empires sit at the edges, never on anything else, and most fit at the usual sizes.
+    #[test]
+    fn rival_marks_fit() {
+        for (w, h) in [(1280.0, 720.0), (1600.0, 900.0), (2560.0, 1440.0), (1100.0, 700.0), (680.0, 720.0)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            for n in 1..=MAX_SYSTEMS {
+                for chats in [0, 7, MAX_CHATS] {
+                    let l = layout(n, chats, rect);
+                    for seed in [1u64, 42, 0x5eed_0001] {
+                        let ws = wild_spots(&l, rect, seed);
+                        let rs = rival_spots(&l, rect, seed, &ws, 2);
+                        assert_eq!(rs, rival_spots(&l, rect, seed, &ws, 2), "seeded");
+                        assert_eq!(rs.len(), 2);
+                        if w >= 1280.0 && n <= 6 { assert!(rs.iter().all(|r| r.is_some()), "{w}x{h} n={n} seed={seed}: a rival has no room"); }
+                        for q in rs.iter().flatten() {
+                            let b = rival_box(*q);
+                            assert!(rect.contains(*q) && b.min.x >= rect.left() - 0.01 && b.max.x <= rect.right() + 0.01, "{w}x{h} n={n}: off screen");
+                            assert!(!b.intersects(l.comms) && l.buttons.iter().all(|x| !b.intersects(*x)), "{w}x{h} n={n}: under the HUD");
+                            assert!(chats == 0 || b.max.y < l.roster.top(), "{w}x{h} n={n}: runs into the roster");
+                            assert!(l.systems.iter().all(|s| !system_box(*s, l.sc).intersects(b)), "{w}x{h} n={n}: on a system");
+                            assert!(ws.iter().flatten().all(|x| !wild_box(*x).intersects(b)), "{w}x{h} n={n}: on a star");
                         }
                     }
                 }

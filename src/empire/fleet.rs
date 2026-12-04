@@ -26,7 +26,7 @@ pub struct Battle { pub k: usize, pub ships: u32, pub start: f64, pub end: f64 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Guard { pub name: &'static str, pub power: u32 }
 
-fn mix(a: u64, b: u64) -> u64 {
+pub(super) fn mix(a: u64, b: u64) -> u64 {
     let mut y = a.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(b.wrapping_mul(0xBF58_476D_1CE4_E5B9)) | 1;
     y ^= y >> 31; y = y.wrapping_mul(0x94D0_49BB_1331_11EB); y ^= y >> 29; y
 }
@@ -63,7 +63,7 @@ fn ships_alive(hp: f64) -> u32 { if hp <= 0.0 { 0 } else { (hp / SHIP_HP).ceil()
 impl Empire {
     /// Ships parked at `at` (`HOME` or a star id).
     pub fn ships_at(&self, at: usize) -> u32 { self.fleets.iter().filter(|f| f.at == at).map(|f| f.ships).sum() }
-    fn park(&mut self, at: usize, n: u32) {
+    pub(super) fn park(&mut self, at: usize, n: u32) {
         if n == 0 { return; }
         if let Some(f) = self.fleets.iter_mut().find(|f| f.at == at) { f.ships += n; } else { self.fleets.push(Fleet { at, ships: n }); }
     }

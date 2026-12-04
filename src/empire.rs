@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod endgame;
 pub mod events;
 pub mod expand;
 pub mod fleet;
@@ -94,6 +95,9 @@ pub fn tech(id: &str) -> Option<&'static Tech> { TECHS.iter().find(|t| t.id == i
 /// "+20% Energy, +10% Research".
 pub fn mods_text(t: &Tech) -> String { t.mods.iter().map(|(r, p)| format!("+{p:.0}% {}", NAMES[*r])).collect::<Vec<_>>().join(", ") }
 
+/// "+40% Minerals, +25% Alloys" for a list of (resource, percent).
+pub fn mods_text_of(mods: &[(usize, f64)]) -> String { mods.iter().map(|(r, p)| format!("+{p:.0}% {}", NAMES[*r])).collect::<Vec<_>>().join(", ") }
+
 /// One tech field: up to 3 cards on offer, or the chosen tech filling with Research.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -151,12 +155,15 @@ pub struct Empire {
     pub civic: String,
     pub traditions: Vec<String>,
     pub edicts: Vec<policy::Active>,
+    /// Endgame: megastructures (building or built) and rival empires.
+    pub megas: Vec<endgame::Mega>,
+    pub rivals: Vec<endgame::Rival>,
     #[serde(skip)]
     pub ctx: policy::Ctx,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![], fleets: vec![], battles: vec![], slain: vec![], civic: String::new(), traditions: vec![], edicts: vec![], ctx: Default::default() } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![], fleets: vec![], battles: vec![], slain: vec![], civic: String::new(), traditions: vec![], edicts: vec![], megas: vec![], rivals: vec![], ctx: Default::default() } }
 }
 
 impl Empire {
@@ -168,7 +175,7 @@ impl Empire {
         self.pay_passive(dt);
         self.last_tick = now;
         self.recent.retain(|&(ts, _, _)| now - ts < HOUR);
-        let fought = self.battle_step(now) | self.edict_step(now);
+        let fought = self.battle_step(now) | self.edict_step(now) | self.endgame_step(now);
         if gap >= AWAY_MS {
             let h = dt / HOUR;
             let what = if gap > OFFLINE_CAP { format!("{h:.0} h away (capped)") } else if h >= 1.0 { format!("{h:.1} h away") } else { format!("{:.0} min away", dt / 60_000.0) };
@@ -223,7 +230,7 @@ impl Empire {
 
     /// Income multiplier of one resource from the finished techs.
     pub fn mult(&self, res: usize) -> f64 {
-        1.0 + self.done.iter().filter_map(|id| tech(id)).flat_map(|t| t.mods.iter()).filter(|m| m.0 == res).map(|m| m.1).sum::<f64>() / 100.0 + self.policy_pct(res) / 100.0
+        1.0 + self.done.iter().filter_map(|id| tech(id)).flat_map(|t| t.mods.iter()).filter(|m| m.0 == res).map(|m| m.1).sum::<f64>() / 100.0 + self.policy_pct(res) / 100.0 + self.mega_pct(res) / 100.0
     }
 
     fn rand(&mut self, now: f64) -> u64 {
@@ -365,6 +372,10 @@ impl Empire {
         e.fleets = vec![fleet::Fleet { at: fleet::HOME, ships: 7 }];
         e.fleets.push(fleet::Fleet { at: 1, ships: 3 });
         if let Some(k) = (0..expand::WILDS).find(|&k| k != 1 && e.leviathan(k).is_some()) { e.battles.push(fleet::Battle { k, ships: 6, start: now - 4.0 * 60_000.0, end: now + 7.0 * 60_000.0 }); }
+        e.done.extend(["scans".to_string(), "cells".to_string()]);
+        e.megas.push(endgame::Mega { id: "decompressor".into(), at: String::new(), start: now - 1.3 * 24.0 * HOUR, end: now + 1.7 * 24.0 * HOUR, done: false });
+        e.rivals.push(endgame::Rival { id: 0, born: now - 5.0 * 24.0 * HOUR, power: 14.0, turn: 40, next: now + HOUR, pact_until: now + 30.0 * HOUR, stars: vec![(0..expand::WILDS).find(|&k| k != 1 && e.leviathan(k).is_none()).unwrap_or(2)], ..Default::default() });
+        e.rivals.push(endgame::Rival { id: 1, born: now - 1.0 * 24.0 * HOUR, power: 7.5, turn: 8, next: now + HOUR, war_end: now + 3.0 * HOUR, ..Default::default() });
         // (session id, chat name, model, edits, shells, subagents, finishes): ids match `--demo empire` sessions.
         for (sid, name, model, ed, sh, su, fi) in [("demo-1", "Owner-only view toggle", "Opus", 14, 3, 0, 7), ("demo-2", "Shop UI polish", "Sonnet", 2, 9, 1, 4), ("demo-6", "Refactor the bot commands", "Sonnet", 6, 1, 0, 2),
             ("demo-3", "Weekly VOD highlights", "Haiku", 1, 0, 8, 10), ("demo-8", "Drone upgrade tree design", "Opus", 3, 2, 1, 1), ("demo-0", "Fix the drone pathing bug", "Opus", 8, 6, 2, 3)] {

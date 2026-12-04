@@ -63,7 +63,7 @@ impl Empire {
     pub fn seed_at(&mut self, now: f64) -> u64 { if self.seed == 0 { self.seed = (now as u64).max(1); } self.seed }
 
     /// Can star `k` take an outpost: it exists, isn't taken and no live Leviathan guards it.
-    pub fn claim_ok(&self, k: usize) -> bool { k < WILDS && !self.outposts.contains(&k) && self.leviathan(k).is_none() }
+    pub fn claim_ok(&self, k: usize) -> bool { k < WILDS && !self.outposts.contains(&k) && self.leviathan(k).is_none() && self.rival_holds(k).is_none() }
 
     /// Buys an outpost on unclaimed star `k` for Influence. False when it is taken, guarded, out of range or too dear.
     pub fn claim(&mut self, k: usize, now: f64) -> bool {
@@ -97,6 +97,7 @@ impl Empire {
         let mut gain = BASE_RATE;
         let mut used = [0.0; 6];
         for &k in &self.outposts { if k < WILDS { let w = wild(self.seed, k); gain[w.res] += w.per_h; } }
+        for r in &self.rivals { if r.pact_until > self.last_tick { for &(res, a) in &endgame::PACT_RATE { gain[res] += a; } } } // trade pacts (expiry is noticed at the next tick)
         for (_, _, b) in &self.builds {
             for &(r, a) in BUILDINGS.get(*b).map_or(&[][..], |x| x.rate) { if a >= 0.0 { gain[r] += a; } else { used[r] -= a; } }
         }
