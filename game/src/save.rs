@@ -16,6 +16,8 @@ pub struct Save {
     pub wonders: std::collections::BTreeSet<String>,
     /// UTC day (since 1970) each Wonder was lit; missing = unknown (older saves), hidden in the UI.
     pub wonder_days: BTreeMap<String, u64>,
+    /// Matter earned per system path (approximate share of each gain); missing = nothing recorded yet (older saves).
+    pub earned_by: BTreeMap<String, u64>,
     /// Stats shown in the stats panel.
     pub chats_done: u64,
     pub steps_done: u64,
@@ -86,6 +88,7 @@ impl Save {
         s.push_str(&format!("best_answered_run {}\nclean_sweep {}\nstale_cleared {}\n", self.best_answered_run, self.clean_sweep as u8, self.stale_cleared));
         for path in &self.wonders { s.push_str(&format!("wonder {}\n", path.replace('\n', " "))); }
         for (path, day) in &self.wonder_days { s.push_str(&format!("wonder_day {day} {}\n", path.replace('\n', " "))); }
+        for (path, n) in &self.earned_by { s.push_str(&format!("earned_by {n} {}\n", path.replace('\n', " "))); }
         s
     }
 
@@ -146,6 +149,11 @@ impl Save {
                     let mut f = rest.splitn(2, ' ');
                     let day: u64 = f.next()?.parse().ok()?;
                     out.wonder_days.insert(f.next()?.to_string(), day);
+                }
+                "earned_by" => {
+                    let mut f = rest.splitn(2, ' ');
+                    let n: u64 = f.next()?.parse().ok()?;
+                    out.earned_by.insert(f.next()?.to_string(), n);
                 }
                 _ => {} // newer file with extra keys: keep what we understand
             }
@@ -305,7 +313,15 @@ mod tests {
         s.set_level("C:/a b/c  d", "beacon", 2);
         s.wonders.insert("C:/with space/x".to_string());
         s.wonder_days.insert("C:/with space/x".to_string(), 20_000);
+        s.earned_by.insert("C:/with space/x".to_string(), 42);
         assert_eq!(Save::from_text(&s.to_text()), Some(s));
+    }
+
+    #[test]
+    fn old_save_without_earned_by_loads() {
+        let s = Save::from_text("catz-game-save 1\nmatter 5\n").expect("parses");
+        assert!(s.earned_by.is_empty());
+        assert!(Save::from_text("catz-game-save 1\nearned_by x D:/p\n").is_none());
     }
 
     #[test]

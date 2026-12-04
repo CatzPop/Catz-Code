@@ -9,6 +9,7 @@
 pub mod demo;
 mod demo_hooks;
 mod events;
+mod attrib;
 mod hidden;
 mod hover;
 use hidden::hidden_summary;

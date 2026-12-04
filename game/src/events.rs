@@ -15,6 +15,7 @@ impl GameView {
         let mut earned = economy::Events::default();
         let mut wonder_reward = 0u64;
         let mut extra = 0u64;
+        let mut weights: Vec<(String, u64)> = Vec::new();
         if !stale && snap.ready && self.seen.is_some() {
             let n = snap.chats.iter().filter(|c| c.level == Level::You).count() as u32;
             if n == 0 { if self.peak_waiting >= achievements::SWEEP_AT && !self.save.clean_sweep { self.save.clean_sweep = true; self.dirty = true; } self.peak_waiting = 0; } else { self.peak_waiting = self.peak_waiting.max(n); }
@@ -33,6 +34,7 @@ impl GameView {
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
                         if was == Level::Busy && s.level == Level::Ready {
                             earned.chats_done += 1;
+                            weights.push((path.clone(), attrib::weight_events(1, economy::CHAT_DONE)));
                             self.finished.insert(sid.clone(), t);
                             self.fx.push(Fx { t0: t, kind: FxKind::Done { sid: sid.clone() } });
                             extra += balance::system_extra(economy::CHAT_DONE, "shipyard", self.save.level(&path, "shipyard"), &mut self.perk_rem[2]);
@@ -43,6 +45,7 @@ impl GameView {
                     if is > was {
                         self.save.tokens_fed = self.save.tokens_fed.saturating_add(is - was); self.dirty = true;
                         earned.tokens = earned.tokens.saturating_add(is - was).saturating_add(balance::system_extra(is - was, "beacon", self.save.level(&path, "beacon"), &mut self.perk_rem[0]));
+                        weights.push((path.clone(), is - was));
                         let n = (1 + (is - was) / 20_000).min(4) as usize;
                         for k in 0..n { self.fx.push(Fx { t0: t + k as f32 * 0.18, kind: FxKind::Packet { path: path.clone(), col: tool_col(s.last_activity.as_deref()) } }); }
                     }
@@ -54,6 +57,7 @@ impl GameView {
                 for st in b.steps.iter().filter(|st| ids.contains(&st.id) && !was.contains(&st.id)) {
                     self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
                     earned.steps_done += 1;
+                    weights.push((path.clone(), attrib::weight_events(1, economy::STEP_DONE)));
                     extra += balance::system_extra(economy::STEP_DONE, "observatory", self.save.level(path, "observatory"), &mut self.perk_rem[1]);
                     extra += balance::system_extra(economy::STEP_DONE, "telescope", self.save.level(panel::GLOBAL_KEY, "telescope"), &mut self.perk_rem[3]);
                 }
@@ -100,6 +104,7 @@ impl GameView {
             if self.loaded { if let Some(n) = streak::grew(streak_before, self.save.streak) { self.streak_toast = Some((n, t)); } }
             self.save.best_streak = self.save.best_streak.max(self.save.streak);
             self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
+            for (p, n) in attrib::split(gain, &weights) { if !p.is_empty() { let e = self.save.earned_by.entry(p).or_insert(0); *e = e.saturating_add(n); } }
             achievements::note_matter(&mut self.save, gain, today);
             if self.save.matter >= achievements::RICH_AT { self.save.rich = true; }
             if self.loaded { if let Some(m) = milestones::crossed(before, self.save.lifetime) { self.toast = Some((m, t)); } }

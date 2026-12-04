@@ -75,6 +75,7 @@ pub fn buy(save: &mut Save, path: &str, idx: usize) -> bool {
 pub fn draw(p: &Painter, lay: &PanelLayout, name: &str, col: Color32, save: &Save, path: &str, hover: Option<PanelHit>, has_board: bool) {
     p.rect(lay.panel, CornerRadius::same(10), Color32::from_rgba_unmultiplied(12, 8, 16, 238), Stroke::new(1.0, alpha(col, 0.7)), egui::StrokeKind::Inside);
     p.text(lay.panel.left_top() + Vec2::new(12.0, 9.0), Align2::LEFT_TOP, crop(name, 22), bold(13.0), Color32::WHITE);
+    if let Some(&n) = save.earned_by.get(path).filter(|&&n| n > 0) { p.text(lay.panel.left_top() + Vec2::new(12.0, 22.0), Align2::LEFT_TOP, format!("{n} Matter earned here"), egui::FontId::proportional(9.0), alpha(DIM, 0.9)); }
     let cx = lay.close.center();
     let cc = if hover == Some(PanelHit::Close) { Color32::WHITE } else { DIM };
     let s = Stroke::new(1.5, cc);
