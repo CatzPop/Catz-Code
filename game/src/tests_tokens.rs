@@ -64,3 +64,23 @@ fn duplicate_paths_and_ids_draw() {
         }
     }
 }
+
+/// Project colours that are black, white or fully transparent must draw without panic.
+#[test]
+fn extreme_project_colours_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut gv = GameView::new().without_save();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+    let colours = [Color32::BLACK, Color32::WHITE, Color32::TRANSPARENT, Color32::from_rgba_premultiplied(255, 255, 255, 0)];
+    for (n, col) in colours.iter().enumerate() {
+        let mut snap = demo::world(5, 14);
+        snap.ready = true;
+        for p in snap.projects.iter_mut() { p.color = *col; }
+        for f in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some((n * 3 + f) as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, screen, None); });
+            out.textures_delta.clear();
+        }
+    }
+}
