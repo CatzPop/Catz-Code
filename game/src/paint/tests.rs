@@ -26,7 +26,7 @@ fn lift_is_stepped_bounded_and_keeps_a_gap() {
     // caption ends 1 px above the note: inside the 2 px margin, so it still lifts
     let near = Rect::from_min_max(Pos2::new(90.0, 280.0), Pos2::new(150.0, 299.0));
     let dy = lift_above(r, &[near]);
-    assert!(dy < 0.0 && dy >= -72.0 && (dy / 6.0).fract() == 0.0, "{dy}");
+    assert!((-72.0..0.0).contains(&dy) &&(dy / 6.0).fract() == 0.0, "{dy}");
     assert!(!r.translate(Vec2::new(0.0, dy)).intersects(near.expand(2.0)));
     // caption beside the note never moves it
     let beside = Rect::from_min_max(Pos2::new(200.0, 280.0), Pos2::new(260.0, 330.0));

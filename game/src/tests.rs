@@ -87,7 +87,7 @@ fn layout_narrow_no_panic() {
 fn roster_cards_fit() {
     for w in [1100.0, 1280.0, 1600.0, 2560.0] {
         let (cols, cw) = roster_grid(w);
-        assert!(cw >= CARD_MIN_W - 0.01 && cw <= CARD_MAX_W);
+        assert!((CARD_MIN_W - 0.01..=CARD_MAX_W).contains(&cw));
         assert!(cols as f32 * (cw + CARD_GAP) - CARD_GAP <= w - 40.0 + 0.01);
     }
 }
@@ -287,7 +287,7 @@ fn source_files_stay_small() {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension().map_or(true, |x| x != "rs") { continue; }
+        if p.extension().is_none_or(|x| x != "rs") { continue; }
         let n = std::fs::read_to_string(&p).map(|s| s.lines().count()).unwrap_or(0);
         assert!(n <= 500, "{} has {} lines", p.display(), n);
     }

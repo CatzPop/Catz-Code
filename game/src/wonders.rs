@@ -121,6 +121,6 @@ mod tests {
         assert_eq!(apply(5, 0, &mut rem), 5);
         let total: u64 = (0..10).map(|_| apply(1, 1, &mut rem)).sum();
         assert_eq!(total, 11);
-        assert_eq!(apply(u64::MAX, 20, &mut rem) > 0, true);
+        assert!(apply(u64::MAX, 20, &mut rem) > 0);
     }
 }
