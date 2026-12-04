@@ -74,9 +74,10 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     let mut order = collapse_repeats(order);
     for (ts, line) in notes.iter().filter(|(ts, _)| now - ts < 600_000.0) { order.insert(0, (*ts, line.clone(), gold, gold)); }
     let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
-    order.truncate(fits);
+    let (keep, hidden) = split_more(order.len(), fits);
+    order.truncate(keep);
     // The panel shrinks to its rows (never below MIN_H), so a big window doesn't show an empty box.
-    let r = Rect::from_min_size(r.min, Vec2::new(r.width(), panel_height(order.len(), r.height())));
+    let r = Rect::from_min_size(r.min, Vec2::new(r.width(), panel_height(order.len() + (hidden > 0) as usize, r.height())));
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count(), stale_n), FontId::monospace(11.0), WARM);
@@ -98,7 +99,13 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
         rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), line, shown, col, id));
         y += 16.0;
     }
+    if hidden > 0 && y + 14.0 <= r.bottom() - 6.0 { text(p, Pos2::new(r.left() + 16.0, y), Align2::LEFT_TOP, &format!("+{hidden} more"), FontId::monospace(11.0), DIMV); }
     rows
+}
+
+/// Rows to draw and rows hidden when `len` lines meet `fits` slots: the last slot becomes a "+N more" footer.
+pub(crate) fn split_more(len: usize, fits: usize) -> (usize, usize) {
+    if len <= fits || fits < 2 { (len.min(fits), len.saturating_sub(fits)) } else { (fits - 1, len - fits + 1) }
 }
 
 /// Session id of the chat whose comms row or roster card the pointer is over.
@@ -128,6 +135,15 @@ mod tests {
         assert_eq!(panel_height(3, l.comms.height()), 92.0);
         assert_eq!(panel_height(0, l.comms.height()), MIN_H);
         assert_eq!(panel_height(50, l.comms.height()), l.comms.height());
+    }
+
+    #[test]
+    fn split_more_reserves_last_slot_for_footer() {
+        assert_eq!(split_more(3, 5), (3, 0));
+        assert_eq!(split_more(5, 5), (5, 0));
+        assert_eq!(split_more(9, 5), (4, 5));
+        assert_eq!(split_more(3, 1), (1, 2));
+        assert_eq!(split_more(0, 1), (0, 0));
     }
 
     #[test]
