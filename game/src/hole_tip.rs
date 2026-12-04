@@ -36,6 +36,12 @@ pub fn done_line(n: u32) -> String {
     match n { 0 => String::new(), 1 => "\n1 chat finished today".to_string(), n => format!("\n{n} chats finished today") }
 }
 
+/// Extra tooltip line: systems with a lit Wonder out of all systems; empty at 0 Wonders.
+pub fn wonders_line(lit: usize, systems: usize) -> String {
+    if lit == 0 { return String::new(); }
+    format!("\nWonders lit: {} of {} system{}", lit, systems.max(lit), if systems.max(lit) == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
     text_today(five, week, per_min, needs_you, lifetime, 0, 0)
@@ -82,6 +88,14 @@ mod tests {
         assert!(text(None, None, None, 0, 0).ends_with("Next tier at 100 Matter"));
         assert!(text(None, None, None, 0, 100).ends_with("Next tier at 1000 Matter"));
         assert!(!text(None, None, None, 0, u64::MAX).contains("Next tier"));
+    }
+
+    #[test]
+    fn wonders_line_counts_systems() {
+        assert_eq!(wonders_line(0, 5), "");
+        assert_eq!(wonders_line(2, 5), "\nWonders lit: 2 of 5 systems");
+        assert_eq!(wonders_line(1, 1), "\nWonders lit: 1 of 1 system");
+        assert_eq!(wonders_line(3, 2), "\nWonders lit: 3 of 3 systems");
     }
 
     #[test]

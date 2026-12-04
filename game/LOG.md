@@ -296,3 +296,4 @@ S294 2026-12-04 273 Daily-goal toast ('Daily goal reached: 5 steps', toasts::dra
 S295 2026-12-04 274 size shots (800x500, 2200x1200 read; 1000x600 rendered not read): no overlaps, comms rows truncate cleanly at small size; no code changes. Plan has no open tasks: next session should add new ones.
 S296 2026-12-04 275 Star tooltip shows Matter invested there (upgrades::invested, test); plan was empty so tasks 276-281 added.
 S297 2026-12-04 276 Stats card 'Matter invested' row (upgrades::invested_total, tip, tests); check, 154 tests, stats shot ok.
+S298 2026-12-04 277 Hole tooltip 'Wonders lit: N of M systems' (hole_tip::wonders_line, test); check, 155 tests, 1600x900 shot ok. Tooltip not seen in a shot.
