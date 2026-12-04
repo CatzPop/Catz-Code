@@ -347,7 +347,8 @@ impl GameView {
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * left, 2.0)), 1.0, ASK);
         }
         // Burn bright pill under the combo badge: opt in to more Matter near the limit. Only the game's Matter; real usage is untouched.
-        let burn_rect = Rect::from_min_size(Pos2::new(lay.comms.left() - 16.0 - 150.0, tl.y + 46.0), Vec2::new(150.0, 20.0));
+        let burn_w = if rect.width() < 900.0 { 128.0 } else { 150.0 };
+        let burn_rect = Rect::from_min_size(Pos2::new(lay.comms.left() - 16.0 - burn_w, tl.y + 46.0), Vec2::new(burn_w, 20.0));
         let bresp = ui.interact(burn_rect, ui.scope_id().with("game_burn"), egui::Sense::click());
         if bresp.clicked() { self.burn.toggle(); }
         if bresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
