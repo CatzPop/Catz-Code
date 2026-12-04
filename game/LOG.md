@@ -136,3 +136,4 @@ S134 2026-12-04 20000 steps achievement + test; 130 tests, check, 1600x900 shot 
 S135 2026-12-04 100 steps in a day achievement + test, queued tasks 128-133; 131 tests, check, 1600x900 shot ok.
 S136 2026-12-04 200 days played achievement + test; 132 tests, check, 1600x900 shot ok.
 S137 2026-12-04 10B Matter achievement + test; 133 tests, check, 1600x900 shot ok.
+S138 2026-12-04 Big spender III (1M spent) achievement + test; 134 tests, check, 1600x900 shot ok.
