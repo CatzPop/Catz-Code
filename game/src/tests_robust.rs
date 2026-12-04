@@ -206,3 +206,19 @@ fn tokens_today_u64_max_jump_is_safe() {
     snap.tokens_today = u64::MAX;
     for f in 0..5 { frame(&mut gv, &ctx, &snap, 2.0 + f as f64 / 60.0); }
 }
+
+/// 200 chats all finishing (Busy -> Ready) in one frame: draws, and scores at most once per chat (toasts are single-slot by design).
+#[test]
+fn two_hundred_chats_ready_in_one_frame_draws() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(3, 200);
+    snap.ready = true;
+    for c in snap.chats.iter_mut() { c.level = Level::Busy; }
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+    let before = gv.save.chats_done;
+    for c in snap.chats.iter_mut() { c.level = Level::Ready; }
+    for f in 0..30 { frame(&mut gv, &ctx, &snap, 1.0 + f as f64 / 60.0); }
+    assert!(gv.save.chats_done >= before && gv.save.chats_done - before <= 200);
+}
