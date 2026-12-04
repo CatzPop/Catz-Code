@@ -441,7 +441,7 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
         p.rect_filled(Rect::from_min_size(r.left_top(), Vec2::new(4.0, CARD_H)), CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, pc);
         let proj = ch.sys.map_or("", |k| systems[k].name.as_str());
         let name_w = text_w(p, &s.name, bold(12.0));
-        let pw = text_w(p, proj, semibold(9.5)).min((r.width() - 26.0 - name_w).max(r.width() * 0.25));
+        let pw = tag_width(r.width(), name_w, text_w(p, proj, semibold(9.5)));
         let proj = fit(p, proj, semibold(9.5), pw);
         text(p, Pos2::new(r.right() - 8.0, r.top() + 11.0), Align2::RIGHT_CENTER, &proj, semibold(9.5), pc);
         text(p, Pos2::new(r.left() + 12.0, r.top() + 11.0), Align2::LEFT_CENTER, &fit(p, &s.name, bold(12.0), r.width() - 26.0 - pw), bold(12.0), Color32::WHITE);
@@ -469,6 +469,9 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
     }
     out
 }
+
+/// Width the project tag may take on a roster card: the chat name keeps its room first, the tag never drops below a quarter card.
+pub(crate) fn tag_width(card_w: f32, name_w: f32, tag_w: f32) -> f32 { tag_w.min((card_w - 26.0 - name_w).max(card_w * 0.25)) }
 
 pub(crate) fn text_w(p: &Painter, s: &str, font: FontId) -> f32 { p.layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x }
 

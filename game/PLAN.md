@@ -246,6 +246,6 @@
 - [x] 245. Hover on a goal bar (today/week) shows steps left and the streak effect.
 - [x] 246. Roster card hover shows full chat name, project and last activity. (Already done: lib.rs Hit::Chat tooltip.)
 - [x] 247. Hole tooltip: time since last Matter income ("idle 12m").
-- [ ] 248. Test: roster title/tag widths never overlap at several card widths (pure fn split out).
+- [x] 248. Test: roster title/tag widths never overlap at several card widths (pure fn split out).
 - [ ] 249. Daily goal bar turns gold with a brief flash when reached.
 - [ ] 250. Shots at 800x500/1000x600/2200x1200, review overlaps.

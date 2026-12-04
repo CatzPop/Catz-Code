@@ -90,3 +90,18 @@ fn more_card_only_when_chats_overflow() {
         }
     }
 }
+
+#[test]
+fn roster_title_and_tag_never_overlap() {
+    for card_w in [90.0f32, 120.0, 160.0, 200.0, 260.0, 400.0] {
+        for name_w in [0.0f32, 30.0, 80.0, 150.0, 500.0] {
+            for tag_w in [0.0f32, 20.0, 60.0, 140.0, 400.0] {
+                let pw = tag_width(card_w, name_w, tag_w);
+                assert!(pw <= tag_w + 1e-3 && pw >= 0.0);
+                let name_right = 12.0 + (card_w - 26.0 - pw).max(0.0);
+                let tag_left = card_w - 8.0 - pw;
+                assert!(name_right <= tag_left, "overlap card {card_w} name {name_w} tag {tag_w}");
+            }
+        }
+    }
+}
