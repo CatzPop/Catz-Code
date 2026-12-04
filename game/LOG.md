@@ -469,3 +469,4 @@ S467 2026-12-04 437: test nan_inf_and_out_of_range_pct_draw (NaN/inf/-50/250/1e3
 S468 2026-12-04 438: test tokens_today_extremes_draw (world + chat tokens cycling 0/MAX/MAX-1) in new src/tests_tokens.rs (tests_robust hit the 500-line cap); 244 tests pass, 1600x900 shot clean; test-only.
 S469 2026-12-04 439: test chat_tokens_max_draw (all chats u64::MAX with small world total, then mixed MAX/None/0) in tests_tokens.rs; 245 tests pass, 1600x900 shot clean; test-only.
 S470 2026-12-04 cleanup: fixed 4 test-side clippy warnings (bool assert, range contains, is_none_or); no file over 500 lines, no dead code found by clippy; non-test clippy style warnings (collapsible if, many-arg fns) left as is; 245 tests pass, 1600x900 shot clean.
+S471 2026-12-04 440: test duplicate_paths_and_ids_draw (same/empty project paths and chat ids, selected id set) in tests_tokens.rs; 246 tests pass, 1600x900 shot clean; test-only.

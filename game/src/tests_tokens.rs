@@ -42,3 +42,25 @@ fn chat_tokens_max_draw() {
         }
     }
 }
+
+/// Duplicate project paths and duplicate chat ids (and empty ones) must draw without panic.
+#[test]
+fn duplicate_paths_and_ids_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut gv = GameView::new().without_save();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+    for n in 0..4 {
+        let mut snap = demo::world(5, 14);
+        snap.ready = true;
+        let p0 = snap.projects.first().map(|p| p.path.clone()).unwrap_or_default();
+        let c0 = snap.chats.first().map(|c| c.id.clone()).unwrap_or_default();
+        for p in snap.projects.iter_mut() { p.path = if n == 3 { String::new() } else { p0.clone() }; }
+        for c in snap.chats.iter_mut() { c.id = if n == 3 { String::new() } else { c0.clone() }; }
+        for f in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some((n * 3 + f) as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, screen, Some(&c0)); });
+            out.textures_delta.clear();
+        }
+    }
+}
