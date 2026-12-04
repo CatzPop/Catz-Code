@@ -62,6 +62,12 @@ mod tests {
     }
 
     #[test]
+    fn clock_set_back_restarts_and_still_shows() {
+        assert_eq!(earned(100, 5, 90), (90, 1));
+        assert_eq!(shown(100, 5, 90), 5);
+    }
+
+    #[test]
     fn saturates_and_today_is_sane() {
         assert_eq!(earned(7, u32::MAX, 8), (8, u32::MAX));
         assert_eq!(shown(u64::MAX, 2, u64::MAX), 2);

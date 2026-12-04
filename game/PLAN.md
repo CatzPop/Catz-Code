@@ -348,3 +348,9 @@
 - [x] 346. Meteor events: test that no event fires when the world has zero projects.
 - [x] 347. Layout: test the roster with 0 chats at 800x500 draws nothing outside the rect.
 - [x] 348. Shots at 800x500/1000x600/2200x1200, view all three, review overlaps.
+- [x] 349. Streak: test that a clock set back restarts the streak at 1 and the old streak still shows.
+- [ ] 350. Rate: test that an empty or single-sample window reports 0 Matter/min.
+- [ ] 351. Milestones: test that crossing two thresholds in one frame toasts both in order.
+- [ ] 352. Combo: test that the combo never exceeds its cap under rapid answers.
+- [ ] 353. Pressure: test that a chat at exactly 80% context wears the ring and 79% does not.
+- [ ] 354. Shots at 800x500/1000x600/2200x1200, review overlaps.
