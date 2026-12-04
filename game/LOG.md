@@ -460,3 +460,4 @@ S458 2026-12-04 428: test selected_id_unknown_and_each_chat_draws (tests_robust.
 S459 2026-12-04 429: test clicking_every_system_and_hole_centre_never_panics (tests_robust.rs, 3 sizes); 237 tests pass, 1600x900 shot clean; test-only change.
 S460 2026-12-04 cleanup: clippy fixes (div_ceil in paint.rs, merged identical branches in scene.rs tag placement); 237 tests pass, 1600x900 shot clean; remaining clippy notes are collapsible ifs / arg counts in hand-formatted one-liners, left alone.
 S461 2026-12-04 430: shots at 1600x900/1000x600/800x500 reviewed, no overlaps or nits; no code change (check/test not rerun, last green S460: 237 tests).
+S462 2026-12-04 431: test clicking_a_dense_grid_never_panics (16x12 grid, 3 sizes); added round 45 (432-436); 238 tests pass, 1600x900 shot clean; test-only change.
