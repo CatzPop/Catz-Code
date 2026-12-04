@@ -127,7 +127,7 @@
 - [x] 126. Achievement "50 wonders" (wonders.len()).
 - [x] 127. Achievement "20000 steps done" (steps_done).
 - [x] 128. Achievement "100 steps in a day" (best_steps_day).
-- [ ] 129. Achievement "200 days played" (days_played).
+- [x] 129. Achievement "200 days played" (days_played).
 - [ ] 130. Achievement "10B Matter" (lifetime).
 - [ ] 131. Achievement "Big spender III (1M spent)" (spent).
 - [ ] 132. Achievement "Combo of 20" (best_combo).

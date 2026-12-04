@@ -42,6 +42,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("50 wonders", s.wonders.len() >= 50),
         ("20000 steps done", s.steps_done >= 20000),
         ("100 steps in a day", s.best_steps_day >= 100),
+        ("200 days played", s.days_played >= 200),
     ]
 }
 
@@ -340,6 +341,13 @@ mod tests {
         let has = |n: u64| list(&save::Save { steps_done: n, ..Default::default() }).iter().any(|a| a.0 == "20000 steps done" && a.1);
         assert!(!has(19999));
         assert!(has(20000));
+    }
+
+    #[test]
+    fn days_played_200() {
+        let has = |n: u32| list(&save::Save { days_played: n, ..Default::default() }).iter().any(|a| a.0 == "200 days played" && a.1);
+        assert!(!has(199));
+        assert!(has(200));
     }
 
     #[test]
