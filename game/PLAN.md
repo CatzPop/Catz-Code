@@ -625,3 +625,12 @@ Shot at 1600x900 is clean. More hover polish plus one look task.
 - [x] 564. Hover on the "N worlds" part: busiest 3 systems by chat count (pure fn, tested).
 - [x] 565. Roster card tooltip: add the chat's share of tokens as a rank ("2nd of 14 today") (pure fn, tested).
 - [x] 566. Shots 1000x600/800x500, check nothing changed.
+
+## Round 67 (S605)
+Shots clean at all sizes. More hover polish.
+- [x] 567. Hover on the "N tokens ... today" part of the subtitle: top 3 projects by tokens today (`hud::tokens_tip`, tested).
+- [ ] 568. Hover on "lifetime N Matter": best day so far (if saved) next to today's total (pure fn, tested).
+- [ ] 569. Hover on the streak text: longest streak and days to the next streak milestone (pure fn, tested).
+- [ ] 570. Hover on "+N/min": best rate and the day it was set (pure fn, tested).
+- [ ] 571. Hover on "N wonders +X%": names of the wonders earned (pure fn, tested).
+- [ ] 572. Shots 1000x600/800x500, check nothing changed.

@@ -89,9 +89,25 @@ pub(crate) fn worlds_tip(counts: &[(&str, usize)], max: usize) -> String {
     format!("Busiest systems: {}", parts.join(", "))
 }
 
+/// Tooltip for the "N tokens ... today" part: the `max` projects with the most tokens today (zeros skipped).
+pub(crate) fn tokens_tip(per: &[(&str, u64)], max: usize) -> String {
+    let mut v: Vec<(&str, u64)> = per.iter().copied().filter(|c| c.1 > 0).collect();
+    if v.is_empty() { return "No tokens fed today yet".to_string(); }
+    v.sort_by_key(|c| std::cmp::Reverse(c.1));
+    let parts: Vec<String> = v.iter().take(max.max(1)).map(|(n, c)| format!("{n} {}", fmt_tokens(*c))).collect();
+    format!("Most tokens today: {}", parts.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{matter_size, subtitle, systems_tip, worlds_tip};
+    use super::{matter_size, subtitle, systems_tip, tokens_tip, worlds_tip};
+
+    #[test]
+    fn tokens_tip_ranks_projects() {
+        assert!(tokens_tip(&[], 3).starts_with("No tokens"));
+        assert!(tokens_tip(&[("a", 0)], 3).starts_with("No tokens"));
+        assert_eq!(tokens_tip(&[("a", 1_000), ("b", 5_000), ("c", 0)], 3), "Most tokens today: b 5k, a 1k");
+    }
 
     #[test]
     fn worlds_tip_ranks_busiest() {

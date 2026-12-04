@@ -603,3 +603,4 @@ S601 2026-12-04 563: hovering "N systems" in the subtitle lists system names (hu
 S602 2026-12-04 564: hovering "N worlds" lists the 3 busiest systems by chat count (hud::worlds_tip, tested); 295 tests pass, shot ok; tooltip hover-only, not seen.
 S603 2026-12-04 565: roster card tooltip adds rank by tokens today (comms_tip::rank_line, tested); 296 tests pass, shot ok; tooltip hover-only, not seen.
 S604 2026-12-04 566: shots at 1000x600 and 800x500 reviewed, nothing broken; no code change.
+S605 2026-12-04 567: subtitle tokens part hover lists top 3 projects by tokens today (hud::tokens_tip, tested, saturating sum); 297 tests pass, shot ok; hover-only, not seen.

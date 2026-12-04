@@ -65,6 +65,13 @@ impl GameView {
             let wl = (chats.to_string().chars().count() + if chats == 1 { 6 } else { 7 }) as f32;
             if (wx + wl) * 6.8 <= sub_rect.width() {
                 ui.interact(Rect::from_min_size(sub_rect.min + Vec2::new(wx * 6.8, 0.0), Vec2::new(wl * 6.8, sub_rect.height())), ui.scope_id().with("game_worlds_hover"), egui::Sense::hover()).on_hover_text(hud::worlds_tip(sys_counts, 3));
+                // The tokens part follows "N worlds · " and ends after the word "today".
+                let tx = wx + wl + 3.0;
+                let tend = sub.find("today").map(|b| sub[..b].chars().count() as f32 + 5.0).unwrap_or(0.0);
+                if tend > tx && tend * 6.8 <= sub_rect.width() {
+                    let per: Vec<(&str, u64)> = snap.projects.iter().enumerate().map(|(i, pr)| (pr.name.as_str(), snap.chats.iter().filter(|c| c.project == Some(i)).fold(0u64, |a, c| a.saturating_add(c.tokens_today.unwrap_or(0))))).collect();
+                    ui.interact(Rect::from_min_size(sub_rect.min + Vec2::new(tx * 6.8, 0.0), Vec2::new((tend - tx) * 6.8, sub_rect.height())), ui.scope_id().with("game_tokens_hover"), egui::Sense::hover()).on_hover_text(hud::tokens_tip(&per, 3));
+                }
             }
         }
     }
