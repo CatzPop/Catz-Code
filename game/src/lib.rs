@@ -9,6 +9,8 @@
 pub mod demo;
 mod demo_hooks;
 mod events;
+mod hidden;
+use hidden::hidden_summary;
 mod hud;
 mod layout;
 mod scene;
@@ -92,16 +94,6 @@ fn roster_order(a: &ChatInfo, b: &ChatInfo) -> std::cmp::Ordering {
     let (ta, tb) = (a.last_ts.max(a.started_at), b.last_ts.max(b.started_at));
     let by_time = if a.level == Level::You && b.level == Level::You { ta.partial_cmp(&tb) } else { tb.partial_cmp(&ta) };
     rank(a).cmp(&rank(b)).then(by_time.unwrap_or(std::cmp::Ordering::Equal))
-}
-
-/// "2 need you, 1 working" for the chats the roster hides; None when none of them is either.
-fn hidden_summary<'a>(chats: impl Iterator<Item = &'a ChatInfo>) -> Option<String> {
-    let (mut you, mut busy) = (0, 0);
-    for c in chats { match rank(c) { 0 => you += 1, 2 => busy += 1, _ => {} } }
-    let mut parts = Vec::new();
-    if you > 0 { parts.push(format!("{you} need you")); }
-    if busy > 0 { parts.push(format!("{busy} working")); }
-    if parts.is_empty() { None } else { Some(parts.join(", ")) }
 }
 
 /// What the last snapshot looked like, to see what changed.

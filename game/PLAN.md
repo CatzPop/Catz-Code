@@ -334,6 +334,6 @@
 - [x] 332. Hole tooltip: show today's steps-done count next to the chat pace.
 - [x] 333. Roster "+N more" tooltip: say how many hidden chats are busy vs need you.
 - [x] 334. Shots at 800x500/1000x600/2200x1200, review overlaps (none found).
-- [ ] 335. Split lib.rs (508 lines) under 500: move hidden_summary and its test into its own module.
+- [x] 335. Split lib.rs (508 lines) under 500: move hidden_summary and its test into its own module.
 - [ ] 336. Stats card: "Wonders per day" row.
 - [ ] 337. Shots at 800x500/1000x600/2200x1200, review overlaps.
