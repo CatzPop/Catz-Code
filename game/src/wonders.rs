@@ -44,11 +44,16 @@ pub fn short_name(path: &str, max: usize) -> String {
     if n.chars().count() > max { let mut s: String = n.chars().take(max.saturating_sub(1)).collect(); s.push('~'); s } else { n.to_string() }
 }
 
-/// Row of small gold pills, one per earned Wonder, starting at `at` and stopping before `limit_x`. Returns how many fit.
-pub fn gallery(p: &Painter, at: Pos2, limit_x: f32, wonders: &std::collections::BTreeSet<String>) -> usize {
+/// Hover text of a gallery pill: full project name, path and the permanent bonus all Wonders give together.
+pub fn hover(path: &str, n: usize) -> String {
+    format!("{}\n{path}\nWonder: all {n} give +{}% Matter", short_name(path, 60), bonus_pct(n))
+}
+
+/// Row of small gold pills, one per earned Wonder, starting at `at` and stopping before `limit_x`. Returns the pills that fit (rect, project path).
+pub fn gallery<'a>(p: &Painter, at: Pos2, limit_x: f32, wonders: &'a std::collections::BTreeSet<String>) -> Vec<(egui::Rect, &'a str)> {
     let gold = Color32::from_rgb(0xff, 0xd7, 0x7a);
     let mut x = at.x;
-    let mut shown = 0;
+    let mut shown = Vec::new();
     for path in wonders {
         let name = short_name(path, 14);
         let w = name.chars().count() as f32 * 6.4 + 26.0;
@@ -59,7 +64,7 @@ pub fn gallery(p: &Painter, at: Pos2, limit_x: f32, wonders: &std::collections::
         p.circle_filled(Pos2::new(r.left() + 10.0, r.center().y), 2.5, gold);
         crate::text(p, Pos2::new(r.left() + 18.0, r.center().y), egui::Align2::LEFT_CENTER, &name, semibold(10.5), alpha(gold, 0.9));
         x += w + 6.0;
-        shown += 1;
+        shown.push((r, path.as_str()));
     }
     shown
 }
@@ -78,6 +83,12 @@ mod tests {
     fn board_label_previews_reward() {
         assert!(board_label(false).contains("+10%") && board_label(false).contains("+10 M"));
         assert!(board_label(true).contains("earned") && !board_label(true).contains('%'));
+    }
+
+    #[test]
+    fn hover_names_project_and_bonus() {
+        let h = hover("D:/Projects/My App", 3);
+        assert!(h.contains("My App") && h.contains("D:/Projects/My App") && h.contains("+30%"));
     }
 
     #[test]

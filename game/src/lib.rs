@@ -393,7 +393,10 @@ impl GameView {
                 text(&p, r.center(), Align2::CENTER_CENTER, &format!("Achievement: {name}"), semibold(11.5), alpha(Color32::from_rgb(160, 220, 255), a));
             }
         }
-        wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders);
+        let wn_all = self.save.wonders.len();
+        for (i, (r, path)) in wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders).into_iter().enumerate() {
+            ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all));
+        }
         achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
