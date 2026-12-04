@@ -9,6 +9,10 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("10 steps in a day", s.best_steps_day >= 10),
         ("Combo of 5", s.best_combo >= 5),
         ("10k Matter", s.lifetime >= 10_000),
+        ("First chat finished", s.chats_done >= 1),
+        ("100 chats finished", s.chats_done >= 100),
+        ("1M Matter", s.lifetime >= 1_000_000),
+        ("30 days played", s.days_played >= 30),
     ]
 }
 
@@ -74,6 +78,15 @@ mod tests {
         note_steps(&mut s, 2, 101);
         assert_eq!((s.steps_day_n, s.best_steps_day), (2, 11));
         assert!(list(&s)[2].1);
+    }
+
+    #[test]
+    fn new_achievements_follow_save() {
+        let mut s = save::Save { chats_done: 1, ..Default::default() };
+        let l = list(&s);
+        assert!(l[5].1 && !l[6].1 && !l[7].1 && !l[8].1);
+        s.chats_done = 100; s.lifetime = 1_000_000; s.days_played = 30;
+        assert!(list(&s)[5..].iter().all(|a| a.1));
     }
 
     #[test]

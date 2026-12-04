@@ -42,7 +42,7 @@
 - [x] 41. Re-run shots at 800x500/1000x600/2200x1200 and fix overlaps from tasks 36-40 (only a constellation label grazes the goal bar at 800x500; left).
 - [x] 42. Run the full check/test (green: 68 tests) and add new tasks below.
 - [x] 43. Achievement toast: a blue pill in the HUD when an achievement is newly earned (`achievements::fresh`, tested).
-- [ ] 44. More achievements: "5 Wonders-free" no; add "First chat finished", "100 chats finished", "1M Matter", "30 days played".
+- [x] 44. More achievements: add "First chat finished", "100 chats finished", "1M Matter", "30 days played".
 - [ ] 45. Ship trails: faint fading trail behind ships on lanes.
 - [ ] 46. Sector events: occasional meteor shower over a random system giving a small one-off Matter bonus (pure fn, tested, only fires while on screen).
 - [ ] 47. Panel keyboard hints: Esc closes panel/stats card (egui key read, not synthetic).
