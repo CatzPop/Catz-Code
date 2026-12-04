@@ -124,5 +124,5 @@
 - [x] 123. Achievement "5000 chats"-free: "10000 steps done" (steps_done).
 - [x] 124. Shots at 800x500/1000x600/2200x1200, review overlaps. (Seen: "+8" gain float still near Space shooter caption at 800x500; "4. Step 4" label sits on the Blog trail at 2200x1200; both minor.)
 - [x] 125. Nudge step label away from the comet trail when it overlaps (Blog at 2200x1200).
-- [ ] 126. Achievement "50 wonders" (wonders.len()).
+- [x] 126. Achievement "50 wonders" (wonders.len()).
 - [ ] 127. Achievement "20000 steps done" (steps_done).
