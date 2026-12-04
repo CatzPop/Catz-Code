@@ -188,6 +188,16 @@ fn steps_count_per_day() {
 }
 
 #[test]
+fn zero_steps_change_nothing_and_daily_goal_resets() {
+    let mut s = save::Save::default();
+    note_steps(&mut s, 0, 100);
+    assert_eq!(s, save::Save::default(), "zero steps must not touch the save");
+    note_steps(&mut s, 9, 100);
+    assert_eq!(goal_progress(&s, 100), (DAILY_GOAL, DAILY_GOAL), "progress is capped at the goal");
+    assert_eq!(goal_progress(&s, 101), (0, DAILY_GOAL), "a count from an earlier day doesn't carry over");
+}
+
+#[test]
 fn maxed_system_needs_all_four_at_max() {
     let mut s = save::Save::default();
     assert!(!earned(&s, "Maxed system"));

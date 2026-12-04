@@ -188,3 +188,4 @@ S186 2026-12-04 175 Shots at 800x500/1000x600/2200x1200 reviewed: no caption/shi
 S187 2026-12-04 176 Achievement "50T Matter" added with table test row; added tasks 176-181; check, 113 tests, 1600x900 shot ok.
 S188 2026-12-04 177 Achievement "Combo of 70" added with table test row; check, 113 tests, 1600x900 shot ok.
 S189 2026-12-04 178 Achievement "Big spender IX (10T spent)" added with table test row; check, 113 tests, 1600x900 shot ok.
+S190 2026-12-04 cleanup: no dead code, no warnings, all files <500 lines, no runtime unwrap; added test for zero-step no-op and daily goal cap/reset; check, 114 tests, shot ok.
