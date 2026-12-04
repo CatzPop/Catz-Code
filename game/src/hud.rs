@@ -70,9 +70,27 @@ pub(crate) fn subtitle(systems: usize, worlds: usize, today: u64, lifetime: u64,
     format!("{counts} · {} today", fmt_tokens(today))
 }
 
+/// Tooltip for the "N systems" part of the subtitle: the system names, at most `max` then "+N more"; empty list says so.
+pub(crate) fn systems_tip(names: &[&str], max: usize) -> String {
+    if names.is_empty() { return "No systems yet: open a project in Claude Code".to_string(); }
+    let shown: Vec<&str> = names.iter().take(max.max(1)).copied().collect();
+    let more = names.len() - shown.len();
+    let mut s = format!("Systems: {}", shown.join(", "));
+    if more > 0 { s.push_str(&format!(" +{more} more")); }
+    s
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{matter_size, subtitle};
+    use super::{matter_size, subtitle, systems_tip};
+
+    #[test]
+    fn systems_tip_lists_and_truncates() {
+        assert!(systems_tip(&[], 8).starts_with("No systems"));
+        assert_eq!(systems_tip(&["a", "b"], 8), "Systems: a, b");
+        assert_eq!(systems_tip(&["a", "b", "c", "d"], 2), "Systems: a, b +2 more");
+        assert_eq!(systems_tip(&["a", "b"], 0), "Systems: a +1 more");
+    }
 
     #[test]
     fn matter_size_shrinks_to_clear_title() {

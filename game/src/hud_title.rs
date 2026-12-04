@@ -55,5 +55,11 @@ impl GameView {
         text(p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         let sub_rect = Rect::from_min_size(tl + Vec2::new(2.0, 28.0), Vec2::new((sub.chars().count() as f32 * 6.8).min(room), 16.0));
         ui.interact(sub_rect, ui.scope_id().with("game_matter_hover"), egui::Sense::hover()).on_hover_text(milestones::hover(self.save.lifetime, self.rate.per_min()) + &milestones::spent_line(self.save.spent, self.save.lifetime));
+        // The "N systems" words list the system names (registered after the whole-line hover, so it wins there).
+        let sys_w = (systems.to_string().chars().count() + if systems == 1 { 7 } else { 8 }) as f32 * 6.8;
+        if sub.chars().count() as f32 * 6.8 <= room && sys_w <= sub_rect.width() {
+            let names: Vec<&str> = snap.projects.iter().map(|p| p.name.as_str()).collect();
+            ui.interact(Rect::from_min_size(sub_rect.min, Vec2::new(sys_w, sub_rect.height())), ui.scope_id().with("game_systems_hover"), egui::Sense::hover()).on_hover_text(hud::systems_tip(&names, 8));
+        }
     }
 }

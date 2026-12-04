@@ -599,3 +599,4 @@ S597 2026-12-04 560: shots at 1000x600 and 800x500 clean, nothing changed; no co
 S598 2026-12-04 561: STATS pill tooltip names the Matter tier (stats::pill_tip, tested); 292 tests pass, shot ok; tooltip is hover-only, not seen. Added round 66 to PLAN.md.
 S599 2026-12-04 562: BURN pill tooltip when off now says what it would pay at the current 5h % (flare::Burn::tip, tested); 292 tests pass, shot ok; tooltip hover-only, not seen.
 S600 2026-12-04 cleanup: audit found no dead code, no file over 500 lines (largest stats.rs 484), no runtime unwrap; added mass::rings_are_spaced_outward test; 293 tests pass, shot ok.
+S601 2026-12-04 563: hovering "N systems" in the subtitle lists system names (hud::systems_tip, tested); 294 tests pass, shot ok; tooltip hover-only, not seen.
