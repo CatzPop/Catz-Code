@@ -111,3 +111,4 @@ S110 2026-12-04 cleanup: moved Layout/layout()/roster_grid from lib.rs (500 line
 S111 2026-12-04 size shots review (800x500, 1000x600, 2200x1200): no clipping or unreadable overlap; the pending-step caption can sit on a lane but has a dark plate and stays legible, left as is. No code change; check/test not re-run.
 S112 2026-12-04 1000 steps done achievement: list entry 28 + test; PLAN had no open task, added 106-112. 116 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S113 2026-12-04 250 chats finished achievement: list entry 29 + test; 117 tests + check green, 1600x900 shot ok (stats card not re-shot).
+S114 2026-12-04 hole tooltip matter per hour: hole_tip::text takes per_min, adds '~N Matter per hour' when rate > 0; test extended; 117 tests + check green, 1600x900 shot ok (hover not verified).

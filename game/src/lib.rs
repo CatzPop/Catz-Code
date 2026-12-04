@@ -249,7 +249,7 @@ impl GameView {
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);
         paint::hole_labels(&p, &lay, five, week, &self.captions);
-        ui.interact(Rect::from_center_size(lay.hole, Vec2::splat(lay.rh * 2.4)), ui.scope_id().with("game_hole_hover"), egui::Sense::hover()).on_hover_text(hole_tip::text(five, week));
+        ui.interact(Rect::from_center_size(lay.hole, Vec2::splat(lay.rh * 2.4)), ui.scope_id().with("game_hole_hover"), egui::Sense::hover()).on_hover_text(hole_tip::text(five, week, self.rate.per_min()));
         // The chat open in the side panel: a steady ring around its planet.
         if let Some(&c) = selected.and_then(|id| self.planet_at.get(id)) {
             let r = 6.5 * lay.sc.max(0.7) + 6.0 + 1.5 * (t * 2.0).sin();
