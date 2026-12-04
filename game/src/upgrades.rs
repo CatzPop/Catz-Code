@@ -1,0 +1,104 @@
+// Upgrade catalogue: a data table, the cost curve and the effect of each level. Pure, no drawing.
+
+/// Highest level any upgrade reaches.
+pub const MAX_LEVEL: u32 = 10;
+
+/// Where an upgrade lives: on one star system, or global (on the black hole).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope { System, Global }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Upgrade {
+    /// Save key (stable, never rename).
+    pub key: &'static str,
+    pub name: &'static str,
+    pub blurb: &'static str,
+    pub scope: Scope,
+    /// Cost of level 1 in Matter.
+    pub base_cost: u64,
+    /// Cost growth per level, in percent (150 = x1.5).
+    pub growth_pct: u64,
+    /// Effect per level, in percent (see `effect_pct`).
+    pub per_level_pct: u32,
+}
+
+pub const CATALOGUE: [Upgrade; 4] = [
+    Upgrade { key: "beacon", name: "Beacon", blurb: "More packets flow down this system's lanes", scope: Scope::System, base_cost: 5, growth_pct: 150, per_level_pct: 10 },
+    Upgrade { key: "observatory", name: "Observatory", blurb: "Finished board steps burst brighter and pay more", scope: Scope::System, base_cost: 8, growth_pct: 160, per_level_pct: 25 },
+    Upgrade { key: "shipyard", name: "Shipyard", blurb: "This system's planets launch more ships", scope: Scope::System, base_cost: 12, growth_pct: 160, per_level_pct: 20 },
+    Upgrade { key: "decompressor", name: "Decompressor", blurb: "The hole turns every token into more Matter", scope: Scope::Global, base_cost: 40, growth_pct: 180, per_level_pct: 5 },
+];
+
+pub fn find(key: &str) -> Option<&'static Upgrade> { CATALOGUE.iter().find(|u| u.key == key) }
+
+/// Upgrades of one scope, in catalogue order.
+pub fn of_scope(scope: Scope) -> impl Iterator<Item = &'static Upgrade> { CATALOGUE.iter().filter(move |u| u.scope == scope) }
+
+impl Upgrade {
+    /// Matter to go from `level` to `level + 1`; None at max level. Saturates instead of overflowing.
+    pub fn cost(&self, level: u32) -> Option<u64> {
+        if level >= MAX_LEVEL { return None; }
+        let mut c = self.base_cost;
+        for _ in 0..level { c = c.saturating_mul(self.growth_pct) / 100; }
+        Some(c.max(1))
+    }
+
+    /// Bonus in percent at `level` (0 at level 0), e.g. 30 means +30%.
+    pub fn effect_pct(&self, level: u32) -> u32 { self.per_level_pct.saturating_mul(level.min(MAX_LEVEL)) }
+
+    /// Multiplier at `level`, 1.0 at level 0.
+    pub fn multiplier(&self, level: u32) -> f32 { 1.0 + self.effect_pct(level) as f32 / 100.0 }
+}
+
+/// Try to buy the next level: Some(new matter) when `matter` covers it, None when maxed or too poor.
+pub fn buy(u: &Upgrade, level: u32, matter: u64) -> Option<u64> { u.cost(level).filter(|c| *c <= matter).map(|c| matter - c) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_unique_and_found() {
+        for (i, u) in CATALOGUE.iter().enumerate() {
+            assert_eq!(find(u.key).map(|f| f.key), Some(u.key));
+            assert!(CATALOGUE.iter().skip(i + 1).all(|o| o.key != u.key), "duplicate key {}", u.key);
+        }
+        assert!(find("nope").is_none());
+    }
+
+    #[test]
+    fn cost_grows_and_stops_at_max() {
+        for u in CATALOGUE.iter() {
+            let mut prev = 0;
+            for lv in 0..MAX_LEVEL { let c = u.cost(lv).unwrap_or(0); assert!(c > prev, "{} lv{}", u.key, lv); prev = c; }
+            assert_eq!(u.cost(MAX_LEVEL), None);
+            assert_eq!(u.cost(u32::MAX), None);
+        }
+        assert_eq!(find("beacon").and_then(|u| u.cost(0)), Some(5));
+        assert_eq!(find("beacon").and_then(|u| u.cost(1)), Some(7));
+    }
+
+    #[test]
+    fn effects_scale_and_clamp() {
+        let b = CATALOGUE[0];
+        assert_eq!(b.effect_pct(0), 0);
+        assert_eq!(b.multiplier(0), 1.0);
+        assert_eq!(b.effect_pct(3), 30);
+        assert_eq!(b.effect_pct(99), b.effect_pct(MAX_LEVEL));
+    }
+
+    #[test]
+    fn buying_needs_enough_matter() {
+        let b = CATALOGUE[0];
+        assert_eq!(buy(&b, 0, 4), None);
+        assert_eq!(buy(&b, 0, 5), Some(0));
+        assert_eq!(buy(&b, 0, 12), Some(7));
+        assert_eq!(buy(&b, MAX_LEVEL, u64::MAX), None);
+    }
+
+    #[test]
+    fn scopes_split() {
+        assert_eq!(of_scope(Scope::Global).count(), 1);
+        assert_eq!(of_scope(Scope::System).count(), 3);
+    }
+}

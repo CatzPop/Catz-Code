@@ -10,6 +10,7 @@ pub mod demo;
 pub mod economy;
 pub mod look;
 pub mod save;
+pub mod upgrades;
 pub mod world;
 
 use look::*;
