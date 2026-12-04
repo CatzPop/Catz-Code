@@ -38,9 +38,24 @@ pub fn hud_line(needs_you: usize, context: Option<String>) -> Option<String> {
     match (n, context) { (Some(a), Some(b)) => Some(format!("{a} · {b}")), (a, b) => a.or(b) }
 }
 
+/// Tooltip for the "need you" note: one chat name per line, at most `max`, then "+N more".
+pub fn waiting_list(names: &[&str], max: usize) -> String {
+    let mut s = String::from("Waiting on you:");
+    for n in names.iter().take(max) { s.push_str("\n- "); s.push_str(n); }
+    if names.len() > max { s.push_str(&format!("\n+{} more", names.len() - max)); }
+    s.push_str("\nClick to open the first");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_list_caps() {
+        assert_eq!(waiting_list(&["a", "b"], 5), "Waiting on you:\n- a\n- b\nClick to open the first");
+        assert!(waiting_list(&["a", "b", "c"], 2).contains("+1 more"));
+    }
 
     #[test]
     fn line_joins_parts() {

@@ -398,6 +398,8 @@ impl GameView {
         if let Some(r) = needs_rect {
             let nresp = ui.interact(r.expand(3.0), ui.scope_id().with("game_needs_note"), egui::Sense::click());
             if nresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            let waiting: Vec<&str> = chats.iter().filter(|c| c.s.level == Level::You).map(|c| c.s.name.as_str()).collect();
+            let nresp = nresp.on_hover_text(pressure::waiting_list(&waiting, 8));
             if nresp.clicked() { if let Some(c) = chats.iter().find(|c| c.s.level == Level::You) { act = Some(GameAction::Chat(c.s.id.clone())); } }
         }
         if let (Some(i), Some(l)) = (open, &play) {
