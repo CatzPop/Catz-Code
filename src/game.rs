@@ -8,6 +8,7 @@ use crate::empire::{self, Empire, Event, Payout};
 use crate::empire::leaders::{Act, Leader};
 use crate::empire::expand::{self as ex, WILDS};
 use crate::empire::fleet;
+use crate::empire::policy;
 use crate::board::{Board, Status};
 use crate::look::*;
 use crate::ui::{project_index, PROJECT_COLORS, BAD, BUSY, DIM, OK, TEXT, YOU};
@@ -67,12 +68,12 @@ pub struct Layout {
     pub roster_rows: usize,
     pub roster_cols: usize,
     pub card_w: f32,
-    /// HUD buttons under the title: Classic view, + New chat, Tech, Events, Planets (wrapping to a second row before the comms box).
+    /// HUD buttons under the title: Classic view, + New chat, Tech, Events, Planets, Policy (wrapping to a second row before the comms box).
     pub buttons: Vec<Rect>,
 }
 
 /// HUD button widths, in order.
-const BTN_W: [f32; 5] = [120.0, 120.0, 86.0, 96.0, 96.0];
+const BTN_W: [f32; 6] = [120.0, 120.0, 86.0, 96.0, 96.0, 86.0];
 
 /// Roster columns and card width for `w` pixels.
 fn roster_grid(w: f32) -> (usize, f32) {
@@ -195,6 +196,8 @@ pub enum GameAction {
     Tech,
     /// "Events": open events in the side panel.
     Events,
+    /// "Policy": civic, edicts and traditions in the side panel.
+    Policy,
     /// "Planets" or an unclaimed star: outposts, planets and buildings in the side panel.
     Planets,
 }
@@ -228,12 +231,14 @@ pub struct GameView {
     wild_at: Vec<Option<Pos2>>,
     /// `--demo empire`: put a few buildings on the first stars once they are known.
     demo_fill: bool,
+    /// The civic picker was opened automatically this run.
+    civic_asked: bool,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, saved_at: 0.0, you_since: HashMap::new(), shown: vec![], wild_at: vec![], demo_fill: false } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, empire: None, persist: PERSIST, dirty_at: None, saved_at: 0.0, you_since: HashMap::new(), shown: vec![], wild_at: vec![], demo_fill: false, civic_asked: false } }
 
     /// `--demo empire`: a sample empire that is never saved.
     pub fn demo_empire(&mut self) {
@@ -342,6 +347,95 @@ impl GameView {
             });
         });
         if let Some((id, i)) = answer { if e.resolve(&id, i, now) { self.dirty_at.get_or_insert(now); } }
+    }
+
+    /// The Policy tab (game side panel): civic (picked once, resettable), edicts (Influence, timed), traditions and ascension perks (Unity).
+    pub fn policy_panel(&mut self, ui: &mut egui::Ui) {
+        let now = now_ms();
+        let shown = self.shown.clone();
+        let Some(e) = self.empire.as_mut() else { return };
+        let mut changed = false;
+        let mono = |s: String, c: Color32| egui::RichText::new(s).font(FontId::monospace(10.5)).color(c);
+        let head = |ui: &mut egui::Ui, s: String| { ui.add_space(14.0); ui.label(egui::RichText::new(s).font(FontId::monospace(10.0)).color(DIMV)); ui.add_space(4.0); };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(8.0);
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 4)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for r in [empire::INFLUENCE, empire::UNITY] {
+                        ui.label(egui::RichText::new(empire::NAMES[r]).font(bold(12.0)).color(RES_COLS[r]));
+                        ui.label(mono(amount(e.stock[r]), SUB));
+                        ui.add_space(6.0);
+                    }
+                });
+                // Civic.
+                if e.civic.is_empty() {
+                    head(ui, "CHOOSE A CIVIC · how your empire works".into());
+                    for c in policy::CIVICS.iter() {
+                        egui::Frame::new().fill(PANEL_BG).stroke(Stroke::new(1.0, PANEL_BD)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(c.name).font(bold(13.0)).color(Color32::WHITE));
+                            ui.label(egui::RichText::new(c.text).size(11.0).color(SUB));
+                            ui.add_space(4.0);
+                            if button(ui, "Adopt", Btn::Primary, false).clicked() && e.set_civic(c.id) { changed = true; }
+                        });
+                        ui.add_space(6.0);
+                    }
+                } else {
+                    let c = policy::civic(&e.civic);
+                    head(ui, "CIVIC".into());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(c.map_or("?", |c| c.name)).font(bold(13.0)).color(Color32::WHITE));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if button(ui, "Reset", Btn::Ghost, true).on_hover_text("Forget the civic and pick another one").clicked() && e.reset_civic() { changed = true; }
+                        });
+                    });
+                    ui.label(egui::RichText::new(c.map_or("", |c| c.text)).size(11.0).color(SUB));
+                }
+                // Edicts.
+                head(ui, format!("EDICTS · {}/{} running · paid in Influence", e.edicts.len(), policy::MAX_EDICTS));
+                for a in e.edicts.clone() {
+                    let Some(d) = policy::edict(&a.id) else { continue };
+                    let name = if a.target.is_empty() { d.name.to_string() } else { format!("{} {}", d.name, shown.iter().find(|s| s.1 == a.target).map_or(a.target.as_str(), |s| s.0.as_str())) };
+                    ui.label(mono(format!("{name} · {:.0} min left", ((a.until - now) / 60_000.0).max(0.0)), OK));
+                }
+                if e.edicts.len() >= policy::MAX_EDICTS { ui.label(egui::RichText::new("All edict slots are busy.").size(10.5).color(DIM)); }
+                for d in policy::EDICTS.iter() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(d.name).font(semibold(12.0)).color(TEXT));
+                    ui.label(egui::RichText::new(format!("{} · {:.0} h · {:.0} Influence", d.text, d.hours, d.cost)).size(10.5).color(SUB));
+                    let can = e.stock[empire::INFLUENCE] + 1e-9 >= d.cost && e.edicts.len() < policy::MAX_EDICTS;
+                    ui.horizontal_wrapped(|ui| {
+                        if d.id == "focus" {
+                            if shown.is_empty() { ui.label(egui::RichText::new("No project stars yet.").size(10.5).color(DIM)); }
+                            for (name, path, col) in &shown {
+                                let r = button(ui, name, if can { Btn::Normal } else { Btn::Ghost }, true);
+                                if r.on_hover_text(format!("2x event income from {name}'s chats for {:.0} h", d.hours)).clicked() && can && e.enact(d.id, path, now) { changed = true; }
+                                let _ = col;
+                            }
+                        } else if button(ui, "Enact", if can { Btn::Normal } else { Btn::Ghost }, true).clicked() && can && e.enact(d.id, "", now) { changed = true; }
+                    });
+                }
+                // Traditions.
+                let n = e.traditions.iter().filter_map(|t| policy::trad(t)).filter(|t| !t.ascension).count();
+                head(ui, format!("TRADITIONS · paid in Unity · ascension perks need {} traditions", policy::ASC_NEEDS));
+                for t in policy::TRADS.iter() {
+                    let own = e.traditions.iter().any(|d| d == t.id);
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(26.0);
+                        ui.label(egui::RichText::new(t.name).font(semibold(12.0)).color(if own { WARM } else { TEXT }));
+                        ui.label(mono(policy::mods_line(t.mods), SUB));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if own { ui.label(mono("ADOPTED".into(), WARM)); return; }
+                            let can = e.can_adopt(t.id);
+                            let tip = if t.ascension && n < policy::ASC_NEEDS { format!("Adopt {} traditions first", policy::ASC_NEEDS) } else if can { t.text.to_string() } else { "Not enough Unity yet".to_string() };
+                            if button(ui, &format!("{:.0} Unity", t.cost), if can { Btn::Normal } else { Btn::Ghost }, true).on_hover_text(tip).clicked() && can && e.adopt(t.id) { changed = true; }
+                        });
+                    });
+                }
+                ui.add_space(12.0);
+            });
+        });
+        if changed { self.dirty_at.get_or_insert(now); }
     }
 
     /// The Planets tab (game side panel): outposts on unclaimed stars (Influence), then each project star's planets with building slots.
@@ -528,6 +622,9 @@ impl GameView {
             if let Some(e) = self.empire.as_mut() {
                 let day = ((wall + crate::history::local_offset_ms()) / 86_400_000.0).floor() as i64;
                 let storm = snap.limits.five_hour.as_ref().is_some_and(|l| l.pct > 90.0);
+                e.ctx.busy = chats.iter().filter(|c| c.s.level == Level::Busy).count();
+                e.ctx.hour = (((wall + crate::history::local_offset_ms()) / 3_600_000.0).floor() as i64).rem_euclid(24) as u32;
+                e.ctx.proj = chats.iter().filter_map(|c| c.sys.map(|k| (c.s.name.clone(), systems[k].path.clone()))).collect();
                 for (sid, name, model, act) in &lead { e.leader_note(sid, name, model.as_deref(), *act, wall); }
                 for ev in &work { e.apply(ev, wall, day, storm); }
                 self.dirty_at.get_or_insert(wall);
@@ -663,6 +760,13 @@ impl GameView {
         ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[4]), |ui| {
             if button(ui, if claimable { "Planets •" } else { "Planets" }, Btn::Normal, false).on_hover_text("Outposts on unclaimed stars, buildings on your planets (opens on the right)").clicked() { act = Some(GameAction::Planets); }
         });
+        // A dot while no civic is picked, or Influence is free for an edict.
+        let policy_dot = self.empire.as_ref().is_some_and(|e| e.civic.is_empty() || (e.edicts.len() < policy::MAX_EDICTS && e.stock[empire::INFLUENCE] >= 15.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[5]), |ui| {
+            if button(ui, if policy_dot { "Policy •" } else { "Policy" }, Btn::Normal, false).on_hover_text("Civic, edicts (Influence) and traditions (Unity) (opens on the right)").clicked() { act = Some(GameAction::Policy); }
+        });
+        // First open with no civic: show the picker once per run.
+        if self.persist && !self.civic_asked && self.empire.as_ref().is_some_and(|e| e.civic.is_empty()) && act.is_none() { self.civic_asked = true; act = Some(GameAction::Policy); }
         // Tooltip last, over everything.
         if let (Some(h), Some(q)) = (&hit, scene.hover_pos()) {
             let lines: Vec<(String, FontId, Color32)> = match h {

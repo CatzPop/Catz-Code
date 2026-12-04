@@ -220,6 +220,7 @@ impl Shot {
                 "tech" => ui.select(ui::Sel::Tech),
                 "events" => ui.select(ui::Sel::Events),
                 "planets" => ui.select(ui::Sel::Planets),
+                "policy" => ui.select(ui::Sel::Policy),
                 v => {
                     // "first" = the busiest/most recent live session; anything else is a session id.
                     let id = if v == "first" { snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone()) } else { Some(v.to_string()) };

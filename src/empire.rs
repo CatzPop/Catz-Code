@@ -10,6 +10,7 @@ pub mod events;
 pub mod expand;
 pub mod fleet;
 pub mod leaders;
+pub mod policy;
 
 pub const ENERGY: usize = 0;
 pub const MINERALS: usize = 1;
@@ -146,10 +147,16 @@ pub struct Empire {
     pub fleets: Vec<fleet::Fleet>,
     pub battles: Vec<fleet::Battle>,
     pub slain: Vec<usize>,
+    /// Policy: civic id (empty = not picked yet), adopted tradition ids, running edicts; `ctx` is set by the game before events are applied (never saved).
+    pub civic: String,
+    pub traditions: Vec<String>,
+    pub edicts: Vec<policy::Active>,
+    #[serde(skip)]
+    pub ctx: policy::Ctx,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![], fleets: vec![], battles: vec![], slain: vec![] } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![], fleets: vec![], battles: vec![], slain: vec![], civic: String::new(), traditions: vec![], edicts: vec![], ctx: Default::default() } }
 }
 
 impl Empire {
@@ -161,7 +168,7 @@ impl Empire {
         self.pay_passive(dt);
         self.last_tick = now;
         self.recent.retain(|&(ts, _, _)| now - ts < HOUR);
-        let fought = self.battle_step(now);
+        let fought = self.battle_step(now) | self.edict_step(now);
         if gap >= AWAY_MS {
             let h = dt / HOUR;
             let what = if gap > OFFLINE_CAP { format!("{h:.0} h away (capped)") } else if h >= 1.0 { format!("{h:.1} h away") } else { format!("{:.0} min away", dt / 60_000.0) };
@@ -202,7 +209,7 @@ impl Empire {
             }
         };
         let who = match ev { Event::ChatFinished { chat } | Event::ToolRun { chat, .. } | Event::Answered { chat, .. } => Some(chat.as_str()), _ => None };
-        let amount = amount * who.map_or(1.0, |c| self.leader_mult(c, res));
+        let amount = amount * who.map_or(1.0, |c| self.leader_mult(c, res)) * self.event_mult(who);
         out.push(self.gain(now, res, if storm { amount * STORM } else { amount }, what));
         out
     }
@@ -216,7 +223,7 @@ impl Empire {
 
     /// Income multiplier of one resource from the finished techs.
     pub fn mult(&self, res: usize) -> f64 {
-        1.0 + self.done.iter().filter_map(|id| tech(id)).flat_map(|t| t.mods.iter()).filter(|m| m.0 == res).map(|m| m.1).sum::<f64>() / 100.0
+        1.0 + self.done.iter().filter_map(|id| tech(id)).flat_map(|t| t.mods.iter()).filter(|m| m.0 == res).map(|m| m.1).sum::<f64>() / 100.0 + self.policy_pct(res) / 100.0
     }
 
     fn rand(&mut self, now: f64) -> u64 {
@@ -327,6 +334,9 @@ impl Empire {
         let day = (now / (24.0 * HOUR)).floor() as i64;
         e.last_day = day - 1;
         e.streak = 3;
+        e.civic = "hive".into();
+        e.traditions = vec!["industry".into(), "curiosity".into()];
+        e.edicts = vec![policy::Active { id: "burn".into(), target: String::new(), until: now + 1.4 * HOUR }];
         let evs = [
             Event::ToolRun { chat: "Fix leaderboard save".into(), tool: Tool::Read },
             Event::ToolRun { chat: "Restyle notifications".into(), tool: Tool::Edit },
