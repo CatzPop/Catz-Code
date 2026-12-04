@@ -359,4 +359,4 @@
 - [x] 357. Toasts: test that an empty text toast does not panic when drawn.
 - [x] 358. Save: test that negative or NaN float fields load as defaults.
 - [x] 359. Wonders: test that a project with zero steps never lights a Wonder.
-- [ ] 360. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 360. Shots at 800x500/1000x600/2200x1200, review overlaps.

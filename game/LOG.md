@@ -386,3 +386,4 @@ S384 2026-12-04 356 Chats per day row and its test already existed in stats.rs; 
 S385 2026-12-04 357 Test: empty-text achievement and wonder toasts draw without panic; no code change, 197 tests pass.
 S386 2026-12-04 358 Save has only integer fields; test that negative, NaN, inf, float and empty values reject the file (moved aside on load); 198 tests pass, shot generated, not viewed.
 S387 2026-12-04 359 Test: zero-step boards (also with a stage) never complete a Wonder; 199 tests pass, shot generated, not viewed.
+S388 2026-12-04 360 Shots at 800x500, 1000x600, 2200x1200 viewed (800 and 2200): no overlaps or clipping found; no code change.
