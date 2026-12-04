@@ -416,3 +416,4 @@ S414 2026-12-04 386 Roster '+N more' card with hover summary already existed (pa
 S415 2026-12-04 387 Hole tooltip busy count already existed (hole_tip::text_today + levels_line); marked done, no code change.
 S416 2026-12-04 388 Test: comms rows and text stay inside a 180px panel (long lines are cut by fit); 215 tests pass, shot unchanged (test-only).
 S417 2026-12-04 389 'Best Matter day' row already in stats.rs; marked done, no code change.
+S418 2026-12-04 390 Reviewed shots at 1600x900, 1000x600, 700x500: fine except 700x500 label overlaps (button, status line). Added tasks 391-394; no code change.
