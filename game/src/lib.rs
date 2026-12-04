@@ -426,6 +426,8 @@ impl GameView {
                     let mut v = vec![(s.name.clone(), bold(12.5), Color32::WHITE), (format!("{n} chat{} · {board}", if n == 1 { "" } else { "s" }), FontId::monospace(10.5), alpha(s.color, 0.95))];
                     let counts = comms_tip::level_counts(s.chats.iter().map(|&c| chats[c].s.level));
                     if !counts.is_empty() { v.push((counts, FontId::monospace(10.5), SUB)); }
+                    let top = hole_tip::top_chat_line(s.chats.iter().map(|&c| (chats[c].s.name.as_str(), chats[c].s.tokens_today.unwrap_or(0))));
+                    if !top.is_empty() { v.push((top.trim_start().to_string(), FontId::monospace(10.5), SUB)); }
                     v.extend([(upgrades::levels_line(&self.save, &s.path), FontId::monospace(10.5), SUB),
                         (format!("{} Matter invested here", fmt_tokens(upgrades::invested(&self.save, &s.path))), FontId::monospace(10.5), SUB),
                         ("click: upgrades and its Dev board".into(), FontId::proportional(10.0), DIMV)]);

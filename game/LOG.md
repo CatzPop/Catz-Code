@@ -311,3 +311,4 @@ S309 2026-12-04 287 Comms title shows 'COMMS · N busy' when nothing needs you (
 S310 2026-12-04 cleanup: comms painting/helpers moved paint.rs (481) -> comms.rs (paint 396, comms 87), tests repointed; no dead code or warnings found; check, 165 tests, 1600x900 shot ok.
 S311 2026-12-04 288 Shots at 800x500/1000x600/2200x1200 reviewed: no overlaps or breakage (5H label is close to the Catz Code lane at 800x500, readable); no code changed since S310 (check and 165 tests green then, not re-run).
 S312 2026-12-04 289 Hole tooltip gets 'Top chat today: name (tokens)' (hole_tip::top_chat_line, test); no tasks were left so 290-295 added; check, 166 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
+S313 2026-12-04 290 Star tooltip gets 'Top chat today: name (tokens)' via hole_tip::top_chat_line (reused, tested there); check, 166 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
