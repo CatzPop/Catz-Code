@@ -124,3 +124,4 @@ S123 2026-12-04 float nudge: +N gain float slides sideways off system captions (
 S124 2026-12-04 shots at 800/1000/2200: viewed 800x500 and 2200x1200, minor transient overlaps (+8 float vs caption, WEEK pill vs step label) left; no code change, no checks rerun.
 S125 2026-12-04 5000 steps achievement + 6 new plan tasks; checks below.
 S125 2026-12-04 (result): 125 tests + check green, 1600x900 shot ok; ignore 'checks below' above.
+S126 2026-12-04 100B milestone mark (MARKS now 10, tier 0..=10) + tests; task 119 was already done earlier.

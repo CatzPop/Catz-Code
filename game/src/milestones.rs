@@ -1,7 +1,7 @@
 //! Lifetime Matter milestones: a toast in the HUD when one is crossed.
 
 /// Lifetime Matter thresholds, ascending.
-pub const MARKS: [u64; 9] = [100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000];
+pub const MARKS: [u64; 10] = [100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000];
 
 /// Seconds a toast stays up.
 pub const SHOW: f32 = 5.0;
@@ -55,7 +55,8 @@ mod tests {
     fn hover_text() {
         assert_eq!(next(0), Some(100));
         assert_eq!(next(100), Some(1_000));
-        assert_eq!(next(10_000_000_000), None);
+        assert_eq!(next(10_000_000_000), Some(100_000_000_000));
+        assert_eq!(next(100_000_000_000), None);
         let h = hover(40, Some(30));
         assert!(h.contains("+30 Matter/min") && h.contains("100 Matter (60 to go), about 2 min"), "{h}");
         assert!(hover(40, None).contains("no recent"));
@@ -69,6 +70,8 @@ mod tests {
         assert_eq!(label(100_000), "100k");
         assert_eq!(label(10_000_000), "10M");
         assert_eq!(label(1_000_000_000), "1B");
+        assert_eq!(label(100_000_000_000), "100B");
+        assert_eq!(crossed(10_000_000_000, 100_000_000_000), Some(100_000_000_000));
         assert!(alpha(0.0) < 0.01 && alpha(2.0) > 0.99 && alpha(SHOW) < 0.01);
     }
 }

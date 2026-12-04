@@ -2,7 +2,7 @@
 use crate::paint::hu;
 use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2};
 
-/// Tier = how many milestones lifetime Matter has passed (0..=9).
+/// Tier = how many milestones lifetime Matter has passed (0..=10).
 pub fn tier(lifetime: u64) -> usize { crate::milestones::MARKS.iter().filter(|&&m| lifetime >= m).count() }
 
 /// Independent streak "lanes" for a tier: none at tier 0, one more every three tiers.
@@ -56,6 +56,7 @@ mod tests {
         assert_eq!(tier(99), 0);
         assert_eq!(tier(100), 1);
         assert_eq!(tier(10_000_000_000), 9);
+        assert_eq!(tier(100_000_000_000), 10);
         assert_eq!(lanes(0), 0);
         assert!(lanes(9) > lanes(1));
         assert!(period(9) < period(1));
