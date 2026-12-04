@@ -428,6 +428,8 @@ impl GameView {
                     if !counts.is_empty() { v.push((counts, FontId::monospace(10.5), SUB)); }
                     let top = hole_tip::top_chat_line(s.chats.iter().map(|&c| (chats[c].s.name.as_str(), chats[c].s.tokens_today.unwrap_or(0))));
                     if !top.is_empty() { v.push((top.trim_start().to_string(), FontId::monospace(10.5), SUB)); }
+                    let wl = stats::steps_to_wonder(s.board, self.save.wonders.contains(&s.path));
+                    if !wl.is_empty() { v.push((wl, FontId::monospace(10.5), SUB)); }
                     v.extend([(upgrades::levels_line(&self.save, &s.path), FontId::monospace(10.5), SUB),
                         (format!("{} Matter invested here", fmt_tokens(upgrades::invested(&self.save, &s.path))), FontId::monospace(10.5), SUB),
                         ("click: upgrades and its Dev board".into(), FontId::proportional(10.0), DIMV)]);

@@ -319,3 +319,4 @@ S317 2026-12-04 294 Comms title hover (top 36px of card, no row under cursor) sh
 S318 2026-12-04 295 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or clipping found; no code changed. PLAN has no open tasks left, next session adds new ones.
 S319 2026-12-04 296 Stats card has a Closest Wonder row (stats::closest_wonder, tested); check, 167 tests, 1600x900 shot ok (card closed in shot, row not seen). Added tasks 297-300.
 S320 2026-12-04 cleanup: audited src (all files <500 lines, no dead_code allows, no warnings, no unwrap outside tests); added upgrades test invested_ignores_unknown_and_global_keys; check, 168 tests, 1600x900 shot ok. Nothing left.
+S321 2026-12-04 297 Star tooltip shows "N steps to Wonder" (stats::steps_to_wonder, tested); check, 169 tests, 1600x900 shot ok. Tooltip needs hover, not seen.

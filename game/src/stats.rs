@@ -64,6 +64,12 @@ pub fn running_now(w: &World) -> (usize, String) {
     (busy, crate::comms_tip::level_counts(w.chats.iter().map(|c| c.level)))
 }
 
+/// Star tooltip line "N steps to Wonder" (empty when the Wonder is earned, there is no board, or nothing is left).
+pub fn steps_to_wonder(board: Option<&crate::world::Board>, earned: bool) -> String {
+    let left = match board { Some(b) if !earned && !b.steps.is_empty() => b.steps.len() - b.done(), _ => 0 };
+    match left { 0 => String::new(), 1 => "1 step to Wonder".into(), n => format!("{n} steps to Wonder") }
+}
+
 /// Average Matter earned per played day (0 when no day was played yet).
 pub fn per_day(lifetime: u64, days: u32) -> u64 { if days == 0 { 0 } else { lifetime / days as u64 } }
 
@@ -328,6 +334,19 @@ mod tests {
         assert!(top_chat(&w).is_some_and(|s| s.starts_with("big · ")));
         w.chats[0].level = crate::world::Level::Busy;
         assert_eq!(running_now(&w), (1, "1 busy · 3 idle".to_string()));
+    }
+
+    #[test]
+    fn steps_to_wonder_line() {
+        use crate::world::{Board, Step, StepStatus};
+        let step = |d| Step { status: if d { StepStatus::Done } else { StepStatus::Todo }, ..Default::default() };
+        let b = Board { steps: vec![step(true), step(false), step(false)], stage: None };
+        assert_eq!(steps_to_wonder(Some(&b), false), "2 steps to Wonder");
+        assert_eq!(steps_to_wonder(Some(&b), true), "");
+        assert_eq!(steps_to_wonder(None, false), "");
+        let one = Board { steps: vec![step(true), step(false)], stage: None };
+        assert_eq!(steps_to_wonder(Some(&one), false), "1 step to Wonder");
+        assert_eq!(steps_to_wonder(Some(&Board::default()), false), "");
     }
 
     #[test]
