@@ -425,7 +425,13 @@ impl GameView {
             // Click opens the first hidden chat that needs you, else the first hidden chat.
             if scene.clicked() { if let Some(c) = hidden.iter().find(|c| c.s.level == Level::You).or(hidden.first()) { act = Some(GameAction::Chat(c.s.id.clone())); } }
         } else if let Some(q) = scene.hover_pos().filter(|q| on_panel.is_none() && lay.comms.contains(*q)) {
-            if let Some(lines) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col, _)| comms_tip::lines(full, shown, *col)) { tooltip(&ui.painter_at(rect), q, rect, &lines); }
+            let mut tip = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col, _)| comms_tip::lines(full, shown, *col)).unwrap_or_default();
+            if let Some(id) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.as_ref()) {
+                if let Some(c) = chats.iter().find(|c| c.s.id == *id && c.s.level == Level::You && c.s.last_ts > 0.0) {
+                    tip.push((comms_tip::waited(look::now_ms() - c.s.last_ts), FontId::monospace(11.0), ASK));
+                }
+            }
+            if !tip.is_empty() { tooltip(&ui.painter_at(rect), q, rect, &tip); }
             if let Some(id) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.as_ref()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 if scene.clicked() { act = Some(GameAction::Chat(id.clone())); }

@@ -33,9 +33,26 @@ pub(crate) fn lines(full: &str, shown: &str, col: Color32) -> Option<Vec<(String
     Some(wrap(full, 42, 6).into_iter().map(|l| (l, FontId::monospace(11.0), col)).collect())
 }
 
+/// "waiting 4m 12s" / "waiting 1h 05m" for a chat that has needed you since `ms` ms ago.
+pub(crate) fn waited(ms: f64) -> String {
+    let s = (ms / 1000.0).max(0.0) as u64;
+    if s < 60 { format!("waiting {s}s") }
+    else if s < 3600 { format!("waiting {}m {:02}s", s / 60, s % 60) }
+    else if s < 86400 { format!("waiting {}h {:02}m", s / 3600, (s % 3600) / 60) }
+    else { format!("waiting {}d {}h", s / 86400, (s % 86400) / 3600) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waited_formats_each_range() {
+        assert_eq!(waited(5_000.0), "waiting 5s");
+        assert_eq!(waited(252_000.0), "waiting 4m 12s");
+        assert_eq!(waited(3_900_000.0), "waiting 1h 05m");
+        assert_eq!(waited(-1.0), "waiting 0s");
+    }
 
     #[test]
     fn wraps_at_spaces_and_splits_long_words() {

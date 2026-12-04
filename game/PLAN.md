@@ -265,5 +265,5 @@
 - [x] 264. Split lib.rs under 500 lines: HUD toast block moved to `toasts.rs` (lib.rs 503 -> 473).
 - [x] 265. Split the roster/needs-note HUD block of `draw` into its own module (draw is still ~290 lines).
 - [x] 266. Stats card: "Wonders per project" tooltip listing earned wonders.
-- [ ] 267. Comms: hover a "needs you" row shows how long it has waited.
+- [x] 267. Comms: hover a "needs you" row shows how long it has waited.
 - [ ] 268. Shots at 800x500/1000x600/2200x1200, review overlaps.
