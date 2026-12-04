@@ -206,6 +206,20 @@ mod tests {
         }
     }
 
+    /// At short heights the caption below a star (66px scaled) stays above the roster.
+    #[test]
+    fn captions_clear_of_roster_when_short() {
+        for h in [500.0, 540.0, 580.0, 620.0, 640.0] {
+            for n in 1..=9usize {
+                let l = layout(n, 14, Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, h)));
+                for p in &l.systems {
+                    let b = Rect::from_min_max(Pos2::new(p.x - 70.0 * l.sc, p.y), Pos2::new(p.x + 70.0 * l.sc, p.y + 66.0));
+                    assert!(!b.intersects(l.roster), "h={h} n={n}: star {p:?} caption {b:?} on roster {:?}", l.roster);
+                }
+            }
+        }
+    }
+
     /// 60 chats don't all fit: the roster stays inside the rect, the "+N more" card exists and is the last cell, and cells never overlap.
     #[test]
     fn many_chats_roster_inside_screen_with_more_card() {
