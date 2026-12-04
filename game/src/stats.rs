@@ -32,6 +32,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Matter per wonder", look::fmt_tokens(per_day(s.lifetime, s.wonders.len().min(u32::MAX as _) as u32))),
         ("Matter per chat", look::fmt_tokens(per_day(s.lifetime, s.chats_done.min(u32::MAX as _) as u32))),
         ("Matter per step", look::fmt_tokens(per_day(s.lifetime, s.steps_done.min(u32::MAX as _) as u32))),
+        ("Chats per day", per_day(s.chats_done, s.days_played).to_string()),
     ]
 }
 
@@ -131,6 +132,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Matter per wonder" => "Lifetime Matter divided by Wonders lit (0 without any).",
         "Matter per chat" => "Lifetime Matter divided by chats finished.",
         "Matter per step" => "Lifetime Matter divided by board steps done.",
+        "Chats per day" => "Chats finished divided by days played.",
         _ => "",
     }
 }
@@ -299,7 +301,7 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 28);
+        assert_eq!(r.len(), 29);
         assert_eq!(r.iter().find(|(l, _)| *l == "Matter invested").map(|(_, v)| v.as_str()), Some("0"));
         let get = |r: &[(&'static str, String)], k: &str| r.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(get(&r, "Lifetime Matter"), "12");
@@ -316,7 +318,9 @@ mod tests {
         assert_eq!((upgrades_bought(&u), upgrades_bought(&s)), (5, 0));
         assert_eq!((per_day(900, 3), per_day(5, 0)), (300, 0));
         let mc = rows(&save::Save { lifetime: 900, chats_done: 3, steps_done: 9, ..Default::default() });
-        assert_eq!(mc.last().map(|r| (r.0, r.1.clone())), Some(("Matter per step", look::fmt_tokens(100))));
+        assert_eq!(get(&mc, "Matter per step"), look::fmt_tokens(100));
+        let cd = rows(&save::Save { chats_done: 9, days_played: 3, ..Default::default() });
+        assert_eq!(cd.last().map(|r| (r.0, r.1.clone())), Some(("Chats per day", "3".to_string())));
         assert_eq!(get(&mc, "Matter per chat"), look::fmt_tokens(300));
         assert_eq!(r[20].1, milestones::label(100));
         assert_eq!(r[10].1, "0/min");
