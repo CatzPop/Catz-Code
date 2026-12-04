@@ -337,3 +337,24 @@ fn triple_the_max_systems_and_chats_draws() {
     let mut gv = GameView::new().without_save();
     for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
 }
+
+/// Day rollover: the counter drops to zero, then grows again. The drop feeds nothing and never underflows; only the new growth counts.
+#[test]
+fn tokens_today_rollover_feeds_nothing() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(1, 1);
+    snap.ready = true;
+    snap.chats[0].tokens_today = Some(5_000);
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    snap.chats[0].tokens_today = Some(0);
+    frame(&mut gv, &ctx, &snap, 0.2);
+    assert_eq!(gv.save.tokens_fed, 0, "a drop to zero is not income");
+    snap.chats[0].tokens_today = None;
+    frame(&mut gv, &ctx, &snap, 0.3);
+    snap.chats[0].tokens_today = Some(700);
+    frame(&mut gv, &ctx, &snap, 0.4);
+    assert!(gv.save.tokens_fed <= 700, "only new growth counts, got {}", gv.save.tokens_fed);
+}

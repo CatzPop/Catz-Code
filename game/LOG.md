@@ -389,3 +389,4 @@ S387 2026-12-04 359 Test: zero-step boards (also with a stage) never complete a 
 S388 2026-12-04 360 Shots at 800x500, 1000x600, 2200x1200 viewed (800 and 2200): no overlaps or clipping found; no code change.
 S389 2026-12-04 361 Added tasks 361-366; test that chats with out-of-range project index draw without panic; 200 tests pass, shot viewed fine.
 S390 2026-12-04 cleanup: no dead code, warnings, unwrap or oversized files found (lib.rs at 500); added 362 test (3x max systems/chats draws); 201 tests pass, shot viewed fine.
+S391 2026-12-04 363 Test: tokens_today dropping to zero/None then regrowing feeds nothing for the drop and only new growth; 202 tests pass, shot viewed fine.
