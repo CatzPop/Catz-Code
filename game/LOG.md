@@ -516,3 +516,4 @@ S514 2026-12-04 479: 2560x1440 --projects 6 --chats 16 shot viewed, clean, no ni
 S515 2026-12-04 480: 1100x650 --projects 9 --chats 25 shot viewed, clean; nit: Catz Code's next-step ring sits close above its name label (touching at most, for 481); no code change so check/test not rerun; hover/clicks not checked; tasks 481-483 open.
 S516 2026-12-04 481: system caption drops below the next-step ring when it would touch it (scene.rs); 261 tests pass, 1600x900 shot clean; hover/clicks not checked; tasks 482-483 open.
 S517 2026-12-04 482: audited src; every unwrap/expect is in #[cfg(test)] code, slice indexing (paint fit/flow_dashes, scene constellation, arc) is bounded by construction; no code change, check/test not rerun; task 483 open.
+S518 2026-12-04 483: wc -l shows largest src file stats.rs at 455 (<500), no split needed; no code change, check/test not rerun; round 52 plan complete.
