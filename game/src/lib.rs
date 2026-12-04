@@ -94,6 +94,16 @@ fn roster_order(a: &ChatInfo, b: &ChatInfo) -> std::cmp::Ordering {
     rank(a).cmp(&rank(b)).then(by_time.unwrap_or(std::cmp::Ordering::Equal))
 }
 
+/// "2 need you, 1 working" for the chats the roster hides; None when none of them is either.
+fn hidden_summary<'a>(chats: impl Iterator<Item = &'a ChatInfo>) -> Option<String> {
+    let (mut you, mut busy) = (0, 0);
+    for c in chats { match rank(c) { 0 => you += 1, 2 => busy += 1, _ => {} } }
+    let mut parts = Vec::new();
+    if you > 0 { parts.push(format!("{you} need you")); }
+    if busy > 0 { parts.push(format!("{busy} working")); }
+    if parts.is_empty() { None } else { Some(parts.join(", ")) }
+}
+
 /// What the last snapshot looked like, to see what changed.
 struct Seen { level: HashMap<String, (Level, bool)>, tokens: HashMap<String, u64>, done: HashMap<String, HashSet<u32>> }
 
@@ -459,6 +469,7 @@ impl GameView {
         } else if let Some((q, first)) = scene.hover_pos().and_then(|q| paint::more_card(&lay, chats.len()).filter(|(r, _)| r.contains(q)).map(|(_, f)| (q, f))).filter(|_| on_panel.is_none()) {
             let hidden = &chats[first..];
             let mut lines: Vec<(String, FontId, Color32)> = vec![(format!("{} more chats", hidden.len()), bold(12.5), Color32::WHITE)];
+            if let Some(sum) = hidden_summary(hidden.iter().map(|c| c.s)) { lines.push((sum, FontId::proportional(10.5), SUB)); }
             for ch in hidden.iter().take(8) { lines.push((ch.s.name.clone(), FontId::monospace(10.5), ch.sys.map_or(DIM, |k| systems[k].color))); }
             if hidden.len() > 8 { lines.push((format!("and {} more", hidden.len() - 8), FontId::proportional(10.0), DIMV)); }
             tooltip(&ui.painter_at(rect), q, rect, &lines);

@@ -298,3 +298,14 @@ fn roster_needs_you_longest_wait_first() {
     let names: Vec<&str> = v.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["old_you", "mid_you", "new_you", "new_busy", "old_busy"]);
 }
+
+/// The "+N more" tooltip summary counts hidden chats that are working and that need you.
+#[test]
+fn hidden_summary_counts_busy_and_you() {
+    let mk = |level: Level, live: bool| ChatInfo { level, live, ..Default::default() };
+    let v = [mk(Level::You, true), mk(Level::Busy, true), mk(Level::Busy, false), mk(Level::Ready, true), mk(Level::You, true)];
+    let refs: Vec<&ChatInfo> = v.iter().collect();
+    assert_eq!(hidden_summary(refs.iter().copied()), Some("2 need you, 1 working".to_string()));
+    assert_eq!(hidden_summary(refs[3..4].iter().copied()), None);
+    assert_eq!(hidden_summary(refs[1..2].iter().copied()), Some("1 working".to_string()));
+}

@@ -359,3 +359,4 @@ S357 2026-12-04 330 Stats card 'Steps per day' row (stats.rs row/tip/test; 183 t
 S358 2026-12-04 331 Stats card 'Upgrades per day' row (stats.rs row/tip/test; 183 tests, check ok, 1600x900 shot ok). Stats card not seen open.
 S359 2026-12-04 332 Hole tooltip 'N steps done today' line (hole_tip::steps_line, lib.rs; 184 tests, check ok, 1600x900 shot ok). Tooltip hover not seen.
 S360 2026-12-04 cleanup: hole_tip doc comments moved to the fn they describe (text_today), added tier_name clamp test (185 tests, check ok, 1600x900 shot ok). No dead code or warnings found; all files under 500 lines.
+S361 2026-12-04 333 Roster '+N more' tooltip shows 'N need you, M working' (lib.rs hidden_summary + test; 186 tests, check ok, 1600x900 shot ok). Tooltip hover not seen; lib.rs now 508 lines, split soon.
