@@ -68,7 +68,8 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     // A system needs ~130*sc above the star (constellation) and ~75*sc below (name), ~120*sc to each side.
     let (top, left) = (scene.top() + 118.0 * sc, rect.left() + 120.0 * sc);
     let right = (rect.right() - 120.0 * sc).max(left);
-    let bottom = (scene.bottom() - 76.0 * sc).max(top);
+    // The caption (name + "n/10 stars lit") is not scaled with `sc`, so keep a floor of room below the star on short scenes.
+    let bottom = (scene.bottom() - (76.0 * sc).max(66.0)).max(top);
     let place = |start: f32| -> Vec<Pos2> {
         (0..n).map(|i| {
             let a = start + TAU * i as f32 / n.max(1) as f32;

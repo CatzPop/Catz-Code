@@ -481,3 +481,10 @@
 - [x] 464. Move the pending-title placement block of `system()` into its own function in a new src/tags.rs (scene.rs under 300 lines).
 - [x] 465. Shots at 1280x720 with --projects 7 --chats 20 and 900x600 with --projects 3 --chats 6, note nits. (1280x720 clean. 900x600: Space shooter's constellation node sits right under the BURN BRIGHT / STATS pills; cosmetic, left.)
 - [x] 466. Goal bars (left) sit right next to the Catz Code caption at 1000x700: treat the bars as a caption so the system caption and tags dodge them. (Already a caption since lib.rs `g0` push; 1000x700 shot shows no overlap, no code change.)
+
+## Round 50 (S501)
+- [x] 467. Shots at 1280x500 and 2400x1100: at 1280x500 the bottom system's caption was cut by the roster; layout.rs now keeps a 66px floor below the lowest star.
+- [ ] 468. At 1280x500 the Catz Code caption (top-left system) touches the NEW CHAT button: give the top row a floor too (layout.rs `top`/`clear`) and add a test.
+- [ ] 469. Test: at short heights (500-640) no system caption rect (star + 66px below) crosses the roster rect, n=1..9.
+- [ ] 470. At 2400x1100 the scene is sparse: let system spread (rx) grow a bit beyond 0.36*w at huge widths, check shot.
+- [ ] 471. Shots at 800x450 and 600x800 (portrait), note nits.
