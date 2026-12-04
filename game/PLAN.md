@@ -446,7 +446,7 @@
 
 ## Round 46 (S467)
 - [x] 437. Test: NaN, infinite and out-of-range five_hour_pct/week_pct draw without panic.
-- [ ] 438. Test: tokens_today jumping to u64::MAX and back to 0 draws without panic or overflow.
+- [x] 438. Test: tokens_today jumping to u64::MAX and back to 0 draws without panic or overflow.
 - [ ] 439. Test: chat token fields at u64::MAX draw without panic.
 - [ ] 440. Test: duplicate project paths and duplicate chat ids draw without panic.
 - [ ] 441. Shots at three sizes, review, note nits.

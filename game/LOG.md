@@ -466,3 +466,4 @@ S464 2026-12-04 433: test huge_mixed_board_draws_and_panel_opens (500 mixed step
 S465 2026-12-04 434+435: tests zero_and_negative_rect_draws and odd_pixels_per_point_draws; the first found a real panic (clamp min>max in layout.rs when rect narrower than 240*sc, fixed with right.max(left)); 242 tests pass, 1600x900 shot clean.
 S466 2026-12-04 436: shots at 1600x900/1000x600/800x500 reviewed, no overlaps or nits; no code change; 242 tests pass.
 S467 2026-12-04 437: test nan_inf_and_out_of_range_pct_draw (NaN/inf/-50/250/1e300 pcts); added round 46 (437-441); 243 tests pass, 1600x900 shot clean; test-only change.
+S468 2026-12-04 438: test tokens_today_extremes_draw (world + chat tokens cycling 0/MAX/MAX-1) in new src/tests_tokens.rs (tests_robust hit the 500-line cap); 244 tests pass, 1600x900 shot clean; test-only.

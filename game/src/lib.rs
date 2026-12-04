@@ -495,3 +495,5 @@ mod tests;
 mod tests_tags;
 #[cfg(test)]
 mod tests_robust;
+#[cfg(test)]
+mod tests_tokens;
