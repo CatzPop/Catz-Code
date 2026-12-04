@@ -299,4 +299,9 @@
 - [x] 297. Star tooltip: show "N steps to Wonder" for that system's board.
 - [x] 298. Hole tooltip: show the closest Wonder line (reuse stats::closest_wonder).
 - [x] 299. Toast when the closest Wonder is one step away.
-- [ ] 300. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 300. Shots at 800x500/1000x600/2200x1200, review overlaps (clean, nothing to fix).
+- [ ] 301. Comms: hover the "N need you" header shows the oldest waiting chat's name and wait time.
+- [ ] 302. Roster "+N more" card tooltip lists the hidden chats' names.
+- [ ] 303. Stats card: "Longest wait for you" row (max seconds a needs-you chat waited, saved).
+- [ ] 304. Achievement "Quick draw": answer a needs-you chat within 10 s.
+- [ ] 305. Shots at 800x500/1000x600/2200x1200, review overlaps.
