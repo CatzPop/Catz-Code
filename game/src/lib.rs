@@ -277,6 +277,13 @@ impl GameView {
             }
             if let Some(c) = ctx_note { text(&p, at, Align2::LEFT_BOTTOM, &c, semibold(11.0), alpha(DIM, 0.9)); }
         }
+        if let (Some(b), true) = (pressure::badge_text(needs), lay.roster_rows > 0) {
+            // Count pill at the roster's right end, pulsing slowly like the waiting halos.
+            let c = Pos2::new(lay.roster.right() - 10.0, lay.roster.top() - 12.0);
+            let pulse = 0.75 + 0.25 * (t * 2.0).sin();
+            p.circle_filled(c, 9.0, alpha(ASK, 0.9 * pulse));
+            text(&p, c, Align2::CENTER_CENTER, &b, bold(11.0), Color32::from_rgb(20, 14, 10));
+        }
         let mt = format!("{} MATTER", self.save.matter);
         text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y), Align2::RIGHT_TOP, &mt, bold(22.0), Color32::from_rgb(255, 170, 70));
         let streak = self.combo.streak(t);

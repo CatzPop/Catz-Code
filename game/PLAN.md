@@ -259,6 +259,6 @@
 - [x] 258. Stats card: "Matter per day" row (lifetime / days played) with tooltip, tested.
 - [x] 259. Stats card: "Upgrades bought" row (count across systems), tested.
 - [x] 260. Hole tooltip: show time until the 5h limit resets in the same line as the percent (check current text first). Blocked: World has no reset time field; app chat must add `five_hour_reset_secs` in game_bridge.rs. Skipped, no code.
-- [ ] 261. Roster: small "needs you" count badge in the roster header when more than one chat waits.
+- [x] 261. Roster: small "needs you" count badge in the roster header when more than one chat waits.
 - [ ] 262. Toast when best Matter rate is beaten (once per session at most).
 - [ ] 263. Shots at 800x500/1000x600/2200x1200, review overlaps.

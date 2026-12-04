@@ -32,6 +32,11 @@ pub fn needs_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) }
 }
 
+/// Roster badge label: only when more than one chat waits; capped at "9+".
+pub fn badge_text(needs_you: usize) -> Option<String> {
+    match needs_you { 0 | 1 => None, n if n > 9 => Some("9+".to_string()), n => Some(n.to_string()) }
+}
+
 /// Joins the "needs you" count and the context note: "2 need you · 1 chat near full context".
 pub fn hud_line(needs_you: usize, context: Option<String>) -> Option<String> {
     let n = needs_text(needs_you);
@@ -50,6 +55,15 @@ pub fn waiting_list(names: &[&str], max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_only_when_several_wait() {
+        assert_eq!(badge_text(0), None);
+        assert_eq!(badge_text(1), None);
+        assert_eq!(badge_text(2).as_deref(), Some("2"));
+        assert_eq!(badge_text(9).as_deref(), Some("9"));
+        assert_eq!(badge_text(10).as_deref(), Some("9+"));
+    }
 
     #[test]
     fn waiting_list_caps() {

@@ -279,3 +279,4 @@ S277 2026-12-04 258 Stats card 'Matter per day' row (stats::per_day, tip, test);
 S278 2026-12-04 259 Stats card 'Upgrades bought' row (stats::upgrades_bought, tip, test); check, 144 tests, 1600x900 shot ok (card closed in shot, row not seen).
 S279 2026-12-04 260 Hole tooltip reset time: not possible, World has no 5h reset field (app would need to add e.g. five_hour_reset_secs to World via game_bridge.rs); no code change, marked skipped.
 S280 2026-12-04 cleanup: no dead code, no warnings, all files under 500 lines; stats rows test now looks rows up by label (reorder-proof) and checks labels are unique; check, 144 tests, 1600x900 shot ok.
+S281 2026-12-04 261 Roster needs-you count badge (pressure::badge_text, pulsing pill at roster right end when 2+ wait, test); check, 145 tests, 1600x900 shot ok (badge seen). lib.rs now 502 lines, split next cleanup.
