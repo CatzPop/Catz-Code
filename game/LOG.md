@@ -132,3 +132,4 @@ S130 2026-12-04 cleanup: check clean, no warnings/dead code, all files <500 line
 S131 2026-12-04 review shots 800/1000/2200: only minor overlaps (step label on trail, +8 near caption); queued fix task 125, achievements 126-127. No code change.
 S132 2026-12-04 step label slides off the supply lane (scene.rs); 128 tests, check, 2200x1200 shot ok (Blog label clear). Hover/click not covered.
 S133 2026-12-04 50 wonders achievement + test; 129 tests, check, 1600x900 shot ok.
+S134 2026-12-04 20000 steps achievement + test; 130 tests, check, 1600x900 shot ok.
