@@ -427,4 +427,4 @@
 - [x] 422. Test: 200 chats all flipping Busy->Ready in one frame draws and toasts stay capped.
 - [x] 423. Test: a project whose board shrinks from 10 steps to 0 between frames draws without panic.
 - [x] 424. Test: window resized every frame across 10 sizes (300x200..2400x1400) keeps layout inside the rect.
-- [ ] 425. Shots at three sizes, review, note nits.
+- [x] 425. Shots at three sizes, review, note nits. (1600x900, 1000x600, 800x500 clean; no nits.)

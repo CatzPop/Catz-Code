@@ -453,3 +453,4 @@ S451 2026-12-04 421: test tokens_today_u64_max_jump_is_safe (tests_robust.rs); a
 S452 2026-12-04 422: test two_hundred_chats_ready_in_one_frame_draws (tests_robust.rs); 231 tests pass, 1600x900 shot clean; test-only change.
 S453 2026-12-04 423: test board_shrinking_to_zero_between_frames_draws (tests_robust.rs); 232 tests pass, 1600x900 shot clean; test-only change.
 S454 2026-12-04 424: test resize_every_frame_keeps_layout_inside (tests_robust.rs, 10 sizes incl. 300x200 and 2400x1400); 233 tests pass, 1600x900 shot clean; test-only change.
+S455 2026-12-04 425: shots at 1600x900, 1000x600, 800x500 reviewed, clean, no nits; 233 tests pass; no code change.
