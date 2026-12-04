@@ -441,3 +441,4 @@ S439 2026-12-04 410: test empty_world_small_clicks_no_panic (tests_tags.rs; 700x
 S440 2026-12-04 cleanup: audit clean (no warnings, no dead code, all files < 500 lines); added test world_boundary_types_default (tests_tags.rs); 223 tests pass, 1600x900 shot fine; no new features.
 S441 2026-12-04 411: test many_chats_roster_inside_screen_with_more_card (layout.rs; 60 chats at 1000x600/800x500/1600x900, more card inside roster, none when exactly full); 224 tests pass, 1600x900 shot fine; test-only change.
 S442 2026-12-04 412: comms panel shows a '+N more' footer when rows are cut (comms::split_more, tested); 225 tests pass, 1600x900 shot fine (+4 more visible).
+S443 2026-12-04 413: N/A, no hourly Matter history exists (rate.rs keeps a 5-minute window), tooltip already shows projected per-hour pace; docs-only change, no code touched.

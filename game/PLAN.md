@@ -412,5 +412,5 @@
 - [x] 410. Test: empty world (0 projects, 0 chats) draws at 700x500 and clicks do not panic.
 - [x] 411. Test: roster with 60 chats at 1000x600 keeps cards inside the screen and shows the "+N more" chip.
 - [x] 412. Comms panel: when more rows than fit, last line says "+N more" (check if it exists first).
-- [ ] 413. Hole tooltip: show Matter earned in the last hour next to the per-hour rate (check first).
+- [x] 413. Hole tooltip: show Matter earned in the last hour next to the per-hour rate (check first). (N/A: only a 5-minute rate window exists, no hourly history; the tooltip already shows the projected per-hour pace.)
 - [ ] 414. Shots at three sizes, review.
