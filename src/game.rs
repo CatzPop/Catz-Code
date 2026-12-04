@@ -7,6 +7,7 @@ use crate::backend::{Level, SessionView, Snapshot};
 use crate::empire::{self, Empire, Event, Payout};
 use crate::empire::leaders::{Act, Leader};
 use crate::empire::expand::{self as ex, WILDS};
+use crate::empire::fleet;
 use crate::board::{Board, Status};
 use crate::look::*;
 use crate::ui::{project_index, PROJECT_COLORS, BAD, BUSY, DIM, OK, TEXT, YOU};
@@ -371,6 +372,7 @@ impl GameView {
                 for (k, &shown_here) in on_map.iter().enumerate() {
                     let w = ex::wild(seed, k);
                     let own = e.outposts.contains(&k);
+                    let guard = e.leviathan(k);
                     ui.horizontal(|ui| {
                         ui.set_min_height(28.0);
                         ui.label(egui::RichText::new(w.name).font(semibold(12.0)).color(if own { WARM } else { TEXT }));
@@ -378,9 +380,46 @@ impl GameView {
                         if !shown_here { ui.label(mono("off map".into(), DIMV)).on_hover_text("No room for this star in the scene at this window size"); }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if own { ui.label(mono("OUTPOST".into(), WARM)); return; }
+                            if let Some(g) = &guard { ui.label(mono(format!("guarded · power {}", g.power), Color32::from_rgb(0xff, 0x7a, 0x6a))).on_hover_text(format!("{} guards this star: slay it with a fleet first (Fleet section below)", g.name)); return; }
                             let can = e.stock[empire::INFLUENCE] + 1e-9 >= cost;
                             let r = button(ui, &format!("Claim · {cost:.0}"), if can { Btn::Normal } else { Btn::Ghost }, true);
                             if r.on_hover_text(format!("Build an outpost for {cost:.0} Influence{}", if can { "" } else { " (not enough yet)" })).clicked() && can && e.claim(k, now) { changed = true; }
+                        });
+                    });
+                }
+                ui.add_space(14.0);
+                let red = Color32::from_rgb(0xff, 0x7a, 0x6a);
+                let home = e.ships_at(fleet::HOME);
+                ui.label(egui::RichText::new(format!("FLEET · {home} at home · {} Alloys each", fleet::SHIP_COST)).font(FontId::monospace(10.0)).color(DIMV));
+                ui.label(egui::RichText::new("Ships fight Leviathans that guard stars. A fight takes 8-15 min and finishes by itself, also while the app is closed.").size(10.5).color(DIM));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for n in [1u32, 5] {
+                        let can = e.stock[empire::ALLOYS] + 1e-9 >= fleet::SHIP_COST * n as f64;
+                        let r = button(ui, &format!("Build {n} · {:.0} Alloys", fleet::SHIP_COST * n as f64), if can { Btn::Normal } else { Btn::Ghost }, true);
+                        if r.on_hover_text(if can { "Ships park at the core" } else { "Not enough Alloys yet (Foundries and subagent runs make them)" }).clicked() && can && e.build_ships(n, now) { changed = true; }
+                    }
+                });
+                for k in 0..WILDS {
+                    let w = ex::wild(seed, k);
+                    if let Some(b) = e.battle_at(k) {
+                        let g = e.leviathan(k).map_or("", |g| g.name);
+                        ui.label(mono(format!("{} ships vs {g} at {} · {:.0} min left", b.ships, w.name, ((b.end - now) / 60_000.0).max(0.0)), red));
+                    }
+                    let parked = e.ships_at(k);
+                    if parked > 0 { ui.label(mono(format!("{parked} ship{} parked at {}", if parked == 1 { "" } else { "s" }, w.name), WARM)); }
+                }
+                for k in 0..WILDS {
+                    let (Some(g), None) = (e.leviathan(k), e.battle_at(k)) else { continue };
+                    let w = ex::wild(seed, k);
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(26.0);
+                        ui.label(mono(format!("{} · {} · power {}", g.name, w.name, g.power), red));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let can = home > 0;
+                            let r = button(ui, &format!("Attack with {home}"), if can { Btn::Normal } else { Btn::Ghost }, true);
+                            let tip = if home == 0 { "No ships at home".to_string() } else if home <= g.power { format!("Risky: it counts as {} ships, you have {home}", g.power) } else { format!("{home} ships against power {}", g.power) };
+                            if r.on_hover_text(tip).clicked() && can && e.attack(k, home, now) { changed = true; }
                         });
                     });
                 }
@@ -539,7 +578,19 @@ impl GameView {
         hole(&p, &lay, five, week, t);
         let owned: Vec<usize> = self.empire.as_ref().map_or(vec![], |e| e.outposts.clone());
         for (k, q) in wilds.iter().enumerate() {
-            if let Some(q) = q { let w = ex::wild(seed, k); wild_star(&p, *q, w.name, owned.contains(&k), RES_COLS[w.res]); }
+            if let Some(q) = q {
+                let w = ex::wild(seed, k);
+                wild_star(&p, *q, w.name, owned.contains(&k), RES_COLS[w.res]);
+                if let Some(e) = self.empire.as_ref() {
+                    if e.leviathan(k).is_some() { leviathan_mark(&p, *q, e.battle_at(k).is_some(), t); }
+                    let n = e.ships_at(k) + e.battle_at(k).map_or(0, |b| b.ships);
+                    if n > 0 { chevrons(&p, *q + Vec2::new(0.0, -17.0), n, if e.battle_at(k).is_some() { Color32::from_rgb(0xff, 0x7a, 0x6a) } else { WARM }, e.battle_at(k).is_some(), t); }
+                }
+            }
+        }
+        if let Some(e) = self.empire.as_ref() {
+            let n = e.ships_at(fleet::HOME);
+            if n > 0 { chevrons(&p, lay.hole + Vec2::new(0.0, -lay.rh * 1.9 - 20.0), n, WARM, false, t); }
         }
         self.wild_at = wilds.clone();
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
@@ -608,7 +659,7 @@ impl GameView {
             if button(ui, &if open > 0 { format!("Events • {open}") } else { "Events".to_string() }, Btn::Normal, false).on_hover_text("Anomalies and choices; unanswered ones pick by themselves after 24 h (opens on the right)").clicked() { act = Some(GameAction::Events); }
         });
         // A dot when an outpost is affordable and a star is still free.
-        let claimable = self.empire.as_ref().is_some_and(|e| e.outposts.len() < WILDS && e.stock[empire::INFLUENCE] >= ex::outpost_cost(e.outposts.len()));
+        let claimable = self.empire.as_ref().is_some_and(|e| (0..WILDS).any(|k| e.claim_ok(k)) && e.stock[empire::INFLUENCE] >= ex::outpost_cost(e.outposts.len()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(lay.buttons[4]), |ui| {
             if button(ui, if claimable { "Planets •" } else { "Planets" }, Btn::Normal, false).on_hover_text("Outposts on unclaimed stars, buildings on your planets (opens on the right)").clicked() { act = Some(GameAction::Planets); }
         });
@@ -643,10 +694,20 @@ impl GameView {
                 Hit::Wild(k) => {
                     let w = ex::wild(seed, *k);
                     let (own, cost) = self.empire.as_ref().map_or((false, ex::outpost_cost(0)), |e| (e.outposts.contains(k), ex::outpost_cost(e.outposts.len())));
-                    vec![(w.name.to_string(), bold(12.5), Color32::WHITE),
+                    let emp = self.empire.as_ref();
+                    let guard = emp.and_then(|e| e.leviathan(*k));
+                    let fl = emp.map_or(0, |e| e.ships_at(*k));
+                    let mut v = vec![(w.name.to_string(), bold(12.5), Color32::WHITE)];
+                    if let Some(g) = &guard {
+                        let fight = emp.and_then(|e| e.battle_at(*k)).map_or(String::new(), |b| format!(" · {} ships fighting, {:.0} min left", b.ships, ((b.end - now_ms()) / 60_000.0).max(0.0)));
+                        v.push((format!("{} guards it · power {}{fight}", g.name, g.power), FontId::monospace(10.5), Color32::from_rgb(0xff, 0x7a, 0x6a)));
+                    }
+                    if fl > 0 { v.push((format!("{fl} ship{} parked here", if fl == 1 { "" } else { "s" }), FontId::monospace(10.5), WARM)); }
+                    v.extend([
                         (if own { "your outpost".to_string() } else { format!("unclaimed · outpost {cost:.0} Influence") }, FontId::monospace(10.5), if own { WARM } else { SUB }),
                         (format!("{}+{} {}/h", if own { "" } else { "would yield " }, w.per_h, empire::NAMES[w.res]), FontId::monospace(10.5), RES_COLS[w.res]),
-                        ("click: open Planets".into(), FontId::proportional(10.0), DIMV)]
+                        ("click: open Planets".into(), FontId::proportional(10.0), DIMV)]);
+                    v
                 }
                 Hit::Res(i) => {
                     let (have, rate) = self.empire.as_ref().map_or((0.0, 0.0), |e| (e.stock[*i], e.per_hour(now_ms())[*i]));
@@ -1117,6 +1178,28 @@ fn wild_star(p: &Painter, q: Pos2, name: &str, owned: bool, res_col: Color32) {
     }
     text(p, q + Vec2::new(1.0, 11.0), Align2::CENTER_TOP, name, FontId::monospace(9.5), Color32::from_black_alpha(190));
     text(p, q + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, name, FontId::monospace(9.5), if owned { alpha(WARM, 0.95) } else { white(0.42) });
+}
+
+/// A Leviathan guarding a star: a red diamond with a slow pulse (fast while a fight is on).
+fn leviathan_mark(p: &Painter, q: Pos2, fighting: bool, t: f32) {
+    let red = Color32::from_rgb(0xff, 0x5a, 0x4a);
+    let pulse = 0.5 + 0.5 * (t * if fighting { 6.0 } else { 1.6 }).sin();
+    radial_glow(p, q, Vec2::splat(22.0 + 4.0 * pulse), red, 0.18 + 0.12 * pulse);
+    let c = q + Vec2::new(0.0, 0.0);
+    p.add(Shape::closed_line(vec![c + Vec2::new(0.0, -10.0), c + Vec2::new(8.0, 0.0), c + Vec2::new(0.0, 10.0), c + Vec2::new(-8.0, 0.0)], Stroke::new(1.4, alpha(red, 0.9))));
+}
+
+/// Parked ships: up to five small chevrons side by side, "+N" past that; they flicker while fighting.
+fn chevrons(p: &Painter, c: Pos2, n: u32, col: Color32, fighting: bool, t: f32) {
+    let shown = n.min(5) as usize;
+    let col = if fighting { alpha(col, 0.6 + 0.4 * (t * 9.0).sin().abs()) } else { col };
+    let w = 9.0;
+    let x0 = c.x - w * (shown as f32 - 1.0) / 2.0;
+    for i in 0..shown {
+        let m = Pos2::new(x0 + w * i as f32, c.y);
+        p.add(Shape::line(vec![m + Vec2::new(-3.5, 2.5), m + Vec2::new(0.0, -2.5), m + Vec2::new(3.5, 2.5)], Stroke::new(1.6, col)));
+    }
+    if n > 5 { text(p, Pos2::new(x0 + w * shown as f32 + 2.0, c.y), Align2::LEFT_CENTER, &format!("+{}", n - 5), FontId::monospace(9.0), col); }
 }
 
 /// Small painted "radio" mark (emoji draw flat grey here).

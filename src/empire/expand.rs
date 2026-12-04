@@ -62,9 +62,13 @@ impl Empire {
     /// The seed of this empire's map (set once, from the clock).
     pub fn seed_at(&mut self, now: f64) -> u64 { if self.seed == 0 { self.seed = (now as u64).max(1); } self.seed }
 
-    /// Buys an outpost on unclaimed star `k` for Influence. False when it is taken, out of range or too dear.
+    /// Can star `k` take an outpost: it exists, isn't taken and no live Leviathan guards it.
+    pub fn claim_ok(&self, k: usize) -> bool { k < WILDS && !self.outposts.contains(&k) && self.leviathan(k).is_none() }
+
+    /// Buys an outpost on unclaimed star `k` for Influence. False when it is taken, guarded, out of range or too dear.
     pub fn claim(&mut self, k: usize, now: f64) -> bool {
-        if k >= WILDS || self.outposts.contains(&k) { return false; }
+        self.seed_at(now);
+        if !self.claim_ok(k) { return false; }
         let cost = outpost_cost(self.outposts.len());
         if self.stock[INFLUENCE] + 1e-9 < cost { return false; }
         self.stock[INFLUENCE] = (self.stock[INFLUENCE] - cost).max(0.0);
@@ -136,16 +140,18 @@ mod tests {
     #[test]
     fn outposts_cost_influence_and_pay() {
         let mut e = started();
-        assert!(!e.claim(0, T0), "no Influence yet");
+        assert!(!e.claim(WILDS - 1, T0), "no Influence yet");
         e.stock[INFLUENCE] = 100.0;
-        assert!(e.claim(3, T0));
-        assert!(!e.claim(3, T0), "taken");
+        let free: Vec<usize> = (0..WILDS).filter(|&k| super::fleet::guard(42, k).is_none()).collect();
+        let (s3, s0) = (free[0], free[1]);
+        assert!(e.claim(s3, T0));
+        assert!(!e.claim(s3, T0), "taken");
         assert!(!e.claim(WILDS, T0), "no such star");
         assert_eq!(e.stock[INFLUENCE], 75.0);
-        assert!(e.claim(0, T0));
+        assert!(e.claim(s0, T0));
         assert_eq!(e.stock[INFLUENCE], 75.0 - outpost_cost(1));
         assert!(e.log.iter().any(|l| l.line().starts_with("-25 Influence · outpost on ")));
-        let (a, b) = (wild(42, 3), wild(42, 0));
+        let (a, b) = (wild(42, s3), wild(42, s0));
         let mut want = BASE_RATE;
         want[a.res] += a.per_h; want[b.res] += b.per_h;
         assert_eq!(e.rate(), want);

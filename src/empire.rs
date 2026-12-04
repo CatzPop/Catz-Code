@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub mod events;
 pub mod expand;
+pub mod fleet;
 pub mod leaders;
 
 pub const ENERGY: usize = 0;
@@ -141,10 +142,14 @@ pub struct Empire {
     pub builds: Vec<(String, usize, usize)>,
     /// Leaders: one per chat seen (trait from its tool mix, level from finishes).
     pub leaders: Vec<leaders::Leader>,
+    /// Fleets: ships parked at home / won stars, attacks under way, stars whose Leviathan is dead.
+    pub fleets: Vec<fleet::Fleet>,
+    pub battles: Vec<fleet::Battle>,
+    pub slain: Vec<usize>,
 }
 
 impl Default for Empire {
-    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![] } }
+    fn default() -> Self { Empire { version: 1, stock: [0.0; 6], last_tick: 0.0, recent: vec![], log: vec![], last_day: 0, streak: 0, fields: Default::default(), done: vec![], rng: 0, open: vec![], queued: vec![], seen: vec![], flags: vec![], stages: 0, last_survey: 0.0, seed: 0, outposts: vec![], builds: vec![], leaders: vec![], fleets: vec![], battles: vec![], slain: vec![] } }
 }
 
 impl Empire {
@@ -156,13 +161,14 @@ impl Empire {
         self.pay_passive(dt);
         self.last_tick = now;
         self.recent.retain(|&(ts, _, _)| now - ts < HOUR);
+        let fought = self.battle_step(now);
         if gap >= AWAY_MS {
             let h = dt / HOUR;
             let what = if gap > OFFLINE_CAP { format!("{h:.0} h away (capped)") } else if h >= 1.0 { format!("{h:.1} h away") } else { format!("{:.0} min away", dt / 60_000.0) };
             self.note(now, ENERGY, self.rate()[ENERGY] * h, what);
             return true;
         }
-        false
+        fought
     }
 
     /// Applies one work event at `now` (`day` = local day number, `storm` = 5h usage over 90%). Returns what it paid.
@@ -345,6 +351,10 @@ impl Empire {
         e.open_event("anomaly", now - 30.0 * 60_000.0);
         e.seed = 0x5eed_0001;
         e.outposts = vec![1];
+        e.slain = vec![1];
+        e.fleets = vec![fleet::Fleet { at: fleet::HOME, ships: 7 }];
+        e.fleets.push(fleet::Fleet { at: 1, ships: 3 });
+        if let Some(k) = (0..expand::WILDS).find(|&k| k != 1 && e.leviathan(k).is_some()) { e.battles.push(fleet::Battle { k, ships: 6, start: now - 4.0 * 60_000.0, end: now + 7.0 * 60_000.0 }); }
         // (session id, chat name, model, edits, shells, subagents, finishes): ids match `--demo empire` sessions.
         for (sid, name, model, ed, sh, su, fi) in [("demo-1", "Owner-only view toggle", "Opus", 14, 3, 0, 7), ("demo-2", "Shop UI polish", "Sonnet", 2, 9, 1, 4), ("demo-6", "Refactor the bot commands", "Sonnet", 6, 1, 0, 2),
             ("demo-3", "Weekly VOD highlights", "Haiku", 1, 0, 8, 10), ("demo-8", "Drone upgrade tree design", "Opus", 3, 2, 1, 1), ("demo-0", "Fix the drone pathing bug", "Opus", 8, 6, 2, 3)] {
