@@ -55,4 +55,4 @@
 - [x] 54. Hover on the HUD Matter counter shows the rate and the next milestone.
 - [x] 55. Idle hint: when no chats exist, a faint "start a chat to feed the hole" note near the hole.
 - [x] 56. Wonder bonus preview in a system's upgrade panel (what finishing the board gives).
-- [ ] 57. Shots at 800x500/1000x600/2200x1200 and fix overlaps.
+- [x] 57. Shots at 800x500/1000x600/2200x1200 and fix overlaps.

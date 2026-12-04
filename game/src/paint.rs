@@ -238,8 +238,13 @@ pub(crate) fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f3
     disk(false);
     p.add(Shape::mesh(front));
     let pct = |v: Option<f32>| v.map_or("—".to_string(), |v| format!("{}%", (v * 100.0).round() as i32));
-    text(p, c + Vec2::new(-rh * 4.9, 0.0), Align2::RIGHT_CENTER, &format!("5H {}", pct(five)), FontId::monospace(11.0), if u >= 0.8 { BAD } else { WARM });
-    text(p, c + Vec2::new(rh * 4.9, 0.0), Align2::LEFT_CENTER, &format!("WEEK {}", pct(week)), FontId::monospace(11.0), ASK);
+    let (t5, tw) = (format!("5H {}", pct(five)), format!("WEEK {}", pct(week)));
+    let back = Color32::from_rgba_unmultiplied(6, 6, 14, 190);
+    let (w5, ww) = (t5.chars().count() as f32 * 6.8 + 8.0, tw.chars().count() as f32 * 6.8 + 8.0);
+    p.rect_filled(Rect::from_center_size(c + Vec2::new(-rh * 4.9 - w5 / 2.0 + 3.0, 0.0), Vec2::new(w5, 16.0)), 4.0, back);
+    p.rect_filled(Rect::from_center_size(c + Vec2::new(rh * 4.9 + ww / 2.0 - 3.0, 0.0), Vec2::new(ww, 16.0)), 4.0, back);
+    text(p, c + Vec2::new(-rh * 4.9, 0.0), Align2::RIGHT_CENTER, &t5, FontId::monospace(11.0), if u >= 0.8 { BAD } else { WARM });
+    text(p, c + Vec2::new(rh * 4.9, 0.0), Align2::LEFT_CENTER, &tw, FontId::monospace(11.0), ASK);
 }
 
 /// Cheap hash of (k, salt) -> 0..1.

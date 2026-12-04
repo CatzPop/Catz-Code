@@ -56,3 +56,4 @@ S55 2026-12-04 best Matter rate: Save.best_rate (saved), 'Best Matter rate' row 
 S56 2026-12-04 Matter hover: hovering the HUD subtitle shows rate + next milestone with ETA (milestones::next/hover, tested); 80 tests + check green, shot ok. Not verified: hover live.
 S57 2026-12-04 idle hint: 'Start a chat to feed the hole' shows when systems exist but no chats; 80 tests + check green, shot (5 projects, 0 chats) ok.
 S58 2026-12-04 wonder preview: panel footer shows 'Open Dev board · Wonder +10% +10 M' (or 'Wonder earned'), wonders::board_label tested; 81 tests + check green, panel shot ok. Not verified: click on footer live.
+S59 2026-12-04 shots at 3 sizes: added dark backdrop behind 5H/WEEK labels (WEEK clean); at 800x500 the Catz Code lane still draws over the 5H label (drawn after the hole); 81 tests + check green.
