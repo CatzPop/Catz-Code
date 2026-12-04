@@ -95,3 +95,4 @@ S94 2026-12-04 Rich achievement: saved rich flag set in events.rs when unspent M
 S95 2026-12-04 Comms needs-you rows pulse: soft sine-alpha highlight behind ASK rows in paint.rs comms(); 103 tests + check green, 1600x900 shot ok (pulse phase is time based, only one frame seen).
 S96 2026-12-04 Stats card short form: lifetime/spent/tokens fed use fmt_tokens (K/M/B); 103 tests + check green, 1600x900 shot ok (stats card not re-shot, HUD subtitle lifetime still raw).
 S97 2026-12-04 Shots at 800x500/2200x1200 + fix: planet name labels pushed 7px further from the planet so they no longer sit on the ship (scene.rs); 103 tests + check green, 1600x900 shot ok; 'Step 4' label still touches the Blog lane at 1600x900 (minor).
+S98 2026-12-04 100M Matter achievement: list entry 18 + test, PLAN had no open task so added 95-99; 104 tests + check green, 1600x900 shot ran (stats card not re-shot).

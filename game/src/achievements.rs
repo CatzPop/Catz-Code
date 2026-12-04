@@ -22,6 +22,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("100 steps done", s.steps_done >= 100),
         ("Five-system empire", s.five_systems),
         ("Rich (10k unspent)", s.rich),
+        ("100M Matter", s.lifetime >= 100_000_000),
     ]
 }
 
@@ -205,6 +206,12 @@ mod tests {
     fn rich_flag_lists() {
         assert!(!list(&save::Save::default())[17].1);
         assert!(list(&save::Save { rich: true, ..Default::default() })[17].1);
+    }
+
+    #[test]
+    fn hundred_million_matter() {
+        assert!(!list(&save::Save { lifetime: 99_999_999, ..Default::default() })[18].1);
+        assert!(list(&save::Save { lifetime: 100_000_000, ..Default::default() })[18].1);
     }
 
     #[test]
