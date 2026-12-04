@@ -483,3 +483,4 @@ S481 2026-12-04 449: shots at 1600x900, 1000x700, 700x500 reviewed, all clean ex
 S482 2026-12-04 450: 5H/WEEK labels now dodge the system planets too (64 px box per system added to the avoid list in lib.rs); 252 tests pass, 700x500 and 1600x900 shots clean; lib.rs still 500 lines, split draw() next cleanup.
 S483 2026-12-04 451: moved hover tooltips and their clicks from draw() into src/hover.rs (lib.rs 439 lines); 252 tests pass, 1600x900 shot unchanged; added tasks 452-456.
 S484 2026-12-04 452: moved title/MATTER/combo/burn pill/subtitle from draw() into src/hud_title.rs (lib.rs 399 lines); 252 tests pass, 1600x900 shot unchanged; hover/clicks not checked.
+S485 2026-12-04 453: added src/tests_hover.rs, a pointer sweep over the scene (5 world sizes incl. empty and 40 chats) that exercises hover_tips with no panic; 253 tests pass, 1600x900 shot clean; clicks not checked.

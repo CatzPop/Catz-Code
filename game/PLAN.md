@@ -465,7 +465,7 @@
 
 ## Round 48 (S483)
 - [x] 452. Split the HUD block of `draw()` (title, matter, burn pill, subtitle) into src/hud.rs as a method.
-- [ ] 453. Test: `hover_tips` never panics with hit index at the last chat/system and empty comms rows.
+- [x] 453. Test: `hover_tips` never panics with hit index at the last chat/system and empty comms rows.
 - [ ] 454. Move the click-target picking (`hit`) out of `draw()` into a pure, tested function in layout.rs or hover.rs.
 - [ ] 455. Shots at 1600x900, 1000x700, 700x500 with --chats 30 and --projects 10, note nits.
 - [ ] 456. Hole tooltip: build its string in hole_tip.rs (one function) instead of a 1-line chain in `draw()`.

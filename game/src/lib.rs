@@ -397,3 +397,5 @@ mod tests_tags;
 mod tests_robust;
 #[cfg(test)]
 mod tests_tokens;
+#[cfg(test)]
+mod tests_hover;
