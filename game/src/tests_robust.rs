@@ -313,3 +313,31 @@ fn selected_id_unknown_and_each_chat_draws() {
         out.textures_delta.clear();
     }
 }
+
+/// Clicking the centre of every layout system and the hole, at several sizes, never panics (pointer events only).
+#[test]
+fn clicking_every_system_and_hole_centre_never_panics() {
+    use egui::{Event, PointerButton};
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(5, 14);
+    snap.ready = true;
+    let mut gv = GameView::new().without_save();
+    let mut t = 0.0;
+    for (w, h) in [(1600.0, 900.0), (1000.0, 600.0), (800.0, 500.0)] {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+        let l = layout(snap.projects.len(), snap.chats.len(), rect);
+        let mut targets = l.systems.clone();
+        targets.push(l.hole);
+        for pos in targets {
+            for pressed in [true, false] {
+                let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
+                raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+                raw.events = vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }];
+                let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, rect, None); });
+                out.textures_delta.clear();
+                t += 0.03;
+            }
+        }
+    }
+}

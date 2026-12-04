@@ -433,5 +433,5 @@
 - [x] 426. Test: five_hour_pct / week_pct set to NaN, negative, infinity and 1e9 draw without panic.
 - [x] 427. Test: project and chat names that are empty, very long (5000 chars) or contain newlines/emoji draw.
 - [x] 428. Test: selected id that matches no chat draws; selecting every chat in turn draws.
-- [ ] 429. Test: clicking the centre of every layout system and the hole never panics (no input beyond pointer events).
+- [x] 429. Test: clicking the centre of every layout system and the hole never panics (no input beyond pointer events).
 - [ ] 430. Shots at three sizes, review, note nits.

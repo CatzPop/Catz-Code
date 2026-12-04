@@ -457,3 +457,4 @@ S455 2026-12-04 425: shots at 1600x900, 1000x600, 800x500 reviewed, clean, no ni
 S456 2026-12-04 426: test weird_usage_percentages_draw (NaN/neg/inf/1e9; tests_robust.rs); added round 44 (426-430) to PLAN.md; 234 tests pass, 1600x900 shot clean; test-only change.
 S457 2026-12-04 427: test odd_names_draw (empty/5000-char/newline/emoji names; tests_robust.rs); 235 tests pass, 1600x900 shot clean; test-only change.
 S458 2026-12-04 428: test selected_id_unknown_and_each_chat_draws (tests_robust.rs); 236 tests pass, 1600x900 shot clean; test-only change.
+S459 2026-12-04 429: test clicking_every_system_and_hole_centre_never_panics (tests_robust.rs, 3 sizes); 237 tests pass, 1600x900 shot clean; test-only change.
