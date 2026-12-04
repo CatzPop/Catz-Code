@@ -59,7 +59,8 @@ impl Burn {
             format!("Burning bright: x{}.{:02} Matter at 5h usage {pct}. Click to turn off. Only the game's Matter; your real usage is not changed.", m / 100, m % 100)
         } else {
             let m = BURN_MIN_PCT.max(0) + 100;
-            format!("Burn bright is off (5h usage {pct}). On, it pays from x{}.{:02} up to x{}.{:02} as you near the limit. Click to turn on.", m / 100, m % 100, (100 + BURN_MAX_PCT) / 100, (100 + BURN_MAX_PCT) % 100)
+            let now = Burn { on: true, frac: 0 }.percent(usage);
+            format!("Burn bright is off (5h usage {pct}). On, it would pay x{}.{:02} right now, from x{}.{:02} up to x{}.{:02} as you near the limit. Click to turn on.", now / 100, now % 100, m / 100, m % 100, (100 + BURN_MAX_PCT) / 100, (100 + BURN_MAX_PCT) % 100)
         }
     }
 
@@ -97,6 +98,7 @@ mod tests {
     fn tip_shows_multiplier_and_usage() {
         let mut b = Burn::default();
         assert!(b.tip(Some(0.5)).contains("50%") && b.tip(Some(0.5)).contains("off"));
+        assert!(b.tip(Some(0.5)).contains("would pay x1.50 right now") && b.tip(Some(1.0)).contains("would pay x1.80 right now"));
         b.toggle();
         assert!(b.tip(Some(1.0)).contains("x1.80") && b.tip(Some(1.0)).contains("100%"));
         assert!(b.tip(None).contains("unknown") && b.tip(Some(f32::NAN)).contains("x1.20"));
