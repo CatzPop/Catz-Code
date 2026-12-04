@@ -516,7 +516,7 @@
 
 ## Round 54 (S527)
 - [x] 491. Shot at 1600x900 reviewed: clean. ("lifetime 8.Matter" dot is only the font's space glyph, not a bug.)
-- [ ] 492. Shot at 800x600 with --projects 4 --chats 10, note nits.
+- [x] 492. Shot at 800x600 with --projects 4 --chats 10, note nits. (nit: system label "Space shooter" covers the STATS button at 800x600; fix in 494)
 - [ ] 493. Shot at 1440x900 with --projects 7 --chats 30 (many need-you), note nits.
 - [ ] 494. Fix the worst nit found by 492-493.
 - [ ] 495. Audit src for files over 450 lines (stats.rs 455) and split the largest cleanly if it is over 480.
