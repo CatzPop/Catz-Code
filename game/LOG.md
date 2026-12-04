@@ -44,3 +44,4 @@ S43 2026-12-04 roster gold dot: GameView.finished (sid -> finish time, set in ev
 S44 2026-12-04 shots pass: 800x500, 1000x600, 2200x1200 reviewed, no real overlaps (a constellation label grazes the goal bar at 800x500, left); no code change.
 S45 2026-12-04 achievement toast: Achievement pill in HUD (achievements::fresh + ach_toast, shares slot with milestone toast, waits for it) + test; added tasks 44-49; 69 tests + check green, shot ok. Not verified: toast live.
 S46 2026-12-04 more achievements: First chat finished, 100 chats finished, 1M Matter, 30 days played (appended so indexes stay) + test; 70 tests + check green, shot ok (stats card closed in shot). Not verified: 16-row card live.
+S47 2026-12-04 ship trails: 5 fading dots behind busy/needs-you chat ships (paint::trail, tested); 71 tests + check green, shot ok (trails barely visible at this size). Not verified: motion live.

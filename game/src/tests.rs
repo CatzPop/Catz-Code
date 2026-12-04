@@ -139,3 +139,12 @@ fn wonder_fires_pulse() {
     assert!(gv.save.wonders.contains("D:/p0"));
     assert!(gv.fx.iter().any(|x| matches!(x.kind, FxKind::Pulse { .. })), "pulse fired");
 }
+
+/// Ship trail dots sit behind the heading and fade outward.
+#[test]
+fn ship_trail_is_behind() {
+    let tr = paint::trail(10.0, 0.0);
+    assert_eq!(tr.len(), 5);
+    assert!(tr.iter().all(|&(x, y, _)| x < 0.0 && y.abs() < 1e-4));
+    assert!(tr.windows(2).all(|w| w[1].0 < w[0].0 && w[1].2 > w[0].2));
+}

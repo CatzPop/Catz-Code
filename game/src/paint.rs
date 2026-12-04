@@ -85,6 +85,12 @@ pub(crate) fn disc(p: &Painter, c: Pos2, r: f32, col: impl Fn(f32) -> Color32) {
     p.add(Shape::mesh(m));
 }
 
+/// Offsets (dx, dy, fade 0..1) of the trail dots behind a ship of size `k` heading `heading`.
+pub(crate) fn trail(k: f32, heading: f32) -> Vec<(f32, f32, f32)> {
+    let (sn, cs) = heading.sin_cos();
+    (1..=5).map(|i| { let a = i as f32 / 5.0; let d = -k * (1.0 + 2.2 * a); (d * cs, d * sn, a) }).collect()
+}
+
 /// A chat: a little cursor ship pointing along its orbit; glows blue while working, pink ring while it needs you, faded when finished.
 pub(crate) fn planet(p: &Painter, c: Pos2, s: &ChatInfo, sc: f32, t: f32, appear: f32, heading: f32) {
     let pr = 6.5 * sc.max(0.7) * (0.4 + 0.6 * appear);
@@ -114,6 +120,10 @@ pub(crate) fn planet(p: &Painter, c: Pos2, s: &ChatInfo, sc: f32, t: f32, appear
     }
     let (hi, lo) = (body.lerp_to_gamma(Color32::WHITE, 0.6), body.lerp_to_gamma(Color32::BLACK, 0.6));
     let (sn, cs) = heading.sin_cos();
+    if s.live && matches!(s.level, Level::Busy | Level::You) {
+        // Faint fading trail of dots behind the ship, along its heading.
+        for (x, y, a) in trail(pr * 1.7, heading) { p.circle_filled(Pos2::new(c.x + x, c.y + y), pr * 0.28 * (1.0 - a * 0.6), alpha(body, 0.35 * (1.0 - a) * appear)); }
+    }
     let k = pr * 1.7;
     let pt = |x: f32, y: f32| Pos2::new(c.x + (x * cs - y * sn) * k, c.y + (x * sn + y * cs) * k);
     let mut m = Mesh::default();
