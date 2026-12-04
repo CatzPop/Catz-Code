@@ -103,4 +103,4 @@
 - [x] 102. Achievement "100 days played".
 - [x] 103. Achievement "Big spender II (100k spent)".
 - [x] 104. Achievement "50 steps in a day".
-- [ ] 105. Shots at 800x500/1000x600/2200x1200, fix overlaps.
+- [x] 105. Shots at 800x500/1000x600/2200x1200, fix overlaps.
