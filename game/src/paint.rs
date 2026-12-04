@@ -237,7 +237,13 @@ pub(crate) fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f3
     p.circle_stroke(c, rh * 1.02, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 230, 190, 190)));
     disk(false);
     p.add(Shape::mesh(front));
-    let pct = |v: Option<f32>| v.map_or("—".to_string(), |v| format!("{}%", (v * 100.0).round() as i32));
+}
+
+/// The 5H / WEEK readouts beside the hole; drawn after the systems so lanes and ships never cover them.
+pub(crate) fn hole_labels(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>) {
+    let (c, rh) = (lay.hole, lay.rh);
+    let u = five.unwrap_or(0.0);
+    let pct =|v: Option<f32>| v.map_or("—".to_string(), |v| format!("{}%", (v * 100.0).round() as i32));
     let (t5, tw) = (format!("5H {}", pct(five)), format!("WEEK {}", pct(week)));
     let back = Color32::from_rgba_unmultiplied(6, 6, 14, 190);
     let (w5, ww) = (t5.chars().count() as f32 * 6.8 + 8.0, tw.chars().count() as f32 * 6.8 + 8.0);

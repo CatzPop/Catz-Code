@@ -310,6 +310,7 @@ impl GameView {
         mass::draw(&p, lay.hole, lay.rh, self.save.lifetime, t);
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);
+        paint::hole_labels(&p, &lay, five, week);
         // The chat open in the side panel: a steady ring around its planet.
         if let Some(&c) = selected.and_then(|id| self.planet_at.get(id)) {
             let r = 6.5 * lay.sc.max(0.7) + 6.0 + 1.5 * (t * 2.0).sin();
