@@ -512,4 +512,4 @@
 - [x] 487. Wonder gallery: show the date a Wonder was lit (save field, default 0 hides it), with a save round-trip test.
 - [x] 488. Panel: show per-system lifetime Matter earned (save field per path), test with old save without the field.
 - [x] 489. Shots at 1280x720 and 1920x1080 busy world, note nits. Nit: at 1280x720 the "0/20 steps this week" goal text is overlapped by the Catz Code system's constellation spark; 1920x1080 is clean.
-- [ ] 490. Fix the worst nit found by 489 (keep constellations/stars out of the top-left goal bars rect).
+- [x] 490. Fix the worst nit found by 489 (keep constellations/stars out of the top-left goal bars rect). (Goal keep-out rect in layout.rs widened to 250x40.)

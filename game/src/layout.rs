@@ -78,7 +78,7 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
     };
     // The daily-goal bar sits under the buttons (see draw): no constellation (70*sc wide, 118*sc tall, above its star) may cover it.
     let btn_area = buttons.iter().fold(Rect::NOTHING, |a, r| a.union(*r));
-    let goal = Rect::from_min_size(tl + Vec2::new(0.0, 104.0), Vec2::new(200.0, 29.0));
+    let goal = Rect::from_min_size(tl + Vec2::new(-4.0, 98.0), Vec2::new(250.0, 40.0));
     // Nor may a star with its name (70*sc to each side, 76*sc below) sit on the buttons.
     let clear = |ps: &[Pos2]| ps.iter().all(|p| !comms.expand2(Vec2::new(110.0 * sc, 70.0 * sc)).contains(*p)
         && { let ny = p.y + (34.0 + 4.0 * 20.0) * sc * 0.42 + 22.0 * sc.max(0.8); !Rect::from_min_max(Pos2::new(p.x - 75.0, ny), Pos2::new(p.x + 75.0, ny + 29.0)).intersects(comms) }
