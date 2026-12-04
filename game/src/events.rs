@@ -56,6 +56,7 @@ impl GameView {
                 if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
                     wonder_reward += wonders::REWARD;
                     self.notes.push((look::now_ms(), format!("Wonder lit: {}", wonders::short_name(path, 22))));
+                    self.wonder_toast = Some((wonders::short_name(path, 22), t));
                     if self.notes.len() > 3 { self.notes.remove(0); }
                     self.fx.push(Fx { t0: t, kind: FxKind::Pulse { path: path.clone() } });
                 }
