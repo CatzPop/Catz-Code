@@ -332,7 +332,7 @@ impl GameView {
         for (r, i) in &cards {
             let ch = &chats[*i];
             let proj = ch.sys.map(|k| systems[k].name.as_str());
-            ui.interact(*r, ui.scope_id().with(("game_card_hover", *i)), egui::Sense::hover()).on_hover_text(comms_tip::card_tip(&ch.s.name, proj, ch.s.level, ch.s.live));
+            ui.interact(*r, ui.scope_id().with(("game_card_hover", *i)), egui::Sense::hover()).on_hover_text(comms_tip::card_tip(&ch.s.name, proj, ch.s.level, ch.s.live, if ch.s.started_at > 0.0 { look::now_ms() - ch.s.started_at } else { 0.0 }));
         }
         if snap.ready && chats.is_empty() {
             let msg = if systems.is_empty() { "No projects or chats yet" } else { "Start a chat to feed the hole" };

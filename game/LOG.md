@@ -299,3 +299,4 @@ S297 2026-12-04 276 Stats card 'Matter invested' row (upgrades::invested_total, 
 S298 2026-12-04 277 Hole tooltip 'Wonders lit: N of M systems' (hole_tip::wonders_line, test); check, 155 tests, 1600x900 shot ok. Tooltip not seen in a shot.
 S299 2026-12-04 278 First-upgrade toast per system (upgrades::is_first_buy, toasts::draw_first_toast, 2 tests); check, 157 tests, 1600x900 shot ok. Toast not seen in a shot (needs a click).
 S300 2026-12-04 cleanup: no dead code or warnings, all files under 500 lines; added look.rs tests (fmt_tokens, ago, alpha); check, 160 tests, 1600x900 shot ok. Plan unchanged (279-281 still open).
+S301 2026-12-04 279 Roster card tooltip adds 'running <time>' from started_at (comms_tip::running, tests); check, 161 tests, 1600x900 shot ok. Tooltip not seen in a shot (needs hover).

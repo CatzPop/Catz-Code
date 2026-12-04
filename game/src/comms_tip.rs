@@ -42,8 +42,18 @@ pub(crate) fn waited(ms: f64) -> String {
     else { format!("waiting {}d {}h", s / 86400, (s % 86400) / 3600) }
 }
 
-/// Roster card tooltip: "name\nproject: <project>\nstatus: <level in words>".
-pub(crate) fn card_tip(name: &str, project: Option<&str>, level: crate::world::Level, live: bool) -> String {
+/// "running 4m" / "running 2h 05m" for a chat started `ms` ms ago; empty when the start is unknown (`ms` not positive).
+pub(crate) fn running(ms: f64) -> String {
+    if ms <= 0.0 { return String::new(); }
+    let s = (ms / 1000.0) as u64;
+    if s < 60 { format!("running {s}s") }
+    else if s < 3600 { format!("running {}m", s / 60) }
+    else if s < 86400 { format!("running {}h {:02}m", s / 3600, (s % 3600) / 60) }
+    else { format!("running {}d {}h", s / 86400, (s % 86400) / 3600) }
+}
+
+/// Roster card tooltip: "name\nproject: <project>\nstatus: <level in words>[\nrunning <time>]". `age_ms` = ms since the chat started.
+pub(crate) fn card_tip(name: &str, project: Option<&str>, level: crate::world::Level, live: bool, age_ms: f64) -> String {
     use crate::world::Level;
     let word = match level {
         Level::You => "needs you",
@@ -53,7 +63,10 @@ pub(crate) fn card_tip(name: &str, project: Option<&str>, level: crate::world::L
         Level::Failed => "failed",
         Level::Done => "dormant",
     };
-    format!("{name}\nproject: {}\nstatus: {word}", project.filter(|p| !p.is_empty()).unwrap_or("none"))
+    let mut s = format!("{name}\nproject: {}\nstatus: {word}", project.filter(|p| !p.is_empty()).unwrap_or("none"));
+    let r = running(age_ms);
+    if !r.is_empty() { s.push('\n'); s.push_str(&r); }
+    s
 }
 
 #[cfg(test)]
@@ -63,10 +76,20 @@ mod tests {
     #[test]
     fn card_tip_words_each_level() {
         use crate::world::Level;
-        assert_eq!(card_tip("fix", Some("app"), Level::You, true), "fix\nproject: app\nstatus: needs you");
-        assert!(card_tip("fix", None, Level::Busy, true).ends_with("working"));
-        assert!(card_tip("fix", Some(""), Level::Busy, false).contains("project: none"));
-        assert!(card_tip("fix", None, Level::Failed, false).ends_with("failed"));
+        assert_eq!(card_tip("fix", Some("app"), Level::You, true, 0.0), "fix\nproject: app\nstatus: needs you");
+        assert!(card_tip("fix", None, Level::Busy, true, 0.0).ends_with("working"));
+        assert!(card_tip("fix", Some(""), Level::Busy, false, 0.0).contains("project: none"));
+        assert!(card_tip("fix", None, Level::Failed, false, 0.0).ends_with("failed"));
+        assert!(card_tip("fix", None, Level::Busy, true, 5.0 * 60_000.0).ends_with("\nrunning 5m"));
+    }
+
+    #[test]
+    fn running_buckets() {
+        assert_eq!(running(0.0), "");
+        assert_eq!(running(-1.0), "");
+        assert_eq!(running(30_000.0), "running 30s");
+        assert_eq!(running(125.0 * 60_000.0), "running 2h 05m");
+        assert_eq!(running(50.0 * 3_600_000.0), "running 2d 2h");
     }
 
     #[test]
