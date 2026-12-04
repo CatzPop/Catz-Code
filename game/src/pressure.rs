@@ -34,6 +34,17 @@ pub fn hud_note(chats: impl Iterator<Item = (bool, Option<f64>)>) -> Option<Stri
     match n { 0 => None, 1 => Some("1 chat near full context".into()), n => Some(format!("{n} chats near full context")) }
 }
 
+/// Tooltip for the "near full context" note: one "name  NN%" line per live chat past the threshold (fullest first, at most
+/// `max`, then "+N more"); None when no chat is that full.
+pub fn near_full_list(chats: &[(&str, bool, Option<f64>)], max: usize) -> Option<String> {
+    let mut v: Vec<(&str, f64)> = chats.iter().filter(|(_, live, c)| *live && pressure(*c) > 0.0).map(|(n, _, c)| (*n, c.unwrap_or(0.0))).collect();
+    if v.is_empty() { return None; }
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut lines: Vec<String> = v.iter().take(max).map(|(n, c)| format!("{n}  {}%", c.round() as i64)).collect();
+    if v.len() > max { lines.push(format!("+{} more", v.len() - max)); }
+    Some(lines.join("\n"))
+}
+
 /// "1 needs you" / "3 need you"; None when nobody waits.
 pub fn needs_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 => None, 1 => Some("1 needs you".to_string()), n => Some(format!("{n} need you")) }
@@ -197,5 +208,9 @@ mod tests {
         assert!(context_line(Some(80.0)).contains("nearly full"));
         assert_eq!(hud_note([(true, Some(79.0))].into_iter()), None);
         assert_eq!(hud_note([(true, Some(80.5))].into_iter()).as_deref(), Some("1 chat near full context"));
+        let cs = [("a", true, Some(85.0)), ("b", true, Some(97.0)), ("c", false, Some(99.0)), ("d", true, Some(10.0)), ("e", true, Some(90.0))];
+        assert_eq!(near_full_list(&cs, 8).as_deref(), Some("b  97%\ne  90%\na  85%"));
+        assert_eq!(near_full_list(&cs, 2).as_deref(), Some("b  97%\ne  90%\n+1 more"));
+        assert_eq!(near_full_list(&cs[2..4], 8), None);
     }
 }

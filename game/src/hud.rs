@@ -6,10 +6,11 @@ use crate::world::Level;
 use egui::{Align2, Color32, Painter, Pos2, Rect, Vec2};
 
 impl GameView {
-    /// Draws the needs note and badge; returns the rect of the "N need you" text (a click target) if shown.
-    pub(crate) fn draw_roster_note(&self, p: &Painter, lay: &Layout, chats: &[Chat], t: f32) -> Option<Rect> {
+    /// Draws the needs note and badge; returns the rect of the "N need you" text (a click target) and of the dim note after it, if shown.
+    pub(crate) fn draw_roster_note(&self, p: &Painter, lay: &Layout, chats: &[Chat], t: f32) -> (Option<Rect>, Option<Rect>) {
         let needs = chats.iter().filter(|c| c.s.level == Level::You).count();
         let mut needs_rect = None;
+        let mut ctx_rect = None;
         let now = now_ms();
         let oldest = chats.iter().filter(|c| c.s.level == Level::You && c.s.last_ts > 0.0).map(|c| now - c.s.last_ts).fold(0.0_f64, f64::max);
         let needs_note = pressure::needs_text_aged(needs, oldest);
@@ -28,7 +29,7 @@ impl GameView {
                     let dy = paint::lift_above(nr, &self.captions);
                     at.y += dy;
                     // No free spot within reach: hide the line rather than print over a caption (the comms log and badge still say it).
-                    if self.captions.iter().any(|a| nr.translate(Vec2::new(0.0, dy)).intersects(*a)) { return None; }
+                    if self.captions.iter().any(|a| nr.translate(Vec2::new(0.0, dy)).intersects(*a)) { return (None, None); }
                 }
             }
             if let Some(n) = needs_note {
@@ -37,7 +38,7 @@ impl GameView {
                 needs_rect = Some(r);
                 if ctx_note.is_some() { let r = text(p, at, Align2::LEFT_BOTTOM, " · ", semibold(11.0), alpha(DIM, 0.8)); at.x = r.right(); }
             }
-            if let Some(c) = ctx_note { text(p, at, Align2::LEFT_BOTTOM, &c, semibold(11.0), alpha(DIM, 0.9)); }
+            if let Some(c) = ctx_note { let r = text(p, at, Align2::LEFT_BOTTOM, &c, semibold(11.0), alpha(DIM, 0.9)); ctx_rect = Some(r); }
         }
         if let (Some(b), true) = (pressure::badge_text(needs), lay.roster_rows > 0) {
             // Count pill at the roster's right end, pulsing slowly like the waiting halos.
@@ -46,7 +47,7 @@ impl GameView {
             p.circle_filled(c, 9.0, alpha(ASK, 0.9 * pulse));
             text(p, c, Align2::CENTER_CENTER, &b, bold(11.0), Color32::from_rgb(20, 14, 10));
         }
-        needs_rect
+        (needs_rect, ctx_rect)
     }
 }
 

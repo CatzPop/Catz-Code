@@ -607,3 +607,12 @@ Shot at 1600x900 is clean. Keep filling hover gaps, no new rows.
 - [x] 552. Matter counter tooltip shows Matter spent vs earned, if both are saved (else skip).
 - [x] 553. Comms row tooltip: full chat title and project name (`comms_tip::chat_lines`, tested).
 - [x] 554. Shots 1000x600/800x500, check nothing changed.
+
+## Round 65 (S592)
+Shot at 1600x900 is clean. Still hover-only polish, no new rows.
+- [x] 555. Hover on the dim "N chats near full context" note lists those chats with their % (`pressure::near_full_list`, tested).
+- [ ] 556. Hover on the "N busy" part of the roster note names the busy chats (pure fn, tested).
+- [ ] 557. Roster "all quiet" note tooltip shows when the last chat finished.
+- [ ] 558. STATS card header tooltip: achievements left to earn (count only, pure fn, tested).
+- [ ] 559. Weekly goal bar colours shift gold once the goal is met (pure fn, tested).
+- [ ] 560. Shots 1000x600/800x500, check nothing changed.

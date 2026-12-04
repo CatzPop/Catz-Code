@@ -278,7 +278,7 @@ impl GameView {
 
         // HUD: title, back button, comms log, roster.
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
-        let needs_rect = self.draw_roster_note(&p, &lay, &chats, t);
+        let (needs_rect, ctx_rect) = self.draw_roster_note(&p, &lay, &chats, t);
         self.draw_title_hud(ui, &p, &lay, rect, snap, (systems.len(), chats.len()), five, t);
         // Esc closes the stats card first, else the upgrade panel.
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) { if self.stats_open { self.stats_open = false; } else { self.panel = None; } }
@@ -354,6 +354,12 @@ impl GameView {
             let stale = chats.iter().filter(|c| c.s.level == Level::You && comms::is_stale(c.s.last_ts, now)).count();
             let nresp = nresp.on_hover_text(pressure::waiting_list_stale(&waiting, 8, stale));
             if nresp.clicked() { if let Some(c) = chats.iter().find(|c| c.s.level == Level::You) { act = Some(GameAction::Chat(c.s.id.clone())); } }
+        }
+        if let Some(r) = ctx_rect {
+            let items: Vec<(&str, bool, Option<f64>)> = chats.iter().map(|c| (c.s.name.as_str(), c.s.live, c.s.context_pct)).collect();
+            if let Some(tip) = pressure::near_full_list(&items, 8) {
+                ui.interact(r.expand(3.0), ui.scope_id().with("game_ctx_note"), egui::Sense::hover()).on_hover_text(format!("Context nearly full:\n{tip}"));
+            }
         }
         let needs_n = chats.iter().filter(|c| c.s.level == Level::You).count();
         if pressure::badge_text(needs_n).is_some() && lay.roster_rows > 0 {
