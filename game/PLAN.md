@@ -530,3 +530,12 @@
 - [x] 501. Fix the worst nit found by 499-500.
 - [x] 502. Audit tests for slow ones (cargo test takes ~8 s); report the slowest in LOG. (hover_sweep_over_scene_never_panics 7.4 s alone = nearly the whole suite; game_frame_cost 2.6 s.)
 - [x] 503. Re-read GAME.md against the code and fix any stale lines. (S540 cleanup audit: nothing stale.)
+
+## Round 56 (S541)
+- [x] 504. Shot with --projects 0 --chats 0 (empty world), note nits. (Clean: black hole, "No projects or chats yet", COMMS "quiet out there"; no nits.)
+- [ ] 505. Shot with --projects 1 --chats 1 at 1280x720, note nits.
+- [ ] 506. Fix the worst nit found by 505 (if none, skip to 507).
+- [ ] 507. Shot with --projects 12 --chats 40 at 1600x900, check roster overflow and system crowding, note nits.
+- [ ] 508. Fix the worst nit found by 507.
+- [ ] 509. Shot at 900x560 with --projects 4 --chats 10, note nits.
+- [ ] 510. Fix the worst nit found by 509, then run the full test suite and note wall time.

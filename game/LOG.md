@@ -539,3 +539,4 @@ S537 2026-12-04 500: 2200x1200 2 projects/4 chats shot is clean, no nits (scene 
 S538 2026-12-04 501: ship label with no room right of its ring (next to COMMS) now flips to the ring's left (scene.rs) instead of overlapping; 268 tests pass, 1100x650 shot checked; tasks 502-503 open.
 S539 2026-12-04 502: test audit, no code change: tests_hover::hover_sweep_over_scene_never_panics is slowest (7.4 s alone, it is the ~8 s suite wall time), tests::game_frame_cost 2.6 s, rest under 0.1 s; task 503 open.
 S540 2026-12-04 cleanup audit (503): no file over 500 lines (largest stats.rs 456), no dead code or allow(dead_code), no runtime unwrap (only in tests), cargo check has no warnings, GAME.md matches code; no code change; 268 tests pass, 1600x900 shot clean; no open tasks left.
+S541 2026-12-04 504: empty-world shot (--projects 0 --chats 0) is clean, no nits; no code change; round 56 planned (505-510).
