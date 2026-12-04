@@ -47,12 +47,29 @@ pub fn best_day_line(today: u64, best: u64) -> String {
     format!("\nBest day: {} Matter (today {})", label(best.max(today)), label(today))
 }
 
+/// Extra hover line: best Matter/min rate and the day it was set. Empty when no best rate is saved yet.
+pub fn best_rate_line(best: u64, day: u64, today: u64) -> String {
+    if best == 0 { return String::new(); }
+    let when = match today.checked_sub(day) { _ if day == 0 => String::new(), Some(0) => " · today".to_string(), Some(1) => " · 1 day ago".to_string(), Some(n) => format!(" · {n} days ago"), None => String::new() };
+    format!("\nBest rate: +{best}/min{when}")
+}
+
 /// Toast opacity after `age` seconds: quick fade in, slow fade out, 0 when over.
 pub fn alpha(age: f32) -> f32 { ((age / 0.3).min(1.0) * (1.0 - ((age - (SHOW - 1.0)) / 1.0).clamp(0.0, 1.0))).clamp(0.0, 1.0) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn best_rate_line_shows_rate_and_age() {
+        assert_eq!(best_rate_line(0, 5, 5), "");
+        assert_eq!(best_rate_line(55, 100, 100), "\nBest rate: +55/min · today");
+        assert_eq!(best_rate_line(55, 99, 100), "\nBest rate: +55/min · 1 day ago");
+        assert_eq!(best_rate_line(55, 90, 100), "\nBest rate: +55/min · 10 days ago");
+        assert_eq!(best_rate_line(55, 0, 100), "\nBest rate: +55/min");
+        assert_eq!(best_rate_line(55, 101, 100), "\nBest rate: +55/min");
+    }
 
     #[test]
     fn best_day_line_shows_best_and_today() {

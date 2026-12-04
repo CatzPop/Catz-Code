@@ -606,3 +606,4 @@ S604 2026-12-04 566: shots at 1000x600 and 800x500 reviewed, nothing broken; no 
 S605 2026-12-04 567: subtitle tokens part hover lists top 3 projects by tokens today (hud::tokens_tip, tested, saturating sum); 297 tests pass, shot ok; hover-only, not seen.
 S606 2026-12-04 568: subtitle hover adds 'Best day: N Matter (today M)' (milestones::best_day_line, tested; stale-day today counts 0); 298 tests pass, shot ok; hover-only, not seen.
 S607 2026-12-04 569: subtitle 'N-day streak' hover shows current, longest and days to next 7/30/100 milestone (streak::tip, tested); 299 tests pass, shot ok; hover-only, not seen.
+S608 2026-12-04 570: subtitle hover adds 'Best rate: +N/min · when' (milestones::best_rate_line, tested); 300 tests pass, shot ok; hover-only, not seen.
