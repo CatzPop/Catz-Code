@@ -133,3 +133,4 @@ S131 2026-12-04 review shots 800/1000/2200: only minor overlaps (step label on t
 S132 2026-12-04 step label slides off the supply lane (scene.rs); 128 tests, check, 2200x1200 shot ok (Blog label clear). Hover/click not covered.
 S133 2026-12-04 50 wonders achievement + test; 129 tests, check, 1600x900 shot ok.
 S134 2026-12-04 20000 steps achievement + test; 130 tests, check, 1600x900 shot ok.
+S135 2026-12-04 100 steps in a day achievement + test, queued tasks 128-133; 131 tests, check, 1600x900 shot ok.
