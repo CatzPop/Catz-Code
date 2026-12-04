@@ -9,7 +9,7 @@ pub const BURN_MAX_PCT: u64 = 80;
 
 /// 0 below `FLARE_FROM`, rising to 1 at full usage (smooth).
 pub fn flare(usage: Option<f32>) -> f32 {
-    let u = usage.unwrap_or(0.0).clamp(0.0, 1.0);
+    let u = usage.filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
     let x = ((u - FLARE_FROM) / (1.0 - FLARE_FROM)).clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
@@ -90,6 +90,13 @@ mod tests {
         assert_eq!(b.percent(Some(0.0)), 120);
         assert_eq!(b.percent(Some(1.0)), 180);
         assert!(b.percent(Some(0.9)) > b.percent(Some(0.2)));
+    }
+
+    #[test]
+    fn bad_usage_values_are_harmless() {
+        assert_eq!(flare(Some(f32::NAN)), 0.0);
+        assert_eq!(flare(Some(f32::INFINITY)), 0.0);
+        assert_eq!(corona(Some(f32::NAN)), 0.0);
     }
 
     #[test]
