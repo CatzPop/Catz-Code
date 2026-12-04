@@ -4,9 +4,9 @@ use super::*;
 /// Label/value rows of the card.
 pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
     vec![
-        ("Lifetime Matter", s.lifetime.to_string()),
-        ("Matter spent", s.spent.to_string()),
-        ("Tokens fed", s.tokens_fed.to_string()),
+        ("Lifetime Matter", look::fmt_tokens(s.lifetime)),
+        ("Matter spent", look::fmt_tokens(s.spent)),
+        ("Tokens fed", look::fmt_tokens(s.tokens_fed)),
         ("Chats finished", s.chats_done.to_string()),
         ("Steps done", s.steps_done.to_string()),
         ("Best attention combo", format!("{} in a row", s.best_combo)),

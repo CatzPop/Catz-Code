@@ -93,3 +93,4 @@ S92 2026-12-04 Achievement '100 steps done' (appended last so indices stay); add
 S93 2026-12-04 Five-system empire achievement: saved five_systems flag set in events.rs when 5+ projects seen, list entry 16 + test; 102 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S94 2026-12-04 Rich achievement: saved rich flag set in events.rs when unspent Matter >= 10k, list entry 17 + test; 103 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S95 2026-12-04 Comms needs-you rows pulse: soft sine-alpha highlight behind ASK rows in paint.rs comms(); 103 tests + check green, 1600x900 shot ok (pulse phase is time based, only one frame seen).
+S96 2026-12-04 Stats card short form: lifetime/spent/tokens fed use fmt_tokens (K/M/B); 103 tests + check green, 1600x900 shot ok (stats card not re-shot, HUD subtitle lifetime still raw).
