@@ -34,6 +34,13 @@ mod tests {
     }
 
     #[test]
+    fn rings_are_spaced_outward() {
+        for k in 1..MAX_RINGS { assert!(radius(k) > radius(k - 1)); }
+        // faintest ring alpha must not underflow
+        assert!(26 >= (MAX_RINGS as u8 - 1) * 2);
+    }
+
+    #[test]
     fn rings_stay_inside_labels() {
         for k in 0..MAX_RINGS { assert!(radius(k) < 4.8 && radius(k) > 3.0); }
     }
