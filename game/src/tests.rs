@@ -120,6 +120,7 @@ fn chat_finish_scores() {
     assert_eq!(gv.save.chats_done, 1);
     assert!(gv.fx.iter().any(|x| matches!(x.kind, FxKind::Done { .. })), "sparks fired");
     assert!(gv.lifetime() > 0, "a finished chat earns Matter");
+    assert_eq!(gv.finished.len(), 1, "roster dot remembered");
 }
 
 /// The last step of a board turning Done earns a Wonder and fires the gold pulse over its star.

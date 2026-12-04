@@ -203,6 +203,8 @@ pub struct GameView {
     /// Attention combo, and when each chat started needing you (scene seconds).
     combo: combo::Combo,
     waiting: HashMap<String, f32>,
+    /// When each chat last finished (Busy -> Ready), scene seconds; the roster shows a gold dot for a minute.
+    finished: HashMap<String, f32>,
     /// Hundredths of Matter left over from the Wonder bonus.
     wonder_rem: u64,
     deco_rem: u64,
@@ -222,7 +224,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -360,7 +362,7 @@ impl GameView {
         wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders);
         achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
         comms(&p, lay.comms, &chats, &systems);
-        let cards = roster(&p, &lay, &chats, &systems, t, selected);
+        let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
         if snap.ready && chats.is_empty() && systems.is_empty() {
             text(&p, lay.hole + Vec2::new(0.0, lay.rh * 2.2), Align2::CENTER_TOP, "No projects or chats yet", semibold(13.0), DIM);
         }

@@ -325,7 +325,7 @@ pub(crate) fn tooltip(p: &Painter, at: Pos2, bounds: Rect, lines: &[(String, Fon
 }
 
 /// Chat cards along the bottom (most urgent first); a "+N more" card when they don't all fit. Returns each card's rect and chat index.
-pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32, selected: Option<&str>) -> Vec<(Rect, usize)> {
+pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32, selected: Option<&str>, finished: &std::collections::HashMap<String, f32>) -> Vec<(Rect, usize)> {
     let mut out = vec![];
     if lay.roster_rows == 0 { return out; }
     let cap = lay.roster_rows * lay.roster_cols;
@@ -351,6 +351,7 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
         let proj = fit(p, proj, semibold(9.5), pw);
         text(p, Pos2::new(r.right() - 8.0, r.top() + 11.0), Align2::RIGHT_CENTER, &proj, semibold(9.5), pc);
         text(p, Pos2::new(r.left() + 12.0, r.top() + 11.0), Align2::LEFT_CENTER, &fit(p, &s.name, bold(12.0), r.width() - 26.0 - pw), bold(12.0), Color32::WHITE);
+        if finished.get(&s.id).is_some_and(|&t0| t >= t0 && t - t0 < 60.0) { p.circle_filled(Pos2::new(r.right() - 9.0, r.bottom() - 9.0), 3.5, Color32::from_rgb(0xff, 0xd2, 0x4a)); }
         let (line, col) = match s.level {
             Level::You => ("HOLDING ORBIT · needs you".to_string(), ASK),
             Level::Busy if s.live => (s.last_activity.clone().unwrap_or_else(|| s.label.clone()), BUSY.lerp_to_gamma(Color32::WHITE, 0.25)),
