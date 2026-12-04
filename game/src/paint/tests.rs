@@ -10,6 +10,17 @@ fn dodge_moves_off_caption() {
 }
 
 #[test]
+fn lift_goes_up_only() {
+    let r = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(40.0, 14.0));
+    assert_eq!(lift_above(r, &[]), 0.0);
+    let a = Rect::from_min_max(Pos2::new(90.0, 95.0), Pos2::new(130.0, 125.0));
+    let dy = lift_above(r, &[a]);
+    assert!(dy < 0.0 && !r.translate(Vec2::new(0.0, dy)).intersects(a));
+    let wall = Rect::from_min_max(Pos2::new(0.0, -500.0), Pos2::new(500.0, 500.0));
+    assert_eq!(lift_above(r, &[wall]), 0.0);
+}
+
+#[test]
 fn hashes_stay_in_unit_range_and_are_stable() {
     for s in ["", "a", "session-1", "ü"] { let h = hash01(s); assert!((0.0..1.0).contains(&h), "{s}: {h}"); assert_eq!(h, hash01(s)); }
     for k in 0..500 { for salt in 0..5 { let v = hu(k, salt); assert!((0.0..=1.0).contains(&v)); } }

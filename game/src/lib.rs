@@ -275,8 +275,7 @@ impl GameView {
                 if !full.is_empty() {
                     let w = p.layout_no_wrap(full, semibold(11.0), DIM).size().x;
                     let nr = Rect::from_min_size(Pos2::new(at.x, at.y - 14.0), Vec2::new(w, 14.0));
-                    let up = (0..=12).map(|k| -(k as f32) * 6.0).find(|&dy| !self.captions.iter().any(|a| nr.translate(Vec2::new(0.0, dy)).intersects(a.expand(2.0))));
-                    at.y += up.unwrap_or(0.0);
+                    at.y += paint::lift_above(nr, &self.captions);
                 }
             }
             if let Some(n) = pressure::needs_text(needs) {

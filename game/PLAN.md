@@ -212,7 +212,7 @@
 - [x] 211. Comms log: pin "needs you" lines at the top regardless of age. (Already done: `paint::comms_order`, test `comms_failed_and_you_first`.)
 - [x] 212. Shots at 800x500/1000x600/2200x1200, review overlaps (note vs roster). (Only nit: at 800x500 the roster note end touches the "Roblox obby" system label.)
 - [x] 213. Roster note lifts above a system caption it would touch (800x500 Roblox obby), upward only.
-- [ ] 214. Test: pure fn `lift_above(rect, avoid) -> f32` moved out of lib.rs into paint.rs with unit tests (up only, 12 steps).
+- [x] 214. Test: pure fn `lift_above(rect, avoid) -> f32` moved out of lib.rs into paint.rs with unit tests (up only, 12 steps).
 - [ ] 215. Hover on a roster "need you" note shows which chats (names) wait.
 - [ ] 216. Needs-you planets get a slow pulsing halo so they stand out from far away.
 - [ ] 217. Hole tooltip: show lifetime Matter tier name.

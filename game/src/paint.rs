@@ -267,6 +267,11 @@ pub(crate) fn dodge_y(r: Rect, avoid: &[Rect]) -> f32 {
     0.0
 }
 
+/// Upward-only shift (0 or negative) that moves `r` off every rect in `avoid`: 6 px steps, up to 12 steps; 0 when none is free.
+pub(crate) fn lift_above(r: Rect, avoid: &[Rect]) -> f32 {
+    (0..=12).map(|k| -(k as f32) * 6.0).find(|&dy| !avoid.iter().any(|a| r.translate(Vec2::new(0.0, dy)).intersects(a.expand(2.0)))).unwrap_or(0.0)
+}
+
 /// Cheap hash of (k, salt) -> 0..1.
 pub(crate) fn hu(k: u32, salt: u32) -> f32 {
     let mut x = k.wrapping_mul(0x9E37_79B1) ^ salt.wrapping_mul(0x85EB_CA6B);
