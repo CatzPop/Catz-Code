@@ -99,3 +99,4 @@ S98 2026-12-04 100M Matter achievement: list entry 18 + test, PLAN had no open t
 S99 2026-12-04 Combo of 10 achievement: list entry 19 + test; 105 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S100 2026-12-04 Cleanup: no dead code or warnings found, all files <=500 lines (lib.rs at 500); added 2 achievement tests (unique names, fresh save earns none, night window, zero-step no-op); 107 tests + check green, 1600x900 shot ok.
 S101 2026-12-04 1000 chats finished achievement: list entry 20 + test; 108 tests + check green, 1600x900 shot ok (stats card not re-shot).
+S102 2026-12-04 500 steps done achievement: list entry 21 + test; 109 tests + check green, 1600x900 shot ok (stats card not re-shot).

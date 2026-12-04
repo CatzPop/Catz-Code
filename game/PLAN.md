@@ -95,6 +95,6 @@
 - [x] 94. Achievement "100M Matter" (lifetime).
 - [x] 95. Achievement "Combo of 10" (best_combo).
 - [x] 96. Achievement "1000 chats finished".
-- [ ] 97. Achievement "500 steps done".
+- [x] 97. Achievement "500 steps done".
 - [ ] 98. Stats card: achievements wrap into two columns when the list passes 20 entries at tall sizes.
 - [ ] 99. Shots at 800x500/1000x600/2200x1200, fix overlaps (Step 4 label vs Blog lane at 1600x900).
