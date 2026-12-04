@@ -9,6 +9,7 @@
 pub mod demo;
 mod demo_hooks;
 mod events;
+mod hud;
 mod layout;
 mod scene;
 mod toasts;
@@ -255,36 +256,7 @@ impl GameView {
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
-        let needs = chats.iter().filter(|c| c.s.level == Level::You).count();
-        let mut needs_rect = None;
-        {
-            // "N need you" in the attention colour, the context note dim after it.
-            let ctx_note = pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct)));
-            let mut at = Pos2::new(lay.roster.left() + 2.0, lay.roster.top() - 6.0);
-            // Lift the note when a system caption sits where it would be drawn (never down onto the roster).
-            {
-                let full = format!("{}{}{}", pressure::needs_text(needs).unwrap_or_default(), if needs > 0 && ctx_note.is_some() { " · " } else { "" }, ctx_note.clone().unwrap_or_default());
-                if !full.is_empty() {
-                    let w = p.layout_no_wrap(full, semibold(11.0), DIM).size().x;
-                    let nr = Rect::from_min_size(Pos2::new(at.x, at.y - 14.0), Vec2::new(w, 14.0));
-                    at.y += paint::lift_above(nr, &self.captions);
-                }
-            }
-            if let Some(n) = pressure::needs_text(needs) {
-                let r = text(&p, at, Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
-                at.x = r.right();
-                needs_rect = Some(r);
-                if ctx_note.is_some() { let r = text(&p, at, Align2::LEFT_BOTTOM, " · ", semibold(11.0), alpha(DIM, 0.8)); at.x = r.right(); }
-            }
-            if let Some(c) = ctx_note { text(&p, at, Align2::LEFT_BOTTOM, &c, semibold(11.0), alpha(DIM, 0.9)); }
-        }
-        if let (Some(b), true) = (pressure::badge_text(needs), lay.roster_rows > 0) {
-            // Count pill at the roster's right end, pulsing slowly like the waiting halos.
-            let c = Pos2::new(lay.roster.right() - 10.0, lay.roster.top() - 12.0);
-            let pulse = 0.75 + 0.25 * (t * 2.0).sin();
-            p.circle_filled(c, 9.0, alpha(ASK, 0.9 * pulse));
-            text(&p, c, Align2::CENTER_CENTER, &b, bold(11.0), Color32::from_rgb(20, 14, 10));
-        }
+        let needs_rect = self.draw_roster_note(&p, &lay, &chats, t);
         let mt = format!("{} MATTER", self.save.matter);
         text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y), Align2::RIGHT_TOP, &mt, bold(22.0), Color32::from_rgb(255, 170, 70));
         let streak = self.combo.streak(t);
