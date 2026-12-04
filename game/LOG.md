@@ -427,3 +427,4 @@ S425 2026-12-04 397 Reviewed shots at 1600x900, 1000x600, 2200x1200: only cosmet
 S426 2026-12-04 398 Step tag now flips to the other side of the ring marker when it would sit on its own constellation dots (scene.rs); 217 tests pass, 1000x600 shot clean; test 399 still open.
 S427 2026-12-04 399 Test step_tags_clear_of_hud_buttons now also checks tags miss constellation stars (new GameView.tag_dots); it caught a real overlap at 700x500, so a tag with no clear spot is now left out; 217 tests pass, 1600x900 shot fine.
 S428 2026-12-04 400 Comms panel now shrinks to its rows (panel_height in comms.rs, min 70px, max the layout rect); 217 tests pass, 1600x900 shot fine (14 chats still fill it); test 401 open.
+S429 2026-12-04 401 Test panel_height_fits_three_chats_at_2200x1200 in comms.rs (3 rows = 92px, empty = MIN_H, many = layout max); 218 tests pass, 1600x900 shot fine.

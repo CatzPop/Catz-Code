@@ -120,6 +120,16 @@ pub(crate) fn hover_ring(p: &Painter, q: Pos2, rows: &[(Rect, String, String, Co
 mod tests {
     use super::*;
 
+    /// At 2200x1200 the layout box is far taller than 3 rows need: the panel is exactly 44 + 16*3 high.
+    #[test]
+    fn panel_height_fits_three_chats_at_2200x1200() {
+        let l = crate::layout::layout(3, 3, Rect::from_min_size(Pos2::ZERO, Vec2::new(2200.0, 1200.0)));
+        assert!(l.comms.height() > 92.0);
+        assert_eq!(panel_height(3, l.comms.height()), 92.0);
+        assert_eq!(panel_height(0, l.comms.height()), MIN_H);
+        assert_eq!(panel_height(50, l.comms.height()), l.comms.height());
+    }
+
     #[test]
     fn hovered_chat_id_prefers_row_and_ignores_outside() {
         let row = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(50.0, 16.0));
