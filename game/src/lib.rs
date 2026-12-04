@@ -287,6 +287,7 @@ impl GameView {
         let target = (flare::flare(five) + if self.burn.on { 0.35 } else { 0.0 }).min(1.0);
         self.flare_now += (target - self.flare_now) * (dt * 2.5).min(1.0);
         hole(&p, &lay, five, week, t, self.flare_now);
+        flare::draw_corona(&p, lay.hole, lay.rh, week, t);
         mass::draw(&p, lay.hole, lay.rh, self.save.lifetime, t);
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);

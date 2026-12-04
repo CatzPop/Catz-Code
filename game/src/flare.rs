@@ -14,6 +14,29 @@ pub fn flare(usage: Option<f32>) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Weekly usage (0..1) where the eclipse corona appears.
+pub const CORONA_FROM: f32 = 0.90;
+
+/// Strength of the thin white eclipse corona: 0 below 90% weekly usage, 1 at 100%.
+pub fn corona(week: Option<f32>) -> f32 {
+    let w = week.unwrap_or(0.0);
+    if !w.is_finite() || w < CORONA_FROM { return 0.0; }
+    ((w - CORONA_FROM) / (1.0 - CORONA_FROM)).clamp(0.0, 1.0) * 0.5 + 0.5
+}
+
+/// Draws the corona: a thin white ring hugging the hole, gently pulsing.
+pub fn draw_corona(p: &egui::Painter, c: egui::Pos2, rh: f32, week: Option<f32>, t: f32) {
+    let k = corona(week);
+    if k <= 0.0 { return; }
+    let t = if t.is_finite() { t } else { 0.0 };
+    let pulse = 0.85 + 0.15 * (t * 1.6).sin();
+    for (i, (r, w, a)) in [(1.32f32, 1.2f32, 150.0f32), (1.4, 2.4, 60.0), (1.52, 4.0, 22.0)].into_iter().enumerate() {
+        let _ = i;
+        let al = (a * k * pulse) as u8;
+        p.circle_stroke(c, rh * r, egui::Stroke::new(w, egui::Color32::from_rgba_unmultiplied(255, 255, 255, al)));
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Burn { pub on: bool, /// Hundredths of a Matter not yet paid out.
     frac: u64 }
@@ -47,6 +70,15 @@ mod tests {
         assert!(flare(Some(0.85)) > 0.0 && flare(Some(0.85)) < 1.0);
         assert_eq!(flare(Some(1.0)), 1.0);
         assert_eq!(flare(Some(9.0)), 1.0);
+    }
+
+    #[test]
+    fn corona_only_near_weekly_limit() {
+        assert_eq!(corona(None), 0.0);
+        assert_eq!(corona(Some(0.89)), 0.0);
+        assert!(corona(Some(0.9)) > 0.0);
+        assert_eq!(corona(Some(1.0)), 1.0);
+        assert_eq!(corona(Some(f32::NAN)), 0.0);
     }
 
     #[test]

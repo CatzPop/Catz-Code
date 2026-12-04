@@ -54,6 +54,8 @@ fn main() -> eframe::Result {
         if args.iter().any(|a| a == "--stats") { game.demo_stats(); }
         if args.iter().any(|a| a == "--combo") { game.demo_combo(5, 0.0); }
         if args.iter().any(|a| a == "--panel") { game.demo_panel("D:/p1", 20); }
-        Ok(Box::new(Demo { game, world: catz_game::demo::world(projects, chats), shot, start: std::time::Instant::now(), asked: false, last: String::new() }))
+        let mut world = catz_game::demo::world(projects, chats);
+        if args.iter().any(|a| a == "--eclipse") { world.week_pct = Some(96.0); world.five_hour_pct = Some(80.0); }
+        Ok(Box::new(Demo { game, world, shot, start: std::time::Instant::now(), asked: false, last: String::new() }))
     }))
 }
