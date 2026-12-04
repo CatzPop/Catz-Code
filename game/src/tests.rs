@@ -236,6 +236,13 @@ fn comms_line_is_stale_after_ten_minutes() {
 }
 
 #[test]
+fn stale_pulse_stays_in_range_and_moves() {
+    let v: Vec<f32> = (0..60).map(|i| crate::comms::stale_pulse(i as f32 * 0.1)).collect();
+    assert!(v.iter().all(|x| (0.34..=1.01).contains(x)));
+    assert!(v.iter().cloned().fold(0.0, f32::max) - v.iter().cloned().fold(2.0, f32::min) > 0.5);
+}
+
+#[test]
 fn comms_title_counts_needs_you() {
     assert_eq!(crate::comms::comms_title(0, 0, 0), "COMMS");
     assert_eq!(crate::comms::comms_title(0, 2, 0), "COMMS · 2 busy");

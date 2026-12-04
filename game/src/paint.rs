@@ -354,7 +354,7 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
         let warn = wait && (t * 4.0).sin() > 0.0;
         let open = selected == Some(s.id.as_str());
         p.rect(r, CornerRadius::same(8), if warn { Color32::from_rgba_unmultiplied(80, 10, 25, 217) } else { PANEL_BG },
-            if open { Stroke::new(2.0, white(0.9)) } else { Stroke::new(1.0, if wait { ASK } else { alpha(pc, 0.5) }) }, egui::StrokeKind::Inside);
+            if open { Stroke::new(2.0, white(0.9)) } else { Stroke::new(1.0, if wait { if comms::is_stale(s.last_ts, look::now_ms()) { alpha(ASK, comms::stale_pulse(t)) } else { ASK } } else { alpha(pc, 0.5) }) }, egui::StrokeKind::Inside);
         p.rect_filled(Rect::from_min_size(r.left_top(), Vec2::new(4.0, CARD_H)), CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, pc);
         let proj = ch.sys.map_or("", |k| systems[k].name.as_str());
         let name_w = text_w(p, &s.name, bold(12.0));

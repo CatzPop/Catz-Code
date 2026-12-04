@@ -15,6 +15,8 @@ pub(crate) fn tool_col(act: Option<&str>) -> Color32 {
 
 /// A needs-you line last active more than 10 minutes before `now` (both ms) is stale; unknown (<= 0) times never are.
 pub(crate) fn is_stale(ts: f64, now: f64) -> bool { ts > 0.0 && now - ts > 600_000.0 }
+/// Slow (about 3 s period) border pulse for a stale needs-you card, 0.35..=1.0.
+pub(crate) fn stale_pulse(t: f32) -> f32 { 0.675 + 0.325 * (t * std::f32::consts::TAU / 3.0).sin() }
 
 /// Small painted "radio" mark (emoji draw flat grey here).
 pub(crate) fn beacon(p: &Painter, c: Pos2, col: Color32) {
