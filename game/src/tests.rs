@@ -234,4 +234,7 @@ fn comms_repeats_collapse() {
     assert_eq!(r.len(), 2);
     assert_eq!((r[0].0, r[0].1.as_str()), (9.0, "a: x x3"));
     assert_eq!(r[1].1, "b: y");
+    assert!(paint::collapse_repeats(Vec::new()).is_empty());
+    let single = paint::collapse_repeats(vec![(1.0, "z: q".to_string(), c, c)]);
+    assert_eq!(single[0].1, "z: q");
 }

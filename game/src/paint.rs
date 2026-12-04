@@ -328,7 +328,7 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
     text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, "COMMS", FontId::monospace(11.0), WARM);
     // (time, line, text colour, side mark colour)
-    let mut order: Vec<(f64, String, Color32, Color32)> = comms_order(chats).into_iter().map(|ch| {
+    let order: Vec<(f64, String, Color32, Color32)> = comms_order(chats).into_iter().map(|ch| {
         let s = ch.s;
         let col = match s.level { Level::You => ASK, Level::Failed => BAD, Level::Ready => OK, _ if !s.live => DIMV, _ => Color32::from_rgb(0xd8, 0xc8, 0xdc) };
         let what = s.last_activity.as_deref().filter(|a| !a.is_empty()).unwrap_or(&s.label);
