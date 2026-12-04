@@ -73,7 +73,7 @@
 - [x] 72. Achievement "Big spender" (1k Matter spent on upgrades).
 - [x] 73. Achievement "Maxed system" (first system with every upgrade maxed / crown).
 - [x] 74. Achievement "Night owl": finish a chat between 00:00 and 05:00 (needs a saved flag).
-- [ ] 75. Comms: collapse repeated identical lines ("x3") so the log is less noisy.
+- [x] 75. Comms: collapse repeated identical lines ("x3") so the log is less noisy.
 - [ ] 76. Planet labels ("Chat number 9") avoid overlapping ships/other labels near a crowded star.
 - [ ] 77. Stats card: show achievements earned count "n/12" in the header.
 - [ ] 78. Shots at 800x500/1000x600/2200x1200, fix overlaps.

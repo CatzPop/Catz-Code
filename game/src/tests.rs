@@ -224,3 +224,14 @@ fn comms_failed_and_you_first() {
     let names: Vec<&str> = paint::comms_order(&chats).iter().map(|c| c.s.name.as_str()).collect();
     assert_eq!(names, ["bad", "you", "new-busy", "old-busy"]);
 }
+
+/// Identical comms lines merge into one "x<n>" line at the newest time; different ones stay.
+#[test]
+fn comms_repeats_collapse() {
+    let c = Color32::WHITE;
+    let o = vec![(9.0, "a: x".to_string(), c, c), (8.0, "b: y".to_string(), c, c), (7.0, "a: x".to_string(), c, c), (6.0, "a: x".to_string(), c, c)];
+    let r = paint::collapse_repeats(o);
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0].0, r[0].1.as_str()), (9.0, "a: x x3"));
+    assert_eq!(r[1].1, "b: y");
+}

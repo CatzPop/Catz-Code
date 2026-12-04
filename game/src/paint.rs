@@ -313,6 +313,15 @@ pub(crate) fn comms_order<'a>(chats: &'a [Chat<'a>]) -> Vec<&'a Chat<'a>> {
     v
 }
 
+/// Merge identical lines (same text and colour) into one with an " x<n>" suffix; the newest time (first seen) stays.
+pub(crate) fn collapse_repeats(order: Vec<(f64, String, Color32, Color32)>) -> Vec<(f64, String, Color32, Color32)> {
+    let mut out: Vec<(f64, String, Color32, Color32, usize)> = vec![];
+    for (ts, line, col, sys) in order {
+        if let Some(e) = out.iter_mut().find(|e| e.1 == line && e.2 == col) { e.4 += 1; } else { out.push((ts, line, col, sys, 1)); }
+    }
+    out.into_iter().map(|(ts, line, col, sys, n)| (ts, if n > 1 { format!("{line} x{n}") } else { line }, col, sys)).collect()
+}
+
 /// Comms log: failed / needs-you chats on top, then newest first: what each chat did last.
 pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
@@ -325,6 +334,7 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) {
         let what = s.last_activity.as_deref().filter(|a| !a.is_empty()).unwrap_or(&s.label);
         (s.last_ts, format!("{}: {}", s.name, what), col, ch.sys.map_or(DIM, |i| systems[i].color))
     }).collect();
+    let mut order = collapse_repeats(order);
     let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
     order.truncate(fits);
     let mut y = r.top() + 38.0;
