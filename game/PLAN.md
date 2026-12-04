@@ -438,7 +438,7 @@
 
 ## Round 45 (S462)
 - [x] 431. Test: clicking every chat planet position and random grid of points at 3 sizes never panics.
-- [ ] 432. Test: all chat levels (You/Ready/Busy/Done/Failed) cycling every frame for every chat draws without panic.
+- [x] 432. Test: all chat levels (You/Ready/Busy/Done/Failed) cycling every frame for every chat draws without panic.
 - [ ] 433. Test: Board with 500 steps, all statuses mixed, draws and the panel opens on that system.
 - [ ] 434. Test: zero-size and negative-size rect passed to draw does not panic.
 - [ ] 435. Test: scale factor 0.5 and 3.0 (pixels_per_point) draws at 1000x600.

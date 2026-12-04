@@ -369,3 +369,22 @@ fn clicking_a_dense_grid_never_panics() {
         }
     }
 }
+
+/// Every chat cycling through every level each frame draws without panic.
+#[test]
+fn chat_levels_cycling_every_frame_never_panic() {
+    use crate::world::Level;
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(5, 14);
+    snap.ready = true;
+    let mut gv = GameView::new().without_save();
+    let levels = [Level::You, Level::Ready, Level::Busy, Level::Done, Level::Failed];
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+    for frame in 0..60usize {
+        for (n, c) in snap.chats.iter_mut().enumerate() { c.level = levels[(frame + n) % 5]; }
+        let raw = egui::RawInput { screen_rect: Some(rect), time: Some(frame as f64 * 0.05), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, rect, None); });
+        out.textures_delta.clear();
+    }
+}
