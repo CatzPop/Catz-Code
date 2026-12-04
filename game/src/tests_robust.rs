@@ -240,21 +240,6 @@ fn board_shrinking_to_zero_between_frames_draws() {
     for f in 0..5 { frame(&mut gv, &ctx, &snap, 2.0 + f as f64 / 60.0); }
 }
 
-/// Usage percentages from the app can be NaN, negative, infinite or absurd: drawing must not panic.
-#[test]
-fn weird_usage_percentages_draw() {
-    let ctx = egui::Context::default();
-    look::fonts(&ctx);
-    let mut gv = GameView::new().without_save();
-    let vals = [f64::NAN, -50.0, f64::INFINITY, f64::NEG_INFINITY, 1e9, 0.0, 100.0];
-    for (i, &v) in vals.iter().enumerate() {
-        let mut snap = demo::world(3, 6);
-        snap.five_hour_pct = Some(v);
-        snap.week_pct = Some(vals[(i + 1) % vals.len()]);
-        for f in 0..4 { frame(&mut gv, &ctx, &snap, i as f64 + f as f64 / 60.0); }
-    }
-}
-
 /// The window is resized every frame across ten sizes (tiny to huge): drawing never panics, and the layout's
 /// systems, roster and comms box stay inside the rect.
 #[test]
@@ -314,62 +299,6 @@ fn selected_id_unknown_and_each_chat_draws() {
     }
 }
 
-/// Clicking the centre of every layout system and the hole, at several sizes, never panics (pointer events only).
-#[test]
-fn clicking_every_system_and_hole_centre_never_panics() {
-    use egui::{Event, PointerButton};
-    let ctx = egui::Context::default();
-    look::fonts(&ctx);
-    let mut snap = demo::world(5, 14);
-    snap.ready = true;
-    let mut gv = GameView::new().without_save();
-    let mut t = 0.0;
-    for (w, h) in [(1600.0, 900.0), (1000.0, 600.0), (800.0, 500.0)] {
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
-        let l = layout(snap.projects.len(), snap.chats.len(), rect);
-        let mut targets = l.systems.clone();
-        targets.push(l.hole);
-        for pos in targets {
-            for pressed in [true, false] {
-                let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
-                raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
-                raw.events = vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }];
-                let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, rect, None); });
-                out.textures_delta.clear();
-                t += 0.03;
-            }
-        }
-    }
-}
-
-/// Clicking a dense grid of points (covers every planet, ring and chip) at several sizes never panics.
-#[test]
-fn clicking_a_dense_grid_never_panics() {
-    use egui::{Event, PointerButton};
-    let ctx = egui::Context::default();
-    look::fonts(&ctx);
-    let mut snap = demo::world(5, 14);
-    snap.ready = true;
-    let mut gv = GameView::new().without_save();
-    let mut t = 0.0;
-    for (w, h) in [(1600.0, 900.0), (1000.0, 600.0), (800.0, 500.0)] {
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
-        for iy in 0..12 {
-            for ix in 0..16 {
-                let pos = Pos2::new(w * (ix as f32 + 0.5) / 16.0, h * (iy as f32 + 0.5) / 12.0);
-                for pressed in [true, false] {
-                    let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
-                    raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
-                    raw.events = vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }];
-                    let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, rect, None); });
-                    out.textures_delta.clear();
-                    t += 0.03;
-                }
-            }
-        }
-    }
-}
-
 /// Every chat cycling through every level each frame draws without panic.
 #[test]
 fn chat_levels_cycling_every_frame_never_panic() {
@@ -386,34 +315,6 @@ fn chat_levels_cycling_every_frame_never_panic() {
         let raw = egui::RawInput { screen_rect: Some(rect), time: Some(frame as f64 * 0.05), ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, rect, None); });
         out.textures_delta.clear();
-    }
-}
-
-/// A 500-step board with mixed statuses draws, and clicking each system (opening its panel) never panics.
-#[test]
-fn huge_mixed_board_draws_and_panel_opens() {
-    use crate::world::{Board, Step, StepStatus};
-    use egui::{Event, PointerButton};
-    let ctx = egui::Context::default();
-    look::fonts(&ctx);
-    let mut snap = demo::world(5, 14);
-    snap.ready = true;
-    for p in snap.projects.iter_mut() {
-        let steps = (0..500u32).map(|i| Step { id: i + 1, title: format!("Step {}", i), status: match i % 3 { 0 => StepStatus::Done, 1 => StepStatus::Working, _ => StepStatus::Todo } }).collect();
-        p.board = Some(Board { steps, stage: Some(3) });
-    }
-    let mut gv = GameView::new().without_save();
-    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
-    let l = layout(snap.projects.len(), snap.chats.len(), rect);
-    let mut t = 0.0;
-    for pos in l.systems.clone() {
-        for pressed in [true, false, false, false] {
-            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
-            raw.events = vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }];
-            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, rect, None); });
-            out.textures_delta.clear();
-            t += 0.05;
-        }
     }
 }
 
