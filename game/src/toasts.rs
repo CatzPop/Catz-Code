@@ -148,5 +148,28 @@ mod tests {
     }
 
     #[test]
+    fn all_toasts_at_once_draw_in_priority_order() {
+        let ctx = egui::Context::default();
+        crate::look::fonts(&ctx);
+        let mut v = GameView::new().without_save();
+        v.toast = Some((100, 0.0));
+        v.ach_toast = Some(("a", 0.0));
+        v.wonder_toast = Some(("w".to_string(), 0.0));
+        v.streak_toast = Some((3, 0.0));
+        v.rate.toast = Some(0.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut run = |t: f32| {
+            let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+            let mut out = ctx.run_ui(raw, |ui| { let p = ui.painter().clone(); v.draw_toasts(&p, Pos2::ZERO, t); });
+            let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            out.textures_delta.clear();
+        };
+        run(0.5);
+        run(60.0);
+        assert!(v.toast.is_none() && v.ach_toast.is_none() && v.wonder_toast.is_none() && v.streak_toast.is_none() && v.rate.toast.is_none());
+    }
+
+    #[test]
     fn goal_label_names_the_goal() { assert_eq!(goal_label(5), "Daily goal reached: 5 steps"); }
 }

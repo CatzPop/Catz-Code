@@ -371,3 +371,4 @@ S369 2026-12-04 342 Shots at 800x500, 1000x600 (taken, not viewed), 2200x1200 re
 S370 2026-12-04 cleanup: no dead code, warnings or unwrap found; all files <=500 lines (lib.rs at 500). Added empty-iterator case to hidden_summary test (186 tests, check ok, 1600x900 shot ok).
 S371 2026-12-04 343 Save test: minimal old save loads with defaults (see check/test result in commit).
 S372 2026-12-04 344 Save test: duplicated key keeps last value, duplicate wonder dedupes (188 tests, check ok, 1600x900 shot ok).
+S373 2026-12-04 345 Toast test: all five toast slots set at once draw without panic and all expire after fading (slots are single, so a 20-burst can't occur; test covers the real max). 189 tests, check ok, 1600x900 shot ok.
