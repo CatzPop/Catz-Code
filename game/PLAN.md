@@ -588,5 +588,5 @@ Shot at 1600x900 is clean; the stats card is already long (33 rows), so new numb
 - [x] 539. Hole tooltip shows lifetime Matter per 1k tokens ("Yield", pure fn, tested).
 - [x] 540. (Skipped: no per-system token total is saved, only the global lifetime.)
 - [x] 541. Roster card tooltip for a needs-you chat shows how long it has waited (reuse wait_text), if not already there.
-- [ ] 542. Comms: hovering the header shows the busy/ready/need-you counts in words.
+- [x] 542. Comms: hovering the header shows the busy/ready/need-you counts in words.
 - [ ] 543. Shots 1000x600/800x500, check nothing changed.

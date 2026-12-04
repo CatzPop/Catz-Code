@@ -308,6 +308,9 @@ impl GameView {
         if achievements::bars_fit(rect.width(), rect.height()) { stats::draw(ui, &p, lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 },tl.y + 70.0, &mut self.stats_open, &self.save, stats::busiest(snap), stats::running_now(snap), stats::top_chat(snap), stats::closest_wonder(snap, &self.save.wonders), stats::waiting_now(snap)); } // after the goal bars so the card covers them
         let comms_rows = comms(&p, lay.comms, &chats, &systems, &self.notes);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
+        { let n = |l: Level| chats.iter().filter(|c| c.s.level == l).count();
+          let hr = Rect::from_min_size(lay.comms.min, Vec2::new(lay.comms.width(), 36.0));
+          ui.interact(hr, ui.scope_id().with("game_comms_head"), egui::Sense::hover()).on_hover_text(comms_tip::header_words(n(Level::You), n(Level::Busy), n(Level::Ready))); }
         for (r, i) in &cards {
             let ch = &chats[*i];
             let proj = ch.sys.map(|k| systems[k].name.as_str());

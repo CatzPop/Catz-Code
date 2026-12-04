@@ -576,3 +576,4 @@ S574 2026-12-04 537: weekly goal tooltip adds days left in the week (week_days_l
 S575 2026-12-04 538: shots at 1000x600, 800x500, 1600x900 look fine (no overlap/clipping); 277 tests pass; no code changed; plan has no open tasks left.
 S576 2026-12-04 539: hole tooltip adds 'Yield: N Matter per 1k tokens' (yield_line, tested); round 62 tasks added; tooltip is hover-only, not seen in a shot.
 S577 2026-12-04 541: needs-you roster card tooltip adds 'waiting Nm Ns' (you_wait_line, tested); 540 skipped (no per-system token total saved); 279 tests pass, shot ok; tooltip is hover-only, not seen.
+S578 2026-12-04 542: comms header tooltip lists need-you/busy/ready counts in words (header_words, tested); 280 tests pass, shot ok; tooltip is hover-only, not seen.

@@ -114,6 +114,15 @@ pub(crate) fn you_wait_line(level: crate::world::Level, last_ts: f64, now: f64) 
     format!("\n{}", waited(now - last_ts))
 }
 
+/// "2 chats need you, 1 busy, 3 ready" for the comms header tooltip; zero counts are left out, "all quiet" when nothing is counted.
+pub(crate) fn header_words(need: usize, busy: usize, ready: usize) -> String {
+    let mut parts = vec![];
+    if need > 0 { parts.push(format!("{need} {} you", if need == 1 { "chat needs" } else { "chats need" })); }
+    if busy > 0 { parts.push(format!("{busy} busy")); }
+    if ready > 0 { parts.push(format!("{ready} ready")); }
+    if parts.is_empty() { "all quiet".into() } else { parts.join(", ") }
+}
+
 /// "\ntoday: 12% of all tokens" for a chat's share of the day; "" when either number is unknown or zero.
 pub(crate) fn share_line(chat: Option<u64>, total: u64) -> String {
     match chat {
@@ -229,6 +238,13 @@ mod tests {
         let w = wrap(&"word ".repeat(100), 20, 3);
         assert_eq!(w.len(), 3);
         assert!(w[2].ends_with('…'));
+    }
+
+    #[test]
+    fn header_words_skip_zeros() {
+        assert_eq!(header_words(0, 0, 0), "all quiet");
+        assert_eq!(header_words(1, 0, 2), "1 chat needs you, 2 ready");
+        assert_eq!(header_words(2, 3, 0), "2 chats need you, 3 busy");
     }
 
     #[test]
