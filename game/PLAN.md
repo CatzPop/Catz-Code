@@ -501,6 +501,6 @@
 - [x] 478. Shot of an empty world (--projects 0 --chats 0) at 1280x720, note nits. (Clean; the 1.2M tokens figure is demo data.)
 - [x] 479. Shot at 2560x1440 with --projects 6 --chats 16, note nits.
 - [x] 480. Shot at 1100x650 with --projects 9 --chats 25, note nits.
-- [ ] 481. Fix the worst nit found by 478-480.
+- [x] 481. Fix the worst nit found by 478-480.
 - [ ] 482. Audit src (not tests) for runtime `unwrap`/`expect`/slice indexing that can panic; fix any found, add a test.
 - [ ] 483. Check no src file is over 500 lines; split stats.rs (455) if it grew.

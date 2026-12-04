@@ -231,6 +231,11 @@ impl GameView {
           let (ctrl, e, _) = paint::lane_geom(lay, c);
           let below = Rect::from_min_max(Pos2::new(c.x - hw, ny - 1.0), Pos2::new(c.x + hw, ny + 30.0));
           if (0..=24).any(|i| below.contains(paint::bez(c, ctrl, e, i as f32 / 40.0))) { ny = c.y - (ny - c.y) - 29.0; } }
+        // The pulsing next-step ring (radius up to 7) must not touch this system's own caption: drop the caption below the ring.
+        if let Some(rq) = pending_title.as_ref().map(|t| t.0) {
+            let hw = text_w(p, &name, bold(13.0)).max(text_w(p, &lit_label, semibold(10.0))) / 2.0 + 5.0;
+            if Rect::from_min_max(Pos2::new(c.x - hw, ny - 1.0), Pos2::new(c.x + hw, ny + 30.0)).expand(9.0).contains(rq) { ny = rq.y + 10.0; }
+        }
         { let pw = text_w(p, &name, bold(13.0)).max(text_w(p, &lit_label, semibold(10.0))); p.rect_filled(Rect::from_min_max(Pos2::new(c.x - pw / 2.0 - 5.0, ny - 1.0), Pos2::new(c.x + pw / 2.0 + 5.0, ny + 30.0)), 5.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150)); }
         text(p, Pos2::new(c.x + 1.0, ny + 1.0), Align2::CENTER_TOP, &name, bold(13.0), Color32::from_black_alpha(180));
         text(p, Pos2::new(c.x, ny), Align2::CENTER_TOP, &name, bold(13.0), Color32::WHITE);
