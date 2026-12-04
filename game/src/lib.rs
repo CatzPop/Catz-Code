@@ -319,7 +319,7 @@ impl GameView {
         let wtxt = if sd > 0 { format!("{wtxt} · {sd}-day streak") } else { wtxt };
         self.rate.sample(t, self.save.lifetime);
         let wtxt = match self.rate.per_min() {
-            Some(r) if r > 0 => { if r > self.save.best_rate { self.save.best_rate = r; self.save.best_rate_day = streak::today(); self.dirty = true; } format!("{wtxt} · +{r}/min") }
+            Some(r) if r > 0 => { if rate::beaten(self.save.best_rate, r, self.rate.toasted) && self.loaded { self.rate.toast = Some(t); self.rate.toasted = true; } if r > self.save.best_rate { self.save.best_rate = r; self.save.best_rate_day = streak::today(); self.dirty = true; } format!("{wtxt} · +{r}/min") }
             _ => wtxt,
         };
         let mut sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {} Matter{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
@@ -364,6 +364,7 @@ impl GameView {
             let a = milestones::alpha(t - t0);
             if a <= 0.0 && t - t0 > 0.3 { self.streak_toast = None; } else { streak::draw_toast(&p, tl + Vec2::new(2.0, 48.0), a, n); }
         }
+        if let (Some(t0), None, None, None, None) = (self.rate.toast, self.toast, self.ach_toast, &self.wonder_toast, self.streak_toast) { let a = milestones::alpha(t - t0); if a <= 0.0 && t - t0 > 0.3 { self.rate.toast = None; } else { rate::draw_toast(&p, tl + Vec2::new(2.0, 48.0), a, self.save.best_rate); } }
         let wn_all = self.save.wonders.len();
         for (i, (r, path)) in wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders).into_iter().enumerate() {
             ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all));

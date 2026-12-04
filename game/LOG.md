@@ -280,3 +280,4 @@ S278 2026-12-04 259 Stats card 'Upgrades bought' row (stats::upgrades_bought, ti
 S279 2026-12-04 260 Hole tooltip reset time: not possible, World has no 5h reset field (app would need to add e.g. five_hour_reset_secs to World via game_bridge.rs); no code change, marked skipped.
 S280 2026-12-04 cleanup: no dead code, no warnings, all files under 500 lines; stats rows test now looks rows up by label (reorder-proof) and checks labels are unique; check, 144 tests, 1600x900 shot ok.
 S281 2026-12-04 261 Roster needs-you count badge (pressure::badge_text, pulsing pill at roster right end when 2+ wait, test); check, 145 tests, 1600x900 shot ok (badge seen). lib.rs now 502 lines, split next cleanup.
+S282 2026-12-04 262 New-best-rate toast (rate::beaten/draw_toast, once per session, only when an earlier record exists, test); check, 146 tests, 1600x900 shot ok (toast itself not seen, needs a real record beaten). lib.rs 503 lines, split still due.

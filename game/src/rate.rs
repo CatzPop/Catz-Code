@@ -8,6 +8,23 @@ pub struct Rate {
     samples: Vec<(f32, u64)>,
     gain_t: Option<f32>,
     peak: (u64, u64),
+    /// Scene second the "new best rate" toast appeared; `toasted` keeps it to once per session.
+    pub toast: Option<f32>,
+    pub toasted: bool,
+}
+
+/// True when rate `r` beats a real earlier record `prev` (0 = no record yet, so no toast) and nothing was announced yet this session.
+pub fn beaten(prev: u64, r: u64, toasted: bool) -> bool { !toasted && prev > 0 && r > prev }
+
+/// Draws the "new best rate" toast pill at `at` (top-left) with fade `a` (0..1).
+pub fn draw_toast(p: &egui::Painter, at: egui::Pos2, a: f32, r: u64) {
+    use crate::look::{alpha, semibold};
+    use crate::paint::text;
+    use egui::{Align2, Color32, Rect, Stroke, Vec2};
+    let b = Rect::from_min_size(at, Vec2::new(250.0, 24.0));
+    p.rect_filled(b, 12.0, alpha(Color32::from_rgb(12, 36, 22), 0.85 * a));
+    p.rect_stroke(b, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(110, 230, 150), 0.8 * a)), egui::StrokeKind::Inside);
+    text(p, b.center(), Align2::CENTER_CENTER, &format!("New best rate: +{r}/min"), semibold(11.5), alpha(Color32::from_rgb(150, 245, 180), a));
 }
 
 impl Rate {
@@ -45,6 +62,14 @@ impl Rate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beaten_needs_a_record_and_fires_once() {
+        assert!(!beaten(0, 50, false));
+        assert!(!beaten(50, 50, false));
+        assert!(beaten(50, 51, false));
+        assert!(!beaten(50, 99, true));
+    }
 
     #[test]
     fn needs_data_then_averages() {
