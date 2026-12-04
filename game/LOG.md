@@ -602,3 +602,4 @@ S600 2026-12-04 cleanup: audit found no dead code, no file over 500 lines (large
 S601 2026-12-04 563: hovering "N systems" in the subtitle lists system names (hud::systems_tip, tested); 294 tests pass, shot ok; tooltip hover-only, not seen.
 S602 2026-12-04 564: hovering "N worlds" lists the 3 busiest systems by chat count (hud::worlds_tip, tested); 295 tests pass, shot ok; tooltip hover-only, not seen.
 S603 2026-12-04 565: roster card tooltip adds rank by tokens today (comms_tip::rank_line, tested); 296 tests pass, shot ok; tooltip hover-only, not seen.
+S604 2026-12-04 566: shots at 1000x600 and 800x500 reviewed, nothing broken; no code change.
