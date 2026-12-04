@@ -195,7 +195,7 @@ impl GameView {
         // Names on top of everything: a lone chat's, and any that needs you. Beside the planet, on the side away from the star.
         for (q, s, _) in planets.iter().filter(|(_, s, _)| labels || s.level == Level::You) {
             let name = fit(p, &s.name, semibold(10.0), 120.0);
-            let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 5.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 5.0, Align2::RIGHT_CENTER) };
+            let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 12.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 12.0, Align2::RIGHT_CENTER) };
             let at = *q + Vec2::new(dx, 0.0);
             text(p, at + Vec2::new(1.0, 1.0), align, &name, semibold(10.0), Color32::from_black_alpha(200));
             text(p, at, align, &name, semibold(10.0), if s.level == Level::You { ASK } else { white(if s.live { 0.85 } else { 0.4 }) });
