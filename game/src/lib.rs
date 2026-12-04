@@ -7,6 +7,7 @@
 // Moving: disk particles, orbiting planets, flowing lane dashes, star rays. Events come from diffing snapshots (see `GameView::events`):
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 pub mod demo;
+pub mod economy;
 pub mod look;
 pub mod save;
 pub mod world;
@@ -170,12 +171,14 @@ pub struct GameView {
     loaded: bool,
     dirty: bool,
     last_save: f32,
+    /// Tokens fed to the hole that are not yet a whole Matter.
+    carry: u64,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0 } }
 
     /// Never reads or writes the save file (tests, the demo window).
     pub fn without_save(mut self) -> Self { self.save_path = None; self }
@@ -204,6 +207,7 @@ impl GameView {
         for p in &snap.projects { if let Some(b) = &p.board { now.done.insert(p.path.clone(), b.steps.iter().filter(|s| s.status == Status::Done).map(|s| s.id).collect()); } }
         let stale = t - self.last_t > 1.0;
         if stale { self.fx.clear(); self.born.clear(); }
+        let mut earned = economy::Events::default();
         if let (Some(old), false, true) = (&self.seen, stale, snap.ready) {
             for ch in chats {
                 let s = ch.s;
@@ -214,11 +218,12 @@ impl GameView {
                     Some(&(was, _)) => {
                         if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
-                        if was == Level::Busy && s.level == Level::Ready { self.save.matter += 1; self.save.lifetime += 1; self.dirty = true; }
+                        if was == Level::Busy && s.level == Level::Ready { earned.chats_done += 1; }
                     }
                 }
                 if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
                     if is > was {
+                        earned.tokens += is - was;
                         let n = (1 + (is - was) / 20_000).min(4) as usize;
                         for k in 0..n { self.fx.push(Fx { t0: t + k as f32 * 0.18, kind: FxKind::Packet { path: path.clone(), col: tool_col(s.last_activity.as_deref()) } }); }
                     }
@@ -229,10 +234,12 @@ impl GameView {
                 let Some(b) = snap.projects.iter().find(|p| &p.path == path).and_then(|p| p.board.as_ref()) else { continue };
                 for st in b.steps.iter().filter(|st| ids.contains(&st.id) && !was.contains(&st.id)) {
                     self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
-                    self.save.matter += 3; self.save.lifetime += 3; self.dirty = true;
+                    earned.steps_done += 1;
                 }
             }
         }
+        let gain = economy::income(earned, &mut self.carry);
+        if gain > 0 { self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
         self.seen = if snap.ready { Some(now) } else { None };
         self.last_t = t;
@@ -278,7 +285,9 @@ impl GameView {
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
-        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · score {} (chat done +1, step done +3)", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
+        let mt = format!("{} MATTER", self.save.matter);
+        text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y), Align2::RIGHT_TOP, &mt, bold(22.0), Color32::from_rgb(255, 170, 70));
+        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected);

@@ -1,2 +1,3 @@
 S1 2026-12-04 save.rs: Save (matter, lifetime, upgrades) text file, tmp+rename, corrupt file moved aside, 4 tests; not wired into GameView yet (task 2). Wrote GAME.md + PLAN.md.
 S2 2026-12-04 wire Save into GameView: loads on first draw, score = lifetime Matter (chat done +1, step +3), saves every >=10 s when dirty; GameView::without_save() for tests/demo; check+test green, shot ok. Not verified: real save file round trip inside the app.
+S3 2026-12-04 economy.rs: pure income(events, carry) (chat +1, step +3, 50k tokens +1 with carry), wired into GameView::events, MATTER counter left of comms; check+test green, shot ok. Not verified: token income live in the app; subtitle can still run under comms below ~800px (task 11).
