@@ -76,4 +76,5 @@
 - [x] 75. Comms: collapse repeated identical lines ("x3") so the log is less noisy.
 - [x] 76. Planet labels ("Chat number 9") avoid overlapping ships/other labels near a crowded star. (N/A: planets have no always-on label, names only show in the hover tooltip and roster.)
 - [x] 77. Stats card: show achievements earned count "n/12" in the header. (Already done: "ACHIEVEMENTS n/total" in stats.rs.)
-- [ ] 78. Shots at 800x500/1000x600/2200x1200, fix overlaps.
+- [x] 78. Shots at 800x500/1000x600/2200x1200, fix overlaps. (Only WEEK label grazes Website "3/10 stars lit" at 800x500; left.)
+- [ ] 79. At small sizes nudge hole_labels (5H/WEEK) off system captions when they intersect.

@@ -78,3 +78,4 @@ S77 2026-12-04 Night owl achievement: 14th, saved night_owl flag set when a chat
 S78 2026-12-04 Comms collapse: identical lines merge into one 'x<n>' at newest time (paint::collapse_repeats), tested; 96 tests + check green, 1600x900 shot ok (demo has no repeats so not visible there).
 S79 2026-12-04 Planet labels: N/A, planets have no always-on labels (hover tooltip only); also closed 77 (stats header n/total already exists). No code change.
 S80 2026-12-04 Cleanup: removed the only compiler warning (unused mut in paint::comms), extended collapse_repeats test (empty/single); all files <500 lines, no dead code or runtime unwrap found; 96 tests + check green, 1600x900 shot ok.
+S81 2026-12-04 Shots 800x500/1000x600/2200x1200 reviewed: all fit; only the WEEK label grazes Website caption at 800x500 (cosmetic, added task 79). No code change.
