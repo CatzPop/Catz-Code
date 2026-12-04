@@ -372,3 +372,4 @@ S370 2026-12-04 cleanup: no dead code, warnings or unwrap found; all files <=500
 S371 2026-12-04 343 Save test: minimal old save loads with defaults (see check/test result in commit).
 S372 2026-12-04 344 Save test: duplicated key keeps last value, duplicate wonder dedupes (188 tests, check ok, 1600x900 shot ok).
 S373 2026-12-04 345 Toast test: all five toast slots set at once draw without panic and all expire after fading (slots are single, so a 20-burst can't occur; test covers the real max). 189 tests, check ok, 1600x900 shot ok.
+S374 2026-12-04 346 Meteor test: no shower, no payout with zero projects, timer rescheduled (190 tests, check ok, 1600x900 shot ok).

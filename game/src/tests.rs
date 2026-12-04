@@ -170,6 +170,23 @@ fn meteor_shower_pays_once() {
     assert_eq!(gv.lifetime(), meteor::reward(0), "paid once");
 }
 
+/// A due meteor shower with zero projects fires nothing and pays nothing, and the timer still moves on.
+#[test]
+fn meteor_none_without_projects() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(0, 0);
+    snap.ready = true;
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    gv.meteor_next = 0.15;
+    frame(&mut gv, &ctx, &snap, 0.2);
+    assert!(!gv.fx.iter().any(|x| matches!(x.kind, FxKind::Meteors { .. })), "no shower without a system");
+    assert_eq!(gv.lifetime(), 0);
+    assert!(gv.meteor_next > 0.2, "timer rescheduled");
+}
+
 /// After the scene was hidden (a gap over a second) or while the app has no data yet, changes only re-record: nothing scores.
 #[test]
 fn hidden_or_unready_scene_does_not_score() {
