@@ -480,3 +480,17 @@ fn nan_inf_and_out_of_range_pct_draw() {
         }
     }
 }
+
+/// Chats and projects that appear and vanish every frame (the app's list changes between polls) must draw without panic.
+#[test]
+fn chats_and_projects_churning_every_frame_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut gv = GameView::new().without_save();
+    for f in 0..60 {
+        let snap = demo::world(1 + f % 7, (f * 5) % 31);
+        frame(&mut gv, &ctx, &snap, f as f64 / 60.0);
+    }
+    let snap = demo::world(0, 0);
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, 2.0 + f as f64 / 60.0); }
+}

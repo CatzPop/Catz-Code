@@ -452,3 +452,11 @@
 - [x] 441. Shots at three sizes, review, note nits. (Nit: at ~600x450 the SINGULARITY title overlaps the "8 MATTER" readout, the HUD subtitle and "need you" status line collide with Classic/New buttons and lit-star labels.)
 - [x] 442. Small-size HUD: below ~700px wide, hide the title subtitle and shrink/shift title so it never overlaps the MATTER readout; add a layout test.
 - [x] 443. Small-size: hide the "N need you · busy" strip text and star-count labels when they would collide with planet labels.
+
+## Round 47 (S475)
+- [x] 444. Test: chats and projects appearing/vanishing every frame draw without panic.
+- [ ] 445. Test: project colours that are black, white or fully transparent still draw readable labels.
+- [ ] 446. Test: board stage None with steps all Done lights a Wonder once, not every frame.
+- [ ] 447. Test: save file with unknown extra fields and with truncated JSON loads (moves aside) without panic.
+- [ ] 448. Test: selecting a chat whose project was just removed draws.
+- [ ] 449. Shots at three sizes (1600x900, 1000x700, 700x500), review, note nits.
