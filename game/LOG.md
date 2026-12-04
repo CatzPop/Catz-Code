@@ -589,3 +589,4 @@ S587 2026-12-04 550: burn pill tooltip shows multiplier and 5h % (Burn::tip, tes
 S588 2026-12-04 551+552: 551 already existed (goal_tip); Matter counter tooltip now adds 'Spent on upgrades X of Y earned' (milestones::spent_line, tested); 287 tests pass, shot ok; tooltip is hover-only, not seen.
 S589 2026-12-04 553: comms row tooltip now names the chat (full title) and project (comms_tip::chat_lines, tested); 288 tests pass, shot ok; tooltip is hover-only, not seen.
 S590 2026-12-04 cleanup: check --all-targets has no warnings, no dead_code allows, no runtime unwrap, all files under 500 lines; nothing to change; 288 tests pass; no code touched.
+S591 2026-12-04 554: shots at 1000x600 and 800x500 look right (roster, comms, labels fit, no overlap); 288 tests pass; no code touched; PLAN has no open tasks left.
