@@ -276,7 +276,8 @@ impl GameView {
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
         let needs_rect = self.draw_roster_note(&p, &lay, &chats, t);
         let mt = format!("{} MATTER", self.save.matter);
-        text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y), Align2::RIGHT_TOP, &mt, bold(22.0), Color32::from_rgb(255, 170, 70));
+        let msz = hud::matter_size(lay.comms.left() - 16.0 - (tl.x + 175.0), mt.chars().count());
+        text(&p, Pos2::new(lay.comms.left() - 16.0, tl.y + (22.0 - msz) * 0.5), Align2::RIGHT_TOP, &mt, bold(msz), Color32::from_rgb(255, 170, 70));
         let streak = self.combo.streak(t);
         if streak > 0 {
             let left = self.combo.time_left(t);

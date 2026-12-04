@@ -46,6 +46,14 @@ impl GameView {
     }
 }
 
+/// Font size for the MATTER readout (22 at most): shrinks so it clears the title. `avail` is the room from the title's
+/// right edge to the readout's right edge; chars are estimated at 0.62 em wide for the bold font.
+pub(crate) fn matter_size(avail: f32, chars: usize) -> f32 {
+    let need = chars as f32 * 0.62;
+    if need <= 0.0 { return 22.0; }
+    (avail / need).clamp(11.0, 22.0)
+}
+
 /// Title subtitle: the longest wording that fits `room` px (6.8 px per char), falling back to the short form.
 pub(crate) fn subtitle(systems: usize, worlds: usize, today: u64, lifetime: u64, wtxt: &str, room: f32) -> String {
     let fits = |s: &str| s.chars().count() as f32 * 6.8 <= room;
@@ -58,7 +66,17 @@ pub(crate) fn subtitle(systems: usize, worlds: usize, today: u64, lifetime: u64,
 
 #[cfg(test)]
 mod tests {
-    use super::subtitle;
+    use super::{matter_size, subtitle};
+
+    #[test]
+    fn matter_size_shrinks_to_clear_title() {
+        assert_eq!(matter_size(1000.0, 12), 22.0);
+        let s = matter_size(120.0, 14);
+        assert!(s < 22.0 && s >= 11.0);
+        assert!(14.0 * 0.62 * s <= 120.0 || s == 11.0);
+        assert_eq!(matter_size(-50.0, 14), 11.0);
+        assert_eq!(matter_size(100.0, 0), 22.0);
+    }
 
     #[test]
     fn subtitle_fits_at_1000x600_with_huge_matter() {

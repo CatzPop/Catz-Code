@@ -450,5 +450,5 @@
 - [x] 439. Test: chat token fields at u64::MAX draw without panic.
 - [x] 440. Test: duplicate project paths and duplicate chat ids draw without panic.
 - [x] 441. Shots at three sizes, review, note nits. (Nit: at ~600x450 the SINGULARITY title overlaps the "8 MATTER" readout, the HUD subtitle and "need you" status line collide with Classic/New buttons and lit-star labels.)
-- [ ] 442. Small-size HUD: below ~700px wide, hide the title subtitle and shrink/shift title so it never overlaps the MATTER readout; add a layout test.
+- [x] 442. Small-size HUD: below ~700px wide, hide the title subtitle and shrink/shift title so it never overlaps the MATTER readout; add a layout test.
 - [ ] 443. Small-size: hide the "N need you · busy" strip text and star-count labels when they would collide with planet labels.
