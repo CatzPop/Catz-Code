@@ -153,6 +153,8 @@ impl GameView {
                     radial_glow(p, q, Vec2::splat(14.0 * sc.max(0.7) * og), col, (0.8 * og).min(1.0));
                     p.circle_filled(q, 2.4 * og.sqrt(), Color32::WHITE);
                 } else if Some(from + k) == next {
+                    // Ring (radius up to 7) must keep 8px from the HUD buttons: otherwise ring and tag are both left out.
+                    if lay.buttons.iter().any(|r| r.expand(15.0).contains(q)) { continue; }
                     let pu = 0.5 + 0.5 * (t * 4.0).sin();
                     p.circle_stroke(q, 4.0 + pu * 3.0, Stroke::new(1.5, white(0.4 + pu * 0.6)));
                     let title = fit(p, &format!("{}. {}", s.id, s.title), semibold(10.5), 170.0 * sc.max(0.8));
