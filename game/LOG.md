@@ -480,3 +480,4 @@ S478 2026-12-04 447: test file_with_extra_fields_loads_and_truncated_file_moves_
 S479 2026-12-04 448: test selected_chat_of_removed_project_draws (project removed, then selected chat removed; dangling project indices); 252 tests pass, 1600x900 shot clean; test-only.
 S480 2026-12-04 cleanup: two test-only clippy tidies (Save struct init in stats.rs, Case type alias in achievements_tests.rs); 252 tests pass, 1600x900 shot clean; lib.rs is at 500 lines, split draw() next cleanup.
 S481 2026-12-04 449: shots at 1600x900, 1000x700, 700x500 reviewed, all clean except at 700x500 the 5H/WEEK lane labels overlap the Catz Code planet and Website label (added as task 450); no code change.
+S482 2026-12-04 450: 5H/WEEK labels now dodge the system planets too (64 px box per system added to the avoid list in lib.rs); 252 tests pass, 700x500 and 1600x900 shots clean; lib.rs still 500 lines, split draw() next cleanup.
