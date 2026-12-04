@@ -513,3 +513,4 @@ S511 2026-12-04 476: 1366x768 --projects 12 --chats 40 shot viewed, clean; nit: 
 S512 2026-12-04 477: next-step ring is skipped when it would touch another system's caption (scene.rs); 1366x768 12-project shot clean, 261 tests pass; hover/clicks not checked; no open tasks left (next session: new tasks).
 S513 2026-12-04 478: empty-world 1280x720 shot viewed, clean; added round 52 (tasks 478-483); no code change so check/test not rerun; hover/clicks not checked.
 S514 2026-12-04 479: 2560x1440 --projects 6 --chats 16 shot viewed, clean, no nits; no code change so check/test not rerun; hover/clicks not checked; tasks 480-483 open.
+S515 2026-12-04 480: 1100x650 --projects 9 --chats 25 shot viewed, clean; nit: Catz Code's next-step ring sits close above its name label (touching at most, for 481); no code change so check/test not rerun; hover/clicks not checked; tasks 481-483 open.
