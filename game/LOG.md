@@ -74,3 +74,4 @@ S73 2026-12-04 upgrade panel: unaffordable buy buttons show the cost greyed with
 S74 2026-12-04 shots at small sizes: stats card overflowed at 800x500, now two columns when the stacked card won't fit (wide_layout, tested) and drawn after the goal bars; 92 tests + check green, 800x500 --stats and 1600x900 shots ok; 2200x1200 not re-shot.
 S75 2026-12-04 Big spender achievement: 12th achievement at 1k Matter spent, tested; labels crowding near Roblox obby star seen in 2200x1200 shot, queued as task 76.
 S76 2026-12-04 Maxed system achievement: 13th, any system with all 4 system upgrades at level 10, tested; 94 tests + check green, 800x500 --stats shot fits (2/13 header).
+S77 2026-12-04 Night owl achievement: 14th, saved night_owl flag set when a chat finishes 00:00-05:00 UTC (no local-time source), tested; 95 tests + check green, 800x500 --stats shot fits (2/14).

@@ -38,6 +38,8 @@ pub struct Save {
     pub best_rate: u64,
     /// Matter spent on upgrades over all runs.
     pub spent: u64,
+    /// A chat finished between 00:00 and 05:00 (UTC) at least once.
+    pub night_owl: bool,
 }
 
 impl Save {
@@ -45,7 +47,7 @@ impl Save {
     pub fn set_level(&mut self, path: &str, key: &str, lv: u32) { self.upgrades.entry(path.to_string()).or_default().insert(key.to_string(), lv); }
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\nsteps_week {}\nsteps_week_n {}\nbest_steps_week {}\ndays_played {}\ntokens_fed {}\nbest_rate {}\nspent {}\n", self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.steps_week, self.steps_week_n, self.best_steps_week, self.days_played, self.tokens_fed, self.best_rate, self.spent);
+        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\nsteps_week {}\nsteps_week_n {}\nbest_steps_week {}\ndays_played {}\ntokens_fed {}\nbest_rate {}\nspent {}\nnight_owl {}\n", self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day, self.steps_week, self.steps_week_n, self.best_steps_week, self.days_played, self.tokens_fed, self.best_rate, self.spent, self.night_owl as u8);
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
@@ -75,6 +77,7 @@ impl Save {
                 "tokens_fed" => out.tokens_fed = rest.trim().parse().ok()?,
                 "best_rate" => out.best_rate = rest.trim().parse().ok()?,
                 "spent" => out.spent = rest.trim().parse().ok()?,
+                "night_owl" => out.night_owl = rest.trim() == "1",
                 "steps_day" => out.steps_day = rest.trim().parse().ok()?,
                 "steps_day_n" => out.steps_day_n = rest.trim().parse().ok()?,
                 "best_steps_day" => out.best_steps_day = rest.trim().parse().ok()?,
@@ -139,7 +142,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, steps_week: 2900, steps_week_n: 7, best_steps_week: 12, days_played: 4, tokens_fed: 777, best_rate: 55, spent: 31, ..Default::default() };
+        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, steps_week: 2900, steps_week_n: 7, best_steps_week: 12, days_played: 4, tokens_fed: 777, best_rate: 55, spent: 31, night_owl: true, ..Default::default() };
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);
         s.wonders.insert("D:/Projects/My App".to_string());

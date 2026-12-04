@@ -17,8 +17,15 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("30-day streak", s.best_streak >= 30),
         ("Big spender (1k spent)", s.spent >= 1_000),
         ("Maxed system", maxed_system(s)),
+        ("Night owl (chat done 0-5h)", s.night_owl),
     ]
 }
+
+/// True when `secs` since 1970 falls between 00:00 and 05:00 UTC.
+pub fn is_night(secs: u64) -> bool { secs % 86_400 < 5 * 3_600 }
+
+/// Seconds since 1970 now; 0 if the clock is before that.
+pub fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 /// True when some system has every system-scope upgrade at the top level.
 pub fn maxed_system(s: &save::Save) -> bool {
@@ -152,6 +159,14 @@ mod tests {
         assert!(!maxed_system(&s));
         s.set_level("p", "relay", upgrades::MAX_LEVEL);
         assert!(list(&s)[12].1);
+    }
+
+    #[test]
+    fn night_hours_are_midnight_to_five_utc() {
+        assert!(is_night(0) && is_night(4 * 3_600 + 3_599) && is_night(86_400 * 7 + 60));
+        assert!(!is_night(5 * 3_600) && !is_night(86_399));
+        assert!(!list(&save::Save::default())[13].1);
+        assert!(list(&save::Save { night_owl: true, ..Default::default() })[13].1);
     }
 
     #[test]
