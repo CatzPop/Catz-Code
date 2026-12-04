@@ -494,3 +494,4 @@ S492 2026-12-04 459: chat name labels beside planets clamped inside the layout e
 S493 2026-12-04 460: already fixed by the caption-collision rule in hud.rs (note hidden when no free spot); 700x500 shot shows no status line over a system; 257 tests pass; no code change; no tasks left open.
 S494 2026-12-04 461: next-step tags now placed after all system captions are known (PendingTag + flush_tags in scene.rs); 257 tests pass, 1000x700 shot checked (Synth tag clear of Bot), 1600x900 renders; hover/clicks not checked; tasks 462-466 open.
 S495 2026-12-04 462: chat name labels now nudge up/down (13/26px) until clear of earlier captions (scene.rs); 257 tests pass, 1000x700 30-chat shot shows Roblox obby names apart, 1600x900 renders; hover/clicks not checked; tasks 463-466 open.
+S496 2026-12-04 463: test step_tags_clear_of_system_captions (10 projects, 1000x700 and 1600x900) passes with no code change; 258 tests pass, 1600x900 shot fine; tasks 464-466 open.

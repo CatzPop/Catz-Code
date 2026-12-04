@@ -26,6 +26,32 @@ fn step_tags_clear_of_hud_buttons() {
     assert!(seen > 0, "no tag was ever drawn, the test checks nothing");
 }
 
+/// After `flush_tags`, no shown tag overlaps a system caption (`captions` minus the tags themselves).
+#[test]
+fn step_tags_clear_of_system_captions() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut seen = 0;
+    for (w, h) in [(1000.0, 700.0), (1600.0, 900.0)] {
+        let snap = demo::world(10, 8);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+        let mut gv = GameView::new().without_save();
+        for f in 0..3 {
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f as f64 / 60.0), ..Default::default() };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+            let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, &snap, rect, None); });
+            out.textures_delta.clear();
+        }
+        seen += gv.tags_shown.len();
+        for t in &gv.tags_shown {
+            for c in gv.captions.iter().filter(|c| !gv.tags_shown.contains(c)) {
+                assert!(!c.intersects(*t), "{w}x{h}: tag {t:?} overlaps caption {c:?}");
+            }
+        }
+    }
+    assert!(seen > 0, "no tag was ever drawn, the test checks nothing");
+}
+
 /// Next-step ring markers (radius up to 7) keep 8px from every HUD button, also at the smallest sizes.
 #[test]
 fn step_rings_clear_of_hud_buttons() {
