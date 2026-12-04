@@ -81,6 +81,26 @@ impl GameView {
     }
 }
 
+impl GameView {
+    /// The "Back from the void" toast for a stale (10m+) needs-you chat answered, shown only when no other toast is up.
+    pub(crate) fn draw_void_toast(&mut self, p: &Painter, tl: Pos2, t: f32) {
+        let Some(t0) = self.void_toast else { return };
+        let a = milestones::alpha(t - t0);
+        if a <= 0.0 && t - t0 > 0.3 { self.void_toast = None; return; }
+        if self.toast.is_some() || self.ach_toast.is_some() || self.wonder_toast.is_some() || self.streak_toast.is_some() || self.rate.toast.is_some() || self.first_toast.is_some() || self.one_step_toast.is_some() || milestones::alpha(t - self.goal_flash) > 0.0 { return; }
+        let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
+        p.rect_filled(r, 12.0, alpha(Color32::from_rgb(24, 16, 40), 0.85 * a));
+        p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(190, 150, 255), 0.8 * a)), egui::StrokeKind::Inside);
+        text(p, r.center(), Align2::CENTER_CENTER, VOID_LABEL, semibold(11.5), alpha(Color32::from_rgb(210, 185, 255), a));
+    }
+}
+
+/// Text of the stale-answer toast.
+pub(crate) const VOID_LABEL: &str = "Back from the void: stale chat answered";
+
+/// A needs-you chat that waited `secs` scene seconds counts as stale (10+ minutes, same as `comms::is_stale`).
+pub(crate) fn is_stale_wait(secs: f32) -> bool { secs > 600.0 }
+
 /// True when a step just took a board from 2+ left to exactly 1 left (`was` and `now` are done counts of `total` steps).
 pub(crate) fn one_step_left(was: usize, now: usize, total: usize) -> bool { now > was && total >= 2 && now + 1 == total }
 
@@ -105,6 +125,14 @@ mod tests {
         assert!(!one_step_left(0, 1, 1));
         assert!(!one_step_left(1, 2, 4));
         assert!(one_step_label("a").contains('a'));
+    }
+
+    #[test]
+    fn stale_wait_needs_over_ten_minutes() {
+        assert!(!is_stale_wait(600.0));
+        assert!(is_stale_wait(601.0));
+        assert!(!is_stale_wait(5.0));
+        assert!(VOID_LABEL.starts_with("Back"));
     }
 
     #[test]

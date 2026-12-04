@@ -191,6 +191,8 @@ pub struct GameView {
     first_toast: Option<(String, f32)>,
     /// One-step-from-Wonder toast: the system's short name and the scene second it appeared.
     one_step_toast: Option<(String, f32)>,
+    /// "Back from the void" toast: the scene second a stale needs-you chat was answered.
+    void_toast: Option<f32>,
     /// Daily-goal bar: whether the goal was already met on the last frame (None = not seen yet) and the scene second it was reached.
     goal_met: Option<bool>,
     goal_flash: f32,
@@ -206,7 +208,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), name_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), answered_run: 0, peak_waiting: 0, finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, wonder_toast: None, streak_toast: None, first_toast: None, one_step_toast: None, goal_met: None, goal_flash: f32::NEG_INFINITY, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), name_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), answered_run: 0, peak_waiting: 0, finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, wonder_toast: None, streak_toast: None, first_toast: None, one_step_toast: None, void_toast: None, goal_met: None, goal_flash: f32::NEG_INFINITY, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
 
     /// Matter earned over all runs: the score.
     pub fn lifetime(&self) -> u64 { self.save.lifetime }
@@ -339,6 +341,7 @@ impl GameView {
           self.draw_goal_toast(&p, tl, t);
           self.draw_first_toast(&p, tl, t);
           self.draw_one_step_toast(&p, tl, t);
+          self.draw_void_toast(&p, tl, t);
           let (rd, rw) = achievements::goal_rects(at);
           ui.interact(rd, ui.scope_id().with("game_goal_day"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, false));
           ui.interact(rw, ui.scope_id().with("game_goal_week"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, true)); }
