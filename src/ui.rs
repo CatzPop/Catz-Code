@@ -51,7 +51,7 @@ fn kind_label(k: &str) -> &str { match k { "dashboard" => "💬 chat", "backgrou
 pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { YOU } else { OK } }
 
 #[derive(Clone, PartialEq)]
-pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** Game mode's tech cards. */ Tech, /** Game mode's events. */ Events, /** Game mode's outposts, planets and buildings. */ Planets, /** Game mode's civic, edicts and traditions. */ Policy }
+pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
@@ -153,7 +153,7 @@ pub struct Ui {
     /// Dev board: the board tab last shown, reopened by the sidebar button ("" = first with work left).
     board_plan_proj_last: String,
     /// Game mode's scene and its animation state.
-    game: crate::game::GameView,
+    game: catz_game::GameView,
 }
 
 /// The project a folder belongs to: the one with the longest path that is `cwd` or holds it.
@@ -219,7 +219,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
-            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: crate::game::GameView::new() }
+            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new() }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -270,7 +270,7 @@ impl Ui {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let mut snap = self.b.snapshot.read().unwrap().clone();
         if self.demo.as_deref() == Some("many") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
-        if self.demo.as_deref() == Some("empire") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); self.game.demo_empire(); }
+        if self.demo.as_deref() == Some("empire") { let mut s = (*snap).clone(); demo_sessions(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("max") { let mut s = (*snap).clone(); demo_max(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
@@ -283,7 +283,7 @@ impl Ui {
             // (the same views as the classic UI). Esc / ✕ closes it. Toasts and dialogs still show over it.
             self.shortcuts(ui, &snap);
             self.focus_search = false; // no search box here
-            if matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Tech | Sel::Events | Sel::Planets | Sel::Policy) {
+            if matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_)) {
                 let full = ui.ctx().content_rect();
                 let board = matches!(self.sel, Sel::Board(_));
                 let w = (full.width() * if board { 0.55 } else { 0.47 }).clamp(400.0, if board { 900.0 } else { 760.0 }).min(full.width() - 320.0);
@@ -293,20 +293,16 @@ impl Ui {
             }
             let sel_id = match &self.sel { Sel::Session(id) => Some(id.clone()), _ => None };
             let mut act = None;
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| { let r = ui.max_rect(); act = self.game.draw(ui, &snap, r, sel_id.as_deref()); });
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| { let r = ui.max_rect(); act = self.game.draw(ui, &crate::game_bridge::world(&snap), r, sel_id.as_deref()); });
             match act {
-                Some(crate::game::GameAction::Classic) => { self.prefs.game = false; self.prefs.save(); }
-                Some(crate::game::GameAction::Chat(id)) => self.select(Sel::Session(id)),
-                Some(crate::game::GameAction::Board(p)) => {
+                Some(catz_game::GameAction::Classic) => { self.prefs.game = false; self.prefs.save(); }
+                Some(catz_game::GameAction::Chat(id)) => self.select(Sel::Session(id)),
+                Some(catz_game::GameAction::Board(p)) => {
                     // A board you had closed opens again when you click its star.
                     if self.prefs.closed_boards.remove(&p) { self.prefs.save(); }
                     self.select(Sel::Board(p));
                 }
-                Some(crate::game::GameAction::Tech) => self.select(if self.sel == Sel::Tech { Sel::None } else { Sel::Tech }),
-                Some(crate::game::GameAction::Events) => self.select(if self.sel == Sel::Events { Sel::None } else { Sel::Events }),
-                Some(crate::game::GameAction::Planets) => self.select(Sel::Planets),
-                Some(crate::game::GameAction::Policy) => self.select(if self.sel == Sel::Policy { Sel::None } else { Sel::Policy }),
-                Some(crate::game::GameAction::New) => { let p = self.default_project(&snap); self.select(Sel::New(p)); }
+                Some(catz_game::GameAction::New) => { let p = self.default_project(&snap); self.select(Sel::New(p)); }
                 None => {}
             }
             self.toasts(ui);
@@ -353,7 +349,7 @@ impl Ui {
                 Sel::New(p) => self.new_chat(ui, &snap, &p),
                 Sel::Board(p) => self.board_view(ui, &snap, &p),
                 Sel::Usage => self.usage_view(ui, &snap),
-                Sel::None | Sel::Tech | Sel::Events | Sel::Planets | Sel::Policy => self.overview(ui, &snap),
+                Sel::None => self.overview(ui, &snap),
             });
         self.toasts(ui);
         self.add_project_window(ui);
@@ -370,10 +366,6 @@ impl Ui {
         let title = match &sel {
             Sel::Session(_) => "Chat".to_string(),
             Sel::New(_) => "New chat".to_string(),
-            Sel::Tech => "Tech".to_string(),
-            Sel::Events => "Events".to_string(),
-            Sel::Planets => "Planets".to_string(),
-            Sel::Policy => "Policy".to_string(),
             Sel::Board(p) => snap.projects.iter().find(|x| &x.path == p).map_or("Dev board".to_string(), |x| format!("Dev board · {}", x.name)),
             _ => String::new(),
         };
@@ -389,10 +381,6 @@ impl Ui {
             Sel::Session(id) => self.detail(ui, snap, &id),
             Sel::New(p) => self.new_chat(ui, snap, &p),
             Sel::Board(p) => self.board_view(ui, snap, &p),
-            Sel::Tech => self.game.tech_panel(ui),
-            Sel::Events => self.game.events_panel(ui),
-            Sel::Planets => self.game.planets_panel(ui),
-            Sel::Policy => self.game.policy_panel(ui),
             _ => {}
         }
     }
