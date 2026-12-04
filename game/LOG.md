@@ -228,3 +228,4 @@ S226 2026-12-04 211 Comms needs-you pinning already exists (paint::comms_order, 
 S227 2026-12-04 212 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps except roster note end brushes Roblox obby label at 800x500 (minor, not fixed); no code change.
 S228 2026-12-04 213 Roster note now lifts upward clear of system captions (dodge_y picked downward first, so own upward loop); check, 120 tests, 800x500 + 1600x900 shots ok; planned 214-219.
 S229 2026-12-04 214 lift_above moved to paint.rs with test (lib.rs uses it); check, 121 tests, 1600x900 shot ok.
+S230 2026-12-04 cleanup: no file over 500 lines, no warnings or dead code; added lift_above boundary test (stepped, bounded, keeps 2px gap); check, 122 tests, 1600x900 shot ok.
