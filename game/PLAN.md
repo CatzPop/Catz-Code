@@ -286,5 +286,5 @@
 - [x] 285. Stats card: "Chats running now" row with tooltip.
 - [x] 286. Planet tooltip: show context percent as a short bar of blocks.
 - [x] 287. Comms title shows busy count when nothing needs you.
-- [ ] 288. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 288. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] S310 cleanup: comms code split out of paint.rs into comms.rs.
