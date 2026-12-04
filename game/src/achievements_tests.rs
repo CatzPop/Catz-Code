@@ -1,5 +1,16 @@
 use super::*;
 
+#[test]
+fn goal_tip_says_steps_left_and_streak() {
+    let mut s = save::Save { steps_day: 100, steps_day_n: 4, last_day: 100, streak: 3, ..Default::default() };
+    let t = goal_tip(&s, 100, false);
+    assert!(t.contains("1 more step to finish today (4/5)") && t.contains("Day streak: 3"), "{t}");
+    s.steps_day_n = 5;
+    assert!(goal_tip(&s, 100, false).contains("Goal reached today"));
+    let w = goal_tip(&s, 105, true);
+    assert!(w.contains("more steps to finish this week") && w.contains("No day streak"), "{w}");
+}
+
 fn earned(s: &save::Save, name: &str) -> bool {
     let l = list(s);
     assert!(l.iter().any(|a| a.0 == name), "no achievement named {name}");

@@ -152,6 +152,22 @@ pub fn draw_goal(p: &egui::Painter, at: egui::Pos2, s: &save::Save, today: u64) 
     bar(p, at + egui::Vec2::new(0.0, 13.0), week_progress(s, today), "this week");
 }
 
+/// Hover text for a goal bar: steps left and the current day streak. `week` picks the weekly bar.
+pub fn goal_tip(s: &save::Save, today: u64, week: bool) -> String {
+    let (n, goal) = if week { week_progress(s, today) } else { goal_progress(s, today) };
+    let span = if week { "this week" } else { "today" };
+    let left = if n >= goal { format!("Goal reached {span}: {n}/{goal} steps done.") } else { format!("{} more step{} to finish {span} ({n}/{goal}).", goal - n, if goal - n == 1 { "" } else { "s" }) };
+    let st = streak::shown(s.last_day, s.streak, today);
+    let st = if st > 0 { format!("Day streak: {st} (any Matter earned keeps it going).") } else { "No day streak yet: earn Matter today to start one.".to_string() };
+    format!("{left}\n{st}")
+}
+
+/// Hover areas of the two goal bars drawn by `draw_goal` at `at`: (today, week).
+pub fn goal_rects(at: egui::Pos2) -> (egui::Rect, egui::Rect) {
+    let r = egui::Rect::from_min_size(at, egui::Vec2::new(215.0, 13.0));
+    (r, r.translate(egui::Vec2::new(0.0, 13.0)))
+}
+
 fn bar(p: &egui::Painter, at: egui::Pos2, (n, goal): (u32, u32), label: &str) {
     let col = if n >= goal { egui::Color32::from_rgb(0xff, 0xd7, 0x7a) } else { egui::Color32::from_rgb(0x7a, 0xc0, 0xff) };
     let bar = egui::Rect::from_min_size(at + egui::Vec2::new(0.0, 5.0), egui::Vec2::new(90.0, 4.0));
