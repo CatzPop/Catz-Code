@@ -25,6 +25,7 @@ fn numeric_thresholds_split_exactly() {
         ("Combo of 50", |s, n| s.best_combo = n as _, 50),
         ("Combo of 60", |s, n| s.best_combo = n as _, 60),
         ("Combo of 70", |s, n| s.best_combo = n as _, 70),
+        ("Combo of 80", |s, n| s.best_combo = n as _, 80),
         ("10k Matter", |s, n| s.lifetime = n, 10_000),
         ("1M Matter", |s, n| s.lifetime = n, 1_000_000),
         ("100M Matter", |s, n| s.lifetime = n, 100_000_000),
