@@ -434,4 +434,4 @@
 - [x] 427. Test: project and chat names that are empty, very long (5000 chars) or contain newlines/emoji draw.
 - [x] 428. Test: selected id that matches no chat draws; selecting every chat in turn draws.
 - [x] 429. Test: clicking the centre of every layout system and the hole never panics (no input beyond pointer events).
-- [ ] 430. Shots at three sizes, review, note nits.
+- [x] 430. Shots at three sizes, review, note nits. (1600x900, 800x500 reviewed clean; no nits.)
