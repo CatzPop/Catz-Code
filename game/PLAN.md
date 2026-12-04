@@ -3,7 +3,7 @@
 - [x] 2. Wire Save into GameView: load on first draw, `score` becomes lifetime matter earned; throttled save (every ~10 s when dirty).
 - [x] 3. `economy.rs`: pure fn income from events (packet tokens, chat done, step done) with tests; Matter counter in the title.
 - [x] 4. Upgrade catalogue (`upgrades.rs`): data table, cost curve, effect lookup, tests.
-- [ ] 5. Click a star: small panel listing its upgrades with cost, buy button (Matter), hit-testing tested via layout fn.
+- [x] 5. Click a star: small panel listing its upgrades with cost, buy button (Matter), hit-testing tested via layout fn.
 - [ ] 6. Visual effect of Beacon/Observatory/Shipyard levels on the star (rings, brighter bursts, extra ships).
 - [ ] 7. Attention combo: multiplier rises when a "needs you" chat is answered fast, shown in the HUD.
 - [ ] 8. Wonders: fully lit constellation grants a permanent bonus and a halo; saved.

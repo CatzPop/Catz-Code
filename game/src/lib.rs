@@ -9,6 +9,7 @@
 pub mod demo;
 pub mod economy;
 pub mod look;
+pub mod panel;
 pub mod save;
 pub mod upgrades;
 pub mod world;
@@ -174,15 +175,20 @@ pub struct GameView {
     last_save: f32,
     /// Tokens fed to the hole that are not yet a whole Matter.
     carry: u64,
+    /// Project path of the star whose upgrade panel is open.
+    panel: Option<String>,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None } }
 
     /// Never reads or writes the save file (tests, the demo window).
     pub fn without_save(mut self) -> Self { self.save_path = None; self }
+
+    /// Opens a star's upgrade panel with some Matter in hand (the demo's `--panel`).
+    pub fn demo_panel(&mut self, path: &str, matter: u64) { self.panel = Some(path.to_string()); self.save.matter = matter; }
 
     /// Matter earned over all runs: the score.
     pub fn lifetime(&self) -> u64 { self.save.lifetime }
@@ -299,7 +305,12 @@ impl GameView {
         // Clicks: one sense over the whole scene, the target picked from the pointer (roster card, else the nearest planet, else a star).
         // Registered before the buttons, so those still get their own clicks.
         let scene = ui.interact(rect, egui::Id::unique("game_scene"), egui::Sense::click());
-        let hit = scene.hover_pos().and_then(|q| {
+        // The open upgrade panel sits on top: it takes the pointer before anything under it.
+        let open = self.panel.as_ref().and_then(|path| systems.iter().position(|s| &s.path == path));
+        if open.is_none() { self.panel = None; }
+        let play = open.map(|i| panel::panel_layout(lay.systems[i], rect, upgrades::CATALOGUE.len()));
+        let on_panel = match (&play, scene.hover_pos()) { (Some(l), Some(q)) => l.hit(q), _ => None };
+        let hit = scene.hover_pos().filter(|_| on_panel.is_none()).and_then(|q| {
             if let Some(&(_, i)) = cards.iter().find(|(r, _)| r.contains(q)) { return Some(Hit::Chat(i)); }
             if lay.roster_rows > 0 && lay.roster.contains(q) { return None; }
             let near = chats.iter().enumerate().filter_map(|(i, ch)| self.planet_at.get(&ch.s.id).map(|c| (i, c.distance(q))))
@@ -313,8 +324,23 @@ impl GameView {
         if let Some(h) = hit.as_ref() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if scene.clicked() {
-                act = match h { Hit::Chat(i) => Some(GameAction::Chat(chats[*i].s.id.clone())), Hit::Star(i) => Some(GameAction::Board(systems[*i].path.clone())) };
+                match h {
+                    Hit::Chat(i) => act = Some(GameAction::Chat(chats[*i].s.id.clone())),
+                    Hit::Star(i) => { let path = systems[*i].path.clone(); self.panel = if self.panel.as_deref() == Some(path.as_str()) { None } else { Some(path) }; }
+                }
             }
+        } else if scene.clicked() && on_panel.is_none() { self.panel = None; }
+        if let (Some(i), Some(l)) = (open, &play) {
+            if on_panel.is_some_and(|h| h != panel::PanelHit::Inside) { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if scene.clicked() {
+                match on_panel {
+                    Some(panel::PanelHit::Close) => self.panel = None,
+                    Some(panel::PanelHit::Board) if systems[i].board.is_some() => act = Some(GameAction::Board(systems[i].path.clone())),
+                    Some(panel::PanelHit::Buy(k)) => { if panel::buy(&mut self.save, &systems[i].path, k) { self.dirty = true; } }
+                    _ => {}
+                }
+            }
+            panel::draw(&p, l, &systems[i].name, systems[i].color, &self.save, &systems[i].path, on_panel, systems[i].board.is_some());
         }
 
         // Buttons under the title (beside it they run into the comms box once the side panel narrows the scene).
@@ -342,7 +368,7 @@ impl GameView {
                     let n = s.chats.len();
                     let board = s.board.map_or("no board yet".to_string(), |b| format!("board {}/{} done", b.done(), b.steps.len()));
                     vec![(s.name.clone(), bold(12.5), Color32::WHITE), (format!("{n} chat{} · {board}", if n == 1 { "" } else { "s" }), FontId::monospace(10.5), alpha(s.color, 0.95)),
-                        ("click: open its Dev board".into(), FontId::proportional(10.0), DIMV)]
+                        ("click: upgrades and its Dev board".into(), FontId::proportional(10.0), DIMV)]
                 }
             };
             tooltip(&ui.painter_at(rect), q, rect, &lines);

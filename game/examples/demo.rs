@@ -46,6 +46,8 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions { viewport: vb, ..Default::default() };
     eframe::run_native("catz-game-demo", opts, Box::new(move |cc| {
         catz_game::look::fonts(&cc.egui_ctx);
-        Ok(Box::new(Demo { game: catz_game::GameView::new().without_save(), world: catz_game::demo::world(projects, chats), shot, start: std::time::Instant::now(), asked: false, last: String::new() }))
+        let mut game = catz_game::GameView::new().without_save();
+        if args.iter().any(|a| a == "--panel") { game.demo_panel("D:/p1", 20); }
+        Ok(Box::new(Demo { game, world: catz_game::demo::world(projects, chats), shot, start: std::time::Instant::now(), asked: false, last: String::new() }))
     }))
 }
