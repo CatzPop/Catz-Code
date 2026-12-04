@@ -152,6 +152,14 @@ fn list_names_unique_and_fresh_save_earns_none() {
 }
 
 #[test]
+fn list_names_stay_short_and_trimmed() {
+    for (n, _) in list(&save::Save::default()) {
+        assert_eq!(n, n.trim(), "untrimmed name {n:?}");
+        assert!(n.chars().count() <= 40, "name too long for the panel: {n}");
+    }
+}
+
+#[test]
 fn list_length_is_stable_across_saves() {
     let a = list(&save::Save::default()).len();
     let b = list(&save::Save { steps_done: 5000, best_combo: 50, ..Default::default() }).len();

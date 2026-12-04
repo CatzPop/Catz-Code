@@ -208,3 +208,4 @@ S206 2026-12-04 193 Shots at 800x500 and 2200x1200 reviewed: no overlaps or clip
 S207 2026-12-04 194 Achievement "Combo of 100" added with table test row; check, tests, 1600x900 shot ok.
 S208 2026-12-04 195 Achievement "400000 steps done" added with table test row; check, 115 tests, 1600x900 shot ok.
 S209 2026-12-04 196 Achievement "500T Matter" added with table test row; check, 115 tests, 1600x900 shot ok.
+S210 2026-12-04 cleanup: no dead code, warnings or files over 500 lines found; added achievement-name length/trim test; check, 116 tests, shot ok.
