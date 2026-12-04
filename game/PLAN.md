@@ -68,5 +68,5 @@
 - [x] 67. Hover on the STATS pill hints "click for lifetime numbers".
 - [x] 68. Achievement "7-day streak" and "30-day streak".
 - [x] 69. Hole tooltip: hover the black hole shows 5h and week percent plus reset hint.
-- [ ] 70. Upgrade panel: show Matter cost of the next level greyed when unaffordable with how much is missing.
+- [x] 70. Upgrade panel: show Matter cost of the next level greyed when unaffordable with how much is missing.
 - [ ] 71. Shots at 800x500/1000x600/2200x1200, fix overlaps.

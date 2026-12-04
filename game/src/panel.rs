@@ -91,12 +91,21 @@ pub fn draw(p: &Painter, lay: &PanelLayout, name: &str, col: Color32, save: &Sav
         let hot = can && hover == Some(PanelHit::Buy(i));
         let fill = if can { alpha(Color32::from_rgb(255, 150, 60), if hot { 0.9 } else { 0.6 }) } else { white(0.07) };
         p.rect_filled(*b, CornerRadius::same(5), fill);
-        p.text(b.center(), Align2::CENTER_CENTER, label, bold(11.0), if can { Color32::BLACK } else { DIM });
+        match short_by(u.cost(lv), save.matter) {
+            Some(n) => {
+                p.text(b.center() + Vec2::new(0.0, -5.0), Align2::CENTER_CENTER, label, bold(10.5), DIM);
+                p.text(b.center() + Vec2::new(0.0, 6.0), Align2::CENTER_CENTER, format!("need {n}"), egui::FontId::proportional(8.5), alpha(DIM, 0.8));
+            }
+            None => { p.text(b.center(), Align2::CENTER_CENTER, label, bold(11.0), if can { Color32::BLACK } else { DIM }); }
+        }
     }
     let bc = if has_board { alpha(col, if hover == Some(PanelHit::Board) { 0.55 } else { 0.3 }) } else { white(0.05) };
     p.rect_filled(lay.board, CornerRadius::same(6), bc);
     p.text(lay.board.center(), Align2::CENTER_CENTER, if has_board { crate::wonders::board_label(save.wonders.contains(path)) } else { "No board yet".to_string() }, semibold(11.0), if has_board { Color32::WHITE } else { DIM });
 }
+
+/// How much Matter is missing for an upgrade costing `cost`; None when it is affordable or maxed.
+fn short_by(cost: Option<u64>, matter: u64) -> Option<u64> { cost.filter(|&c| c > matter).map(|c| c - matter) }
 
 fn crop(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>()) }
@@ -105,6 +114,13 @@ fn crop(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_by_only_when_unaffordable() {
+        assert_eq!(short_by(Some(100), 40), Some(60));
+        assert_eq!(short_by(Some(100), 100), None);
+        assert_eq!(short_by(None, 0), None);
+    }
 
     #[test]
     fn panel_stays_inside_bounds_and_hits_match() {
