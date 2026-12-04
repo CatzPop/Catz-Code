@@ -24,6 +24,7 @@ mod paint;
 pub mod panel;
 pub mod save;
 pub mod stats;
+pub mod achievements;
 pub mod streak;
 pub mod upgrades;
 pub mod wonders;

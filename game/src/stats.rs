@@ -25,13 +25,22 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     text(p, pill.center(), Align2::CENTER_CENTER, "STATS", semibold(10.5), col);
     if !*open { return; }
     let rows = rows(s);
-    let card = Rect::from_min_size(Pos2::new(right - 210.0, pill.bottom() + 6.0), Vec2::new(210.0, 12.0 + rows.len() as f32 * 18.0));
+    let ach = achievements::list(s);
+    let card = Rect::from_min_size(Pos2::new(right - 210.0, pill.bottom() + 6.0), Vec2::new(210.0, 12.0 + (rows.len() + ach.len() + 1) as f32 * 18.0));
     p.rect_filled(card, 8.0, alpha(Color32::from_rgb(12, 10, 20), 0.92));
     p.rect_stroke(card, 8.0, Stroke::new(1.0, alpha(col, 0.5)), egui::StrokeKind::Inside);
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = card.top() + 8.0 + i as f32 * 18.0;
         text(p, Pos2::new(card.left() + 10.0, y), Align2::LEFT_TOP, k, semibold(10.5), SUB);
         text(p, Pos2::new(card.right() - 10.0, y), Align2::RIGHT_TOP, v, semibold(10.5), Color32::WHITE);
+    }
+    let y0 = card.top() + 8.0 + rows.len() as f32 * 18.0;
+    text(p, Pos2::new(card.left() + 10.0, y0 + 4.0), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {}/{}", ach.iter().filter(|a| a.1).count(), ach.len()), semibold(9.5), col);
+    for (i, (name, got)) in ach.iter().enumerate() {
+        let y = y0 + 18.0 + i as f32 * 18.0;
+        let c = if *got { Color32::from_rgb(0xff, 0xd7, 0x7a) } else { DIM };
+        p.circle_filled(Pos2::new(card.left() + 15.0, y + 6.0), 3.5, alpha(c, if *got { 1.0 } else { 0.35 }));
+        text(p, Pos2::new(card.left() + 26.0, y), Align2::LEFT_TOP, name, semibold(10.5), if *got { Color32::WHITE } else { DIM });
     }
 }
 

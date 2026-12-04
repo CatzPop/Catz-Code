@@ -22,6 +22,10 @@ pub struct Save {
     pub last_day: u64,
     pub streak: u32,
     pub best_streak: u32,
+    /// Steps finished on `steps_day` (UTC day) and the best single day.
+    pub steps_day: u64,
+    pub steps_day_n: u32,
+    pub best_steps_day: u32,
 }
 
 impl Save {
@@ -29,7 +33,7 @@ impl Save {
     pub fn set_level(&mut self, path: &str, key: &str, lv: u32) { self.upgrades.entry(path.to_string()).or_default().insert(key.to_string(), lv); }
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\n", self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak);
+        let mut s = format!("catz-game-save 1\nmatter {}\nlifetime {}\nchats_done {}\nsteps_done {}\nbest_combo {}\nlast_day {}\nstreak {}\nbest_streak {}\nsteps_day {}\nsteps_day_n {}\nbest_steps_day {}\n", self.matter, self.lifetime, self.chats_done, self.steps_done, self.best_combo, self.last_day, self.streak, self.best_streak, self.steps_day, self.steps_day_n, self.best_steps_day);
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
@@ -55,6 +59,9 @@ impl Save {
                 "last_day" => out.last_day = rest.trim().parse().ok()?,
                 "streak" => out.streak = rest.trim().parse().ok()?,
                 "best_streak" => out.best_streak = rest.trim().parse().ok()?,
+                "steps_day" => out.steps_day = rest.trim().parse().ok()?,
+                "steps_day_n" => out.steps_day_n = rest.trim().parse().ok()?,
+                "best_steps_day" => out.best_steps_day = rest.trim().parse().ok()?,
                 "up" => {
                     let mut f = rest.splitn(3, ' ');
                     let lv: u32 = f.next()?.parse().ok()?;
@@ -113,7 +120,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, ..Default::default() };
+        let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, ..Default::default() };
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);
         s.wonders.insert("D:/Projects/My App".to_string());
