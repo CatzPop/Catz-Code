@@ -129,3 +129,4 @@ S127 2026-12-04 25 wonders achievement + test; 126 tests, check, 1600x900 shot o
 S128 2026-12-04 stats next-milestone row (13 rows) + test; 126 tests, check, shot ran (card closed in shot, not eyeballed).
 S129 2026-12-04 10000 steps achievement + test; 127 tests, check, 1600x900 shot ok.
 S130 2026-12-04 cleanup: check clean, no warnings/dead code, all files <500 lines; added streak saturation/today test. 128 tests + check green, 1600x900 shot ok.
+S131 2026-12-04 review shots 800/1000/2200: only minor overlaps (step label on trail, +8 near caption); queued fix task 125, achievements 126-127. No code change.
