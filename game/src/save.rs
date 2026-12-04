@@ -12,6 +12,8 @@ pub struct Save {
     pub lifetime: u64,
     /// Upgrade levels: project path -> upgrade key -> level.
     pub upgrades: BTreeMap<String, BTreeMap<String, u32>>,
+    /// Project paths whose board was completed (Wonders).
+    pub wonders: std::collections::BTreeSet<String>,
 }
 
 impl Save {
@@ -23,6 +25,7 @@ impl Save {
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
+        for path in &self.wonders { s.push_str(&format!("wonder {}\n", path.replace('\n', " "))); }
         s
     }
 
@@ -45,6 +48,7 @@ impl Save {
                     let path = f.next()?;
                     out.set_level(path, key, lv);
                 }
+                "wonder" => { out.wonders.insert(rest.to_string()); }
                 _ => {} // newer file with extra keys: keep what we understand
             }
         }
@@ -98,6 +102,7 @@ mod tests {
         let mut s = Save { matter: 42, lifetime: 1000, ..Default::default() };
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);
+        s.wonders.insert("D:/Projects/My App".to_string());
         assert_eq!(Save::from_text(&s.to_text()), Some(s.clone()));
         assert_eq!(s.level("D:/Projects/My App", "beacon"), 3);
         assert_eq!(s.level("nope", "beacon"), 0);

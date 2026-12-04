@@ -14,6 +14,7 @@ pub mod look;
 pub mod panel;
 pub mod save;
 pub mod upgrades;
+pub mod wonders;
 pub mod world;
 
 use look::*;
@@ -182,12 +183,16 @@ pub struct GameView {
     /// Attention combo, and when each chat started needing you (scene seconds).
     combo: combo::Combo,
     waiting: HashMap<String, f32>,
+    /// Hundredths of Matter left over from the Wonder bonus.
+    wonder_rem: u64,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new() } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0 } }
+    /// Demo/test: mark a project as a Wonder.
+    pub fn demo_wonder(&mut self, path: &str) { self.save.wonders.insert(path.to_string()); }
 
     /// Demo only (`--combo`): a live streak of `n` fast answers.
     pub fn demo_combo(&mut self, n: u32, t: f32) { for _ in 0..n { self.combo.answered(1.0, t); } }
@@ -228,6 +233,7 @@ impl GameView {
         let stale = t - self.last_t > 1.0;
         if stale { self.fx.clear(); self.born.clear(); }
         let mut earned = economy::Events::default();
+        let mut wonder_reward = 0u64;
         if let (Some(old), false, true) = (&self.seen, stale, snap.ready) {
             for ch in chats {
                 let s = ch.s;
@@ -258,11 +264,16 @@ impl GameView {
                     self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
                     earned.steps_done += 1;
                 }
+                if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
+                    wonder_reward += wonders::REWARD;
+                    self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: String::new(), col: Color32::from_rgb(0xff, 0xd7, 0x7a) } });
+                }
             }
         }
         self.waiting.retain(|id, _| now.level.get(id).is_some_and(|&(l, _)| l == Level::You));
         let gain = economy::income(earned, &mut self.carry);
         let gain = self.combo.apply(gain, t);
+        let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);
         if gain > 0 { self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
         self.seen = if snap.ready { Some(now) } else { None };
@@ -320,7 +331,9 @@ impl GameView {
             p.rect_filled(bar, 1.0, alpha(ASK, 0.2));
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * left, 2.0)), 1.0, ASK);
         }
-        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
+        let wn = self.save.wonders.len();
+        let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
+        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected);
@@ -542,6 +555,7 @@ impl GameView {
         planets.sort_by(|a, b| a.0.y.partial_cmp(&b.0.y).unwrap());
         let labels = mine.len() == 1;
         for (q, s, h) in planets.iter().filter(|(q, _, _)| q.y < c.y) { planet(p, *q, s, sc, t, self.appear(&s.id, t), *h); }
+        if self.save.wonders.contains(&sys.path) { wonders::halo(p, c, sc, t); }
         perks::beacon_rings(p, c, col, self.save.level(&sys.path, "beacon"), sc, t);
         star(p, c, col, sc, t);
         perks::escorts(p, c, col, self.save.level(&sys.path, "shipyard"), rings, sc, t, hash01(&sys.path) * TAU);
