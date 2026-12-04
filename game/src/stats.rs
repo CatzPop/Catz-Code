@@ -14,6 +14,8 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Best day streak", format!("{} days", s.best_streak)),
         ("Days played", s.days_played.to_string()),
         ("Best Matter rate", format!("{}/min", s.best_rate)),
+        ("Best steps in a day", s.best_steps_day.to_string()),
+        ("Best steps in a week", s.best_steps_week.to_string()),
     ]
 }
 
@@ -56,8 +58,10 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 10);
+        assert_eq!(r.len(), 12);
         assert_eq!(r[9].1, "0/min");
+        let b = rows(&save::Save { best_steps_day: 7, best_steps_week: 15, ..Default::default() });
+        assert_eq!((b[10].1.as_str(), b[11].1.as_str()), ("7", "15"));
         assert_eq!(r[1].1, "0", "nothing spent yet");
         assert_eq!(r[2].1, "99");
         assert_eq!(r[3].1, "3");

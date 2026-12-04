@@ -64,3 +64,9 @@
 - [x] 63. Hover on a Wonder in the gallery shows project name and bonus.
 - [x] 64. Comms log entries colour-coded by level, errors/needs-you first.
 - [x] 65. Shots at 800x500/1000x600/2200x1200, fix overlaps.
+- [x] 66. Stats card: best steps in a day / week rows.
+- [ ] 67. Hover on the STATS pill hints "click for lifetime numbers".
+- [ ] 68. Achievement "7-day streak" and "30-day streak".
+- [ ] 69. Hole tooltip: hover the black hole shows 5h and week percent plus reset hint.
+- [ ] 70. Upgrade panel: show Matter cost of the next level greyed when unaffordable with how much is missing.
+- [ ] 71. Shots at 800x500/1000x600/2200x1200, fix overlaps.
