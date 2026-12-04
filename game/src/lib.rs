@@ -302,7 +302,7 @@ impl GameView {
             ui.interact(rd, ui.scope_id().with("game_goal_day"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, false));
             ui.interact(rw, ui.scope_id().with("game_goal_week"), egui::Sense::hover()).on_hover_text(achievements::goal_tip(&self.save, td, true));
           } }
-        stats::draw(ui, &p, lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 },tl.y + 70.0, &mut self.stats_open, &self.save, stats::busiest(snap), stats::running_now(snap), stats::top_chat(snap), stats::closest_wonder(snap, &self.save.wonders), stats::waiting_now(snap)); // after the goal bars so the card covers them
+        if achievements::bars_fit(rect.width(), rect.height()) { stats::draw(ui, &p, lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 },tl.y + 70.0, &mut self.stats_open, &self.save, stats::busiest(snap), stats::running_now(snap), stats::top_chat(snap), stats::closest_wonder(snap, &self.save.wonders), stats::waiting_now(snap)); } // after the goal bars so the card covers them
         let comms_rows = comms(&p, lay.comms, &chats, &systems, &self.notes);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
         for (r, i) in &cards {

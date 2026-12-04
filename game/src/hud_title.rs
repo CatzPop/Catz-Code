@@ -26,10 +26,11 @@ impl GameView {
         // Burn bright pill under the combo badge: opt in to more Matter near the limit. Only the game's Matter; real usage is untouched.
         let (tiny, burn_w) = (rect.width() < 700.0, if rect.width() < 700.0 { 70.0 } else if rect.width() < 900.0 { 128.0 } else { 150.0 });
         let burn_rect = Rect::from_min_size(Pos2::new(lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 } - burn_w, tl.y + 46.0), Vec2::new(burn_w, 20.0));
-        let bresp = ui.interact(burn_rect, ui.scope_id().with("game_burn"), egui::Sense::click());
-        if bresp.clicked() { self.burn.toggle(); }
-        if bresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-        {
+        let pills = crate::achievements::bars_fit(rect.width(), rect.height()); // small scenes: pills would sit on system labels
+        let bresp = ui.interact(burn_rect, ui.scope_id().with("game_burn"), if pills { egui::Sense::click() } else { egui::Sense::hover() });
+        if pills && bresp.clicked() { self.burn.toggle(); }
+        if pills && bresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        if pills {
             let on = self.burn.on;
             let col = if on { Color32::from_rgb(0xff, 0xc8, 0x70) } else { DIM };
             p.rect_filled(burn_rect, 10.0, alpha(col, if on { 0.2 } else { 0.08 }));
