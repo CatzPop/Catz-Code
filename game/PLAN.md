@@ -204,4 +204,4 @@
 - [x] 203. Demo flag to open the stats card in `--shot` so the card can be reviewed.
 - [x] 204. Review stats card shot at 800x500 and 1600x900, fix overlaps.
 - [x] 205. Hover a system star: tooltip with its upgrade levels and board progress. (Already in lib.rs Hit::Star.)
-- [ ] 206. Roster: tooltip with full chat name on hover for truncated names.
+- [x] 206. Roster: tooltip with full chat name on hover for truncated names. (Already in lib.rs Hit::Chat: bold full name first line.)
