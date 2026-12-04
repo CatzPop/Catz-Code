@@ -251,3 +251,24 @@ mod tests {
         assert_eq!(tier_name(99), "Singularity");
     }
 }
+
+impl crate::GameView {
+    /// The whole black-hole tooltip: usage hint plus every extra line (one place instead of a chain in `draw`).
+    pub(crate) fn hole_tip_string(&mut self, snap: &crate::world::World, five: Option<f32>, week: Option<f32>, systems: &[crate::System], chats: &[crate::Chat], t: f32) -> String {
+        use crate::world::Level;
+        let today = crate::streak::today();
+        let count = |l: Level| chats.iter().filter(|c| c.s.level == l).count();
+        let mut s = text_today(five, week, self.rate.per_min(), count(Level::You), self.save.lifetime, snap.tokens_today, count(Level::Busy));
+        s += &levels_line(chats.iter().map(|c| c.s.level));
+        s += &done_line(crate::achievements::chats_today(&self.save, today));
+        s += &done_pace(crate::achievements::chats_today(&self.save, today), secs_into_day());
+        s += &steps_line(crate::achievements::steps_today(&self.save, today));
+        s += &wonders_line(systems.iter().filter(|s| self.save.wonders.contains(&s.path)).count(), systems.len());
+        s += &top_chat_line(chats.iter().map(|c| (c.s.name.as_str(), c.s.tokens_today.unwrap_or(0))));
+        s += &closest_wonder_line(crate::stats::closest_wonder(snap, &self.save.wonders));
+        s += &oldest_wait_line(chats.iter().filter(|c| c.s.level == Level::You).map(|c| c.s.last_ts), crate::look::now_ms());
+        s += &peak_line(self.rate.peak_today(today), self.rate.per_min());
+        s += &idle_line(self.rate.idle(t));
+        s
+    }
+}
