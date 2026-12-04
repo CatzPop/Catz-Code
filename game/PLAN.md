@@ -28,7 +28,7 @@
 - [x] 27. Re-run balance sim with Relay/Telescope and retune (Telescope added to sim, no retune needed; Relay has no Matter effect so stays unbought).
 - [x] 28. Context pressure: planets of chats with context >= 80% wear a dashed amber ring (`pressure.rs`, tested).
 - [x] 29. Context-pressure line in the planet hover/tooltip and a small "N chats near full" HUD note.
-- [ ] 30. Relay gets a real effect in the sim/panel text check (combo window shown in blurb), tests.
+- [x] 30. Relay panel text shows the real fast-reply window in seconds (effect already real in events.rs), tested.
 - [ ] 31. Nebula drift: slow coloured clouds in the backdrop that grow with lifetime Matter tier.
 - [ ] 32. Hole "mass" ring count grows with lifetime Matter tier (cosmetic prestige feel).
 - [ ] 33. Achievements list (first wonder, 7-day streak, 10 steps in a day) in the stats panel, saved.

@@ -63,6 +63,10 @@ impl Upgrade {
 
     /// Exact effect for the panel: "+30% Matter from tokens here" and, below max, " > +40%".
     pub fn effect_text(&self, level: u32) -> String {
+        if self.key == "relay" {
+            let secs = |l: u32| (crate::combo::FAST * self.multiplier(l)).round() as u32;
+            return if level >= MAX_LEVEL { format!("Fast reply = under {}s (max)", secs(level)) } else { format!("Fast reply = under {}s > {}s", secs(level), secs(level + 1)) };
+        }
         let now = self.effect_pct(level);
         if level >= MAX_LEVEL { format!("+{}% {} (max)", now, self.what()) }
         else { format!("+{}% {} > +{}%", now, self.what(), self.effect_pct(level + 1)) }
@@ -129,6 +133,14 @@ mod tests {
         assert_eq!(b.effect_text(0), "+0% Matter from tokens here > +10%");
         assert_eq!(b.effect_text(MAX_LEVEL), "+100% Matter from tokens here (max)");
         assert!(CATALOGUE.iter().all(|u| u.what() != "Matter"));
+    }
+
+    #[test]
+    fn relay_text_shows_seconds() {
+        let r = find("relay").expect("relay");
+        assert_eq!(r.effect_text(0), "Fast reply = under 45s > 52s");
+        assert_eq!(r.effect_text(4), "Fast reply = under 72s > 79s");
+        assert!(r.effect_text(MAX_LEVEL).ends_with("(max)"));
     }
 
     #[test]
