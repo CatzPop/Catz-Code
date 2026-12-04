@@ -105,3 +105,4 @@ S104 2026-12-04 Shots at 800x500/1000x600/1600x900 reviewed (2200x1200 not shot)
 S105 2026-12-04 1B Matter achievement: list entry 22 + test; PLAN tasks 100-105 added (more achievements, size shots); 111 tests + check green, 1600x900 shot ok (taken before the change; stats card not re-shot).
 S106 2026-12-04 100-day streak achievement: list entry 23 + test; 112 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S107 2026-12-04 100 days played achievement: list entry 24 + test; 113 tests + check green, 1600x900 shot ok (stats card not re-shot).
+S108 2026-12-04 Big spender II (100k spent) achievement: list entry 25 + test; 114 tests + check green, 1600x900 shot ok (stats card not re-shot).
