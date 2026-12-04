@@ -245,3 +245,4 @@ S243 2026-12-04 226 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps 
 S244 2026-12-04 227 Comms header shows 'COMMS · N need you' (paint::comms_title, test); added tasks 228-232; check/tests/shot below.
 S245 2026-12-04 228 Hole tooltip adds 'Fed today: N tokens' (hole_tip::text_today, test); check, 129 tests, 1600x900 shot ok; hover not verified.
 S246 2026-12-04 229 System name caption is now a hover/click target like the star (lib.rs name_at, scene.rs): tooltip lists upgrade levels, click opens panel; check, 129 tests, 1600x900 shot ok; hover/click not verified.
+S247 2026-12-04 230 Chat/roster-card tooltip already showed full name+project; added 'active Nm ago · N tokens today' line (lib.rs); check, 129 tests, 1600x900 shot ok; hover not verified.

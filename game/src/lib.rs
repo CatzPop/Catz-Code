@@ -434,9 +434,14 @@ impl GameView {
                     let proj = ch.sys.map_or("Other".to_string(), |k| systems[k].name.clone());
                     let tool = s.last_activity.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| s.label.clone());
                     let ctx = pressure::context_line(s.context_pct);
-                    vec![(s.name.clone(), bold(12.5), Color32::WHITE), (proj, semibold(10.5), ch.sys.map_or(DIM, |k| systems[k].color)),
-                        (tool, FontId::monospace(10.5), tool_col(s.last_activity.as_deref()).lerp_to_gamma(Color32::WHITE, 0.3)), (ctx, FontId::monospace(10.5), SUB),
-                        ("click: open the chat".into(), FontId::proportional(10.0), DIMV)]
+                    let mut when = vec![];
+                    if s.last_ts > 0.0 { when.push(format!("active {}", look::ago(s.last_ts))); }
+                    if let Some(tk) = s.tokens_today.filter(|&n| n > 0) { when.push(format!("{} tokens today", look::fmt_tokens(tk))); }
+                    let mut v = vec![(s.name.clone(), bold(12.5), Color32::WHITE), (proj, semibold(10.5), ch.sys.map_or(DIM, |k| systems[k].color)),
+                        (tool, FontId::monospace(10.5), tool_col(s.last_activity.as_deref()).lerp_to_gamma(Color32::WHITE, 0.3)), (ctx, FontId::monospace(10.5), SUB)];
+                    if !when.is_empty() { v.push((when.join(" · "), FontId::monospace(10.5), SUB)); }
+                    v.push(("click: open the chat".into(), FontId::proportional(10.0), DIMV));
+                    v
                 }
                 Hit::Star(i) => {
                     let s = &systems[*i];
