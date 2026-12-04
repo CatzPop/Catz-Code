@@ -497,3 +497,4 @@ S495 2026-12-04 462: chat name labels now nudge up/down (13/26px) until clear of
 S496 2026-12-04 463: test step_tags_clear_of_system_captions (10 projects, 1000x700 and 1600x900) passes with no code change; 258 tests pass, 1600x900 shot fine; tasks 464-466 open.
 S497 2026-12-04 464: title placement, flush_tags and PendingTag moved to src/tags.rs (scene.rs 276 lines); no behaviour change; 258 tests pass, 1600x900 shot unchanged; hover/clicks not checked; tasks 465-466 open.
 S498 2026-12-04 465: shots at 1280x720 (clean) and 900x600 (Space shooter constellation node sits under BURN BRIGHT/STATS pills, cosmetic, left); no code change; 258 tests pass; hover/clicks not checked; task 466 open.
+S499 2026-12-04 466: goal bars already registered as a caption (lib.rs); 1000x700 shot shows no overlap, no code change; 258 tests pass; hover/clicks not checked; no open tasks left.

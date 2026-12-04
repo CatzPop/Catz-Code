@@ -480,4 +480,4 @@
 - [x] 463. Test: after `flush_tags`, no tag in `tags_shown` intersects any system caption (10 projects, sizes 1000x700 and 1600x900).
 - [x] 464. Move the pending-title placement block of `system()` into its own function in a new src/tags.rs (scene.rs under 300 lines).
 - [x] 465. Shots at 1280x720 with --projects 7 --chats 20 and 900x600 with --projects 3 --chats 6, note nits. (1280x720 clean. 900x600: Space shooter's constellation node sits right under the BURN BRIGHT / STATS pills; cosmetic, left.)
-- [ ] 466. Goal bars (left) sit right next to the Catz Code caption at 1000x700: treat the bars as a caption so the system caption and tags dodge them.
+- [x] 466. Goal bars (left) sit right next to the Catz Code caption at 1000x700: treat the bars as a caption so the system caption and tags dodge them. (Already a caption since lib.rs `g0` push; 1000x700 shot shows no overlap, no code change.)
