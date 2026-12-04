@@ -16,6 +16,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Best Matter rate", rate_text(s.best_rate, s.best_rate_day, streak::today())),
         ("Best steps in a day", s.best_steps_day.to_string()),
         ("Best steps in a week", s.best_steps_week.to_string()),
+        ("Next Matter milestone", milestones::next(s.lifetime).map(milestones::label).unwrap_or_else(|| "all reached".to_string())),
     ]
 }
 
@@ -116,7 +117,8 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 12);
+        assert_eq!(r.len(), 13);
+        assert_eq!(r[12].1, milestones::label(100));
         assert_eq!(r[9].1, "0/min");
         let b = rows(&save::Save { best_steps_day: 7, best_steps_week: 15, ..Default::default() });
         assert_eq!((b[10].1.as_str(), b[11].1.as_str()), ("7", "15"));
