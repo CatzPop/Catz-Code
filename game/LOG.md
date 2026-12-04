@@ -199,3 +199,4 @@ S197 2026-12-04 185 Achievement "300000 steps done" added with table test row; c
 S198 2026-12-04 186 Achievement "5000 days played" added with table test row; check, 114 tests, 1600x900 shot ok.
 S199 2026-12-04 187 Shots at 800x500, 1000x600, 2200x1200 reviewed: no breakage; minor: '+8' float touches 'Space shooter' label at 1000x600. No code change; no unchecked tasks left, next session adds new ones.
 S200 2026-12-04 Cleanup: no file over 500 lines, no dead code/unwrap/TODO found; added save level/set_level test; check, 115 tests, 1600x900 shot ok.
+S201 2026-12-04 188 Achievement "200T Matter" added with table test row; added tasks 189-193; check, 115 tests, 1600x900 shot ok. 1000x600 float/caption overlap already fixed (dodge_y).
