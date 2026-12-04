@@ -61,7 +61,7 @@ fn numeric_thresholds_split_exactly() {
 
 #[test]
 fn wonder_count_thresholds() {
-    for (name, at) in [("First Wonder", 1), ("10 wonders", 10), ("25 wonders", 25), ("50 wonders", 50)] {
+    for (name, at) in [("First Wonder", 1), ("10 wonders", 10), ("25 wonders", 25), ("50 wonders", 50), ("100 wonders", 100)] {
         let mut s = save::Save::default();
         for i in 0..at - 1 { s.wonders.insert(format!("p{i}")); }
         assert!(!earned(&s, name), "{name} one short");

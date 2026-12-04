@@ -149,3 +149,4 @@ S147 2026-12-04 139 Shot review at 800x500/1000x600/2200x1200: no new overlaps; 
 S148 2026-12-04 140 100B Matter achievement + test; shot ok at 1600x900; added tasks 141-145.
 S149 2026-12-04 141 Big spender IV (100M spent) achievement + test; check, 142 tests, 1600x900 shot ok.
 S150 2026-12-04 cleanup: moved achievements tests to achievements_tests.rs (achievements.rs 479 -> 128 lines), collapsed ~40 per-threshold tests into table tests (names looked up, not indexes); check, 110 tests, 1600x900 shot ok. No dead code or unwraps found.
+S151 2026-12-04 142 100 wonders achievement + test; check, 110 tests, 1600x900 shot ok.

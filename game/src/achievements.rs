@@ -40,6 +40,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("25 wonders", s.wonders.len() >= 25),
         ("10000 steps done", s.steps_done >= 10000),
         ("50 wonders", s.wonders.len() >= 50),
+        ("100 wonders", s.wonders.len() >= 100),
         ("20000 steps done", s.steps_done >= 20000),
         ("100 steps in a day", s.best_steps_day >= 100),
         ("200 days played", s.days_played >= 200),
