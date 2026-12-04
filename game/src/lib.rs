@@ -7,6 +7,7 @@
 // Moving: disk particles, orbiting planets, flowing lane dashes, star rays. Events come from diffing snapshots (see `GameView::events`):
 // token packets, ping rings, board-step bursts, new planets fading in. Repaints (~60 fps) only while the scene is on screen.
 pub mod demo;
+mod demo_hooks;
 mod events;
 mod layout;
 mod scene;
@@ -182,28 +183,6 @@ impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
     pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), captions: Vec::new(), name_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, notes: Vec::new(), deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, rate: rate::Rate::default(), ach_n: None, ach_toast: None, wonder_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false, meteor_next: f32::NEG_INFINITY, meteor_seq: 0 } }
-
-    /// Demo only (`--burn`): burning bright from the start.
-    pub fn demo_burn(&mut self) { self.burn.on = true; }
-    /// Demo/test: mark a project as a Wonder.
-    pub fn demo_wonder(&mut self, path: &str) { self.save.wonders.insert(path.to_string()); }
-
-    /// Demo only (`--combo`): a live streak of `n` fast answers.
-    pub fn demo_stats(&mut self) { self.stats_open = true; self.save.chats_done = 42; self.save.steps_done = 17; self.save.best_combo = 6; }
-    pub fn demo_lifetime(&mut self, n: u64) { self.save.lifetime = n; }
-    pub fn demo_combo(&mut self, n: u32, t: f32) { for _ in 0..n { self.combo.answered(1.0, t); } }
-
-    /// Never reads or writes the save file (tests, the demo window).
-    pub fn without_save(mut self) -> Self { self.save_path = None; self }
-
-    /// Opens a star's upgrade panel with some Matter in hand (the demo's `--panel`).
-    pub fn demo_panel(&mut self, path: &str, matter: u64) { self.panel = Some(path.to_string()); self.save.matter = matter; }
-
-    /// Demo only (`--perks`): give a system upgrade levels so their look can be checked.
-    pub fn demo_levels(&mut self, path: &str, beacon: u32, observatory: u32, shipyard: u32) {
-        self.save.set_level(path, "beacon", beacon); self.save.set_level(path, "observatory", observatory); self.save.set_level(path, "shipyard", shipyard);
-        self.save.set_level(path, "relay", beacon.min(10)); self.save.set_level(panel::GLOBAL_KEY, "telescope", beacon.min(10));
-    }
 
     /// Matter earned over all runs: the score.
     pub fn lifetime(&self) -> u64 { self.save.lifetime }
