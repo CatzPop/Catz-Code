@@ -49,6 +49,8 @@ pub struct Save {
     pub night_owl: bool,
     /// A needs-you chat was answered within `achievements::QUICK_DRAW_SECS` at least once.
     pub quick_draw: bool,
+    /// How many needs-you chats were answered that fast, over all runs.
+    pub quick_draws: u64,
     /// Every system (2 or more) had a live chat at the same moment at least once.
     pub full_house: bool,
     /// Five or more projects were in the world at the same moment at least once.
@@ -66,7 +68,7 @@ impl Save {
         for (path, m) in &self.upgrades {
             for (key, lv) in m { s.push_str(&format!("up {lv} {key} {}\n", path.replace('\n', " "))); }
         }
-        s.push_str(&format!("longest_wait {}\nquick_draw {}\n", self.longest_wait, self.quick_draw as u8));
+        s.push_str(&format!("longest_wait {}\nquick_draw {}\nquick_draws {}\n", self.longest_wait, self.quick_draw as u8, self.quick_draws));
         for path in &self.wonders { s.push_str(&format!("wonder {}\n", path.replace('\n', " "))); }
         s
     }
@@ -97,6 +99,7 @@ impl Save {
                 "spent" => out.spent = rest.trim().parse().ok()?,
                 "night_owl" => out.night_owl = rest.trim() == "1",
                 "quick_draw" => out.quick_draw = rest.trim() == "1",
+                "quick_draws" => out.quick_draws = rest.trim().parse().ok()?,
                 "full_house" => out.full_house = rest.trim() == "1",
                 "five_systems" => out.five_systems = rest.trim() == "1",
                 "rich" => out.rich = rest.trim() == "1",
@@ -173,6 +176,7 @@ mod tests {
         let mut s = Save { matter: 42, lifetime: 1000, chats_done: 5, steps_done: 6, best_combo: 4, last_day: 20_000, streak: 3, best_streak: 5, steps_day: 20_000, steps_day_n: 2, best_steps_day: 9, steps_week: 2900, steps_week_n: 7, best_steps_week: 12, days_played: 4, tokens_fed: 777, best_rate: 55, best_rate_day: 19_990, spent: 31, night_owl: true, full_house: true, five_systems: true, rich: true, chats_day: 20_000, chats_day_n: 3, ..Default::default() };
         s.longest_wait = 95;
         s.quick_draw = true;
+        s.quick_draws = 4;
         s.set_level("D:/Projects/My App", "beacon", 3);
         s.set_level("D:/Projects/My App", "shipyard", 1);
         s.wonders.insert("D:/Projects/My App".to_string());
