@@ -355,3 +355,4 @@ S353 2026-12-04 326 Stats card 'Best Matter day' (save matter_day/_n/best_matter
 S354 2026-12-04 327 Shots 800x500/1000x600/2200x1200 reviewed: no breakage; next-step title grazes Space shooter caption at 1000x600 (added task 328). No code change.
 S355 2026-12-04 328 Next-step title now painted after its own system caption is known, so it dodges it too (scene.rs pending_title; 183 tests, check ok, 1600x900 shot ok). 1000x600 not re-viewed.
 S356 2026-12-04 329 Stats card 'Chats per day' row (stats.rs rows/tip/test; 183 tests, check ok, 1600x900 shot ok). Stats card not seen open; added tasks 330-334.
+S357 2026-12-04 330 Stats card 'Steps per day' row (stats.rs row/tip/test; 183 tests, check ok, 1600x900 shot ok). Stats card not seen open.
