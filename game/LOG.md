@@ -333,3 +333,4 @@ S331 2026-12-04 306 Stats card 'Quick draws' row (save.quick_draws counter, save
 S332 2026-12-04 307 Comms feed: needs-you line older than 10 min draws at 55% alpha (comms::is_stale, tested); check, 175 tests, 1600x900 shot ok. Stale tint not seen in shot (demo waits are under 10m).
 S333 2026-12-04 308 Roster: needs-you cards sort longest wait first (lib.rs roster_order, tested); check, 176 tests, 1600x900 shot ok (chat 9 at 9m before chat 4 at 4m). Hover/click not covered.
 S334 2026-12-04 309 Achievement 'Patient (5 answers in one run)': save.patient flag (saved), GameView.answered_run counter, PATIENT_AT; check, 176 tests (flag + save roundtrip cases extended), 1600x900 shot ok. Unlock toast not seen in shot.
+S335 2026-12-04 310 Shots at 800x500/1000x600/2200x1200: no overlaps or breakage, no code changed; appended tasks 311-315.
