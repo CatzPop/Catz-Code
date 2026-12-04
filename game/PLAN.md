@@ -169,7 +169,7 @@
 - [x] 168. Cleanup audit (files <500 lines, no runtime unwrap, no warnings).
 - [x] 169. Review GAME.md vs. implemented features; update the doc.
 - [x] 170. Achievement "Combo of 60" (best_combo).
-- [ ] 171. Achievement "20T Matter" (lifetime).
+- [x] 171. Achievement "20T Matter" (lifetime).
 - [ ] 172. Achievement "Big spender VIII (1T spent)" (spent).
 - [ ] 173. Achievement "3000 days played" (days_played).
 - [ ] 174. Achievement "200000 steps done" (steps_done).

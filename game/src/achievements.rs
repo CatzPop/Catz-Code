@@ -66,6 +66,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("100000 steps done", s.steps_done >= 100000),
         ("2000 days played", s.days_played >= 2000),
         ("Combo of 60", s.best_combo >= 60),
+        ("20T Matter", s.lifetime >= 20_000_000_000_000),
     ]
 }
 
