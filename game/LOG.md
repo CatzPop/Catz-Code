@@ -68,3 +68,4 @@ S67 2026-12-04 size shots: 800x500, 1000x600, 2200x1200 reviewed, no code change
 S68 2026-12-04 stats rows: best steps in a day/week added to the stats card (tested, 86 tests + check green); card is closed in the demo shot so the new rows were not seen; added tasks 67-71.
 S69 2026-12-04 stats pill hover: tooltip 'Click for lifetime numbers' (changes when open); 86 tests + check green, shot 1600x900 ok; hover itself not seen live.
 S70 2026-12-04 cleanup: audit clean (no warnings, no dead code, all files <500 lines); flare() now ignores NaN/inf usage, new test bad_usage_values_are_harmless; 87 tests + check green, shot 1600x900 ok.
+S71 2026-12-04 30-day streak achievement: appended after Weekly goal (7-day already existed), tested; 88 tests + check green, shot 1600x900 ok; stats card is closed in the shot, so the 11th achievement row was not seen and the card is now 444px tall (may overflow at 800x500, task 71 checks).

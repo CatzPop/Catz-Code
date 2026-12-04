@@ -14,6 +14,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("1M Matter", s.lifetime >= 1_000_000),
         ("30 days played", s.days_played >= 30),
         ("Weekly goal", s.best_steps_week >= WEEKLY_GOAL),
+        ("30-day streak", s.best_streak >= 30),
     ]
 }
 
@@ -116,6 +117,15 @@ mod tests {
         assert!(l[5].1 && !l[6].1 && !l[7].1 && !l[8].1);
         s.chats_done = 100; s.lifetime = 1_000_000; s.days_played = 30;
         assert!(list(&s)[5..9].iter().all(|a| a.1));
+    }
+
+    #[test]
+    fn streak_achievements_split_at_7_and_30() {
+        let mut s = save::Save { best_streak: 29, ..Default::default() };
+        let l = list(&s);
+        assert!(l[1].1 && !l[10].1);
+        s.best_streak = 30;
+        assert!(list(&s)[10].1);
     }
 
     #[test]
