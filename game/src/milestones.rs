@@ -35,6 +35,12 @@ pub fn hover(life: u64, per_min: Option<u64>) -> String {
     s
 }
 
+/// Extra hover line: Matter spent on upgrades vs earned in total. Empty when nothing was spent or earned yet.
+pub fn spent_line(spent: u64, earned: u64) -> String {
+    if spent == 0 || earned == 0 { return String::new(); }
+    format!("\nSpent on upgrades: {} of {} earned ({}%)", label(spent), label(earned), (spent.min(earned) as u128 * 100 / earned as u128) as u64)
+}
+
 /// Toast opacity after `age` seconds: quick fade in, slow fade out, 0 when over.
 pub fn alpha(age: f32) -> f32 { ((age / 0.3).min(1.0) * (1.0 - ((age - (SHOW - 1.0)) / 1.0).clamp(0.0, 1.0))).clamp(0.0, 1.0) }
 
@@ -68,6 +74,14 @@ mod tests {
         assert!(h.contains("+30 Matter/min") && h.contains("100 Matter (60 to go), about 2 min"), "{h}");
         assert!(hover(40, None).contains("no recent"));
         assert!(hover(u64::MAX, None).contains("Every milestone"));
+    }
+
+    #[test]
+    fn spent_line_compares_spent_and_earned() {
+        assert_eq!(spent_line(0, 500), "");
+        assert_eq!(spent_line(5, 0), "");
+        assert_eq!(spent_line(2_500, 10_000), "\nSpent on upgrades: 2k of 10k earned (25%)");
+        assert!(spent_line(900, 100).contains("(100%)"));
     }
 
     #[test]
