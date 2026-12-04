@@ -54,7 +54,7 @@ impl GameView {
         let sub = hud::subtitle(systems, chats, snap.tokens_today, self.save.lifetime, &wtxt, room);
         text(p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         let sub_rect = Rect::from_min_size(tl + Vec2::new(2.0, 28.0), Vec2::new((sub.chars().count() as f32 * 6.8).min(room), 16.0));
-        ui.interact(sub_rect, ui.scope_id().with("game_matter_hover"), egui::Sense::hover()).on_hover_text(milestones::hover(self.save.lifetime, self.rate.per_min()) + &milestones::spent_line(self.save.spent, self.save.lifetime));
+        ui.interact(sub_rect, ui.scope_id().with("game_matter_hover"), egui::Sense::hover()).on_hover_text(milestones::hover(self.save.lifetime, self.rate.per_min()) + &milestones::spent_line(self.save.spent, self.save.lifetime) + &milestones::best_day_line(if self.save.matter_day == streak::today() { self.save.matter_day_n } else { 0 }, self.save.best_matter_day));
         // The "N systems" words list the system names (registered after the whole-line hover, so it wins there).
         let sys_w = (systems.to_string().chars().count() + if systems == 1 { 7 } else { 8 }) as f32 * 6.8;
         if sub.chars().count() as f32 * 6.8 <= room && sys_w <= sub_rect.width() {

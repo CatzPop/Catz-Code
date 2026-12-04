@@ -41,12 +41,28 @@ pub fn spent_line(spent: u64, earned: u64) -> String {
     format!("\nSpent on upgrades: {} of {} earned ({}%)", label(spent), label(earned), (spent.min(earned) as u128 * 100 / earned as u128) as u64)
 }
 
+/// Extra hover line: best single day of Matter next to today's total. Empty when no best day is saved yet.
+pub fn best_day_line(today: u64, best: u64) -> String {
+    if best == 0 { return String::new(); }
+    format!("\nBest day: {} Matter (today {})", label(best.max(today)), label(today))
+}
+
 /// Toast opacity after `age` seconds: quick fade in, slow fade out, 0 when over.
 pub fn alpha(age: f32) -> f32 { ((age / 0.3).min(1.0) * (1.0 - ((age - (SHOW - 1.0)) / 1.0).clamp(0.0, 1.0))).clamp(0.0, 1.0) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn best_day_line_shows_best_and_today() {
+        assert_eq!(best_day_line(5, 0), "");
+        assert!(best_day_line(1_000, 5_000).contains("Best day: "));
+        assert!(best_day_line(1_000, 5_000).contains("today "));
+        // today above the saved best still reports it as the best
+        assert_eq!(best_day_line(9, 3), best_day_line(9, 9));
+        let _ = best_day_line(u64::MAX, u64::MAX);
+    }
 
     #[test]
     fn crossing_finds_the_highest_mark() {
