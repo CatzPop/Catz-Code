@@ -208,7 +208,7 @@ impl GameView {
         // Names on top of everything: a lone chat's, and any that needs you. Beside the planet, on the side away from the star.
         for (q, s, _) in planets.iter().filter(|(_, s, _)| labels || s.level == Level::You) {
             let name = fit(p, &s.name, semibold(10.0), 120.0);
-            let (dx, align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 12.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 12.0, Align2::RIGHT_CENTER) };
+            let (dx, mut align) = if q.x >= c.x { (6.5 * sc.max(0.7) + 12.0, Align2::LEFT_CENTER) } else { (-6.5 * sc.max(0.7) - 12.0, Align2::RIGHT_CENTER) };
             // Also lift it off the orbit line (up on the far side, down on the near side) so the ship's body never sits under the text.
             let dy = if q.y < c.y { -7.0 } else { 7.0 };
             let mut at = *q + Vec2::new(dx + dx.signum() * 8.0, dy);
@@ -216,6 +216,8 @@ impl GameView {
             { let w = text_w(p, &name, semibold(10.0)); let (lo, hi) = (lay.roster.left().min(lay.comms.left()) + 4.0, lay.comms.right().max(lay.roster.right()) - 4.0);
               // A label level with the COMMS panel must stop at its left edge, not run under it.
               let hi = if at.y > lay.comms.top() - 8.0 && at.y < lay.comms.bottom() + 8.0 && at.x < lay.comms.left() { lay.comms.left() - 6.0 } else { hi };
+              // No room on the right of the ring: put the name on its left instead of squeezing it over the ring.
+              if align == Align2::LEFT_CENTER && at.x > hi - w { align = Align2::RIGHT_CENTER; at.x = q.x - (dx.abs() + 8.0); }
               if align == Align2::LEFT_CENTER { at.x = at.x.min(hi - w).max(lo); } else { at.x = at.x.max(lo + w).min(hi); } }
             // Two names that land on each other (same or neighbouring system): nudge up/down until clear of every caption so far.
             { let w = text_w(p, &name, semibold(10.0)); let x0 = if align == Align2::LEFT_CENTER { at.x } else { at.x - w };
