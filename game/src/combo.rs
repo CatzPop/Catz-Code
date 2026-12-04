@@ -39,6 +39,15 @@ impl Combo {
     /// 1.0 just after a streak step, falling to 0.0 when it runs out.
     pub fn time_left(&self, t: f32) -> f32 { if self.streak(t) == 0 { 0.0 } else { (1.0 - (t - self.last) / HOLD).clamp(0.0, 1.0) } }
 
+    /// Hover text for the ATTENTION badge: what it is and how long it holds.
+    pub fn tip(&self, t: f32) -> String {
+        let n = self.streak(t);
+        if n == 0 { return "Attention: answer a chat that needs you within a few minutes to start a Matter bonus.".to_string(); }
+        let secs = (self.time_left(t) * HOLD).ceil() as u32;
+        let cap = if n >= MAX_STREAK { " (max)" } else { "" };
+        format!("Attention x{}.{}{cap}: {n} quick answers in a row. Holds {secs}s; answer another chat to keep and raise it.", self.percent(t) / 100, self.percent(t) % 100 / 10)
+    }
+
     /// `gain` Matter with the bonus applied; the part of a Matter that doesn't fit is kept for the next call.
     pub fn apply(&mut self, gain: u64, t: f32) -> u64 {
         let total = gain.saturating_mul(self.percent(t)).saturating_add(self.frac);
@@ -118,6 +127,16 @@ mod tests {
         for _ in 0..1000 { c.answered_wide(100.0, 5.0, 400); }
         assert_eq!(c.streak(5.0), MAX_STREAK, "wide windows don't lift the cap");
         assert_eq!(c.percent(5.0), 100 + MAX_STREAK as u64 * PCT_PER_STEP);
+    }
+
+    #[test]
+    fn tip_describes_state() {
+        let mut c = Combo::default();
+        assert!(c.tip(0.0).contains("start"));
+        c.answered(1.0, 0.0);
+        let s = c.tip(HOLD / 2.0);
+        assert!(s.contains("x1.1") && s.contains("45s"), "{s}");
+        assert!(c.tip(HOLD + 5.0).contains("start"));
     }
 
     #[test]

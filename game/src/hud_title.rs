@@ -22,6 +22,7 @@ impl GameView {
             let bar = Rect::from_min_size(Pos2::new(r.left(), r.bottom() + 2.0), Vec2::new(r.width(), 2.0));
             p.rect_filled(bar, 1.0, alpha(ASK, 0.2));
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * left, 2.0)), 1.0, ASK);
+            let _ = ui.interact(r.expand2(Vec2::new(0.0, 4.0)), ui.scope_id().with("game_combo_hover"), egui::Sense::hover()).on_hover_text(self.combo.tip(t));
         }
         // Burn bright pill under the combo badge: opt in to more Matter near the limit. Only the game's Matter; real usage is untouched.
         let (tiny, burn_w) = (rect.width() < 700.0, if rect.width() < 700.0 { 70.0 } else if rect.width() < 900.0 { 128.0 } else { 150.0 });

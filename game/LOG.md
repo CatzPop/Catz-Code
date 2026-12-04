@@ -584,3 +584,4 @@ S582 2026-12-04 545: hole tooltip adds 'Can buy: <global upgrade>' line (upgrade
 S583 2026-12-04 546: wonder pill tooltip adds 'Board: N steps' (wonders::steps_line, tested); 283 tests pass, shot ok; tooltip is hover-only, not seen.
 S584 2026-12-04 547: roster badge hover tooltip '<N> chats need you' (pressure::badge_tip, tested); 284 tests pass, shot ok; tooltip is hover-only, not seen.
 S585 2026-12-04 548: shots 1000x600 and 800x500 look clean, no change needed; no code touched.
+S586 2026-12-04 549: ATTENTION badge hover tooltip (Combo::tip, tested); 285 tests pass, shot ok; round 64 tasks added; tooltip is hover-only, not seen.
