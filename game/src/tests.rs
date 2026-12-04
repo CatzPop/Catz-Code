@@ -229,6 +229,13 @@ fn comms_failed_and_you_first() {
 
 /// Identical comms lines merge into one "x<n>" line at the newest time; different ones stay.
 #[test]
+fn comms_line_is_stale_after_ten_minutes() {
+    assert!(!crate::comms::is_stale(1_000.0, 600_999.0));
+    assert!(crate::comms::is_stale(1_000.0, 601_001.0));
+    assert!(!crate::comms::is_stale(0.0, 9e12), "unknown time is never stale");
+}
+
+#[test]
 fn comms_title_counts_needs_you() {
     assert_eq!(crate::comms::comms_title(0, 0), "COMMS");
     assert_eq!(crate::comms::comms_title(0, 2), "COMMS · 2 busy");

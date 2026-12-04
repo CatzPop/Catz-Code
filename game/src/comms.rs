@@ -13,6 +13,9 @@ pub(crate) fn tool_col(act: Option<&str>) -> Color32 {
     }
 }
 
+/// A needs-you line last active more than 10 minutes before `now` (both ms) is stale; unknown (<= 0) times never are.
+pub(crate) fn is_stale(ts: f64, now: f64) -> bool { ts > 0.0 && now - ts > 600_000.0 }
+
 /// Small painted "radio" mark (emoji draw flat grey here).
 pub(crate) fn beacon(p: &Painter, c: Pos2, col: Color32) {
     p.circle_filled(c, 2.5, col);
@@ -78,7 +81,8 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
         }
         p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 8.0, y + 2.0), Vec2::new(2.0, 10.0)), 1.0, sys_col);
         let shown = fit(p, &line, FontId::monospace(11.0), r.width() - 24.0);
-        text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &shown, FontId::monospace(11.0), col);
+        let tcol = if col == ASK && is_stale(ts, now) { alpha(ASK, 0.55) } else { col };
+        text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &shown, FontId::monospace(11.0), tcol);
         let id = ids.iter().find(|(l, _)| what == *l || what.strip_prefix(l.as_str()).is_some_and(|t| t.starts_with(" x"))).map(|(_, id)| id.clone());
         rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), line, shown, col, id));
         y += 16.0;

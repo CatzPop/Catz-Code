@@ -330,3 +330,4 @@ S328 2026-12-04 304 Achievement 'Quick draw (answered in 10s)' (save.quick_draw 
 S329 2026-12-04 305 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or breakage, no code change; added tasks 306-310.
 S330 2026-12-04 cleanup: removed duplicate open task 305 line from PLAN.md; audited src/ (largest file lib.rs 481 lines, no dead_code allows, no warnings, new helpers already tested); no code change.
 S331 2026-12-04 306 Stats card 'Quick draws' row (save.quick_draws counter, saved, incremented on each fast answer; tests updated); check, 174 tests, 1600x900 shot ok. Stats card row itself not seen in shot.
+S332 2026-12-04 307 Comms feed: needs-you line older than 10 min draws at 55% alpha (comms::is_stale, tested); check, 175 tests, 1600x900 shot ok. Stale tint not seen in shot (demo waits are under 10m).
