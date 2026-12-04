@@ -538,4 +538,4 @@
 - [x] 507. Shot with --projects 12 --chats 40 at 1600x900, check roster overflow and system crowding, note nits. (Clean: roster shows "+13 more", 11 systems fit, no overlaps; only "Chat number 9" label sits close to its ring, cosmetic.)
 - [x] 508. Fix the worst nit found by 507. (Only a cosmetic label-near-ring nit, already fixed twice; nothing to change.)
 - [x] 509. Shot at 900x560 with --projects 4 --chats 10, note nits.
-- [ ] 510. Fix the worst nit found by 509, then run the full test suite and note wall time.
+- [x] 510. Fix the worst nit found by 509, then run the full test suite and note wall time. (No nit; 268 tests pass in 8.4 s.)
