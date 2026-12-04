@@ -306,3 +306,4 @@ S304 2026-12-04 282 Star tooltip adds 'N busy · N need you · N idle' (comms_ti
 S305 2026-12-04 283 Hole tooltip adds 'N busy · N need you · N idle' (hole_tip::levels_line, test); check, 164 tests, 1600x900 shot ok. Tooltip not seen in a shot (needs hover).
 S306 2026-12-04 284 Roster note shows 'N busy' after need-you (pressure::busy_text/dim_note, test); check, 165 tests, 1600x900 shot ok.
 S307 2026-12-04 285 Stats card gets 'Chats running now' row + level breakdown tooltip (stats::running_now, test); check, 165 tests, 1600x900 shot ok. Card is closed in the shot and the tooltip needs hover, so neither was seen.
+S308 2026-12-04 286 Planet tooltip context line gets a 10-cell [####------] bar (pressure::context_bar, test); check, 165 tests, 1600x900 shot ok. Tooltip needs hover, not seen.

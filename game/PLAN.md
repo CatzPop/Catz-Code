@@ -284,6 +284,6 @@
 - [x] 283. Hole tooltip: show "N busy · N need you · N idle" across all chats (reuse level_counts).
 - [x] 284. Roster header note: busy count next to "need you".
 - [x] 285. Stats card: "Chats running now" row with tooltip.
-- [ ] 286. Planet tooltip: show context percent as a short bar of blocks.
+- [x] 286. Planet tooltip: show context percent as a short bar of blocks.
 - [ ] 287. Comms title shows busy count when nothing needs you.
 - [ ] 288. Shots at 800x500/1000x600/2200x1200, review overlaps.

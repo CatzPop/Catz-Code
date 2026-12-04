@@ -10,12 +10,19 @@ pub fn pressure(context_pct: Option<f64>) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Ten-cell bar like "[####------]" for a context percent (clamped to 0..100).
+pub fn context_bar(pct: f64) -> String {
+    let n = ((pct.clamp(0.0, 100.0) / 10.0).round() as usize).min(10);
+    format!("[{}{}]", "#".repeat(n), "-".repeat(10 - n))
+}
+
 /// Tooltip line for a chat's context: plain percent, plus a hint once it is near full.
 pub fn context_line(context_pct: Option<f64>) -> String {
     match context_pct {
         Some(c) if c.is_finite() => {
             let n = c.round() as i64;
-            if c >= WARN_FROM { format!("context {n}% - nearly full, start a fresh chat soon") } else { format!("context {n}%") }
+            let bar = context_bar(c);
+            if c >= WARN_FROM { format!("context {bar} {n}% - nearly full, start a fresh chat soon") } else { format!("context {bar} {n}%") }
         }
         _ => "context —".to_string(),
     }
@@ -98,7 +105,9 @@ mod tests {
     #[test]
     fn lines_and_note() {
         assert_eq!(context_line(None), "context —");
-        assert_eq!(context_line(Some(40.0)), "context 40%");
+        assert_eq!(context_line(Some(40.0)), "context [####------] 40%");
+        assert_eq!(context_bar(250.0), "[##########]");
+        assert_eq!(context_bar(-5.0), "[----------]");
         assert!(context_line(Some(92.0)).contains("nearly full"));
         assert_eq!(hud_note([(true, Some(10.0)), (false, Some(99.0))].into_iter()), None);
         assert_eq!(hud_note([(true, Some(90.0)), (true, Some(95.0))].into_iter()).as_deref(), Some("2 chats near full context"));
