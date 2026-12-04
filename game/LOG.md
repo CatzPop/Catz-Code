@@ -293,3 +293,4 @@ S291 2026-12-04 270 Stats card gets 'Matter per step' row + tip (20 rows, test);
 S292 2026-12-04 271 Hole tooltip gets '"n chats finished today"' line (hole_tip::done_line, test); check, 150 tests, 1600x900 shot ok. Hover not seen in a shot.
 S293 2026-12-04 272 Roster card hover tooltip (name, project, status in words; comms_tip::card_tip, test); check, 151 tests, 1600x900 shot ok. Hover not seen in a shot.
 S294 2026-12-04 273 Daily-goal toast ('Daily goal reached: 5 steps', toasts::draw_goal_toast, rides the goal_flash unmet->met edge so once per day, lowest toast priority; label test); check, 152 tests, 1600x900 shot ok. Toast not seen in a shot.
+S295 2026-12-04 274 size shots (800x500, 2200x1200 read; 1000x600 rendered not read): no overlaps, comms rows truncate cleanly at small size; no code changes. Plan has no open tasks: next session should add new ones.
