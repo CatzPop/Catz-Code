@@ -75,3 +75,24 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
         .find(|ps| clear(ps)).unwrap_or_else(|| place(start0));
     Layout { hole, rh, sc, systems, comms, roster, roster_rows: rows, roster_cols: cols, card_w, buttons }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roster_grid_is_sane_at_any_width() {
+        for w in [0.0_f32, 100.0, 400.0, 800.0, 1600.0, 3000.0] {
+            let (cols, cw) = roster_grid(w);
+            assert!(cols >= 1, "w={w}");
+            assert!(cw <= CARD_MAX_W, "w={w}");
+            if w >= 400.0 { assert!(cw >= CARD_MIN_W - 0.5 && cols as f32 * (cw + CARD_GAP) - CARD_GAP <= w - 40.0 + 0.5, "w={w} cols={cols} cw={cw}"); }
+        }
+    }
+
+    #[test]
+    fn roster_cols_grow_with_width() {
+        assert!(roster_grid(3000.0).0 >= roster_grid(800.0).0);
+        assert!(roster_grid(800.0).0 >= roster_grid(400.0).0);
+    }
+}

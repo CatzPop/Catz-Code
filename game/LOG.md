@@ -138,3 +138,4 @@ S136 2026-12-04 200 days played achievement + test; 132 tests, check, 1600x900 s
 S137 2026-12-04 10B Matter achievement + test; 133 tests, check, 1600x900 shot ok.
 S138 2026-12-04 Big spender III (1M spent) achievement + test; 134 tests, check, 1600x900 shot ok.
 S139 2026-12-04 Combo of 20 achievement + test; 135 tests, check, 1600x900 shot ok.
+S140 2026-12-04 cleanup: no dead code, no warnings, all files <500 lines; added layout.rs roster_grid tests; 137 tests, check, 1600x900 shot ok.
