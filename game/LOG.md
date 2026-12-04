@@ -555,3 +555,4 @@ S553 2026-12-04 517: needs-you planets get a red arc that fills over 10 min of w
 S554 2026-12-04 518: needs-you roster cards read "HOLDING · waiting 4m" (comms_tip::orbit_line + test); check ok, 270 tests pass, 1600x900 shot shows 9m/4m fit uncut; unknown ts falls back to old text.
 S555 2026-12-04 519: chat hover tooltip gets a red 'needs you · waiting 4m 12s' line for needs-you chats (hover.rs); check ok, 270 tests pass, shot ran; hover not verified.
 S556 2026-12-04 520: stale (arc full, 10+ min) needs-you ring is thicker and pulses via comms::stale_pulse (paint.rs); check ok, 270 tests pass, shot ran; the demo's 9m wait isn't stale so the pulse isn't seen in a shot.
+S557 2026-12-04 521: audit shots at 1600x900 and 1000x600; red wait arcs sit clear of context rings and labels, no overlap; no code changed so check/test not rerun (270 passed in S556); stale pulse still not visible in demo.

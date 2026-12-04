@@ -555,4 +555,4 @@ Rounds of audit-only shots found nothing; back to small features that make waiti
 - [x] 518. Roster card of a needs-you chat shows the wait ("waiting 4m") instead of only the status text.
 - [x] 519. Hover tooltip on a needs-you planet states how long it has waited.
 - [x] 520. Stale (10+ min) needs-you planets: arc closes into a full ring that pulses (reuse `comms::stale_pulse`).
-- [ ] 521. Shot at 1600x900 and 1000x600, check the arc does not collide with the context ring or labels.
+- [x] 521. Shot at 1600x900 and 1000x600, check the arc does not collide with the context ring or labels.
