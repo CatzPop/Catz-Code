@@ -487,4 +487,4 @@
 - [x] 468. At 1280x500 the Catz Code caption (top-left system) touches the NEW CHAT button: give the top row a floor too (layout.rs `top`/`clear`) and add a test.
 - [x] 469. Test: at short heights (500-640) no system caption rect (star + 66px below) crosses the roster rect, n=1..9.
 - [x] 470. At 2400x1100 the scene is sparse: let system spread (rx) grow a bit beyond 0.36*w at huge widths, check shot.
-- [ ] 471. Shots at 800x450 and 600x800 (portrait), note nits.
+- [x] 471. Shots at 800x450 and 600x800 (portrait), note nits. (800x450 clean. 600x800: Space shooter caption touches the COMMS panel edge; cosmetic, left.)

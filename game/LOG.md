@@ -503,3 +503,4 @@ S501 2026-12-04 467: shots at 1280x500 and 2400x1100; layout.rs floors the room 
 S502 2026-12-04 468: layout.rs button-clear check now covers the name mirrored above a star (66*sc up); Catz Code no longer touches NEW CHAT at 1280x500, test added; 259 tests pass; hover/clicks not checked; tasks 469-471 open.
 S503 2026-12-04 469: added layout test captions_clear_of_roster_when_short (h 500-640, n 1..9), passes with no layout change; 260 tests pass, 1600x900 shot fine; hover/clicks not checked; tasks 470-471 open.
 S504 2026-12-04 470: layout.rs rx grows +0.1*(w-1600) beyond 0.36*w (still capped by the left-margin limit, so ~+46px at 2400); 260 tests pass, 2400x1100 shot fine; hover/clicks not checked; task 471 open.
+S505 2026-12-04 471: shots at 800x450 and 600x800 viewed; 800x450 clean, 600x800 Space shooter caption touches COMMS panel edge (cosmetic, left); no code change; hover/clicks not checked; no open tasks left.
