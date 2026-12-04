@@ -53,6 +53,7 @@ impl GameView {
                     extra += balance::system_extra(economy::STEP_DONE, "observatory", self.save.level(path, "observatory"), &mut self.perk_rem[1]);
                     extra += balance::system_extra(economy::STEP_DONE, "telescope", self.save.level(panel::GLOBAL_KEY, "telescope"), &mut self.perk_rem[3]);
                 }
+                if self.loaded && !self.save.wonders.contains(path) && crate::toasts::one_step_left(was.len(), ids.len(), b.steps.len()) { self.one_step_toast = Some((wonders::short_name(path, 22), t)); }
                 if wonders::complete(b) && ids.len() > was.len() && self.save.wonders.insert(path.clone()) {
                     wonder_reward += wonders::REWARD;
                     self.notes.push((look::now_ms(), format!("Wonder lit: {}", wonders::short_name(path, 22))));

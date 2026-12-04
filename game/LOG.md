@@ -321,3 +321,4 @@ S319 2026-12-04 296 Stats card has a Closest Wonder row (stats::closest_wonder, 
 S320 2026-12-04 cleanup: audited src (all files <500 lines, no dead_code allows, no warnings, no unwrap outside tests); added upgrades test invested_ignores_unknown_and_global_keys; check, 168 tests, 1600x900 shot ok. Nothing left.
 S321 2026-12-04 297 Star tooltip shows "N steps to Wonder" (stats::steps_to_wonder, tested); check, 169 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
 S322 2026-12-04 298 Hole tooltip has a Closest Wonder line (hole_tip::closest_wonder_line, tested); check, 170 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
+S323 2026-12-04 299 One-step-from-Wonder toast (toasts::one_step_left, any unearned board reaching 1 step left; tested); check, 171 tests, 1600x900 shot ok. Toast needs a live step, not seen.

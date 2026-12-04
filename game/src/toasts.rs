@@ -67,6 +67,26 @@ impl GameView {
     }
 }
 
+impl GameView {
+    /// The "one step from a Wonder" toast, shown only when no other toast is up.
+    pub(crate) fn draw_one_step_toast(&mut self, p: &Painter, tl: Pos2, t: f32) {
+        let Some((name, t0)) = &self.one_step_toast else { return };
+        let a = milestones::alpha(t - t0);
+        if a <= 0.0 && t - t0 > 0.3 { self.one_step_toast = None; return; }
+        if self.toast.is_some() || self.ach_toast.is_some() || self.wonder_toast.is_some() || self.streak_toast.is_some() || self.rate.toast.is_some() || self.first_toast.is_some() || milestones::alpha(t - self.goal_flash) > 0.0 { return; }
+        let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
+        p.rect_filled(r, 12.0, alpha(Color32::from_rgb(40, 32, 8), 0.85 * a));
+        p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 215, 90), 0.8 * a)), egui::StrokeKind::Inside);
+        text(p, r.center(), Align2::CENTER_CENTER, &one_step_label(name), semibold(11.5), alpha(Color32::from_rgb(255, 225, 130), a));
+    }
+}
+
+/// True when a step just took a board from 2+ left to exactly 1 left (`was` and `now` are done counts of `total` steps).
+pub(crate) fn one_step_left(was: usize, now: usize, total: usize) -> bool { now > was && total >= 2 && now + 1 == total }
+
+/// Text of the one-step toast for system `name`.
+pub(crate) fn one_step_label(name: &str) -> String { format!("One step from a Wonder: {name}") }
+
 /// Text of the first-upgrade toast for system `name`.
 pub(crate) fn first_label(name: &str) -> String { format!("First upgrade: {name}") }
 
@@ -76,6 +96,16 @@ pub(crate) fn goal_label(goal: u32) -> String { format!("Daily goal reached: {go
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_step_left_only_when_reaching_last_step() {
+        assert!(one_step_left(2, 3, 4));
+        assert!(!one_step_left(3, 4, 4));
+        assert!(!one_step_left(3, 3, 4));
+        assert!(!one_step_left(0, 1, 1));
+        assert!(!one_step_left(1, 2, 4));
+        assert!(one_step_label("a").contains('a'));
+    }
 
     #[test]
     fn first_label_names_the_system() { assert_eq!(first_label("alpha"), "First upgrade: alpha"); }
