@@ -203,6 +203,8 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     // header y: stacked = under the rows (+4); two columns = top of the right column
     let (ax, hy) = if wide { (card.left() + 210.0, card.top() + 8.0) } else { (card.left(), card.top() + 8.0 + rows.len() as f32 * 18.0 + 4.0) };
     text(p, Pos2::new(ax + 10.0, hy), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {got_n}/{total_n}"), semibold(9.5), col);
+    let head = Rect::from_min_size(Pos2::new(ax, hy - 1.0), Vec2::new(210.0, 16.0));
+    ui.interact(head, ui.scope_id().with("game_stats_ach_head"), egui::Sense::hover()).on_hover_text(achievements_left_tip(got_n, total_n));
     let next_goal = ach.iter().position(|(n, got)| !*got && to_go(n, s).is_some());
     for (i, (name, got)) in ach.iter().enumerate() {
         let i_all = i;
@@ -213,6 +215,11 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
         text(p, Pos2::new(ax + 26.0, y), Align2::LEFT_TOP, name, semibold(10.5), if *got { Color32::WHITE } else { DIM });
         if let (false, true, Some(n)) = (*got, next_goal == Some(i_all), to_go(name, s)) { text(p, Pos2::new(ax + 200.0, y), Align2::RIGHT_TOP, &format!("{n} to go"), semibold(9.5), DIM); }
     }
+}
+
+/// Tooltip for the ACHIEVEMENTS header: how many are still left to earn.
+pub fn achievements_left_tip(got: usize, total: usize) -> String {
+    match total.saturating_sub(got) { 0 => "Every achievement earned".to_string(), 1 => "1 achievement left to earn".to_string(), n => format!("{n} achievements left to earn") }
 }
 
 /// The achievements the card lists: the last 3 earned, then the next 8 not yet earned (the full list is too long to show).
@@ -250,6 +257,14 @@ pub fn ach_cols(wide: bool, ach: usize, width: f32) -> usize { if wide && ach > 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn achievements_left_tip_counts() {
+        assert_eq!(achievements_left_tip(3, 10), "7 achievements left to earn");
+        assert_eq!(achievements_left_tip(9, 10), "1 achievement left to earn");
+        assert_eq!(achievements_left_tip(10, 10), "Every achievement earned");
+        assert_eq!(achievements_left_tip(12, 10), "Every achievement earned");
+    }
 
     #[test]
     fn every_row_has_a_tip() {
