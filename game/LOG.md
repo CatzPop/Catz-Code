@@ -66,3 +66,4 @@ S65 2026-12-04 wonder hover: gallery pills return rects, hover shows name, path 
 S66 2026-12-04 comms order: failed then needs-you chats listed first, newest first inside each group (paint::comms_order, tested); level colours already existed; 86 tests + check green, shot 1600x900 ok (needs-you rows on top).
 S67 2026-12-04 size shots: 800x500, 1000x600, 2200x1200 reviewed, no code change needed; at 800x500 comms panel slightly crowds the Website label and STATS sits near a step label (minor, left).
 S68 2026-12-04 stats rows: best steps in a day/week added to the stats card (tested, 86 tests + check green); card is closed in the demo shot so the new rows were not seen; added tasks 67-71.
+S69 2026-12-04 stats pill hover: tooltip 'Click for lifetime numbers' (changes when open); 86 tests + check green, shot 1600x900 ok; hover itself not seen live.

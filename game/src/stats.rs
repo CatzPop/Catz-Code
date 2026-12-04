@@ -25,6 +25,7 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     let resp = ui.interact(pill, ui.scope_id().with("game_stats"), egui::Sense::click());
     if resp.clicked() { *open = !*open; }
     if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let resp = resp.on_hover_text(if *open { "Click to close the lifetime numbers" } else { "Click for lifetime numbers" });
     let col = if *open { Color32::from_rgb(0xff, 0xc8, 0x70) } else { DIM };
     p.rect_filled(pill, 10.0, alpha(col, if *open { 0.2 } else { 0.08 }));
     p.rect_stroke(pill, 10.0, Stroke::new(1.0, alpha(col, if resp.hovered() { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
