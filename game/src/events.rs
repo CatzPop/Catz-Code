@@ -75,7 +75,8 @@ impl GameView {
         let gain = economy::income(earned, &mut self.carry).saturating_add(extra);
         let gain = balance::decompressor_gain(gain, self.save.level(panel::GLOBAL_KEY, "decompressor"), &mut self.deco_rem);
         self.save.chats_done += earned.chats_done as u64; self.save.steps_done += earned.steps_done as u64;
-        achievements::note_steps(&mut self.save, earned.steps_done as u32, streak::today());
+        let today = streak::today();
+        achievements::note_steps(&mut self.save, earned.steps_done as u32, today);
         if earned.chats_done > 0 && !self.save.night_owl && achievements::is_night(achievements::now_secs()) { self.save.night_owl = true; }
         if snap.ready && !self.save.full_house && achievements::is_full_house(snap) { self.save.full_house = true; self.dirty = true; }
         if snap.ready && !self.save.five_systems && snap.projects.len() >= 5 { self.save.five_systems = true; self.dirty = true; }
@@ -86,8 +87,8 @@ impl GameView {
         let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));
         if gain > 0 {
             let before = self.save.lifetime;
-            if self.save.last_day != streak::today() || self.save.days_played == 0 { self.save.days_played = self.save.days_played.saturating_add(1); }
-            (self.save.last_day, self.save.streak) = streak::earned(self.save.last_day, self.save.streak, streak::today());
+            if self.save.last_day != today || self.save.days_played == 0 { self.save.days_played = self.save.days_played.saturating_add(1); }
+            (self.save.last_day, self.save.streak) = streak::earned(self.save.last_day, self.save.streak, today);
             self.save.best_streak = self.save.best_streak.max(self.save.streak);
             self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
             if self.save.matter >= achievements::RICH_AT { self.save.rich = true; }
