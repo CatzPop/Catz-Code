@@ -85,9 +85,24 @@ pub fn levels_line(save: &crate::save::Save, path: &str) -> String {
     if parts.is_empty() { "no upgrades yet".to_string() } else { parts.join(" · ") }
 }
 
+/// Matter spent on a system's upgrades so far (sum of the costs of every level bought).
+pub fn invested(save: &crate::save::Save, path: &str) -> u64 {
+    of_scope(Scope::System).map(|u| (0..save.level(path, u.key)).filter_map(|l| u.cost(l)).fold(0u64, |a, c| a.saturating_add(c))).fold(0u64, |a, c| a.saturating_add(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invested_sums_costs_of_bought_levels() {
+        let mut s = crate::save::Save::default();
+        assert_eq!(invested(&s, "p"), 0);
+        s.set_level("p", "beacon", 2);
+        let b = find("beacon").expect("beacon");
+        assert_eq!(invested(&s, "p"), b.cost(0).unwrap_or(0) + b.cost(1).unwrap_or(0));
+        assert_eq!(invested(&s, "other"), 0);
+    }
 
     #[test]
     fn levels_line_lists_owned() {

@@ -417,6 +417,7 @@ impl GameView {
                     let board = s.board.map_or("no board yet".to_string(), |b| format!("board {}/{} done", b.done(), b.steps.len()));
                     vec![(s.name.clone(), bold(12.5), Color32::WHITE), (format!("{n} chat{} · {board}", if n == 1 { "" } else { "s" }), FontId::monospace(10.5), alpha(s.color, 0.95)),
                         (upgrades::levels_line(&self.save, &s.path), FontId::monospace(10.5), SUB),
+                        (format!("{} Matter invested here", fmt_tokens(upgrades::invested(&self.save, &s.path))), FontId::monospace(10.5), SUB),
                         ("click: upgrades and its Dev board".into(), FontId::proportional(10.0), DIMV)]
                 }
             };
