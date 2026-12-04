@@ -10,10 +10,6 @@ pub fn tier_name(tier: usize) -> &'static str {
     NAMES[tier.min(NAMES.len() - 1)]
 }
 
-/// Tooltip for the hole. `five` and `week` are 0..1 fractions.
-/// `per_min` is the current Matter rate; when positive the tooltip adds what that pace earns in an hour.
-/// `needs_you` is how many chats wait on the user; when positive a line says so.
-/// `lifetime` is the saved lifetime Matter; its tier name heads the tooltip.
 /// Extra tooltip line: time since Matter last grew ("idle 12m"); empty when unknown or under 10 s.
 pub fn idle_line(secs: Option<f32>) -> String {
     match secs {
@@ -108,7 +104,11 @@ pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_yo
     text_today(five, week, per_min, needs_you, lifetime, 0, 0)
 }
 
-/// Like `text`, plus `today` (tokens fed to the hole today); a line shows when it is above 0.
+/// Tooltip for the hole. `five` and `week` are 0..1 fractions.
+/// `per_min` is the current Matter rate; when positive the tooltip adds what that pace earns in an hour.
+/// `needs_you` is how many chats wait on the user; when positive a line says so.
+/// `lifetime` is the saved lifetime Matter; its tier name heads the tooltip.
+/// `today` is tokens fed to the hole today and `busy` the chats working; each adds a line when above 0.
 pub fn text_today(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64, today: u64, busy: usize) -> String {
     let work = match busy { 0 => String::new(), 1 => "\n1 chat working".to_string(), n => format!("\n{n} chats working") };
     let fed = if today > 0 { format!("\nFed today: {} tokens", crate::look::fmt_tokens(today)) } else { String::new() };
@@ -236,6 +236,11 @@ mod tests {
     fn bad_values_are_harmless() {
         assert!(text(Some(f32::NAN), Some(f32::INFINITY), None, 0, 0).contains("no data"));
         assert!(text(None, None, Some(u64::MAX), 0, u64::MAX).contains("arrive"));
+    }
+
+    #[test]
+    fn tier_name_clamps_and_never_panics() {
+        assert_eq!((tier_name(0), tier_name(10), tier_name(11), tier_name(usize::MAX)), ("Void", "Singularity", "Singularity", "Singularity"));
     }
 
     #[test]
