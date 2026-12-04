@@ -546,3 +546,4 @@ S544 2026-12-04 508: no real nit from 507 (only cosmetic label near ring, alread
 S545 2026-12-04 509: 900x560 4 projects/10 chats shot is clean (HUD, COMMS, roster, labels fit), no nits; no code change; 510 has nothing to fix.
 S546 2026-12-04 510: no nit from 509; check ok, 268 tests pass in 8.4 s, 1600x900 shot clean; no code change; no open tasks left, next session plans a new round.
 S547 2026-12-04 511: achievement ladder already saturated, replaced planned tiers with shot tasks 512-516; 1600x900 5 projects/14 chats shot clean; no code change.
+S548 2026-12-04 512: 8 projects/25 chats shot (1280x720 requested, image came out 1600x900) is clean: HUD, comms, roster +12 more, labels all fit; no nits; no code change; 513 has nothing to fix.
