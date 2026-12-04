@@ -481,3 +481,4 @@ S479 2026-12-04 448: test selected_chat_of_removed_project_draws (project remove
 S480 2026-12-04 cleanup: two test-only clippy tidies (Save struct init in stats.rs, Case type alias in achievements_tests.rs); 252 tests pass, 1600x900 shot clean; lib.rs is at 500 lines, split draw() next cleanup.
 S481 2026-12-04 449: shots at 1600x900, 1000x700, 700x500 reviewed, all clean except at 700x500 the 5H/WEEK lane labels overlap the Catz Code planet and Website label (added as task 450); no code change.
 S482 2026-12-04 450: 5H/WEEK labels now dodge the system planets too (64 px box per system added to the avoid list in lib.rs); 252 tests pass, 700x500 and 1600x900 shots clean; lib.rs still 500 lines, split draw() next cleanup.
+S483 2026-12-04 451: moved hover tooltips and their clicks from draw() into src/hover.rs (lib.rs 439 lines); 252 tests pass, 1600x900 shot unchanged; added tasks 452-456.

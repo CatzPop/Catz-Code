@@ -461,3 +461,11 @@
 - [x] 448. Test: selecting a chat whose project was just removed draws.
 - [x] 449. Shots at three sizes (1600x900, 1000x700, 700x500), review, note nits.
 - [x] 450. At 700x500 the "5H 42%" / "WEEK 18%" lane labels sit on top of the Catz Code planet and Website label: nudge them along the lane or hide when they collide with a system label.
+- [x] 451. Split `GameView::draw`: hover tooltips moved to src/hover.rs (lib.rs 500 -> 439 lines).
+
+## Round 48 (S483)
+- [ ] 452. Split the HUD block of `draw()` (title, matter, burn pill, subtitle) into src/hud.rs as a method.
+- [ ] 453. Test: `hover_tips` never panics with hit index at the last chat/system and empty comms rows.
+- [ ] 454. Move the click-target picking (`hit`) out of `draw()` into a pure, tested function in layout.rs or hover.rs.
+- [ ] 455. Shots at 1600x900, 1000x700, 700x500 with --chats 30 and --projects 10, note nits.
+- [ ] 456. Hole tooltip: build its string in hole_tip.rs (one function) instead of a 1-line chain in `draw()`.
