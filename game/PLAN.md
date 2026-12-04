@@ -539,3 +539,12 @@
 - [x] 508. Fix the worst nit found by 507. (Only a cosmetic label-near-ring nit, already fixed twice; nothing to change.)
 - [x] 509. Shot at 900x560 with --projects 4 --chats 10, note nits.
 - [x] 510. Fix the worst nit found by 509, then run the full test suite and note wall time. (No nit; 268 tests pass in 8.4 s.)
+
+## Round 57 (S547)
+The achievement ladder is already long (steps, wonders, chats, Matter, spent tiers all exist), so no more tiers.
+- [x] 511. Shot at 1600x900 with --projects 5 --chats 14, note nits. (Clean: HUD, goals, COMMS, roster all fit.)
+- [ ] 512. Shot at 1280x720 with --projects 8 --chats 25, note nits.
+- [ ] 513. Fix the worst nit found by 512 (if none, skip).
+- [ ] 514. Shot at 2200x1200 with --projects 3 --chats 6, note nits.
+- [ ] 515. Fix the worst nit found by 514 (if none, skip).
+- [ ] 516. Full check/test, note wall time.
