@@ -180,3 +180,9 @@
 - [x] 179. Achievement "20000 chats finished" (chats_done).
 - [x] 180. Achievement "4000 days played" (days_played).
 - [x] 181. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 182. Achievement "100T Matter" (lifetime).
+- [ ] 183. Achievement "Combo of 80" (best_combo).
+- [ ] 184. Achievement "Big spender X (100T spent)" (spent).
+- [ ] 185. Achievement "300000 steps done" (steps_done).
+- [ ] 186. Achievement "5000 days played" (days_played).
+- [ ] 187. Shots at 800x500/1000x600/2200x1200, review overlaps.
