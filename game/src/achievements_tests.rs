@@ -26,6 +26,17 @@ fn goal_tip_says_steps_left_and_streak() {
 }
 
 #[test]
+fn week_days_left_counts_today_and_tip_names_it() {
+    assert_eq!(week_days_left(700), 7);
+    assert_eq!(week_days_left(706), 1);
+    assert_eq!(week_days_left(707), 7);
+    let s = save::Save::default();
+    assert!(goal_tip(&s, 703, true).contains("4 days left in the week"));
+    assert!(goal_tip(&s, 706, true).contains("Last day of the week."));
+    assert!(!goal_tip(&s, 703, false).contains("in the week"));
+}
+
+#[test]
 fn goal_tip_shows_best_streak_only_when_it_beats_current() {
     let mut s = save::Save { last_day: 100, streak: 3, best_streak: 3, ..Default::default() };
     assert!(!goal_tip(&s, 100, false).contains("Best streak"));

@@ -210,7 +210,16 @@ pub fn goal_tip(s: &save::Save, today: u64, week: bool) -> String {
     let st = streak::shown(s.last_day, s.streak, today);
     let st = if st > 0 { format!("Day streak: {st} (any Matter earned keeps it going).") } else { "No day streak yet: earn Matter today to start one.".to_string() };
     let best = if s.best_streak > streak::shown(s.last_day, s.streak, today) && s.best_streak > 1 { format!("\nBest streak: {} days.", s.best_streak) } else { String::new() };
-    format!("{left}\n{st}{best}")
+    let days = if week { format!("\n{}", week_days_left_text(today)) } else { String::new() };
+    format!("{left}{days}\n{st}{best}")
+}
+
+/// Days left in the goal week counting today (1..=7); weeks are UTC day / 7, as in `week_progress`.
+pub fn week_days_left(today: u64) -> u64 { 7 - today % 7 }
+
+/// "N days left in the week." / "Last day of the week."
+pub fn week_days_left_text(today: u64) -> String {
+    match week_days_left(today) { 1 => "Last day of the week.".to_string(), n => format!("{n} days left in the week (today included).") }
 }
 
 /// Hover areas of the two goal bars drawn by `draw_goal` at `at`: (today, week).
