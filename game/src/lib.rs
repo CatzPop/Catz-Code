@@ -356,7 +356,6 @@ impl GameView {
         let _ = bresp;
         // Esc closes the stats card first, else the upgrade panel.
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) { if self.stats_open { self.stats_open = false; } else { self.panel = None; } }
-        stats::draw(ui, &p, lay.comms.left() - 16.0, tl.y + 70.0, &mut self.stats_open, &self.save);
         let wn = self.save.wonders.len();
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
         let sd = streak::shown(self.save.last_day, self.save.streak, streak::today());
@@ -400,6 +399,7 @@ impl GameView {
             ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all));
         }
         achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
+        stats::draw(ui, &p, lay.comms.left() - 16.0, tl.y + 70.0, &mut self.stats_open, &self.save); // after the goal bars so the card covers them
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
         if snap.ready && chats.is_empty() {

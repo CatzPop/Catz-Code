@@ -33,27 +33,41 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
     if !*open { return; }
     let rows = rows(s);
     let ach = achievements::list(s);
-    let card = Rect::from_min_size(Pos2::new(right - 210.0, pill.bottom() + 6.0), Vec2::new(210.0, 12.0 + (rows.len() + ach.len() + 1) as f32 * 18.0));
+    let top = pill.bottom() + 6.0;
+    let wide = wide_layout(rows.len(), ach.len(), ui.clip_rect().bottom() - top - 90.0);
+    let w = if wide { 420.0 } else { 210.0 };
+    let n = if wide { rows.len().max(ach.len() + 1) } else { rows.len() + ach.len() + 1 };
+    let card = Rect::from_min_size(Pos2::new((right - w).max(ui.clip_rect().left() + 4.0), top), Vec2::new(w, 12.0 + n as f32 * 18.0));
     p.rect_filled(card, 8.0, alpha(Color32::from_rgb(12, 10, 20), 0.92));
     p.rect_stroke(card, 8.0, Stroke::new(1.0, alpha(col, 0.5)), egui::StrokeKind::Inside);
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = card.top() + 8.0 + i as f32 * 18.0;
         text(p, Pos2::new(card.left() + 10.0, y), Align2::LEFT_TOP, k, semibold(10.5), SUB);
-        text(p, Pos2::new(card.right() - 10.0, y), Align2::RIGHT_TOP, v, semibold(10.5), Color32::WHITE);
+        text(p, Pos2::new(card.left() + 200.0, y), Align2::RIGHT_TOP, v, semibold(10.5), Color32::WHITE);
     }
-    let y0 = card.top() + 8.0 + rows.len() as f32 * 18.0;
-    text(p, Pos2::new(card.left() + 10.0, y0 + 4.0), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {}/{}", ach.iter().filter(|a| a.1).count(), ach.len()), semibold(9.5), col);
+    // header y: stacked = under the rows (+4); two columns = top of the right column
+    let (ax, hy) = if wide { (card.left() + 210.0, card.top() + 8.0) } else { (card.left(), card.top() + 8.0 + rows.len() as f32 * 18.0 + 4.0) };
+    text(p, Pos2::new(ax + 10.0, hy), Align2::LEFT_TOP, &format!("ACHIEVEMENTS {}/{}", ach.iter().filter(|a| a.1).count(), ach.len()), semibold(9.5), col);
     for (i, (name, got)) in ach.iter().enumerate() {
-        let y = y0 + 18.0 + i as f32 * 18.0;
+        let y = hy - 4.0 + 18.0 + i as f32 * 18.0;
         let c = if *got { Color32::from_rgb(0xff, 0xd7, 0x7a) } else { DIM };
-        p.circle_filled(Pos2::new(card.left() + 15.0, y + 6.0), 3.5, alpha(c, if *got { 1.0 } else { 0.35 }));
-        text(p, Pos2::new(card.left() + 26.0, y), Align2::LEFT_TOP, name, semibold(10.5), if *got { Color32::WHITE } else { DIM });
+        p.circle_filled(Pos2::new(ax + 15.0, y + 6.0), 3.5, alpha(c, if *got { 1.0 } else { 0.35 }));
+        text(p, Pos2::new(ax + 26.0, y), Align2::LEFT_TOP, name, semibold(10.5), if *got { Color32::WHITE } else { DIM });
     }
 }
+
+/// True when the single-column card (rows + achievements stacked) would not fit in `avail` px, so two columns are used.
+pub fn wide_layout(rows: usize, ach: usize, avail: f32) -> bool { 12.0 + (rows + ach + 1) as f32 * 18.0 > avail }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_only_when_stacked_card_does_not_fit() {
+        assert!(!wide_layout(12, 11, 600.0));
+        assert!(wide_layout(12, 11, 300.0));
+    }
 
     #[test]
     fn rows_show_saved_numbers() {
