@@ -182,3 +182,4 @@ S180 2026-12-04 cleanup: audited again (largest file 446 lines, no runtime unwra
 S181 2026-12-04 170 Achievement 'Combo of 60' added with table test row; check, 113 tests, 1600x900 shot ok. Appended tasks 171-175.
 S182 2026-12-04 171 Achievement '20T Matter' added with table test row; check, 113 tests, 1600x900 shot ok.
 S183 2026-12-04 172 Achievement 'Big spender VIII (1T spent)' added with table test row; check, 113 tests, 1600x900 shot ok.
+S184 2026-12-04 173 Achievement "3000 days played" added with table test row; check, 113 tests, 1600x900 shot ok.

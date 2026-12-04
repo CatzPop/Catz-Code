@@ -47,6 +47,7 @@ fn numeric_thresholds_split_exactly() {
         ("500 days played", |s, n| s.days_played = n as _, 500),
         ("1000 days played", |s, n| s.days_played = n as _, 1000),
         ("2000 days played", |s, n| s.days_played = n as _, 2000),
+        ("3000 days played", |s, n| s.days_played = n as _, 3000),
         ("Big spender (1k spent)", |s, n| s.spent = n, 1_000),
         ("Big spender II (100k spent)", |s, n| s.spent = n, 100_000),
         ("Big spender III (1M spent)", |s, n| s.spent = n, 1_000_000),
