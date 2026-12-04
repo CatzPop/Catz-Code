@@ -564,4 +564,4 @@ Small waiting/attention polish; the demo should show every state.
 - [x] 524. HUD "N need you" note adds "oldest 12m" when any chat waits 5+ min (pure fn in pressure.rs, tested).
 - [x] 525. Roster sorts needs-you chats first, longest wait on top (pure sort fn, tested).
 - [x] 526. Hover tooltip on a busy chat shows how long it has been working (reuse comms_tip::waited).
-- [ ] 527. Shot 1280x720 8 projects 25 chats, check HUD note and roster order.
+- [x] 527. Shot 1280x720 8 projects 25 chats, check HUD note and roster order.
