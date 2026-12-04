@@ -578,7 +578,7 @@ Audit shot at 1600x900 looks clean. Next: small readability and feedback polish.
 ## Round 61 (S572)
 Shot at 1600x900 is clean and 533 left nothing open. Small feedback polish on goals and streaks.
 - [x] 534. Goal-bar tooltip also shows the best streak when it beats the current one (pure fn, tested).
-- [ ] 535. Stats card: "Current streak" row next to best streak.
-- [ ] 536. Comms hover on the "+N more" line shows how many are busy vs ready.
+- [x] 535. (already present) Stats card: "Current streak" row next to best streak.
+- [x] 536. Comms hover on the "+N more" line shows how many are busy vs ready.
 - [ ] 537. Weekly goal tooltip names the day count left in the week (pure fn from days since epoch, tested).
 - [ ] 538. Shots 1000x600/800x500, check rows added in 534-537.

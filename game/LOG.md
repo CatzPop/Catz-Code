@@ -571,3 +571,4 @@ S569 2026-12-04 532: goal bars were already gold at goal; added pure bar_color (
 S570 2026-12-04 cleanup: no warnings, all files <500 lines, no dead code found; pinned bar_color zero-goal edge in a test; 274 tests pass, shot ok; task 533 still open.
 S571 2026-12-04 533: shots 1000x600/800x500 showed comms header cut ('12 b'); added comms_title_fit (drops busy, then stale to fit width, tested); 274 tests pass, 800x500 shot fixed; 1000x600 not re-read.
 S572 2026-12-04 534: goal-bar tooltip adds 'Best streak: N days.' when best beats current (tested); 275 tests pass; round 61 tasks added; tooltip is hover-only, not seen in a shot.
+S573 2026-12-04 536: '+N more' footer is now a hoverable row; tooltip gives need you/failed/busy/ready split of hidden lines (more_counts, tested); 535 was already in stats.rs; 276 tests pass, shot ok; tooltip is hover-only, not seen.

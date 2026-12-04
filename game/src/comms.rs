@@ -81,6 +81,7 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     for (ts, line) in notes.iter().filter(|(ts, _)| now - ts < 600_000.0) { order.insert(0, (*ts, line.clone(), gold, gold)); }
     let fits = (((r.height() - 44.0) / 16.0).floor().max(1.0)) as usize;
     let (keep, hidden) = split_more(order.len(), fits);
+    let more_tip = more_counts(&order[keep..].iter().map(|o| o.2).collect::<Vec<_>>());
     order.truncate(keep);
     // The panel shrinks to its rows (never below MIN_H), so a big window doesn't show an empty box.
     let r = Rect::from_min_size(r.min, Vec2::new(r.width(), panel_height(order.len() + (hidden > 0) as usize, r.height())));
@@ -105,8 +106,25 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
         rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), line, shown, col, id));
         y += 16.0;
     }
-    if hidden > 0 && y + 14.0 <= r.bottom() - 6.0 { text(p, Pos2::new(r.left() + 16.0, y), Align2::LEFT_TOP, &format!("+{hidden} more"), FontId::monospace(11.0), DIMV); }
+    if hidden > 0 && y + 14.0 <= r.bottom() - 6.0 {
+        let foot = format!("+{hidden} more");
+        text(p, Pos2::new(r.left() + 16.0, y), Align2::LEFT_TOP, &foot, FontId::monospace(11.0), DIMV);
+        if !more_tip.is_empty() { rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), format!("{foot}: {more_tip}"), foot, DIMV, None)); }
+    }
     rows
+}
+
+/// "2 busy · 1 ready" for the comms lines hidden behind "+N more", judged by line colour (need you, failed, ready, the rest busy); gold notes aren't counted.
+pub(crate) fn more_counts(cols: &[Color32]) -> String {
+    let gold = Color32::from_rgb(255, 210, 90);
+    let (mut ask, mut bad, mut ok, mut busy) = (0, 0, 0, 0);
+    for &c in cols { if c == ASK { ask += 1 } else if c == BAD { bad += 1 } else if c == OK { ok += 1 } else if c != gold { busy += 1 } }
+    let mut parts = vec![];
+    if ask > 0 { parts.push(format!("{ask} need you")); }
+    if bad > 0 { parts.push(format!("{bad} failed")); }
+    if busy > 0 { parts.push(format!("{busy} busy")); }
+    if ok > 0 { parts.push(format!("{ok} ready")); }
+    parts.join(" · ")
 }
 
 /// Rows to draw and rows hidden when `len` lines meet `fits` slots: the last slot becomes a "+N more" footer.
@@ -141,6 +159,12 @@ mod tests {
         assert_eq!(panel_height(3, l.comms.height()), 92.0);
         assert_eq!(panel_height(0, l.comms.height()), MIN_H);
         assert_eq!(panel_height(50, l.comms.height()), l.comms.height());
+    }
+
+    #[test]
+    fn more_counts_splits_hidden_lines() {
+        assert_eq!(more_counts(&[]), "");
+        assert_eq!(more_counts(&[OK, DIMV, OK, ASK]), "1 need you · 1 busy · 2 ready");
     }
 
     #[test]
