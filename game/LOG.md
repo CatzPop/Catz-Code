@@ -383,3 +383,4 @@ S381 2026-12-04 353 Pressure test: 79% and exactly 80% give 0 (smooth ramp), 80.
 S382 2026-12-04 354 Shots at 800x500/1000x600/2200x1200 viewed: no overlaps or clipping beyond small label crowding at 800x500 (Step 4 tag near Space shooter label); no code change. No open tasks left, next session adds new ones.
 S383 2026-12-04 355 Hidden summary test for a lone need-you chat; added tasks 356-360.
 S384 2026-12-04 356 Chats per day row and its test already existed in stats.rs; verified (196 tests pass), marked done, no code change.
+S385 2026-12-04 357 Test: empty-text achievement and wonder toasts draw without panic; no code change, 197 tests pass.

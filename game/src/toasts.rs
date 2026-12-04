@@ -171,5 +171,27 @@ mod tests {
     }
 
     #[test]
+    fn empty_text_toasts_draw_without_panic() {
+        let ctx = egui::Context::default();
+        crate::look::fonts(&ctx);
+        let mut v = GameView::new().without_save();
+        v.ach_toast = Some(("", 0.0));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut run = |v: &mut GameView, t: f32| {
+            let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+            let mut out = ctx.run_ui(raw, |ui| { let p = ui.painter().clone(); v.draw_toasts(&p, Pos2::ZERO, t); });
+            let _ = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            out.textures_delta.clear();
+        };
+        run(&mut v, 0.5);
+        v.ach_toast = None;
+        v.wonder_toast = Some((String::new(), 0.0));
+        run(&mut v, 0.5);
+        v.wonder_toast = None;
+        run(&mut v, 0.5);
+    }
+
+    #[test]
     fn goal_label_names_the_goal() { assert_eq!(goal_label(5), "Daily goal reached: 5 steps"); }
 }
