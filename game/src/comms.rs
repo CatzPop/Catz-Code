@@ -39,6 +39,11 @@ pub(crate) fn comms_title(need: usize, busy: usize, stale: usize) -> String {
     else if need > 0 { format!("COMMS · {need} need you{b}") } else if busy > 0 { format!("COMMS · {busy} busy") } else { "COMMS".into() }
 }
 
+/// Longest comms header that fits `max_chars`: drops the busy count, then the stale note, before it would be cut.
+pub(crate) fn comms_title_fit(need: usize, busy: usize, stale: usize, max_chars: usize) -> String {
+    [(busy, stale), (0, stale), (0, 0)].iter().map(|&(b, s)| comms_title(need, b, s)).find(|t| t.chars().count() <= max_chars).unwrap_or_else(|| "COMMS".into())
+}
+
 /// Merge identical lines (same text and colour) into one with an " x<n>" suffix; the newest time (first seen) stays.
 pub(crate) fn collapse_repeats(order: Vec<(f64, String, Color32, Color32)>) -> Vec<(f64, String, Color32, Color32)> {
     let mut out: Vec<(f64, String, Color32, Color32, usize)> = vec![];
@@ -81,7 +86,7 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
     let r = Rect::from_min_size(r.min, Vec2::new(r.width(), panel_height(order.len() + (hidden > 0) as usize, r.height())));
     p.rect(r, CornerRadius::same(10), PANEL_BG, Stroke::new(1.0, PANEL_BD), egui::StrokeKind::Inside);
     beacon(p, r.left_top() + Vec2::new(18.0, 18.0), WARM);
-    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count(), stale_n), FontId::monospace(11.0), WARM);
+    text(p, r.left_top() + Vec2::new(30.0, 18.0), Align2::LEFT_CENTER, &comms_title_fit(chats.iter().filter(|c| c.s.level == Level::You).count(), chats.iter().filter(|c| c.s.level == Level::Busy).count(), stale_n, ((r.width() - 40.0) / 6.8).max(5.0) as usize), FontId::monospace(11.0), WARM);
     let mut y = r.top() + 38.0;
     if order.is_empty() { text(p, Pos2::new(r.left() + 12.0, y), Align2::LEFT_TOP, "quiet out there", FontId::monospace(11.0), DIMV); }
     for (ts, what, col, sys_col) in order {

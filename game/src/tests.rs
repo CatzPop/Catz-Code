@@ -266,6 +266,10 @@ fn comms_title_counts_needs_you() {
     assert_eq!(crate::comms::comms_title(3, 2, 0), "COMMS · 3 need you · 2 busy");
     assert_eq!(crate::comms::comms_title(3, 0, 0), "COMMS · 3 need you");
     assert_eq!(crate::comms::comms_title(3, 2, 2), "COMMS · 3 need you (2 stale) · 2 busy");
+    assert_eq!(crate::comms::comms_title_fit(3, 2, 2, 60), "COMMS · 3 need you (2 stale) · 2 busy");
+    assert_eq!(crate::comms::comms_title_fit(3, 2, 2, 30), "COMMS · 3 need you (2 stale)");
+    assert_eq!(crate::comms::comms_title_fit(3, 2, 2, 20), "COMMS · 3 need you");
+    assert_eq!(crate::comms::comms_title_fit(3, 2, 2, 8), "COMMS");
 }
 
 #[test]

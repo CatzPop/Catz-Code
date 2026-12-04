@@ -573,4 +573,4 @@ Audit shot at 1600x900 looks clean. Next: small readability and feedback polish.
 - [x] 530. HUD note: "N busy" part drops to "all quiet" wording when no chat is busy and none need you (pure fn, tested).
 - [x] 531. Comms header shows the count of busy chats next to "need you".
 - [x] 532. Daily goal bar turns gold with a tick when the target is reached (pure fn for colour, tested).
-- [ ] 533. Shot 1000x600 and 800x500, check the new notes for overlap.
+- [x] 533. Shot 1000x600 and 800x500, check the new notes for overlap.
