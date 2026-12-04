@@ -33,6 +33,13 @@ pub(crate) fn lines(full: &str, shown: &str, col: Color32) -> Option<Vec<(String
     Some(wrap(full, 42, 6).into_iter().map(|l| (l, FontId::monospace(11.0), col)).collect())
 }
 
+/// Tooltip lines naming the chat a comms row belongs to: its full title (wrapped) and the project; empty parts are left out.
+pub(crate) fn chat_lines(name: &str, project: Option<&str>, col: Color32) -> Vec<(String, FontId, Color32)> {
+    let mut v: Vec<(String, FontId, Color32)> = wrap(name, 42, 2).into_iter().map(|l| (l, FontId::monospace(11.0), Color32::WHITE)).collect();
+    if let Some(p) = project.filter(|p| !p.is_empty()) { v.push((p.to_string(), FontId::monospace(11.0), col)); }
+    v
+}
+
 /// "waiting 4m 12s" / "waiting 1h 05m" for a chat that has needed you since `ms` ms ago.
 pub(crate) fn waited(ms: f64) -> String {
     let s = (ms / 1000.0).max(0.0) as u64;
@@ -137,6 +144,17 @@ pub(crate) fn share_line(chat: Option<u64>, total: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_lines_name_then_project() {
+        let v = chat_lines("Fix the build", Some("Website"), Color32::RED);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].0, "Fix the build");
+        assert_eq!(v[1].0, "Website");
+        assert_eq!(chat_lines("x", None, Color32::RED).len(), 1);
+        assert_eq!(chat_lines("x", Some(""), Color32::RED).len(), 1);
+        assert!(chat_lines(&"word ".repeat(40), None, Color32::RED).len() <= 2);
+    }
 
     #[test]
     fn share_line_percent() {

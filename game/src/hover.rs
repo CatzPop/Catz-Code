@@ -61,8 +61,11 @@ impl GameView {
         } else if let Some(q) = scene.hover_pos().filter(|q| !on_panel && lay.comms.contains(*q)) {
             let mut tip = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col, _)| comms_tip::lines(full, shown, *col)).unwrap_or_default();
             if let Some(id) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.as_ref()) {
-                if let Some(c) = chats.iter().find(|c| c.s.id == *id && c.s.level == Level::You && c.s.last_ts > 0.0) {
-                    tip.push((comms_tip::waited(look::now_ms() - c.s.last_ts), FontId::monospace(11.0), ASK));
+                if let Some(c) = chats.iter().find(|c| c.s.id == *id) {
+                    let proj = c.sys.map(|k| systems[k].name.as_str());
+                    let col = c.sys.map_or(DIM, |k| systems[k].color);
+                    tip.extend(comms_tip::chat_lines(&c.s.name, proj, col));
+                    if c.s.level == Level::You && c.s.last_ts > 0.0 { tip.push((comms_tip::waited(look::now_ms() - c.s.last_ts), FontId::monospace(11.0), ASK)); }
                 }
             }
             if tip.is_empty() && q.y < lay.comms.top() + 36.0 {

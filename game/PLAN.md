@@ -605,5 +605,5 @@ Shot at 1600x900 is clean. Keep filling hover gaps, no new rows.
 - [x] 550. Burn pill tooltip shows the current multiplier and the 5h % driving it (pure fn, tested).
 - [x] 551. Daily/weekly step goal bars get a tooltip with remaining steps (pure fn, tested).
 - [x] 552. Matter counter tooltip shows Matter spent vs earned, if both are saved (else skip).
-- [ ] 553. Comms row tooltip: full chat title and project name (check not already there).
+- [x] 553. Comms row tooltip: full chat title and project name (`comms_tip::chat_lines`, tested).
 - [ ] 554. Shots 1000x600/800x500, check nothing changed.
