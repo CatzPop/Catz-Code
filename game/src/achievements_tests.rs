@@ -136,7 +136,8 @@ fn wonder_count_thresholds() {
 
 #[test]
 fn flag_achievements_follow_their_flags() {
-    let cases: &[(&str, fn(&mut save::Save))] = &[
+    type Case = (&'static str, fn(&mut save::Save));
+    let cases: &[Case] = &[
         ("Night owl (chat done 0-5h)", |s| s.night_owl = true),
         ("Quick draw (answered in 10s)", |s| s.quick_draw = true),
         ("Patient (5 answers in one run)", |s| s.patient = true),

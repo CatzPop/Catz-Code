@@ -258,8 +258,7 @@ mod tests {
 
     #[test]
     fn matter_rows_stay_compact_with_huge_totals() {
-        let mut s = save::Save::default();
-        s.lifetime = u64::MAX; s.spent = u64::MAX; s.tokens_fed = u64::MAX; s.best_matter_day = u64::MAX; s.days_played = 1; s.chats_done = 1;
+        let s = save::Save { lifetime: u64::MAX, spent: u64::MAX, tokens_fed: u64::MAX, best_matter_day: u64::MAX, days_played: 1, chats_done: 1, ..Default::default() };
         for (k, v) in rows(&s) { if k.contains("Matter") || k.starts_with("Tokens") { assert!(v.len() <= 16, "{k} not compact: {v}"); } }
     }
 
