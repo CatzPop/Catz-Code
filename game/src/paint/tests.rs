@@ -76,3 +76,17 @@ fn fit_and_dashes_survive_odd_input() {
     });
     out.textures_delta.clear();
 }
+
+#[test]
+fn more_card_only_when_chats_overflow() {
+    for (w, h) in [(800.0, 500.0), (1600.0, 900.0)] {
+        let lay = crate::layout(3, 40, Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+        let cap = lay.roster_rows * lay.roster_cols;
+        assert!(more_card(&lay, cap).is_none());
+        if cap > 0 {
+            let Some((r, first)) = more_card(&lay, cap + 5) else { panic!("no overflow card") };
+            assert_eq!(first, cap - 1);
+            assert!(lay.roster.expand(1.0).contains_rect(r));
+        }
+    }
+}

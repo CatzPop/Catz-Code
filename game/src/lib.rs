@@ -445,6 +445,12 @@ impl GameView {
                 }
             };
             tooltip(&ui.painter_at(rect), q, rect, &lines);
+        } else if let Some((q, first)) = scene.hover_pos().and_then(|q| paint::more_card(&lay, chats.len()).filter(|(r, _)| r.contains(q)).map(|(_, f)| (q, f))).filter(|_| on_panel.is_none()) {
+            let hidden = &chats[first..];
+            let mut lines: Vec<(String, FontId, Color32)> = vec![(format!("{} more chats", hidden.len()), bold(12.5), Color32::WHITE)];
+            for ch in hidden.iter().take(8) { lines.push((ch.s.name.clone(), FontId::monospace(10.5), ch.sys.map_or(DIM, |k| systems[k].color))); }
+            if hidden.len() > 8 { lines.push((format!("and {} more", hidden.len() - 8), FontId::proportional(10.0), DIMV)); }
+            tooltip(&ui.painter_at(rect), q, rect, &lines);
         } else if let Some(q) = scene.hover_pos().filter(|q| on_panel.is_none() && lay.comms.contains(*q)) {
             if let Some(lines) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col, _)| comms_tip::lines(full, shown, *col)) { tooltip(&ui.painter_at(rect), q, rect, &lines); }
             if let Some(id) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.as_ref()) {

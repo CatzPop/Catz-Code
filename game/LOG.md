@@ -235,3 +235,4 @@ S233 2026-12-04 217 Hole tooltip now heads with lifetime tier name (hole_tip::ti
 S234 2026-12-04 218 Comms rows carry session ids (paint::comms 5th tuple field, matched through xN collapse); click opens that chat, hand cursor; check, 124 tests, 1600x900 shot ok; click itself not verified, note rows have no id.
 S235 2026-12-04 219 Shots at 800x500/1000x600/2200x1200 reviewed, no breakage; nits logged in PLAN (orbit label over ship at 2200, tight spacing at 800); no code change.
 S236 2026-12-04 220 Orbit chat labels offset 4px further and 7px off the orbit line (scene.rs); check, 124 tests, 1600x900 + 2200x1200 shots ok, no overlap with ships; 800x500 not re-checked.
+S237 2026-12-04 221 Hover the roster '+N more' card lists hidden chat names (paint::more_card + card_cell refactor, test); check, 125 tests, 1600x900 shot ok (no overflow card in it); hover itself not verified; added tasks 222-226.

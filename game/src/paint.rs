@@ -402,6 +402,21 @@ pub(crate) fn tooltip(p: &Painter, at: Pos2, bounds: Rect, lines: &[(String, Fon
     for (s, f, c) in &lines { let sz = f.size; text(p, Pos2::new(r.left() + 10.0, y), Align2::LEFT_TOP, s, f.clone(), *c); y += sz + 5.0; }
 }
 
+/// Rect of roster cell `i` when there are `n_chats` chats.
+fn card_cell(lay: &Layout, n_chats: usize, i: usize) -> Rect {
+    let per_row = lay.roster_cols.min(n_chats.max(1));
+    let row_w = per_row as f32 * (lay.card_w + CARD_GAP) - CARD_GAP;
+    let x0 = lay.roster.center().x - row_w / 2.0;
+    Rect::from_min_size(Pos2::new(x0 + (i % lay.roster_cols) as f32 * (lay.card_w + CARD_GAP), lay.roster.top() + (i / lay.roster_cols) as f32 * (CARD_H + CARD_GAP)), Vec2::new(lay.card_w, CARD_H))
+}
+
+/// The "+N more" card: its rect and the index of the first chat it hides (None when every chat has a card).
+pub(crate) fn more_card(lay: &Layout, n_chats: usize) -> Option<(Rect, usize)> {
+    let cap = lay.roster_rows * lay.roster_cols;
+    if cap == 0 || n_chats <= cap { return None; }
+    Some((card_cell(lay, n_chats, cap - 1), cap - 1))
+}
+
 /// Chat cards along the bottom (most urgent first); a "+N more" card when they don't all fit. Returns each card's rect and chat index.
 pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[System], t: f32, selected: Option<&str>, finished: &std::collections::HashMap<String, f32>) -> Vec<(Rect, usize)> {
     let mut out = vec![];
@@ -409,10 +424,7 @@ pub(crate) fn roster(p: &Painter, lay: &Layout, chats: &[Chat], systems: &[Syste
     let cap = lay.roster_rows * lay.roster_cols;
     let more = chats.len().saturating_sub(cap);
     let n = if more > 0 { cap - 1 } else { chats.len() };
-    let per_row = lay.roster_cols.min(chats.len().max(1));
-    let row_w = per_row as f32 * (lay.card_w + CARD_GAP) - CARD_GAP;
-    let x0 = lay.roster.center().x - row_w / 2.0;
-    let cell = |i: usize| Rect::from_min_size(Pos2::new(x0 + (i % lay.roster_cols) as f32 * (lay.card_w + CARD_GAP), lay.roster.top() + (i / lay.roster_cols) as f32 * (CARD_H + CARD_GAP)), Vec2::new(lay.card_w, CARD_H));
+    let cell = |i: usize| card_cell(lay, chats.len(), i);
     for (i, ch) in chats.iter().take(n).enumerate() {
         let r = cell(i);
         out.push((r, i));
