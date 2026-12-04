@@ -56,6 +56,17 @@ pub fn row_tip(label: &str) -> &'static str {
     }
 }
 
+/// Wonders row tooltip: the explanation plus the earned wonders by project folder name (first 8, then "+N more").
+pub fn wonders_tip(w: &std::collections::BTreeSet<String>) -> String {
+    let mut s = row_tip("Wonders").to_string();
+    for p in w.iter().take(8) {
+        let name = p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(p);
+        s.push_str(&format!("\n• {}", if name.is_empty() { p } else { name }));
+    }
+    if w.len() > 8 { s.push_str(&format!("\n+{} more", w.len() - 8)); }
+    s
+}
+
 /// "55/min" plus how long ago it was set ("today", "3 days ago"); no suffix when the day is unknown.
 fn rate_text(rate: u64, day: u64, today: u64) -> String {
     if rate == 0 || day == 0 || day > today { return format!("{rate}/min"); }
@@ -92,7 +103,8 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
         text(p, Pos2::new(card.left() + 10.0, y), Align2::LEFT_TOP, k, semibold(10.5), SUB);
         text(p, Pos2::new(card.left() + 200.0, y), Align2::RIGHT_TOP, v, semibold(10.5), Color32::WHITE);
         let row = Rect::from_min_size(Pos2::new(card.left(), y - 1.0), Vec2::new(210.0, 18.0));
-        ui.interact(row, ui.scope_id().with(("game_stats_row", i)), egui::Sense::hover()).on_hover_text(row_tip(k));
+        let tip = if *k == "Wonders" { wonders_tip(&s.wonders) } else { row_tip(k).to_string() };
+        ui.interact(row, ui.scope_id().with(("game_stats_row", i)), egui::Sense::hover()).on_hover_text(tip);
     }
     // header y: stacked = under the rows (+4); two columns = top of the right column
     let (ax, hy) = if wide { (card.left() + 210.0, card.top() + 8.0) } else { (card.left(), card.top() + 8.0 + rows.len() as f32 * 18.0 + 4.0) };
@@ -236,5 +248,17 @@ mod tests {
         let s = save::Save { best_streak: 5, days_played: 9, spent: 40, ..Default::default() };
         let r = rows(&s);
         assert_eq!((r[7].1.as_str(), r[9].1.as_str(), r[1].1.as_str()), ("5 days", "9", "40"));
+    }
+
+    #[test]
+    fn wonders_tip_names_projects() {
+        let mut w = std::collections::BTreeSet::new();
+        assert!(!wonders_tip(&w).contains('•'));
+        w.insert("D:\\Projects\\Alpha".to_string());
+        w.insert("/home/me/beta/".to_string());
+        let t = wonders_tip(&w);
+        assert!(t.contains("• Alpha") && t.contains("• beta"), "{t}");
+        for i in 0..10 { w.insert(format!("/p/x{i}")); }
+        assert!(wonders_tip(&w).contains("+4 more"));
     }
 }
