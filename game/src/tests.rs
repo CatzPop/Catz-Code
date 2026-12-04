@@ -358,3 +358,16 @@ fn tokens_today_rollover_feeds_nothing() {
     frame(&mut gv, &ctx, &snap, 0.4);
     assert!(gv.save.tokens_fed <= 700, "only new growth counts, got {}", gv.save.tokens_fed);
 }
+
+/// Projects with empty name and path, and the same path twice: the save key collides, nothing panics.
+#[test]
+fn empty_and_duplicate_projects_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(3, 4);
+    snap.projects[0].name = String::new();
+    snap.projects[0].path = String::new();
+    snap.projects[1].path = snap.projects[2].path.clone();
+    let mut gv = GameView::new().without_save();
+    for f in 0..5 { frame(&mut gv, &ctx, &snap, f as f64 / 60.0); }
+}
