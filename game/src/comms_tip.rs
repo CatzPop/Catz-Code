@@ -108,6 +108,12 @@ pub(crate) fn card_tip(name: &str, project: Option<&str>, level: crate::world::L
     s
 }
 
+/// "\nwaiting 4m 12s" for a needs-you chat whose last activity was `last_ts` (ms); "" for other levels or an unknown time.
+pub(crate) fn you_wait_line(level: crate::world::Level, last_ts: f64, now: f64) -> String {
+    if level != crate::world::Level::You || !(last_ts > 0.0) || !now.is_finite() || now <= last_ts { return String::new(); }
+    format!("\n{}", waited(now - last_ts))
+}
+
 /// "\ntoday: 12% of all tokens" for a chat's share of the day; "" when either number is unknown or zero.
 pub(crate) fn share_line(chat: Option<u64>, total: u64) -> String {
     match chat {
@@ -147,6 +153,15 @@ mod tests {
         assert_eq!(level_counts([Busy, Busy, You, Done].into_iter()), "2 busy · 1 needs you · 1 idle");
         assert_eq!(level_counts([You, You].into_iter()), "2 need you");
         assert_eq!(level_counts(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn you_wait_line_only_for_needs_you() {
+        use crate::world::Level;
+        assert_eq!(you_wait_line(Level::You, 1000.0, 1000.0 + 252_000.0), "\nwaiting 4m 12s");
+        assert_eq!(you_wait_line(Level::Ready, 1000.0, 9e6), "");
+        assert_eq!(you_wait_line(Level::You, 0.0, 9e6), "");
+        assert_eq!(you_wait_line(Level::You, 5000.0, 1000.0), "");
     }
 
     #[test]
