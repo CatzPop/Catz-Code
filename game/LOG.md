@@ -543,3 +543,4 @@ S541 2026-12-04 504: empty-world shot (--projects 0 --chats 0) is clean, no nits
 S542 2026-12-04 505: 1 project/1 chat shot is clean (labels, comms, bottom card all fit), no nits; no code change; 506 has nothing to fix.
 S543 2026-12-04 507: 12 projects/40 chats shot at 1600x900 is clean (roster +13 more, no overlaps, 506 skipped as no nit); no code change; 508 has nothing to fix.
 S544 2026-12-04 508: no real nit from 507 (only cosmetic label near ring, already fixed twice); no code change; check ok, 268 tests pass.
+S545 2026-12-04 509: 900x560 4 projects/10 chats shot is clean (HUD, COMMS, roster, labels fit), no nits; no code change; 510 has nothing to fix.
