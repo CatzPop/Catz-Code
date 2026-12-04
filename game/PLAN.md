@@ -341,4 +341,4 @@
 - [x] 339. Stats card: "Tokens per chat" row (lifetime tokens fed / chats finished).
 - [x] 340. Roster card: tooltip on the energy bar saying context used in percent.
 - [x] 341. Comms panel: tooltip on a row giving full untruncated message at narrow sizes.
-- [ ] 342. Shots at 800x500/1000x600/2200x1200 again, review overlaps.
+- [x] 342. Shots at 800x500/1000x600/2200x1200 again, review overlaps.
