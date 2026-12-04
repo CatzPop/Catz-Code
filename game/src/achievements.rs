@@ -19,6 +19,7 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
         ("Maxed system", maxed_system(s)),
         ("Night owl (chat done 0-5h)", s.night_owl),
         ("Full house (every system live)", s.full_house),
+        ("100 steps done", s.steps_done >= 100),
     ]
 }
 

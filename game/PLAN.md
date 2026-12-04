@@ -86,3 +86,9 @@
 - [x] 85. Achievement "Full house": all systems have at least one live chat at once.
 - [x] 86. Stats card: lifetime chats finished row (saved). (N/A: "Chats finished" row already in stats.rs, backed by saved chats_done.)
 - [x] 87. Shots at 800x500/1000x600/2200x1200, fix overlaps.
+- [x] 88. Achievement "100 steps done" (lifetime board steps, from saved steps_done).
+- [ ] 89. Achievement "Five-system empire": 5+ projects seen at once (needs a saved flag).
+- [ ] 90. Achievement "Rich" (hold 10k Matter unspent at once).
+- [ ] 91. Comms: "needs you" rows get a soft pulse so they stand out.
+- [ ] 92. Stats card: show lifetime tokens fed as K/M/B short form if not already.
+- [ ] 93. Shots at 800x500/1000x600/2200x1200, fix overlaps (Chat number labels near Roblox obby star overlap ship).

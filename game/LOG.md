@@ -89,3 +89,4 @@ S88 2026-12-04 Full house achievement: saved full_house flag set in events.rs wh
 S89 2026-12-04 Stats chats-finished row: already present (stats.rs row 'Chats finished', saved chats_done); no code change, task closed as N/A.
 S90 2026-12-04 Cleanup: moved paint.rs unit tests into src/paint/tests.rs (498 -> 439 lines, headroom for edits); no warnings, no dead code; 101 tests + check green, 1600x900 shot ran (unchanged rendering, not re-read).
 S91 2026-12-04 Shots at 800x500/2200x1200 (1000x600 taken, not read): step captions now dodge Burn/Stats pills (seeded into captions); remaining: WEEK 18% tag slightly touches a Blog step caption at 800x500; 101 tests + check green.
+S92 2026-12-04 Achievement '100 steps done' (appended last so indices stay); added tasks 89-93 to PLAN.
