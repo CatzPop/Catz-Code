@@ -209,7 +209,8 @@ pub fn goal_tip(s: &save::Save, today: u64, week: bool) -> String {
     let left = if n >= goal { format!("Goal reached {span}: {n}/{goal} steps done.") } else { format!("{} more step{} to finish {span} ({n}/{goal}).", goal - n, if goal - n == 1 { "" } else { "s" }) };
     let st = streak::shown(s.last_day, s.streak, today);
     let st = if st > 0 { format!("Day streak: {st} (any Matter earned keeps it going).") } else { "No day streak yet: earn Matter today to start one.".to_string() };
-    format!("{left}\n{st}")
+    let best = if s.best_streak > streak::shown(s.last_day, s.streak, today) && s.best_streak > 1 { format!("\nBest streak: {} days.", s.best_streak) } else { String::new() };
+    format!("{left}\n{st}{best}")
 }
 
 /// Hover areas of the two goal bars drawn by `draw_goal` at `at`: (today, week).

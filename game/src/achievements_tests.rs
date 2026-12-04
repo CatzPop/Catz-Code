@@ -25,6 +25,15 @@ fn goal_tip_says_steps_left_and_streak() {
     assert!(w.contains("more steps to finish this week") && w.contains("No day streak"), "{w}");
 }
 
+#[test]
+fn goal_tip_shows_best_streak_only_when_it_beats_current() {
+    let mut s = save::Save { last_day: 100, streak: 3, best_streak: 3, ..Default::default() };
+    assert!(!goal_tip(&s, 100, false).contains("Best streak"));
+    s.best_streak = 9;
+    assert!(goal_tip(&s, 100, false).contains("Best streak: 9 days."));
+    assert!(goal_tip(&s, 200, false).contains("Best streak: 9 days."), "lapsed streak still shows best");
+}
+
 fn earned(s: &save::Save, name: &str) -> bool {
     let l = list(s);
     assert!(l.iter().any(|a| a.0 == name), "no achievement named {name}");
