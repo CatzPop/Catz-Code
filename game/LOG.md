@@ -1,1 +1,2 @@
 S1 2026-12-04 save.rs: Save (matter, lifetime, upgrades) text file, tmp+rename, corrupt file moved aside, 4 tests; not wired into GameView yet (task 2). Wrote GAME.md + PLAN.md.
+S2 2026-12-04 wire Save into GameView: loads on first draw, score = lifetime Matter (chat done +1, step +3), saves every >=10 s when dirty; GameView::without_save() for tests/demo; check+test green, shot ok. Not verified: real save file round trip inside the app.

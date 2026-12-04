@@ -164,14 +164,34 @@ pub struct GameView {
     star_at: HashMap<String, Pos2>,
     step_at: HashMap<(String, u32), Pos2>,
     last_t: f32,
-    /// Score of this run (not saved): +1 per chat that finishes, +3 per board step that turns done.
-    score: u32,
+    /// What is kept between runs (Matter, lifetime Matter, upgrades); loaded on the first draw.
+    save: save::Save,
+    save_path: Option<std::path::PathBuf>,
+    loaded: bool,
+    dirty: bool,
+    last_save: f32,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, score: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0 } }
+
+    /// Never reads or writes the save file (tests, the demo window).
+    pub fn without_save(mut self) -> Self { self.save_path = None; self }
+
+    /// Matter earned over all runs: the score.
+    pub fn lifetime(&self) -> u64 { self.save.lifetime }
+
+    /// Loads the save once; writes it at most every 10 s while changed. A failed write is ignored (tried again next time).
+    fn persist(&mut self, t: f32) {
+        let Some(path) = self.save_path.clone() else { return };
+        if !self.loaded { self.save = save::load(&path); self.loaded = true; self.last_save = t; return; }
+        if self.dirty && t - self.last_save >= 10.0 {
+            self.last_save = t;
+            if save::store(&path, &self.save).is_ok() { self.dirty = false; }
+        }
+    }
 
 
     /// Diffs this snapshot against the last one and queues effects. The first snapshot (and the first after the scene was hidden) only records.
@@ -194,7 +214,7 @@ impl GameView {
                     Some(&(was, _)) => {
                         if was != Level::You && s.level == Level::You { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: Color32::from_rgb(0xff, 0x4d, 0x6d) } }); }
                         if was == Level::You && s.level == Level::Busy { self.fx.push(Fx { t0: t, kind: FxKind::Ring { sid: sid.clone(), col: OK } }); }
-                        if was == Level::Busy && s.level == Level::Ready { self.score += 1; }
+                        if was == Level::Busy && s.level == Level::Ready { self.save.matter += 1; self.save.lifetime += 1; self.dirty = true; }
                     }
                 }
                 if let (Some(&was), Some(&is)) = (old.tokens.get(sid), now.tokens.get(sid)) {
@@ -209,7 +229,7 @@ impl GameView {
                 let Some(b) = snap.projects.iter().find(|p| &p.path == path).and_then(|p| p.board.as_ref()) else { continue };
                 for st in b.steps.iter().filter(|st| ids.contains(&st.id) && !was.contains(&st.id)) {
                     self.fx.push(Fx { t0: t, kind: FxKind::Burst { path: path.clone(), step: st.id, title: format!("{}. {}", st.id, st.title) } });
-                    self.score += 3;
+                    self.save.matter += 3; self.save.lifetime += 3; self.dirty = true;
                 }
             }
         }
@@ -231,6 +251,7 @@ impl GameView {
         let chats: Vec<Chat> = shown.iter().map(|s| Chat { s, sys: None }).collect();
         let (systems, chats) = systems(snap, chats);
         let lay = layout(systems.len(), chats.len(), rect);
+        self.persist(t);
         self.events(snap, &systems, &chats, t);
         self.planet_at.clear(); self.star_at.clear(); self.step_at.clear();
         let p = ui.painter_at(rect);
@@ -257,7 +278,7 @@ impl GameView {
         let tl = rect.left_top() + Vec2::new(20.0, 16.0);
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
-        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · score {} (chat done +1, step done +3)", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.score);
+        let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · score {} (chat done +1, step done +3)", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
         text(&p, tl + Vec2::new(2.0, 30.0), Align2::LEFT_TOP, &sub, FontId::monospace(11.0), SUB);
         comms(&p, lay.comms, &chats, &systems);
         let cards = roster(&p, &lay, &chats, &systems, t, selected);
@@ -896,7 +917,7 @@ mod tests {
         let ctx = egui::Context::default();
         look::fonts(&ctx);
         let mut snap = demo::world(5, 14);
-        let mut gv = GameView::new();
+        let mut gv = GameView::new().without_save();
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
         let mut total = std::time::Duration::ZERO;
         let frames = 240;
@@ -919,7 +940,7 @@ mod tests {
         println!("game frame: {per:.2} ms (x60 fps = {:.0}% of one core)", per * 6.0);
         assert!(gv.fx.len() <= 80);
         assert_eq!(kinds, [true; 3], "packets, rings and bursts should all have fired");
-        assert!(gv.score >= 3, "a done board step scores");
+        assert!(gv.lifetime() >= 3, "a done board step scores");
     }
 
     /// With the side panel open the scene can be much narrower than the window: layout must not panic.

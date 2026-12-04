@@ -1,6 +1,6 @@
 # Plan
 - [x] 1. `save.rs`: `Save` struct (matter, lifetime score, per-system upgrade levels by project path), load/save to the game folder with tmp+rename, corrupt file moved aside, unit tests (use a temp dir, path injectable).
-- [ ] 2. Wire Save into GameView: load on first draw, `score` becomes lifetime matter earned; throttled save (every ~10 s when dirty).
+- [x] 2. Wire Save into GameView: load on first draw, `score` becomes lifetime matter earned; throttled save (every ~10 s when dirty).
 - [ ] 3. `economy.rs`: pure fn income from events (packet tokens, chat done, step done) with tests; Matter counter in the title.
 - [ ] 4. Upgrade catalogue (`upgrades.rs`): data table, cost curve, effect lookup, tests.
 - [ ] 5. Click a star: small panel listing its upgrades with cost, buy button (Matter), hit-testing tested via layout fn.
