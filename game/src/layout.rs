@@ -77,13 +77,17 @@ pub fn layout(n: usize, chats: usize, rect: Rect) -> Layout {
         }).collect()
     };
     // The daily-goal bar sits under the buttons (see draw): no constellation (70*sc wide, 118*sc tall, above its star) may cover it.
+    // The STATS pill (see lib.rs: 64x20 at comms.left - 28/16, tl.y + 70) counts as a button too.
+    let pill_right = comms.left() - if w < 900.0 { 28.0 } else { 16.0 };
+    let pill = Rect::from_min_size(Pos2::new(pill_right - 64.0, tl.y + 70.0), Vec2::new(64.0, 20.0));
     let btn_area = buttons.iter().fold(Rect::NOTHING, |a, r| a.union(*r));
     let goal = Rect::from_min_size(tl + Vec2::new(-4.0, 98.0), Vec2::new(250.0, 40.0));
     // Nor may a star with its name (70*sc to each side, 76*sc below) sit on the buttons.
     let clear = |ps: &[Pos2]| ps.iter().all(|p| !comms.expand2(Vec2::new(110.0 * sc, 70.0 * sc)).contains(*p)
         && { let ny = p.y + (34.0 + 4.0 * 20.0) * sc * 0.42 + 22.0 * sc.max(0.8); !Rect::from_min_max(Pos2::new(p.x - 75.0, ny), Pos2::new(p.x + 75.0, ny + 29.0)).intersects(comms) }
         && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 118.0 * sc), Pos2::new(p.x + 70.0 * sc, p.y + 10.0 * sc)).intersects(goal)
-        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 66.0 * sc.max(0.8)), Pos2::new(p.x + 70.0 * sc, p.y + 76.0 * sc)).intersects(btn_area.expand2(Vec2::new(0.0, 4.0))));
+        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 66.0 * sc.max(0.8)), Pos2::new(p.x + 70.0 * sc, p.y + 76.0 * sc)).intersects(btn_area.expand2(Vec2::new(0.0, 4.0)))
+        && !Rect::from_min_max(Pos2::new(p.x - 70.0 * sc, p.y - 66.0 * sc.max(0.8)), Pos2::new(p.x + 70.0 * sc, p.y + 10.0 * sc)).intersects(pill));
     // Start at the top-left; turn the ring a little at a time until nothing lands under the comms box.
     let start0 = -150f32.to_radians();
     // Offsets 0, +5°, -5°, +10°, -10°, ...

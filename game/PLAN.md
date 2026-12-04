@@ -518,7 +518,7 @@
 - [x] 491. Shot at 1600x900 reviewed: clean. ("lifetime 8.Matter" dot is only the font's space glyph, not a bug.)
 - [x] 492. Shot at 800x600 with --projects 4 --chats 10, note nits. (nit: system label "Space shooter" covers the STATS button at 800x600; fix in 494)
 - [x] 493. Shot at 1440x900 with --projects 7 --chats 30 (many need-you), note nits. (nit: 'Chat number 9' ship label under Website touches the COMMS panel's left edge.)
-- [ ] 494. Fix the worst nit found by 492-493.
+- [x] 494. Fix the worst nit found by 492-493. (layout.rs keeps star+name boxes off the STATS pill.)
 - [ ] 495. Audit src for files over 450 lines (stats.rs 455) and split the largest cleanly if it is over 480.
 - [ ] 496. Shot with --projects 2 --chats 3 at 1920x1080, note nits.
 - [ ] 497. Fix the worst nit found by 496, then plan a new round.
