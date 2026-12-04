@@ -2,6 +2,7 @@
 //   cargo run --example demo                                  -> a window with the scene (for a person to look at)
 //   cargo run --example demo -- --shot out.png [--size WxH] [--projects N] [--chats N]
 //                                                             -> off-screen window, PNG after ~3 s, exits (for checks)
+//   --size is in logical points: the PNG is scaled by the display DPI (1600x900 at 1.2 gives 1920x1080).
 use eframe::egui;
 
 struct Demo { game: catz_game::GameView, world: catz_game::World, shot: Option<String>, start: std::time::Instant, asked: bool, last: String }
