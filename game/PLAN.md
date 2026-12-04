@@ -393,4 +393,6 @@
 - [x] 391. Small sizes: keep planet labels clear of the New chat / Classic buttons (nudge planets or labels down).
 - [x] 392. Small sizes: roster status line moves or hides when a planet label sits on it.
 - [x] 393. Test: no system label rect overlaps the top-left buttons at 700x500 and 900x560.
-- [ ] 394. Shots at three sizes, review.
+- [x] 394. Shots at three sizes, review. (1600x900 fine. 700x500: Space shooter "Step 4" tag hides behind the New chat button; rest clear.)
+- [ ] 395. Small sizes: constellation "Step N" tag must stay clear of the HUD buttons (move tag or hide it).
+- [ ] 396. Test: no constellation tag rect overlaps the HUD buttons at 700x500 and 900x560.
