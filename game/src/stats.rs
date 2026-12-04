@@ -12,6 +12,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Best attention combo", format!("{} in a row", s.best_combo)),
         ("Wonders", s.wonders.len().to_string()),
         ("Best day streak", format!("{} days", s.best_streak)),
+        ("Current day streak", format!("{} days", streak::shown(s.last_day, s.streak, streak::today()))),
         ("Days played", s.days_played.to_string()),
         ("Best Matter rate", rate_text(s.best_rate, s.best_rate_day, streak::today())),
         ("Best steps in a day", s.best_steps_day.to_string()),
@@ -160,11 +161,14 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 13);
-        assert_eq!(r[12].1, milestones::label(100));
-        assert_eq!(r[9].1, "0/min");
+        assert_eq!(r.len(), 14);
+        assert_eq!(r[13].1, milestones::label(100));
+        assert_eq!(r[10].1, "0/min");
         let b = rows(&save::Save { best_steps_day: 7, best_steps_week: 15, ..Default::default() });
-        assert_eq!((b[10].1.as_str(), b[11].1.as_str()), ("7", "15"));
+        assert_eq!((b[11].1.as_str(), b[12].1.as_str()), ("7", "15"));
+        let c = rows(&save::Save { last_day: streak::today(), streak: 4, ..Default::default() });
+        assert_eq!(c[8].1, "4 days");
+        assert_eq!(r[8].1, "0 days", "no streak yet");
         assert_eq!(r[1].1, "0", "nothing spent yet");
         assert_eq!(r[2].1, "99");
         assert_eq!(r[3].1, "3");
@@ -174,6 +178,6 @@ mod tests {
         assert_eq!(r[6].1, "0", "no wonders yet");
         let s = save::Save { best_streak: 5, days_played: 9, spent: 40, ..Default::default() };
         let r = rows(&s);
-        assert_eq!((r[7].1.as_str(), r[8].1.as_str(), r[1].1.as_str()), ("5 days", "9", "40"));
+        assert_eq!((r[7].1.as_str(), r[9].1.as_str(), r[1].1.as_str()), ("5 days", "9", "40"));
     }
 }
