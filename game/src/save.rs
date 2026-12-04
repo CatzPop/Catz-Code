@@ -119,8 +119,12 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// Loads the save; a missing file gives the default, an unreadable one is moved aside to `save.txt.bad-<n>` and gives the default.
 pub fn load(path: &Path) -> Save {
-    let Ok(text) = std::fs::read_to_string(path) else { return Save::default() };
-    match Save::from_text(&text) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+        Err(_) => return Save::default(),
+    };
+    match text.as_deref().and_then(Save::from_text) {
         Some(s) => s,
         None => {
             let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -180,6 +184,19 @@ mod tests {
         std::fs::create_dir_all(&d).expect("mkdir");
         let p = d.join("save.txt");
         std::fs::write(&p, "garbage\nmatter x").expect("write");
+        assert_eq!(load(&p), Save::default());
+        assert!(!p.exists());
+        let moved = std::fs::read_dir(&d).map(|r| r.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count()).unwrap_or(0);
+        assert_eq!(moved, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn non_utf8_file_is_moved_aside() {
+        let d = dir("bin");
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let p = d.join("save.txt");
+        std::fs::write(&p, [0xff, 0xfe, 0x00, 0x80]).expect("write");
         assert_eq!(load(&p), Save::default());
         assert!(!p.exists());
         let moved = std::fs::read_dir(&d).map(|r| r.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count()).unwrap_or(0);

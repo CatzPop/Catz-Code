@@ -175,3 +175,4 @@ S173 2026-12-04 162 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps 
 S174 2026-12-04 164 Caption gap 18->22 px so escort ships clear it at small sizes; added tasks 165-169 (plan had none left); check, 111 tests, 1600x900 shot ok; 800x500 not re-shot.
 S175 2026-12-04 165 Shots at 800x500, 1000x600(not viewed), 2200x1200 reviewed: no caption/ship overlaps; no code change.
 S176 2026-12-04 166 Added layout test captions_never_overlap_at_five_sizes (n=1..9, 5 sizes, 150px-wide captions, passes); check, 112 tests, 1600x900 shot ok.
+S177 2026-12-04 167 save.rs already moved unparsable text aside (tested); found non-UTF8 file was not moved aside, fixed + test non_utf8_file_is_moved_aside; check, 113 tests, 1600x900 shot ok.
