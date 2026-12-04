@@ -20,3 +20,25 @@ fn tokens_today_extremes_draw() {
         }
     }
 }
+
+/// Every chat at u64::MAX (sum would overflow) while the world total stays small, then mixed MAX/None/0.
+#[test]
+fn chat_tokens_max_draw() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut gv = GameView::new().without_save();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
+    for n in 0..6 {
+        let mut snap = demo::world(5, 14);
+        snap.ready = true;
+        snap.tokens_today = if n % 2 == 0 { 5 } else { 0 };
+        for (i, c) in snap.chats.iter_mut().enumerate() {
+            c.tokens_today = match (n, i % 3) { (0..=2, _) => Some(u64::MAX), (_, 0) => Some(u64::MAX), (_, 1) => None, _ => Some(0) };
+        }
+        for f in 0..3 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some((n * 3 + f) as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| { let _ = gv.draw(ui, &snap, screen, None); });
+            out.textures_delta.clear();
+        }
+    }
+}
