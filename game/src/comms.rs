@@ -84,9 +84,9 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System], no
             p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 6.0, y), Vec2::new(r.width() - 12.0, 15.0)), 3.0, Color32::from_rgba_unmultiplied(ASK.r(), ASK.g(), ASK.b(), (14.0 + 34.0 * k) as u8));
         }
         p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 8.0, y + 2.0), Vec2::new(2.0, 10.0)), 1.0, sys_col);
-        let shown = fit(p, &line, FontId::monospace(11.0), r.width() - 24.0);
+        let shown = fit(p, &line, FontId::monospace(11.0), r.width() - 26.0);
         let tcol = if col == ASK && is_stale(ts, now) { alpha(ASK, 0.55) } else { col };
-        text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &shown, FontId::monospace(11.0), tcol);
+        text(p, Pos2::new(r.left() + 16.0, y), Align2::LEFT_TOP, &shown, FontId::monospace(11.0), tcol);
         let id = ids.iter().find(|(l, _)| what == *l || what.strip_prefix(l.as_str()).is_some_and(|t| t.starts_with(" x"))).map(|(_, id)| id.clone());
         rows.push((Rect::from_min_size(Pos2::new(r.left() + 8.0, y), Vec2::new(r.width() - 16.0, 16.0)), line, shown, col, id));
         y += 16.0;

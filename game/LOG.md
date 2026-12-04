@@ -411,3 +411,4 @@ S409 2026-12-04 381 Removed unused mut in toasts.rs test; check has no warnings,
 S410 2026-12-04 cleanup: no dead code or files over 500 lines found (lib.rs 487 largest); added test hover_ring draws only when the planet has a position (task 382); 214 tests pass, shot fine.
 S411 2026-12-04 383 Roster: stale needs-you cards show a "!" bottom-right; demo chats are under 10m so the badge is not visible in the shot (unverified visually); 214 tests pass.
 S412 2026-12-04 384 Shots at 800x500/1600x900/2200x1200 reviewed: no overlaps; only nit is the comms 'just now' row sits tight to its bar; 214 tests pass. No unchecked tasks left, next session should add new ones.
+S413 2026-12-04 385 Comms text moved 2px right of the colour bar, fit width trimmed to match; 214 tests pass, shot fine. Added tasks 386-390.

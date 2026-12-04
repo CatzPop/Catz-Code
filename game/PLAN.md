@@ -384,3 +384,9 @@
 - [x] 382. Test: hover_ring draws nothing when the hovered chat has no planet position.
 - [x] 383. Roster: show a tiny "!" badge on cards that need you and are stale.
 - [x] 384. Shots at 800x500/1600x900/2200x1200, review overlaps.
+- [x] 385. Comms rows: push the text 2px right of the colour bar so "just now" is not tight to it.
+- [ ] 386. Roster: when more cards than fit, show a "+N more" chip instead of clipping.
+- [ ] 387. Hole tooltip: show how many chats are busy right now.
+- [ ] 388. Test: comms rows never draw wider than the panel at 800x500.
+- [ ] 389. Stats card: add "best day" Matter line.
+- [ ] 390. Shots at three sizes, review.
