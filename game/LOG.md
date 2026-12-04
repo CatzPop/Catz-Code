@@ -241,3 +241,4 @@ S239 2026-12-04 223 BURN BRIGHT/STATS pills sit 28px (was 16) off the comms box 
 S240 2026-12-04 cleanup: no warnings, no dead code, no file over 500 lines (paint 472, lib 475); added combo exact-edge/saturation test; check, 126 tests, 1600x900 shot ok. Tasks 224-226 left open (features).
 S241 2026-12-04 224 Goal bars sit 5px higher below 900 wide so the step label under them has air (lib.rs); check, 126 tests, 1600x900 + 800x500 shots ok.
 S242 2026-12-04 225 Hole tooltip adds 'Next tier at N Matter' (milestones::next, test); check, 127 tests, 1600x900 shot ok; hover itself not verified.
+S243 2026-12-04 226 Shots at 800x500, 1000x600, 2200x1200 reviewed: no overlaps or breakage (only a comet trail grazing the Space shooter label at 1000x600, cosmetic); no code change. Plan has no open tasks left.
