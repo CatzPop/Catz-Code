@@ -46,3 +46,4 @@ S45 2026-12-04 achievement toast: Achievement pill in HUD (achievements::fresh +
 S46 2026-12-04 more achievements: First chat finished, 100 chats finished, 1M Matter, 30 days played (appended so indexes stay) + test; 70 tests + check green, shot ok (stats card closed in shot). Not verified: 16-row card live.
 S47 2026-12-04 ship trails: 5 fading dots behind busy/needs-you chat ships (paint::trail, tested); 71 tests + check green, shot ok (trails barely visible at this size). Not verified: motion live.
 S48 2026-12-04 meteor shower: meteor.rs (gap 150-330 s, pick system, reward 20+lifetime/500 capped) + Meteors fx streaks + events hook + test; 76 tests + check green, shot ok (shower not in shot). Not verified: shower look/timing live.
+S49 2026-12-04 panel keyboard hints: Esc closes stats card first, else upgrade panel (egui key_pressed in draw); 76 tests + check green, shot ok. Not verified: Esc live.

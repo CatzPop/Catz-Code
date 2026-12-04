@@ -345,6 +345,8 @@ impl GameView {
         }
         let bresp = bresp.on_hover_text("Burn bright: more Matter the closer the 5h limit. Only the game's Matter; your real usage is not changed.");
         let _ = bresp;
+        // Esc closes the stats card first, else the upgrade panel.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) { if self.stats_open { self.stats_open = false; } else { self.panel = None; } }
         stats::draw(ui, &p, lay.comms.left() - 16.0, tl.y + 70.0, &mut self.stats_open, &self.save);
         let wn = self.save.wonders.len();
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };

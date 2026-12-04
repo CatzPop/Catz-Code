@@ -45,6 +45,6 @@
 - [x] 44. More achievements: add "First chat finished", "100 chats finished", "1M Matter", "30 days played".
 - [x] 45. Ship trails: faint fading trail behind ships on lanes (done as a trail behind busy/needs-you chat ships; `paint::trail`).
 - [x] 46. Sector events: occasional meteor shower over a random system giving a small one-off Matter bonus (pure fn, tested, only fires while on screen).
-- [ ] 47. Panel keyboard hints: Esc closes panel/stats card (egui key read, not synthetic).
+- [x] 47. Panel keyboard hints: Esc closes panel/stats card (egui key read, not synthetic).
 - [ ] 48. Stats panel: show lifetime tokens fed and Wonders count.
 - [ ] 49. Shots at 800x500/1000x600/2200x1200; fix overlaps (constellation label vs goal bar).
