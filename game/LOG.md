@@ -558,3 +558,4 @@ S556 2026-12-04 520: stale (arc full, 10+ min) needs-you ring is thicker and pul
 S557 2026-12-04 521: audit shots at 1600x900 and 1000x600; red wait arcs sit clear of context rings and labels, no overlap; no code changed so check/test not rerun (270 passed in S556); stale pulse still not visible in demo.
 S558 2026-12-04 522: demo needs-you chats wait 80s per index (chat 9 = 12 min, stale); added Round 59 tasks 522-527.
 S559 2026-12-04 523: shot 1600x900 with stale chat 9 (12m): ring and 'Chat number 9' label sit clear of the context ring and other labels, nothing overlaps; no code changed so check/test not rerun (270 passed in S556); pulse is animation, not visible in a still.
+S560 2026-12-04 cleanup: pressure.rs tests tightened (dropped a duplicate assert, added monotonic pressure ramp and exact 10 min wait_fraction edges); no files over 500 lines, no warnings or dead code found; check ok, 270 tests pass, shot ran.

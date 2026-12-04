@@ -86,6 +86,8 @@ mod tests {
         assert_eq!(wait_fraction(1e12, 1e12 - 5.0), 0.0);
         assert!((wait_fraction(1e12, 1e12 + 300_000.0) - 0.5).abs() < 1e-6);
         assert_eq!(wait_fraction(1e12, 1e12 + 9e6), 1.0);
+        assert_eq!(wait_fraction(1e12, 1e12 + 600_000.0), 1.0);
+        assert!(wait_fraction(1e12, 1e12 + 599_000.0) < 1.0);
     }
 
     #[test]
@@ -146,9 +148,11 @@ mod tests {
     #[test]
     fn ring_starts_at_eighty() {
         // The ramp is smooth, so exactly 80% is the zero point: the ring appears the moment it is passed, never below.
-        assert_eq!(pressure(Some(79.0)), 0.0);
         assert_eq!(pressure(Some(80.0)), 0.0);
         assert!(pressure(Some(80.5)) > 0.0);
+        // Never decreases as the context fills.
+        let mut prev = 0.0;
+        for i in 0..=120 { let p = pressure(Some(i as f64)); assert!(p >= prev && (0.0..=1.0).contains(&p)); prev = p; }
         // The wording flips at exactly 80, the HUD count just after.
         assert!(!context_line(Some(79.0)).contains("nearly full"));
         assert!(context_line(Some(80.0)).contains("nearly full"));
