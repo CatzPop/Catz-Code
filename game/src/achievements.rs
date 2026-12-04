@@ -321,6 +321,21 @@ mod tests {
     }
 
     #[test]
+    fn fresh_ignores_stale_counts_and_empty_lists() {
+        assert_eq!(fresh(0, &[]), None);
+        assert_eq!(fresh(99, &list(&save::Save::default())), None);
+        let s = save::Save { best_combo: 5, ..Default::default() };
+        assert_eq!(fresh(99, &list(&s)), None, "a count above the earned total reports nothing");
+    }
+
+    #[test]
+    fn list_length_is_stable_across_saves() {
+        let a = list(&save::Save::default()).len();
+        let b = list(&save::Save { steps_done: 5000, best_combo: 50, ..Default::default() }).len();
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn list_follows_save() {
         let mut s = save::Save::default();
         assert!(list(&s).iter().all(|a| !a.1));

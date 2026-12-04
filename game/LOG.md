@@ -117,3 +117,4 @@ S116 2026-12-04 best rate day: Save.best_rate_day (new key, old saves load as un
 S117 2026-12-04 10 wonders achievement: list entry 30 + test; 119 tests + check green, 1600x900 shot ok (stats card not re-shot).
 S118 2026-12-04 size shots review 112: 800x500, 1000x600 viewed, no real overlaps (+8 float grazes a caption briefly); 5 new tasks added. No code changed (check/test not re-run).
 S119 2026-12-04 2000 steps achievement: list entry 31 + test; 120 tests green, 1600x900 shot ok (achievement list not re-shot).
+S120 2026-12-04 cleanup: no warnings, all files <500 lines, no dead code found; added 2 achievements tests (fresh edge cases, list length stable). 122 tests + check green, 1600x900 shot ok.
