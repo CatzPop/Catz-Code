@@ -478,6 +478,6 @@
 - [x] 461. Next-step tags are painted after every system caption is known (scene.rs `PendingTag` + `flush_tags`), so the Synth tag no longer sits on Bot's caption at 1000x700 with 10 projects.
 - [x] 462. At 1000x700 with 30 chats the labels "Chat number 4" and "Chat number 14" beside Roblox obby overlap each other: stack/dodge need-you chat names of one system.
 - [x] 463. Test: after `flush_tags`, no tag in `tags_shown` intersects any system caption (10 projects, sizes 1000x700 and 1600x900).
-- [ ] 464. Move the pending-title placement block of `system()` into its own function in a new src/tags.rs (scene.rs under 300 lines).
+- [x] 464. Move the pending-title placement block of `system()` into its own function in a new src/tags.rs (scene.rs under 300 lines).
 - [ ] 465. Shots at 1280x720 with --projects 7 --chats 20 and 900x600 with --projects 3 --chats 6, note nits.
 - [ ] 466. Goal bars (left) sit right next to the Catz Code caption at 1000x700: treat the bars as a caption so the system caption and tags dodge them.

@@ -159,15 +159,7 @@ impl GameView {
                     p.circle_stroke(q, 4.0 + pu * 3.0, Stroke::new(1.5, white(0.4 + pu * 0.6)));
                     let title = fit(p, &format!("{}. {}", s.id, s.title), semibold(10.5), 170.0 * sc.max(0.8));
                     // Keep the title out from under the comms box and inside the window.
-                    let tw = text_w(p, &title, semibold(10.5));
-                    let mut x = q.x.max(lay.roster.left() - 16.0 + tw / 2.0);
-                    let band = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 26.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
-                    if band.intersects(lay.comms.expand(4.0)) { x = x.min(lay.comms.left() - 6.0 - tw / 2.0); }
-                    // Sits on this system's supply lane: slide sideways until it clears it.
-                    { let (ctrl, e, _) = paint::lane_geom(lay, c);
-                      let lane: Vec<Pos2> = (0..=32).map(|i| paint::bez(c, ctrl, e, i as f32 / 32.0)).collect();
-                      let hits = |x: f32| { let r = Rect::from_min_max(Pos2::new(x - tw / 2.0 - 4.0, q.y - 27.0), Pos2::new(x + tw / 2.0 + 4.0, q.y - 9.0)); lane.iter().any(|&a| r.contains(a)) };
-                      if hits(x) { let step = tw / 2.0 + 14.0; if let Some(nx) = [x - step, x + step].into_iter().find(|&nx| !hits(nx) && nx - tw / 2.0 > lay.roster.left() - 16.0 && nx + tw / 2.0 < lay.comms.right()) { x = nx; } } }
+                    let (x, tw) = tags::place_title(p, lay, c, q, &title);
                     // Painted after this system's own caption is known (below), so it can dodge it too.
                     pending_title = Some((q, x, tw, title));
                     // The next-step node itself also counts, so the 5H/WEEK pills dodge it.
@@ -246,43 +238,12 @@ impl GameView {
         // Behind a HUD button the tag is hidden (it would be unreadable, and a flipped one lands on the star's caption).
         let pending_title = pending_title.filter(|(q, x, tw, _)| !lay.buttons.iter().any(|r| r.intersects(Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0)).expand(4.0))));
         // Painted after every system's caption is known, so it also dodges the captions of systems drawn later.
-        if let Some((q, x, tw, title)) = pending_title { self.pending_tags.push(PendingTag { c, q, x, tw, title, dots }); }
+        if let Some((q, x, tw, title)) = pending_title { self.pending_tags.push(tags::PendingTag { c, q, x, tw, title, dots }); }
         self.captions.push(cap);
         if !sys.path.is_empty() { self.name_at.insert(sys.path.clone(), cap); }
     }
 
-    /// Paints the next-step tags collected by `system` (see `PendingTag`).
-    pub(crate) fn flush_tags(&mut self, p: &Painter, lay: &Layout) {
-        for PendingTag { c, q, x, tw, title, dots } in std::mem::take(&mut self.pending_tags) {
-            // Collides with another caption (this system's own included): flip below the star.
-            let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
-            // Also off its own constellation's other stars: the other side of the ring marker when that is free.
-            let bad = |r: Rect| self.captions.iter().any(|c| c.intersects(r.expand(2.0)));
-            let on_dot = |r: Rect| dots.iter().any(|d| (d.x - q.x).abs() + (d.y - q.y).abs() > 1.0 && r.expand(3.0).contains(*d));
-            let below = above.translate(Vec2::new(0.0, 36.0));
-            // Also off this system's supply lane (the flipped spot can land on it).
-            let lane: Vec<Pos2> = { let (ctrl, e, _) = paint::lane_geom(lay, c); (0..=32).map(|i| paint::bez(c, ctrl, e, i as f32 / 32.0)).collect() };
-            let on_lane = |r: Rect| lane.iter().any(|&a| r.contains(a));
-            let dy = if !bad(above) && !on_dot(above) && !on_lane(above) { 0.0 }
-                else if !bad(below) && !on_dot(below) && !on_lane(below) { 36.0 }
-                else if !bad(above) && !on_dot(above) { 0.0 }
-                else if (!bad(below) && !on_dot(below)) || bad(above) { 36.0 } else { 0.0 };
-            let tr = above.translate(Vec2::new(0.0, dy));
-            // No free spot that clears the constellation: leave the tag out rather than cover a star.
-            if !on_dot(tr) && !on_lane(tr) {
-            p.rect_filled(tr.expand2(Vec2::new(3.0, 1.0)), 4.0, Color32::from_rgba_unmultiplied(6, 6, 14, 150));
-            text(p, Pos2::new(x, q.y - 11.0 + dy), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
-            self.captions.push(tr);
-            self.tags_shown.push(tr);
-            self.tag_lanes.push(lane.clone());
-            self.tag_dots.extend(dots.iter().filter(|d| (d.x - q.x).abs() + (d.y - q.y).abs() > 1.0).copied());
-            }
-        }
-    }
 }
-
-/// A next-step tag whose spot is decided once all system captions exist: star `c`, ring marker `q`, tag centre x, width, text, own constellation.
-pub(crate) struct PendingTag { c: Pos2, q: Pos2, x: f32, tw: f32, title: String, dots: Vec<Pos2> }
 
 /// Projects -> systems (busiest kept when there are more than MAX_SYSTEMS), and each chat's system.
 pub(crate) fn systems<'a>(snap: &'a World, mut chats: Vec<Chat<'a>>) -> (Vec<System<'a>>, Vec<Chat<'a>>) {

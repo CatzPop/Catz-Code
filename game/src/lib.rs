@@ -16,6 +16,7 @@ mod hud;
 mod hud_title;
 mod layout;
 mod scene;
+mod tags;
 mod toasts;
 pub mod ambient;
 pub mod nebula;
@@ -140,7 +141,7 @@ pub struct GameView {
     /// System caption boxes of this frame; the 5H/WEEK labels slide off them.
     captions: Vec<Rect>,
     /// Next-step tags waiting for every system caption to be known; painted by `flush_tags` after the system loop.
-    pending_tags: Vec<scene::PendingTag>,
+    pending_tags: Vec<tags::PendingTag>,
     /// Next-step tags painted this frame (for tests).
     tags_shown: Vec<Rect>,
     /// Supply-lane polyline of the system each entry of `tags_shown` belongs to (for tests).

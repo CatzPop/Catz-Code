@@ -495,3 +495,4 @@ S493 2026-12-04 460: already fixed by the caption-collision rule in hud.rs (note
 S494 2026-12-04 461: next-step tags now placed after all system captions are known (PendingTag + flush_tags in scene.rs); 257 tests pass, 1000x700 shot checked (Synth tag clear of Bot), 1600x900 renders; hover/clicks not checked; tasks 462-466 open.
 S495 2026-12-04 462: chat name labels now nudge up/down (13/26px) until clear of earlier captions (scene.rs); 257 tests pass, 1000x700 30-chat shot shows Roblox obby names apart, 1600x900 renders; hover/clicks not checked; tasks 463-466 open.
 S496 2026-12-04 463: test step_tags_clear_of_system_captions (10 projects, 1000x700 and 1600x900) passes with no code change; 258 tests pass, 1600x900 shot fine; tasks 464-466 open.
+S497 2026-12-04 464: title placement, flush_tags and PendingTag moved to src/tags.rs (scene.rs 276 lines); no behaviour change; 258 tests pass, 1600x900 shot unchanged; hover/clicks not checked; tasks 465-466 open.
