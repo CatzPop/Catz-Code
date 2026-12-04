@@ -40,4 +40,11 @@
 - [x] 39. Stats panel: show days played (distinct days with income) and best streak.
 - [x] 40. Roster card shows a tiny gold dot for chats that finished in the last minute.
 - [x] 41. Re-run shots at 800x500/1000x600/2200x1200 and fix overlaps from tasks 36-40 (only a constellation label grazes the goal bar at 800x500; left).
-- [ ] 42. Run the full check/test and, if green, add 5-10 new tasks (ideas: sector events, ship trails, sound-free toasts for achievements, panel keyboard hints).
+- [x] 42. Run the full check/test (green: 68 tests) and add new tasks below.
+- [x] 43. Achievement toast: a blue pill in the HUD when an achievement is newly earned (`achievements::fresh`, tested).
+- [ ] 44. More achievements: "5 Wonders-free" no; add "First chat finished", "100 chats finished", "1M Matter", "30 days played".
+- [ ] 45. Ship trails: faint fading trail behind ships on lanes.
+- [ ] 46. Sector events: occasional meteor shower over a random system giving a small one-off Matter bonus (pure fn, tested, only fires while on screen).
+- [ ] 47. Panel keyboard hints: Esc closes panel/stats card (egui key read, not synthetic).
+- [ ] 48. Stats panel: show lifetime tokens fed and Wonders count.
+- [ ] 49. Shots at 800x500/1000x600/2200x1200; fix overlaps (constellation label vs goal bar).

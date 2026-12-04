@@ -12,6 +12,11 @@ pub fn list(s: &save::Save) -> Vec<(&'static str, bool)> {
     ]
 }
 
+/// Name of an achievement earned since `prev` earned ones were known (the last one if several), else None.
+pub fn fresh(prev: usize, now: &[(&'static str, bool)]) -> Option<&'static str> {
+    if now.iter().filter(|a| a.1).count() > prev { now.iter().rev().find(|a| a.1).map(|a| a.0) } else { None }
+}
+
 /// Counts `n` finished steps on day `today`; a new day restarts the daily count. Updates the best day.
 pub fn note_steps(s: &mut save::Save, n: u32, today: u64) {
     if n == 0 { return; }
@@ -41,6 +46,16 @@ pub fn draw_goal(p: &egui::Painter, at: egui::Pos2, s: &save::Save, today: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_reports_new_earned() {
+        let mut s = save::Save::default();
+        let n = list(&s).iter().filter(|a| a.1).count();
+        assert_eq!(fresh(n, &list(&s)), None);
+        s.best_combo = 5;
+        assert_eq!(fresh(n, &list(&s)), Some("Combo of 5"));
+        assert_eq!(fresh(n + 1, &list(&s)), None);
+    }
 
     #[test]
     fn goal_progress_caps_and_resets() {

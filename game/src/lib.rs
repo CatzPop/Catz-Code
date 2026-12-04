@@ -215,6 +215,9 @@ pub struct GameView {
     flare_now: f32,
     /// Milestone toast: the mark crossed and the scene second it appeared.
     toast: Option<(u64, f32)>,
+    /// Achievements earned when last checked (None until the save is loaded) and the achievement toast.
+    ach_n: Option<usize>,
+    ach_toast: Option<(&'static str, f32)>,
     /// Matter gained but not yet shown as floating "+N" text, and when the last one was shown.
     pop: u64,
     pop_t: f32,
@@ -224,7 +227,7 @@ pub struct GameView {
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), finished: HashMap::new(), wonder_rem: 0, deco_rem: 0, perk_rem: [0; 4], burn: flare::Burn::default(), flare_now: 0.0, toast: None, ach_n: None, ach_toast: None, pop: 0, pop_t: f32::NEG_INFINITY, stats_open: false } }
 
     /// Demo only (`--burn`): burning bright from the start.
     pub fn demo_burn(&mut self) { self.burn.on = true; }
@@ -357,6 +360,15 @@ impl GameView {
                 p.rect_filled(r, 12.0, alpha(Color32::from_rgb(40, 24, 8), 0.85 * a));
                 p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(255, 190, 90), 0.8 * a)), egui::StrokeKind::Inside);
                 text(&p, r.center(), Align2::CENTER_CENTER, &format!("Milestone: {} Matter earned", milestones::label(m)), semibold(11.5), alpha(Color32::from_rgb(255, 200, 120), a));
+            }
+        }
+        if let (Some((name, t0)), None) = (self.ach_toast, self.toast) {
+            let a = milestones::alpha(t - t0);
+            if a <= 0.0 { self.ach_toast = None; } else {
+                let r = Rect::from_min_size(tl + Vec2::new(2.0, 48.0), Vec2::new(250.0, 24.0));
+                p.rect_filled(r, 12.0, alpha(Color32::from_rgb(8, 30, 40), 0.85 * a));
+                p.rect_stroke(r, 12.0, Stroke::new(1.0, alpha(Color32::from_rgb(120, 200, 255), 0.8 * a)), egui::StrokeKind::Inside);
+                text(&p, r.center(), Align2::CENTER_CENTER, &format!("Achievement: {name}"), semibold(11.5), alpha(Color32::from_rgb(160, 220, 255), a));
             }
         }
         wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders);

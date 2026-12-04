@@ -76,6 +76,11 @@ impl GameView {
             self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; self.pop = self.pop.saturating_add(gain);
             if self.loaded { if let Some(m) = milestones::crossed(before, self.save.lifetime) { self.toast = Some((m, t)); } }
         }
+        if self.loaded {
+            let list = achievements::list(&self.save);
+            if let Some(prev) = self.ach_n { if let Some(name) = achievements::fresh(prev, &list) { self.ach_toast = Some((name, t)); } }
+            self.ach_n = Some(list.iter().filter(|a| a.1).count());
+        }
         if self.pop > 0 && t - self.pop_t >= 0.8 { self.fx.push(Fx { t0: t, kind: FxKind::Gain { n: self.pop } }); self.pop = 0; self.pop_t = t; }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
         self.seen = if snap.ready { Some(now) } else { None };
