@@ -359,6 +359,10 @@ pub(crate) fn comms(p: &Painter, r: Rect, chats: &[Chat], systems: &[System]) ->
         if y + 14.0 > r.bottom() - 6.0 { break; }
         let when = ago(ts).replace(" ago", "");
         let line = format!("{when:>8} {what}");
+        if col == ASK {
+            let k = 0.5 + 0.5 * (p.ctx().input(|i| i.time) as f32 * 3.0).sin();
+            p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 6.0, y), Vec2::new(r.width() - 12.0, 15.0)), 3.0, Color32::from_rgba_unmultiplied(ASK.r(), ASK.g(), ASK.b(), (14.0 + 34.0 * k) as u8));
+        }
         p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 8.0, y + 2.0), Vec2::new(2.0, 10.0)), 1.0, sys_col);
         let shown = fit(p, &line, FontId::monospace(11.0), r.width() - 24.0);
         text(p, Pos2::new(r.left() + 14.0, y), Align2::LEFT_TOP, &shown, FontId::monospace(11.0), col);
