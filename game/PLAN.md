@@ -488,3 +488,11 @@
 - [x] 469. Test: at short heights (500-640) no system caption rect (star + 66px below) crosses the roster rect, n=1..9.
 - [x] 470. At 2400x1100 the scene is sparse: let system spread (rx) grow a bit beyond 0.36*w at huge widths, check shot.
 - [x] 471. Shots at 800x450 and 600x800 (portrait), note nits. (800x450 clean. 600x800: Space shooter caption touches the COMMS panel edge; cosmetic, left.)
+
+## Round 51 (S506)
+- [x] 472. Try to clear the 600x800 Space shooter name from the COMMS box edge by widening the comms clearance in layout.rs (126*sc: no visible change, reverted; the name label is the wider thing, not the star point).
+- [ ] 473. At 600x800 measure the star-name label rect (name width at font size) against `comms` and add a test; fix by shifting the ring start angle or clamping the label x.
+- [ ] 474. Shots at 1000x1000 (square) with --projects 8 --chats 20, note nits.
+- [ ] 475. Shots at 1920x1080 with --projects 1 --chats 1 (almost empty), note nits.
+- [ ] 476. Shots at 1366x768 with --projects 12 --chats 40, note nits.
+- [ ] 477. Fix the worst nit found by 474-476.
