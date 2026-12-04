@@ -433,3 +433,4 @@ S431 2026-12-04 402: roster '+N more' hover already lists hidden chat names (lib
 S432 2026-12-04 403: reviewed shots at 1600x900, 900x600, 2200x1200; all clean apart from two small step-ring/tag nits; added tasks 404-408; no code change.
 S433 2026-12-04 404: next-step ring and tag are both skipped when the ring is within 15px of a HUD button (scene.rs); 218 tests pass, 1600x900 shot fine; test 405 open.
 S434 2026-12-04 405: test step_rings_clear_of_hud_buttons (ring caption rects vs buttons at 900x600, 700x500); 219 tests pass, 1600x900 shot fine; task 406 (lane dodge) looks already built in scene.rs, verify next.
+S435 2026-12-04 406: lane dodge for the step tag already in scene.rs (slides sideways off the lane polyline); verified by code read, tests and 1600x900 shot; no code change; 407 (test) open.
