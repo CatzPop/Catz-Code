@@ -62,7 +62,7 @@ impl GameView {
         let gain = balance::decompressor_gain(gain, self.save.level(panel::GLOBAL_KEY, "decompressor"), &mut self.deco_rem);
         self.save.chats_done += earned.chats_done as u64; self.save.steps_done += earned.steps_done as u64;
         achievements::note_steps(&mut self.save, earned.steps_done as u32, streak::today());
-        self.save.best_combo =self.save.best_combo.max(self.combo.streak(t));
+        self.save.best_combo = self.save.best_combo.max(self.combo.streak(t));
         if earned.chats_done > 0 || earned.steps_done > 0 { self.dirty = true; }
         let gain = self.combo.apply(gain, t);
         let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);

@@ -91,3 +91,33 @@ fn roster_cards_fit() {
         assert!(cols as f32 * (cw + CARD_GAP) - CARD_GAP <= w - 40.0 + 0.01);
     }
 }
+
+/// Draws one frame of `snap` at time `t` seconds.
+fn frame(gv: &mut GameView, ctx: &egui::Context, snap: &World, t: f64) {
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0));
+    let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(t), ..Default::default() };
+    raw.viewports.entry(raw.viewport_id).or_default().native_pixels_per_point = Some(1.0);
+    let mut out = ctx.run_ui(raw, |ui| { gv.draw(ui, snap, rect, None); });
+    out.textures_delta.clear();
+}
+
+/// A chat going Busy -> Ready scores a finished chat and Matter and fires the gold sparks; the first snapshot only records.
+#[test]
+fn chat_finish_scores() {
+    let ctx = egui::Context::default();
+    look::fonts(&ctx);
+    let mut snap = demo::world(2, 3);
+    snap.ready = true;
+    for c in &mut snap.chats { c.level = Level::Ready; }
+    snap.chats[0].level = Level::Busy;
+    let mut gv = GameView::new().without_save();
+    frame(&mut gv, &ctx, &snap, 0.0);
+    frame(&mut gv, &ctx, &snap, 0.1);
+    assert_eq!(gv.save.chats_done, 0, "no finish yet");
+    assert!(!gv.fx.iter().any(|x| matches!(x.kind, FxKind::Done { .. })));
+    snap.chats[0].level = Level::Ready;
+    frame(&mut gv, &ctx, &snap, 0.2);
+    assert_eq!(gv.save.chats_done, 1);
+    assert!(gv.fx.iter().any(|x| matches!(x.kind, FxKind::Done { .. })), "sparks fired");
+    assert!(gv.lifetime() > 0, "a finished chat earns Matter");
+}
