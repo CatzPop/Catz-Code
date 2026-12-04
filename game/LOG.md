@@ -492,3 +492,4 @@ S490 2026-12-04 cleanup: split tests_robust.rs (496 -> 397 lines) by moving the 
 S491 2026-12-04 458: burn pill and STATS pill hidden when scene <800x560 (same bars_fit rule); 257 tests pass, 700x500 and 1600x900 shots checked; clicks/hover not checked; tasks 459-460 still open.
 S492 2026-12-04 459: chat name labels beside planets clamped inside the layout edges (scene.rs); 257 tests pass, 700x500 shot checked, 1600x900 renders; hover not checked; task 460 still open.
 S493 2026-12-04 460: already fixed by the caption-collision rule in hud.rs (note hidden when no free spot); 700x500 shot shows no status line over a system; 257 tests pass; no code change; no tasks left open.
+S494 2026-12-04 461: next-step tags now placed after all system captions are known (PendingTag + flush_tags in scene.rs); 257 tests pass, 1000x700 shot checked (Synth tag clear of Bot), 1600x900 renders; hover/clicks not checked; tasks 462-466 open.

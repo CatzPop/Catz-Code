@@ -241,11 +241,19 @@ impl GameView {
         let cap = Rect::from_min_max(Pos2::new(c.x - cw / 2.0, ny), Pos2::new(c.x + cw / 2.0, ny + 29.0));
         // Behind a HUD button the tag is hidden (it would be unreadable, and a flipped one lands on the star's caption).
         let pending_title = pending_title.filter(|(q, x, tw, _)| !lay.buttons.iter().any(|r| r.intersects(Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0)).expand(4.0))));
-        if let Some((q, x, tw, title)) = pending_title {
+        // Painted after every system's caption is known, so it also dodges the captions of systems drawn later.
+        if let Some((q, x, tw, title)) = pending_title { self.pending_tags.push(PendingTag { c, q, x, tw, title, dots }); }
+        self.captions.push(cap);
+        if !sys.path.is_empty() { self.name_at.insert(sys.path.clone(), cap); }
+    }
+
+    /// Paints the next-step tags collected by `system` (see `PendingTag`).
+    pub(crate) fn flush_tags(&mut self, p: &Painter, lay: &Layout) {
+        for PendingTag { c, q, x, tw, title, dots } in std::mem::take(&mut self.pending_tags) {
             // Collides with another caption (this system's own included): flip below the star.
             let above = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
             // Also off its own constellation's other stars: the other side of the ring marker when that is free.
-            let bad = |r: Rect| self.captions.iter().chain(std::iter::once(&cap)).any(|c| c.intersects(r.expand(2.0)));
+            let bad = |r: Rect| self.captions.iter().any(|c| c.intersects(r.expand(2.0)));
             let on_dot = |r: Rect| dots.iter().any(|d| (d.x - q.x).abs() + (d.y - q.y).abs() > 1.0 && r.expand(3.0).contains(*d));
             let below = above.translate(Vec2::new(0.0, 36.0));
             // Also off this system's supply lane (the flipped spot can land on it).
@@ -266,10 +274,11 @@ impl GameView {
             self.tag_dots.extend(dots.iter().filter(|d| (d.x - q.x).abs() + (d.y - q.y).abs() > 1.0).copied());
             }
         }
-        self.captions.push(cap);
-        if !sys.path.is_empty() { self.name_at.insert(sys.path.clone(), cap); }
     }
 }
+
+/// A next-step tag whose spot is decided once all system captions exist: star `c`, ring marker `q`, tag centre x, width, text, own constellation.
+pub(crate) struct PendingTag { c: Pos2, q: Pos2, x: f32, tw: f32, title: String, dots: Vec<Pos2> }
 
 /// Projects -> systems (busiest kept when there are more than MAX_SYSTEMS), and each chat's system.
 pub(crate) fn systems<'a>(snap: &'a World, mut chats: Vec<Chat<'a>>) -> (Vec<System<'a>>, Vec<Chat<'a>>) {
