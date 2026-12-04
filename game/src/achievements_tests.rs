@@ -233,6 +233,8 @@ fn note_matter_tracks_best_day() {
 fn bar_color_turns_gold_at_goal() {
     assert_ne!(bar_color(4, 5), bar_color(5, 5));
     assert_eq!(bar_color(5, 5), bar_color(9, 5));
+    // a zero goal counts as reached, never divides or panics
+    assert_eq!(bar_color(0, 0), bar_color(5, 5));
 }
 
 #[test]

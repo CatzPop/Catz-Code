@@ -568,3 +568,4 @@ S566 2026-12-04 529: ready chat tooltips (roster card + planet hover) add 'idle 
 S567 2026-12-04 530: HUD note shows 'all quiet' when chats exist and none busy/need you (pressure::quiet_note, tested); check ok, 273 tests pass, shot fine; quiet state itself not seen in a shot.
 S568 2026-12-04 531: comms header adds '· N busy' after 'need you' when both exist (comms_title, tested); check ok, 273 tests pass, shot 1600x900 shows 'COMMS · 2 need you (1 stale) · 12 busy' fits.
 S569 2026-12-04 532: goal bars were already gold at goal; added pure bar_color (tested) and a check tick left of the bar when reached; 274 tests pass, shot fine but goal-reached state not seen in a shot.
+S570 2026-12-04 cleanup: no warnings, all files <500 lines, no dead code found; pinned bar_color zero-goal edge in a test; 274 tests pass, shot ok; task 533 still open.
