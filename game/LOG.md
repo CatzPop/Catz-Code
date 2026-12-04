@@ -518,3 +518,4 @@ S516 2026-12-04 481: system caption drops below the next-step ring when it would
 S517 2026-12-04 482: audited src; every unwrap/expect is in #[cfg(test)] code, slice indexing (paint fit/flow_dashes, scene constellation, arc) is bounded by construction; no code change, check/test not rerun; task 483 open.
 S518 2026-12-04 483: wc -l shows largest src file stats.rs at 455 (<500), no split needed; no code change, check/test not rerun; round 52 plan complete.
 S519 2026-12-04 484: 1600x900 shot reviewed, clean; no code change, check/test not rerun; round 53 added (485-490).
+S520 2026-12-04 cleanup: removed dead pressure::hud_line (only its test used it; replaced by a needs_text test); no other unused pub fns found in a sample, no warnings; 261 tests pass, 1600x900 shot clean; hover/clicks not checked; round 53 tasks 485-490 still open.

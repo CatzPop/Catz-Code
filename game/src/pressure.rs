@@ -52,12 +52,6 @@ pub fn badge_text(needs_you: usize) -> Option<String> {
     match needs_you { 0 | 1 => None, n if n > 9 => Some("9+".to_string()), n => Some(n.to_string()) }
 }
 
-/// Joins the "needs you" count and the context note: "2 need you · 1 chat near full context".
-pub fn hud_line(needs_you: usize, context: Option<String>) -> Option<String> {
-    let n = needs_text(needs_you);
-    match (n, context) { (Some(a), Some(b)) => Some(format!("{a} · {b}")), (a, b) => a.or(b) }
-}
-
 /// Tooltip for the "need you" note: one chat name per line, at most `max`, then "+N more".
 pub fn waiting_list(names: &[&str], max: usize) -> String {
     let mut s = String::from("Waiting on you:");
@@ -104,11 +98,10 @@ mod tests {
     }
 
     #[test]
-    fn line_joins_parts() {
-        assert_eq!(hud_line(0, None), None);
-        assert_eq!(hud_line(1, None).as_deref(), Some("1 needs you"));
-        assert_eq!(hud_line(0, Some("x".into())).as_deref(), Some("x"));
-        assert_eq!(hud_line(3, Some("x".into())).as_deref(), Some("3 need you · x"));
+    fn needs_text_plural() {
+        assert_eq!(needs_text(0), None);
+        assert_eq!(needs_text(1).as_deref(), Some("1 needs you"));
+        assert_eq!(needs_text(3).as_deref(), Some("3 need you"));
     }
 
     #[test]
