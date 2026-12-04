@@ -269,7 +269,7 @@
 - [x] 268. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 269. Stats card: "Matter per chat" row (lifetime / chats finished) with tooltip.
 - [x] 270. Stats card: "Matter per step" row with tooltip.
-- [ ] 271. Hole tooltip: show today's chats finished count.
+- [x] 271. Hole tooltip: show today's chats finished count.
 - [ ] 272. Roster: tooltip on a card shows the chat's project and level in words.
 - [ ] 273. Toast when daily step goal (5) is reached, once per day.
 - [ ] 274. Shots at 800x500/1000x600/2200x1200, review overlaps.

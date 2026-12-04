@@ -31,6 +31,11 @@ pub fn peak_line(peak_per_min: u64, now_per_min: Option<u64>) -> String {
     format!("\nPeak today: ~{}/h (now ~{}/h)", peak_per_min.saturating_mul(60), now_per_min.unwrap_or(0).saturating_mul(60))
 }
 
+/// Extra tooltip line: chats finished today; empty at 0.
+pub fn done_line(n: u32) -> String {
+    match n { 0 => String::new(), 1 => "\n1 chat finished today".to_string(), n => format!("\n{n} chats finished today") }
+}
+
 #[cfg(test)]
 pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_you: usize, lifetime: u64) -> String {
     text_today(five, week, per_min, needs_you, lifetime, 0, 0)
@@ -77,6 +82,13 @@ mod tests {
         assert!(text(None, None, None, 0, 0).ends_with("Next tier at 100 Matter"));
         assert!(text(None, None, None, 0, 100).ends_with("Next tier at 1000 Matter"));
         assert!(!text(None, None, None, 0, u64::MAX).contains("Next tier"));
+    }
+
+    #[test]
+    fn done_line_counts_chats() {
+        assert_eq!(done_line(0), "");
+        assert_eq!(done_line(1), "\n1 chat finished today");
+        assert_eq!(done_line(4), "\n4 chats finished today");
     }
 
     #[test]

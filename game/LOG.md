@@ -290,3 +290,4 @@ S288 2026-12-04 268 Shots at 800x500, 1000x600, 2200x1200 read: no overlaps or c
 S289 2026-12-04 269 Stats card gets 'Matter per chat' row + tip (19 rows, test); check, 148 tests, 1600x900 shot ok (card closed in shot). Added tasks 270-274.
 S290 2026-12-04 cleanup: audited src (no warnings, no dead_code allows, largest file paint.rs 479 lines); added wonders_tip edge test (root path, exactly 8); check, 149 tests, 1600x900 shot ok. No code changes outside tests.
 S291 2026-12-04 270 Stats card gets 'Matter per step' row + tip (20 rows, test); check, 149 tests, 1600x900 shot ok (card closed in shot).
+S292 2026-12-04 271 Hole tooltip gets '"n chats finished today"' line (hole_tip::done_line, test); check, 150 tests, 1600x900 shot ok. Hover not seen in a shot.
