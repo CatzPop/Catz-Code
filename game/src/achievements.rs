@@ -218,11 +218,22 @@ pub fn goal_rects(at: egui::Pos2) -> (egui::Rect, egui::Rect) {
     (r, r.translate(egui::Vec2::new(0.0, 13.0)))
 }
 
+/// Bar colour: gold once `n` reaches `goal`, blue before.
+pub fn bar_color(n: u32, goal: u32) -> egui::Color32 {
+    if n >= goal { egui::Color32::from_rgb(0xff, 0xd7, 0x7a) } else { egui::Color32::from_rgb(0x7a, 0xc0, 0xff) }
+}
+
 fn bar(p: &egui::Painter, at: egui::Pos2, (n, goal): (u32, u32), label: &str) {
-    let col = if n >= goal { egui::Color32::from_rgb(0xff, 0xd7, 0x7a) } else { egui::Color32::from_rgb(0x7a, 0xc0, 0xff) };
+    let col = bar_color(n, goal);
     let bar = egui::Rect::from_min_size(at + egui::Vec2::new(0.0, 5.0), egui::Vec2::new(90.0, 4.0));
     p.rect_filled(bar, 2.0, look::alpha(col, 0.2));
     p.rect_filled(egui::Rect::from_min_size(bar.min, egui::Vec2::new(bar.width() * n as f32 / goal.max(1) as f32, 4.0)), 2.0, col);
+    if n >= goal {
+        let c = at + egui::Vec2::new(-8.0, 7.0);
+        let st = egui::Stroke::new(1.6, col);
+        p.line_segment([c + egui::Vec2::new(-3.0, 0.0), c + egui::Vec2::new(-1.0, 2.5)], st);
+        p.line_segment([c + egui::Vec2::new(-1.0, 2.5), c + egui::Vec2::new(3.0, -2.5)], st);
+    }
     crate::text(p, at + egui::Vec2::new(98.0, 7.0), egui::Align2::LEFT_CENTER, &format!("{n}/{goal} steps {label}"), look::semibold(10.5), look::alpha(col, 0.9));
 }
 
