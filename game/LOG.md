@@ -325,3 +325,4 @@ S323 2026-12-04 299 One-step-from-Wonder toast (toasts::one_step_left, any unear
 S324 2026-12-04 300 Shots at 800x500/1000x600/2200x1200 reviewed, no overlaps, no code change. Added tasks 301-305.
 S325 2026-12-04 301 Comms header tooltip adds an 'oldest: name, waiting Xm' line (comms_tip::oldest_waiter, tested); check, 172 tests, 1600x900 shot ok. Tooltip needs hover, not seen.
 S326 2026-12-04 302 N/A: +N more card tooltip already exists (60a6cb1); plan marked done, no code change.
+S327 2026-12-04 303 Stats card 'Longest wait for you' row (save.longest_wait, stats::note_wait/wait_text, tested; row tooltip); check, 173 tests, 1600x900 shot ok. Open stats card not seen in shot.

@@ -15,6 +15,7 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
         ("Current day streak", format!("{} days", streak::shown(s.last_day, s.streak, streak::today()))),
         ("Days played", s.days_played.to_string()),
         ("Best Matter rate", rate_text(s.best_rate, s.best_rate_day, streak::today())),
+        ("Longest wait for you", wait_text(s.longest_wait)),
         ("Best steps in a day", s.best_steps_day.to_string()),
         ("Best steps in a week", s.best_steps_week.to_string()),
         ("Chats finished today", achievements::chats_today(s, streak::today()).to_string()),
@@ -70,6 +71,18 @@ pub fn steps_to_wonder(board: Option<&crate::world::Board>, earned: bool) -> Str
     match left { 0 => String::new(), 1 => "1 step to Wonder".into(), n => format!("{n} steps to Wonder") }
 }
 
+/// Records an answered chat's wait (seconds); keeps the longest and marks the save dirty when it grew.
+pub fn note_wait(s: &mut save::Save, secs: f32, dirty: &mut bool) {
+    if !secs.is_finite() || secs < 1.0 { return; }
+    let w = secs as u64;
+    if w > s.longest_wait { s.longest_wait = w; *dirty = true; }
+}
+
+/// "none yet" / "45s" / "4m 12s" / "1h 05m" for the longest-wait row.
+pub fn wait_text(secs: u64) -> String {
+    match secs { 0 => "none yet".into(), 1..=59 => format!("{secs}s"), 60..=3599 => format!("{}m {:02}s", secs / 60, secs % 60), _ => format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60) }
+}
+
 /// Average Matter earned per played day (0 when no day was played yet).
 pub fn per_day(lifetime: u64, days: u32) -> u64 { if days == 0 { 0 } else { lifetime / days as u64 } }
 
@@ -87,6 +100,7 @@ pub fn row_tip(label: &str) -> &'static str {
         "Current day streak" => "Days in a row with real work, up to today.",
         "Days played" => "Distinct days the game saw work.",
         "Best Matter rate" => "Highest Matter per minute seen so far.",
+        "Longest wait for you" => "The longest a chat sat on \"needs you\" before you answered it.",
         "Best steps in a day" => "Most board steps finished in one day.",
         "Best steps in a week" => "Most board steps finished in one week.",
         "Chats finished today" => "Chats finished since midnight.",
@@ -268,7 +282,7 @@ mod tests {
     fn rows_show_saved_numbers() {
         let s = save::Save { lifetime: 12, tokens_fed: 99, chats_done: 3, steps_done: 4, best_combo: 2, ..Default::default() };
         let r = rows(&s);
-        assert_eq!(r.len(), 21);
+        assert_eq!(r.len(), 22);
         assert_eq!(r.iter().find(|(l, _)| *l == "Matter invested").map(|(_, v)| v.as_str()), Some("0"));
         let get = |r: &[(&'static str, String)], k: &str| r.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(get(&r, "Lifetime Matter"), "12");
@@ -287,13 +301,13 @@ mod tests {
         let mc = rows(&save::Save { lifetime: 900, chats_done: 3, steps_done: 9, ..Default::default() });
         assert_eq!(mc.last().map(|r| (r.0, r.1.clone())), Some(("Matter per step", look::fmt_tokens(100))));
         assert_eq!(get(&mc, "Matter per chat"), look::fmt_tokens(300));
-        assert_eq!(r[15].1, milestones::label(100));
+        assert_eq!(r[16].1, milestones::label(100));
         assert_eq!(r[10].1, "0/min");
         let b = rows(&save::Save { best_steps_day: 7, best_steps_week: 15, ..Default::default() });
-        assert_eq!((b[11].1.as_str(), b[12].1.as_str()), ("7", "15"));
+        assert_eq!((b[12].1.as_str(), b[13].1.as_str()), ("7", "15"));
         let c = rows(&save::Save { last_day: streak::today(), streak: 4, chats_day: streak::today(), chats_day_n: 2, ..Default::default() });
         assert_eq!(c[8].1, "4 days");
-        assert_eq!((c[13].1.as_str(), c[14].1.as_str()), ("2", "0"), "chats/steps today");
+        assert_eq!((c[14].1.as_str(), c[15].1.as_str()), ("2", "0"), "chats/steps today");
         assert_eq!(r[8].1, "0 days", "no streak yet");
         assert_eq!(r[1].1, "0", "nothing spent yet");
         assert_eq!(r[2].1, "99");
@@ -371,5 +385,23 @@ mod tests {
         let t = wonders_tip(&w);
         assert_eq!(t.matches('•').count(), 8);
         assert!(!t.contains("more"), "exactly 8 shows no overflow line");
+    }
+
+    #[test]
+    fn longest_wait_keeps_max_and_formats() {
+        let mut s = save::Save::default();
+        let mut dirty = false;
+        note_wait(&mut s, 0.5, &mut dirty);
+        assert!(!dirty && s.longest_wait == 0);
+        note_wait(&mut s, 252.0, &mut dirty);
+        assert!(dirty && s.longest_wait == 252);
+        dirty = false;
+        note_wait(&mut s, 30.0, &mut dirty);
+        note_wait(&mut s, f32::NAN, &mut dirty);
+        assert!(!dirty && s.longest_wait == 252);
+        assert_eq!(wait_text(0), "none yet");
+        assert_eq!(wait_text(45), "45s");
+        assert_eq!(wait_text(252), "4m 12s");
+        assert_eq!(wait_text(3900), "1h 05m");
     }
 }
