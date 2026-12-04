@@ -159,3 +159,4 @@ S157 2026-12-04 148 Combo of 40 achievement + test row; check, 110 tests, 1600x9
 S158 2026-12-04 149 10000 chats finished achievement + test row; check, 110 tests, 1600x900 shot ok.
 S159 2026-12-04 150 1000 days played achievement + test row; check, 110 tests, 1600x900 shot ok.
 S160 2026-12-04 cleanup: no dead code, no unwrap, all files <500 lines; added save.rs malformed-line/odd-path test; check, 111 tests, 1600x900 shot ok.
+S161 2026-12-04 151 shots 800x500 and 2200x1200 reviewed: no overlaps that break reading (800 wide: planet labels near ships, acceptable); no code change.
