@@ -72,6 +72,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_or_single_sample_earns_nothing() {
+        let mut r = Rate::default();
+        assert_eq!(r.per_min(), None);
+        assert_eq!(r.peak_today(5), 0);
+        r.sample(0.0, 500);
+        assert_eq!(r.per_min(), None);
+        assert_eq!(r.peak_today(5), 0);
+        assert_eq!(r.per_min().unwrap_or(0), 0);
+    }
+
+    #[test]
     fn needs_data_then_averages() {
         let mut r = Rate::default();
         assert_eq!(r.per_min(), None);

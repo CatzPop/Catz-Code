@@ -376,3 +376,4 @@ S374 2026-12-04 346 Meteor test: no shower, no payout with zero projects, timer 
 S375 2026-12-04 347 Layout test: zero chats gives empty roster inside rect, comms and stars inside rect at 3 sizes (191 tests, check ok, 1600x900 shot ok).
 S376 2026-12-04 348 Shots at 800x500/1000x600/2200x1200 viewed: no overlaps or clipping; only tight spots are 800x500 chat labels near Roblox obby and the top-right comms panel close to the BURN BRIGHT chip (acceptable). No code changed.
 S377 2026-12-04 349 Streak test: clock set back restarts at 1, old streak still shows; added tasks 350-354 (192 tests, check ok, 1600x900 shot ok).
+S378 2026-12-04 350 Rate test: empty/single sample gives None (0 via unwrap_or) and peak 0 (193 tests, check ok, shot generated).
