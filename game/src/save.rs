@@ -222,4 +222,13 @@ mod tests {
         s.wonders.insert("C:/with space/x".to_string());
         assert_eq!(Save::from_text(&s.to_text()), Some(s));
     }
+
+    #[test]
+    fn level_defaults_to_zero_and_set_level_overwrites() {
+        let mut s = Save::default();
+        assert_eq!(s.level("nope", "beacon"), 0);
+        s.set_level("p", "beacon", 2);
+        s.set_level("p", "beacon", 5);
+        assert_eq!((s.level("p", "beacon"), s.level("p", "other"), s.level("q", "beacon")), (5, 0, 0));
+    }
 }
