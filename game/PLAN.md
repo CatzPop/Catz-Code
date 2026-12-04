@@ -207,7 +207,7 @@
 - [x] 206. Roster: tooltip with full chat name on hover for truncated names. (Already in lib.rs Hit::Chat: bold full name first line.)
 - [x] 207. Roster note leads with "N need you" (pressure::hud_line).
 - [x] 208. Colour the "need you" part of the roster note in the attention colour, context part dim.
-- [ ] 209. Click the roster note to jump the selection to the first "needs you" chat.
+- [x] 209. Click the roster note to jump the selection to the first "needs you" chat.
 - [ ] 210. Hole tooltip: add "N chats waiting on you".
 - [ ] 211. Comms log: pin "needs you" lines at the top regardless of age.
 - [ ] 212. Shots at 800x500/1000x600/2200x1200, review overlaps (note vs roster).

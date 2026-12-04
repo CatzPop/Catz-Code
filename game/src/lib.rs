@@ -264,6 +264,7 @@ impl GameView {
         text(&p, tl + Vec2::new(1.5, 1.5), Align2::LEFT_TOP, "SINGULARITY", bold(22.0), alpha(Color32::from_rgb(255, 120, 40), 0.45));
         text(&p, tl, Align2::LEFT_TOP, "SINGULARITY", bold(22.0), Color32::WHITE);
         let needs = chats.iter().filter(|c| c.s.level == Level::You).count();
+        let mut needs_rect = None;
         {
             // "N need you" in the attention colour, the context note dim after it.
             let ctx_note = pressure::hud_note(chats.iter().map(|c| (c.s.live, c.s.context_pct)));
@@ -271,6 +272,7 @@ impl GameView {
             if let Some(n) = pressure::needs_text(needs) {
                 let r = text(&p, at, Align2::LEFT_BOTTOM, &n, semibold(11.0), alpha(ASK, 0.85));
                 at.x = r.right();
+                needs_rect = Some(r);
                 if ctx_note.is_some() { let r = text(&p, at, Align2::LEFT_BOTTOM, " · ", semibold(11.0), alpha(DIM, 0.8)); at.x = r.right(); }
             }
             if let Some(c) = ctx_note { text(&p, at, Align2::LEFT_BOTTOM, &c, semibold(11.0), alpha(DIM, 0.9)); }
@@ -383,6 +385,12 @@ impl GameView {
                 }
             }
         } else if scene.clicked() && on_panel.is_none() { self.panel = None; }
+        // The "N need you" note jumps to the first chat waiting on you.
+        if let Some(r) = needs_rect {
+            let nresp = ui.interact(r.expand(3.0), ui.scope_id().with("game_needs_note"), egui::Sense::click());
+            if nresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if nresp.clicked() { if let Some(c) = chats.iter().find(|c| c.s.level == Level::You) { act = Some(GameAction::Chat(c.s.id.clone())); } }
+        }
         if let (Some(i), Some(l)) = (open, &play) {
             if on_panel.is_some_and(|h| h != panel::PanelHit::Inside) { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if scene.clicked() {
