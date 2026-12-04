@@ -163,7 +163,7 @@
 - [x] 162. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 163. Done in 159.
 - [x] 164. Fix: system caption gap 18 -> 22 px (escort ship touched caption at 800x500).
-- [ ] 165. Shots at 800x500/1000x600/2200x1200, confirm no caption/ship overlap and no new overlaps.
+- [x] 165. Shots at 800x500/1000x600/2200x1200, confirm no caption/ship overlap and no new overlaps.
 - [ ] 166. Audit tests: add a layout test that captions never overlap each other at 5 sizes.
 - [ ] 167. Audit: confirm save.rs handles unparsable save (move aside) with a test.
 - [ ] 168. Cleanup audit (files <500 lines, no runtime unwrap, no warnings).
