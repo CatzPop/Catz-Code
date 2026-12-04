@@ -228,6 +228,12 @@ fn comms_failed_and_you_first() {
 
 /// Identical comms lines merge into one "x<n>" line at the newest time; different ones stay.
 #[test]
+fn comms_title_counts_needs_you() {
+    assert_eq!(crate::paint::comms_title(0), "COMMS");
+    assert_eq!(crate::paint::comms_title(3), "COMMS · 3 need you");
+}
+
+#[test]
 fn comms_repeats_collapse() {
     let c = Color32::WHITE;
     let o = vec![(9.0, "a: x".to_string(), c, c), (8.0, "b: y".to_string(), c, c), (7.0, "a: x".to_string(), c, c), (6.0, "a: x".to_string(), c, c)];
