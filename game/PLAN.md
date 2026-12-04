@@ -248,4 +248,4 @@
 - [x] 247. Hole tooltip: time since last Matter income ("idle 12m").
 - [x] 248. Test: roster title/tag widths never overlap at several card widths (pure fn split out).
 - [x] 249. Daily goal bar turns gold with a brief flash when reached.
-- [ ] 250. Shots at 800x500/1000x600/2200x1200, review overlaps.
+- [x] 250. Shots at 800x500/1000x600/2200x1200, review overlaps.

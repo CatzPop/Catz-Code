@@ -266,3 +266,4 @@ S264 2026-12-04 246 Already built (roster cards hit Hit::Chat tooltip: name, pro
 S265 2026-12-04 247 Hole tooltip adds 'Last Matter: idle Nm' (Rate::idle, hole_tip::idle_line); check, 136 tests, 1600x900 shot ok; hover not verified.
 S266 2026-12-04 248 Split paint::tag_width (pure) + test that roster name/tag never overlap across card widths; check, 137 tests, 1600x900 shot ok. 249-250 open.
 S267 2026-12-04 249 Daily goal bar flashes gold for 1.5s when reached (achievements::flash_k, goal_met/goal_flash in GameView); check, 138 tests, 1600x900 shot ok; flash itself not seen (needs live step).
+S268 2026-12-04 250 Shots at 800x500, 1000x600, 2200x1200 reviewed: no broken overlaps (800x500 comms rows truncate, "Chat number 9" label sits near its ship; both acceptable); no code change. PLAN has no open tasks: next session writes new ones.
