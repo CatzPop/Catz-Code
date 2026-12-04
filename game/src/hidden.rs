@@ -20,4 +20,5 @@ fn hidden_summary_counts_busy_and_you() {
     assert_eq!(hidden_summary(refs.iter().copied()), Some("2 need you, 1 working".to_string()));
     assert_eq!(hidden_summary(refs[3..4].iter().copied()), None);
     assert_eq!(hidden_summary(refs[1..2].iter().copied()), Some("1 working".to_string()));
+    assert_eq!(hidden_summary(std::iter::empty()), None);
 }
