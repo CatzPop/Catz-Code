@@ -239,3 +239,4 @@ S237 2026-12-04 221 Hover the roster '+N more' card lists hidden chat names (pai
 S238 2026-12-04 222 Click the '+N more' card opens the first hidden needs-you chat (else first hidden) + pointing-hand cursor (lib.rs); check, 125 tests, 1600x900 shot ok; click itself not verified.
 S239 2026-12-04 223 BURN BRIGHT/STATS pills sit 28px (was 16) off the comms box below 900 wide (lib.rs, 3 spots); check, 125 tests, 1600x900 shot ok; 800x500 shot taken but not re-read.
 S240 2026-12-04 cleanup: no warnings, no dead code, no file over 500 lines (paint 472, lib 475); added combo exact-edge/saturation test; check, 126 tests, 1600x900 shot ok. Tasks 224-226 left open (features).
+S241 2026-12-04 224 Goal bars sit 5px higher below 900 wide so the step label under them has air (lib.rs); check, 126 tests, 1600x900 + 800x500 shots ok.

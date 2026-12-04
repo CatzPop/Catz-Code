@@ -357,7 +357,7 @@ impl GameView {
         for (i, (r, path)) in wonders::gallery(&p, tl + Vec2::new(2.0, 82.0), lay.comms.left() - 300.0, &self.save.wonders).into_iter().enumerate() {
             ui.interact(r, ui.scope_id().with(("game_wonder_hover", i)), egui::Sense::hover()).on_hover_text(wonders::hover(path, wn_all));
         }
-        achievements::draw_goal(&p, tl + Vec2::new(2.0, 106.0), &self.save, streak::today());
+        achievements::draw_goal(&p, tl + Vec2::new(2.0, if rect.width() < 900.0 { 101.0 } else { 106.0 }), &self.save, streak::today());
         stats::draw(ui, &p, lay.comms.left() - if rect.width() < 900.0 { 28.0 } else { 16.0 },tl.y + 70.0, &mut self.stats_open, &self.save); // after the goal bars so the card covers them
         let comms_rows = comms(&p, lay.comms, &chats, &systems, &self.notes);
         let cards = roster(&p, &lay, &chats, &systems, t, selected, &self.finished);
