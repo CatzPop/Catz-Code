@@ -23,6 +23,29 @@ pub fn rows(s: &save::Save) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// One-line explanation of a stats row (hover text); empty for an unknown label.
+pub fn row_tip(label: &str) -> &'static str {
+    match label {
+        "Lifetime Matter" => "All Matter ever earned; never goes down when you spend.",
+        "Matter spent" => "Total Matter put into upgrades.",
+        "Tokens fed" => "Real tokens seen flowing into the hole while the game was on screen.",
+        "Chats finished" => "Times a chat went from working to ready.",
+        "Steps done" => "Board steps you finished while the game was on screen.",
+        "Best attention combo" => "Most \"needs you\" chats answered fast, one after another.",
+        "Wonders" => "Constellations fully lit by finishing every step of a board.",
+        "Best day streak" => "Longest run of days in a row with real work.",
+        "Current day streak" => "Days in a row with real work, up to today.",
+        "Days played" => "Distinct days the game saw work.",
+        "Best Matter rate" => "Highest Matter per minute seen so far.",
+        "Best steps in a day" => "Most board steps finished in one day.",
+        "Best steps in a week" => "Most board steps finished in one week.",
+        "Chats finished today" => "Chats finished since midnight.",
+        "Steps done today" => "Board steps finished since midnight.",
+        "Next Matter milestone" => "The next lifetime Matter total that earns a toast.",
+        _ => "",
+    }
+}
+
 /// "55/min" plus how long ago it was set ("today", "3 days ago"); no suffix when the day is unknown.
 fn rate_text(rate: u64, day: u64, today: u64) -> String {
     if rate == 0 || day == 0 || day > today { return format!("{rate}/min"); }
@@ -58,6 +81,8 @@ pub fn draw(ui: &egui::Ui, p: &Painter, right: f32, top: f32, open: &mut bool, s
         let y = card.top() + 8.0 + i as f32 * 18.0;
         text(p, Pos2::new(card.left() + 10.0, y), Align2::LEFT_TOP, k, semibold(10.5), SUB);
         text(p, Pos2::new(card.left() + 200.0, y), Align2::RIGHT_TOP, v, semibold(10.5), Color32::WHITE);
+        let row = Rect::from_min_size(Pos2::new(card.left(), y - 1.0), Vec2::new(210.0, 18.0));
+        ui.interact(row, ui.scope_id().with(("game_stats_row", i)), egui::Sense::hover()).on_hover_text(row_tip(k));
     }
     // header y: stacked = under the rows (+4); two columns = top of the right column
     let (ax, hy) = if wide { (card.left() + 210.0, card.top() + 8.0) } else { (card.left(), card.top() + 8.0 + rows.len() as f32 * 18.0 + 4.0) };
@@ -109,6 +134,11 @@ pub fn ach_cols(wide: bool, ach: usize, width: f32) -> usize { if wide && ach > 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_row_has_a_tip() {
+        for (k, _) in rows(&save::Save::default()) { assert!(!row_tip(k).is_empty(), "no tip for {k}"); }
+    }
 
     #[test]
     fn achievements_wrap_only_when_long_wide_and_room() {
