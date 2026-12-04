@@ -86,3 +86,4 @@ S85 2026-12-04 Next-step title flips below its star when it collides with an ear
 S86 2026-12-04 Roster project-colour marker: already present as the 4px left bar on every card (paint.rs roster); no code change, task closed as N/A.
 S87 2026-12-04 Comms hover tooltip: cut rows show the full line wrapped (new comms_tip.rs, paint::comms returns rows); 100 tests + check green, 1600x900 shot ok; hover itself not exercised (no pointer check).
 S88 2026-12-04 Full house achievement: saved full_house flag set in events.rs when every project (2+) has a live chat, new list entry 14 + test; 101 tests + check green, 1600x900 shot ok (stats card with 15 achievements not re-shot).
+S89 2026-12-04 Stats chats-finished row: already present (stats.rs row 'Chats finished', saved chats_done); no code change, task closed as N/A.
