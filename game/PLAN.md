@@ -355,7 +355,7 @@
 - [x] 353. Pressure: test that a chat at exactly 80% context wears the ring and 79% does not (smooth ramp: ring starts just past 80).
 - [x] 354. Shots at 800x500/1000x600/2200x1200, review overlaps.
 - [x] 355. Hidden summary: test that a single need-you chat reads "1 need you".
-- [ ] 356. Stats card: "Chats per day" row (chats finished / days played).
+- [x] 356. Stats card: "Chats per day" row (chats finished / days played).
 - [ ] 357. Toasts: test that an empty text toast does not panic when drawn.
 - [ ] 358. Save: test that negative or NaN float fields load as defaults.
 - [ ] 359. Wonders: test that a project with zero steps never lights a Wonder.
