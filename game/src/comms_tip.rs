@@ -54,6 +54,13 @@ pub(crate) fn level_counts(levels: impl Iterator<Item = crate::world::Level>) ->
     parts.join(" · ")
 }
 
+/// "oldest: name, waiting 4m 12s" for the chat that has needed you longest (smallest positive `last_ts` among `You` chats); None when none wait.
+pub(crate) fn oldest_waiter<'a>(chats: impl Iterator<Item = (&'a str, crate::world::Level, f64)>, now: f64) -> Option<String> {
+    chats.filter(|c| c.1 == crate::world::Level::You && c.2 > 0.0)
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|c| format!("oldest: {}, {}", c.0, waited(now - c.2)))
+}
+
 /// "running 4m" /"running 2h 05m" for a chat started `ms` ms ago; empty when the start is unknown (`ms` not positive).
 pub(crate) fn running(ms: f64) -> String {
     if ms <= 0.0 { return String::new(); }
@@ -104,6 +111,14 @@ mod tests {
         assert_eq!(share_line(Some(25), 100), "\ntoday: 25% of all tokens");
         assert_eq!(share_line(Some(1), 1000), "\ntoday: under 1% of all tokens");
         assert_eq!(share_line(Some(300), 100), "\ntoday: 100% of all tokens");
+    }
+
+    #[test]
+    fn oldest_waiter_picks_longest() {
+        use crate::world::Level::*;
+        let v = [("a", You, 9_000.0), ("b", You, 4_000.0), ("c", Busy, 1_000.0), ("d", You, 0.0)];
+        assert_eq!(oldest_waiter(v.iter().copied(), 64_000.0), Some("oldest: b, waiting 1m 00s".to_string()));
+        assert_eq!(oldest_waiter([("c", Busy, 1.0)].into_iter(), 5.0), None);
     }
 
     #[test]
