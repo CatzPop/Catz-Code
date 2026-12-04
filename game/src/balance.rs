@@ -31,7 +31,7 @@ mod tests {
 
     /// Plays `days` days with `systems` systems; buys the cheapest next upgrade each time. Returns (matter spent, upgrades bought, day of first buy).
     fn play(days: u32, systems: usize) -> (u64, u32, Option<u32>) {
-        let (mut matter, mut carry, mut rem, mut deco) = (0u64, 0u64, 0u64, 0u32);
+        let (mut matter, mut carry, mut rem, mut deco, mut tele, mut tele_rem) = (0u64, 0u64, 0u64, 0u32, 0u32, 0u64);
         let mut levels = vec![[0u32; 3]; systems];
         let mut perk_rem = vec![[0u64; 3]; systems];
         let (mut spent, mut bought, mut first) = (0u64, 0u32, None);
@@ -44,6 +44,8 @@ mod tests {
             for (si, lv) in levels.iter().enumerate() {
                 for k in 0..3 { extra += system_extra(shares[k], upgrades::CATALOGUE[k].key, lv[k], &mut perk_rem[si][k]); }
             }
+            // Telescope: global, extra on every finished step
+            extra += system_extra(crate::economy::STEP_DONE * DAY.steps_done as u64, "telescope", tele, &mut tele_rem);
             matter += decompressor_gain(g.saturating_add(extra), deco, &mut rem);
             loop {
                 // cheapest affordable next level across everything
@@ -55,9 +57,10 @@ mod tests {
                     }
                 }
                 if let Some(u) = upgrades::find("decompressor") { if let Some(c) = u.cost(deco) { if c <= matter && best.is_none_or(|b| c < b.0) { best = Some((c, None)); } } }
+                if let Some(u) = upgrades::find("telescope") { if let Some(c) = u.cost(tele) { if c <= matter && best.is_none_or(|b| c < b.0) { best = Some((c, Some((usize::MAX, 0)))); } } }
                 let Some((c, which)) = best else { break };
                 matter -= c; spent += c; bought += 1; first.get_or_insert(day);
-                match which { Some((si, ui)) => levels[si][ui] += 1, None => deco += 1 }
+                match which { Some((usize::MAX, _)) => tele += 1, Some((si, ui)) => levels[si][ui] += 1, None => deco += 1 }
             }
         }
         (spent, bought, first)
@@ -90,12 +93,12 @@ mod tests {
     fn a_week_feels_like_progress_but_not_everything() {
         let (_, bought, _) = play(7, 3);
         assert!(bought >= 10, "a week should buy a good few levels, got {bought}");
-        assert!(bought < 3 * 3 * 10 + 10, "a week must not max everything");
+        assert!(bought < 3 * 3 * 10 + 20,"a week must not max everything");
     }
 
     #[test]
     fn maxing_a_small_empire_takes_weeks_not_years() {
-        let full = 3 * 3 * 10 + 10;
+        let full = 3 * 3 * 10 + 10 + 10; // + Decompressor + Telescope
         assert!(play(20, 3).1 < full, "3 systems maxed in 20 days is too fast");
         assert_eq!(play(365, 3).1, full, "3 systems should be maxed within a year");
     }

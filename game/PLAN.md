@@ -25,4 +25,4 @@
 - [x] 24. Global upgrade "Telescope": reveals dim far constellations on stars (cosmetic + small step bonus).
 - [x] 25. Hover tooltip on a star: system name, upgrade levels (Matter/hour estimate dropped: no honest source).
 - [x] 26. Ambient shooting stars that scale with lifetime Matter tier (nebula drift not done).
-- [ ] 27. Re-run balance sim with Relay/Telescope and retune.
+- [x] 27. Re-run balance sim with Relay/Telescope and retune (Telescope added to sim, no retune needed; Relay has no Matter effect so stays unbought).
