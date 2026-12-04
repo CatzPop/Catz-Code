@@ -145,6 +145,22 @@ mod tests {
         }
     }
 
+    /// With no chats the roster takes no rows and the scene fills down to the rect's bottom edge, nothing sticks out.
+    #[test]
+    fn zero_chats_roster_is_empty_and_inside_rect() {
+        for (w, h) in [(800.0, 500.0), (1000.0, 600.0), (1600.0, 900.0)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            for n in 0..=5usize {
+                let l = layout(n, 0, rect);
+                assert_eq!(l.roster_rows, 0, "{w}x{h} n={n}");
+                assert!(l.roster.height() <= 6.0 + 0.01, "{w}x{h} n={n}: roster {:?}", l.roster);
+                assert!(l.roster.bottom() <= rect.bottom() + 0.01 && l.roster.left() >= rect.left() && l.roster.right() <= rect.right(), "{w}x{h} n={n}");
+                assert!(rect.contains_rect(l.comms), "{w}x{h} n={n}: comms {:?}", l.comms);
+                for c in &l.systems { assert!(rect.contains(*c), "{w}x{h} n={n}: star {c:?}"); }
+            }
+        }
+    }
+
     #[test]
     fn roster_cols_grow_with_width() {
         assert!(roster_grid(3000.0).0 >= roster_grid(800.0).0);

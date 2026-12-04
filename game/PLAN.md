@@ -346,5 +346,5 @@
 - [x] 344. Save: test that a save with a duplicated key keeps the last value and does not panic.
 - [x] 345. Toasts: test that a burst of 20 toasts in one frame is capped and ordered.
 - [x] 346. Meteor events: test that no event fires when the world has zero projects.
-- [ ] 347. Layout: test the roster with 0 chats at 800x500 draws nothing outside the rect.
+- [x] 347. Layout: test the roster with 0 chats at 800x500 draws nothing outside the rect.
 - [ ] 348. Shots at 800x500/1000x600/2200x1200, view all three, review overlaps.
