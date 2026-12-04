@@ -24,7 +24,8 @@ pub fn text(five: Option<f32>, week: Option<f32>, per_min: Option<u64>, needs_yo
     let earn = match per_min { Some(r) if r > 0 => format!("\nAt this pace: ~{} Matter per hour", r.saturating_mul(60)), _ => String::new() };
     let wait = match needs_you { 0 => String::new(), 1 => "\n1 chat waiting on you".to_string(), n => format!("\n{n} chats waiting on you") };
     let tier = crate::ambient::tier(lifetime);
-    format!("{} hole (tier {tier})\n5h limit: {}\nWeek limit: {}\n{hint}{earn}{wait}", tier_name(tier), pct(five), pct(week))
+    let next = match crate::milestones::next(lifetime) { Some(m) => format!("\nNext tier at {m} Matter"), None => String::new() };
+    format!("{} hole (tier {tier})\n5h limit: {}\nWeek limit: {}\n{hint}{earn}{wait}{next}", tier_name(tier), pct(five), pct(week))
 }
 
 #[cfg(test)]
@@ -42,8 +43,15 @@ mod tests {
     #[test]
     fn says_how_many_chats_wait() {
         assert!(!text(None, None, None, 0, 0).contains("waiting"));
-        assert!(text(None, None, None, 1, 0).ends_with("1 chat waiting on you"));
-        assert!(text(None, None, None, 3, 0).ends_with("3 chats waiting on you"));
+        assert!(text(None, None, None, 1, 0).contains("1 chat waiting on you"));
+        assert!(text(None, None, None, 3, 0).contains("3 chats waiting on you"));
+    }
+
+    #[test]
+    fn names_the_next_tier_threshold() {
+        assert!(text(None, None, None, 0, 0).ends_with("Next tier at 100 Matter"));
+        assert!(text(None, None, None, 0, 100).ends_with("Next tier at 1000 Matter"));
+        assert!(!text(None, None, None, 0, u64::MAX).contains("Next tier"));
     }
 
     #[test]
