@@ -9,6 +9,7 @@
 pub mod demo;
 pub mod combo;
 pub mod economy;
+pub mod flare;
 pub mod perks;
 pub mod look;
 pub mod panel;
@@ -185,12 +186,18 @@ pub struct GameView {
     waiting: HashMap<String, f32>,
     /// Hundredths of Matter left over from the Wonder bonus.
     wonder_rem: u64,
+    /// "Burn bright" toggle and the smoothed flare of the hole.
+    burn: flare::Burn,
+    flare_now: f32,
 }
 
 impl Default for GameView { fn default() -> Self { Self::new() } }
 
 impl GameView {
-    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0 } }
+    pub fn new() -> Self { GameView { phase: HashMap::new(), seen: None, fx: vec![], born: HashMap::new(), planet_at: HashMap::new(), star_at: HashMap::new(), step_at: HashMap::new(), last_t: f32::NEG_INFINITY, save: save::Save::default(), save_path: save::default_path(), loaded: false, dirty: false, last_save: 0.0, carry: 0, panel: None, combo: combo::Combo::default(), waiting: HashMap::new(), wonder_rem: 0, burn: flare::Burn::default(), flare_now: 0.0 } }
+
+    /// Demo only (`--burn`): burning bright from the start.
+    pub fn demo_burn(&mut self) { self.burn.on = true; }
     /// Demo/test: mark a project as a Wonder.
     pub fn demo_wonder(&mut self, path: &str) { self.save.wonders.insert(path.to_string()); }
 
@@ -274,6 +281,7 @@ impl GameView {
         let gain = economy::income(earned, &mut self.carry);
         let gain = self.combo.apply(gain, t);
         let gain = wonders::apply(gain, self.save.wonders.len(), &mut self.wonder_rem).saturating_add(wonder_reward);
+        let gain = self.burn.apply(gain, snap.five_hour_pct.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0)));
         if gain > 0 { self.save.matter = self.save.matter.saturating_add(gain); self.save.lifetime = self.save.lifetime.saturating_add(gain); self.dirty = true; }
         if self.fx.len() > 80 { let n = self.fx.len() - 80; self.fx.drain(..n); }
         self.seen = if snap.ready { Some(now) } else { None };
@@ -306,7 +314,9 @@ impl GameView {
             let busy = sys.chats.iter().any(|&c| chats[c].s.live && chats[c].s.level == Level::Busy);
             lane(&p, &lay, lay.systems[i], sys.color, busy, t);
         }
-        hole(&p, &lay, five, week, t);
+        let target = (flare::flare(five) + if self.burn.on { 0.35 } else { 0.0 }).min(1.0);
+        self.flare_now += (target - self.flare_now) * (dt * 2.5).min(1.0);
+        hole(&p, &lay, five, week, t, self.flare_now);
         for (i, sys) in systems.iter().enumerate() { self.system(&p, &lay, lay.systems[i], sys, &chats, t, dt); }
         self.effects(&p, &lay, t);
         // The chat open in the side panel: a steady ring around its planet.
@@ -331,6 +341,21 @@ impl GameView {
             p.rect_filled(bar, 1.0, alpha(ASK, 0.2));
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * left, 2.0)), 1.0, ASK);
         }
+        // Burn bright pill under the combo badge: opt in to more Matter near the limit. Only the game's Matter; real usage is untouched.
+        let burn_rect = Rect::from_min_size(Pos2::new(lay.comms.left() - 16.0 - 150.0, tl.y + 46.0), Vec2::new(150.0, 20.0));
+        let bresp = ui.interact(burn_rect, ui.scope_id().with("game_burn"), egui::Sense::click());
+        if bresp.clicked() { self.burn.toggle(); }
+        if bresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        {
+            let on = self.burn.on;
+            let col = if on { Color32::from_rgb(0xff, 0xc8, 0x70) } else { DIM };
+            p.rect_filled(burn_rect, 10.0, alpha(col, if on { 0.2 } else { 0.08 }));
+            p.rect_stroke(burn_rect, 10.0, Stroke::new(1.0, alpha(col, if bresp.hovered() { 0.9 } else { 0.5 })), egui::StrokeKind::Inside);
+            let label = if on { format!("BURN BRIGHT x{}.{:02}", self.burn.percent(five) / 100, self.burn.percent(five) % 100) } else { "BURN BRIGHT off".to_string() };
+            text(&p, burn_rect.center(), Align2::CENTER_CENTER, &label, semibold(10.5), col);
+        }
+        let bresp = bresp.on_hover_text("Burn bright: more Matter the closer the 5h limit. Only the game's Matter; your real usage is not changed.");
+        let _ = bresp;
         let wn = self.save.wonders.len();
         let wtxt = if wn > 0 { format!(" · {wn} wonder{} +{}%", if wn == 1 { "" } else { "s" }, wonders::bonus_pct(wn)) } else { String::new() };
         let sub = format!("{} systems · {} worlds · {} tokens fed to the hole today · lifetime {}{wtxt}", systems.len(), chats.len(), fmt_tokens(snap.tokens_today), self.save.lifetime);
@@ -777,9 +802,15 @@ fn band(p: &Painter, c: Pos2, r: f32, w: f32, flat: f32, a0: f32, a1: f32, col: 
 }
 
 /// The black hole: halo (weekly), accretion disk (5h usage), lensed light over the top, the shadow and its photon ring.
-fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>, t: f32) {
+fn hole(p: &Painter, lay: &Layout, five: Option<f32>, week: Option<f32>, t: f32, fl: f32) {
     let (c, rh) = (lay.hole, lay.rh);
-    let u = five.unwrap_or(0.0);
+    let u = (five.unwrap_or(0.0) + fl * 0.25).min(1.0);
+    // Flare: a pulsing white-hot halo and a ring that breathes outward.
+    if fl > 0.01 {
+        let pulse = 0.5 + 0.5 * (t * 3.0).sin();
+        radial_glow(p, c, Vec2::splat(rh * (5.5 + 1.5 * pulse)), Color32::from_rgb(0xff, 0xc8, 0x80), 0.12 + 0.2 * fl * (0.6 + 0.4 * pulse));
+        p.circle_stroke(c, rh * (1.9 + 0.9 * ((t * 0.7) % 1.0)), Stroke::new(1.5, alpha(Color32::from_rgb(0xff, 0xd8, 0xa0), 0.5 * fl * (1.0 - (t * 0.7) % 1.0))));
+    }
     radial_glow(p, c, Vec2::splat(rh * 7.5), Color32::from_rgb(0x7a, 0x2a, 0x10), 0.3 + week.unwrap_or(0.0) * 0.35);
     radial_glow(p, c, Vec2::splat(rh * 4.6), Color32::from_rgb(0xff, 0x8c, 0x42), 0.16 + u * 0.25);
     const FLAT: f32 = 0.28;
