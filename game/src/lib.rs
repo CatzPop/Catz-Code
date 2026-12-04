@@ -451,6 +451,9 @@ impl GameView {
             for ch in hidden.iter().take(8) { lines.push((ch.s.name.clone(), FontId::monospace(10.5), ch.sys.map_or(DIM, |k| systems[k].color))); }
             if hidden.len() > 8 { lines.push((format!("and {} more", hidden.len() - 8), FontId::proportional(10.0), DIMV)); }
             tooltip(&ui.painter_at(rect), q, rect, &lines);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            // Click opens the first hidden chat that needs you, else the first hidden chat.
+            if scene.clicked() { if let Some(c) = hidden.iter().find(|c| c.s.level == Level::You).or(hidden.first()) { act = Some(GameAction::Chat(c.s.id.clone())); } }
         } else if let Some(q) = scene.hover_pos().filter(|q| on_panel.is_none() && lay.comms.contains(*q)) {
             if let Some(lines) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|(_, full, shown, col, _)| comms_tip::lines(full, shown, *col)) { tooltip(&ui.painter_at(rect), q, rect, &lines); }
             if let Some(id) = comms_rows.iter().find(|r| r.0.contains(q)).and_then(|r| r.4.as_ref()) {

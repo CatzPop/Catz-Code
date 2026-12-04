@@ -220,7 +220,7 @@
 - [x] 219. Shots at 800x500/1000x600/2200x1200, review overlaps. (Nits: at 800x500 comms panel is close to the BURN BRIGHT/STATS buttons and "Catz Code" step label sits tight under the steps bars; at 2200x1200 the orbiting-chat name label "Chat number 4" overlaps its ship.)
 - [x] 220. Orbit chat name labels: offset away from the ship so text never overlaps it.
 - [x] 221. Hover the roster "+N more" card: tooltip lists the hidden chat names (`paint::more_card`, tested).
-- [ ] 222. Click the "+N more" card to select/open the first hidden needs-you chat (or the first hidden chat).
+- [x] 222. Click the "+N more" card to select/open the first hidden needs-you chat (or the first hidden chat).
 - [ ] 223. Comms panel vs BURN BRIGHT/STATS buttons: widen the gap at widths < 900.
 - [ ] 224. Next-step label "Catz Code" tight under the step bars at 800x500: nudge down.
 - [ ] 225. Hole tooltip: add "next tier at N Matter" line.
