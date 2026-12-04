@@ -404,3 +404,4 @@ S402 2026-12-04 373 HUD subtitle: lifetime Matter now compact via fmt_tokens; ad
 S403 2026-12-04 374+375 Hover ring: pointer over a comms row or roster card rings that chat's planet (comms::hover_ring, pointer_hover_pos); added a unit test; 210 tests pass, shot unchanged without hover; the hover itself is not verified by any check.
 S404 2026-12-04 376 Subtitle wording choice moved to hud::subtitle (pure) with a test that u64::MAX Matter fits a 560 px room; 211 tests pass, shot unchanged; the existing unused-mut warning in toasts.rs is not mine.
 S405 2026-12-04 377 Stats card: audit found every Matter/token row already uses fmt_tokens; added test that u64::MAX totals stay <=16 chars; 212 tests pass, shot fine.
+S406 2026-12-04 378 Shots at 1000x600/1600x900 reviewed after hover-ring work: no overlaps or clipping; no code change; 212 tests pass. PLAN has no open tasks left, next session adds new ones.

@@ -377,4 +377,4 @@
 - [x] 375. Roster card hover shows the same planet highlight.
 - [x] 376. Test: compact lifetime text fits the subtitle width at 1000x600 with huge Matter.
 - [x] 377. Stats card: show lifetime Matter compact too (check for raw integers).
-- [ ] 378. Shots at 1000x600/1600x900 review after the highlight work.
+- [x] 378. Shots at 1000x600/1600x900 review after the highlight work.
