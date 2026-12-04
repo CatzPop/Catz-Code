@@ -78,4 +78,4 @@
 - [x] 77. Stats card: show achievements earned count "n/12" in the header. (Already done: "ACHIEVEMENTS n/total" in stats.rs.)
 - [x] 78. Shots at 800x500/1000x600/2200x1200, fix overlaps. (Only WEEK label grazes Website "3/10 stars lit" at 800x500; left.)
 - [x] 79. At small sizes nudge hole_labels (5H/WEEK) off system captions when they intersect.
-- [ ] 80. Also let hole_labels dodge the "next step" title text (WEEK label now grazes Blog's "4. Step 4" at 800x500).
+- [x] 80. Also let hole_labels dodge the "next step" title text (WEEK label now grazes Blog's "4. Step 4" at 800x500).

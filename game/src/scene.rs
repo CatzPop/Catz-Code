@@ -147,6 +147,7 @@ impl GameView {
                     let band = Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 26.0), Pos2::new(x + tw / 2.0, q.y - 11.0));
                     if band.intersects(lay.comms.expand(4.0)) { x = x.min(lay.comms.left() - 6.0 - tw / 2.0); }
                     text(p, Pos2::new(x, q.y - 11.0), Align2::CENTER_BOTTOM, &title, semibold(10.5), white(0.88));
+                    self.captions.push(Rect::from_min_max(Pos2::new(x - tw / 2.0, q.y - 25.0), Pos2::new(x + tw / 2.0, q.y - 11.0)));
                 } else if s.status == Status::Working {
                     radial_glow(p, q, Vec2::splat(9.0), STEP, 0.45);
                     p.circle_filled(q, 2.0, alpha(STEP, 0.9));
