@@ -560,14 +560,15 @@ impl Backend {
         list
     }
 
-    fn best_title(&self, id: &str, sum: Option<&Summary>, fallback: String) -> String {
+    /// `meta` = this session's chat-meta entry (the caller already has the whole file loaded).
+    /// `quick` (the first snapshot): skip reading whole transcripts for titles; the next rebuild fills them in.
+    fn best_title(&self, id: &str, sum: Option<&Summary>, fallback: String, meta: &Value, quick: bool) -> String {
         let mut tr = self.transcripts.lock().unwrap();
-        let up = sum.map(|s| tr.prompts(&s.file)).unwrap_or_default();
+        let up = sum.filter(|_| !quick).map(|s| tr.prompts(&s.file)).unwrap_or_default();
         drop(tr);
         let custom = sum.and_then(|s| s.custom_title.clone()).or(up.custom_title);
         let ai = sum.and_then(|s| s.ai_title.clone()).or(up.ai_title);
         let t = self.titles.lock().unwrap().entry(id);
-        let meta = chat_meta(id);
         let hist: Vec<&str> = t["history"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
         let custom = custom.filter(|c| !hist.contains(&c.as_str()) && Some(c.as_str()) != vstr(&meta, "firstName") && Some(c.as_str()) != vstr(&meta, "name"));
         custom.or(vstr(&t, "title").map(Into::into)).or(ai).unwrap_or(fallback)
@@ -582,6 +583,7 @@ impl Backend {
         let mut want_titles = vec![];
         let mut limit_stopped: HashSet<String> = HashSet::new();
         let all_meta = chat_meta_all();
+        let quick = !self.snapshot.read().unwrap().ready; // first snapshot: get the window filled fast
         for s in &sessions {
             let m = &all_meta[&s.session_id];
             let sum = self.transcripts.lock().unwrap().summarize(&s.session_id, 8, 900);
@@ -596,7 +598,7 @@ impl Backend {
             let v = SessionView {
                 session_id: s.session_id.clone(), bg_id: s.bg_id.clone(),
                 remote_url: s.bridge.as_ref().filter(|b| s.kind != "dashboard" && s.live && b.starts_with("session_") && b[8..].chars().all(|c| c.is_ascii_alphanumeric())).map(|b| format!("https://claude.ai/code/{b}")),
-                kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback), cwd: s.cwd.clone(), live: s.live, level, label,
+                kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick), cwd: s.cwd.clone(), live: s.live, level, label,
                 last_activity: sum.as_ref().and_then(|x| x.last_activity.clone()), last_ts, started_at: s.started_at,
                 tokens_today: usage.per_session_today.get(&s.session_id).copied(),
                 model: chat_model.or(sum.as_ref().and_then(|x| x.model.clone())).or(sl.as_ref().and_then(|x| x.model.clone())),
