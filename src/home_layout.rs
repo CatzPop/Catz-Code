@@ -15,8 +15,8 @@ pub const X_P: f32 = 22.0;
 pub const W_P: f32 = 200.0;
 pub const X_A: f32 = 252.0;
 pub const W_A: f32 = 140.0;
-pub const X_C: f32 = 430.0;
-pub const W_C: f32 = 262.0;
+pub const X_C: f32 = 540.0;
+pub const W_C: f32 = 340.0;
 pub const X_N: f32 = 732.0;
 pub const W_N: f32 = 250.0;
 pub const ROW_H: f32 = 45.0;
@@ -34,6 +34,11 @@ pub const DOT_R: f32 = 9.0;
 pub const CHIP_H: f32 = 24.0;
 pub const STATUS_CARD_H: f32 = 52.0;
 pub const STATUS_STEP: f32 = 62.0;
+/// Condensed chat rows (one line, no sub-line).
+pub const CHAT_H_C: f32 = 24.0;
+pub const ROW_H_C: f32 = 29.0;
+pub const STATUS_CARD_H_C: f32 = 28.0;
+pub const STATUS_STEP_C: f32 = 33.0;
 pub const STATUS_GAP: f32 = 34.0;
 /// The Done column of status mode shows at most this many planned cards after its chats (chats are never hidden); `Layout::more_done` counts the rest.
 pub const DONE_CAP: usize = 40;
@@ -127,6 +132,11 @@ pub struct ChatBox {
     pub failed: bool,
     /// The ✕ that deletes the chat from the dashboard (finished or failed chats that aren't still running in a terminal).
     pub del: Option<Rect>,
+    /// The ✕ that closes a live dashboard chat (stops its Claude process; the chat stays listed). Same corner as `del`, never both.
+    pub close: Option<Rect>,
+    pub cwd: String,
+    /// claude.ai link of a live terminal session (context menu).
+    pub remote: Option<String>,
     pub rect: Rect,
     /// Centre of the link dot on the card's left edge.
     pub dot: Pos2,
@@ -154,6 +164,12 @@ pub struct PlannedBox { pub project: String, pub project_name: String, pub area:
 #[derive(Clone, Debug)]
 pub struct FoldBox { pub project: String, pub rect: Rect, pub finished: usize, pub planned: usize, pub expanded: bool, pub label: String }
 
+/// Thin line above an area's chat rows; click retracts / drops down that area's chats.
+#[derive(Clone, Debug)]
+pub struct AreaBar { pub key: String, pub rect: Rect, pub count: usize, pub collapsed: bool }
+pub const BAR_H: f32 = 10.0;
+pub const BAR_COLLAPSED_H: f32 = 22.0;
+
 /// "+ New chat" box at the bottom of a project's chat column (tree mode).
 #[derive(Clone, Debug)]
 pub struct NewBox { pub project: String, pub rect: Rect }
@@ -177,10 +193,10 @@ fn s_fibre(a: Pos2, b: Pos2, kind: FibreKind) -> Fibre { let m = (a.x + b.x) / 2
 #[derive(Clone, Debug)]
 pub struct LinkRoute { pub a: String, pub b: String, pub route: Fibre, pub budget: u32, pub max_budget: u32 }
 
-/// Gold dashed route between two chat cards' right edges, bulging right of both; `lane` shifts the bulge so links don't overlap.
-pub fn link_route(a_right: Pos2, b_right: Pos2, lane: usize) -> Fibre {
-    let bx = a_right.x.max(b_right.x) + 26.0 + ((a_right.y - b_right.y).abs() / 8.0).min(40.0) + lane as f32 * 9.0;
-    Fibre { from: a_right, c1: pos2(bx, a_right.y), c2: pos2(bx, b_right.y), to: b_right, kind: FibreKind::Plan }
+/// Gold dashed route between two chat cards' left edges, bulging left of both; `lane` shifts the bulge so links don't overlap.
+pub fn link_route(a_left: Pos2, b_left: Pos2, lane: usize) -> Fibre {
+    let bx = a_left.x.min(b_left.x) - 26.0 - ((a_left.y - b_left.y).abs() / 8.0).min(40.0) - lane as f32 * 9.0;
+    Fibre { from: a_left, c1: pos2(bx, a_left.y), c2: pos2(bx, b_left.y), to: b_left, kind: FibreKind::Plan }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,6 +213,7 @@ pub struct Layout {
     pub buttons: Vec<ActionButton>,
     pub folds: Vec<FoldBox>,
     pub news: Vec<NewBox>,
+    pub bars: Vec<AreaBar>,
     pub quiet_head: Option<Pos2>,
     pub quiet: Vec<QuietChip>,
     pub fibres: Vec<Fibre>,
@@ -218,6 +235,10 @@ pub struct HomeState {
     pub tab: Tab,
     /// Projects whose planned rows are shown.
     pub expanded: BTreeSet<String>,
+    /// All chat rows shrunk to one line (header "Chats" menu).
+    pub condensed: bool,
+    /// Areas whose chats are retracted (key: project|area).
+    pub collapsed: BTreeSet<String>,
     pub sel_chat: Option<String>,
     pub sel_project: Option<String>,
     pub sel_area: Option<String>,
@@ -238,6 +259,9 @@ pub enum HomeAction {
     OpenPlan { project: String, area: String },
     SetTab(Tab),
     SetMode(Mode),
+    SetCondensed(bool),
+    /// Retract / drop down one area's chats (key from `AreaBar`).
+    ToggleArea(String),
     ToggleFold(String),
     NewChat { project: Option<String> },
     Allow { chat: String, request_id: Option<String> },
@@ -247,6 +271,17 @@ pub enum HomeAction {
     SendReply { chat: String, text: String },
     /// Remove a finished chat from the dashboard (stops it if it is ours; the transcript stays).
     DeleteChat(String),
+    /// Stop a live dashboard chat's process (✕ on the row).
+    CloseChat(String),
+    OpenFolder(String),
+    OpenUrl(String),
+    /// Ask the app to open its rename-project window.
+    RenameProject { path: String, name: String },
+    RemoveProject(String),
+    /// Reorder a project in the saved list: -1 up, +1 down, -2 top, +2 bottom.
+    MoveProject { path: String, dir: i32 },
+    /// Drag-reorder: put the project right before `before` (None = at the end).
+    MoveProjectBefore { path: String, before: Option<String> },
     AddLink { a: String, b: String },
     RemoveLink { a: String, b: String },
     TopicAdd { project: String, path: String },
@@ -269,6 +304,8 @@ impl HomeState {
             HomeAction::OpenPlan { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); self.tab = Tab::Plan; true }
             HomeAction::SetTab(t) => { self.tab = *t; true }
             HomeAction::SetMode(m) => { self.mode = *m; true }
+            HomeAction::SetCondensed(v) => { self.condensed = *v; true }
+            HomeAction::ToggleArea(k) => { if !self.collapsed.remove(k) { self.collapsed.insert(k.clone()); } true }
             HomeAction::ToggleFold(p) => { if !self.expanded.remove(p) { self.expanded.insert(p.clone()); } true }
             _ => false,
         }
@@ -312,6 +349,7 @@ pub enum Hit {
     Fold(String),
     New(String),
     Delete(String),
+    Close(String),
     Chat(String),
     Now(String),
     Planned { project: String, area: String, part_id: u32 },
@@ -321,6 +359,15 @@ pub enum Hit {
 }
 
 impl Layout {
+    /// Drag-reorder of a project box released (or hovering) at layout y: Some((project to go before or None = end, y of the drop line)); None = no move.
+    pub fn project_drop(&self, from: &str, y: f32) -> Option<(Option<String>, f32)> {
+        let ps: Vec<&ProjectBox> = self.projects.iter().filter(|p| !p.path.is_empty()).collect();
+        let i = ps.iter().position(|p| p.path == from)?;
+        let j = ps.iter().position(|p| y < p.rect.center().y).unwrap_or(ps.len());
+        if j == i || j == i + 1 { return None; }
+        let line = if j < ps.len() { ps[j].rect.min.y - 4.0 } else { ps[j - 1].rect.max.y + 4.0 };
+        Some((ps.get(j).map(|p| p.path.clone()), line))
+    }
     pub fn hit(&self, p: Pos2) -> Hit {
         let dot = |c: &ChatBox| (c.dot - p).length() <= DOT_R;
         if let Some(c) = self.chats.iter().find(|c| dot(c)) { return Hit::Dot(c.id.clone()); }
@@ -328,6 +375,7 @@ impl Layout {
         if let Some(f) = self.folds.iter().find(|f| f.rect.contains(p)) { return Hit::Fold(f.project.clone()); }
         if let Some(n) = self.news.iter().find(|n| n.rect.contains(p)) { return Hit::New(n.project.clone()); }
         if let Some(c) = self.chats.iter().find(|c| c.del.is_some_and(|d| d.contains(p))) { return Hit::Delete(c.id.clone()); }
+        if let Some(c) = self.chats.iter().find(|c| c.close.is_some_and(|d| d.contains(p))) { return Hit::Close(c.id.clone()); }
         if let Some(c) = self.chats.iter().find(|c| c.rect.contains(p)) { return Hit::Chat(c.id.clone()); }
         if let Some(n) = self.nows.iter().find(|n| n.rect.contains(p)) { return Hit::Now(n.chat.clone()); }
         if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
@@ -359,6 +407,7 @@ impl Layout {
             Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
             Hit::New(p) => HomeAction::NewChat { project: Some(p.clone()) },
             Hit::Delete(id) => HomeAction::DeleteChat(id.clone()),
+            Hit::Close(id) => HomeAction::CloseChat(id.clone()),
             Hit::Chat(id) | Hit::Now(id) => HomeAction::SelectChat(id.clone()),
             Hit::Planned { project, area, .. } => HomeAction::OpenPlan { project: project.clone(), area: area.clone() },
             Hit::Area { project, area } => HomeAction::SelectArea { project: project.clone(), area: area.clone() },
@@ -382,7 +431,7 @@ fn split_topic(topic: &str) -> (String, String) {
 fn rank_key(i: &Item) -> (u8, i64) { (i.status.rank(), -(i.s.last_ts as i64)) }
 
 /// Build the layout. `asks` = real pending requests by chat id (may be empty: the activity line is parsed instead).
-/// `avail_w` only matters in status mode (the three columns share it).
+/// `avail_w` (the tree's width) sets the column gaps in tree mode and the column width in status mode.
 pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail_w: f32, now_ms: f64) -> Layout {
     let mut l = Layout { mode: st.mode, ..Default::default() };
     // project key -> (name, items); "" = chats outside every project
@@ -400,14 +449,14 @@ pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail
     l.empty = order.iter().all(|(k, _)| by_proj.get(k).is_none_or(|v| v.is_empty())) && snap.plans.projects.is_empty();
 
     let ctx = Ctx { snap, asks, st, now_ms, linked: &linked_ids };
-    match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
+    match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj, avail_w), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
 
     // gold links between visible chats
     let mut lanes: Vec<(f32, f32, usize)> = vec![]; // (y_min, y_max, lane) of links placed so far
     for lk in &snap.links {
         match (l.chat(&lk.a), l.chat(&lk.b)) {
             (Some(a), Some(b)) => {
-                let (pa, pb) = (pos2(a.rect.max.x, a.rect.center().y), pos2(b.rect.max.x, b.rect.center().y));
+                let (pa, pb) = (pos2(a.rect.min.x, a.rect.center().y), pos2(b.rect.min.x, b.rect.center().y));
                 let (y0, y1) = (pa.y.min(pb.y) - 4.0, pa.y.max(pb.y) + 4.0);
                 let lane = (0..).find(|n| !lanes.iter().any(|(a0, a1, ln)| ln == n && y0 <= *a1 && *a0 <= y1)).unwrap_or(0);
                 lanes.push((y0, y1, lane));
@@ -424,7 +473,7 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
     let failed = s.level == Level::Failed || c.snap.stopped_early.contains(&s.session_id);
     ChatBox {
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
-        status: it.status, failed, rect, dot: pos2(rect.max.x, rect.center().y), del: del_rect(s, it.status, failed, rect),
+        status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st.condensed), close: close_rect(s, it.status, failed, rect, c.st.condensed), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_today.map(|(a, b)| a + b), model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
     }
@@ -433,9 +482,17 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
 pub const DEL_W: f32 = 18.0;
 /// Where a chat's delete ✕ sits (bottom-right corner), when it can be deleted: any finished chat, or one stopped early unless it is
 /// still open in a terminal (that one counts as needing you, so a delete wouldn't stick).
-fn del_rect(s: &SessionView, st: Status, failed: bool, rect: Rect) -> Option<Rect> {
+fn del_rect(s: &SessionView, st: Status, failed: bool, rect: Rect, condensed: bool) -> Option<Rect> {
     let can = st == Status::Done || (failed && (s.is_our_chat || !s.live));
-    can.then(|| Rect::from_min_size(pos2(rect.max.x - DEL_W - 6.0, rect.max.y - DEL_W - 4.0), vec2(DEL_W, DEL_W)))
+    let dy = if condensed { (rect.height() - DEL_W) / 2.0 } else { 4.0 };
+    can.then(|| Rect::from_min_size(pos2(rect.max.x - DEL_W - 6.0, rect.max.y - DEL_W - dy), vec2(DEL_W, DEL_W)))
+}
+
+/// Where the close ✕ sits: a live chat run by this dashboard that has no delete ✕.
+fn close_rect(s: &SessionView, st: Status, failed: bool, rect: Rect, condensed: bool) -> Option<Rect> {
+    if !(s.is_our_chat && s.live) || del_rect(s, st, failed, rect, condensed).is_some() { return None; }
+    let dy = if condensed { (rect.height() - DEL_W) / 2.0 } else { 4.0 };
+    Some(Rect::from_min_size(pos2(rect.max.x - DEL_W - 6.0, rect.max.y - DEL_W - dy), vec2(DEL_W, DEL_W)))
 }
 
 fn ask_of(c: &Ctx, s: &SessionView) -> Ask { c.asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s)) }
@@ -465,8 +522,19 @@ fn planned_parts(snap: &Snapshot, project: &str) -> Vec<(String, u32, String)> {
     v
 }
 
-fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>) {
-    for (label, x) in [("Projects", X_P), ("Areas", X_A), ("Chats", X_C)] { l.headers.push(Header { label: label.into(), pos: pos2(x, 12.0), count: None, status: None }); }
+/// Gap between the three columns: equal gaps that stretch with the free width and squeeze down to GAP_MIN (the tree then scrolls).
+pub fn col_gap(avail_w: f32) -> f32 { ((avail_w - 28.0 - 2.0 * X_P - W_P - W_A - W_C) / 2.0).clamp(GAP_MIN, GAP_MAX) }
+/// Narrowest the tree gets without scrolling: what the chat/inspector panel must leave it.
+pub fn tree_min_width(mode: Mode) -> f32 { match mode { Mode::Tree => 2.0 * X_P + W_P + W_A + W_C + 2.0 * GAP_MIN, Mode::Status => 2.0 * X_P + 3.0 * 220.0 + 2.0 * STATUS_GAP } }
+const GAP_MIN: f32 = 40.0;
+const GAP_MAX: f32 = 260.0;
+
+fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>, avail_w: f32) {
+    let gap = col_gap(avail_w);
+    let xa = X_P + W_P + gap;
+    let xc = xa + W_A + gap;
+    for (label, x) in [("Projects", X_P), ("Areas", xa), ("Chats", xc)] { l.headers.push(Header { label: label.into(), pos: pos2(x, 12.0), count: None, status: None }); }
+    let (chat_h, row_h) = if c.st.condensed { (CHAT_H_C, ROW_H_C) } else { (CHAT_H, ROW_H) };
     let mut y = TOP;
     let mut quiet: Vec<(&str, &str)> = vec![];
     for (key, name) in order {
@@ -492,31 +560,44 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         for area in &areas {
             let mut st_area: Option<Status> = None;
             let mut rows: Vec<f32> = vec![]; // centre y of each row in this area
-            for it in items.iter().filter(|i| same(&i.area, area)) {
-                let rect = Rect::from_min_size(pos2(X_C, y), vec2(W_C, CHAT_H));
+            let n_items = items.iter().filter(|i| same(&i.area, area)).count();
+            let akey = format!("{key}|{area}");
+            let collapsed = n_items > 0 && c.st.collapsed.contains(&akey);
+            if n_items > 0 {
+                let bh = if collapsed { BAR_COLLAPSED_H } else { BAR_H };
+                let rect = Rect::from_min_size(pos2(xc, y), vec2(W_C, bh));
+                if collapsed {
+                    rows.push(rect.center().y);
+                    for it in items.iter().filter(|i| same(&i.area, area)) { st_area = Some(st_area.map_or(it.status, |s| worst(s, it.status))); }
+                }
+                l.bars.push(AreaBar { key: akey, rect, count: n_items, collapsed });
+                y += bh + 3.0;
+            }
+            for it in items.iter().filter(|i| !collapsed && same(&i.area, area)) {
+                let rect = Rect::from_min_size(pos2(xc, y), vec2(W_C, chat_h));
                 let cb = chat_box(c, it, key, name, rect);
                 st_area = Some(st_area.map_or(it.status, |s| worst(s, it.status)));
                 rows.push(rect.center().y);
                 l.chats.push(cb);
-                y += ROW_H;
+                y += row_h;
             }
-            if expanded {
+            if expanded && !collapsed {
                 for (pa, id, title) in parts.iter().filter(|p| same(&p.0, area)) {
-                    let rect = Rect::from_min_size(pos2(X_C, y), vec2(W_C, CHAT_H));
+                    let rect = Rect::from_min_size(pos2(xc, y), vec2(W_C, chat_h));
                     l.planned.push(PlannedBox { project: key.clone(), project_name: name.clone(), area: pa.clone(), part_id: *id, title: title.clone(), rect });
                     st_area = Some(st_area.map_or(Status::Planned, |s| worst(s, Status::Planned)));
                     rows.push(rect.center().y);
-                    y += ROW_H;
+                    y += row_h;
                 }
             }
             if rows.is_empty() { continue; }
             let cy = (rows[0] + rows[rows.len() - 1]) / 2.0;
-            let arect = Rect::from_center_size(pos2(X_A + W_A / 2.0, cy), vec2(W_A, AREA_H));
+            let arect = Rect::from_center_size(pos2(xa + W_A / 2.0, cy), vec2(W_A, AREA_H));
             let count = items.iter().filter(|i| same(&i.area, area)).count();
             let astatus = st_area.unwrap_or(Status::Done);
             let label = if area.is_empty() { "General".to_string() } else { area.clone() };
             let apath = area.clone();
-            for rcy in &rows { l.fibres.push(s_fibre(pos2(arect.max.x, cy), pos2(X_C, *rcy), FibreKind::Done)); }
+            for rcy in &rows { l.fibres.push(s_fibre(pos2(arect.max.x, cy), pos2(xc, *rcy), FibreKind::Done)); }
             l.areas.push(AreaBox { project: key.clone(), path: apath, label, rect: arect, count, status: astatus });
             first_cy.get_or_insert(rows[0]);
             last_cy = rows[rows.len() - 1];
@@ -526,7 +607,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         let show_new = !key.is_empty();
         let fold_cy;
         if show_fold || show_new {
-            let row = Rect::from_min_size(pos2(X_C, y + 2.0), vec2(W_C, FOLD_H));
+            let row = Rect::from_min_size(pos2(xc, y + 2.0), vec2(W_C, FOLD_H));
             fold_cy = row.center().y;
             if show_new { l.news.push(NewBox { project: key.clone(), rect: Rect::from_min_size(pos2(row.max.x - NEW_W, row.min.y), vec2(NEW_W, FOLD_H)) }); }
             if show_fold {
@@ -544,11 +625,11 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         y += GAP;
     }
     // area -> chat fibres coloured by their chat; project -> area fibres by the area's status
-    recolor_tree_fibres(l);
+    recolor_tree_fibres(l, xc);
     for a in &l.areas { if let Some(p) = l.projects.iter().find(|p| p.path == a.project) { l.fibres.push(s_fibre(pos2(p.rect.max.x, p.rect.center().y), pos2(a.rect.min.x, a.rect.center().y), fibre_kind(a.status))); } }
 
     // quiet projects as chips along the bottom
-    let width = X_C + W_C - X_P;
+    let width = xc + W_C - X_P;
     if !quiet.is_empty() {
         l.quiet_head = Some(pos2(X_P, y + 4.0));
         let (mut x, mut cy) = (X_P, y + 28.0);
@@ -560,14 +641,14 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         }
         y = cy + CHIP_H;
     }
-    l.size = vec2(X_C + W_C + X_P, y + 40.0);
+    l.size = vec2(xc + W_C + X_P, y + 40.0);
 }
 
 /// The area->row fibres were pushed with a placeholder kind: set each from the card at its right end.
-fn recolor_tree_fibres(l: &mut Layout) {
+fn recolor_tree_fibres(l: &mut Layout, xc: f32) {
     let rows: Vec<(f32, FibreKind)> = l.chats.iter().map(|c| (c.rect.center().y, fibre_kind(c.status))).chain(l.planned.iter().map(|p| (p.rect.center().y, FibreKind::Plan))).collect();
     for f in &mut l.fibres {
-        if f.to.x == X_C { if let Some((_, k)) = rows.iter().find(|(y, _)| (*y - f.to.y).abs() < 0.01) { f.kind = *k; } }
+        if f.to.x == xc { if let Some((_, k)) = rows.iter().find(|(y, _)| (*y - f.to.y).abs() < 0.01) { f.kind = *k; } }
     }
 }
 
@@ -575,6 +656,7 @@ fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap
     let cw = ((avail_w - 2.0 * X_P - 2.0 * STATUS_GAP) / 3.0).clamp(220.0, 320.0);
     let col_x = |i: usize| X_P + i as f32 * (cw + STATUS_GAP);
     let cols = [(Status::Need, "Needs you"), (Status::Work, "Working"), (Status::Done, "Done & planned")];
+    let (card_h, step) = if c.st.condensed { (STATUS_CARD_H_C, STATUS_STEP_C) } else { (STATUS_CARD_H, STATUS_STEP) };
     let mut ys = [46.0f32; 3];
     let mut counts = [0usize; 3];
     // per project, in order: its cards as (project index order, column, rect) for the threads
@@ -587,8 +669,8 @@ fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap
         for it in items {
             let ci = col_of(it.status);
             counts[ci] += 1;
-            let rect = Rect::from_min_size(pos2(col_x(ci), ys[ci]), vec2(cw, STATUS_CARD_H));
-            ys[ci] += STATUS_STEP;
+            let rect = Rect::from_min_size(pos2(col_x(ci), ys[ci]), vec2(cw, card_h));
+            ys[ci] += step;
             let cb = chat_box(c, it, key, name, rect);
             if it.status == Status::Need && it.s.level != Level::Failed { let a = ask_of(c, it.s); l.buttons.push(button_for(&it.s.session_id, rect, &a)); }
             seq.entry(key.clone()).or_default().push((ci, rect));
@@ -598,8 +680,8 @@ fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap
             counts[2] += 1;
             if done_n >= DONE_CAP { l.more_done += 1; continue; }
             done_n += 1;
-            let rect = Rect::from_min_size(pos2(col_x(2), ys[2]), vec2(cw, STATUS_CARD_H));
-            ys[2] += STATUS_STEP;
+            let rect = Rect::from_min_size(pos2(col_x(2), ys[2]), vec2(cw, card_h));
+            ys[2] += step;
             l.planned.push(PlannedBox { project: key.clone(), project_name: name.clone(), area: String::new(), part_id: id, title, rect });
             seq.entry(key.clone()).or_default().push((2, rect));
         }
@@ -620,6 +702,19 @@ fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn project_drop_positions() {
+        let mut l = Layout::default();
+        for (i, n) in ["a", "b", "c"].iter().enumerate() {
+            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), needs: 0, working: 0, finished: 0, planned: 0, selected: false });
+        }
+        assert_eq!(l.project_drop("a", 140.0).map(|x| x.0), Some(Some("c".into())));
+        assert_eq!(l.project_drop("a", 500.0).map(|x| x.0), Some(None));
+        assert_eq!(l.project_drop("c", -10.0).map(|x| x.0), Some(Some("a".into())));
+        assert_eq!(l.project_drop("b", 60.0), None, "stays put above itself");
+        assert_eq!(l.project_drop("b", 160.0), None, "stays put just below itself");
+        assert_eq!(l.project_drop("zz", 0.0), None);
+    }
     use super::*;
     use crate::home_demo;
 
@@ -661,7 +756,8 @@ mod tests {
         assert_eq!(l.click(nb.rect.center()), Some(HomeAction::NewChat { project: Some(beyond.path.clone()) }));
         assert!(nb.rect.min.x >= fold.rect.max.x);
         // columns stay in their x ranges and rows do not overlap
-        assert!(l.chats.iter().all(|c| c.rect.min.x == X_C && c.rect.width() == W_C));
+        assert!(col_gap(1600.0) > col_gap(1000.0) && col_gap(300.0) == GAP_MIN, "gaps stretch with width and squeeze to the minimum");
+        assert!(l.chats.iter().all(|c| c.rect.min.x == X_P + W_P + 2.0 * col_gap(1600.0) + W_A && c.rect.width() == W_C));
         let mut rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).collect();
         rects.extend(l.folds.iter().map(|f| f.rect));
         rects.extend(l.news.iter().map(|n| n.rect));
@@ -669,7 +765,7 @@ mod tests {
         rects.extend(l.areas.iter().map(|a| a.rect));
         rects.extend(l.quiet.iter().map(|q| q.rect));
         no_overlap(&rects);
-        rects.extend(l.chats.iter().filter_map(|c| c.del));
+        rects.extend(l.chats.iter().filter_map(|c| c.del.or(c.close)));
         // everything inside the content size
         assert!(rects.iter().all(|r| r.max.y <= l.size.y && r.max.x <= l.size.x));
         // an area is centred on its rows
@@ -717,10 +813,10 @@ mod tests {
             assert!(l.fibres.iter().any(|f| f.from == pos2(p.rect.max.x, p.rect.center().y) && f.to == pos2(a.rect.min.x, a.rect.center().y)), "project->area {}", a.label);
         }
         for c in &l.chats {
-            let f = l.fibres.iter().find(|f| f.to == pos2(X_C, c.rect.center().y)).expect("area->chat fibre");
+            let f = l.fibres.iter().find(|f| f.to == pos2(X_P + W_P + 2.0 * col_gap(1600.0) + W_A, c.rect.center().y)).expect("area->chat fibre");
             let want = match c.status { Status::Need => FibreKind::Need, Status::Work => FibreKind::Work, _ => FibreKind::Done };
             assert_eq!(f.kind, want);
-            assert!(f.from.x == X_A + W_A);
+            assert!(f.from.x == X_P + W_P + col_gap(1600.0) + W_A);
         }
         let f = &l.fibres[0];
         assert_eq!(f.at(0.0), f.from);
@@ -834,7 +930,7 @@ mod tests {
         assert!(ca.linked && cb.linked);
         assert!(l.links.iter().any(|r| r.a == lk.a && r.b == lk.b));
         let r = &l.links[0].route;
-        assert!(r.c1.x > r.from.x.max(r.to.x), "link bulges right of both cards");
+        assert!(r.c1.x < r.from.x.min(r.to.x), "link bulges left of both cards");
     }
 
     #[test]
@@ -939,6 +1035,22 @@ mod tests {
         let done = s.sessions.iter().filter(|x| status_of(x) == Status::Done).count();
         assert_eq!(l.chats.iter().filter(|c| c.status == Status::Done).count(), done);
         assert!(l.planned.len() <= DONE_CAP);
+    }
+
+    #[test]
+    fn close_cross_on_live_dashboard_chats_only() {
+        let (mut s, a) = demo();
+        let mut w = s.sessions.iter().find(|x| status_of(x) == Status::Work).unwrap().clone();
+        w.session_id = "ours-live".into(); w.is_our_chat = true; w.live = true; s.sessions.push(w);
+        let mut t = s.sessions.iter().find(|x| status_of(x) == Status::Work).unwrap().clone();
+        t.session_id = "terminal-live".into(); t.is_our_chat = false; t.live = true; s.sessions.push(t);
+        let l = build(&s, &a, &HomeState::default(), 1600.0, home_demo::NOW);
+        let c = l.chat("ours-live").unwrap();
+        let d = c.close.expect("close ✕ on a live dashboard chat");
+        assert!(c.del.is_none() && c.rect.contains(d.min) && c.rect.contains(d.max));
+        assert_eq!(l.click(d.center()), Some(HomeAction::CloseChat("ours-live".into())));
+        assert!(l.chat("terminal-live").unwrap().close.is_none());
+        assert!(l.chats.iter().all(|c| c.close.is_none() || c.del.is_none()));
     }
 
     #[test]

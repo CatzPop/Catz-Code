@@ -39,6 +39,7 @@ pub const MODELS: [(&str, &str); 5] = [("", "Default model"), ("opus", "Opus"), 
 /// Commands typed at the start of a chat message; handled by the dashboard, not sent to Claude.
 const CHAT_COMMANDS: [(&str, &str); 2] = [("/now", "stop the current turn and send this message right away"), ("/stop", "stop the current turn and drop queued messages")];
 
+pub const EFFORTS: [(&str, &str); 6] = [("", "Default effort"), ("low", "Low effort"), ("medium", "Medium effort"), ("high", "High effort"), ("xhigh", "Extra-high effort"), ("max", "Max effort")];
 pub const MODES: [(&str, &str); 4] = [("auto", "Auto permissions"), ("manual", "Ask before every action"), ("acceptEdits", "Allow edits, ask for commands"), ("plan", "Plan only")];
 const VERBS: [&str; 8] = ["Thinking", "Working", "Tinkering", "Cooking", "Pondering", "Crafting", "Untangling", "Brewing"];
 const SUGGEST: [&str; 4] = ["Give me a tour of this project", "Find bugs and fix them", "What should I work on next?", "Make the UI more polished"];
@@ -131,6 +132,7 @@ pub struct Ui {
     pub attention: (usize, usize), // (needs you, working) for the tray tooltip
     answered: HashSet<String>, // request_ids already answered: hide their cards until the feed catches up
     req_owner: HashMap<String, String>, // request_id -> session id, so answers/qsel/answered can be cleaned per session
+    new_effort: String, // new-chat screen: --effort for the chat about to start ("" = default); resets after each send
     starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
     sel_feed_version: u64, // feed version when the session was selected; older feeds are stale
     sel_at: Instant,
@@ -225,7 +227,7 @@ impl Ui {
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
-            starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
+            new_effort: String::new(), starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
             list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new(), game_world: None, home: Default::default() }
     }
 
@@ -285,12 +287,43 @@ impl Ui {
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
         if self.prefs.home && !self.prefs.game {
-            match crate::home::draw(ui, &snap, &mut self.home, &self.b, self.demo.as_deref()) {
-                Some(crate::home::Exit::Classic) => { self.prefs.home = false; self.prefs.save(); }
-                Some(crate::home::Exit::NewChat(p)) => { self.prefs.home = false; self.prefs.save(); let p = p.unwrap_or_else(|| self.default_project(&snap)); self.select(Sel::New(p)); }
+            self.shortcuts(ui, &snap);
+            self.focus_search = false;
+            self.attention = attention(&snap);
+            // A chat, new chat, Dev board or Usage opens in the home view's right panel (the inspector gives way); Esc / ✕ closes it.
+            let chat_w = matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Usage).then(|| {
+                let full = ui.ctx().content_rect();
+                let wide = matches!(self.sel, Sel::Board(_) | Sel::Usage);
+                (full.width() * if wide { 0.55 } else { 0.5 }).clamp(420.0, if wide { 900.0 } else { 820.0 }).min((full.width() - 320.0).max(300.0))
+            });
+            let mut home = std::mem::take(&mut self.home);
+            let (b, demo) = (self.b.clone(), self.demo.clone());
+            // Same chats as the classic list: its hide-finished / filter / search / project choices apply here too.
+            let filtered = !self.search.trim().is_empty() || self.prefs.hide_done || !matches!(self.filter, Filter::All) || self.prefs.project.is_some();
+            let home_snap = if filtered {
+                let keep: HashSet<String> = self.visible(&snap).into_iter()
+                    .filter(|s| self.prefs.project.as_ref().is_none_or(|pf| project_index(&snap.projects, &s.cwd).is_some_and(|i| &snap.projects[i].path == pf)))
+                    .map(|s| s.session_id.clone()).collect();
+                let mut s = (*snap).clone(); s.sessions.retain(|x| keep.contains(&x.session_id)); Arc::new(s)
+            } else { snap.clone() };
+            let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), chat_w, &mut |ui, slot| match slot {
+                crate::home::Slot::Bar => self.home_bar(ui, &snap),
+                crate::home::Slot::Panel => self.game_panel(ui, &snap),
+            });
+            self.home = home;
+            match exit {
+                Some(crate::home::Exit::NewChat(p)) => { let p = p.unwrap_or_else(|| self.default_project(&snap)); self.select(Sel::New(p)); }
+                Some(crate::home::Exit::OpenChat(id)) => self.select(Sel::Session(id)),
+                Some(crate::home::Exit::RenameProject(p, n)) => self.rename_project = Some((p, n)),
                 None => {}
             }
             self.toasts(ui);
+            self.add_project_window(ui);
+            self.rename_project_window(ui);
+            self.logs_window(ui);
+            let ctx = ui.ctx();
+            self.text_focus_prev = ctx.text_edit_focused();
+            self.popup_prev = ctx.any_popup_open() || egui::Popup::is_any_open(ctx);
             return;
         }
         self.attention = attention(&snap);
@@ -386,6 +419,7 @@ impl Ui {
             Sel::Session(_) => "Chat".to_string(),
             Sel::New(_) => "New chat".to_string(),
             Sel::Board(p) => snap.projects.iter().find(|x| &x.path == p).map_or("Dev board".to_string(), |x| format!("Dev board · {}", x.name)),
+            Sel::Usage => "Usage".to_string(),
             _ => String::new(),
         };
         egui::Panel::top("game_bar").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(Margin { left: 16, right: 10, top: 6, bottom: 6 })).show(ui, |ui| {
@@ -400,8 +434,57 @@ impl Ui {
             Sel::Session(id) => self.detail(ui, snap, &id),
             Sel::New(p) => self.new_chat(ui, snap, &p),
             Sel::Board(p) => self.board_view(ui, snap, &p),
+            Sel::Usage => self.usage_view(ui, snap),
             _ => {}
         }
+    }
+
+    /// The home view's bar, right side (drawn right to left, so the first item ends up rightmost): a "•••" menu with the
+    /// rarely used items, then Restart to update, Pause all, Usage, Dev board, and the plan meters in the space left over.
+    fn home_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: sound, phone, game mode, add a project, classic view, restart");
+        egui::Popup::menu(&r).show(|ui| {
+            ui.set_min_width(230.0);
+            if ui.button("+ Add a project…").clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
+            if ui.button(if self.prefs.sound { "Sound: on (turn off)" } else { "Sound: off (turn on)" }).on_hover_text("Sound when a session finishes or needs you").clicked() { self.prefs.sound = !self.prefs.sound; self.prefs.save(); ui.close(); }
+            ui.separator();
+            use crate::phone;
+            if phone::running() {
+                let url = phone::lan_ip().map(|ip| format!("{ip}:{}", phone::PORT)).unwrap_or_else(|| format!("port {}", phone::PORT));
+                ui.label(RichText::new(format!("● Phone server on · {url}")).size(12.5).color(OK));
+                if ui.button("Phone: show QR code").clicked() { phone::open_pair_page(phone::PORT); ui.close(); }
+                if ui.button("Phone: turn off").clicked() { let _ = phone::set_enabled(&self.b, false); ui.close(); }
+            } else {
+                if let Some(e) = phone::last_error() { ui.label(RichText::new(e).size(12.5).color(BAD)); }
+                if ui.button("Phone: turn on").on_hover_text("Lets your phone on the same Wi-Fi see and answer chats").clicked() { if let Err(e) = phone::set_enabled(&self.b, true) { self.b.toast(e, true); } ui.close(); }
+            }
+            ui.separator();
+            if ui.button("Game mode").on_hover_text("Show everything as a space scene: projects are stars, chats are planets").clicked() { self.prefs.game = true; self.prefs.save(); ui.close(); }
+            if ui.button("Classic view").on_hover_text("Back to the list + chat window").clicked() { self.prefs.home = false; self.prefs.save(); ui.close(); }
+            if ui.button("Restart Catz Code").on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
+        });
+        if crate::UPDATE_READY.load(std::sync::atomic::Ordering::Relaxed) && button(ui, "Restart to update", Btn::Primary, true).on_hover_text("A newer build is ready. Running chats keep going and reconnect.").clicked() {
+            crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let working = self.b.busy_chat_count();
+        if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, true).on_hover_text("Stop every chat that is working right now").clicked() { self.b.chat_interrupt_all(); }
+        let on = self.sel == Sel::Usage;
+        if button(ui, "Usage", if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { self.select(if on { Sel::None } else { Sel::Usage }); }
+        let on = matches!(self.sel, Sel::Board(_));
+        let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b.steps.len() - b.done()).sum();
+        let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
+        if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
+            if on { self.select(Sel::None); } else { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); }
+        }
+        ui.add_space(6.0);
+        // Meters fill what's left, left to right; too narrow scrolls them sideways (scrollbar hidden), like the classic header.
+        let w = ui.available_width();
+        if w < 140.0 { return; } // no room (a side panel is open on a small window): Usage has the numbers
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            egui::ScrollArea::horizontal().id_salt("home_meters").max_width(w).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 10.0; self.meters(ui, snap); });
+            });
+        });
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -1030,6 +1113,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         let mut project = project.to_string();
         let mut model = self.prefs.model.clone();
         let mut mode = self.prefs.mode.clone();
+        let mut effort = self.new_effort.clone();
         let pname = snap.projects.iter().find(|p| p.path == project).map(|p| p.name.clone()).unwrap_or_else(|| if project.is_empty() { "a project".into() } else { basename(&project) });
         let mut sent = false;
         let mut dir_act = DirAct::None;
@@ -1049,7 +1133,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         ui.add_space(8.0);
                     }
                     let projects = &snap.projects;
-                    let (pr, mo, md, da) = (&mut project, &mut model, &mut mode, &mut dir_act);
+                    let (pr, mo, md, da, ef) = (&mut project, &mut model, &mut mode, &mut dir_act, &mut effort);
                     let nd = self.new_dirs.clone();
                     sent = !self.starting && self.composer(ui, &key, false, false, |ui| {
                         *da = folders_combo(ui, "nc_proj", pr, &nd, projects, true);
@@ -1062,10 +1146,15 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         egui::ComboBox::from_id_salt("nc_mode").selected_text(dl).show_ui(ui, |ui| {
                             for (v, l) in MODES { if ui.selectable_label(md.as_str() == v, l).clicked() { *md = v.into(); } }
                         });
+                        let el = EFFORTS.iter().find(|e| e.0 == ef.as_str() && !e.0.is_empty()).map_or("Effort", |e| e.1.trim_end_matches(" effort"));
+                        egui::ComboBox::from_id_salt("nc_effort").selected_text(el).show_ui(ui, |ui| {
+                            for (v, l) in EFFORTS { if ui.selectable_label(ef.as_str() == v, l).clicked() { *ef = v.into(); } }
+                        });
                     });
                 });
             });
         });
+        self.new_effort = effort;
         if model != self.prefs.model || mode != self.prefs.mode { self.prefs.model = model; self.prefs.mode = mode; self.prefs.save(); }
         match dir_act {
             DirAct::Add => self.pick_folders(ui.ctx(), None),
@@ -1080,7 +1169,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             self.drafts.remove(&key);
             let images = self.attach.remove(&key).unwrap_or_default();
             self.starting = true;
-            self.b.chat_send(None, &text, images, Some(&project), Some(self.prefs.mode.clone()), model, self.new_dirs.clone(), &key);
+            let effort = Some(std::mem::take(&mut self.new_effort)).filter(|e| !e.is_empty());
+            self.b.chat_send_e(None, &text, images, Some(&project), Some(self.prefs.mode.clone()), model, self.new_dirs.clone(), effort, &key);
         }
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin::symmetric(22, 0))).show(ui, |ui| {
             ui.add_space(((ui.available_height() - 250.0) / 2.0).max(24.0));
@@ -1155,7 +1245,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         Some(t) => format!("Counted since {}. Claude Code deletes transcripts after about 30 days; Catz Code keeps these totals.", crate::history::fmt_day(t, off)),
                         None => "No usage counted yet.".to_string(),
                     };
-                    ui.label(RichText::new(note).size(12.0).color(DIM));
+                    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(DIM)).wrap()); // wraps in the home view's narrower side panel
                 });
                 ui.add_space(14.0);
                 let gap = 10.0;
@@ -1864,6 +1954,11 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                             for (v, l) in MODELS { if ui.selectable_label(cur_alias == v, if v.is_empty() { dflt.as_str() } else { l }).clicked() && cur_alias != v { self.b.set_chat_model(id, v); } }
                         });
                         r.response.on_hover_text("Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.");
+                        let cur_eff = s.saved_effort.clone().unwrap_or_default();
+                        let el = EFFORTS.iter().find(|e| e.0 == cur_eff).map_or("Default effort", |e| e.1);
+                        egui::ComboBox::from_id_salt("chat_effort").selected_text(el).show_ui(ui, |ui| {
+                            for (v, l) in EFFORTS { if ui.selectable_label(cur_eff == v, l).clicked() && cur_eff != v { self.b.set_chat_effort(id, v); } }
+                        }).response.on_hover_text("How hard Claude thinks. An idle chat restarts to apply it (the conversation carries on); a busy one uses it from its next start.");
                         let mut main = s.cwd.clone();
                         match folders_combo(ui, "chat_dirs", &mut main, &s.add_dirs, &snap.projects, false) {
                             DirAct::Add => self.pick_folders(ui.ctx(), Some(id.to_string())),
@@ -2406,7 +2501,7 @@ fn demo_sessions(snap: &mut Snapshot) {
         last_activity: Some((*act).into()), last_ts: now - ago_s * 1000.0, started_at: now - (ago_s + 600.0) * 1000.0,
         tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), model: Some(models[i % models.len()].into()),
         agents_running: if i % 6 == 1 { 2 } else { 0 }, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true,
-        saved_model: None, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
+        saved_model: None, saved_effort: None, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
         branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),
         board_step: None,
     }).collect();
