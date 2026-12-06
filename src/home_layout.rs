@@ -164,7 +164,7 @@ pub struct PlannedBox { pub project: String, pub project_name: String, pub area:
 #[derive(Clone, Debug)]
 pub struct FoldBox { pub project: String, pub rect: Rect, pub finished: usize, pub planned: usize, pub expanded: bool, pub label: String }
 
-/// Thin line above an area's chat rows; click retracts / drops down that area's chats.
+/// Thin line above a project's chat rows; click retracts / drops down all that project's chats.
 #[derive(Clone, Debug)]
 pub struct AreaBar { pub key: String, pub rect: Rect, pub count: usize, pub collapsed: bool }
 pub const BAR_H: f32 = 10.0;
@@ -204,6 +204,8 @@ pub struct Layout {
     pub mode: Mode,
     pub size: Vec2,
     pub empty: bool,
+    /// Chats exist but the bar filters hide all of them.
+    pub no_match: bool,
     pub headers: Vec<Header>,
     pub projects: Vec<ProjectBox>,
     pub areas: Vec<AreaBox>,
@@ -245,7 +247,28 @@ pub struct HomeState {
     pub drag: Option<Drag>,
     /// Reply box text per chat, kept while the user looks at another chat.
     pub drafts: HashMap<String, String>,
+    /// Bar filters (applied in `build`): search text, All / Needs me / Working, hide closed chats, one project only.
+    pub search: String,
+    pub filter: ChatFilter,
+    pub hide_done: bool,
+    pub project: Option<String>,
+    /// Keyboard moved the selection: the tree scrolls this chat into view once, then clears it.
+    pub scroll_to: Option<String>,
 }
+impl HomeState {
+    /// Search / status filter / hide-closed narrow the chats (the project filter alone does not).
+    pub fn narrowed(&self) -> bool { !self.search.trim().is_empty() || self.filter != ChatFilter::All || self.hide_done }
+    /// Does this chat pass the bar filters? (The project filter is applied on projects.)
+    pub fn keeps(&self, s: &SessionView) -> bool {
+        let q = self.search.trim().to_lowercase();
+        if !q.is_empty() && !format!("{} {} {}", s.name, s.cwd, s.last_activity.as_deref().unwrap_or("")).to_lowercase().contains(&q) { return false; }
+        if self.hide_done && !s.live && !s.is_our_chat { return false; }
+        match self.filter { ChatFilter::All => true, ChatFilter::Need => status_of(s) == Status::Need, ChatFilter::Work => status_of(s) == Status::Work }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChatFilter { #[default] All, Need, Work }
 
 /// Everything the home view asks the app to do. State-only ones (`HomeState::apply`) never reach the backend.
 #[derive(Clone, Debug, PartialEq)]
@@ -260,7 +283,7 @@ pub enum HomeAction {
     SetTab(Tab),
     SetMode(Mode),
     SetCondensed(bool),
-    /// Retract / drop down one area's chats (key from `AreaBar`).
+    /// Retract / drop down one project's chats (key from `AreaBar`).
     ToggleArea(String),
     ToggleFold(String),
     NewChat { project: Option<String> },
@@ -416,6 +439,12 @@ impl Layout {
     }
 
     pub fn chat(&self, id: &str) -> Option<&ChatBox> { self.chats.iter().find(|c| c.id == id) }
+    /// Visible chats in the order J/K walk them: tree = top to bottom as drawn (folded areas have no rows); status = column by column.
+    pub fn chat_order(&self) -> Vec<String> {
+        let mut v: Vec<&ChatBox> = self.chats.iter().collect();
+        if self.mode == Mode::Status { v.sort_by(|a, b| a.rect.min.x.total_cmp(&b.rect.min.x).then(a.rect.min.y.total_cmp(&b.rect.min.y))); }
+        v.into_iter().map(|c| c.id.clone()).collect()
+    }
 }
 
 fn pair(a: &str, b: &str) -> (String, String) { if a <= b { (a.into(), b.into()) } else { (b.into(), a.into()) } }
@@ -437,16 +466,21 @@ pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail
     // project key -> (name, items); "" = chats outside every project
     let mut order: Vec<(String, String)> = snap.projects.iter().map(|p| (p.path.clone(), p.name.clone())).collect();
     let mut by_proj: HashMap<String, Vec<Item>> = HashMap::new();
-    for s in &snap.sessions {
+    for s in snap.sessions.iter().filter(|s| st.keeps(s)) {
         let key = crate::backend::project_key(&snap.projects, &s.cwd).unwrap_or_default();
         let (area, part) = split_topic(snap.chat_topics.get(&s.session_id).map(|s| s.as_str()).unwrap_or(""));
         by_proj.entry(key).or_default().push(Item { s, status: status_of(s), area, part });
     }
     if by_proj.contains_key("") { order.push((String::new(), "Other".into())); }
+    if let Some(pf) = &st.project { order.retain(|(k, _)| k == pf); }
+    let narrowed = st.narrowed();
+    if narrowed { order.retain(|(k, _)| by_proj.get(k).is_some_and(|v| !v.is_empty())); }
     for lk in &snap.links { l.link_pairs.insert(pair(&lk.a, &lk.b)); }
     let linked_ids: HashSet<&str> = snap.links.iter().flat_map(|k| [k.a.as_str(), k.b.as_str()]).collect();
     for items in by_proj.values_mut() { items.sort_by_key(rank_key); }
-    l.empty = order.iter().all(|(k, _)| by_proj.get(k).is_none_or(|v| v.is_empty())) && snap.plans.projects.is_empty();
+    let none = order.iter().all(|(k, _)| by_proj.get(k).is_none_or(|v| v.is_empty()));
+    l.no_match = none && (narrowed || st.project.is_some()) && !snap.sessions.is_empty();
+    l.empty = none && !l.no_match && snap.plans.projects.is_empty();
 
     let ctx = Ctx { snap, asks, st, now_ms, linked: &linked_ids };
     match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj, avail_w), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
@@ -557,22 +591,21 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         let (mut needs, mut working) = (0usize, 0usize);
         for it in items { match it.status { Status::Need => needs += 1, Status::Work => working += 1, _ => finished += 1 } }
         let n_planned = parts.len();
+        // one retract / drop-down bar per project, above all its chats
+        let collapsed = !items.is_empty() && c.st.collapsed.contains(&format!("{key}|*"));
+        if !items.is_empty() {
+            let bh = if collapsed { BAR_COLLAPSED_H } else { BAR_H };
+            let rect = Rect::from_min_size(pos2(xc, y), vec2(W_C, bh));
+            if collapsed {
+                first_cy = Some(rect.center().y);
+                last_cy = rect.center().y;
+            }
+            l.bars.push(AreaBar { key: format!("{key}|*"), rect, count: items.len(), collapsed });
+            y += bh + 3.0;
+        }
         for area in &areas {
             let mut st_area: Option<Status> = None;
             let mut rows: Vec<f32> = vec![]; // centre y of each row in this area
-            let n_items = items.iter().filter(|i| same(&i.area, area)).count();
-            let akey = format!("{key}|{area}");
-            let collapsed = n_items > 0 && c.st.collapsed.contains(&akey);
-            if n_items > 0 {
-                let bh = if collapsed { BAR_COLLAPSED_H } else { BAR_H };
-                let rect = Rect::from_min_size(pos2(xc, y), vec2(W_C, bh));
-                if collapsed {
-                    rows.push(rect.center().y);
-                    for it in items.iter().filter(|i| same(&i.area, area)) { st_area = Some(st_area.map_or(it.status, |s| worst(s, it.status))); }
-                }
-                l.bars.push(AreaBar { key: akey, rect, count: n_items, collapsed });
-                y += bh + 3.0;
-            }
             for it in items.iter().filter(|i| !collapsed && same(&i.area, area)) {
                 let rect = Rect::from_min_size(pos2(xc, y), vec2(W_C, chat_h));
                 let cb = chat_box(c, it, key, name, rect);
@@ -775,6 +808,41 @@ mod tests {
             let mid = (rows[0].rect.center().y + rows[rows.len() - 1].rect.center().y) / 2.0;
             assert!((a.rect.center().y - mid).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn filters_narrow_the_tree() {
+        let (s, all) = tree_layout(&HomeState::default());
+        let b = |st: &HomeState| build(&s, &HashMap::new(), st, 1400.0, 0.0);
+        // Needs me: only needing chats, only projects that have one
+        let l = b(&HomeState { filter: ChatFilter::Need, ..Default::default() });
+        assert!(!l.chats.is_empty() && l.chats.iter().all(|c| c.status == Status::Need));
+        assert!(l.projects.iter().filter(|p| !p.path.is_empty()).all(|p| l.chats.iter().any(|c| c.project == p.path)));
+        // Working
+        let l = b(&HomeState { filter: ChatFilter::Work, ..Default::default() });
+        assert!(l.chats.iter().all(|c| c.status == Status::Work));
+        // hide closed
+        let mut s2 = s.clone(); for x in &mut s2.sessions { x.is_our_chat = false; } // dashboard chats stay (as in the classic list)
+        let l = build(&s2, &HashMap::new(), &HomeState { hide_done: true, ..Default::default() }, 1400.0, 0.0);
+        assert!(!l.chats.is_empty() && l.chats.len() < all.chats.len() && l.chats.iter().all(|c| s2.sessions.iter().any(|x| x.session_id == c.id && x.live)));
+        // project filter: one project, its chats all there
+        let beyond = s.projects.iter().find(|p| p.name == "Beyond").unwrap().path.clone();
+        let l = b(&HomeState { project: Some(beyond.clone()), ..Default::default() });
+        assert!(l.projects.iter().all(|p| p.path == beyond) && !l.chats.is_empty() && l.chats.iter().all(|c| c.project == beyond));
+        // search: matches a name, case-insensitive; nonsense -> no_match
+        let name = all.chats[0].title.clone();
+        let l = b(&HomeState { search: name.to_uppercase(), ..Default::default() });
+        assert!(l.chats.iter().any(|c| c.title == name) && l.chats.len() < all.chats.len());
+        let l = b(&HomeState { search: "zzqxj-no-such-chat".into(), ..Default::default() });
+        assert!(l.chats.is_empty() && l.no_match && !l.empty);
+    }
+
+    #[test]
+    fn chat_order_follows_the_tree() {
+        let (_, l) = tree_layout(&HomeState::default());
+        let ys: Vec<f32> = l.chat_order().iter().map(|id| l.chat(id).unwrap().rect.min.y).collect();
+        assert_eq!(ys.len(), l.chats.len());
+        assert!(ys.windows(2).all(|w| w[0] <= w[1]), "top to bottom");
     }
 
     #[test]

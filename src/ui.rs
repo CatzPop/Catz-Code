@@ -288,7 +288,6 @@ impl Ui {
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
         if self.prefs.home && !self.prefs.game {
             self.shortcuts(ui, &snap);
-            self.focus_search = false;
             self.attention = attention(&snap);
             // A chat, new chat, Dev board or Usage opens in the home view's right panel (the inspector gives way); Esc / ✕ closes it.
             let chat_w = matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Usage).then(|| {
@@ -298,19 +297,17 @@ impl Ui {
             });
             let mut home = std::mem::take(&mut self.home);
             let (b, demo) = (self.b.clone(), self.demo.clone());
-            // Same chats as the classic list: its hide-finished / filter / search / project choices apply here too.
-            let filtered = !self.search.trim().is_empty() || self.prefs.hide_done || !matches!(self.filter, Filter::All) || self.prefs.project.is_some();
-            let home_snap = if filtered {
-                let keep: HashSet<String> = self.visible(&snap).into_iter()
-                    .filter(|s| self.prefs.project.as_ref().is_none_or(|pf| project_index(&snap.projects, &s.cwd).is_some_and(|i| &snap.projects[i].path == pf)))
-                    .map(|s| s.session_id.clone()).collect();
-                let mut s = (*snap).clone(); s.sessions.retain(|x| keep.contains(&x.session_id)); Arc::new(s)
-            } else { snap.clone() };
+            // Same filter choices as the classic list (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
+            { let st = home.state(); st.search = self.search.clone(); st.hide_done = self.prefs.hide_done; st.project = self.prefs.project.clone();
+              st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
+            let home_snap = snap.clone();
             let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), chat_w, &mut |ui, slot| match slot {
                 crate::home::Slot::Bar => self.home_bar(ui, &snap),
+                crate::home::Slot::Filters => self.home_filters(ui, &snap),
                 crate::home::Slot::Panel => self.game_panel(ui, &snap),
             });
             self.home = home;
+            self.focus_search = false;
             match exit {
                 Some(crate::home::Exit::NewChat(p)) => { let p = p.unwrap_or_else(|| self.default_project(&snap)); self.select(Sel::New(p)); }
                 Some(crate::home::Exit::OpenChat(id)) => self.select(Sel::Session(id)),
@@ -439,6 +436,34 @@ impl Ui {
         }
     }
 
+    /// The home view's second row: search box, All / Needs me / Working, hide finished, project picker.
+    fn home_filters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let sid = egui::Id::new("home_search_box");
+        let focused = ui.memory(|m| m.has_focus(sid));
+        input_frame(focused, 9, Margin::symmetric(9, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⌕").size(15.0).color(DIM));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(sid).frame(egui::Frame::NONE).font(egui::FontId::proportional(13.5)).hint_text("Search chats…  ( / )").desired_width(190.0));
+                if self.focus_search { r.request_focus(); }
+                if !self.search.is_empty() && ui.add(egui::Button::new(RichText::new("✕").size(12.0).color(DIM)).frame(false)).on_hover_text("Clear search").clicked() { self.search.clear(); }
+            });
+        });
+        let you = snap.sessions.iter().filter(|s| s.level == Level::You && s.live).count();
+        let busy = snap.sessions.iter().filter(|s| s.live && s.level == Level::Busy).count();
+        if seg_item(ui, "All", self.filter == Filter::All, None).clicked() { self.filter = Filter::All; }
+        if seg_item(ui, "Needs me", self.filter == Filter::You, Some((you, YOU, true))).clicked() { self.filter = Filter::You; }
+        if seg_item(ui, "Working", self.filter == Filter::Busy, Some((busy, BUSY, false))).clicked() { self.filter = Filter::Busy; }
+        ui.add_space(4.0);
+        if seg_item(ui, if self.prefs.hide_done { "◉ Hide closed" } else { "○ Hide closed" }, self.prefs.hide_done, None).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
+        ui.add_space(4.0);
+        let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
+        egui::ComboBox::from_id_salt("home_project_filter").selected_text(cur.unwrap_or_else(|| "All projects".into())).show_ui(ui, |ui| {
+            if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); }
+            for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); } }
+        });
+    }
+
     /// The home view's bar, right side (drawn right to left, so the first item ends up rightmost): a "•••" menu with the
     /// rarely used items, then Restart to update, Pause all, Usage, Dev board, and the plan meters in the space left over.
     fn home_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -511,7 +536,18 @@ impl Ui {
             (slash, i.consume_key(egui::Modifiers::NONE, Key::J), i.consume_key(egui::Modifiers::NONE, Key::K))
         });
         if slash { self.focus_search = true; }
-        if j != k {
+        if j != k && self.prefs.home && !self.prefs.game {
+            // Home view: walk the chats in the order the tree draws them (what is visible after search, filters and folds).
+            let order = self.home.order.clone();
+            let panel = matches!(self.sel, Sel::Session(_));
+            let now = match &self.sel { Sel::Session(id) => Some(id.clone()), _ => self.home.selected().map(str::to_string) };
+            let cur = now.and_then(|id| order.iter().position(|x| *x == id));
+            let next = match cur { Some(i) if j => (i + 1).min(order.len().saturating_sub(1)), Some(i) => i.saturating_sub(1), None if j => 0, None => order.len().saturating_sub(1) };
+            if let Some(id) = order.get(next).cloned() {
+                let st = self.home.state(); st.sel_chat = Some(id.clone()); st.scroll_to = Some(id.clone());
+                if panel { self.select(Sel::Session(id)); self.focus_composer = false; }
+            }
+        } else if j != k {
             let order: Vec<String> = self.groups(snap).into_iter().filter(|g| !self.prefs.collapsed.contains(&g.1)).flat_map(|g| g.2).map(|s| s.session_id.clone()).collect();
             let cur = match &self.sel { Sel::Session(id) => order.iter().position(|x| x == id), _ => None };
             let next = match cur { Some(i) if j => (i + 1).min(order.len().saturating_sub(1)), Some(i) => i.saturating_sub(1), None if j => 0, None => order.len().saturating_sub(1) };

@@ -169,6 +169,8 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     let status_mode = layout.mode == Mode::Status;
     let mut animate = false;
 
+    if let Some(id) = st.scroll_to.take() { if let Some(c) = layout.chat(&id) { ui.scroll_to_rect(rr(c.rect).expand2(vec2(0.0, 24.0)), None); } }
+
     // headers
     for h in &layout.headers {
         let pos = at(h.pos);
@@ -180,6 +182,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if let Some(n) = h.count { p.text(pos2(x + w + 8.0, pos.y), Align2::LEFT_TOP, n.to_string(), FontId::proportional(10.5), alpha(DIM, 0.6)); }
     }
     if layout.links_hidden > 0 { p.text(at(pos2(layout.size.x - X_P, 12.0)), Align2::RIGHT_TOP, format!("{} link{} hidden (folded)", layout.links_hidden, if layout.links_hidden == 1 { "" } else { "s" }), FontId::proportional(10.5), alpha(DIM, 0.6)); }
+    if layout.no_match { p.text(at(pos2(X_P, TOP + 8.0)), Align2::LEFT_TOP, "No chats match the search or filters.", FontId::proportional(13.0), alpha(DIM, 0.8)); }
     if layout.empty { p.text(at(pos2(X_P, TOP + 8.0)), Align2::LEFT_TOP, "No chats yet. Start one from the + button.", FontId::proportional(13.0), alpha(DIM, 0.8)); }
 
     // fibres
@@ -247,11 +250,11 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         link_pips.push((Rect::from_center_size(route.at(0.5), vec2(26.0, 18.0)), lk));
     }
 
-    // retract / drop-down line above each area's chats
+    // retract / drop-down line above each project's chats
     for bar in &layout.bars {
         let r = rr(bar.rect);
         if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("bar", &bar.key)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if bar.collapsed { "Drop down this area's chats" } else { "Retract this area's chats" });
+        let rsp = ui.interact(r, idb.with(("bar", &bar.key)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if bar.collapsed { "Drop down this project's chats" } else { "Retract this project's chats" });
         let hot = rsp.hovered();
         if bar.collapsed {
             p.rect_filled(r, 9.0, if hot { white(0.07) } else { white(0.035) });

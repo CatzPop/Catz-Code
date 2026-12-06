@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String) }
 
 /// What the app draws inside the home view: its part of the top bar, or the right panel (chat, new chat, Dev board, Usage).
-pub enum Slot { Bar, Panel }
+pub enum Slot { Bar, Filters, Panel }
 
 #[derive(Default)]
 pub struct HomeView {
@@ -22,6 +22,12 @@ pub struct HomeView {
     demo: Option<(String, Arc<Snapshot>, HashMap<String, Ask>)>,
     /// Chat panel width the user dragged out (None = automatic: the tree gets what it needs, the chat the rest).
     user_w: Option<f32>,
+    /// Chat ids in the tree's drawing order (last frame): what J/K walk.
+    pub order: Vec<String>,
+}
+impl HomeView {
+    pub fn state(&mut self) -> &mut HomeState { &mut self.st }
+    pub fn selected(&self) -> Option<&str> { self.st.sel_chat.as_deref() }
 }
 
 /// Needs-you details: the chat's real pending request when it has one, else what the activity line says.
@@ -121,6 +127,11 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         });
     });
 
+    // Second bar row: search, All / Needs me / Working, hide closed, project.
+    egui::Panel::top("home_filters").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(14, 16, 22, 150)).inner_margin(Margin::symmetric(18, 5))).show(ui, |ui| {
+        ui.horizontal(|ui| app(ui, Slot::Filters));
+    });
+
     // Right panel width (chat and inspector share it): dragged by the user, else automatic: the tree keeps what it needs, the panel gets the rest.
     let max_w = (full.width() - 320.0).max(300.0);
     let w = v.user_w.unwrap_or_else(|| (full.width() - hl::tree_min_width(v.st.mode) - 30.0).max(0.0)).clamp(if chat_w.is_some() { 420.0_f32 } else { 340.0_f32 }.min(max_w), max_w);
@@ -153,6 +164,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         if h.dragged() { if let Some(p) = h.interact_pointer_pos() { v.user_w = Some((full.right() - p.x).clamp(340.0_f32.min(max_w), max_w)); } }
         if h.double_clicked() { v.user_w = None; }
     }
+    v.order = l.chat_order();
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin::symmetric(14, 10))).show(ui, |ui| {
         egui::ScrollArea::both().id_salt("home-tree").auto_shrink([false, false]).show(ui, |ui| { acts.extend(crate::home_tree::show(ui, &l, &mut v.st)); });
     });
