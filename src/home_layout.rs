@@ -1,0 +1,928 @@
+// Home view, pure part: from a Snapshot build the boxes, fibres and links the painter draws, and answer
+// "what is under this point" / "what does this click do". No painting, no IO, no locks (spec: mockups/redesign-7.html).
+//
+// Coordinates are content-space: (0,0) is the top-left of the map; the painter adds its scroll offset.
+// Tree mode = columns Projects > Areas > Chats > Happening now. Status mode = Needs you / Working / Done & planned.
+// An "area" is the first segment of a chat's topic path ("" = General); the rest of the path is the chat's "part".
+// A "planned" item is a `plan.rs` part in state Todo; it is drawn as a row in the area but folded away by default.
+#![allow(dead_code)]
+use crate::backend::{Level, SessionView, Snapshot};
+use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+// ---------- geometry (the mockup's numbers)
+pub const X_P: f32 = 22.0;
+pub const W_P: f32 = 200.0;
+pub const X_A: f32 = 252.0;
+pub const W_A: f32 = 140.0;
+pub const X_C: f32 = 430.0;
+pub const W_C: f32 = 262.0;
+pub const X_N: f32 = 732.0;
+pub const W_N: f32 = 250.0;
+pub const ROW_H: f32 = 45.0;
+pub const CHAT_H: f32 = 39.0;
+pub const PROJ_H: f32 = 58.0;
+pub const AREA_H: f32 = 30.0;
+pub const FOLD_H: f32 = 28.0;
+pub const GAP: f32 = 14.0;
+pub const TOP: f32 = 38.0;
+pub const BTN_W: f32 = 62.0;
+pub const BTN_H: f32 = 24.0;
+pub const DOT_R: f32 = 9.0;
+pub const CHIP_H: f32 = 24.0;
+pub const STATUS_CARD_H: f32 = 52.0;
+pub const STATUS_STEP: f32 = 62.0;
+pub const STATUS_GAP: f32 = 34.0;
+/// The Done column of status mode shows at most this many cards (newest first); `Layout::more_done` counts the rest.
+pub const DONE_CAP: usize = 40;
+
+// ---------- small enums
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Status { Need, Work, Done, Planned }
+impl Status {
+    pub fn active(self) -> bool { matches!(self, Status::Need | Status::Work) }
+    fn rank(self) -> u8 { match self { Status::Need => 0, Status::Work => 1, Status::Done => 2, Status::Planned => 3 } }
+}
+
+/// Colour class of a fibre. `Thread` = the faint line tying one project's cards together in status mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FibreKind { Need, Work, Done, Plan, Thread }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode { #[default] Tree, Status }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tab { #[default] Activity, Console, Plan }
+impl Tab { pub const ALL: [Tab; 3] = [Tab::Activity, Tab::Console, Tab::Plan]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Console => "Console", Tab::Plan => "Plan" } } }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskKind { Permission, Question }
+
+/// What a needs-you chat waits for. `request_id` is None when only the Snapshot text is known (step 53 fills it from the feed).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask { pub kind: AskKind, pub text: String, pub code: Option<String>, pub request_id: Option<String> }
+
+/// Fallback ask from a session's activity line ("Needs permission: Bash cargo test", "Asked you a question: ...").
+pub fn derive_ask(s: &SessionView) -> Ask {
+    let act = s.last_activity.clone().unwrap_or_default();
+    let low = act.to_lowercase();
+    if let Some(i) = low.find("permission") {
+        let rest = act.get(i + "permission".len()..).unwrap_or("").trim_start_matches([':', ' ']).to_string();
+        let (text, code) = if rest.is_empty() { ("Wants to run a tool".to_string(), None) } else { ("Wants to run a command".to_string(), Some(rest)) };
+        return Ask { kind: AskKind::Permission, text, code, request_id: None };
+    }
+    let text = act.split_once(':').map(|(_, r)| r.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or(if act.is_empty() { "Waiting for you".into() } else { act });
+    Ask { kind: AskKind::Question, text, code: None, request_id: None }
+}
+
+pub fn status_of(s: &SessionView) -> Status {
+    match (s.live, s.level) { (true, Level::You) | (true, Level::Failed) => Status::Need, (true, Level::Busy) => Status::Work, _ => Status::Done }
+}
+
+/// "now" while working, else "5m" / "3h" / "2d".
+pub fn age_label(now_ms: f64, ts_ms: f64, active: bool) -> String {
+    if active { return "now".into(); }
+    let m = ((now_ms - ts_ms) / 60_000.0).max(0.0);
+    if m < 1.0 { "now".into() } else if m < 60.0 { format!("{}m", m as u32) } else if m < 1440.0 { format!("{}h", (m / 60.0) as u32) } else { format!("{}d", (m / 1440.0) as u32) }
+}
+
+pub fn tokens_label(t: u64) -> String { if t >= 1_000_000 { format!("{:.1}M", t as f64 / 1e6) } else if t >= 1000 { format!("{}k", t / 1000) } else { t.to_string() } }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NowIcon { Shell, Edit, Read, Search, Ask, Other }
+fn icon_for(text: &str, need: bool) -> NowIcon {
+    if need { return NowIcon::Ask; }
+    let t = text.trim_start().to_lowercase();
+    let starts = |ks: &[&str]| ks.iter().any(|k| t.starts_with(k));
+    if starts(&["running", "bash", "$", "powershell", "monitor"]) { NowIcon::Shell }
+    else if starts(&["editing", "writing", "edit", "write"]) { NowIcon::Edit }
+    else if starts(&["reading", "read"]) { NowIcon::Read }
+    else if starts(&["grep", "search", "glob", "toolsearch"]) { NowIcon::Search }
+    else { NowIcon::Other }
+}
+
+// ---------- boxes
+#[derive(Clone, Debug)]
+pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, pub status: Option<Status> }
+
+#[derive(Clone, Debug)]
+pub struct ProjectBox { pub path: String, pub name: String, pub rect: Rect, pub needs: usize, pub working: usize, pub finished: usize, pub planned: usize, pub selected: bool }
+
+#[derive(Clone, Debug)]
+pub struct AreaBox { pub project: String, pub path: String, pub label: String, pub rect: Rect, pub count: usize, pub status: Status }
+
+#[derive(Clone, Debug)]
+pub struct ChatBox {
+    pub id: String,
+    pub project: String,
+    pub project_name: String,
+    pub area: String,
+    pub title: String,
+    /// Topic path below the area ("" when the chat sits directly in it).
+    pub part: String,
+    pub status: Status,
+    /// Needs you because a turn stopped early (limit hit), not because it asks something.
+    pub failed: bool,
+    pub rect: Rect,
+    /// Centre of the link dot on the card's left edge.
+    pub dot: Pos2,
+    pub age: String,
+    pub tokens: Option<u64>,
+    pub model: Option<String>,
+    pub selected: bool,
+    pub linked: bool,
+}
+
+/// The "Happening now" card next to an active chat.
+#[derive(Clone, Debug)]
+pub struct NowBox { pub chat: String, pub rect: Rect, pub status: Status, pub icon: NowIcon, pub text: String, pub ask: Option<Ask> }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind { Allow, Answer }
+/// Inline button on a needs-you card: Allow (permission) or Answer (question).
+#[derive(Clone, Debug)]
+pub struct ActionButton { pub chat: String, pub rect: Rect, pub kind: ButtonKind, pub request_id: Option<String> }
+
+#[derive(Clone, Debug)]
+pub struct PlannedBox { pub project: String, pub project_name: String, pub area: String, pub part_id: u32, pub title: String, pub rect: Rect }
+
+/// "4 finished · 2 planned · show" (collapsed) or "Hide finished and planned" (open).
+#[derive(Clone, Debug)]
+pub struct FoldBox { pub project: String, pub rect: Rect, pub finished: usize, pub planned: usize, pub expanded: bool, pub label: String }
+
+#[derive(Clone, Debug)]
+pub struct QuietChip { pub project: String, pub name: String, pub rect: Rect }
+
+/// A cubic bezier from `from` to `to` (control points already set), for glowing fibres and gold links.
+#[derive(Clone, Debug)]
+pub struct Fibre { pub from: Pos2, pub c1: Pos2, pub c2: Pos2, pub to: Pos2, pub kind: FibreKind }
+impl Fibre {
+    /// Point at t in 0..=1 (the painter moves the light along this).
+    pub fn at(&self, t: f32) -> Pos2 {
+        let u = 1.0 - t;
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        pos2(a * self.from.x + b * self.c1.x + c * self.c2.x + d * self.to.x, a * self.from.y + b * self.c1.y + c * self.c2.y + d * self.to.y)
+    }
+}
+fn s_fibre(a: Pos2, b: Pos2, kind: FibreKind) -> Fibre { let m = (a.x + b.x) / 2.0; Fibre { from: a, c1: pos2(m, a.y), c2: pos2(m, b.y), to: b, kind } }
+
+#[derive(Clone, Debug)]
+pub struct LinkRoute { pub a: String, pub b: String, pub route: Fibre, pub budget: u32, pub max_budget: u32 }
+
+/// Gold dashed route between two chat cards' left edges, bulging left of both.
+pub fn link_route(a_left: Pos2, b_left: Pos2) -> Fibre {
+    let bx = a_left.x.min(b_left.x) - 26.0 - ((a_left.y - b_left.y).abs() / 8.0).min(40.0);
+    Fibre { from: a_left, c1: pos2(bx, a_left.y), c2: pos2(bx, b_left.y), to: b_left, kind: FibreKind::Plan }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    pub mode: Mode,
+    pub size: Vec2,
+    pub empty: bool,
+    pub headers: Vec<Header>,
+    pub projects: Vec<ProjectBox>,
+    pub areas: Vec<AreaBox>,
+    pub chats: Vec<ChatBox>,
+    pub nows: Vec<NowBox>,
+    pub planned: Vec<PlannedBox>,
+    pub buttons: Vec<ActionButton>,
+    pub folds: Vec<FoldBox>,
+    pub quiet_head: Option<Pos2>,
+    pub quiet: Vec<QuietChip>,
+    pub fibres: Vec<Fibre>,
+    pub links: Vec<LinkRoute>,
+    /// Links whose chats aren't both on screen (folded away).
+    pub links_hidden: usize,
+    /// Status mode: Done cards beyond `DONE_CAP`.
+    pub more_done: usize,
+    link_pairs: HashSet<(String, String)>,
+}
+
+// ---------- state the UI keeps between frames
+#[derive(Clone, Debug)]
+pub struct Drag { pub from: String, pub start: Pos2, pub pos: Pos2 }
+
+#[derive(Clone, Debug, Default)]
+pub struct HomeState {
+    pub mode: Mode,
+    pub tab: Tab,
+    /// Projects whose finished/planned rows are shown.
+    pub expanded: BTreeSet<String>,
+    pub sel_chat: Option<String>,
+    pub sel_project: Option<String>,
+    pub sel_area: Option<String>,
+    pub drag: Option<Drag>,
+    /// Reply box text per chat, kept while the user looks at another chat.
+    pub drafts: HashMap<String, String>,
+}
+
+/// Everything the home view asks the app to do. State-only ones (`HomeState::apply`) never reach the backend.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HomeAction {
+    SelectChat(String),
+    SelectProject(String),
+    SelectArea { project: String, area: String },
+    /// A planned row was clicked: select its area and show the Plan tab.
+    OpenPlan { project: String, area: String },
+    SetTab(Tab),
+    SetMode(Mode),
+    ToggleFold(String),
+    NewChat { project: Option<String> },
+    Allow { chat: String, request_id: Option<String> },
+    Deny { chat: String, request_id: Option<String> },
+    /// Answer a question (from the inspector; the inline "Answer" button only selects the chat).
+    Answer { chat: String, request_id: Option<String>, text: String },
+    SendReply { chat: String, text: String },
+    AddLink { a: String, b: String },
+    RemoveLink { a: String, b: String },
+    TopicAdd { project: String, path: String },
+    TopicRename { project: String, path: String, name: String },
+    TopicMove { project: String, path: String, parent: String },
+    TopicDelete { project: String, path: String },
+    SetChatTopic { chat: String, project: String, path: String },
+    PlanAddPart { project: String, area: String, title: String },
+    PlanRemovePart { project: String, area: String, id: u32 },
+    PlanNextPart { project: String, area: String },
+}
+
+impl HomeState {
+    /// Apply an action that only changes the view. Returns true when it did (nothing more to do), false for backend actions.
+    pub fn apply(&mut self, a: &HomeAction) -> bool {
+        match a {
+            HomeAction::SelectChat(id) => { self.sel_chat = Some(id.clone()); self.sel_project = None; self.sel_area = None; true }
+            HomeAction::SelectProject(p) => { self.sel_project = Some(p.clone()); self.sel_area = None; true }
+            HomeAction::SelectArea { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); true }
+            HomeAction::OpenPlan { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); self.tab = Tab::Plan; true }
+            HomeAction::SetTab(t) => { self.tab = *t; true }
+            HomeAction::SetMode(m) => { self.mode = *m; true }
+            HomeAction::ToggleFold(p) => { if !self.expanded.remove(p) { self.expanded.insert(p.clone()); } true }
+            _ => false,
+        }
+    }
+
+    /// Keep a valid chat selected: when none, or it left the snapshot, pick the first needs-you, else working, else first chat.
+    pub fn fix_selection(&mut self, snap: &Snapshot) {
+        if self.sel_chat.as_ref().is_some_and(|id| snap.sessions.iter().any(|s| &s.session_id == id)) { return; }
+        let pick = snap.sessions.iter().find(|s| status_of(s) == Status::Need).or_else(|| snap.sessions.iter().find(|s| status_of(s) == Status::Work)).or_else(|| snap.sessions.first());
+        self.sel_chat = pick.map(|s| s.session_id.clone());
+    }
+
+    // ----- link drag: press on a chat's left dot, move, release on another chat (cancel = release elsewhere / Esc / lost focus)
+    pub fn drag_begin(&mut self, l: &Layout, p: Pos2) -> bool {
+        if let Hit::Dot(id) = l.hit(p) { let start = l.chats.iter().find(|c| c.id == id).map(|c| c.dot).unwrap_or(p); self.drag = Some(Drag { from: id, start, pos: p }); true } else { false }
+    }
+    pub fn drag_move(&mut self, p: Pos2) { if let Some(d) = &mut self.drag { d.pos = p; } }
+    pub fn drag_cancel(&mut self) { self.drag = None; }
+    /// Release: Some(AddLink) when over another, not yet linked chat. Always ends the drag.
+    pub fn drag_end(&mut self, l: &Layout, p: Pos2) -> Option<HomeAction> {
+        let d = self.drag.take()?;
+        let to = l.drop_target(p, &d.from)?;
+        Some(HomeAction::AddLink { a: d.from, b: to })
+    }
+    /// What to draw while dragging: (from, to, the chat that would be linked). `to` snaps to that chat's dot.
+    pub fn drag_preview(&self, l: &Layout) -> Option<(Pos2, Pos2, Option<String>)> {
+        let d = self.drag.as_ref()?;
+        match l.drop_target(d.pos, &d.from) {
+            Some(t) => { let dot = l.chats.iter().find(|c| c.id == t).map(|c| c.dot).unwrap_or(d.pos); Some((d.start, dot, Some(t))) }
+            None => Some((d.start, d.pos, None)),
+        }
+    }
+}
+
+// ---------- hit-testing
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    None,
+    Dot(String),
+    Button(String, ButtonKind, Option<String>),
+    Fold(String),
+    Chat(String),
+    Now(String),
+    Planned { project: String, area: String, part_id: u32 },
+    Area { project: String, area: String },
+    Project(String),
+    Quiet(String),
+}
+
+impl Layout {
+    pub fn hit(&self, p: Pos2) -> Hit {
+        let dot = |c: &ChatBox| (c.dot - p).length() <= DOT_R;
+        if let Some(c) = self.chats.iter().find(|c| dot(c)) { return Hit::Dot(c.id.clone()); }
+        if let Some(b) = self.buttons.iter().find(|b| b.rect.contains(p)) { return Hit::Button(b.chat.clone(), b.kind, b.request_id.clone()); }
+        if let Some(f) = self.folds.iter().find(|f| f.rect.contains(p)) { return Hit::Fold(f.project.clone()); }
+        if let Some(c) = self.chats.iter().find(|c| c.rect.contains(p)) { return Hit::Chat(c.id.clone()); }
+        if let Some(n) = self.nows.iter().find(|n| n.rect.contains(p)) { return Hit::Now(n.chat.clone()); }
+        if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
+        if let Some(a) = self.areas.iter().find(|a| a.rect.contains(p)) { return Hit::Area { project: a.project.clone(), area: a.path.clone() }; }
+        if let Some(x) = self.projects.iter().find(|x| x.rect.contains(p)) { return Hit::Project(x.path.clone()); }
+        if let Some(q) = self.quiet.iter().find(|q| q.rect.contains(p)) { return Hit::Quiet(q.project.clone()); }
+        Hit::None
+    }
+
+    pub fn linked(&self, a: &str, b: &str) -> bool { self.link_pairs.contains(&pair(a, b)) }
+
+    /// The chat a drag released at `p` would link to `from`: another chat (its card or its Now card), not already linked.
+    pub fn drop_target(&self, p: Pos2, from: &str) -> Option<String> {
+        match self.hit(p) {
+            Hit::Chat(id) | Hit::Now(id) | Hit::Button(id, _, _) if id != from && !self.linked(from, &id) => Some(id),
+            Hit::Dot(id) if id != from && !self.linked(from, &id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// What a plain click on `p` does (None = nothing).
+    pub fn click(&self, p: Pos2) -> Option<HomeAction> { self.action_for(&self.hit(p)) }
+
+    pub fn action_for(&self, h: &Hit) -> Option<HomeAction> {
+        Some(match h {
+            Hit::None | Hit::Dot(_) => return None,
+            Hit::Button(chat, ButtonKind::Allow, rid) => HomeAction::Allow { chat: chat.clone(), request_id: rid.clone() },
+            Hit::Button(chat, ButtonKind::Answer, _) => HomeAction::SelectChat(chat.clone()),
+            Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
+            Hit::Chat(id) | Hit::Now(id) => HomeAction::SelectChat(id.clone()),
+            Hit::Planned { project, area, .. } => HomeAction::OpenPlan { project: project.clone(), area: area.clone() },
+            Hit::Area { project, area } => HomeAction::SelectArea { project: project.clone(), area: area.clone() },
+            Hit::Project(p) | Hit::Quiet(p) => HomeAction::SelectProject(p.clone()),
+        })
+    }
+
+    pub fn chat(&self, id: &str) -> Option<&ChatBox> { self.chats.iter().find(|c| c.id == id) }
+}
+
+fn pair(a: &str, b: &str) -> (String, String) { if a <= b { (a.into(), b.into()) } else { (b.into(), a.into()) } }
+
+// ---------- building
+struct Item<'a> { s: &'a SessionView, status: Status, area: String, part: String }
+
+fn split_topic(topic: &str) -> (String, String) {
+    let t = crate::topics::normalize(topic);
+    match t.split_once('/') { Some((a, r)) => (a.to_string(), r.to_string()), None => (t, String::new()) }
+}
+
+fn rank_key(i: &Item) -> (u8, i64) { (i.status.rank(), -(i.s.last_ts as i64)) }
+
+/// Build the layout. `asks` = real pending requests by chat id (may be empty: the activity line is parsed instead).
+/// `avail_w` only matters in status mode (the three columns share it).
+pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail_w: f32, now_ms: f64) -> Layout {
+    let mut l = Layout { mode: st.mode, ..Default::default() };
+    // project key -> (name, items); "" = chats outside every project
+    let mut order: Vec<(String, String)> = snap.projects.iter().map(|p| (p.path.clone(), p.name.clone())).collect();
+    let mut by_proj: HashMap<String, Vec<Item>> = HashMap::new();
+    for s in &snap.sessions {
+        let key = crate::backend::project_key(&snap.projects, &s.cwd).unwrap_or_default();
+        let (area, part) = split_topic(snap.chat_topics.get(&s.session_id).map(|s| s.as_str()).unwrap_or(""));
+        by_proj.entry(key).or_default().push(Item { s, status: status_of(s), area, part });
+    }
+    if by_proj.contains_key("") { order.push((String::new(), "Other".into())); }
+    for lk in &snap.links { l.link_pairs.insert(pair(&lk.a, &lk.b)); }
+    let linked_ids: HashSet<&str> = snap.links.iter().flat_map(|k| [k.a.as_str(), k.b.as_str()]).collect();
+    for items in by_proj.values_mut() { items.sort_by_key(rank_key); }
+    l.empty = order.iter().all(|(k, _)| by_proj.get(k).is_none_or(|v| v.is_empty())) && snap.plans.projects.is_empty();
+
+    let ctx = Ctx { snap, asks, st, now_ms, linked: &linked_ids };
+    match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
+
+    // gold links between visible chats
+    for lk in &snap.links {
+        match (l.chat(&lk.a), l.chat(&lk.b)) {
+            (Some(a), Some(b)) => { let route = link_route(pos2(a.rect.min.x, a.rect.center().y), pos2(b.rect.min.x, b.rect.center().y)); l.links.push(LinkRoute { a: lk.a.clone(), b: lk.b.clone(), route, budget: lk.budget, max_budget: lk.max_budget }); }
+            _ => l.links_hidden += 1,
+        }
+    }
+    l
+}
+struct Ctx<'a> { snap: &'a Snapshot, asks: &'a HashMap<String, Ask>, st: &'a HomeState, now_ms: f64, linked: &'a HashSet<&'a str> }
+
+fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatBox {
+    let s = it.s;
+    ChatBox {
+        id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
+        status: it.status, failed: it.status == Status::Need && s.level == Level::Failed, rect, dot: pos2(rect.min.x, rect.center().y),
+        age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_today.map(|(a, b)| a + b), model: s.model.clone(),
+        selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
+    }
+}
+
+fn ask_of(c: &Ctx, s: &SessionView) -> Ask { c.asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s)) }
+
+fn now_text(c: &Ctx, s: &SessionView) -> String {
+    c.snap.last_action.get(&s.session_id).cloned().or_else(|| s.last_activity.clone()).unwrap_or_default()
+}
+
+fn button_for(chat: &str, rect: Rect, ask: &Ask) -> ActionButton {
+    let r = Rect::from_min_size(pos2(rect.max.x - BTN_W - 8.0, rect.center().y - BTN_H / 2.0), vec2(BTN_W, BTN_H));
+    ActionButton { chat: chat.into(), rect: r, kind: if ask.kind == AskKind::Permission { ButtonKind::Allow } else { ButtonKind::Answer }, request_id: ask.request_id.clone() }
+}
+
+fn worst(a: Status, b: Status) -> Status { if a.rank() <= b.rank() { a } else { b } }
+fn fibre_kind(s: Status) -> FibreKind { match s { Status::Need => FibreKind::Need, Status::Work => FibreKind::Work, Status::Done => FibreKind::Done, Status::Planned => FibreKind::Plan } }
+
+/// Todo plan parts of a project as (area first segment, part id, title), in plan order.
+fn planned_parts(snap: &Snapshot, project: &str) -> Vec<(String, u32, String)> {
+    let mut v = vec![];
+    if let Some(m) = snap.plans.projects.get(project) {
+        for (area, parts) in m {
+            let a = area.split('/').next().unwrap_or("").to_string();
+            for p in parts { if p.state == crate::plan::PartState::Todo { v.push((a.clone(), p.id, p.title.clone())); } }
+        }
+    }
+    v.sort_by_key(|x| x.1);
+    v
+}
+
+fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>) {
+    for (label, x) in [("Projects", X_P), ("Areas", X_A), ("Chats", X_C), ("Happening now", X_N)] { l.headers.push(Header { label: label.into(), pos: pos2(x, 12.0), count: None, status: None }); }
+    let mut y = TOP;
+    let mut quiet: Vec<(&str, &str)> = vec![];
+    for (key, name) in order {
+        let empty: Vec<Item> = vec![];
+        let items = by_proj.get(key).unwrap_or(&empty);
+        let parts = planned_parts(c.snap, key);
+        let expanded = c.st.expanded.contains(key);
+        let has_active = items.iter().any(|i| i.status.active());
+        let selected = c.st.sel_project.as_deref() == Some(key.as_str()) || items.iter().any(|i| c.st.sel_chat.as_deref() == Some(&i.s.session_id) && i.status.active());
+        if !has_active && !expanded && c.st.sel_project.as_deref() != Some(key.as_str()) { quiet.push((key.as_str(), name.as_str())); continue; }
+
+        // areas in topic order, then anything unknown, then General
+        let mut areas: Vec<String> = c.snap.topics.roots(key).iter().map(|n| n.name.clone()).collect();
+        for a in items.iter().map(|i| i.area.clone()).chain(parts.iter().map(|p| p.0.clone())) { if !a.is_empty() && !areas.iter().any(|x| x.eq_ignore_ascii_case(&a)) { areas.push(a); } }
+        areas.push(String::new());
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+
+        let y0 = y;
+        let (mut first_cy, mut last_cy) = (None::<f32>, 0.0f32);
+        let mut finished = 0usize;
+        let (mut needs, mut working) = (0usize, 0usize);
+        for it in items { match it.status { Status::Need => needs += 1, Status::Work => working += 1, _ => finished += 1 } }
+        let n_planned = parts.len();
+        for area in &areas {
+            let mut st_area: Option<Status> = None;
+            let mut rows: Vec<f32> = vec![]; // centre y of each row in this area
+            for it in items.iter().filter(|i| same(&i.area, area)) {
+                if !(it.status.active() || expanded) { continue; }
+                let rect = Rect::from_min_size(pos2(X_C, y), vec2(W_C, CHAT_H));
+                let cb = chat_box(c, it, key, name, rect);
+                if it.status.active() {
+                    let nrect = Rect::from_min_size(pos2(X_N, y), vec2(W_N, CHAT_H));
+                    let (text, ask) = if it.status == Status::Need { let a = ask_of(c, it.s); (if it.s.level == Level::Failed { it.s.last_activity.clone().unwrap_or_default() } else { a.text.clone() }, if it.s.level == Level::Failed { None } else { Some(a) }) } else { (now_text(c, it.s), None) };
+                    if let Some(a) = &ask { l.buttons.push(button_for(&it.s.session_id, nrect, a)); }
+                    l.nows.push(NowBox { chat: it.s.session_id.clone(), rect: nrect, status: it.status, icon: icon_for(&text, ask.is_some()), text, ask });
+                }
+                st_area = Some(st_area.map_or(it.status, |s| worst(s, it.status)));
+                rows.push(rect.center().y);
+                l.chats.push(cb);
+                y += ROW_H;
+            }
+            if expanded {
+                for (pa, id, title) in parts.iter().filter(|p| same(&p.0, area)) {
+                    let rect = Rect::from_min_size(pos2(X_C, y), vec2(W_C, CHAT_H));
+                    l.planned.push(PlannedBox { project: key.clone(), project_name: name.clone(), area: pa.clone(), part_id: *id, title: title.clone(), rect });
+                    st_area = Some(st_area.map_or(Status::Planned, |s| worst(s, Status::Planned)));
+                    rows.push(rect.center().y);
+                    y += ROW_H;
+                }
+            }
+            if rows.is_empty() { continue; }
+            let cy = (rows[0] + rows[rows.len() - 1]) / 2.0;
+            let arect = Rect::from_center_size(pos2(X_A + W_A / 2.0, cy), vec2(W_A, AREA_H));
+            let count = items.iter().filter(|i| same(&i.area, area)).count();
+            let astatus = st_area.unwrap_or(Status::Done);
+            let label = if area.is_empty() { "General".to_string() } else { area.clone() };
+            let apath = area.clone();
+            for rcy in &rows { l.fibres.push(s_fibre(pos2(arect.max.x, cy), pos2(X_C, *rcy), FibreKind::Done)); }
+            l.areas.push(AreaBox { project: key.clone(), path: apath, label, rect: arect, count, status: astatus });
+            first_cy.get_or_insert(rows[0]);
+            last_cy = rows[rows.len() - 1];
+        }
+        let show_fold = finished + n_planned > 0;
+        let fold_cy;
+        if show_fold {
+            let frect = Rect::from_min_size(pos2(X_C, y + 2.0), vec2(W_C, FOLD_H));
+            let label = if expanded { "Hide finished and planned".to_string() } else {
+                let mut p = vec![]; if finished > 0 { p.push(format!("{finished} finished")); } if n_planned > 0 { p.push(format!("{n_planned} planned")); } format!("{} · show", p.join(" · "))
+            };
+            fold_cy = frect.center().y;
+            l.folds.push(FoldBox { project: key.clone(), rect: frect, finished, planned: n_planned, expanded, label });
+            y += FOLD_H + 6.0;
+        } else { fold_cy = y; }
+        let pcy = match first_cy { Some(f) => (f + last_cy) / 2.0, None => fold_cy };
+        let mut prect = Rect::from_center_size(pos2(X_P + W_P / 2.0, pcy), vec2(W_P, PROJ_H));
+        if prect.min.y < y0 { prect = prect.translate(vec2(0.0, y0 - prect.min.y)); }
+        y = y.max(prect.max.y);
+        l.projects.push(ProjectBox { path: key.clone(), name: name.clone(), rect: prect, needs, working, finished, planned: n_planned, selected });
+        y += GAP;
+    }
+    // area -> chat fibres coloured by their chat; project -> area fibres by the area's status
+    recolor_tree_fibres(l);
+    for a in &l.areas { if let Some(p) = l.projects.iter().find(|p| p.path == a.project) { l.fibres.push(s_fibre(pos2(p.rect.max.x, p.rect.center().y), pos2(a.rect.min.x, a.rect.center().y), fibre_kind(a.status))); } }
+
+    // quiet projects as chips along the bottom
+    let width = X_N + W_N - X_P;
+    if !quiet.is_empty() {
+        l.quiet_head = Some(pos2(X_P, y + 4.0));
+        let (mut x, mut cy) = (X_P, y + 28.0);
+        for (k, n) in &quiet {
+            let w = (n.chars().count() as f32 * 7.0 + 24.0).min(220.0);
+            if x + w > X_P + width && x > X_P { x = X_P; cy += CHIP_H + 8.0; }
+            l.quiet.push(QuietChip { project: (*k).into(), name: (*n).into(), rect: Rect::from_min_size(pos2(x, cy), vec2(w, CHIP_H)) });
+            x += w + 8.0;
+        }
+        y = cy + CHIP_H;
+    }
+    l.size = vec2(X_N + W_N + X_P, y + 40.0);
+}
+
+/// The area->row fibres were pushed with a placeholder kind: set each from the card at its right end.
+fn recolor_tree_fibres(l: &mut Layout) {
+    let rows: Vec<(f32, FibreKind)> = l.chats.iter().map(|c| (c.rect.center().y, fibre_kind(c.status))).chain(l.planned.iter().map(|p| (p.rect.center().y, FibreKind::Plan))).collect();
+    for f in &mut l.fibres {
+        if f.to.x == X_C { if let Some((_, k)) = rows.iter().find(|(y, _)| (*y - f.to.y).abs() < 0.01) { f.kind = *k; } }
+    }
+}
+
+fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>, avail_w: f32) {
+    let cw = ((avail_w - 2.0 * X_P - 2.0 * STATUS_GAP) / 3.0).clamp(220.0, 320.0);
+    let col_x = |i: usize| X_P + i as f32 * (cw + STATUS_GAP);
+    let cols = [(Status::Need, "Needs you"), (Status::Work, "Working"), (Status::Done, "Done & planned")];
+    let mut ys = [46.0f32; 3];
+    let mut counts = [0usize; 3];
+    // per project, in order: its cards as (project index order, column, rect) for the threads
+    let mut seq: HashMap<String, Vec<(usize, Rect)>> = HashMap::new();
+    let col_of = |s: Status| match s { Status::Need => 0, Status::Work => 1, _ => 2 };
+    let mut done_n = 0usize;
+    for (key, name) in order {
+        let empty: Vec<Item> = vec![];
+        let items = by_proj.get(key).unwrap_or(&empty);
+        for it in items {
+            let ci = col_of(it.status);
+            counts[ci] += 1;
+            if ci == 2 { done_n += 1; if done_n > DONE_CAP { l.more_done += 1; continue; } }
+            let rect = Rect::from_min_size(pos2(col_x(ci), ys[ci]), vec2(cw, STATUS_CARD_H));
+            ys[ci] += STATUS_STEP;
+            let cb = chat_box(c, it, key, name, rect);
+            if it.status == Status::Need && it.s.level != Level::Failed { let a = ask_of(c, it.s); l.buttons.push(button_for(&it.s.session_id, rect, &a)); }
+            seq.entry(key.clone()).or_default().push((ci, rect));
+            l.chats.push(cb);
+        }
+        for (_, id, title) in planned_parts(c.snap, key) {
+            counts[2] += 1;
+            if done_n >= DONE_CAP { l.more_done += 1; continue; }
+            done_n += 1;
+            let rect = Rect::from_min_size(pos2(col_x(2), ys[2]), vec2(cw, STATUS_CARD_H));
+            ys[2] += STATUS_STEP;
+            l.planned.push(PlannedBox { project: key.clone(), project_name: name.clone(), area: String::new(), part_id: id, title, rect });
+            seq.entry(key.clone()).or_default().push((2, rect));
+        }
+    }
+    for (i, (s, label)) in cols.iter().enumerate() { l.headers.push(Header { label: (*label).into(), pos: pos2(col_x(i), 12.0), count: Some(counts[i]), status: Some(*s) }); }
+    // thin threads between one project's consecutive cards that sit in different columns
+    for (_, v) in seq.iter() {
+        for w in v.windows(2) {
+            let ((ca, a), (cb, b)) = (w[0], w[1]);
+            if ca == cb { continue; }
+            let (from, to) = if b.min.x > a.min.x { (pos2(a.max.x, a.center().y), pos2(b.min.x, b.center().y)) } else { (pos2(a.min.x, a.center().y), pos2(b.max.x, b.center().y)) };
+            l.fibres.push(s_fibre(from, to, FibreKind::Thread));
+        }
+    }
+    let h = ys.iter().cloned().fold(0.0, f32::max);
+    l.size = vec2(col_x(2) + cw + X_P, h + 40.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home_demo;
+
+    fn demo() -> (Snapshot, HashMap<String, Ask>) { (home_demo::demo_snapshot(), home_demo::demo_asks()) }
+    fn tree_layout(st: &HomeState) -> (Snapshot, Layout) { let (s, a) = demo(); let l = build(&s, &a, st, 1600.0, home_demo::NOW); (s, l) }
+    fn no_overlap(rects: &[Rect]) {
+        for (i, a) in rects.iter().enumerate() { for b in &rects[i + 1..] { assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "overlap {a:?} {b:?}"); } }
+    }
+
+    #[test]
+    fn demo_scale_is_real() {
+        let (s, _) = demo();
+        assert_eq!(s.projects.len(), 14);
+        assert_eq!(s.sessions.len(), 21, "~19+ chats");
+        let beyond = s.projects.iter().find(|p| p.name == "Beyond").unwrap();
+        assert_eq!(s.sessions.iter().filter(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&beyond.path)).count(), 11);
+    }
+
+    #[test]
+    fn tree_columns_and_fold() {
+        let (s, l) = tree_layout(&HomeState::default());
+        assert!(!l.empty);
+        // active chats only, finished and planned folded
+        let active = s.sessions.iter().filter(|x| status_of(x).active()).count();
+        assert_eq!(l.chats.len(), active);
+        assert!(l.chats.iter().all(|c| c.status.active()));
+        assert_eq!(l.nows.len(), active);
+        assert!(l.planned.is_empty());
+        // 14 projects: 4 with something running, 10 quiet (9 chips + ... see demo) -> projects + chips = 14
+        assert_eq!(l.projects.len() + l.quiet.len(), 14);
+        assert_eq!(l.projects.len(), 4);
+        let beyond = l.projects.iter().find(|p| p.name == "Beyond").unwrap();
+        let fold = l.folds.iter().find(|f| f.project == beyond.path).unwrap();
+        assert!(fold.label.ends_with("· show"), "{}", fold.label);
+        assert!(fold.label.contains("finished") && fold.label.contains("planned"), "{}", fold.label);
+        // columns stay in their x ranges and rows do not overlap
+        assert!(l.chats.iter().all(|c| c.rect.min.x == X_C && c.rect.width() == W_C));
+        assert!(l.nows.iter().all(|n| n.rect.min.x == X_N));
+        let mut rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).collect();
+        rects.extend(l.folds.iter().map(|f| f.rect));
+        rects.extend(l.projects.iter().map(|p| p.rect));
+        rects.extend(l.areas.iter().map(|a| a.rect));
+        rects.extend(l.quiet.iter().map(|q| q.rect));
+        no_overlap(&rects);
+        // everything inside the content size
+        assert!(rects.iter().all(|r| r.max.y <= l.size.y && r.max.x <= l.size.x));
+        // an area is centred on its rows
+        for a in &l.areas {
+            let rows: Vec<&ChatBox> = l.chats.iter().filter(|c| c.project == a.project && c.area.eq_ignore_ascii_case(&a.path)).collect();
+            if rows.is_empty() { continue; }
+            let mid = (rows[0].rect.center().y + rows[rows.len() - 1].rect.center().y) / 2.0;
+            assert!((a.rect.center().y - mid).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn expanding_shows_finished_and_planned() {
+        let (s0, _) = tree_layout(&HomeState::default());
+        let beyond = s0.projects.iter().find(|p| p.name == "Beyond").unwrap().path.clone();
+        let mut st = HomeState::default();
+        assert!(st.apply(&HomeAction::ToggleFold(beyond.clone())));
+        let (s, l) = tree_layout(&st);
+        let n = s.sessions.iter().filter(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&beyond)).count();
+        assert_eq!(l.chats.iter().filter(|c| c.project == beyond).count(), n, "all 11 Beyond chats");
+        assert!(!l.planned.is_empty());
+        assert_eq!(l.folds.iter().find(|f| f.project == beyond).unwrap().label, "Hide finished and planned");
+        let mut rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).chain(l.planned.iter().map(|p| p.rect)).chain(l.folds.iter().map(|f| f.rect)).chain(l.projects.iter().map(|p| p.rect)).chain(l.areas.iter().map(|a| a.rect)).collect();
+        rects.extend(l.quiet.iter().map(|q| q.rect));
+        no_overlap(&rects);
+        // toggling back folds again
+        st.apply(&HomeAction::ToggleFold(beyond.clone()));
+        assert!(st.expanded.is_empty());
+    }
+
+    #[test]
+    fn selecting_a_quiet_project_promotes_it() {
+        let (s, l) = tree_layout(&HomeState::default());
+        let chip = l.quiet[0].clone();
+        assert_eq!(l.hit(chip.rect.center()), Hit::Quiet(chip.project.clone()));
+        let mut st = HomeState::default();
+        st.apply(&l.click(chip.rect.center()).unwrap());
+        let a = home_demo::demo_asks();
+        let l2 = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        assert!(l2.projects.iter().any(|p| p.path == chip.project && p.selected));
+        assert!(!l2.quiet.iter().any(|q| q.project == chip.project));
+    }
+
+    #[test]
+    fn fibres_connect_rows() {
+        let (_, l) = tree_layout(&HomeState::default());
+        for a in &l.areas {
+            let p = l.projects.iter().find(|p| p.path == a.project).unwrap();
+            assert!(l.fibres.iter().any(|f| f.from == pos2(p.rect.max.x, p.rect.center().y) && f.to == pos2(a.rect.min.x, a.rect.center().y)), "project->area {}", a.label);
+        }
+        for c in &l.chats {
+            let f = l.fibres.iter().find(|f| f.to == pos2(X_C, c.rect.center().y)).expect("area->chat fibre");
+            let want = match c.status { Status::Need => FibreKind::Need, _ => FibreKind::Work };
+            assert_eq!(f.kind, want);
+            assert!(f.from.x == X_A + W_A);
+        }
+        let f = &l.fibres[0];
+        assert_eq!(f.at(0.0), f.from);
+        assert_eq!(f.at(1.0), f.to);
+    }
+
+    #[test]
+    fn needs_you_rows_get_inline_buttons() {
+        let (s, l) = tree_layout(&HomeState::default());
+        let needs: Vec<&ChatBox> = l.chats.iter().filter(|c| c.status == Status::Need).collect();
+        assert!(needs.len() >= 2);
+        assert_eq!(l.buttons.len(), needs.iter().filter(|c| !c.failed).count());
+        assert!(needs.iter().any(|c| c.failed), "demo has a limit-hit chat");
+        let perm = l.buttons.iter().find(|b| b.kind == ButtonKind::Allow).expect("a permission ask");
+        let ans = l.buttons.iter().find(|b| b.kind == ButtonKind::Answer).expect("a question ask");
+        match l.click(perm.rect.center()) { Some(HomeAction::Allow { chat, request_id }) => { assert_eq!(chat, perm.chat); assert!(request_id.is_some()); } o => panic!("{o:?}") }
+        assert_eq!(l.click(ans.rect.center()), Some(HomeAction::SelectChat(ans.chat.clone())));
+        // the button sits inside its Now card and clicking the rest of the card selects the chat
+        let now = l.nows.iter().find(|n| n.chat == perm.chat).unwrap();
+        assert!(now.rect.contains(perm.rect.min) && now.rect.contains(perm.rect.max));
+        assert_eq!(l.click(now.rect.min + vec2(4.0, 4.0)), Some(HomeAction::SelectChat(perm.chat.clone())));
+        let _ = s;
+    }
+
+    #[test]
+    fn ask_falls_back_to_the_activity_line() {
+        let (s, _) = demo();
+        let mut sv = s.sessions[0].clone();
+        sv.last_activity = Some("Needs permission: Bash cargo test --release".into());
+        let a = derive_ask(&sv);
+        assert_eq!((a.kind, a.code.as_deref()), (AskKind::Permission, Some("Bash cargo test --release")));
+        sv.last_activity = Some("Asked you a question: JSON or binary saves?".into());
+        let a = derive_ask(&sv);
+        assert_eq!((a.kind, a.text.as_str()), (AskKind::Question, "JSON or binary saves?"));
+        sv.last_activity = None;
+        assert_eq!(derive_ask(&sv).text, "Waiting for you");
+        // with no asks given, the layout still builds and has the same buttons
+        let (s, a) = demo();
+        let with = build(&s, &a, &HomeState::default(), 1600.0, home_demo::NOW);
+        let without = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
+        assert_eq!(with.buttons.len(), without.buttons.len());
+    }
+
+    #[test]
+    fn status_mode_columns() {
+        let (s, a) = demo();
+        let st = HomeState { mode: Mode::Status, ..Default::default() };
+        let l = build(&s, &a, &st, 1400.0, home_demo::NOW);
+        assert_eq!(l.headers.len(), 3);
+        let n = |k: Status| s.sessions.iter().filter(|x| status_of(x) == k).count();
+        assert_eq!(l.headers[0].count, Some(n(Status::Need)));
+        assert_eq!(l.headers[1].count, Some(n(Status::Work)));
+        assert!(l.headers[2].count.unwrap() >= n(Status::Done));
+        assert!(l.nows.is_empty() && l.areas.is_empty() && l.projects.is_empty());
+        // each chat sits in the column of its status; no overlap inside a column
+        for c in &l.chats {
+            let col = l.headers.iter().position(|h| (h.pos.x - c.rect.min.x).abs() < 0.01).expect("column");
+            assert_eq!(col, match c.status { Status::Need => 0, Status::Work => 1, _ => 2 });
+        }
+        let rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).chain(l.planned.iter().map(|p| p.rect)).collect();
+        no_overlap(&rects);
+        assert!(!l.buttons.is_empty());
+        assert!(l.fibres.iter().all(|f| f.kind == FibreKind::Thread));
+        assert!(!l.fibres.is_empty());
+        assert!(rects.iter().all(|r| r.max.x <= l.size.x && r.max.y <= l.size.y));
+        // narrow width clamps the columns
+        let narrow = build(&s, &a, &st, 300.0, home_demo::NOW);
+        assert!(narrow.chats.iter().all(|c| c.rect.width() == 220.0));
+    }
+
+    #[test]
+    fn link_drag_hit_drop_cancel() {
+        let (s, a) = demo();
+        let mut st = HomeState::default();
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        let ids: Vec<&ChatBox> = l.chats.iter().collect();
+        let (from, to) = (ids[0], ids[ids.len() - 1]);
+        // pressing off a dot does not start a drag; the dot lies on the card edge and a bit outside
+        assert!(!st.drag_begin(&l, from.rect.center()));
+        assert!(st.drag.is_none());
+        assert!(st.drag_begin(&l, from.dot - vec2(5.0, 0.0)));
+        // moving over nothing: no target; the preview follows the pointer
+        st.drag_move(pos2(5.0, 5.0));
+        assert_eq!(st.drag_preview(&l), Some((from.dot, pos2(5.0, 5.0), None)));
+        // over a valid chat: snaps to its dot
+        st.drag_move(to.rect.center());
+        assert_eq!(st.drag_preview(&l), Some((from.dot, to.dot, Some(to.id.clone()))));
+        assert_eq!(st.drag_end(&l, to.rect.center()), Some(HomeAction::AddLink { a: from.id.clone(), b: to.id.clone() }));
+        assert!(st.drag.is_none());
+        // release over the Now card of a chat also links it
+        let now = l.nows.iter().find(|n| n.chat == to.id).unwrap();
+        assert!(st.drag_begin(&l, from.dot));
+        assert_eq!(st.drag_end(&l, now.rect.min + vec2(3.0, 3.0)), Some(HomeAction::AddLink { a: from.id.clone(), b: to.id.clone() }));
+        // release on itself, on nothing, or cancel: no action, drag cleared
+        assert!(st.drag_begin(&l, from.dot));
+        assert_eq!(st.drag_end(&l, from.rect.center()), None);
+        assert!(st.drag_begin(&l, from.dot));
+        assert_eq!(st.drag_end(&l, pos2(2.0, 2.0)), None);
+        assert!(st.drag_begin(&l, from.dot));
+        st.drag_cancel();
+        assert!(st.drag.is_none() && st.drag_preview(&l).is_none() && st.drag_end(&l, to.rect.center()).is_none());
+    }
+
+    #[test]
+    fn already_linked_chats_are_not_a_drop_target() {
+        let (s, a) = demo();
+        let st = HomeState::default();
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        let lk = &s.links[0];
+        let (ca, cb) = (l.chat(&lk.a), l.chat(&lk.b));
+        let (Some(ca), Some(cb)) = (ca, cb) else { panic!("demo link must be between visible chats") };
+        assert!(l.linked(&lk.a, &lk.b) && l.linked(&lk.b, &lk.a));
+        assert_eq!(l.drop_target(cb.rect.center(), &ca.id), None);
+        assert!(ca.linked && cb.linked);
+        assert!(l.links.iter().any(|r| r.a == lk.a && r.b == lk.b));
+        let r = &l.links[0].route;
+        assert!(r.c1.x < r.from.x.min(r.to.x), "link bulges left of both cards");
+    }
+
+    #[test]
+    fn hidden_link_is_counted_not_drawn() {
+        let (mut s, a) = demo();
+        let done = s.sessions.iter().find(|x| status_of(x) == Status::Done).unwrap().session_id.clone();
+        let work = s.sessions.iter().find(|x| status_of(x) == Status::Work).unwrap().session_id.clone();
+        s.links.push(crate::backend::LinkView { a: done, b: work, budget: 8, max_budget: 8, queued: 0 });
+        let l = build(&s, &a, &HomeState::default(), 1600.0, home_demo::NOW);
+        assert_eq!(l.links_hidden, 1);
+        assert_eq!(l.links.len(), s.links.len() - 1);
+    }
+
+    #[test]
+    fn state_actions_and_selection() {
+        let (s, _) = demo();
+        let mut st = HomeState::default();
+        st.fix_selection(&s);
+        let sel = st.sel_chat.clone().unwrap();
+        assert_eq!(status_of(s.sessions.iter().find(|x| x.session_id == sel).unwrap()), Status::Need, "starts on something that needs you");
+        st.sel_chat = Some("gone".into());
+        st.fix_selection(&s);
+        assert_ne!(st.sel_chat.as_deref(), Some("gone"));
+        assert!(st.apply(&HomeAction::SetTab(Tab::Console)) && st.tab == Tab::Console);
+        assert!(st.apply(&HomeAction::SetMode(Mode::Status)) && st.mode == Mode::Status);
+        assert!(st.apply(&HomeAction::OpenPlan { project: "p".into(), area: "A".into() }));
+        assert_eq!((st.tab, st.sel_area.as_deref()), (Tab::Plan, Some("A")));
+        assert!(st.apply(&HomeAction::SelectChat("x".into())) && st.sel_project.is_none() && st.sel_area.is_none());
+        for a in [HomeAction::AddLink { a: "a".into(), b: "b".into() }, HomeAction::RemoveLink { a: "a".into(), b: "b".into() }, HomeAction::PlanNextPart { project: "p".into(), area: "".into() },
+                  HomeAction::TopicAdd { project: "p".into(), path: "x".into() }, HomeAction::SendReply { chat: "c".into(), text: "t".into() }, HomeAction::Allow { chat: "c".into(), request_id: None }] {
+            assert!(!st.apply(&a), "{a:?} is for the backend");
+        }
+        let _ = Tab::ALL.map(|t| t.label());
+    }
+
+    #[test]
+    fn planned_click_opens_plan_tab() {
+        let (s, a) = demo();
+        let beyond = s.projects.iter().find(|p| p.name == "Beyond").unwrap().path.clone();
+        let mut st = HomeState::default();
+        st.expanded.insert(beyond.clone());
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        let p = l.planned.first().unwrap();
+        match l.click(p.rect.center()) { Some(HomeAction::OpenPlan { project, area }) => { assert_eq!((project, area), (p.project.clone(), p.area.clone())); } o => panic!("{o:?}") }
+        let f = l.folds.iter().find(|f| f.project == beyond).unwrap();
+        assert_eq!(l.click(f.rect.center()), Some(HomeAction::ToggleFold(beyond)));
+    }
+
+    #[test]
+    fn empty_and_single_project() {
+        let st = HomeState::default();
+        let empty = build(&Snapshot::default(), &HashMap::new(), &st, 1600.0, 0.0);
+        assert!(empty.empty && empty.chats.is_empty() && empty.projects.is_empty() && empty.quiet.is_empty());
+        assert_eq!(empty.headers.len(), 4);
+        assert_eq!(empty.hit(pos2(100.0, 100.0)), Hit::None);
+        assert_eq!(empty.click(pos2(100.0, 100.0)), None);
+        let status_empty = build(&Snapshot::default(), &HashMap::new(), &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, 0.0);
+        assert!(status_empty.empty && status_empty.size.y > 0.0);
+        let mut hs = HomeState::default();
+        hs.fix_selection(&Snapshot::default());
+        assert_eq!(hs.sel_chat, None);
+
+        // one project: the first project of the demo with only its own chats
+        let (mut s, a) = demo();
+        let keep = s.projects.iter().find(|p| p.name == "Beyond").unwrap().clone();
+        s.projects = vec![keep.clone()];
+        s.sessions.retain(|x| crate::backend::project_key(&s.projects, &x.cwd).is_some());
+        s.links.clear();
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        assert_eq!(l.projects.len(), 1);
+        assert!(l.quiet.is_empty() && l.quiet_head.is_none());
+        assert_eq!(l.projects[0].path, keep.path);
+        let l = build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW);
+        assert_eq!(l.chats.len(), 11);
+
+        // a lone quiet project (nothing running) is a chip only
+        s.sessions.iter_mut().for_each(|x| { x.live = false; x.level = Level::Done; });
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        assert!(l.projects.is_empty() && l.quiet.len() == 1 && l.chats.is_empty());
+    }
+
+    #[test]
+    fn sessions_outside_projects_go_to_other() {
+        let (mut s, a) = demo();
+        s.sessions[0].cwd = r"Z:\nowhere".into();
+        s.sessions[0].live = true;
+        s.sessions[0].level = Level::Busy;
+        let l = build(&s, &a, &HomeState::default(), 1600.0, home_demo::NOW);
+        assert!(l.projects.iter().any(|p| p.name == "Other" && p.path.is_empty()));
+    }
+
+    #[test]
+    fn status_done_column_is_capped() {
+        let (mut s, a) = demo();
+        let base = s.sessions.iter().find(|x| status_of(x) == Status::Done).unwrap().clone();
+        for i in 0..60 { let mut c = base.clone(); c.session_id = format!("old-{i}"); s.sessions.push(c); }
+        let l = build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW);
+        let shown = l.chats.iter().filter(|c| c.status != Status::Need && c.status != Status::Work).count() + l.planned.len();
+        assert_eq!(shown, DONE_CAP);
+        assert!(l.more_done > 0);
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(age_label(10.0 * 60e3, 0.0, true), "now");
+        assert_eq!(age_label(5.0 * 60e3, 0.0, false), "5m");
+        assert_eq!(age_label(3.0 * 3600e3, 0.0, false), "3h");
+        assert_eq!(age_label(2.0 * 86400e3, 0.0, false), "2d");
+        assert_eq!(age_label(1000.0, 0.0, false), "now");
+        assert_eq!(tokens_label(212_000), "212k");
+        assert_eq!(tokens_label(950), "950");
+        assert_eq!(tokens_label(1_500_000), "1.5M");
+        assert_eq!(icon_for("Running cargo test", false), NowIcon::Shell);
+        assert_eq!(icon_for("Editing ui/hud.rs", false), NowIcon::Edit);
+        assert_eq!(icon_for("anything", true), NowIcon::Ask);
+        assert_eq!(split_topic("World gen/Terrain"), ("World gen".into(), "Terrain".into()));
+        assert_eq!(split_topic(""), (String::new(), String::new()));
+    }
+}
