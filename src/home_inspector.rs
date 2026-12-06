@@ -134,7 +134,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
             Subject::None => { ui.add_space(12.0); ui.label(RichText::new("Pick a chat, area or project to see what it is doing.").color(DIM)); }
             Subject::Project(p) => header_project(ui, snap, p),
             Subject::Area { project, area } => header_area(ui, snap, l, project, area),
-            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ask_box(ui, s, asks, st, &mut out); } }
+            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ui.add_space(6.0); if look::button(ui, "Open chat", look::Btn::Primary, true).clicked() { out.push(HomeAction::OpenChat(id.clone())); } ask_box(ui, s, asks, st, &mut out); } }
         }
         if sub != Subject::None {
             ui.add_space(8.0);

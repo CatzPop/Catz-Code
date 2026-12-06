@@ -2,7 +2,7 @@
 // "what is under this point" / "what does this click do". No painting, no IO, no locks (spec: mockups/redesign-7.html).
 //
 // Coordinates are content-space: (0,0) is the top-left of the map; the painter adds its scroll offset.
-// Tree mode = columns Projects > Areas > Chats > Happening now. Status mode = Needs you / Working / Done & planned.
+// Tree mode = columns Projects > Areas > Chats. Status mode = Needs you / Working / Done & planned.
 // An "area" is the first segment of a chat's topic path ("" = General); the rest of the path is the chat's "part".
 // A "planned" item is a `plan.rs` part in state Todo; it is drawn as a row in the area but folded away by default.
 #![allow(dead_code)]
@@ -177,10 +177,10 @@ fn s_fibre(a: Pos2, b: Pos2, kind: FibreKind) -> Fibre { let m = (a.x + b.x) / 2
 #[derive(Clone, Debug)]
 pub struct LinkRoute { pub a: String, pub b: String, pub route: Fibre, pub budget: u32, pub max_budget: u32 }
 
-/// Gold dashed route between two chat cards' left edges, bulging left of both.
-pub fn link_route(a_left: Pos2, b_left: Pos2) -> Fibre {
-    let bx = a_left.x.min(b_left.x) - 26.0 - ((a_left.y - b_left.y).abs() / 8.0).min(40.0);
-    Fibre { from: a_left, c1: pos2(bx, a_left.y), c2: pos2(bx, b_left.y), to: b_left, kind: FibreKind::Plan }
+/// Gold dashed route between two chat cards' right edges, bulging right of both; `lane` shifts the bulge so links don't overlap.
+pub fn link_route(a_right: Pos2, b_right: Pos2, lane: usize) -> Fibre {
+    let bx = a_right.x.max(b_right.x) + 26.0 + ((a_right.y - b_right.y).abs() / 8.0).min(40.0) + lane as f32 * 9.0;
+    Fibre { from: a_right, c1: pos2(bx, a_right.y), c2: pos2(bx, b_right.y), to: b_right, kind: FibreKind::Plan }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -230,6 +230,8 @@ pub struct HomeState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HomeAction {
     SelectChat(String),
+    /// The inspector's "Open chat" button: select the chat and open its chat panel.
+    OpenChat(String),
     SelectProject(String),
     SelectArea { project: String, area: String },
     /// A planned row was clicked: select its area and show the Plan tab.
@@ -261,7 +263,7 @@ impl HomeState {
     /// Apply an action that only changes the view. Returns true when it did (nothing more to do), false for backend actions.
     pub fn apply(&mut self, a: &HomeAction) -> bool {
         match a {
-            HomeAction::SelectChat(id) => { self.sel_chat = Some(id.clone()); self.sel_project = None; self.sel_area = None; true }
+            HomeAction::SelectChat(id) | HomeAction::OpenChat(id) => { self.sel_chat = Some(id.clone()); self.sel_project = None; self.sel_area = None; true }
             HomeAction::SelectProject(p) => { self.sel_project = Some(p.clone()); self.sel_area = None; true }
             HomeAction::SelectArea { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); true }
             HomeAction::OpenPlan { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); self.tab = Tab::Plan; true }
@@ -401,9 +403,15 @@ pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail
     match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
 
     // gold links between visible chats
+    let mut lanes: Vec<(f32, f32, usize)> = vec![]; // (y_min, y_max, lane) of links placed so far
     for lk in &snap.links {
         match (l.chat(&lk.a), l.chat(&lk.b)) {
-            (Some(a), Some(b)) => { let route = link_route(pos2(a.rect.min.x, a.rect.center().y), pos2(b.rect.min.x, b.rect.center().y)); l.links.push(LinkRoute { a: lk.a.clone(), b: lk.b.clone(), route, budget: lk.budget, max_budget: lk.max_budget }); }
+            (Some(a), Some(b)) => {
+                let (pa, pb) = (pos2(a.rect.max.x, a.rect.center().y), pos2(b.rect.max.x, b.rect.center().y));
+                let (y0, y1) = (pa.y.min(pb.y) - 4.0, pa.y.max(pb.y) + 4.0);
+                let lane = (0..).find(|n| !lanes.iter().any(|(a0, a1, ln)| ln == n && y0 <= *a1 && *a0 <= y1)).unwrap_or(0);
+                lanes.push((y0, y1, lane));
+                let route = link_route(pa, pb, lane); l.links.push(LinkRoute { a: lk.a.clone(), b: lk.b.clone(), route, budget: lk.budget, max_budget: lk.max_budget }); }
             _ => l.links_hidden += 1,
         }
     }
@@ -416,7 +424,7 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
     let failed = s.level == Level::Failed || c.snap.stopped_early.contains(&s.session_id);
     ChatBox {
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
-        status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect),
+        status: it.status, failed, rect, dot: pos2(rect.max.x, rect.center().y), del: del_rect(s, it.status, failed, rect),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_today.map(|(a, b)| a + b), model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
     }
@@ -458,7 +466,7 @@ fn planned_parts(snap: &Snapshot, project: &str) -> Vec<(String, u32, String)> {
 }
 
 fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>) {
-    for (label, x) in [("Projects", X_P), ("Areas", X_A), ("Chats", X_C), ("Happening now", X_N)] { l.headers.push(Header { label: label.into(), pos: pos2(x, 12.0), count: None, status: None }); }
+    for (label, x) in [("Projects", X_P), ("Areas", X_A), ("Chats", X_C)] { l.headers.push(Header { label: label.into(), pos: pos2(x, 12.0), count: None, status: None }); }
     let mut y = TOP;
     let mut quiet: Vec<(&str, &str)> = vec![];
     for (key, name) in order {
@@ -487,12 +495,6 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             for it in items.iter().filter(|i| same(&i.area, area)) {
                 let rect = Rect::from_min_size(pos2(X_C, y), vec2(W_C, CHAT_H));
                 let cb = chat_box(c, it, key, name, rect);
-                if it.status.active() {
-                    let nrect = Rect::from_min_size(pos2(X_N, y), vec2(W_N, CHAT_H));
-                    let (text, ask) = if it.status == Status::Need { let a = ask_of(c, it.s); (if it.s.level == Level::Failed { it.s.last_activity.clone().unwrap_or_default() } else { a.text.clone() }, if it.s.level == Level::Failed { None } else { Some(a) }) } else { (now_text(c, it.s), None) };
-                    if let Some(a) = &ask { l.buttons.push(button_for(&it.s.session_id, nrect, a)); }
-                    l.nows.push(NowBox { chat: it.s.session_id.clone(), rect: nrect, status: it.status, icon: icon_for(&text, ask.is_some()), text, ask });
-                }
                 st_area = Some(st_area.map_or(it.status, |s| worst(s, it.status)));
                 rows.push(rect.center().y);
                 l.chats.push(cb);
@@ -546,7 +548,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
     for a in &l.areas { if let Some(p) = l.projects.iter().find(|p| p.path == a.project) { l.fibres.push(s_fibre(pos2(p.rect.max.x, p.rect.center().y), pos2(a.rect.min.x, a.rect.center().y), fibre_kind(a.status))); } }
 
     // quiet projects as chips along the bottom
-    let width = X_N + W_N - X_P;
+    let width = X_C + W_C - X_P;
     if !quiet.is_empty() {
         l.quiet_head = Some(pos2(X_P, y + 4.0));
         let (mut x, mut cy) = (X_P, y + 28.0);
@@ -558,7 +560,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         }
         y = cy + CHIP_H;
     }
-    l.size = vec2(X_N + W_N + X_P, y + 40.0);
+    l.size = vec2(X_C + W_C + X_P, y + 40.0);
 }
 
 /// The area->row fibres were pushed with a placeholder kind: set each from the card at its right end.
@@ -644,7 +646,7 @@ mod tests {
         let active = s.sessions.iter().filter(|x| status_of(x).active()).count();
         assert_eq!(l.chats.len(), s.sessions.len());
         assert!(l.chats.iter().any(|c| c.status == Status::Done));
-        assert_eq!(l.nows.len(), active);
+        assert!(active > 0 && l.nows.is_empty() && l.buttons.is_empty(), "no Happening now column");
         assert!(l.planned.is_empty());
         // every project is on the tree (also those without chats), none are chips
         let with_chats = s.projects.iter().filter(|p| s.sessions.iter().any(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&p.path))).count();
@@ -660,7 +662,6 @@ mod tests {
         assert!(nb.rect.min.x >= fold.rect.max.x);
         // columns stay in their x ranges and rows do not overlap
         assert!(l.chats.iter().all(|c| c.rect.min.x == X_C && c.rect.width() == W_C));
-        assert!(l.nows.iter().all(|n| n.rect.min.x == X_N));
         let mut rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).collect();
         rects.extend(l.folds.iter().map(|f| f.rect));
         rects.extend(l.news.iter().map(|n| n.rect));
@@ -728,7 +729,8 @@ mod tests {
 
     #[test]
     fn needs_you_rows_get_inline_buttons() {
-        let (s, l) = tree_layout(&HomeState::default());
+        let (s, a) = demo();
+        let l = build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW);
         let needs: Vec<&ChatBox> = l.chats.iter().filter(|c| c.status == Status::Need).collect();
         assert!(needs.len() >= 2);
         assert_eq!(l.buttons.len(), needs.iter().filter(|c| !c.failed).count());
@@ -737,10 +739,10 @@ mod tests {
         let ans = l.buttons.iter().find(|b| b.kind == ButtonKind::Answer).expect("a question ask");
         match l.click(perm.rect.center()) { Some(HomeAction::Allow { chat, request_id }) => { assert_eq!(chat, perm.chat); assert!(request_id.is_some()); } o => panic!("{o:?}") }
         assert_eq!(l.click(ans.rect.center()), Some(HomeAction::SelectChat(ans.chat.clone())));
-        // the button sits inside its Now card and clicking the rest of the card selects the chat
-        let now = l.nows.iter().find(|n| n.chat == perm.chat).unwrap();
-        assert!(now.rect.contains(perm.rect.min) && now.rect.contains(perm.rect.max));
-        assert_eq!(l.click(now.rect.min + vec2(4.0, 4.0)), Some(HomeAction::SelectChat(perm.chat.clone())));
+        // the button sits inside its chat card and clicking the rest of the card only selects the chat
+        let card = l.chat(&perm.chat).unwrap();
+        assert!(card.rect.contains(perm.rect.min) && card.rect.contains(perm.rect.max));
+        assert_eq!(l.click(card.rect.min + vec2(4.0, 4.0)), Some(HomeAction::SelectChat(perm.chat.clone())));
         let _ = s;
     }
 
@@ -809,10 +811,6 @@ mod tests {
         assert_eq!(st.drag_preview(&l), Some((from.dot, to.dot, Some(to.id.clone()))));
         assert_eq!(st.drag_end(&l, to.rect.center()), Some(HomeAction::AddLink { a: from.id.clone(), b: to.id.clone() }));
         assert!(st.drag.is_none());
-        // release over the Now card of a chat also links it
-        let now = l.nows.iter().find(|n| n.chat == to.id).unwrap();
-        assert!(st.drag_begin(&l, from.dot));
-        assert_eq!(st.drag_end(&l, now.rect.min + vec2(3.0, 3.0)), Some(HomeAction::AddLink { a: from.id.clone(), b: to.id.clone() }));
         // release on itself, on nothing, or cancel: no action, drag cleared
         assert!(st.drag_begin(&l, from.dot));
         assert_eq!(st.drag_end(&l, from.rect.center()), None);
@@ -836,7 +834,7 @@ mod tests {
         assert!(ca.linked && cb.linked);
         assert!(l.links.iter().any(|r| r.a == lk.a && r.b == lk.b));
         let r = &l.links[0].route;
-        assert!(r.c1.x < r.from.x.min(r.to.x), "link bulges left of both cards");
+        assert!(r.c1.x > r.from.x.max(r.to.x), "link bulges right of both cards");
     }
 
     #[test]
@@ -889,7 +887,7 @@ mod tests {
         let st = HomeState::default();
         let empty = build(&Snapshot::default(), &HashMap::new(), &st, 1600.0, 0.0);
         assert!(empty.empty && empty.chats.is_empty() && empty.projects.is_empty() && empty.quiet.is_empty());
-        assert_eq!(empty.headers.len(), 4);
+        assert_eq!(empty.headers.len(), 3);
         assert_eq!(empty.hit(pos2(100.0, 100.0)), Hit::None);
         assert_eq!(empty.click(pos2(100.0, 100.0)), None);
         let status_empty = build(&Snapshot::default(), &HashMap::new(), &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, 0.0);
