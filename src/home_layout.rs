@@ -403,18 +403,20 @@ struct Ctx<'a> { snap: &'a Snapshot, asks: &'a HashMap<String, Ask>, st: &'a Hom
 
 fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatBox {
     let s = it.s;
+    let failed = s.level == Level::Failed || c.snap.stopped_early.contains(&s.session_id);
     ChatBox {
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
-        status: it.status, failed: s.level == Level::Failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, rect),
+        status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_today.map(|(a, b)| a + b), model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
     }
 }
 
 pub const DEL_W: f32 = 18.0;
-/// Where a chat's delete ✕ sits (bottom-right corner), when it can be deleted: finished or stopped early, and not still open in a terminal.
-fn del_rect(s: &SessionView, st: Status, rect: Rect) -> Option<Rect> {
-    let can = (st == Status::Done || s.level == Level::Failed) && (s.is_our_chat || !s.live);
+/// Where a chat's delete ✕ sits (bottom-right corner), when it can be deleted: any finished chat, or one stopped early unless it is
+/// still open in a terminal (that one counts as needing you, so a delete wouldn't stick).
+fn del_rect(s: &SessionView, st: Status, failed: bool, rect: Rect) -> Option<Rect> {
+    let can = st == Status::Done || (failed && (s.is_our_chat || !s.live));
     can.then(|| Rect::from_min_size(pos2(rect.max.x - DEL_W - 6.0, rect.max.y - DEL_W - 4.0), vec2(DEL_W, DEL_W)))
 }
 
@@ -929,12 +931,13 @@ mod tests {
         let (mut s, a) = demo();
         // a closed chat whose last turn hit the limit: kept, red, deletable
         let mut f = s.sessions.iter().find(|x| status_of(x) == Status::Done).unwrap().clone();
-        f.session_id = "limit-closed".into(); f.live = false; f.level = Level::Failed; s.sessions.push(f);
+        f.session_id = "limit-closed".into(); f.live = false; f.level = Level::Done; s.sessions.push(f);
+        s.stopped_early.insert("limit-closed".into());
         for mode in [Mode::Tree, Mode::Status] {
             let l = build(&s, &a, &HomeState { mode, ..Default::default() }, 1600.0, home_demo::NOW);
             for c in &l.chats {
                 let sv = s.sessions.iter().find(|x| x.session_id == c.id).unwrap();
-                assert_eq!(c.failed, sv.level == Level::Failed, "{}", c.id);
+                assert_eq!(c.failed, sv.level == Level::Failed || s.stopped_early.contains(&c.id), "{}", c.id);
                 if c.status == Status::Work { assert!(c.del.is_none()); }
                 if let Some(d) = c.del {
                     assert!(c.rect.contains(d.min) && c.rect.contains(d.max), "✕ inside its card");

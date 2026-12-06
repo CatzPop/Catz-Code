@@ -102,9 +102,8 @@ pub fn draft_key_plan(project: &str, area: &str) -> String { format!("plan:{proj
 
 // ---------- pure: activity tab
 /// (label, value) facts about one chat, in display order; empty values are left out.
-pub fn facts(s: &SessionView, now_ms: f64) -> Vec<(&'static str, String)> {
+pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, String)> {
     let st = status_of(s);
-    let failed = s.level == crate::backend::Level::Failed;
     let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)" } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" } }.to_string())];
     if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
@@ -168,7 +167,7 @@ fn title_line(ui: &mut egui::Ui, title: &str, sub: &str, dot: Color32) {
 fn header_chat(ui: &mut egui::Ui, s: &SessionView, l: &Layout, now_ms: f64) {
     let (proj, area) = l.chat(&s.session_id).map(|c| (c.project_name.clone(), c.area.clone())).unwrap_or_default();
     let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
-    title_line(ui, if s.name.is_empty() { "(untitled chat)" } else { &s.name }, &place, status_color(status_of(s), s.level == crate::backend::Level::Failed));
+    title_line(ui, if s.name.is_empty() { "(untitled chat)" } else { &s.name }, &place, status_color(status_of(s), l.chat(&s.session_id).is_some_and(|c| c.failed)));
     let _ = now_ms;
 }
 
@@ -218,7 +217,7 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, sub: &Subject, n
                 card(ui, |ui| { ui.label(RichText::new("LAST ACTION").font(look::bold(10.0)).color(DIM2)); ui.label(RichText::new(a).monospace().size(12.5).color(TEXT)); });
                 ui.add_space(6.0);
             }
-            for (k, v) in facts(s, now_ms) { ui.horizontal(|ui| { ui.label(RichText::new(k).size(12.0).color(DIM2)); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(v).size(12.5).color(TEXT)); }); }); }
+            for (k, v) in facts(s, l.chat(id).is_some_and(|c| c.failed), now_ms) { ui.horizontal(|ui| { ui.label(RichText::new(k).size(12.0).color(DIM2)); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(v).size(12.5).color(TEXT)); }); }); }
         }
         Subject::Area { project, area } => {
             for c in l.chats.iter().filter(|c| &c.project == project && &c.area == area) {
@@ -387,7 +386,7 @@ mod tests {
     fn facts_for_demo_chat() {
         let (snap, _, st, _) = demo();
         let s = snap.sessions.iter().find(|s| Some(&s.session_id) == st.sel_chat.as_ref()).unwrap();
-        let f = facts(s, home_demo::NOW);
+        let f = facts(s, false, home_demo::NOW);
         assert_eq!(f[0].0, "Status");
         assert!(f.iter().all(|(_, v)| !v.is_empty()));
     }
