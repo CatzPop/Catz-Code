@@ -8,7 +8,7 @@ use crate::console::{Entry, State};
 use crate::home_layout::{age_label, derive_ask, status_of, tokens_label, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
 use crate::look::{self, Btn};
 use crate::plan::PartState;
-use crate::ui::{BAD, BUSY, DIM, DIM2, DONE, OK, PANEL2, PANEL3, TEXT, YOU};
+use crate::ui::{BAD, BUSY, DIM, DIM2, OK, PANEL2, PANEL3, TEXT, YOU};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use std::collections::HashMap;
 
@@ -104,7 +104,8 @@ pub fn draft_key_plan(project: &str, area: &str) -> String { format!("plan:{proj
 /// (label, value) facts about one chat, in display order; empty values are left out.
 pub fn facts(s: &SessionView, now_ms: f64) -> Vec<(&'static str, String)> {
     let st = status_of(s);
-    let mut v = vec![("Status", match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" }.to_string())];
+    let failed = s.level == crate::backend::Level::Failed;
+    let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)" } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" } }.to_string())];
     if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
     if let Some((i, o)) = s.tokens_today { v.push(("Tokens today", tokens_label(i + o))); }
@@ -115,7 +116,7 @@ pub fn facts(s: &SessionView, now_ms: f64) -> Vec<(&'static str, String)> {
 }
 
 fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => DIM2 } }
-fn status_color(s: Status) -> Color32 { match s { Status::Need => YOU, Status::Work => BUSY, Status::Done => DONE, Status::Planned => DIM2 } }
+fn status_color(s: Status, failed: bool) -> Color32 { if failed { return BAD; } match s { Status::Need => YOU, Status::Work => BUSY, Status::Done => OK, Status::Planned => DIM2 } }
 
 // ---------- painting
 fn section(ui: &mut egui::Ui, text: &str) { ui.add_space(8.0); look::caps(ui, text, DIM2); ui.add_space(2.0); }
@@ -167,7 +168,7 @@ fn title_line(ui: &mut egui::Ui, title: &str, sub: &str, dot: Color32) {
 fn header_chat(ui: &mut egui::Ui, s: &SessionView, l: &Layout, now_ms: f64) {
     let (proj, area) = l.chat(&s.session_id).map(|c| (c.project_name.clone(), c.area.clone())).unwrap_or_default();
     let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
-    title_line(ui, if s.name.is_empty() { "(untitled chat)" } else { &s.name }, &place, status_color(status_of(s)));
+    title_line(ui, if s.name.is_empty() { "(untitled chat)" } else { &s.name }, &place, status_color(status_of(s), s.level == crate::backend::Level::Failed));
     let _ = now_ms;
 }
 
@@ -221,7 +222,7 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, sub: &Subject, n
         }
         Subject::Area { project, area } => {
             for c in l.chats.iter().filter(|c| &c.project == project && &c.area == area) {
-                if ui.add(egui::Label::new(RichText::new(format!("●  {}", c.title)).size(13.0).color(status_color(c.status))).sense(egui::Sense::click())).clicked() { out.push(HomeAction::SelectChat(c.id.clone())); }
+                if ui.add(egui::Label::new(RichText::new(format!("●  {}", c.title)).size(13.0).color(status_color(c.status, c.failed))).sense(egui::Sense::click())).clicked() { out.push(HomeAction::SelectChat(c.id.clone())); }
             }
         }
         Subject::Project(p) => {

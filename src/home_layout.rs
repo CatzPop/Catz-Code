@@ -33,7 +33,7 @@ pub const CHIP_H: f32 = 24.0;
 pub const STATUS_CARD_H: f32 = 52.0;
 pub const STATUS_STEP: f32 = 62.0;
 pub const STATUS_GAP: f32 = 34.0;
-/// The Done column of status mode shows at most this many cards (newest first); `Layout::more_done` counts the rest.
+/// The Done column of status mode shows at most this many planned cards after its chats (chats are never hidden); `Layout::more_done` counts the rest.
 pub const DONE_CAP: usize = 40;
 
 // ---------- small enums
@@ -121,8 +121,10 @@ pub struct ChatBox {
     /// Topic path below the area ("" when the chat sits directly in it).
     pub part: String,
     pub status: Status,
-    /// Needs you because a turn stopped early (limit hit), not because it asks something.
+    /// The last turn stopped early (out of tokens / limit hit or another API error), live or not: painted red.
     pub failed: bool,
+    /// The ✕ that deletes the chat from the dashboard (finished or failed chats that aren't still running in a terminal).
+    pub del: Option<Rect>,
     pub rect: Rect,
     /// Centre of the link dot on the card's left edge.
     pub dot: Pos2,
@@ -146,7 +148,7 @@ pub struct ActionButton { pub chat: String, pub rect: Rect, pub kind: ButtonKind
 #[derive(Clone, Debug)]
 pub struct PlannedBox { pub project: String, pub project_name: String, pub area: String, pub part_id: u32, pub title: String, pub rect: Rect }
 
-/// "4 finished · 2 planned · show" (collapsed) or "Hide finished and planned" (open).
+/// "2 planned · show" (collapsed) or "Hide planned" (open). Chats are never folded.
 #[derive(Clone, Debug)]
 pub struct FoldBox { pub project: String, pub rect: Rect, pub finished: usize, pub planned: usize, pub expanded: bool, pub label: String }
 
@@ -194,7 +196,7 @@ pub struct Layout {
     pub links: Vec<LinkRoute>,
     /// Links whose chats aren't both on screen (folded away).
     pub links_hidden: usize,
-    /// Status mode: Done cards beyond `DONE_CAP`.
+    /// Status mode: planned cards beyond `DONE_CAP`.
     pub more_done: usize,
     link_pairs: HashSet<(String, String)>,
 }
@@ -207,7 +209,7 @@ pub struct Drag { pub from: String, pub start: Pos2, pub pos: Pos2 }
 pub struct HomeState {
     pub mode: Mode,
     pub tab: Tab,
-    /// Projects whose finished/planned rows are shown.
+    /// Projects whose planned rows are shown.
     pub expanded: BTreeSet<String>,
     pub sel_chat: Option<String>,
     pub sel_project: Option<String>,
@@ -234,6 +236,8 @@ pub enum HomeAction {
     /// Answer a question (from the inspector; the inline "Answer" button only selects the chat).
     Answer { chat: String, request_id: Option<String>, text: String },
     SendReply { chat: String, text: String },
+    /// Remove a finished chat from the dashboard (stops it if it is ours; the transcript stays).
+    DeleteChat(String),
     AddLink { a: String, b: String },
     RemoveLink { a: String, b: String },
     TopicAdd { project: String, path: String },
@@ -297,6 +301,7 @@ pub enum Hit {
     Dot(String),
     Button(String, ButtonKind, Option<String>),
     Fold(String),
+    Delete(String),
     Chat(String),
     Now(String),
     Planned { project: String, area: String, part_id: u32 },
@@ -311,6 +316,7 @@ impl Layout {
         if let Some(c) = self.chats.iter().find(|c| dot(c)) { return Hit::Dot(c.id.clone()); }
         if let Some(b) = self.buttons.iter().find(|b| b.rect.contains(p)) { return Hit::Button(b.chat.clone(), b.kind, b.request_id.clone()); }
         if let Some(f) = self.folds.iter().find(|f| f.rect.contains(p)) { return Hit::Fold(f.project.clone()); }
+        if let Some(c) = self.chats.iter().find(|c| c.del.is_some_and(|d| d.contains(p))) { return Hit::Delete(c.id.clone()); }
         if let Some(c) = self.chats.iter().find(|c| c.rect.contains(p)) { return Hit::Chat(c.id.clone()); }
         if let Some(n) = self.nows.iter().find(|n| n.rect.contains(p)) { return Hit::Now(n.chat.clone()); }
         if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
@@ -340,6 +346,7 @@ impl Layout {
             Hit::Button(chat, ButtonKind::Allow, rid) => HomeAction::Allow { chat: chat.clone(), request_id: rid.clone() },
             Hit::Button(chat, ButtonKind::Answer, _) => HomeAction::SelectChat(chat.clone()),
             Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
+            Hit::Delete(id) => HomeAction::DeleteChat(id.clone()),
             Hit::Chat(id) | Hit::Now(id) => HomeAction::SelectChat(id.clone()),
             Hit::Planned { project, area, .. } => HomeAction::OpenPlan { project: project.clone(), area: area.clone() },
             Hit::Area { project, area } => HomeAction::SelectArea { project: project.clone(), area: area.clone() },
@@ -398,10 +405,17 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
     let s = it.s;
     ChatBox {
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
-        status: it.status, failed: it.status == Status::Need && s.level == Level::Failed, rect, dot: pos2(rect.min.x, rect.center().y),
+        status: it.status, failed: s.level == Level::Failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, rect),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_today.map(|(a, b)| a + b), model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
     }
+}
+
+pub const DEL_W: f32 = 18.0;
+/// Where a chat's delete ✕ sits (bottom-right corner), when it can be deleted: finished or stopped early, and not still open in a terminal.
+fn del_rect(s: &SessionView, st: Status, rect: Rect) -> Option<Rect> {
+    let can = (st == Status::Done || s.level == Level::Failed) && (s.is_our_chat || !s.live);
+    can.then(|| Rect::from_min_size(pos2(rect.max.x - DEL_W - 6.0, rect.max.y - DEL_W - 4.0), vec2(DEL_W, DEL_W)))
 }
 
 fn ask_of(c: &Ctx, s: &SessionView) -> Ask { c.asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s)) }
@@ -440,9 +454,9 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         let items = by_proj.get(key).unwrap_or(&empty);
         let parts = planned_parts(c.snap, key);
         let expanded = c.st.expanded.contains(key);
-        let has_active = items.iter().any(|i| i.status.active());
         let selected = c.st.sel_project.as_deref() == Some(key.as_str()) || items.iter().any(|i| c.st.sel_chat.as_deref() == Some(&i.s.session_id) && i.status.active());
-        if !has_active && !expanded && c.st.sel_project.as_deref() != Some(key.as_str()) { quiet.push((key.as_str(), name.as_str())); continue; }
+        // Chats stay until the user deletes them; only projects without any chat sit in the quiet row (planned parts are folded).
+        if items.is_empty() && !expanded && c.st.sel_project.as_deref() != Some(key.as_str()) { quiet.push((key.as_str(), name.as_str())); continue; }
 
         // areas in topic order, then anything unknown, then General
         let mut areas: Vec<String> = c.snap.topics.roots(key).iter().map(|n| n.name.clone()).collect();
@@ -460,7 +474,6 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             let mut st_area: Option<Status> = None;
             let mut rows: Vec<f32> = vec![]; // centre y of each row in this area
             for it in items.iter().filter(|i| same(&i.area, area)) {
-                if !(it.status.active() || expanded) { continue; }
                 let rect = Rect::from_min_size(pos2(X_C, y), vec2(W_C, CHAT_H));
                 let cb = chat_box(c, it, key, name, rect);
                 if it.status.active() {
@@ -495,13 +508,11 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             first_cy.get_or_insert(rows[0]);
             last_cy = rows[rows.len() - 1];
         }
-        let show_fold = finished + n_planned > 0;
+        let show_fold = n_planned > 0;
         let fold_cy;
         if show_fold {
             let frect = Rect::from_min_size(pos2(X_C, y + 2.0), vec2(W_C, FOLD_H));
-            let label = if expanded { "Hide finished and planned".to_string() } else {
-                let mut p = vec![]; if finished > 0 { p.push(format!("{finished} finished")); } if n_planned > 0 { p.push(format!("{n_planned} planned")); } format!("{} · show", p.join(" · "))
-            };
+            let label = if expanded { "Hide planned".to_string() } else { format!("{n_planned} planned · show") };
             fold_cy = frect.center().y;
             l.folds.push(FoldBox { project: key.clone(), rect: frect, finished, planned: n_planned, expanded, label });
             y += FOLD_H + 6.0;
@@ -557,7 +568,6 @@ fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap
         for it in items {
             let ci = col_of(it.status);
             counts[ci] += 1;
-            if ci == 2 { done_n += 1; if done_n > DONE_CAP { l.more_done += 1; continue; } }
             let rect = Rect::from_min_size(pos2(col_x(ci), ys[ci]), vec2(cw, STATUS_CARD_H));
             ys[ci] += STATUS_STEP;
             let cb = chat_box(c, it, key, name, rect);
@@ -613,19 +623,19 @@ mod tests {
     fn tree_columns_and_fold() {
         let (s, l) = tree_layout(&HomeState::default());
         assert!(!l.empty);
-        // active chats only, finished and planned folded
+        // every chat stays (finished ones too, until deleted); only planned parts are folded
         let active = s.sessions.iter().filter(|x| status_of(x).active()).count();
-        assert_eq!(l.chats.len(), active);
-        assert!(l.chats.iter().all(|c| c.status.active()));
+        assert_eq!(l.chats.len(), s.sessions.len());
+        assert!(l.chats.iter().any(|c| c.status == Status::Done));
         assert_eq!(l.nows.len(), active);
         assert!(l.planned.is_empty());
-        // 14 projects: 4 with something running, 10 quiet (9 chips + ... see demo) -> projects + chips = 14
+        // projects with any chat are shown, the rest are quiet chips
+        let with_chats = s.projects.iter().filter(|p| s.sessions.iter().any(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&p.path))).count();
         assert_eq!(l.projects.len() + l.quiet.len(), 14);
-        assert_eq!(l.projects.len(), 4);
+        assert_eq!(l.projects.len(), with_chats);
         let beyond = l.projects.iter().find(|p| p.name == "Beyond").unwrap();
         let fold = l.folds.iter().find(|f| f.project == beyond.path).unwrap();
-        assert!(fold.label.ends_with("· show"), "{}", fold.label);
-        assert!(fold.label.contains("finished") && fold.label.contains("planned"), "{}", fold.label);
+        assert!(fold.label.ends_with("planned · show") && !fold.label.contains("finished"), "{}", fold.label);
         // columns stay in their x ranges and rows do not overlap
         assert!(l.chats.iter().all(|c| c.rect.min.x == X_C && c.rect.width() == W_C));
         assert!(l.nows.iter().all(|n| n.rect.min.x == X_N));
@@ -635,6 +645,7 @@ mod tests {
         rects.extend(l.areas.iter().map(|a| a.rect));
         rects.extend(l.quiet.iter().map(|q| q.rect));
         no_overlap(&rects);
+        rects.extend(l.chats.iter().filter_map(|c| c.del));
         // everything inside the content size
         assert!(rects.iter().all(|r| r.max.y <= l.size.y && r.max.x <= l.size.x));
         // an area is centred on its rows
@@ -656,7 +667,7 @@ mod tests {
         let n = s.sessions.iter().filter(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&beyond)).count();
         assert_eq!(l.chats.iter().filter(|c| c.project == beyond).count(), n, "all 11 Beyond chats");
         assert!(!l.planned.is_empty());
-        assert_eq!(l.folds.iter().find(|f| f.project == beyond).unwrap().label, "Hide finished and planned");
+        assert_eq!(l.folds.iter().find(|f| f.project == beyond).unwrap().label, "Hide planned");
         let mut rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).chain(l.planned.iter().map(|p| p.rect)).chain(l.folds.iter().map(|f| f.rect)).chain(l.projects.iter().map(|p| p.rect)).chain(l.areas.iter().map(|a| a.rect)).collect();
         rects.extend(l.quiet.iter().map(|q| q.rect));
         no_overlap(&rects);
@@ -687,7 +698,7 @@ mod tests {
         }
         for c in &l.chats {
             let f = l.fibres.iter().find(|f| f.to == pos2(X_C, c.rect.center().y)).expect("area->chat fibre");
-            let want = match c.status { Status::Need => FibreKind::Need, _ => FibreKind::Work };
+            let want = match c.status { Status::Need => FibreKind::Need, Status::Work => FibreKind::Work, _ => FibreKind::Done };
             assert_eq!(f.kind, want);
             assert!(f.from.x == X_A + W_A);
         }
@@ -766,7 +777,7 @@ mod tests {
         let mut st = HomeState::default();
         let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
         let ids: Vec<&ChatBox> = l.chats.iter().collect();
-        let (from, to) = (ids[0], ids[ids.len() - 1]);
+        let (from, to) = (ids[0], *ids.iter().rev().find(|c| c.status.active()).unwrap());
         // pressing off a dot does not start a drag; the dot lies on the card edge and a bit outside
         assert!(!st.drag_begin(&l, from.rect.center()));
         assert!(st.drag.is_none());
@@ -812,9 +823,8 @@ mod tests {
     #[test]
     fn hidden_link_is_counted_not_drawn() {
         let (mut s, a) = demo();
-        let done = s.sessions.iter().find(|x| status_of(x) == Status::Done).unwrap().session_id.clone();
         let work = s.sessions.iter().find(|x| status_of(x) == Status::Work).unwrap().session_id.clone();
-        s.links.push(crate::backend::LinkView { a: done, b: work, budget: 8, max_budget: 8, queued: 0 });
+        s.links.push(crate::backend::LinkView { a: "deleted-chat".into(), b: work, budget: 8, max_budget: 8, queued: 0 });
         let l = build(&s, &a, &HomeState::default(), 1600.0, home_demo::NOW);
         assert_eq!(l.links_hidden, 1);
         assert_eq!(l.links.len(), s.links.len() - 1);
@@ -882,8 +892,13 @@ mod tests {
         let l = build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW);
         assert_eq!(l.chats.len(), 11);
 
-        // a lone quiet project (nothing running) is a chip only
+        // nothing running: the finished chats stay, each with its delete ✕
         s.sessions.iter_mut().for_each(|x| { x.live = false; x.level = Level::Done; });
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        assert!(l.projects.len() == 1 && l.quiet.is_empty() && l.chats.len() == 11);
+        assert!(l.chats.iter().all(|c| c.del.is_some() && c.status == Status::Done));
+        // a project without chats is a chip only
+        s.sessions.clear();
         let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
         assert!(l.projects.is_empty() && l.quiet.len() == 1 && l.chats.is_empty());
     }
@@ -899,14 +914,40 @@ mod tests {
     }
 
     #[test]
-    fn status_done_column_is_capped() {
+    fn status_done_column_never_hides_chats() {
         let (mut s, a) = demo();
         let base = s.sessions.iter().find(|x| status_of(x) == Status::Done).unwrap().clone();
         for i in 0..60 { let mut c = base.clone(); c.session_id = format!("old-{i}"); s.sessions.push(c); }
         let l = build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW);
-        let shown = l.chats.iter().filter(|c| c.status != Status::Need && c.status != Status::Work).count() + l.planned.len();
-        assert_eq!(shown, DONE_CAP);
-        assert!(l.more_done > 0);
+        let done = s.sessions.iter().filter(|x| status_of(x) == Status::Done).count();
+        assert_eq!(l.chats.iter().filter(|c| c.status == Status::Done).count(), done);
+        assert!(l.planned.len() <= DONE_CAP);
+    }
+
+    #[test]
+    fn delete_cross_on_finished_and_failed_chats_only() {
+        let (mut s, a) = demo();
+        // a closed chat whose last turn hit the limit: kept, red, deletable
+        let mut f = s.sessions.iter().find(|x| status_of(x) == Status::Done).unwrap().clone();
+        f.session_id = "limit-closed".into(); f.live = false; f.level = Level::Failed; s.sessions.push(f);
+        for mode in [Mode::Tree, Mode::Status] {
+            let l = build(&s, &a, &HomeState { mode, ..Default::default() }, 1600.0, home_demo::NOW);
+            for c in &l.chats {
+                let sv = s.sessions.iter().find(|x| x.session_id == c.id).unwrap();
+                assert_eq!(c.failed, sv.level == Level::Failed, "{}", c.id);
+                if c.status == Status::Work { assert!(c.del.is_none()); }
+                if let Some(d) = c.del {
+                    assert!(c.rect.contains(d.min) && c.rect.contains(d.max), "✕ inside its card");
+                    assert_eq!(l.click(d.center()), Some(HomeAction::DeleteChat(c.id.clone())));
+                    assert_eq!(l.drop_target(d.center(), "someone-else"), None);
+                    assert!(!l.buttons.iter().any(|b| b.rect.intersects(d)), "✕ clear of Allow/Answer");
+                }
+            }
+            let lc = l.chat("limit-closed").unwrap();
+            assert!(lc.failed && lc.del.is_some() && lc.status == Status::Done);
+            assert!(l.chats.iter().any(|c| c.status == Status::Done && c.del.is_some()));
+        }
+        assert!(!HomeState::default().apply(&HomeAction::DeleteChat("x".into())), "delete goes to the backend");
     }
 
     #[test]
