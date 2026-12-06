@@ -24,6 +24,8 @@ pub const CHAT_H: f32 = 39.0;
 pub const PROJ_H: f32 = 58.0;
 pub const AREA_H: f32 = 30.0;
 pub const FOLD_H: f32 = 28.0;
+/// Width of the "+ New chat" box under a project's chats (shares the row with the planned fold).
+pub const NEW_W: f32 = 104.0;
 pub const GAP: f32 = 14.0;
 pub const TOP: f32 = 38.0;
 pub const BTN_W: f32 = 62.0;
@@ -152,6 +154,10 @@ pub struct PlannedBox { pub project: String, pub project_name: String, pub area:
 #[derive(Clone, Debug)]
 pub struct FoldBox { pub project: String, pub rect: Rect, pub finished: usize, pub planned: usize, pub expanded: bool, pub label: String }
 
+/// "+ New chat" box at the bottom of a project's chat column (tree mode).
+#[derive(Clone, Debug)]
+pub struct NewBox { pub project: String, pub rect: Rect }
+
 #[derive(Clone, Debug)]
 pub struct QuietChip { pub project: String, pub name: String, pub rect: Rect }
 
@@ -190,6 +196,7 @@ pub struct Layout {
     pub planned: Vec<PlannedBox>,
     pub buttons: Vec<ActionButton>,
     pub folds: Vec<FoldBox>,
+    pub news: Vec<NewBox>,
     pub quiet_head: Option<Pos2>,
     pub quiet: Vec<QuietChip>,
     pub fibres: Vec<Fibre>,
@@ -301,6 +308,7 @@ pub enum Hit {
     Dot(String),
     Button(String, ButtonKind, Option<String>),
     Fold(String),
+    New(String),
     Delete(String),
     Chat(String),
     Now(String),
@@ -316,6 +324,7 @@ impl Layout {
         if let Some(c) = self.chats.iter().find(|c| dot(c)) { return Hit::Dot(c.id.clone()); }
         if let Some(b) = self.buttons.iter().find(|b| b.rect.contains(p)) { return Hit::Button(b.chat.clone(), b.kind, b.request_id.clone()); }
         if let Some(f) = self.folds.iter().find(|f| f.rect.contains(p)) { return Hit::Fold(f.project.clone()); }
+        if let Some(n) = self.news.iter().find(|n| n.rect.contains(p)) { return Hit::New(n.project.clone()); }
         if let Some(c) = self.chats.iter().find(|c| c.del.is_some_and(|d| d.contains(p))) { return Hit::Delete(c.id.clone()); }
         if let Some(c) = self.chats.iter().find(|c| c.rect.contains(p)) { return Hit::Chat(c.id.clone()); }
         if let Some(n) = self.nows.iter().find(|n| n.rect.contains(p)) { return Hit::Now(n.chat.clone()); }
@@ -346,6 +355,7 @@ impl Layout {
             Hit::Button(chat, ButtonKind::Allow, rid) => HomeAction::Allow { chat: chat.clone(), request_id: rid.clone() },
             Hit::Button(chat, ButtonKind::Answer, _) => HomeAction::SelectChat(chat.clone()),
             Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
+            Hit::New(p) => HomeAction::NewChat { project: Some(p.clone()) },
             Hit::Delete(id) => HomeAction::DeleteChat(id.clone()),
             Hit::Chat(id) | Hit::Now(id) => HomeAction::SelectChat(id.clone()),
             Hit::Planned { project, area, .. } => HomeAction::OpenPlan { project: project.clone(), area: area.clone() },
@@ -457,8 +467,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         let parts = planned_parts(c.snap, key);
         let expanded = c.st.expanded.contains(key);
         let selected = c.st.sel_project.as_deref() == Some(key.as_str()) || items.iter().any(|i| c.st.sel_chat.as_deref() == Some(&i.s.session_id) && i.status.active());
-        // Chats stay until the user deletes them; only projects without any chat sit in the quiet row (planned parts are folded).
-        if items.is_empty() && !expanded && c.st.sel_project.as_deref() != Some(key.as_str()) { quiet.push((key.as_str(), name.as_str())); continue; }
+        // Every project is on the tree, also one without chats, so "+ New chat" is always next to it.
 
         // areas in topic order, then anything unknown, then General
         let mut areas: Vec<String> = c.snap.topics.roots(key).iter().map(|n| n.name.clone()).collect();
@@ -510,13 +519,19 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             first_cy.get_or_insert(rows[0]);
             last_cy = rows[rows.len() - 1];
         }
+        // bottom row: the planned fold (left) and "+ New chat" (right; not for chats outside every project)
         let show_fold = n_planned > 0;
+        let show_new = !key.is_empty();
         let fold_cy;
-        if show_fold {
-            let frect = Rect::from_min_size(pos2(X_C, y + 2.0), vec2(W_C, FOLD_H));
-            let label = if expanded { "Hide planned".to_string() } else { format!("{n_planned} planned · show") };
-            fold_cy = frect.center().y;
-            l.folds.push(FoldBox { project: key.clone(), rect: frect, finished, planned: n_planned, expanded, label });
+        if show_fold || show_new {
+            let row = Rect::from_min_size(pos2(X_C, y + 2.0), vec2(W_C, FOLD_H));
+            fold_cy = row.center().y;
+            if show_new { l.news.push(NewBox { project: key.clone(), rect: Rect::from_min_size(pos2(row.max.x - NEW_W, row.min.y), vec2(NEW_W, FOLD_H)) }); }
+            if show_fold {
+                let fw = if show_new { W_C - NEW_W - 8.0 } else { W_C };
+                let label = if expanded { "Hide planned".to_string() } else { format!("{n_planned} planned · show") };
+                l.folds.push(FoldBox { project: key.clone(), rect: Rect::from_min_size(row.min, vec2(fw, FOLD_H)), finished, planned: n_planned, expanded, label });
+            }
             y += FOLD_H + 6.0;
         } else { fold_cy = y; }
         let pcy = match first_cy { Some(f) => (f + last_cy) / 2.0, None => fold_cy };
@@ -631,18 +646,24 @@ mod tests {
         assert!(l.chats.iter().any(|c| c.status == Status::Done));
         assert_eq!(l.nows.len(), active);
         assert!(l.planned.is_empty());
-        // projects with any chat are shown, the rest are quiet chips
+        // every project is on the tree (also those without chats), none are chips
         let with_chats = s.projects.iter().filter(|p| s.sessions.iter().any(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&p.path))).count();
-        assert_eq!(l.projects.len() + l.quiet.len(), 14);
-        assert_eq!(l.projects.len(), with_chats);
+        assert!(l.quiet.is_empty() && with_chats <= 14);
+        assert_eq!(l.projects.len(), 14);
         let beyond = l.projects.iter().find(|p| p.name == "Beyond").unwrap();
         let fold = l.folds.iter().find(|f| f.project == beyond.path).unwrap();
         assert!(fold.label.ends_with("planned · show") && !fold.label.contains("finished"), "{}", fold.label);
+        // every shown project (not "Other") gets a "+ New chat" box that opens a new chat there
+        assert_eq!(l.news.len(), l.projects.iter().filter(|p| !p.path.is_empty()).count());
+        let nb = l.news.iter().find(|n| n.project == beyond.path).unwrap();
+        assert_eq!(l.click(nb.rect.center()), Some(HomeAction::NewChat { project: Some(beyond.path.clone()) }));
+        assert!(nb.rect.min.x >= fold.rect.max.x);
         // columns stay in their x ranges and rows do not overlap
         assert!(l.chats.iter().all(|c| c.rect.min.x == X_C && c.rect.width() == W_C));
         assert!(l.nows.iter().all(|n| n.rect.min.x == X_N));
         let mut rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).collect();
         rects.extend(l.folds.iter().map(|f| f.rect));
+        rects.extend(l.news.iter().map(|n| n.rect));
         rects.extend(l.projects.iter().map(|p| p.rect));
         rects.extend(l.areas.iter().map(|a| a.rect));
         rects.extend(l.quiet.iter().map(|q| q.rect));
@@ -679,16 +700,12 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_quiet_project_promotes_it() {
+    fn project_without_chats_is_on_the_tree_with_new_chat() {
         let (s, l) = tree_layout(&HomeState::default());
-        let chip = l.quiet[0].clone();
-        assert_eq!(l.hit(chip.rect.center()), Hit::Quiet(chip.project.clone()));
-        let mut st = HomeState::default();
-        st.apply(&l.click(chip.rect.center()).unwrap());
-        let a = home_demo::demo_asks();
-        let l2 = build(&s, &a, &st, 1600.0, home_demo::NOW);
-        assert!(l2.projects.iter().any(|p| p.path == chip.project && p.selected));
-        assert!(!l2.quiet.iter().any(|q| q.project == chip.project));
+        let empty = s.projects.iter().find(|p| !s.sessions.iter().any(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&p.path))).unwrap();
+        assert!(l.projects.iter().any(|p| p.path == empty.path));
+        let nb = l.news.iter().find(|n| n.project == empty.path).unwrap();
+        assert_eq!(l.click(nb.rect.center()), Some(HomeAction::NewChat { project: Some(empty.path.clone()) }));
     }
 
     #[test]
@@ -899,10 +916,10 @@ mod tests {
         let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
         assert!(l.projects.len() == 1 && l.quiet.is_empty() && l.chats.len() == 11);
         assert!(l.chats.iter().all(|c| c.del.is_some() && c.status == Status::Done));
-        // a project without chats is a chip only
+        // a project without chats still sits on the tree with its + New chat
         s.sessions.clear();
         let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
-        assert!(l.projects.is_empty() && l.quiet.len() == 1 && l.chats.is_empty());
+        assert!(l.projects.len() == 1 && l.quiet.is_empty() && l.news.len() == 1 && l.chats.is_empty());
     }
 
     #[test]
