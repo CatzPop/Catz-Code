@@ -7,6 +7,8 @@ mod backend;
 mod board;
 mod chat;
 mod chathost;
+#[allow(dead_code)]
+mod console;
 mod game_bridge;
 #[allow(dead_code)]
 mod links;

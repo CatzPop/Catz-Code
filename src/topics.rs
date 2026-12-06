@@ -1,0 +1,379 @@
+// Topic tree per project: project -> nested sub-categories -> chats. Pure model plus load/save of `topics.json`.
+// A chat's topic is a path string "Parent/Child" kept in chat-meta `topic` (empty = no topic, sits at the project root).
+// Structure edits (rename / move / delete) return a `Remap` the caller applies to every chat's stored path, so no chat is lost.
+// Callers: skip `save` under backend::PASSIVE; never call from the UI thread (file IO).
+#![allow(dead_code)]
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const MAX_NAME: usize = 60;
+pub const MAX_DEPTH: usize = 5;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Node {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Node>,
+}
+
+/// `projects` is keyed by the project key the dashboard already uses (its folder path).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Topics {
+    #[serde(default)]
+    pub projects: BTreeMap<String, Vec<Node>>,
+}
+
+/// "Rewrite every chat path under `from` to be under `to`" (to == "" = project root).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remap { pub from: String, pub to: String }
+
+impl Remap {
+    /// New topic path for a chat that currently has `chat_topic` (unchanged when it isn't under `from`).
+    pub fn apply(&self, chat_topic: &str) -> String {
+        let p = normalize(chat_topic);
+        if p == self.from { return self.to.clone(); }
+        match p.strip_prefix(&format!("{}/", self.from)) {
+            Some(rest) if self.to.is_empty() => rest.to_string(),
+            Some(rest) => format!("{}/{}", self.to, rest),
+            None => p,
+        }
+    }
+}
+
+/// Canonical path: segments trimmed, empties dropped, joined with '/'.
+pub fn normalize(path: &str) -> String {
+    path.split('/').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+fn segs(path: &str) -> Vec<String> { normalize(path).split('/').filter(|s| !s.is_empty()).map(String::from).collect() }
+
+/// Ok(trimmed name) or why it isn't allowed.
+pub fn check_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() { return Err("Topic name is empty".into()); }
+    if n.contains('/') || n.contains('\\') { return Err("Topic name can't contain / or \\".into()); }
+    if n.chars().count() > MAX_NAME { return Err(format!("Topic name is longer than {MAX_NAME} characters")); }
+    Ok(n.to_string())
+}
+
+fn same(a: &str, b: &str) -> bool { a.to_lowercase() == b.to_lowercase() }
+fn find<'a>(list: &'a [Node], name: &str) -> Option<usize> { list.iter().position(|n| same(&n.name, name)) }
+
+fn list_at<'a>(root: &'a mut Vec<Node>, path: &[String]) -> Option<&'a mut Vec<Node>> {
+    let mut cur = root;
+    for s in path {
+        let i = find(cur, s)?;
+        cur = &mut cur[i].children;
+    }
+    Some(cur)
+}
+fn list_at_ref<'a>(root: &'a [Node], path: &[String]) -> Option<&'a [Node]> {
+    let mut cur = root;
+    for s in path { cur = &cur[find(cur, s)?].children; }
+    Some(cur)
+}
+fn depth_of(n: &Node) -> usize { 1 + n.children.iter().map(depth_of).max().unwrap_or(0) }
+
+/// Merge `src` into `dst` (same name, case-insensitive: children merge recursively).
+fn insert_merge(dst: &mut Vec<Node>, src: Node) {
+    match find(dst, &src.name) {
+        Some(i) => for c in src.children { insert_merge(&mut dst[i].children, c); },
+        None => dst.push(src),
+    }
+}
+fn sort_nodes(v: &mut Vec<Node>) {
+    v.sort_by_key(|n| n.name.to_lowercase());
+    for n in v { sort_nodes(&mut n.children); }
+}
+
+impl Topics {
+    pub fn roots(&self, project: &str) -> &[Node] { self.projects.get(project).map(|v| v.as_slice()).unwrap_or(&[]) }
+
+    pub fn exists(&self, project: &str, path: &str) -> bool {
+        let p = segs(path);
+        !p.is_empty() && list_at_ref(self.roots(project), &p[..p.len() - 1]).is_some_and(|l| find(l, &p[p.len() - 1]).is_some())
+    }
+
+    /// Every topic path of the project, depth-first, siblings in name order ("A", "A/B", "C").
+    pub fn paths(&self, project: &str) -> Vec<String> {
+        fn walk(l: &[Node], pre: &str, out: &mut Vec<String>) {
+            for n in l {
+                let p = if pre.is_empty() { n.name.clone() } else { format!("{pre}/{}", n.name) };
+                out.push(p.clone());
+                walk(&n.children, &p, out);
+            }
+        }
+        let mut out = vec![];
+        walk(self.roots(project), "", &mut out);
+        out
+    }
+
+    /// Create `path` and any missing parents; returns the canonical path (existing case kept). Idempotent.
+    pub fn add(&mut self, project: &str, path: &str) -> Result<String, String> {
+        let p = segs(path);
+        if p.is_empty() { return Err("Topic path is empty".into()); }
+        if p.len() > MAX_DEPTH { return Err(format!("Topics nest at most {MAX_DEPTH} levels")); }
+        let mut names = vec![];
+        for s in &p { names.push(check_name(s)?); }
+        let mut cur = self.projects.entry(project.to_string()).or_default();
+        let mut canon = vec![];
+        for n in names {
+            let i = match find(cur, &n) {
+                Some(i) => i,
+                None => { cur.push(Node { name: n.clone(), children: vec![] }); sort_nodes(cur); find(cur, &n).unwrap() }
+            };
+            canon.push(cur[i].name.clone());
+            cur = &mut cur[i].children;
+        }
+        Ok(canon.join("/"))
+    }
+
+    /// Rename the last segment of `path`. Chats follow through the returned Remap.
+    pub fn rename(&mut self, project: &str, path: &str, new_name: &str) -> Result<Remap, String> {
+        let new_name = check_name(new_name)?;
+        let p = segs(path);
+        let (last, parent) = p.split_last().ok_or("Topic path is empty")?;
+        let root = self.projects.get_mut(project).ok_or("Unknown topic")?;
+        let list = list_at(root, parent).ok_or("Unknown topic")?;
+        let i = find(list, last).ok_or("Unknown topic")?;
+        if let Some(j) = find(list, &new_name) { if j != i { return Err(format!("\"{new_name}\" already exists here")); } }
+        list[i].name = new_name.clone();
+        sort_nodes(list);
+        let from = p.join("/");
+        let to = if parent.is_empty() { new_name } else { format!("{}/{}", parent.join("/"), new_name) };
+        Ok(Remap { from, to })
+    }
+
+    /// Move `path` (with everything under it) below `new_parent` ("" = project root). A same-named sibling there is merged.
+    pub fn move_to(&mut self, project: &str, path: &str, new_parent: &str) -> Result<Remap, String> {
+        let p = segs(path);
+        let np = segs(new_parent);
+        let (last, parent) = p.split_last().ok_or("Topic path is empty")?;
+        if np.len() >= p.len() && np.iter().zip(&p).all(|(a, b)| same(a, b)) {
+            return Err("Can't move a topic into itself".into());
+        }
+        if parent.len() == np.len() && parent.iter().zip(&np).all(|(a, b)| same(a, b)) { return Ok(Remap { from: p.join("/"), to: p.join("/") }); }
+        let root = self.projects.get_mut(project).ok_or("Unknown topic")?;
+        // Validate before touching anything.
+        let node = {
+            let l = list_at(root, parent).ok_or("Unknown topic")?;
+            let i = find(l, last).ok_or("Unknown topic")?;
+            l[i].clone()
+        };
+        if list_at(root, &np).is_none() { return Err("Unknown target topic".into()); }
+        if np.len() + depth_of(&node) > MAX_DEPTH { return Err(format!("Topics nest at most {MAX_DEPTH} levels")); }
+        let l = list_at(root, parent).unwrap();
+        let i = find(l, last).unwrap();
+        let node = l.remove(i);
+        let name = node.name.clone();
+        let dst = list_at(root, &np).unwrap();
+        insert_merge(dst, node);
+        sort_nodes(dst);
+        let to = if np.is_empty() { name } else { format!("{}/{}", np.join("/"), name) };
+        Ok(Remap { from: p.join("/"), to })
+    }
+
+    /// Delete one topic; its sub-topics and chats move up to its parent (merged by name). Never drops a chat.
+    pub fn delete(&mut self, project: &str, path: &str) -> Result<Remap, String> {
+        let p = segs(path);
+        let (last, parent) = p.split_last().ok_or("Topic path is empty")?;
+        let root = self.projects.get_mut(project).ok_or("Unknown topic")?;
+        let list = list_at(root, parent).ok_or("Unknown topic")?;
+        let i = find(list, last).ok_or("Unknown topic")?;
+        let node = list.remove(i);
+        for c in node.children { insert_merge(list, c); }
+        sort_nodes(list);
+        if self.projects.get(project).is_some_and(|r| r.is_empty()) { self.projects.remove(project); }
+        Ok(Remap { from: p.join("/"), to: parent.join("/") })
+    }
+
+    /// Chat paths that no longer name a topic fall back to their nearest existing ancestor ("" = root).
+    pub fn resolve(&self, project: &str, chat_topic: &str) -> String {
+        let mut p = segs(chat_topic);
+        while !p.is_empty() && !self.exists(project, &p.join("/")) { p.pop(); }
+        p.join("/")
+    }
+
+    /// Topic for a new chat from its title: the best-matching existing topic, or None when nothing fits.
+    /// `chats` = (topic path, title) of this project's existing chats; their titles teach each topic its vocabulary.
+    pub fn suggest(&self, project: &str, title: &str, chats: &[(&str, &str)]) -> Option<String> {
+        let words = tokens(title);
+        if words.is_empty() { return None; }
+        let mut best: Option<(u32, usize, String)> = None;
+        for path in self.paths(project) {
+            let parts: Vec<&str> = path.split('/').collect();
+            let mut score = 0u32;
+            let mut leaf_hit = false;
+            for (i, part) in parts.iter().enumerate() {
+                let hits = tokens(part).iter().filter(|t| words.contains(t)).count() as u32;
+                if i + 1 == parts.len() { leaf_hit = hits > 0; score += hits * 4; } else { score += hits * 2; }
+            }
+            let mut learned = 0u32;
+            for (cp, ct) in chats {
+                let cp = normalize(cp);
+                if cp == path || cp.starts_with(&format!("{path}/")) {
+                    learned += tokens(ct).iter().filter(|t| words.contains(t)).count() as u32;
+                }
+            }
+            score += learned.min(6);
+            if !leaf_hit && learned < 2 { continue; }
+            let cand = (score, parts.len(), path);
+            if best.as_ref().is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) { best = Some(cand); }
+        }
+        best.map(|b| b.2)
+    }
+
+    /// Read `topics.json`. A file that exists but doesn't parse is moved aside (never overwritten) and an empty tree returned.
+    pub fn load(file: &Path) -> Topics {
+        let Ok(s) = std::fs::read_to_string(file) else { return Topics::default() };
+        match serde_json::from_str::<Topics>(s.trim_start_matches('\u{feff}')) {
+            Ok(t) => t,
+            Err(_) => {
+                let bad = file.with_extension(format!("json.bad-{}", crate::util::now_ms() as u64));
+                let _ = std::fs::rename(file, bad);
+                Topics::default()
+            }
+        }
+    }
+
+    /// Write via per-process temp file + rename.
+    pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        let s = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, s)?;
+        std::fs::rename(&tmp, file)
+    }
+}
+
+const STOP: &[&str] = &["the", "and", "for", "with", "from", "into", "this", "that", "new", "add", "fix", "use", "make", "chat", "test", "tests"];
+
+/// Lowercase alphanumeric words of 3+ letters, minus filler, with a trailing plural 's' removed.
+fn tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3)
+        .map(|w| { let w = w.to_lowercase(); if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") { w[..w.len() - 1].to_string() } else { w } })
+        .filter(|w| !STOP.contains(&w.as_str())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const P: &str = "D:/proj";
+
+    fn tree() -> Topics {
+        let mut t = Topics::default();
+        for p in ["Game/Empire", "Game/Singularity", "Phone", "Board/Stages"] { t.add(P, p).unwrap(); }
+        t
+    }
+
+    #[test]
+    fn add_builds_parents_and_is_idempotent() {
+        let mut t = tree();
+        assert_eq!(t.paths(P), ["Board", "Board/Stages", "Game", "Game/Empire", "Game/Singularity", "Phone"]);
+        assert_eq!(t.add(P, " game / empire ").unwrap(), "Game/Empire");
+        assert_eq!(t.paths(P).len(), 6);
+        assert!(t.add(P, "").is_err());
+        assert!(t.add(P, "a/b/c/d/e/f").is_err());
+        assert!(t.add(P, "a\\b").is_err());
+    }
+
+    #[test]
+    fn rename_remaps_subtree() {
+        let mut t = tree();
+        let r = t.rename(P, "Game", "Games").unwrap();
+        assert_eq!(r.apply("Game"), "Games");
+        assert_eq!(r.apply("Game/Empire"), "Games/Empire");
+        assert_eq!(r.apply("Gamer"), "Gamer");
+        assert_eq!(r.apply("Phone"), "Phone");
+        assert!(t.exists(P, "Games/Empire") && !t.exists(P, "Game"));
+        assert!(t.rename(P, "Games", "phone").is_err());
+        assert!(t.rename(P, "Nope", "X").is_err());
+    }
+
+    #[test]
+    fn move_remaps_and_guards() {
+        let mut t = tree();
+        let r = t.move_to(P, "Game/Empire", "Board").unwrap();
+        assert_eq!(r.apply("Game/Empire"), "Board/Empire");
+        assert_eq!(r.apply("Game/Singularity"), "Game/Singularity");
+        assert!(t.exists(P, "Board/Empire") && !t.exists(P, "Game/Empire"));
+        assert!(t.move_to(P, "Game", "Game/Singularity").is_err());
+        assert!(t.move_to(P, "Game", "Game").is_err());
+        assert!(t.move_to(P, "Phone", "Nope").is_err());
+        let r = t.move_to(P, "Board/Empire", "").unwrap();
+        assert_eq!(r.apply("Board/Empire"), "Empire");
+        assert_eq!(t.move_to(P, "Empire", "").unwrap().apply("Empire"), "Empire");
+    }
+
+    #[test]
+    fn move_merges_same_name() {
+        let mut t = tree();
+        t.add(P, "Board/Phone/Layout").unwrap();
+        t.add(P, "Phone/Remote").unwrap();
+        let r = t.move_to(P, "Phone", "Board").unwrap();
+        assert_eq!(r.apply("Phone/Remote"), "Board/Phone/Remote");
+        assert!(t.exists(P, "Board/Phone/Layout") && t.exists(P, "Board/Phone/Remote") && !t.exists(P, "Phone"));
+    }
+
+    #[test]
+    fn move_depth_limit_changes_nothing() {
+        let mut t = Topics::default();
+        t.add(P, "A/B/C/D").unwrap();
+        t.add(P, "X/Y/Z").unwrap();
+        let before = t.clone();
+        assert!(t.move_to(P, "A", "X/Y/Z").is_err());
+        assert_eq!(t, before);
+    }
+
+    #[test]
+    fn delete_hoists_children_and_chats() {
+        let mut t = tree();
+        let r = t.delete(P, "Game").unwrap();
+        assert_eq!(r.apply("Game"), "");
+        assert_eq!(r.apply("Game/Empire"), "Empire");
+        assert!(t.exists(P, "Empire") && t.exists(P, "Singularity") && !t.exists(P, "Game"));
+        let r = t.delete(P, "Board/Stages").unwrap();
+        assert_eq!(r.apply("Board/Stages"), "Board");
+        assert!(t.delete(P, "Board/Nope").is_err());
+        for p in t.paths(P) { t.delete(P, &p).ok(); }
+        t.delete(P, "Phone").ok();
+    }
+
+    #[test]
+    fn resolve_falls_back_to_ancestor() {
+        let t = tree();
+        assert_eq!(t.resolve(P, "Game/Empire/Gone"), "Game/Empire");
+        assert_eq!(t.resolve(P, "Gone/Deeper"), "");
+        assert_eq!(t.resolve(P, ""), "");
+    }
+
+    #[test]
+    fn suggest_matches_title_and_learns_from_chats() {
+        let t = tree();
+        assert_eq!(t.suggest(P, "Empire game: tech tree", &[]).as_deref(), Some("Game/Empire"));
+        assert_eq!(t.suggest(P, "Phone page layout", &[]).as_deref(), Some("Phone"));
+        assert_eq!(t.suggest(P, "Fix the stages parser", &[]).as_deref(), Some("Board/Stages"));
+        assert_eq!(t.suggest(P, "Rewrite the updater", &[]), None);
+        assert_eq!(t.suggest(P, "", &[]), None);
+        let chats = [("Phone", "QR pairing for remote access"), ("Phone", "pairing codes expire")];
+        assert_eq!(t.suggest(P, "Pairing flow rework", &chats).as_deref(), Some("Phone"));
+        assert_eq!(t.suggest(P, "Pairing flow rework", &[]), None);
+        assert_eq!(t.suggest("other", "Empire", &[]), None);
+    }
+
+    #[test]
+    fn file_round_trip_and_bad_file_kept() {
+        let dir = std::env::temp_dir().join(format!("topics-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("topics.json");
+        assert_eq!(Topics::load(&f), Topics::default());
+        let t = tree();
+        t.save(&f).unwrap();
+        assert_eq!(Topics::load(&f), t);
+        std::fs::write(&f, "{ not json").unwrap();
+        assert_eq!(Topics::load(&f), Topics::default());
+        assert!(!f.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("bad-")).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
