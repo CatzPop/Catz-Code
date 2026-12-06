@@ -8,10 +8,13 @@ mod board;
 mod chat;
 mod chathost;
 mod game_bridge;
+#[allow(dead_code)]
+mod links;
 mod look;
 mod phone;
 mod popup;
 mod scaffold;
+mod topics;
 mod transcript;
 mod ui;
 mod update;
