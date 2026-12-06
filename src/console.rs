@@ -1,0 +1,319 @@
+//! Per-chat "console": shell commands a chat ran (Bash / PowerShell / Monitor), pure parsing from stream-json / transcript lines.
+//!
+//! Findings (checked against real transcripts and `hosts/<id>.out`, Claude Code 2.1.x, 2026-12):
+//! * Input lines are the same JSON shapes in `~/.claude/projects/<p>/<session>.jsonl` and `hosts/<id>.out` (`stream_event` lines in
+//!   `.out` are partial deltas: skip them). Only difference: the tool result's structured copy is `toolUseResult` in the transcript and
+//!   `tool_use_result` in `.out`; both are read.
+//! * Start: assistant `tool_use` named `Bash` / `PowerShell` (input `command`, `description`, optional `run_in_background:true`) or `Monitor`.
+//!   The same tool_use id can appear in several assistant lines (one per content block): dedupe by id.
+//! * Foreground end: user `tool_result` for that id. Structured result `{stdout, stderr, interrupted, ...}`; plain `content` is stdout+stderr.
+//!   Non-zero exit = `is_error:true` and content starting `Exit code N`. Zero exit has NO exit-code field, so it is shown as 0.
+//! * Background start: the tool_result arrives at once with `Command running in background with ID: <task> . Output is being written to:
+//!   <path>.output` (structured: `backgroundTaskId`, empty stdout). That is NOT the end. The output file (under `%TEMP%/claude/<hash>/<session>/tasks/`)
+//!   is the only live source: it is written while the command runs and survives the end.
+//! * Background end: a `<task-notification>` (task-id, tool-use-id, output-file, status, summary) arrives as a user string message when the
+//!   chat was idle, or as `queue-operation` `content` / `attachment` `queued_command` `prompt` mid-turn. status is `completed | failed | killed | stopped`;
+//!   the exit code only appears in the summary text (`... completed (exit code 0)` / `failed with exit code 1`). `TaskStop` (input `task_id`) kills a task.
+//! * LIVE vs LAST POLLED: transcript / `.out` carry NO output for a running background task. Live tail = read the `output_file` tail
+//!   ([`read_file_tail`], [`refresh_live`]). If the file is gone (temp cleanup) the only text is what a `Read` of it returned, which the
+//!   transcript holds as an ordinary tool_result and which is not linked back here. Foreground commands only show output when they finish.
+//! * Not verified (guess): the exact tool_result text of `Monitor` (treated as background, closed by its notification).
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell { Bash, PowerShell, Monitor }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Foreground call not answered yet, or background task not reported finished.
+    Running,
+    /// Finished; exit code (0 when not reported, see module doc).
+    Exited(i32),
+    /// Non-zero exit, error result, or notification status `failed` (code if known).
+    Failed(Option<i32>),
+    /// Interrupted, `TaskStop`ped, or notification status `killed` / `stopped`.
+    Killed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub tool_id: String,
+    pub shell: Shell,
+    pub command: String,
+    pub description: String,
+    pub background: bool,
+    pub task_id: Option<String>,
+    /// Where a background task's output grows live.
+    pub output_file: Option<String>,
+    pub state: State,
+    /// Last lines of output known from the stream (foreground result); for background use [`refresh_live`].
+    pub output_tail: String,
+    /// `output_tail` came from the live output file rather than the stream.
+    pub live: bool,
+    pub ts_start: Option<String>,
+    pub ts_end: Option<String>,
+}
+
+impl Entry {
+    pub fn is_running(&self) -> bool { self.state == State::Running }
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> { v.get(k).and_then(|x| x.as_str()) }
+
+/// Last `max_lines` lines of `text`, at most `max_chars` chars (cut from the front), trailing blank lines dropped.
+pub fn tail_text(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let t = text.replace("\r\n", "\n");
+    let lines: Vec<&str> = t.trim_end().lines().collect();
+    let from = lines.len().saturating_sub(max_lines);
+    let joined = lines[from..].join("\n");
+    let n = joined.chars().count();
+    if n <= max_chars { joined } else { joined.chars().skip(n - max_chars).collect() }
+}
+
+fn result_text(block: &Value) -> String {
+    match &block["content"] {
+        Value::String(t) => t.clone(),
+        Value::Array(a) => a.iter().filter_map(|c| s(c, "text")).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let a = text.find(&open)? + open.len();
+    let b = text[a..].find(&format!("</{name}>"))? + a;
+    Some(text[a..b].trim())
+}
+
+/// `Command running in background with ID: X. Output is being written to: PATH. You will ...` -> (id, path)
+fn bg_start(text: &str) -> Option<(String, Option<String>)> {
+    let rest = text.strip_prefix("Command running in background with ID:")?.trim_start();
+    let id: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
+    if id.is_empty() { return None; }
+    let path = rest.split("written to:").nth(1).and_then(|p| p.split(".output").next()).map(|p| format!("{}.output", p.trim()));
+    Some((id, path))
+}
+
+fn exit_code_in(text: &str) -> Option<i32> {
+    let i = text.rfind("exit code ").or_else(|| text.find("Exit code "))?;
+    let d: String = text[i + 10..].trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    d.parse().ok()
+}
+
+/// One parsed `<task-notification>`.
+#[derive(Debug, PartialEq)]
+pub struct Notification { pub task_id: String, pub tool_id: Option<String>, pub output_file: Option<String>, pub status: String, pub summary: String }
+
+/// All notifications inside one text (a message may hold several).
+pub fn notifications(text: &str) -> Vec<Notification> {
+    text.split("<task-notification>").skip(1).filter_map(|p| {
+        let p = p.split("</task-notification>").next()?;
+        Some(Notification {
+            task_id: tag(p, "task-id").unwrap_or("").to_string(),
+            tool_id: tag(p, "tool-use-id").map(String::from),
+            output_file: tag(p, "output-file").map(String::from),
+            status: tag(p, "status").unwrap_or("").to_string(),
+            summary: tag(p, "summary").unwrap_or("").to_string(),
+        })
+    }).collect()
+}
+
+/// Texts of a line that may carry notifications (all three shapes).
+fn notification_texts(e: &Value) -> Vec<&str> {
+    let mut v = vec![];
+    match s(e, "type") {
+        Some("user") => {
+            if let Some(c) = e["message"]["content"].as_str() { v.push(c); }
+            for c in e["message"]["content"].as_array().into_iter().flatten() { if let Some(t) = s(c, "text") { v.push(t); } }
+        }
+        Some("queue-operation") => { if let Some(c) = s(e, "content") { v.push(c); } }
+        Some("attachment") if s(&e["attachment"], "type") == Some("queued_command") => { if let Some(c) = s(&e["attachment"], "prompt") { v.push(c); } }
+        _ => {}
+    }
+    v.into_iter().filter(|t| t.contains("<task-notification>")).collect()
+}
+
+/// Build the console entries (oldest first) from transcript / `.out` lines in file order. `tail_lines`: lines of output kept per entry.
+pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
+    let mut out: Vec<Entry> = vec![];
+    let mut by_tool: HashMap<String, usize> = HashMap::new();
+    let mut by_task: HashMap<String, usize> = HashMap::new();
+    let mut stops: HashMap<String, String> = HashMap::new(); // TaskStop tool id -> task id
+    for e in lines {
+        if e["isSidechain"].as_bool() == Some(true) { continue; }
+        let ts = s(e, "timestamp").map(String::from);
+        for t in notification_texts(e) {
+            for n in notifications(t) {
+                let idx = n.tool_id.as_ref().and_then(|i| by_tool.get(i)).or_else(|| by_task.get(&n.task_id)).copied();
+                let Some(i) = idx else { continue };
+                let en = &mut out[i];
+                en.ts_end = ts.clone();
+                if en.output_file.is_none() { en.output_file = n.output_file.clone(); }
+                let code = exit_code_in(&n.summary);
+                en.state = match n.status.as_str() {
+                    "completed" => State::Exited(code.unwrap_or(0)),
+                    "killed" | "stopped" => State::Killed,
+                    _ => State::Failed(code),
+                };
+            }
+        }
+        let ty = s(e, "type").unwrap_or("");
+        let content = e["message"]["content"].as_array();
+        if ty == "assistant" {
+            for c in content.into_iter().flatten() {
+                if s(c, "type") != Some("tool_use") { continue; }
+                let id = s(c, "id").unwrap_or("").to_string();
+                let name = s(c, "name").unwrap_or("");
+                if name == "TaskStop" { if let Some(t) = s(&c["input"], "task_id") { stops.insert(id, t.to_string()); } continue; }
+                let shell = match name { "Bash" => Shell::Bash, "PowerShell" => Shell::PowerShell, "Monitor" => Shell::Monitor, _ => continue };
+                if id.is_empty() || by_tool.contains_key(&id) { continue; }
+                let inp = &c["input"];
+                by_tool.insert(id.clone(), out.len());
+                out.push(Entry {
+                    tool_id: id, shell,
+                    command: s(inp, "command").unwrap_or("").to_string(),
+                    description: s(inp, "description").unwrap_or("").to_string(),
+                    background: inp["run_in_background"].as_bool() == Some(true) || shell == Shell::Monitor,
+                    task_id: None, output_file: None, state: State::Running, output_tail: String::new(), live: false,
+                    ts_start: ts.clone(), ts_end: None,
+                });
+            }
+        } else if ty == "user" {
+            for c in content.into_iter().flatten() {
+                if s(c, "type") != Some("tool_result") { continue; }
+                let Some(id) = s(c, "tool_use_id") else { continue };
+                let text = result_text(c);
+                let is_err = c["is_error"].as_bool() == Some(true);
+                if let Some(task) = stops.get(id) {
+                    if !is_err { if let Some(&i) = by_task.get(task) { if out[i].is_running() { out[i].state = State::Killed; out[i].ts_end = ts.clone(); } } }
+                    continue;
+                }
+                let Some(&i) = by_tool.get(id) else { continue };
+                let sr = if e["toolUseResult"].is_object() { &e["toolUseResult"] } else { &e["tool_use_result"] };
+                if let Some((task, path)) = bg_start(&text) {
+                    by_task.insert(task.clone(), i);
+                    out[i].background = true; out[i].task_id = Some(task); out[i].output_file = path; // state stays Running
+                    continue;
+                }
+                if out[i].background && out[i].is_running() && sr["backgroundTaskId"].is_string() { continue; }
+                let en = &mut out[i];
+                let body = if sr.is_object() && (sr["stdout"].is_string() || sr["stderr"].is_string()) {
+                    let (o, er) = (s(sr, "stdout").unwrap_or(""), s(sr, "stderr").unwrap_or(""));
+                    if er.is_empty() { o.to_string() } else if o.is_empty() { er.to_string() } else { format!("{o}\n{er}") }
+                } else { text.clone() };
+                en.output_tail = tail_text(&body, tail_lines, 4000);
+                en.ts_end = ts.clone();
+                en.state = if sr["interrupted"].as_bool() == Some(true) { State::Killed }
+                    else if is_err { State::Failed(text.strip_prefix("Exit code ").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|d| d.parse().ok())) }
+                    else { State::Exited(0) };
+            }
+        }
+    }
+    out
+}
+
+/// Parse a JSONL text (transcript or `.out`), ignoring unparsable lines and cheap-skipping `stream_event` deltas.
+pub fn parse_jsonl(text: &str, tail_lines: usize) -> Vec<Entry> {
+    let v: Vec<Value> = text.lines().filter(|l| !l.starts_with(r#"{"type":"stream_event""#)).filter_map(|l| serde_json::from_str(l).ok()).collect();
+    parse_entries(&v, tail_lines)
+}
+
+/// Last `max_bytes` of a file as text (lossy; cut to a line start when it didn't start at 0). None if unreadable.
+pub fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut b = vec![];
+    f.read_to_end(&mut b).ok()?;
+    let t = String::from_utf8_lossy(&b).into_owned();
+    Some(if start > 0 { t.split_once('\n').map(|x| x.1.to_string()).unwrap_or_default() } else { t })
+}
+
+/// Fill the live output tail of running background entries from their output file (IO: call from a backend thread, never the UI).
+/// Finished background entries get their last output too, if the file is still there.
+pub fn refresh_live(entries: &mut [Entry], tail_lines: usize) {
+    for en in entries.iter_mut().filter(|e| e.background) {
+        let Some(p) = &en.output_file else { continue };
+        if let Some(t) = read_file_tail(Path::new(p), 64 * 1024) { en.output_tail = tail_text(&t, tail_lines, 4000); en.live = true; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tu(id: &str, name: &str, input: Value) -> Value { json!({"type":"assistant","timestamp":"t1","message":{"id":"m","content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}) }
+    fn tr(id: &str, content: &str, err: bool, sr: Value) -> Value { json!({"type":"user","timestamp":"t2","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":content,"is_error":err}]},"toolUseResult":sr}) }
+    const NOTE: &str = "<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>tb</tool-use-id>\n<output-file>C:\\t\\b1.output</output-file>\n<status>completed</status>\n<summary>Background command \"srv\" completed (exit code 0)</summary>\n</task-notification>";
+
+    #[test]
+    fn foreground_ok_and_failed() {
+        let l = vec![
+            tu("a", "Bash", json!({"command":"echo hi","description":"say"})), tr("a", "hi", false, json!({"stdout":"hi","stderr":"","interrupted":false})),
+            tu("a", "Bash", json!({"command":"echo hi"})), // duplicate id line
+            tu("b", "PowerShell", json!({"command":"exit 3"})), tr("b", "Exit code 3\nboom", true, Value::Null),
+            tu("c", "Bash", json!({"command":"sleep 9"})),
+        ];
+        let e = parse_entries(&l, 5);
+        assert_eq!(e.len(), 3);
+        assert_eq!((e[0].state, e[0].output_tail.as_str(), e[0].description.as_str()), (State::Exited(0), "hi", "say"));
+        assert_eq!(e[1].state, State::Failed(Some(3)));
+        assert_eq!(e[1].shell, Shell::PowerShell);
+        assert!(e[2].is_running() && !e[2].background);
+    }
+
+    #[test]
+    fn background_lifecycle_via_all_notification_shapes() {
+        let start = vec![
+            tu("tb", "Bash", json!({"command":"srv","run_in_background":true})),
+            tr("tb", "Command running in background with ID: b1. Output is being written to: C:\\t\\b1.output. You will be notified when it completes.", false, json!({"stdout":"","stderr":"","backgroundTaskId":"b1"})),
+        ];
+        let e = parse_entries(&start, 5);
+        assert_eq!((e[0].background, e[0].is_running(), e[0].task_id.as_deref(), e[0].output_file.as_deref()), (true, true, Some("b1"), Some("C:\\t\\b1.output")));
+        let ends = [
+            json!({"type":"user","message":{"content":NOTE}}),
+            json!({"type":"queue-operation","operation":"enqueue","content":NOTE}),
+            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":NOTE}}),
+        ];
+        for end in ends {
+            let mut l = start.clone(); l.push(end);
+            assert_eq!(parse_entries(&l, 5)[0].state, State::Exited(0));
+        }
+        let mut l = start.clone();
+        l.push(json!({"type":"queue-operation","content":NOTE.replace("completed (exit code 0)", "failed with exit code 1").replace("<status>completed", "<status>failed")}));
+        assert_eq!(parse_entries(&l, 5)[0].state, State::Failed(Some(1)));
+        let mut l = start.clone();
+        l.push(tu("ts", "TaskStop", json!({"task_id":"b1"}))); l.push(tr("ts", "stopped", false, Value::Null));
+        assert_eq!(parse_entries(&l, 5)[0].state, State::Killed);
+    }
+
+    #[test]
+    fn stream_out_shape_and_jsonl() {
+        let a = tu("a", "Bash", json!({"command":"ls"}));
+        let mut r = tr("a", "x\ny", false, Value::Null);
+        r["tool_use_result"] = json!({"stdout":"x\ny","stderr":"warn","interrupted":false});
+        let t = format!("{}\n{{\"type\":\"stream_event\",\"event\":{{}}}}\nnot json\n{}\n{}\n", a, r, r["type"]);
+        let e = parse_jsonl(&t, 5);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].output_tail, "x\ny\nwarn");
+    }
+
+    #[test]
+    fn tails_and_live_file() {
+        assert_eq!(tail_text("a\nb\nc\n\n", 2, 100), "b\nc");
+        assert_eq!(tail_text("abcdef", 5, 3), "def");
+        let p = std::env::temp_dir().join(format!("catz-console-test-{}.output", std::process::id()));
+        std::fs::write(&p, "l1\nl2\nl3\n").unwrap();
+        let mut e = parse_entries(&[tu("tb", "Bash", json!({"command":"srv","run_in_background":true})),
+            tr("tb", &format!("Command running in background with ID: b9. Output is being written to: {}. You will be notified", p.display()), false, Value::Null)], 2);
+        refresh_live(&mut e, 2);
+        let _ = std::fs::remove_file(&p);
+        assert!(e[0].live && e[0].is_running());
+        assert_eq!(e[0].output_tail, "l2\nl3");
+    }
+}
