@@ -1,0 +1,401 @@
+// Home view, right panel: the ask box, tabs Activity / Console / Plan, "Talking with" and the reply box
+// (spec: mockups/redesign-7.html). Reads the Snapshot + `home_layout::Layout`, returns `HomeAction`s; never touches the backend,
+// never blocks. The rows it shows are built by pure functions (tested below); `show` only paints them.
+// Drafts live in `HomeState::drafts` under "reply:<chat>", "ask:<chat>" and "plan:<project>|<area>".
+#![allow(dead_code)]
+use crate::backend::{SessionView, Snapshot};
+use crate::console::{Entry, State};
+use crate::home_layout::{age_label, derive_ask, status_of, tokens_label, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
+use crate::look::{self, Btn};
+use crate::plan::PartState;
+use crate::ui::{BAD, BUSY, DIM, DIM2, DONE, OK, PANEL2, PANEL3, TEXT, YOU};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use std::collections::HashMap;
+
+pub const GOLD: Color32 = Color32::from_rgb(0xe8, 0xc5, 0x6a);
+/// Newest console entries shown, and output lines kept per entry.
+pub const MAX_ENTRIES: usize = 12;
+pub const TAIL_LINES: usize = 6;
+
+// ---------- pure: what the panel is about
+#[derive(Clone, Debug, PartialEq)]
+pub enum Subject {
+    None,
+    Chat { id: String, project: String, area: String },
+    Area { project: String, area: String },
+    Project(String),
+}
+
+/// A selected project/area wins (selecting a chat clears them, see `HomeState::apply`); else the selected chat.
+pub fn subject(st: &HomeState, l: &Layout) -> Subject {
+    if let Some(p) = &st.sel_project {
+        return match &st.sel_area { Some(a) => Subject::Area { project: p.clone(), area: a.clone() }, None => Subject::Project(p.clone()) };
+    }
+    match st.sel_chat.as_ref().and_then(|id| l.chat(id)) {
+        Some(c) => Subject::Chat { id: c.id.clone(), project: c.project.clone(), area: c.area.clone() },
+        None => Subject::None,
+    }
+}
+
+impl Subject {
+    /// (project, area) whose plan the Plan tab shows. A project alone has no area to plan.
+    pub fn plan_key(&self) -> Option<(&str, &str)> {
+        match self { Subject::Chat { project, area, .. } | Subject::Area { project, area } => Some((project, area)), _ => None }
+    }
+}
+
+// ---------- pure: console tab
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone { Run, Ok, Bad, Dim }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConsoleRow { pub command: String, pub state: String, pub tone: Tone, pub background: bool, pub live: bool, pub tail: Vec<String> }
+
+pub fn state_text(s: State) -> (String, Tone) {
+    match s {
+        State::Running => ("running".into(), Tone::Run),
+        State::Exited(0) => ("exited".into(), Tone::Ok),
+        State::Exited(c) => (format!("exited {c}"), Tone::Bad),
+        State::Failed(Some(c)) => (format!("failed {c}"), Tone::Bad),
+        State::Failed(None) => ("failed".into(), Tone::Bad),
+        State::Killed => ("stopped".into(), Tone::Dim),
+    }
+}
+
+pub fn tail_lines(s: &str, n: usize) -> Vec<String> {
+    let lines: Vec<&str> = s.lines().map(|l| l.trim_end()).collect();
+    let lines: Vec<&str> = { let mut v = lines; while v.last().is_some_and(|l| l.is_empty()) { v.pop(); } v };
+    lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
+}
+
+/// Newest first, at most `MAX_ENTRIES`.
+pub fn console_rows(entries: &[Entry]) -> Vec<ConsoleRow> {
+    entries.iter().rev().take(MAX_ENTRIES).map(|e| {
+        let (state, tone) = state_text(e.state);
+        ConsoleRow { command: if e.command.trim().is_empty() { e.description.clone() } else { e.command.trim().to_string() }, state, tone, background: e.background, live: e.live, tail: tail_lines(&e.output_tail, TAIL_LINES) }
+    }).collect()
+}
+
+// ---------- pure: "Talking with"
+#[derive(Clone, Debug, PartialEq)]
+pub struct TalkRow { pub peer: String, pub title: String, pub budget: u32, pub max_budget: u32, pub queued: usize }
+
+pub fn talking_rows(snap: &Snapshot, chat: &str) -> Vec<TalkRow> {
+    snap.links.iter().filter(|l| l.a == chat || l.b == chat).map(|l| {
+        let peer = if l.a == chat { &l.b } else { &l.a };
+        let title = snap.sessions.iter().find(|s| &s.session_id == peer).map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "(chat gone)".into());
+        TalkRow { peer: peer.clone(), title, budget: l.budget, max_budget: l.max_budget, queued: l.queued }
+    }).collect()
+}
+
+// ---------- pure: plan tab
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanRow { pub id: u32, pub title: String, pub state: PartState, pub chat: Option<String> }
+
+pub fn plan_rows(snap: &Snapshot, project: &str, area: &str) -> Vec<PlanRow> {
+    snap.plans.parts(project, area).iter().map(|p| PlanRow { id: p.id, title: p.title.clone(), state: p.state, chat: p.chat.as_ref().and_then(|c| snap.sessions.iter().find(|s| &s.session_id == c).map(|s| s.name.clone())) }).collect()
+}
+
+pub fn can_plan_next(rows: &[PlanRow]) -> bool { rows.iter().any(|r| r.state == PartState::Todo) }
+
+pub fn draft_key_plan(project: &str, area: &str) -> String { format!("plan:{project}|{area}") }
+
+// ---------- pure: activity tab
+/// (label, value) facts about one chat, in display order; empty values are left out.
+pub fn facts(s: &SessionView, now_ms: f64) -> Vec<(&'static str, String)> {
+    let st = status_of(s);
+    let mut v = vec![("Status", match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" }.to_string())];
+    if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
+    if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
+    if let Some((i, o)) = s.tokens_today { v.push(("Tokens today", tokens_label(i + o))); }
+    if let Some(c) = s.context_pct { v.push(("Context", format!("{c:.0}% used"))); }
+    if let Some(b) = s.branch.as_deref().filter(|b| !b.is_empty()) { v.push(("Branch", b.to_string())); }
+    if s.agents_running > 0 { v.push(("Agents", format!("{} running", s.agents_running))); }
+    v
+}
+
+fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => DIM2 } }
+fn status_color(s: Status) -> Color32 { match s { Status::Need => YOU, Status::Work => BUSY, Status::Done => DONE, Status::Planned => DIM2 } }
+
+// ---------- painting
+fn section(ui: &mut egui::Ui, text: &str) { ui.add_space(8.0); look::caps(ui, text, DIM2); ui.add_space(2.0); }
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, look::white(0.06))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui); });
+}
+
+/// Draw the panel; returns what the user did this frame (state-only actions are NOT applied here, the caller runs `HomeState::apply`).
+pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mut HomeState, l: &Layout, now_ms: f64) -> Vec<HomeAction> {
+    let mut out = Vec::new();
+    let sub = subject(st, l);
+    egui::ScrollArea::vertical().id_salt("home-inspector").auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        match &sub {
+            Subject::None => { ui.add_space(12.0); ui.label(RichText::new("Pick a chat, area or project to see what it is doing.").color(DIM)); }
+            Subject::Project(p) => header_project(ui, snap, p),
+            Subject::Area { project, area } => header_area(ui, snap, l, project, area),
+            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ask_box(ui, s, asks, st, &mut out); } }
+        }
+        if sub != Subject::None {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| { for t in Tab::ALL { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } } });
+            ui.add_space(6.0);
+            match st.tab {
+                Tab::Activity => tab_activity(ui, snap, l, &sub, now_ms, &mut out),
+                Tab::Console => tab_console(ui, snap, &sub),
+                Tab::Plan => tab_plan(ui, snap, st, &sub, &mut out),
+            }
+        }
+        if let Subject::Chat { id, .. } = &sub {
+            talking_with(ui, snap, id, &mut out);
+            reply_box(ui, st, id, &mut out);
+        }
+    });
+    out
+}
+
+fn title_line(ui: &mut egui::Ui, title: &str, sub: &str, dot: Color32) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 4.5, dot);
+        ui.label(RichText::new(title).font(look::bold(16.0)).color(TEXT));
+    });
+    if !sub.is_empty() { ui.label(RichText::new(sub).size(12.0).color(DIM)); }
+}
+
+fn header_chat(ui: &mut egui::Ui, s: &SessionView, l: &Layout, now_ms: f64) {
+    let (proj, area) = l.chat(&s.session_id).map(|c| (c.project_name.clone(), c.area.clone())).unwrap_or_default();
+    let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
+    title_line(ui, if s.name.is_empty() { "(untitled chat)" } else { &s.name }, &place, status_color(status_of(s)));
+    let _ = now_ms;
+}
+
+fn header_area(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, project: &str, area: &str) {
+    let name = project_name(snap, project);
+    let n = l.chats.iter().filter(|c| c.project == project && c.area == area).count();
+    title_line(ui, if area.is_empty() { "General" } else { area }, &format!("{name} · {n} chat{}", if n == 1 { "" } else { "s" }), GOLD);
+}
+
+fn header_project(ui: &mut egui::Ui, snap: &Snapshot, project: &str) { title_line(ui, &project_name(snap, project), "project", GOLD); }
+
+fn project_name(snap: &Snapshot, path: &str) -> String { snap.projects.iter().find(|p| p.path == path).map(|p| p.name.clone()).unwrap_or_else(|| path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()) }
+
+fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: &mut HomeState, out: &mut Vec<HomeAction>) {
+    if status_of(s) != Status::Need { return; }
+    let ask = asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s));
+    let id = s.session_id.clone();
+    ui.add_space(8.0);
+    egui::Frame::new().fill(look::alpha(YOU, 0.08)).stroke(Stroke::new(1.0, look::alpha(YOU, 0.45))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else { "ASKS YOU" }).font(look::bold(10.5)).color(YOU));
+        ui.add_space(2.0);
+        ui.label(RichText::new(&ask.text).size(13.5).color(TEXT));
+        if let Some(code) = &ask.code { ui.add_space(3.0); ui.label(RichText::new(code).monospace().size(12.0).color(DIM)); }
+        ui.add_space(6.0);
+        match ask.kind {
+            AskKind::Permission => { ui.horizontal(|ui| {
+                if look::button(ui, "Allow", Btn::Primary, true).clicked() { out.push(HomeAction::Allow { chat: id.clone(), request_id: ask.request_id.clone() }); }
+                if look::button(ui, "Deny", Btn::Normal, true).clicked() { out.push(HomeAction::Deny { chat: id.clone(), request_id: ask.request_id.clone() }); }
+            }); }
+            AskKind::Question => {
+                let key = format!("ask:{id}");
+                let text = st.drafts.entry(key.clone()).or_default();
+                ui.add(egui::TextEdit::multiline(text).id_salt(("home-ask", &id)).desired_rows(2).desired_width(f32::INFINITY).hint_text("Your answer…"));
+                let empty = text.trim().is_empty();
+                if ui.add_enabled(!empty, egui::Button::new("Answer")).clicked() { let t = std::mem::take(text); out.push(HomeAction::Answer { chat: id.clone(), request_id: ask.request_id.clone(), text: t.trim().to_string() }); }
+            }
+        }
+    });
+}
+
+fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, sub: &Subject, now_ms: f64, out: &mut Vec<HomeAction>) {
+    match sub {
+        Subject::Chat { id, .. } => {
+            let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) else { return };
+            if let Some(a) = snap.last_action.get(id).filter(|a| !a.is_empty()).or(s.last_activity.as_ref()) {
+                card(ui, |ui| { ui.label(RichText::new("LAST ACTION").font(look::bold(10.0)).color(DIM2)); ui.label(RichText::new(a).monospace().size(12.5).color(TEXT)); });
+                ui.add_space(6.0);
+            }
+            for (k, v) in facts(s, now_ms) { ui.horizontal(|ui| { ui.label(RichText::new(k).size(12.0).color(DIM2)); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(v).size(12.5).color(TEXT)); }); }); }
+        }
+        Subject::Area { project, area } => {
+            for c in l.chats.iter().filter(|c| &c.project == project && &c.area == area) {
+                if ui.add(egui::Label::new(RichText::new(format!("●  {}", c.title)).size(13.0).color(status_color(c.status))).sense(egui::Sense::click())).clicked() { out.push(HomeAction::SelectChat(c.id.clone())); }
+            }
+        }
+        Subject::Project(p) => {
+            if let Some(pb) = l.projects.iter().find(|b| &b.path == p) { ui.label(RichText::new(format!("{} need you · {} working · {} finished · {} planned", pb.needs, pb.working, pb.finished, pb.planned)).size(12.5).color(DIM)); }
+            if ui.link("New chat in this project").clicked() { out.push(HomeAction::NewChat { project: Some(p.clone()) }); }
+        }
+        Subject::None => {}
+    }
+}
+
+fn tab_console(ui: &mut egui::Ui, snap: &Snapshot, sub: &Subject) {
+    let Subject::Chat { id, .. } = sub else { ui.label(RichText::new("The console shows one chat's shell commands. Pick a chat.").color(DIM)); return };
+    let rows = snap.console.get(id).map(|e| console_rows(e)).unwrap_or_default();
+    if rows.is_empty() { ui.label(RichText::new("No shell commands from this chat yet.").color(DIM)); return; }
+    for (i, r) in rows.iter().enumerate() {
+        ui.push_id(("home-con", i), |ui| card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(tone_color(r.tone)).size(11.0));
+                ui.label(RichText::new(&r.state).font(look::semibold(11.5)).color(tone_color(r.tone)));
+                if r.background { ui.label(RichText::new("background").size(11.0).color(DIM2)); }
+                if r.live { ui.label(RichText::new("live").size(11.0).color(OK)); }
+            });
+            ui.add(egui::Label::new(RichText::new(&r.command).monospace().size(12.0).color(TEXT)).truncate());
+            if !r.tail.is_empty() {
+                egui::Frame::new().fill(PANEL3).corner_radius(5).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for t in &r.tail { ui.add(egui::Label::new(RichText::new(t).monospace().size(11.0).color(DIM)).truncate()); }
+                });
+            }
+        }));
+        ui.add_space(4.0);
+    }
+}
+
+fn tab_plan(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, sub: &Subject, out: &mut Vec<HomeAction>) {
+    let Some((project, area)) = sub.plan_key() else { ui.label(RichText::new("Pick an area or a chat to see its parts.").color(DIM)); return };
+    let (project, area) = (project.to_string(), area.to_string());
+    let rows = plan_rows(snap, &project, &area);
+    if rows.is_empty() { ui.label(RichText::new("No parts planned for this area yet.").color(DIM)); }
+    for r in &rows {
+        ui.push_id(("home-part", r.id), |ui| ui.horizontal(|ui| {
+            let (glyph, col) = match r.state { PartState::Todo => ("○", DIM2), PartState::Doing => ("◐", BUSY), PartState::Done => ("●", OK) };
+            ui.label(RichText::new(glyph).color(col));
+            ui.label(RichText::new(&r.title).size(13.0).color(if r.state == PartState::Done { DIM } else { TEXT }));
+            if let Some(c) = &r.chat { ui.label(RichText::new(c).size(11.0).color(DIM2)); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if look::tiny_button(ui, "✕").clicked() { out.push(HomeAction::PlanRemovePart { project: project.clone(), area: area.clone(), id: r.id }); } });
+        }));
+    }
+    ui.add_space(6.0);
+    let key = draft_key_plan(&project, &area);
+    let text = st.drafts.entry(key).or_default();
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(text).id_salt(("home-plan-add", &project, &area)).desired_width(ui.available_width() - 70.0).hint_text("Add a part…"));
+        if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Add")).clicked() { let t = std::mem::take(text); out.push(HomeAction::PlanAddPart { project: project.clone(), area: area.clone(), title: t.trim().to_string() }); }
+    });
+    ui.add_space(4.0);
+    if ui.add_enabled(can_plan_next(&rows), egui::Button::new("Plan next part")).on_hover_text("Queues a prompt in this area's chat; nothing runs by itself").clicked() {
+        out.push(HomeAction::PlanNextPart { project, area });
+    }
+}
+
+fn talking_with(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, out: &mut Vec<HomeAction>) {
+    section(ui, "TALKING WITH");
+    let rows = talking_rows(snap, chat);
+    if rows.is_empty() { ui.label(RichText::new("Not linked. Drag from the dot on a chat's left edge onto another chat.").size(12.0).color(DIM2)); return; }
+    for r in &rows {
+        ui.push_id(("home-talk", &r.peer), |ui| ui.horizontal(|ui| {
+            ui.label(RichText::new("┄").color(GOLD));
+            if ui.add(egui::Label::new(RichText::new(&r.title).size(13.0).color(TEXT)).sense(egui::Sense::click())).clicked() { out.push(HomeAction::SelectChat(r.peer.clone())); }
+            let left = if r.budget == 0 { "limit reached".to_string() } else { format!("{}/{} left", r.budget, r.max_budget) };
+            ui.label(RichText::new(if r.queued > 0 { format!("{left} · {} queued", r.queued) } else { left }).size(11.0).color(if r.budget == 0 { BAD } else { DIM2 }));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if look::tiny_button(ui, "Unlink").clicked() { out.push(HomeAction::RemoveLink { a: chat.to_string(), b: r.peer.clone() }); } });
+        }));
+    }
+    ui.label(RichText::new("When you write to either chat, the message budget resets.").size(11.0).color(DIM2));
+}
+
+fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, chat: &str, out: &mut Vec<HomeAction>) {
+    section(ui, "REPLY");
+    let text = st.drafts.entry(format!("reply:{chat}")).or_default();
+    ui.add(egui::TextEdit::multiline(text).id_salt(("home-reply", chat)).desired_rows(3).desired_width(f32::INFINITY).hint_text("Message this chat…"));
+    let ctrl_enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
+    let can = !text.trim().is_empty();
+    ui.horizontal(|ui| {
+        let clicked = ui.add_enabled(can, egui::Button::new("Send")).clicked();
+        ui.label(RichText::new("Ctrl+Enter").size(11.0).color(DIM2));
+        if can && (clicked || ctrl_enter) { let t = std::mem::take(text); out.push(HomeAction::SendReply { chat: chat.to_string(), text: t.trim().to_string() }); }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home_demo;
+    use crate::home_layout::{build, HomeState};
+
+    fn demo() -> (Snapshot, HashMap<String, Ask>, HomeState, Layout) {
+        let (snap, asks) = home_demo::demo_by_name("home").expect("demo");
+        let mut st = HomeState::default();
+        st.fix_selection(&snap);
+        let l = build(&snap, &asks, &st, 1600.0, home_demo::NOW);
+        (snap, asks, st, l)
+    }
+
+    fn entry(cmd: &str, state: State, tail: &str) -> Entry {
+        Entry { tool_id: cmd.into(), shell: crate::console::Shell::Bash, command: cmd.into(), description: String::new(), background: false, task_id: None, output_file: None, state, output_tail: tail.into(), live: false, ts_start: None, ts_end: None }
+    }
+
+    #[test]
+    fn subject_follows_selection() {
+        let (_, _, mut st, l) = demo();
+        assert!(matches!(subject(&st, &l), Subject::Chat { .. }));
+        let id = st.sel_chat.clone().unwrap();
+        st.apply(&HomeAction::SelectArea { project: "p".into(), area: "A".into() });
+        assert_eq!(subject(&st, &l), Subject::Area { project: "p".into(), area: "A".into() });
+        st.apply(&HomeAction::SelectProject("p".into()));
+        assert_eq!(subject(&st, &l), Subject::Project("p".into()));
+        st.apply(&HomeAction::SelectChat(id));
+        assert!(matches!(subject(&st, &l), Subject::Chat { .. }));
+        st.sel_chat = Some("nope".into());
+        assert_eq!(subject(&st, &l), Subject::None);
+    }
+
+    #[test]
+    fn console_rows_newest_first_capped_with_tail() {
+        let many: Vec<Entry> = (0..20).map(|i| entry(&format!("cmd {i}"), State::Exited(0), "")).collect();
+        let rows = console_rows(&many);
+        assert_eq!(rows.len(), MAX_ENTRIES);
+        assert_eq!(rows[0].command, "cmd 19");
+        let r = console_rows(&[entry("make", State::Failed(Some(2)), "a\nb\nc\nd\ne\nf\ng\nh\n\n")]);
+        assert_eq!(r[0].tail, vec!["c", "d", "e", "f", "g", "h"]);
+        assert_eq!((r[0].state.as_str(), r[0].tone), ("failed 2", Tone::Bad));
+    }
+
+    #[test]
+    fn state_texts() {
+        assert_eq!(state_text(State::Running), ("running".to_string(), Tone::Run));
+        assert_eq!(state_text(State::Exited(0)).1, Tone::Ok);
+        assert_eq!(state_text(State::Exited(1)), ("exited 1".to_string(), Tone::Bad));
+        assert_eq!(state_text(State::Killed).1, Tone::Dim);
+        assert!(tail_lines("", 3).is_empty());
+    }
+
+    #[test]
+    fn demo_chats_have_console_links_and_plan() {
+        let (snap, _, _, _) = demo();
+        assert!(snap.console.values().any(|v| !console_rows(v).is_empty()));
+        let l0 = snap.links.first().expect("demo has a link");
+        let rows = talking_rows(&snap, &l0.a);
+        assert_eq!(rows.len(), snap.links.iter().filter(|l| l.a == l0.a || l.b == l0.a).count());
+        assert!(rows.iter().all(|r| r.peer != l0.a));
+        assert!(rows.iter().all(|r| r.title != "(chat gone)" && r.max_budget >= r.budget));
+        assert!(talking_rows(&snap, "nobody").is_empty());
+        let any = snap.plans.projects.iter().flat_map(|(p, m)| m.keys().map(move |a| (p.clone(), a.clone()))).next().expect("demo has plan parts");
+        let pr = plan_rows(&snap, &any.0, &any.1);
+        assert!(!pr.is_empty());
+        assert_eq!(can_plan_next(&pr), pr.iter().any(|r| r.state == PartState::Todo));
+        assert!(plan_rows(&snap, "x", "y").is_empty() && !can_plan_next(&[]));
+    }
+
+    #[test]
+    fn facts_for_demo_chat() {
+        let (snap, _, st, _) = demo();
+        let s = snap.sessions.iter().find(|s| Some(&s.session_id) == st.sel_chat.as_ref()).unwrap();
+        let f = facts(s, home_demo::NOW);
+        assert_eq!(f[0].0, "Status");
+        assert!(f.iter().all(|(_, v)| !v.is_empty()));
+    }
+
+    #[test]
+    fn plan_key_only_for_chat_and_area() {
+        assert_eq!(Subject::Project("p".into()).plan_key(), None);
+        assert_eq!(Subject::Area { project: "p".into(), area: "a".into() }.plan_key(), Some(("p", "a")));
+        assert_eq!(Subject::None.plan_key(), None);
+        assert_eq!(draft_key_plan("p", "a"), "plan:p|a");
+    }
+}
