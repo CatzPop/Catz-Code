@@ -11,9 +11,19 @@ mod chathost;
 mod console;
 mod game_bridge;
 #[allow(dead_code)]
+mod home;
+mod home_demo;
+#[allow(dead_code)]
+mod home_inspector;
+#[allow(dead_code)]
+mod home_layout;
+#[allow(dead_code)]
+mod home_tree;
+#[allow(dead_code)]
 mod links;
 mod look;
 mod phone;
+mod plan;
 mod popup;
 mod scaffold;
 mod topics;
@@ -414,8 +424,34 @@ fn selftest() {
     b.shutdown(true);
 }
 
+/// `--send --from <chat id> --to <chat id> <text>`: drop a message for a linked chat into `links-inbox/` (the running dashboard
+/// validates and delivers it once the target's turn has ended). Run by a chat via Bash; never opens a window. None = not this flag.
+fn send_from_args(args: &[String]) -> Option<i32> {
+    if !args.iter().any(|a| a == "--send") { return None; }
+    #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+    let val = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+    let (from, to) = (val("--from"), val("--to"));
+    // The text is the last argument that isn't a flag or a flag's value.
+    let text = args.iter().enumerate().skip(1).filter(|(i, a)| !a.starts_with("--") && !matches!(args[i - 1].as_str(), "--from" | "--to")).map(|(_, a)| a.clone()).last().unwrap_or_default();
+    if from.is_empty() || to.is_empty() || text.trim().is_empty() { eprintln!("usage: catz-code --send --from <your chat id> --to <peer chat id> \"<text>\""); return Some(2); }
+    let data = util::data_dir();
+    // Early answer for the common refusals; the dashboard checks again when it picks the message up.
+    let links = links::Links::load(&data.join("links.json"));
+    match links.find(&from, &to) {
+        None => { eprintln!("not sent: {}", links::Reject::NoLink.why()); return Some(3); }
+        Some(l) if l.budget == 0 => { eprintln!("not sent: {}", links::Reject::OutOfBudget.why()); return Some(3); }
+        _ => {}
+    }
+    if text.chars().count() > links::MAX_TEXT { eprintln!("not sent: {}", links::Reject::TooLong.why()); return Some(3); }
+    match links::write_inbox_file(&links::inbox_dir(&data), &from, &to, &text, util::now_ms()) {
+        Ok(_) => { println!("queued: the dashboard delivers it when the other chat's turn has ended"); Some(0) }
+        Err(e) => { eprintln!("not sent: {e}"); Some(1) }
+    }
+}
+
 fn main() -> eframe::Result {
     update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
+    if let Some(code) = send_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --send: a chat messages its linked peer; no window, tray or mutex
     if let Some(code) = chathost::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --chat-host: no window, tray or mutex
     if let Some(code) = chathost::selftest_host_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // the host process of --host-selftest
     if std::env::args().any(|a| a == "--host-selftest") {
@@ -504,6 +540,9 @@ fn main() -> eframe::Result {
             // --view game: game mode (memory only), with nothing selected under it; any other view shows the classic UI.
             // --view game-first|game-new|game-board|game-<id>: game mode with that view open in its side panel.
             ui_state.prefs.game = view == "game" || view.starts_with("game-");
+            // --view home: the home view (memory only); pair it with --demo home|home-empty|home-one for fake data.
+            ui_state.prefs.home = false; // home is the default UI, but any other --view still shoots the classic one
+            if view == "home" { ui_state.prefs.home = true; view = "overview".into(); }
             if view == "game" { view = "overview".into(); } else if let Some(v) = view.strip_prefix("game-") { view = v.to_string(); }
             // --view popup: show sample notification cards and screenshot that window instead.
             let mut popups = popup::Popups::default();

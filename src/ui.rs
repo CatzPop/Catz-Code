@@ -67,7 +67,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// Dev board: projects whose board the user closed (hidden from the tabs and the count; BOARD.md stays).
     pub closed_boards: HashSet<String>,
     /// Game mode: the whole window is the space scene (`game.rs`) instead of the cards and lists.
-    pub game: bool }
+    pub game: bool,
+    /// Home view (`home.rs`): the project tree + inspector instead of the list and chat window.
+    pub home: bool }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -80,14 +82,14 @@ impl Prefs {
             model: vstr(&v, "model").unwrap_or("").into(), mode: vstr(&v, "mode").unwrap_or("auto").into(), new_project: vstr(&v, "newProject").unwrap_or("").into(),
             list_frac: v["listFrac"].as_f64().map(|w| w as f32), compact: v["compact"].as_bool().unwrap_or(false),
             closed_boards: v["closedBoards"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
-            game: vstr(&v, "uiMode") == Some("game"),
+            game: vstr(&v, "uiMode") == Some("game"), home: matches!(vstr(&v, "uiMode"), None | Some("home")), // home is the default; "classic" (saved by the Classic button) stays classic
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project, "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
             "model": self.model, "mode": self.mode, "newProject": self.new_project, "listFrac": self.list_frac, "compact": self.compact,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "uiMode": if self.game { "game" } else { "classic" } }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "uiMode": if self.game { "game" } else if self.home { "home" } else { "classic" } }));
     }
 }
 
@@ -144,6 +146,8 @@ pub struct Ui {
     usage_all: bool,
     /// Dev board: the task whose prompt shows under the pipeline, per project path.
     board_pick: HashMap<String, u32>,
+    /// Dev board: a step waiting on "Delete" confirmation (project path, step id).
+    board_del: Option<(String, u32)>,
     /// Dev board: projects whose finished stages are shown as separate stops instead of folded into one.
     board_unfold: HashSet<String>,
     /// Dev board: the board whose sideways scroll was last put on its current stage.
@@ -156,6 +160,7 @@ pub struct Ui {
     game: catz_game::GameView,
     /// The game's copy of the snapshot it was built from (rebuilt only when the snapshot changes, not every frame).
     game_world: Option<(Arc<Snapshot>, catz_game::World)>,
+    home: crate::home::HomeView,
 }
 
 /// The project a folder belongs to: the one with the longest path that is `cwd` or holds it.
@@ -221,7 +226,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
-            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new(), game_world: None }
+            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new(), game_world: None, home: Default::default() }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -279,6 +284,15 @@ impl Ui {
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); s.history = Arc::new(crate::history::demo()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
+        if self.prefs.home && !self.prefs.game {
+            match crate::home::draw(ui, &snap, &mut self.home, &self.b, self.demo.as_deref()) {
+                Some(crate::home::Exit::Classic) => { self.prefs.home = false; self.prefs.save(); }
+                Some(crate::home::Exit::NewChat(p)) => { self.prefs.home = false; self.prefs.save(); let p = p.unwrap_or_else(|| self.default_project(&snap)); self.select(Sel::New(p)); }
+                None => {}
+            }
+            self.toasts(ui);
+            return;
+        }
         self.attention = attention(&snap);
         if self.prefs.game {
             // Game mode: the scene fills the window; a chat, new chat or Dev board opens in a panel on the right
@@ -472,6 +486,7 @@ impl Ui {
                 if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, false).on_hover_text("Stop every chat that is working right now").clicked() {
                     self.b.chat_interrupt_all();
                 }
+                if button(ui, "Home view", Btn::Normal, false).on_hover_text("Projects, areas and chats as a tree, with what each is doing now").clicked() { self.prefs.home = true; self.prefs.save(); }
                 if button(ui, "Game mode", Btn::Normal, false).on_hover_text("Show everything as a space scene: projects are stars, chats are planets").clicked() {
                     self.prefs.game = true; self.prefs.save();
                 }
@@ -713,6 +728,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                     if ui.button("Open folder").clicked() { self.b.open_folder(&p.path); ui.close(); }
                     if ui.button("New chat here").clicked() { self.select(Sel::New(p.path.clone())); ui.close(); }
                     if ui.button("Rename…").clicked() { self.rename_project = Some((p.path.clone(), p.name.clone())); ui.close(); }
+                    if ui.button("Move up").clicked() { self.b.move_project(&p.path, -1); ui.close(); }
+                    if ui.button("Move down").clicked() { self.b.move_project(&p.path, 1); ui.close(); }
                     if ui.button("Remove from dashboard").clicked() { self.b.remove_project(&p.path); ui.close(); }
                 });
             }
@@ -768,7 +785,18 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             self.prefs.save();
         }
         let tip = if pinned { "Sessions waiting for you, from every project".to_string() } else if path.is_empty() { "Sessions outside your projects".to_string() } else { path.to_string() };
-        head.on_hover_text(tip);
+        let head = head.on_hover_text(tip);
+        if !pinned && !path.is_empty() {
+            head.context_menu(|ui| {
+                if ui.button("Rename…").clicked() { self.rename_project = Some((path.to_string(), name.to_string())); ui.close(); }
+                if ui.button("Move to top").clicked() { self.b.move_project(path, -2); ui.close(); }
+                if ui.button("Move up").clicked() { self.b.move_project(path, -1); ui.close(); }
+                if ui.button("Move down").clicked() { self.b.move_project(path, 1); ui.close(); }
+                if ui.button("Move to bottom").clicked() { self.b.move_project(path, 2); ui.close(); }
+                ui.separator();
+                if ui.button("Open folder").clicked() { self.b.open_folder(path); ui.close(); }
+            });
+        }
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut cui;
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -1259,7 +1287,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         use crate::board::{Status, TaskState as T};
         enum Col { Fold(usize), Stage(usize) }
         #[derive(Clone, Copy)]
-        enum Act { Open, Start, Retry, Set(Status) }
+        enum Act { Open, Start, Retry, Resolve, Delete, Set(Status) }
         let writable = b.errors.is_empty();
         let tasks = snap.board_tasks.get(&p.path);
         let state = |id: u32| tasks.and_then(|t| t.get(&id)).map(|t| t.state).unwrap_or_else(|| crate::board::task_state(b.step(id).map_or(Status::Todo, |s| s.status), b.stage_of(id).is_some_and(|i| b.stage_locked(i)), None));
@@ -1309,7 +1337,9 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 T::Waiting => vec![("Start anyway", Btn::Normal, Act::Start, "Start it now, before the stages ahead are done")],
             };
             if sid.is_none() { acts.retain(|a| !matches!(a.2, Act::Open)); }
+            if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) { acts.push(("Resolve", Btn::Normal, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
             acts.push(if ts == T::Done { ("Mark not done", Btn::Ghost, Act::Set(Status::Todo), "Put this step back to do") } else { ("Mark done", Btn::Ghost, Act::Set(Status::Done), "Tick this step off yourself") });
+            acts.push(("Delete", Btn::Ghost, Act::Delete, "Take this step off the board (removes it from BOARD.md)"));
             (note, note_col, acts)
         };
         let mut hit: Option<(u32, Act)> = None;
@@ -1318,6 +1348,14 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         let mut intro = b.intro.lines();
         let plan = intro.next().unwrap_or("").trim_start_matches("Board:").trim();
         let notes = intro.collect::<Vec<_>>().join("\n");
+        let pcol = PROJECT_COLORS[snap.projects.iter().position(|x| x.path == p.path).unwrap_or(0) % PROJECT_COLORS.len()];
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 5.0, pcol);
+            ui.label(RichText::new(p.name.to_uppercase()).font(bold(14.0)).color(pcol));
+            ui.label(RichText::new(&p.path).size(11.5).color(DIM2));
+        });
+        ui.add_space(2.0);
         let t = ui.add(egui::Label::new(RichText::new(if plan.is_empty() { p.name.as_str() } else { plan }).font(bold(21.0)).color(TEXT)).wrap());
         if !notes.trim().is_empty() { t.on_hover_text(notes.trim()); }
         ui.horizontal(|ui| {
@@ -1534,6 +1572,16 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                     });
                 });
             });
+            if self.board_del.as_ref().is_some_and(|d| d.0 == p.path && d.1 == st.id) {
+                ui.add_space(8.0);
+                egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Delete step {}? It's removed from BOARD.md.", st.id)).font(semibold(12.5)).color(BAD));
+                        if button(ui, "Delete", Btn::Normal, true).clicked() { self.b.board_delete(&p.path, st.id); self.board_pick.remove(&p.path); self.board_del = None; }
+                        if button(ui, "Cancel", Btn::Ghost, true).clicked() { self.board_del = None; }
+                    });
+                });
+            }
             ui.add_space(8.0);
             if st.body.is_empty() { ui.label(RichText::new("No prompt written for this step.").size(12.5).color(DIM2)); }
             else { CommonMarkViewer::new().show(ui, &mut self.md, &st.body); }
@@ -1544,6 +1592,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 Act::Open => if let Some(s) = tasks.and_then(|t| t.get(&id)).and_then(|t| t.session.clone()) { self.select(Sel::Session(s)); },
                 Act::Start => self.b.board_start(&p.path, id, mode.clone(), model.clone()),
                 Act::Retry => self.b.board_retry(&p.path, id, mode.clone(), model.clone()),
+                Act::Resolve => self.b.board_resolve(&p.path, id, mode.clone(), model.clone()),
+                Act::Delete => self.board_del = Some((p.path.clone(), id)),
                 Act::Set(s) => self.b.board_set(&p.path, id, s),
             }
         }
