@@ -33,6 +33,10 @@ pub struct Summary {
     /// Set when the last thing in the chat is Claude Code's own error note (limit hit, login, server error)
     /// instead of a real reply: (error kind, message). The turn stopped early; it did not finish.
     pub api_error: Option<(String, String)>,
+    /// Background commands/monitors Claude started that haven't reported back yet (the turn ended but the work didn't).
+    pub bg_running: usize,
+    /// The turn ended on a question for you (an open AskUserQuestion/plan approval, or a last reply ending in "?").
+    pub asks_you: bool,
 }
 
 /// What Claude did in a session, counted over its whole transcript (subagent side-chains excluded).
@@ -299,11 +303,27 @@ const TAIL_BYTES: u64 = 256 * 1024;
 fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) -> Summary {
     let full = text_limit > 900;
     // The open chat reads more: screenshots in a transcript are huge lines that would leave only a few steps in 256 KB.
-    let entries = read_tail(file, if full { 3 * 1024 * 1024 } else { TAIL_BYTES });
+    const FULL_TAIL: u64 = 3 * 1024 * 1024;
+    let mut entries = read_tail(file, if full { FULL_TAIL } else { TAIL_BYTES });
+    let mut pinned = false;
+    // A long session's tail no longer reaches the start: pin your original prompt on top.
+    if full && fs::metadata(file).map(|m| m.len() > FULL_TAIL + 512 * 1024).unwrap_or(false) {
+        let first = read_head(file, 256 * 1024).into_iter().find(|e| {
+            vstr(e, "type") == Some("user") && e["isSidechain"].as_bool() != Some(true) && e["isMeta"].as_bool() != Some(true)
+                && match &e["message"]["content"] {
+                    Value::String(c) => !is_noise(c),
+                    Value::Array(a) => a.iter().any(|c| vstr(c, "type") == Some("text") && !is_noise(vstr(c, "text").unwrap_or(""))),
+                    _ => false,
+                }
+        });
+        if let Some(e) = first { entries.insert(0, e); pinned = true; }
+    }
     let mut feed: Vec<FeedItem> = vec![];
     let mut tool_uses: Vec<(String, String)> = vec![];
     let mut results: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut bg_open: HashSet<String> = HashSet::new();
+    let mut ask_tools: HashSet<String> = HashSet::new();
     let mut s = Summary { file: file.to_path_buf(), mtime, ..Default::default() };
     let mut last_ts = None;
     for e in &entries {
@@ -315,8 +335,23 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         if ty == "custom-title" { if let Some(t) = vstr(e, "customTitle") { s.custom_title = Some(t.into()); } }
         if ty == "ai-title" { if let Some(t) = vstr(e, "aiTitle") { s.ai_title = Some(t.into()); } }
         let m = &e["message"];
+        // A finished background task reports back as a <task-notification> naming the tool call that started it: a user
+        // message when Claude was idle, a queued command (queue-operation + attachment, no message) when it came mid-turn.
+        {
+            let mut texts: Vec<&str> = vec![];
+            if ty == "user" {
+                if let Some(c) = m["content"].as_str() { texts.push(c); }
+                for c in m["content"].as_array().into_iter().flatten() { if let Some(t) = vstr(c, "text") { texts.push(t); } }
+            }
+            if ty == "queue-operation" { if let Some(c) = vstr(e, "content") { texts.push(c); } }
+            if ty == "attachment" && vstr(&e["attachment"], "type") == Some("queued_command") { if let Some(c) = vstr(&e["attachment"], "prompt") { texts.push(c); } }
+            for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")) {
+                for part in t.split("<tool-use-id>").skip(1) { if let Some(id) = part.split("</tool-use-id>").next() { bg_open.remove(id.trim()); } }
+            }
+        }
         if m.is_null() { continue; }
-        if ty == "user" {
+        // isMeta = text Claude Code injected (skill bodies, hook context), not something you typed.
+        if ty == "user" && e["isMeta"].as_bool() != Some(true) {
             if let Some(c) = m["content"].as_str() {
                 if !is_noise(c) {
                     s.last_user_prompt = Some(clip(c, 300));
@@ -329,7 +364,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 let mut tag = (imgs > 0).then(|| if imgs == 1 { "[image attached]".to_string() } else { format!("[{imgs} images attached]") });
                 for c in arr {
                     match vstr(c, "type") {
-                        Some("tool_result") => { if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); } }
+                        Some("tool_result") => { if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); if c["is_error"].as_bool() == Some(true) { bg_open.remove(id); } } } // a denied/failed background call never started, so no notification will close it
                         Some("text") => {
                             let t = vstr(c, "text").unwrap_or("");
                             if !is_noise(t) {
@@ -370,6 +405,9 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 } else if ct == "tool_use" {
                     let id = vstr(c, "id").unwrap_or("").to_string();
                     let d = describe_tool(vstr(c, "name").unwrap_or("?"), &c["input"]);
+                    let name = vstr(c, "name").unwrap_or("");
+                    if name == "AskUserQuestion" || name == "ExitPlanMode" { ask_tools.insert(id.clone()); }
+                    if c["input"]["run_in_background"].as_bool() == Some(true) || name == "Monitor" { bg_open.insert(id.clone()); }
                     tool_uses.push((id.clone(), d.clone()));
                     feed.push(FeedItem { kind: FeedKind::Tool, text: d, ts, tool_id: Some(id), done: false });
                 }
@@ -382,9 +420,14 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     s.last_activity = if let Some(p) = &s.pending_tool { Some(format!("Running {p}")) } else {
         feed.last().map(|f| format!("{}{}", match f.kind { FeedKind::Tool => "Last: ", FeedKind::User => "You: ", FeedKind::Claude => "" }, clip(&f.text, 200)))
     };
+    s.bg_running = bg_open.len();
+    s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
+        || feed.last().is_some_and(|f| f.kind == FeedKind::Claude && f.text.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?'));
     s.last_ts = last_ts.unwrap_or(mtime);
     let n = feed.len();
+    let pin = (pinned && n > max_items && max_items > 0).then(|| feed[0].clone());
     s.feed = if max_items == 0 { vec![] } else { feed.split_off(n.saturating_sub(max_items)) };
+    if let Some(p) = pin { s.feed.insert(0, p); }
     // Keep "any Claude reply" knowledge even when the feed is trimmed to 0.
     if max_items == 0 && feed.iter().any(|f| f.kind == FeedKind::Claude) {
         if let Some(c) = feed.iter().rev().find(|f| f.kind == FeedKind::Claude) { s.feed.push(c.clone()); }
@@ -405,6 +448,27 @@ mod tests {
         p.exists().then(|| summarize_file(&p, 8, 900, 0.0))
     }
     /// Real transcripts from this PC (skipped if they've been deleted).
+    #[test]
+    fn background_task_closes_on_any_notification_shape() {
+        let start = r#"{"type":"assistant","timestamp":"2026-12-02T06:08:43.543Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bg1","name":"Bash","input":{"command":"x","run_in_background":true}}]}}"#;
+        let note = r#"<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>toolu_bg1</tool-use-id>\n<status>completed</status>\n</task-notification>"#;
+        let ends = [
+            ("none", String::new(), 1),
+            ("user", format!(r#"{{"type":"user","message":{{"role":"user","content":"{note}"}}}}"#), 0),
+            ("queued", format!(r#"{{"type":"queue-operation","operation":"enqueue","content":"{note}"}}"#), 0),
+            ("attached", format!(r#"{{"type":"attachment","isSidechain":false,"attachment":{{"type":"queued_command","prompt":"{note}","commandMode":"task-notification"}}}}"#), 0),
+            ("denied", r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg1","is_error":true,"content":"denied"}]}}"#.to_string(), 0),
+            ("other-task", format!(r#"{{"type":"queue-operation","operation":"enqueue","content":"{}"}}"#, note.replace("toolu_bg1", "toolu_bg2")), 1),
+        ];
+        for (tag, end, open) in ends {
+            let p = std::env::temp_dir().join(format!("catz-transcript-test-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, format!("{start}\n{end}\n")).unwrap();
+            let s = summarize_file(&p, 8, 900, 0.0);
+            let _ = fs::remove_file(&p);
+            assert_eq!(s.bg_running, open, "{tag}");
+        }
+    }
+
     #[test]
     fn limit_hit_is_seen_until_a_real_reply() {
         if let Some(s) = sum("d--VOD-Review/35f9a86b-892e-408e-92fa-59e9b9b5dc6f.jsonl") {
