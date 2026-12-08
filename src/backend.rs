@@ -535,7 +535,9 @@ impl Backend {
         { let b = self.clone(); std::thread::spawn(move || {
             // Chats whose host outlived the last dashboard come back first, so the first snapshot (and the board
             // automation) already sees them running; only chats whose host is really gone read as ended.
-            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.reattach_hosts(); }
+            // The pings and replays can take seconds, so a first snapshot (without the board automation, which must not
+            // act before it knows which chats are running) fills the window first.
+            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.build_state(true); (b.repaint)(); b.reattach_hosts(); }
             let mut last_full = Instant::now() - Duration::from_secs(10);
             let mut last_feed_key = String::new();
             let mut last_links = Instant::now();
@@ -548,7 +550,7 @@ impl Backend {
                 if poked { let key = b.build_feed(); if key != last_feed_key { last_feed_key = key; (b.repaint)(); } }
                 let every = if b.fast_poll() { 1500 } else { 4000 };
                 if poked || last_full.elapsed() >= Duration::from_millis(every) {
-                    b.build_state();
+                    b.build_state(false);
                     last_full = Instant::now();
                 }
                 let key = b.build_feed();
@@ -989,7 +991,8 @@ impl Backend {
         custom.or(vstr(&t, "title").map(Into::into)).or(ai).unwrap_or(fallback)
     }
 
-    fn build_state(&self) {
+    /// `hold`: a first look taken before the chat hosts are reattached; shows it but starts nothing on the boards.
+    fn build_state(&self, hold: bool) {
         let sessions = self.collect_sessions();
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
         // Don't wait for a running scan (the first one reads a week of transcripts): show the last summary instead.
@@ -1137,6 +1140,7 @@ impl Backend {
         let notices = !self.notices.lock().unwrap().is_empty();
         if *last != sig || notices { *last = sig; drop(last); (self.repaint)(); } else { drop(last); }
         // The automation's decisions, now that the snapshot they were made from is the current one.
+        if hold { return; }
         for (project, list) in starts { self.board_start_job(&project, list, false); }
         for (project, id) in continues { self.board_retry(&project, id, None, None); }
     }
@@ -2016,7 +2020,7 @@ Title:")), 60)?;
         t("usage.summary", &|| { self.usage.lock().unwrap().summary(); });
         t("collect_sessions", &|| { self.collect_sessions(); });
         t("recent_closed (uncached)", &|| { self.closed.lock().unwrap().0 = Instant::now() - Duration::from_secs(3600); self.recent_closed(); });
-        t("build_state", &|| self.build_state());
+        t("build_state", &|| self.build_state(false));
         t("plan_limits", &|| { plan_limits(); });
         t("load_projects", &|| { load_projects(); });
     }
