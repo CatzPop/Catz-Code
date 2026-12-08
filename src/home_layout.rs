@@ -657,7 +657,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             let arect = Rect::from_center_size(pos2(xa + W_A / 2.0, cy), vec2(W_A, AREA_H));
             let count = items.iter().filter(|i| same(&i.area, area)).count();
             let astatus = st_area.unwrap_or(Status::Done);
-            let label = if area.is_empty() { "General".to_string() } else { area.clone() };
+            let label = if area.is_empty() { "Unfiled".to_string() } else { area.clone() };
             let apath = area.clone();
             for rcy in &rows { l.fibres.push(s_fibre(pos2(arect.max.x, cy), pos2(xc, *rcy), FibreKind::Done)); }
             l.areas.push(AreaBox { project: key.clone(), path: apath, label, rect: arect, count, status: astatus });

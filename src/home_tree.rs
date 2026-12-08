@@ -259,6 +259,18 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         line(&p, r.min.x + 20.0, r.center().y, &ab.label, semibold(11.5), TEXT, r.width() - 46.0);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Area { project: ab.project.clone(), area: ab.path.clone() }) { out.push(a); } }
         // General ("" path) and areas that only exist through a chat's stored path have no topic to rename or delete.
+        if ab.path.is_empty() && !ab.project.is_empty() {
+            rsp.context_menu(|ui| {
+                ui.menu_button("File all of these under ›", |ui| {
+                    for n in layout.area_names.get(&ab.project).into_iter().flatten() {
+                        if ui.button(n).clicked() {
+                            for cb in layout.chats.iter().filter(|c| c.project == ab.project && c.area.is_empty()) { out.push(HomeAction::SetChatTopic { chat: cb.id.clone(), project: ab.project.clone(), path: n.clone() }); }
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
         if is_topic(layout, &ab.project, &ab.path) {
             rsp.context_menu(|ui| {
                 if ui.button("Rename…").clicked() { out.push(HomeAction::EditArea { project: ab.project.clone(), path: Some(ab.path.clone()) }); ui.close(); }

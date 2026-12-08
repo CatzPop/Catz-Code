@@ -211,7 +211,7 @@ fn header_chat(ui: &mut egui::Ui, s: &SessionView, l: &Layout, now_ms: f64) {
 fn header_area(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, project: &str, area: &str) {
     let name = project_name(snap, project);
     let n = l.chats.iter().filter(|c| c.project == project && c.area == area).count();
-    title_line(ui, if area.is_empty() { "General" } else { area }, &format!("{name} · {n} chat{}", if n == 1 { "" } else { "s" }), GOLD);
+    title_line(ui, if area.is_empty() { "Unfiled" } else { area }, &format!("{name} · {n} chat{}", if n == 1 { "" } else { "s" }), GOLD);
 }
 
 fn header_project(ui: &mut egui::Ui, snap: &Snapshot, project: &str) { title_line(ui, &project_name(snap, project), "project", GOLD); }

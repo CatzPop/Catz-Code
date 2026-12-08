@@ -432,6 +432,9 @@ mod tests {
         assert_eq!(t.suggest(P, "Pairing flow rework", &chats).as_deref(), Some("Phone"));
         assert_eq!(t.suggest(P, "Pairing flow rework", &[]), None);
         assert_eq!(t.suggest("other", "Empire", &[]), None);
+        // the chat's name shares nothing with an area, its first message does: joined text still matches
+        assert_eq!(t.suggest(P, "Rewrite the updater Phone page layout", &[]).as_deref(), Some("Phone"));
+        assert_eq!(t.suggest(P, "Rewrite the updater run it again", &[]), None);
     }
 
     #[test]

@@ -1100,14 +1100,15 @@ impl Backend {
         let plans = self.plans.lock().unwrap().clone();
         let console = self.console_out.lock().unwrap().1.clone();
         let links: Vec<LinkView> = { let l = self.links.lock().unwrap(); l.links.iter().map(|k| LinkView { a: k.a.clone(), b: k.b.clone(), budget: k.budget, max_budget: k.max_budget, queued: l.queued_for(&k.a) + l.queued_for(&k.b) }).collect() };
-        // New dashboard chats nobody has filed (no `topic` in their meta, not even ""): once named, file by the best area match. A chat the user filed is never touched.
+        // Chats nobody has filed (ours, or finished ones; no `topic` in their meta, not even ""): once named, file by the best area match. A chat the user filed is never touched.
         let mut auto_filed: HashMap<String, String> = HashMap::new();
         if !PASSIVE.load(Ordering::Relaxed) {
-            for s in out.iter().filter(|s| s.is_our_chat && all_meta[&s.session_id].get("topic").is_none() && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
+            for s in out.iter().filter(|s| (s.is_our_chat || !s.live) && all_meta[&s.session_id].get("topic").is_none() && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
                 let Some(key) = project_key(&projects, &s.cwd) else { continue };
                 let learned: Vec<(&str, &str)> = out.iter().filter(|o| o.session_id != s.session_id && project_key(&projects, &o.cwd).as_deref() == Some(key.as_str()))
                     .filter_map(|o| vstr(&all_meta[&o.session_id], "topic").filter(|t| !t.is_empty()).map(|t| (t, o.name.as_str()))).collect();
-                if let Some(area) = topics.suggest(&key, &s.name, &learned) { self.file_chat(&s.session_id, &key, &area); auto_filed.insert(s.session_id.clone(), area); }
+                let title = match vstr(&all_meta[&s.session_id], "firstName").filter(|f| *f != s.name.as_str()) { Some(f) => format!("{} {f}", s.name), None => s.name.clone() }; // the first message names the chat too
+                if let Some(area) = topics.suggest(&key, &title, &learned) { self.file_chat(&s.session_id, &key, &area); auto_filed.insert(s.session_id.clone(), area); }
             }
         }
         let chat_topics: HashMap<String, String> = out.iter().filter_map(|s| {
