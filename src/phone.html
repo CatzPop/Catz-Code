@@ -27,7 +27,7 @@ header h1 { font-size:18px; font-weight:650; margin:0; flex:1; min-width:0; whit
 .sub-mode header img { display:none; }
 .newbtn { border:0; background:var(--accent); color:#1a0f0a; font-weight:700; padding:8px 13px; border-radius:12px; flex:none; }
 .sub-mode .newbtn, .sub-mode .rstbtn { display:none; }
-.rstbtn { border:1px solid #5a2a2a; background:#2a1717; color:#ffb4b4; font-weight:700; font-size:16px; padding:7px 11px; border-radius:12px; flex:none; }
+.rstbtn { border:1px solid var(--line); background:var(--panel2); color:var(--text); font-weight:800; font-size:17px; line-height:1; padding:8px 12px 10px; border-radius:12px; flex:none; letter-spacing:1px; }
 .conn { width:9px; height:9px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); flex:none; }
 .conn.off { background:var(--bad); box-shadow:0 0 8px var(--bad); }
 main { padding:12px 12px 40px; }
@@ -36,7 +36,11 @@ main { padding:12px 12px 40px; }
 .group .gname { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .group .gadd, .sbtn { border:1px solid var(--line); background:var(--panel); color:var(--dim); border-radius:10px; padding:5px 11px; font-size:12.5px; letter-spacing:0; text-transform:none; font-weight:600; }
 .group .gadd:active, .sbtn:active { background:var(--panel2); }
-.card { display:flex; gap:12px; align-items:flex-start; background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:12px 14px; margin-bottom:8px; cursor:pointer; }
+.card { display:flex; gap:11px; align-items:flex-start; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:11px 13px; margin-bottom:7px; cursor:pointer; }
+.card.lv-you { border-color:rgba(245,185,66,.55); background:#1d1b16; } .card.lv-failed { border-color:rgba(255,107,107,.4); }
+.card .l1 { display:flex; gap:8px; align-items:baseline; } .card .l1 .name { flex:1; min-width:0; } .card .when { flex:none; font-size:12px; color:var(--faint); }
+.card .ask { margin-top:8px; } .card .ask pre { font:12px ui-monospace,Consolas,monospace; background:rgba(0,0,0,.3); border-radius:8px; padding:7px 9px; margin:0 0 8px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:84px; overflow:hidden; color:var(--text); }
+.card .ask .row { margin-top:0; }
 .card:active, .card:hover { background:var(--panel2); }
 .card.sel { border-color:var(--accent); }
 .orb { width:12px; height:12px; border-radius:50%; margin-top:5px; flex:none; }
@@ -48,9 +52,18 @@ main { padding:12px 12px 40px; }
 @keyframes pulse { 50% { opacity:.35; } }
 .card .body { min-width:0; flex:1; }
 .card .name { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.card .meta { font-size:12.5px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.card .meta { font-size:13px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:1px; }
 .card .act { font-size:13px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px; }
 .lv-you .meta .lab { color:var(--you); } .lv-busy .meta .lab { color:var(--busy); } .lv-done .meta .lab { color:var(--ok); } .lv-failed .meta .lab { color:var(--bad); }
+.proj { display:flex; align-items:center; gap:8px; margin:14px 0 7px; padding:4px 2px 4px 4px; cursor:pointer; min-height:40px; }
+.proj .car { width:14px; color:var(--faint); font-size:12px; flex:none; text-align:center; }
+.proj .pn { font-weight:650; font-size:15.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:0 1 auto; min-width:0; }
+.proj .pc { flex:1 1 0; min-width:0; font-size:12.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.proj .pc .y { color:var(--you); font-weight:650; } .proj .pc .b { color:var(--busy); } .proj .pc .f { color:var(--bad); }
+.proj.shut { margin:0; padding:9px 10px 9px 12px; background:var(--panel); border:1px solid var(--line); border-radius:12px; margin-bottom:6px; } .proj.shut .pn { font-weight:600; font-size:14.5px; color:var(--dim); }
+.ib { border:1px solid var(--line); background:var(--panel); color:var(--dim); border-radius:10px; min-width:36px; height:34px; padding:0 9px; font-size:15px; font-weight:650; flex:none; }
+.ib:active { background:var(--panel2); } .ib.on { color:var(--text); border-color:#4a5468; background:var(--panel2); }
+.quiet { margin:22px 4px 8px; font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--faint); font-weight:650; }
 .none { font-size:13px; color:var(--faint); margin:0 6px 8px; }
 .more { display:block; width:100%; border:0; background:none; color:var(--dim); font-size:13px; padding:4px 0 10px; }
 .empty { text-align:center; color:var(--faint); margin-top:60px; }
@@ -74,6 +87,7 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 #bar .st .txt { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #bar .st .orb { margin-top:0; }
 #bar.lv-busy .st { color:var(--busy); } #bar.lv-you { background:#2a2210; } #bar.lv-you .st { color:var(--you); } #bar.lv-done .st { color:var(--ok); } #bar.lv-failed { background:#2a1414; } #bar.lv-failed .st { color:var(--bad); } #bar.lv-closed .st { color:var(--dim); }
+#bar .st .ib { height:30px; font-size:12.5px; }
 #bar .ctl { display:flex; gap:6px; padding:0 12px 8px; align-items:center; overflow-x:auto; scrollbar-width:none; }
 #bar .ctl::-webkit-scrollbar { display:none; }
 #bar select { appearance:none; -webkit-appearance:none; background:var(--panel2); border:1px solid var(--line); border-radius:10px; padding:5px 24px 5px 10px; font-size:13px; max-width:46vw; flex:none;
@@ -148,7 +162,8 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .chips { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0 2px; }
 .fchip { border:1px solid var(--line); background:var(--panel); color:var(--dim); border-radius:14px; padding:4px 11px; font-size:12.5px; font-weight:600; }
 .fchip.on { background:var(--panel2); color:var(--text); border-color:#4a5468; }
-.mini { display:flex; gap:8px; margin:10px 0 0; } .mini > div { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:8px 10px; font-size:12px; color:var(--dim); }
+.mini { display:flex; gap:8px; margin:0 0 10px; } .mini small { display:block; font-size:11.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.act.one { padding:9px 13px; } .act.one small { display:inline; margin-left:8px; } .mini > div { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:8px 10px; font-size:12px; color:var(--dim); }
 .mini b { color:var(--text); font-size:14px; } .mini .bar { height:5px; border-radius:3px; background:#2a303c; margin-top:6px; overflow:hidden; } .mini .bar i { display:block; height:100%; }
 .pause { background:#2a2210; border:1px solid rgba(245,185,66,.45); color:var(--you); border-radius:12px; padding:9px 12px; font-size:13px; margin:10px 0 0; }
 
@@ -167,8 +182,36 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .step .body { white-space:pre-wrap; font-size:13px; color:var(--dim); margin-top:6px; overflow-wrap:anywhere; max-height:260px; overflow-y:auto; }
 .talk { font-size:12px; color:var(--busy); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px; }
 .con { font:12px ui-monospace,Consolas,monospace; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px; } .con.bad { color:var(--bad); }
-.area { display:flex; gap:8px; align-items:center; font-weight:600; font-size:13px; color:var(--dim); margin:10px 2px 4px; } .area .aname::before { content:"▸ "; }
-.areabox { border-left:2px solid var(--line); padding-left:8px; }
+.area { display:flex; gap:8px; align-items:center; font-weight:650; font-size:12px; letter-spacing:.05em; text-transform:uppercase; color:var(--faint); margin:10px 4px 5px; }
+.area::after { content:""; flex:1; height:1px; background:var(--line); }
+/* console */
+.cent { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:9px 11px; margin-bottom:8px; } .cent.running { border-color:#2a4a73; } .cent.failed { border-color:#5a2a2a; }
+.cent .ch { display:flex; gap:8px; align-items:flex-start; } .cent .cmd { flex:1; min-width:0; font:12.5px ui-monospace,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; max-height:76px; overflow:hidden; } .cent.open .cmd { max-height:none; }
+.cent .cd { font-size:12.5px; color:var(--dim); margin-top:3px; } .cent pre { font:12px ui-monospace,Consolas,monospace; color:var(--dim); background:rgba(0,0,0,.3); border-radius:8px; padding:7px 9px; margin:7px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; max-height:190px; overflow-y:auto; }
+/* board */
+.bctl { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:11px 12px; margin:8px 0 4px; }
+.bctl .sw { display:flex; align-items:center; gap:10px; } .bctl .sw .tx { flex:1; min-width:0; } .bctl .sw b { display:block; font-weight:600; } .bctl .sw small { color:var(--dim); font-size:12.5px; }
+.tog { width:46px; height:28px; border-radius:14px; border:1px solid var(--line); background:#2a303c; position:relative; flex:none; padding:0; } .tog::after { content:""; position:absolute; left:3px; top:3px; width:20px; height:20px; border-radius:50%; background:var(--dim); transition:left .15s; }
+.tog.on { background:rgba(79,209,139,.25); border-color:#24553a; } .tog.on::after { left:21px; background:var(--ok); }
+.btn.big { display:block; width:100%; padding:11px 13px; font-size:15.5px; margin-top:10px; }
+.stg.now { color:var(--busy); } .step.dim { opacity:.6; } .step .sub { font-size:12px; color:var(--faint); margin-top:5px; }
+.fold { display:block; width:100%; text-align:left; border:1px dashed var(--line); background:none; color:var(--dim); border-radius:12px; padding:9px 12px; font-size:13.5px; margin:8px 0; }
+/* sheet: actions for a chat, project, area or the app (outside #main, so polling never closes it or wipes what you type) */
+#sheet { position:fixed; inset:0; z-index:20; display:none; background:rgba(0,0,0,.55); align-items:flex-end; justify-content:center; }
+#sheet.on { display:flex; }
+.sbox { width:100%; max-width:560px; max-height:86vh; display:flex; flex-direction:column; background:var(--panel); border:1px solid var(--line); border-bottom:0; border-radius:18px 18px 0 0; padding-bottom:env(safe-area-inset-bottom); }
+.shead { display:flex; align-items:center; gap:10px; padding:13px 14px 9px 16px; } .shead b { flex:1; min-width:0; font-size:16.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#sbody { overflow-y:auto; padding:0 14px 16px; }
+#sbody .lbl { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--faint); font-weight:650; margin:14px 2px 6px; }
+#sbody select, #sbody .tin { width:100%; appearance:none; -webkit-appearance:none; background:var(--bg); border:1px solid var(--line); border-radius:12px; padding:10px 12px; font-size:16px; outline:none; }
+#sbody textarea.tin { min-height:110px; resize:vertical; line-height:1.35; }
+#sbody .two { display:flex; gap:8px; } #sbody .two > * { flex:1; min-width:0; }
+.act { display:flex; align-items:center; gap:10px; width:100%; text-align:left; border:1px solid var(--line); background:var(--bg); border-radius:12px; padding:11px 13px; margin-top:7px; font-weight:600; }
+.act small { display:block; font-weight:400; color:var(--dim); font-size:12.5px; } .act .tx { flex:1; min-width:0; } .act.red { color:#ffb4b4; border-color:#5a2a2a; background:#241416; } .act:active { filter:brightness(1.25); } .act:disabled { opacity:.45; }
+.srow { display:flex; align-items:center; gap:8px; padding:7px 2px; border-bottom:1px solid var(--line); } .srow:last-child { border-bottom:0; } .srow .tx { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .srow.done .tx { color:var(--faint); text-decoration:line-through; }
+.info { font-size:12.5px; color:var(--dim); margin:10px 2px 0; overflow-wrap:anywhere; }
+.rng { display:flex; gap:6px; margin:0 0 8px; overflow-x:auto; scrollbar-width:none; } .rng::-webkit-scrollbar { display:none; } .rng .fchip { flex:none; }
+.chart i.sel { background:var(--accent); opacity:1; } .chart { cursor:pointer; }
 .parts { margin:2px 0 8px; } .part { display:flex; gap:8px; align-items:center; font-size:13px; padding:3px 2px; } .part.done .ptitle { color:var(--faint); text-decoration:line-through; } .ptitle { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .pill { font-size:11.5px; font-weight:700; border-radius:9px; padding:2px 8px; flex:none; border:1px solid var(--line); color:var(--dim); }
 .pill.done { color:var(--ok); border-color:#24553a; } .pill.running { color:var(--busy); border-color:#2a4a73; } .pill.needsyou { color:var(--you); border-color:#6b5420; } .pill.failed, .pill.paused { color:var(--bad); border-color:#5a2a2a; } .pill.check { color:var(--you); border-color:#6b5420; } .pill.ready { color:var(--text); }
@@ -193,12 +236,13 @@ body:not(.sub-mode) main { padding-bottom:84px; }
   body:not(.sub-mode) main { padding-bottom:40px; }
   #bar { margin-left:var(--side); } #dock { left:var(--side); } .jump { right:28px; }
   .back, .sub-mode .back { display:none; } .sub-mode .newbtn, .newbtn, .sub-mode .rstbtn, .rstbtn { display:block; } .sub-mode header img { display:block; }
+  #sheet { align-items:center; } .sbox { border-bottom:1px solid var(--line); border-radius:18px; }
   main > .wrapw { max-width:880px; margin:0 auto; }
 }
 </style>
 </head>
 <body>
-<header><button class="back" id="back" aria-label="Back">‹</button><img src="/icon.png" alt=""><h1 id="title">Catz Code</h1><button class="newbtn" id="newbtn">+ New chat</button><button class="rstbtn" id="rstbtn" aria-label="Restart Catz Code" title="Restart Catz Code">↻</button><span class="conn" id="conn" title="Connected"></span></header>
+<header><button class="back" id="back" aria-label="Back">‹</button><img src="/icon.png" alt=""><h1 id="title">Catz Code</h1><button class="newbtn" id="newbtn">+ New chat</button><button class="rstbtn" id="rstbtn" aria-label="More" title="More">···</button><span class="conn" id="conn" title="Connected"></span></header>
 <nav id="nav"><button id="n-chats" data-tab="chats"><span class="ni">💬</span>Chats</button><button id="n-board" data-tab="board"><span class="ni">▦</span>Board</button><button id="n-usage" data-tab="usage"><span class="ni">◔</span>Usage</button></nav>
 <div id="side"></div>
 <div id="bar"></div>
@@ -214,6 +258,7 @@ body:not(.sub-mode) main { padding-bottom:84px; }
     <button class="send" id="send" aria-label="Send">↑</button>
   </div>
 </div>
+<div id="sheet"><div class="sbox"><div class="shead"><b id="stitle"></b><button class="ib" id="sclose" aria-label="Close">✕</button></div><div id="sbody"></div></div></div>
 <div class="toast" id="toast"></div>
 <script>
 "use strict";
@@ -227,7 +272,8 @@ const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(p
 const wideMq = window.matchMedia("(min-width:900px)");
 const wide = () => wideMq.matches;
 let state = null, stateSig = "", stateAt = 0, feedKey = "", feedId = null, head = null, timer = null, failures = 0;
-let stepStarting = {};
+let stepStarting = {}, chatView = "chat", conSig = "", hist = null, histAt = 0, usageSel = -1, boardOpen = {}, newArea = "";
+if (!prefs.fold) prefs.fold = {};
 let pendKey = null, graceUntil = 0, sending = false, sentEcho = null, expanded = {}, tab = prefs.tab || "chats", filter = "all", query = "", toolOpen = {}, barSig = "";
 const drafts = {}, answers = {}, picks = {}, answered = new Set();
 
@@ -315,20 +361,63 @@ function fillTab(host, t, r, force) {
 }
 function hero() { const d = el("div", "hero"); const i = el("img"); i.src = "/icon.png"; d.append(i, el("div", null, "Pick a chat on the left, or start a new one.")); return d; }
 
-function card(s, sel) {
+const NL = String.fromCharCode(10);
+function pkey(p) { return String(p || "").split(String.fromCharCode(92)).join("/").replace(/\/+$/, "").toLowerCase(); }
+const needs = (s) => s.level === "you" || s.level === "failed";
+function peersOf(id) {
+  const out = [];
+  for (const l of state.links || []) { const o = l.a === id ? l.b : l.b === id ? l.a : null; if (!o) continue; const t = state.sessions.find(x => x.id === o); out.push({ id: o, name: t ? t.name : "another chat", queued: l.queued, budget: l.budget }); }
+  return out;
+}
+// A project's areas, flattened in tree order: [{ path, name, depth }].
+function areasOf(ppath) {
+  let tree = []; for (const k in state.topics || {}) if (pkey(k) === pkey(ppath)) tree = state.topics[k];
+  const out = []; const walk = (nodes, prefix, depth) => { for (const n of nodes || []) { const path = prefix ? prefix + "/" + n.name : n.name; out.push({ path, name: n.name, depth }); walk(n.children, path, depth + 1); } };
+  walk(tree, "", 0); return out;
+}
+function partsOf(ppath, area) { for (const k in state.plans || {}) if (pkey(k) === pkey(ppath)) return (state.plans[k] || {})[area || ""] || []; return []; }
+const areaLabel = (a) => (a || "").split("/").join(" › ");
+// After a change made from a sheet: the dashboard applies it on its worker, so read the state again a moment later.
+function settle(then) { setTimeout(async () => { try { await loadState(); } catch (e) {} if (then) then(); const r = route(); if (r.v === "tab") renderTab(true); else renderSide(true); }, 600); }
+async function act(path, body, okMsg, then) { try { const r = await post(path, body); if (okMsg) toast(okMsg, true); settle(then); return r; } catch (e) { toast(e.message); return null; } }
+
+async function quickAnswer(s, allow, btns) {
+  btns.forEach(b => b.disabled = true);
+  try { await post("/api/answer", { id: s.id, request: s.ask.request, allow }); answered.add(s.ask.request); toast(allow ? "Allowed" : "Denied", true); stateAt = 0; settle(); }
+  catch (e) { toast(e.message); btns.forEach(b => b.disabled = false); }
+}
+function card(s, sel, opt) {
+  opt = opt || {};
   const c = el("div", "card lv-" + s.level + (sel ? " sel" : ""));
   c.append(el("div", "orb"));
   const b = el("div", "body");
-  b.append(el("div", "name", s.name));
+  const l1 = el("div", "l1"); l1.append(el("div", "name", s.name), el("span", "when", s.ts ? ago(s.ts) : "")); b.append(l1);
   const meta = el("div", "meta");
-  meta.append(el("span", "lab", s.label || LABEL[s.level] || ""), document.createTextNode(" · " + s.project + (s.model ? " · " + s.model : "") + (s.ts ? " · " + ago(s.ts) : "")));
+  const bits = [];
+  if (opt.project) bits.push(s.project);
+  if (opt.area && s.topic) bits.push(areaLabel(s.topic));
+  const working = s.level === "busy" || s.level === "you";
+  if (working && s.activity && !(s.ask && !answered.has(s.ask.request))) bits.push(s.activity); else if (s.model) bits.push(s.model);
+  meta.append(el("span", "lab", s.stopped && s.level !== "busy" ? "Stopped early" : (s.label || LABEL[s.level] || "")), document.createTextNode(bits.length ? " · " + bits.join(" · ") : ""));
   b.append(meta);
-  if (s.activity && (s.level === "busy" || s.level === "you")) b.append(el("div", "act", s.activity));
   const peers = peersOf(s.id);
-  if (peers.length) b.append(el("div", "talk", "↔ talking with " + peers.join(", ")));
-  const con = (state.console || {})[s.id];
-  if (con && con.length) { const e = con[con.length - 1]; const tail = (e.tail || "").trim().split(NL).pop();
-    b.append(el("div", "con" + (e.state === "failed" ? " bad" : ""), "$ " + e.command.split(NL)[0] + (e.state === "running" ? "  …" : e.state === "exited" && e.code ? "  (exit " + e.code + ")" : e.state === "failed" ? "  (failed)" : "") + (tail && e.state !== "exited" ? " · " + tail : ""))); }
+  if (peers.length) b.append(el("div", "talk", "↔ talking with " + peers.map(p => p.name).join(", ")));
+  const con = ((state.console || {})[s.id] || [])[0];
+  if (con && con.state === "running") b.append(el("div", "con", "$ " + con.command.split(NL)[0]));
+  const a = s.ask;
+  if (a && !answered.has(a.request)) {
+    const box = el("div", "ask");
+    if (a.question) {
+      const row = el("div", "row"), go = el("button", "btn pri sm", "Answer Claude's question"); row.append(go); box.append(row);
+    } else {
+      box.append(el("pre", null, (a.tool ? a.tool + ": " : "") + (a.summary || a.description || "")));
+      const row = el("div", "row"), ok = el("button", "btn pri sm", "✓ Allow"), no = el("button", "btn sm", "Deny"), more = el("button", "btn sm", a.more ? "Open (" + (a.more + 1) + " waiting)" : "Open");
+      ok.onclick = (e) => { e.stopPropagation(); quickAnswer(s, true, [ok, no]); };
+      no.onclick = (e) => { e.stopPropagation(); quickAnswer(s, false, [ok, no]); };
+      row.append(ok, no, more); box.append(row);
+    }
+    b.append(box);
+  }
   c.append(b);
   c.onclick = () => { location.hash = "#" + encodeURIComponent(s.id); };
   return c;
@@ -336,109 +425,228 @@ function card(s, sel) {
 function usageMini() {
   const u = state.usage || {}; const box = el("div", "mini");
   const one = (name, l) => { const d = el("div"); if (!l) { d.append(el("b", null, name), document.createTextNode(" no data")); return d; }
-    d.append(el("b", null, Math.round(l.pct) + "% "), document.createTextNode(name + (l.resets && !l.stale ? " · resets " + until(l.resets) : "")));
+    d.append(el("b", null, Math.round(l.pct) + "% "), document.createTextNode(name), el("small", null, l.stale ? "window reset" : l.resets ? "resets " + until(l.resets) : ""));
     const bar = el("div", "bar"), i = el("i"); i.style.width = Math.min(100, l.pct) + "%"; i.style.background = pctColor(l.pct); bar.append(i); d.append(bar); d.onclick = () => { setTab("usage"); location.hash = "#usage"; }; return d; };
   box.append(one("5-hour", u.five), one("weekly", u.week)); return box;
-}
-const NL = String.fromCharCode(10);
-function pkey(p) { return String(p || "").split(String.fromCharCode(92)).join("/").replace(/\/+$/, "").toLowerCase(); }
-function peersOf(id) {
-  const out = [];
-  for (const l of state.links || []) { const o = l.a === id ? l.b : l.b === id ? l.a : null; if (!o) continue; const t = state.sessions.find(x => x.id === o); out.push((t ? t.name : "another chat") + (l.queued ? " (" + l.queued + " queued)" : "")); }
-  return out;
-}
-function partsBox(parts) {
-  const d = el("div", "parts");
-  for (const p of parts) { const r = el("div", "part " + p.state); r.append(el("span", "pill " + (p.state === "done" ? "done" : p.state === "doing" ? "running" : ""), p.state === "doing" ? "doing" : p.state), el("span", "ptitle", p.title)); d.append(r); }
-  return d;
-}
-function needN(list) { return list.filter(s => s.level === "you").length; }
-function areaChats(m, g, key, path, list, cur, filtering) {
-  const sorted = list.slice().sort((a, b) => (b.level === "you") - (a.level === "you") || b.ts - a.ts);
-  const id = g.name + "|" + path;
-  const show = expanded[id] || filtering ? sorted : sorted.slice(0, 4);
-  show.forEach(s => m.append(card(s, s.id === cur)));
-  if (sorted.length > show.length) { const b = el("button", "more", "Show " + (sorted.length - show.length) + " more"); b.onclick = () => { expanded[id] = true; renderTab(true); }; m.append(b); }
 }
 function chatsTab(top, body, r) {
   if (!top.dataset.built) {
     top.dataset.built = "1";
-    const q = el("input", "srch"); q.type = "search"; q.placeholder = "Search chats and projects"; q.value = query; q.id = "srch";
+    const q = el("input", "srch"); q.type = "search"; q.placeholder = "Search chats"; q.value = query; q.id = "srch";
     q.oninput = () => { query = q.value.trim().toLowerCase(); renderTab(true); };
-    top.append(q, el("div", "chips"), el("div", "minibox"));
+    top.append(el("div", "minibox"), q, el("div", "chips"));
   }
-  const n = (f) => state.sessions.filter(s => f === "all" || s.level === f).length;
+  // Closed chats stay out of the way unless asked for (the switch is in the ··· menu) or searched for.
+  const shown = (s) => s.level !== "closed" || prefs.closed || !!query;
+  const open = state.sessions.filter(s => s.level !== "closed");
+  const inF = (s, f) => f === "all" || (f === "you" ? needs(s) : s.level === f);
   const chips = top.querySelector(".chips"); chips.replaceChildren();
-  for (const [k, l] of [["all", "All"], ["you", "Needs you"], ["busy", "Working"], ["done", "Done"]]) { const c = el("button", "fchip" + (filter === k ? " on" : ""), l + " " + n(k)); c.onclick = () => { filter = k; renderTab(true); }; chips.append(c); }
+  for (const [k, l] of [["all", "All"], ["you", "Needs you"], ["busy", "Working"], ["done", "Done"]]) { const n = open.filter(s => inF(s, k)).length; const c = el("button", "fchip" + (filter === k ? " on" : ""), l + " " + n); if (k === "you" && n) c.style.color = "var(--you)"; c.onclick = () => { filter = k; renderTab(true); }; chips.append(c); }
   const mb = top.querySelector(".minibox"); mb.replaceChildren(usageMini());
   if (state.pause) mb.append(el("div", "pause", "Board starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%."));
   const cur = r.v === "chat" ? r.id : null, m = body;
-  const match = (s) => (filter === "all" || s.level === filter) && (!query || (s.name + " " + s.project + " " + (s.activity || "")).toLowerCase().includes(query));
+  const match = (s) => shown(s) && inF(s, filter) && (!query || (s.name + " " + s.project + " " + (s.topic || "") + " " + (s.activity || "")).toLowerCase().includes(query));
   const ss = state.sessions.filter(match).sort((a, b) => b.ts - a.ts);
-  const groups = state.projects.map(p => ({ name: p.name, path: p.path, list: [] }));
-  const byName = {}; groups.forEach(g => { byName[g.name] = g; });
-  for (const s of ss) { let g = byName[s.project]; if (!g) { g = { name: s.project, path: null, list: [] }; byName[s.project] = g; groups.push(g); } g.list.push(s); }
-  const filtering = filter !== "all" || query;
-  const rank = g => needN(g.list) ? 0 : g.list.some(s => s.level === "busy") ? 1 : g.list.length ? 2 : 3;
+  const groups = state.projects.map(p => ({ name: p.name, path: p.path, key: pkey(p.path), list: [] }));
+  const byKey = {}; groups.forEach(g => { byKey[g.key] = g; });
+  for (const s of ss) { const k = s.ppath ? pkey(s.ppath) : "name:" + s.project; let g = byKey[k]; if (!g) { g = { name: s.project, path: null, key: k, list: [] }; byKey[k] = g; groups.push(g); } g.list.push(s); }
+  const filtering = filter !== "all" || !!query;
+  const rank = g => g.list.some(needs) ? 0 : g.list.some(s => s.level === "busy") ? 1 : g.list.length ? 2 : 3;
   groups.sort((a, b) => rank(a) - rank(b) || (b.list[0]?.ts || 0) - (a.list[0]?.ts || 0));
-  const topicsBy = {}, plansBy = {};
-  for (const k in state.topics || {}) topicsBy[pkey(k)] = state.topics[k];
-  for (const k in state.plans || {}) plansBy[pkey(k)] = state.plans[k];
-  for (const g of groups) {
-    if (filtering && !g.list.length) continue;
-    const gh = el("div", "group"); gh.append(el("span", "gname", g.name));
-    const nn = needN(g.list); if (nn) gh.append(el("span", "pill needsyou", nn + " needs you"));
-    if (g.path) { const add = el("button", "gadd", "+ chat"); add.onclick = () => { location.hash = "#new:" + encodeURIComponent(g.path); }; gh.append(add); }
-    m.append(gh);
-    const k = pkey(g.path), tree = topicsBy[k] || [], plan = plansBy[k] || {};
-    const byArea = {}; for (const s of g.list) (byArea[s.topic || ""] = byArea[s.topic || ""] || []).push(s);
-    const seen = new Set();
-    const planOf = path => (plan[path] || []);
-    const rootParts = planOf("");
-    if (rootParts.length && !filtering) m.append(partsBox(rootParts));
-    if (!g.list.length && !tree.length) { m.append(el("div", "none", "No recent chats.")); continue; }
-    areaChats(m, g, k, "", byArea[""] || [], cur, filtering); seen.add("");
-    const walk = (nodes, prefix, depth) => { for (const n of nodes) {
-      const path = prefix ? prefix + "/" + n.name : n.name; seen.add(path);
-      const list = [], parts = planOf(path);
-      const inside = Object.keys(byArea).filter(a => a === path || a.startsWith(path + "/")).length;
-      if (filtering && !inside) continue;
-      const ah = el("div", "area"); ah.style.marginLeft = (depth * 12) + "px"; ah.append(el("span", "aname", n.name));
-      const an = needN(byArea[path] || []); if (an) ah.append(el("span", "pill needsyou", String(an)));
-      m.append(ah);
-      const box = el("div", "areabox"); box.style.marginLeft = (depth * 12) + "px";
-      if (parts.length && !filtering) box.append(partsBox(parts));
-      areaChats(box, g, k, path, byArea[path] || [], cur, filtering);
-      if (!(byArea[path] || []).length && !parts.length) box.append(el("div", "none", "Empty."));
-      m.append(box);
-      walk(n.children || [], path, depth + 1);
-    } };
-    walk(tree, "", 0);
-    const rest = Object.keys(byArea).filter(a => !seen.has(a));
-    if (rest.length) { const box = el("div", "areabox"); areaChats(box, g, k, "?", rest.flatMap(a => byArea[a]), cur, filtering); m.append(box); }
-  }
-  if (!ss.length && filtering) m.append(el("div", "empty", "Nothing matches."));
-  else if (!groups.length) m.append(el("div", "empty", "No projects yet. Add one in the dashboard on your PC."));
-  m.append(el("div", "note", "Your Catz Code, live · works on your network while the dashboard is running"));
+  const anyActive = groups.some(g => rank(g) < 2);
+  let quietHead = false;
+  groups.forEach((g, gi) => {
+    if (filtering && !g.list.length) return;
+    const active = g.list.filter(s => needs(s) || s.level === "busy"), rest = g.list.filter(s => !(needs(s) || s.level === "busy"));
+    // Open: projects where something is going on (or the newest one when nothing is); your own taps win.
+    const def = filtering || active.length > 0 || (!anyActive && gi === 0 && g.list.length > 0);
+    const isOpen = !filtering && prefs.fold[g.key] != null ? !prefs.fold[g.key] : def;
+    if (!filtering && !active.length && !quietHead && anyActive) { quietHead = true; m.append(el("div", "quiet", "Quiet projects")); }
+    const ph = el("div", "proj" + (isOpen ? "" : " shut")); ph.append(el("span", "car", isOpen ? "▾" : "▸"), el("span", "pn", g.name));
+    const pc = el("span", "pc"); const add = (cls, t) => { if (pc.childNodes.length) pc.append(document.createTextNode(" · ")); pc.append(el("span", cls, t)); };
+    const ny = g.list.filter(s => s.level === "you").length, nf = g.list.filter(s => s.level === "failed").length, nb = g.list.filter(s => s.level === "busy").length, nd = g.list.filter(s => s.level === "done").length;
+    if (ny) add("y", ny + " need" + (ny > 1 ? "" : "s") + " you"); if (nf) add("f", nf + " stopped"); if (nb) add("b", nb + " working"); if (nd) add(null, nd + " done");
+    if (!g.list.length) add(null, "no chats"); else if (!isOpen && g.list[0].ts) add(null, ago(g.list[0].ts));
+    ph.append(pc);
+    if (g.path) {
+      const nw = el("button", "ib", "+"); nw.title = "New chat in " + g.name; nw.onclick = (e) => { e.stopPropagation(); newArea = ""; location.hash = "#new:" + encodeURIComponent(g.path); };
+      const mo = el("button", "ib", "···"); mo.title = "Areas, plan, board"; mo.onclick = (e) => { e.stopPropagation(); projectSheet(g.path); };
+      ph.append(nw, mo);
+    }
+    ph.onclick = () => { prefs.fold[g.key] = isOpen; savePrefs(); renderTab(true); };
+    m.append(ph);
+    if (!isOpen) return;
+    if (!g.list.length) { m.append(el("div", "none", "No chats here yet. Tap + to start one.")); return; }
+    // What's going on now, under its area; then what finished, newest first, folded after a few.
+    const order = [""].concat(areasOf(g.path).map(a => a.path)); const byArea = {};
+    for (const s of active) { const a = order.includes(s.topic || "") ? (s.topic || "") : ""; (byArea[a] = byArea[a] || []).push(s); }
+    for (const a of order) { const list = byArea[a]; if (!list) continue;
+      if (a) m.append(el("div", "area", areaLabel(a)));
+      list.sort((x, y) => (y.level === "you") - (x.level === "you") || needs(y) - needs(x) || y.ts - x.ts).forEach(s => m.append(card(s, s.id === cur))); }
+    if (rest.length) {
+      if (active.length) m.append(el("div", "area", "Finished"));
+      const id = "rest|" + g.key, show = expanded[id] || filtering ? rest : rest.slice(0, active.length ? 2 : 4);
+      show.forEach(s => m.append(card(s, s.id === cur, { area: true })));
+      if (rest.length > show.length) { const b = el("button", "more", "Show " + (rest.length - show.length) + " more finished"); b.onclick = () => { expanded[id] = true; renderTab(true); }; m.append(b); }
+    }
+  });
+  if (!ss.length && filtering) m.append(el("div", "empty", query ? "Nothing matches." : filter === "you" ? "Nothing needs you right now." : filter === "busy" ? "Nothing is working right now." : "Nothing here."));
+  else if (!groups.length) m.append(el("div", "empty", "No projects yet. Add one in Catz Code on your PC."));
+  m.append(el("div", "note", "Live from your PC · works on your network while Catz Code is running"));
 }
 
+// ---------- sheets ----------
+let sheetBuild = null;
+function openSheet(title, build) { sheetBuild = build; $("stitle").textContent = title; const b = $("sbody"); b.replaceChildren(); build(b); $("sheet").classList.add("on"); b.scrollTop = 0; }
+function refreshSheet() { if (!sheetBuild || !$("sheet").classList.contains("on")) return; const b = $("sbody"), y = b.scrollTop; b.replaceChildren(); sheetBuild(b); b.scrollTop = y; }
+function closeSheet() { sheetBuild = null; $("sheet").classList.remove("on"); $("sbody").replaceChildren(); }
+$("sclose").onclick = closeSheet;
+$("sheet").onclick = (e) => { if (e.target === $("sheet")) closeSheet(); };
+const lbl = (t) => el("div", "lbl", t);
+function actBtn(title, sub, onclick, cls) { const b = el("button", "act" + (cls ? " " + cls : "")); const tx = el("span", "tx", title); if (sub) tx.append(el("small", null, sub)); b.append(tx); b.onclick = onclick; return b; }
+function addRow(placeholder, label, onadd) {
+  const row = el("div", "two"); const inp = el("input", "tin"); inp.placeholder = placeholder; inp.maxLength = 80; const go = el("button", "btn", label); go.style.flex = "none";
+  const run = () => { const v = inp.value.trim(); if (v) onadd(v); };
+  go.onclick = run; inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); run(); } };
+  row.append(inp, go); return row;
+}
+function menuSheet() {
+  openSheet("Catz Code", (b) => {
+    const busy = state ? state.sessions.filter(s => s.level === "busy" && s.ours).length : 0;
+    const pa = actBtn("Pause all working chats", busy ? busy + " working now. Each stops its current turn; type to one to carry on." : "Nothing is working right now.", async () => {
+      if (!confirm("Stop the current turn of every working chat?")) return; const r = await act("/api/stopall", {}, null, refreshSheet); if (r) toast(r.stopped ? "Stopping " + r.stopped + " chat" + (r.stopped > 1 ? "s" : "") + "…" : "Nothing was working", true); });
+    pa.disabled = !busy; b.append(pa);
+    const cl = actBtn((prefs.closed ? "Hide" : "Show") + " closed chats", "Closed chats are always found by search.", () => { prefs.closed = !prefs.closed; savePrefs(); closeSheet(); renderTab(true); renderSide(true); });
+    b.append(cl);
+    b.append(actBtn("Plan work on a board", "Describe a goal; a chat turns it into board steps.", () => planSheet("")));
+    b.append(actBtn("Restart Catz Code", "Picks up a new build. Running chats keep going and reconnect.", async () => {
+      if (!confirm("Restart Catz Code on the PC? Running chats keep going. This page reconnects in a few seconds.")) return;
+      try { await post("/api/restart", {}); toast("Restarting…", true); closeSheet(); } catch (e) { toast(e.message); } }, "red"));
+    b.append(el("div", "info", "Adding projects, images and opening folders or terminals happen on the PC."));
+  });
+}
+function projectSheet(path) {
+  const p = state.projects.find(x => pkey(x.path) === pkey(path)); if (!p) return;
+  openSheet(p.name, (b) => {
+    b.append(actBtn("+ New chat", null, () => { closeSheet(); newArea = ""; location.hash = "#new:" + encodeURIComponent(p.path); }));
+    const bd = (state.boards || []).find(x => pkey(x.path) === pkey(p.path));
+    if (bd) b.append(actBtn("Open board", bd.done + " of " + bd.total + " steps done" + (bd.auto ? " · runs by itself" : ""), () => { closeSheet(); prefs.board = bd.path; savePrefs(); setTab("board"); location.hash = "#board"; }));
+    b.append(actBtn(bd ? "Plan more work" : "Plan a board", "Describe a goal; a chat turns it into board steps.", () => planSheet(p.path)));
+    const root = partsOf(p.path, "");
+    b.append(actBtn("Project plan", root.length ? root.filter(x => x.state === "done").length + " of " + root.length + " parts done" : "No parts yet", () => areaSheet(p.path, "")));
+    b.append(lbl("Areas"));
+    const areas = areasOf(p.path);
+    if (!areas.length) b.append(el("div", "info", "No areas yet. Areas group a project's chats (Audio, UI, …)."));
+    for (const a of areas) {
+      const n = state.sessions.filter(s => s.level !== "closed" && pkey(s.ppath) === pkey(p.path) && (s.topic || "") === a.path).length, parts = partsOf(p.path, a.path);
+      const row = actBtn(a.name, n + " chat" + (n === 1 ? "" : "s") + (parts.length ? " · " + parts.filter(x => x.state === "done").length + "/" + parts.length + " parts" : ""), () => areaSheet(p.path, a.path), "one");
+      row.style.marginLeft = (a.depth * 14) + "px"; row.style.width = "calc(100% - " + (a.depth * 14) + "px)"; row.append(el("span", null, "›")); b.append(row);
+    }
+    const ar = addRow("New area name", "Add area", (v) => act("/api/topic", { project: p.path, op: "add", path: v }, "Area added", refreshSheet)); ar.style.marginTop = "8px"; b.append(ar);
+  });
+}
+function areaSheet(path, area) {
+  const p = state.projects.find(x => pkey(x.path) === pkey(path)); if (!p) return;
+  const back = () => projectSheet(path);
+  openSheet(area ? areaLabel(area) : p.name + " · plan", (b) => {
+    if (area) b.append(actBtn("+ New chat in this area", null, () => { closeSheet(); newArea = area; location.hash = "#new:" + encodeURIComponent(p.path); }));
+    b.append(lbl("Plan"));
+    const parts = partsOf(p.path, area);
+    if (!parts.length) b.append(el("div", "info", "No parts yet. List what this " + (area ? "area" : "project") + " still needs, one part at a time."));
+    const NEXT = { todo: "doing", doing: "done", done: "todo" };
+    for (const x of parts) {
+      const row = el("div", "srow " + x.state);
+      const st = el("button", "pill " + (x.state === "done" ? "done" : x.state === "doing" ? "running" : ""), x.state === "todo" ? "to do" : x.state); st.title = "Tap to change";
+      st.onclick = () => act("/api/plan", { project: p.path, area, op: "state", id: x.id, state: NEXT[x.state] || "todo" }, null, refreshSheet);
+      const rm = el("button", "ib", "✕"); rm.onclick = () => { if (confirm("Remove \"" + x.title + "\" from the plan?")) act("/api/plan", { project: p.path, area, op: "remove", id: x.id }, null, refreshSheet); };
+      row.append(st, el("span", "tx", x.title), rm); b.append(row);
+    }
+    const ar = addRow("Add a part", "Add", (v) => act("/api/plan", { project: p.path, area, op: "add", title: v }, null, refreshSheet)); ar.style.marginTop = "8px"; b.append(ar);
+    if (parts.some(x => x.state === "todo")) b.append(actBtn("Plan next part", "Asks this " + (area ? "area" : "project") + "'s newest chat to plan the first part still to do.", () => act("/api/plan", { project: p.path, area, op: "next" }, "Asked the chat to plan it", refreshSheet)));
+    if (area) {
+      b.append(lbl("Area"));
+      b.append(addRow("New name", "Rename", (v) => act("/api/topic", { project: p.path, op: "rename", path: area, name: v }, "Renamed", back)));
+      b.append(actBtn("Delete area", "Its chats stay; they move up a level.", () => { if (confirm("Delete the area \"" + areaLabel(area) + "\"? Its chats are kept.")) act("/api/topic", { project: p.path, op: "delete", path: area }, "Area deleted", back); }, "red"));
+    }
+    b.append(actBtn("‹ Back to " + p.name, null, back));
+  });
+}
+function planSheet(path) {
+  openSheet("Plan work on a board", (b) => {
+    b.append(lbl("Project"));
+    const cur = state.projects.find(x => pkey(x.path) === pkey(path || prefs.board || prefs.project || "")) || state.projects[0];
+    if (!cur) { b.append(el("div", "info", "No projects yet. Add one in Catz Code on your PC.")); return; }
+    const ps = selects(state.projects.map(x => ({ v: x.path, l: x.name })), cur.path, () => {}); b.append(ps);
+    b.append(lbl("What should get done?"));
+    const ta = el("textarea", "tin"); ta.placeholder = "Describe the goal. A new chat splits it into steps on that project's board; it doesn't start the work."; ta.maxLength = 8000; b.append(ta);
+    b.append(lbl("The planning chat uses"));
+    const two = el("div", "two"); const ms = selects(state.models, prefs.bmodel || "", () => {}), ds = selects(state.modes, prefs.bmode || "auto", () => {}); two.append(ms, ds); b.append(two);
+    const go = el("button", "btn pri big", "Plan it"); b.append(go);
+    go.onclick = async () => { const goal = ta.value.trim(); if (!goal) { toast("Describe the goal first"); return; } go.disabled = true;
+      const r = await act("/api/board", { project: ps.value, op: "plan", goal, model: ms.value, mode: ds.value }, "Planning chat started");
+      if (r) { prefs.board = ps.value; savePrefs(); closeSheet(); } else go.disabled = false; };
+  });
+}
+function chatSheet() {
+  const h0 = head; if (!h0 || !h0.id || !state) return;
+  openSheet(h0.name || "Chat", (b) => {
+    const h = head && head.id === h0.id ? head : h0;
+    const s = state.sessions.find(x => x.id === h.id);
+    if (h.ours) {
+      b.append(lbl("Model · permissions · effort"));
+      const cur = h.savedModel != null ? h.savedModel : "";
+      b.append(selects(state.models, cur, async v => { try { await post("/api/model", { id: h.id, model: v }); toast("Model switched: it answers from your next message", true); } catch (e) { toast(e.message); } barSig = ""; }));
+      const two = el("div", "two"); two.style.marginTop = "8px";
+      if (h.mode) two.append(selects(state.modes, h.mode, async v => { try { await post("/api/mode", { id: h.id, mode: v }); toast("Permission mode saved: it applies when this chat next starts", true); } catch (e) { toast(e.message); } barSig = ""; }));
+      if ((state.efforts || []).length) two.append(selects(state.efforts, h.effort || "", async v => { try { await post("/api/effort", { id: h.id, effort: v }); toast("Effort saved", true); } catch (e) { toast(e.message); } barSig = ""; }));
+      if (two.children.length) b.append(two);
+    }
+    if (h.ppath) {
+      b.append(lbl("Area"));
+      const areas = [{ v: "", l: "No area" }].concat(areasOf(h.ppath).map(a => ({ v: a.path, l: "  ".repeat(a.depth) + a.name })));
+      b.append(selects(areas, h.topic || "", v => act("/api/area", { id: h.id, project: h.ppath, area: v }, "Moved", () => { feedKey = ""; })));
+    }
+    b.append(lbl("Talking with"));
+    const peers = peersOf(h.id);
+    if (!peers.length) b.append(el("div", "info", "Not linked. Linked chats can send each other messages (never as you)."));
+    for (const p of peers) { const row = el("div", "srow"); const un = el("button", "btn sm", "Unlink"); un.onclick = () => act("/api/link", { a: h.id, b: p.id, on: false }, "Unlinked", refreshSheet);
+      const tx = el("span", "tx", p.name + (p.queued ? " (" + p.queued + " queued)" : "")); tx.style.cursor = "pointer"; tx.onclick = () => { closeSheet(); location.hash = "#" + encodeURIComponent(p.id); }; row.append(tx, un); b.append(row); }
+    const cand = state.sessions.filter(x => x.id !== h.id && x.level !== "closed" && x.canSend && !peers.some(p => p.id === x.id)).sort((x, y) => (pkey(y.ppath) === pkey(h.ppath)) - (pkey(x.ppath) === pkey(h.ppath)) || y.ts - x.ts).slice(0, 40);
+    if (cand.length) { const ls = selects([{ v: "", l: "Link with another chat…" }].concat(cand.map(x => ({ v: x.id, l: x.name + " · " + x.project }))), "", v => { if (v) act("/api/link", { a: h.id, b: v, on: true }, "Linked", refreshSheet); }); ls.style.marginTop = "8px"; b.append(ls); }
+    b.append(lbl("Chat"));
+    if (h.ours && h.live) b.append(actBtn("Close chat", "Stops its process. Type to it again any time to pick it back up.", async () => { if (!confirm("Close this chat? Type to it again any time to pick it back up.")) return; try { await post("/api/close", { id: h.id }); toast("Closed", true); closeSheet(); feedKey = ""; barSig = ""; tick(); } catch (e) { toast(e.message); } }));
+    if (h.canSend !== false) b.append(actBtn("Delete from Catz Code", "Takes it off the list (stops it first). Its transcript stays on the PC.", async () => { if (!confirm("Delete \"" + (h.name || "this chat") + "\" from Catz Code?")) return; try { await post("/api/delete", { id: h.id }); toast("Deleted", true); closeSheet(); stateAt = 0; location.hash = ""; } catch (e) { toast(e.message); } }, "red"));
+    const bits = []; if (h.project) bits.push(h.project); if (h.model) bits.push(h.model); if (h.branch) bits.push("⎇ " + h.branch); if (h.ctx != null) bits.push("context " + Math.round(h.ctx) + "%"); if (h.tokens) bits.push(num(h.tokens) + " tokens"); if (h.boardStep) bits.push("board step " + h.boardStep);
+    if (s && s.kind && s.kind !== "dashboard") bits.push(s.kind);
+    b.append(el("div", "info", bits.join(" · ")), el("div", "info", "Session " + h.id));
+  });
+}
+
+const RANGES = [["hour", "Last hour"], ["h24", "24 hours"], ["d7", "7 days"], ["d30", "30 days"], ["m12", "12 months"]];
 function usageTab(m) {
   const u = state.usage || {}; const w = el("div", "wrapw"); m.append(w);
-  const lim = (name, l, win) => { const t = el("div", "tile"); t.append(el("div", "k", name));
+  const lim = (name, l) => { const t = el("div", "tile"); t.append(el("div", "k", name));
     if (!l) { t.append(el("div", "v", "–"), el("div", "s", "No reading yet")); return t; }
     t.append(el("div", "v", Math.round(l.pct) + "%"), el("div", "s", l.stale ? "Window reset" : l.resets ? "Resets " + until(l.resets) : ""));
     const bar = el("div", "bar"), i = el("i"); i.style.width = Math.min(100, l.pct) + "%"; i.style.background = pctColor(l.pct); bar.append(i); t.append(bar); return t; };
   w.append(el("div", "group", "Plan limits"));
   const t1 = el("div", "tiles"); t1.append(lim("5-hour", u.five), lim("Weekly", u.week)); if (u.fable) t1.append(lim("Fable weekly", u.fable)); w.append(t1);
   w.append(el("div", "group", "Tokens"));
-  const t2 = el("div", "tiles");
-  for (const [k, x] of [["Last 5 hours", u.h5], ["Today", u.today], ["Last 7 days", u.d7]]) { if (!x) continue; const t = el("div", "tile"); t.append(el("div", "k", k), el("div", "v", num(x.out) + " out"), el("div", "s", num(x.in) + " in · " + num(x.cache) + " cache · " + x.req + " requests")); t2.append(t); }
-  w.append(t2);
-  if (u.hourly && u.hourly.length) {
-    w.append(el("div", "group", "Output today, by hour"));
-    const ch = el("div", "chart"); const mx = Math.max(1, ...u.hourly);
-    u.hourly.forEach((v, i) => { const b = el("i"); b.style.height = Math.max(2, v / mx * 100) + "%"; b.title = i + ":00 · " + num(v); ch.append(b); });
-    w.append(ch); const ax = el("div", "chartx"); for (const l of ["12a", "6a", "12p", "6p", "11p"]) ax.append(el("span", null, l)); w.append(ax);
+  const rk = RANGES.some(x => x[0] === prefs.range) ? prefs.range : "h24";
+  const rg = el("div", "rng"); for (const [k, l] of RANGES) { const c = el("button", "fchip" + (rk === k ? " on" : ""), l); c.onclick = () => { prefs.range = k; savePrefs(); usageSel = -1; renderTab(true); }; rg.append(c); } w.append(rg);
+  let bars = hist ? (hist[rk] || []) : null;
+  if (bars && rk === "hour") bars = bars.map((x, i) => Object.assign({ l: i === 11 ? "now" : "-" + ((11 - i) * 5) + "m", t: (11 - i) * 5 + " to " + ((12 - i) * 5) + " minutes ago" }, x));
+  if (!bars) { w.append(el("div", "none", "Loading history…")); }
+  else {
+    const sum = bars.reduce((a, x) => ({ out: a.out + (x.out || 0), in: a.in + (x.in || 0), cache: a.cache + (x.cache || 0), req: a.req + (x.req || 0) }), { out: 0, in: 0, cache: 0, req: 0 });
+    const pick = usageSel >= 0 && usageSel < bars.length ? bars[usageSel] : null, x = pick || sum;
+    const t = el("div", "tile"); t.append(el("div", "k", pick ? (pick.t || pick.l) : RANGES.find(r => r[0] === rk)[1]), el("div", "v", num(x.out) + " out"), el("div", "s", num(x.in) + " in · " + num(x.cache) + " cache · " + (x.req || 0) + " requests")); w.append(t);
+    const ch = el("div", "chart"); ch.style.marginTop = "8px"; const mx = Math.max(1, ...bars.map(b => b.out || 0));
+    bars.forEach((b, i) => { const e = el("i", i === usageSel ? "sel" : null); e.style.height = Math.max(2, (b.out || 0) / mx * 100) + "%"; e.onclick = () => { usageSel = usageSel === i ? -1 : i; renderTab(true); }; ch.append(e); });
+    w.append(ch);
+    const ax = el("div", "chartx"); const n = bars.length; for (const i of n > 2 ? [0, Math.floor((n - 1) / 2), n - 1] : n ? [0] : []) ax.append(el("span", null, bars[i].l || "")); w.append(ax);
+    if (hist && hist.loaded === false && rk !== "hour") w.append(el("div", "none", "Still reading older transcripts; totals may grow."));
+    else w.append(el("div", "none", "Output tokens per bar. Tap a bar for its numbers."));
   }
   if (u.models && u.models.length) {
     w.append(el("div", "group", "Models, last 5 hours")); const t = el("div", "tiles");
@@ -446,34 +654,75 @@ function usageTab(m) {
   }
 }
 
+const WORD = { done: "Done", running: "Working", needsyou: "Needs you", failed: "Failed", check: "Check it", paused: "Limit hit", ready: "Ready", waiting: "Waiting" };
 function boardTab(m) {
   const w = el("div", "wrapw"); m.append(w);
   const bs = state.boards || [];
-  if (state.pause) w.append(el("div", "pause", "New starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%."));
-  const o = el("div", "bopts"); o.append(selects(state.models, prefs.bmodel || "", v => { prefs.bmodel = v; savePrefs(); }), selects(state.modes, prefs.bmode || "auto", v => { prefs.bmode = v; savePrefs(); })); w.append(o);
-  if (!bs.length) { w.append(el("div", "empty", "No boards yet. A project's BOARD.md shows up here.")); return; }
-  const WORD = { done: "Done", running: "Working", needsyou: "Needs you", failed: "Failed", check: "Check it", paused: "Limit hit", ready: "Ready", waiting: "Waiting" };
-  for (const b of bs) {
-    const h = el("div", "bhead"); h.append(el("span", "t", b.project), el("span", "c", b.done + "/" + b.total + (b.auto ? " · auto" : ""))); w.append(h);
-    const pr = el("div", "prog"), pi = el("i"); pi.style.width = (b.total ? b.done / b.total * 100 : 0) + "%"; pr.append(pi); w.append(pr);
-    if (b.bad) w.append(el("div", "pause", "Board file needs fixing: " + b.bad));
-    b.stages.forEach((st, si) => {
-      if (b.stages.length > 1 || st.title) w.append(el("div", "stg", (st.title || "Stage " + (si + 1)) + (st.done ? " · done" : st.locked ? " · locked" : "")));
-      for (const s of st.steps) {
-        const c = el("div", "step"), top = el("div", "top"); top.append(el("span", "n", "#" + s.id), el("span", "tt", s.title), el("span", "pill " + s.state, WORD[s.state] || s.state)); c.append(top);
-        const key = b.path + "#" + s.id; if (toolOpen[key]) c.append(el("div", "body", s.body || "(no details)"));
-        top.style.cursor = "pointer"; top.onclick = () => { toolOpen[key] = !toolOpen[key]; renderTab(true); };
-        const row = el("div", "row");
-        // A started step stays "ready" until its chat is up: keep its button off for that step until the state moves (or 20 s pass).
-        if (s.state !== "ready") delete stepStarting[key]; else if (stepStarting[key] && Date.now() - stepStarting[key] >= 20000) delete stepStarting[key];
-        if (s.state === "ready" && stepStarting[key]) { const go = el("button", "btn pri sm", "Starting…"); go.disabled = true; row.append(go); }
-        else if (s.state === "ready") { const go = el("button", "btn pri sm", "▶ Start"); go.onclick = async () => { go.disabled = true; go.textContent = "Starting…"; stepStarting[key] = Date.now(); try { await post("/api/board", { project: b.path, step: s.id, mode: prefs.bmode || "auto", model: prefs.bmodel || "" }); toast("Started step " + s.id, true); stepStarting[key] = Date.now(); setTimeout(() => { if (route().v === "tab") renderTab(true); }, 20500); stateAt = 0; setTimeout(tick, 1500); } catch (e) { delete stepStarting[key]; toast(e.message); go.disabled = false; go.textContent = "▶ Start"; } }; row.append(go); }
-        if (s.session) { const op = el("button", "btn sm", "Open chat"); op.onclick = () => { location.hash = "#" + encodeURIComponent(s.session); }; row.append(op); }
-        if (row.children.length) c.append(row);
-        w.append(c);
-      }
-    });
+  if (!bs.length) { w.append(el("div", "empty", "No boards yet. A board splits bigger work into steps that chats do for you.")); const go = el("button", "btn pri big", "Plan work on a board"); go.onclick = () => planSheet(""); w.append(go); return; }
+  const b = bs.find(x => pkey(x.path) === pkey(prefs.board)) || bs.find(x => x.done < x.total) || bs[0];
+  // Which board: one at a time, like the PC.
+  const pick = el("div", "rng"); pick.style.marginTop = "2px";
+  for (const x of bs) { const c = el("button", "fchip" + (x === b ? " on" : ""), x.project + " " + x.done + "/" + x.total); c.onclick = () => { prefs.board = x.path; savePrefs(); renderTab(true); }; pick.append(c); }
+  const np = el("button", "fchip", "+ Plan work"); np.onclick = () => planSheet(b.path); pick.append(np); w.append(pick);
+  const bopt = () => ({ project: b.path, mode: prefs.bmode || "auto", model: prefs.bmodel || "" });
+  const left = b.total - b.done;
+  const h = el("div", "bhead"); h.append(el("span", "t", b.project), el("span", "c", left ? b.done + " of " + b.total + " done" : "All " + b.total + " steps done")); w.append(h);
+  const pr = el("div", "prog"), pi = el("i"); pi.style.width = (b.total ? b.done / b.total * 100 : 0) + "%"; pr.append(pi); w.append(pr);
+  if (b.bad) w.append(el("div", "pause", "The board file needs fixing before anything can start: " + b.bad));
+  if (state.pause) { const p = el("div", "pause"); p.append(document.createTextNode("New starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%" + (state.pause.until ? " (resets " + until(state.pause.until) + ")" : "") + ". "));
+    const go = el("button", "btn sm", "Start now anyway"); go.onclick = () => act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); p.append(go); w.append(p); }
+  const curStage = b.current != null ? b.stages[b.current] : null;
+  const ready = curStage ? curStage.steps.filter(s => s.state === "ready" && !stepStarting[b.path + "#" + s.id]) : [];
+  if (left) {
+    const ctl = el("div", "bctl"); const sw = el("div", "sw"), tx = el("div", "tx"); tx.append(el("b", null, "Runs by itself"), el("small", null, b.auto ? "On: when a stage is done, the next one starts." : "Off: you start each stage."));
+    const tg = el("button", "tog" + (b.auto ? " on" : "")); tg.setAttribute("aria-label", "Runs by itself"); tg.onclick = () => { tg.disabled = true; act("/api/board", Object.assign(bopt(), { op: "auto", on: !b.auto }), b.auto ? "The board waits for you now" : "The board runs by itself now"); };
+    sw.append(tx, tg); ctl.append(sw);
+    const o = el("div", "bopts"); o.append(selects(state.models, prefs.bmodel || "", v => { prefs.bmodel = v; savePrefs(); }), selects(state.modes, prefs.bmode || "auto", v => { prefs.bmode = v; savePrefs(); })); o.style.marginTop = "10px"; ctl.append(o);
+    if (ready.length && !b.bad) {
+      const run = !b.auto; const go = el("button", "btn pri big", run ? "▶ Run board" : "▶ Start this stage · " + ready.length + " chat" + (ready.length > 1 ? "s" : ""));
+      go.onclick = async () => { if (ready.length > 1 && !confirm("Start " + ready.length + " chats at once?")) return; go.disabled = true; const r = await act("/api/board", Object.assign(bopt(), { op: run ? "run" : "stage" }), run ? "Board is running" : "Stage started");
+        if (r) { for (const s of ready) stepStarting[b.path + "#" + s.id] = Date.now(); setTimeout(() => { if (route().v === "tab") renderTab(true); }, 20500); renderTab(true); } else go.disabled = false; };
+      ctl.append(go);
+      if (run) ctl.append(el("div", "info", "Starts this stage (" + ready.length + " chat" + (ready.length > 1 ? "s" : "") + ") and keeps going stage by stage."));
+    }
+    if (b.serial && !b.bad) { const rgp = actBtn("Regroup steps", "This board runs one chat at a time. A chat can regroup the open steps so more run side by side.", () => { if (confirm("Start a chat that regroups this board's open steps?")) act("/api/board", Object.assign(bopt(), { op: "regroup" }), "Regroup chat started"); }); ctl.append(rgp); }
+    w.append(ctl);
   }
+  const doneBefore = b.stages.filter((st, i) => st.done && (b.current == null || i < b.current)).length;
+  const showDone = boardOpen[b.path] || !left;
+  if (doneBefore && left) { const f = el("button", "fold", (showDone ? "▾ " : "▸ ") + doneBefore + " finished stage" + (doneBefore > 1 ? "s" : "")); f.onclick = () => { boardOpen[b.path] = !showDone; renderTab(true); }; w.append(f); }
+  // Stages far down the line stay folded: what matters is the current stage and what comes right after.
+  const lastNear = (b.current != null ? b.current : -1) + 2, later = b.stages.filter((st, i) => !st.done && i > lastNear).length, showLater = boardOpen[b.path + "|later"] || later < 2;
+  b.stages.forEach((st, si) => {
+    if (st.done && !showDone) return;
+    if (!st.done && si > lastNear && !showLater) { if (si === lastNear + 1) { const f = el("button", "fold", "▸ " + later + " later stages"); f.onclick = () => { boardOpen[b.path + "|later"] = true; renderTab(true); }; w.append(f); } return; }
+    const now = si === b.current;
+    if (b.stages.length > 1 || st.title) w.append(el("div", "stg" + (now ? " now" : ""), (st.title || "Stage " + (si + 1)) + (st.done ? " · done" : now ? " · now" : "")));
+    for (const s of st.steps) {
+      const key = b.path + "#" + s.id, held = (b.held || []).includes(s.id);
+      const wait = s.needs || [], c = el("div", "step" + (wait.length && s.status === "todo" ? " dim" : "")), top = el("div", "top"); top.append(el("span", "n", "#" + s.id), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.state), held ? "Waits for limit" : WORD[s.state] || s.state)); c.append(top);
+      if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + wait.map(n => "#" + n).join(", ")));
+      top.style.cursor = "pointer"; top.onclick = () => { toolOpen[key] = !toolOpen[key]; renderTab(true); };
+      const row = el("div", "row");
+      // A started step stays "ready" until its chat is up: keep its button off for that step until the state moves (or 20 s pass).
+      if (s.state !== "ready") delete stepStarting[key]; else if (stepStarting[key] && Date.now() - stepStarting[key] >= 20000) delete stepStarting[key];
+      if (s.state === "ready" && stepStarting[key]) { const go = el("button", "btn pri sm", "Starting…"); go.disabled = true; row.append(go); }
+      else if (s.state === "ready" && !b.bad) { const go = el("button", "btn sm" + (ready.length === 1 ? " pri" : ""), "▶ Start"); go.onclick = async () => { go.disabled = true; go.textContent = "Starting…"; stepStarting[key] = Date.now(); try { await post("/api/board", Object.assign(bopt(), { step: s.id })); toast("Started step " + s.id, true); stepStarting[key] = Date.now(); setTimeout(() => { if (route().v === "tab") renderTab(true); }, 20500); stateAt = 0; setTimeout(tick, 1500); } catch (e) { delete stepStarting[key]; toast(e.message); go.disabled = false; go.textContent = "▶ Start"; } }; row.append(go); }
+      if (["failed", "check", "paused"].includes(s.state)) { const go = el("button", "btn pri sm", "Carry on"); go.title = "The same chat continues from where it stopped"; go.onclick = () => { go.disabled = true; act("/api/board", Object.assign(bopt(), { op: "retry", step: s.id }), "Carrying on with step " + s.id); }; row.append(go); }
+      if (s.session) { const op = el("button", "btn sm" + (s.state === "needsyou" ? " pri" : ""), s.state === "needsyou" ? "Answer in chat" : "Open chat"); op.onclick = () => { location.hash = "#" + encodeURIComponent(s.session); }; row.append(op); }
+      if (toolOpen[key]) {
+        c.append(el("div", "body", s.body || "(no details)"));
+        const sub = []; if (s.area) sub.push("Area: " + s.area); if (s.agent) sub.push("Agent: " + s.agent); if (sub.length) c.append(el("div", "sub", sub.join(" · ")));
+        if (!b.bad) {
+          if (s.status !== "done") { const d = el("button", "btn sm", "Mark done"); d.onclick = () => { if (confirm("Mark step " + s.id + " as done?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "done" }), "Step " + s.id + " marked done"); }; row.append(d); }
+          else { const d = el("button", "btn sm", "Mark to do"); d.onclick = () => { if (confirm("Put step " + s.id + " back to to-do?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "todo" }), "Step " + s.id + " is to do again"); }; row.append(d); }
+          if (s.status === "working") { const d = el("button", "btn sm", "Resolve"); d.title = "A new chat checks what's really finished and completes the rest"; d.onclick = () => { if (confirm("Start a new chat that checks step " + s.id + " and finishes it?")) act("/api/board", Object.assign(bopt(), { op: "resolve", step: s.id }), "Resolve chat started"); }; row.append(d); }
+        }
+      }
+      if (row.children.length) c.append(row);
+      w.append(c);
+    }
+  });
 }
 
 // ---------- new chat ----------
@@ -489,12 +738,16 @@ function renderNew(r) {
   const projects = state.projects.map(p => ({ v: p.path, l: p.name }));
   const cur = projects.some(p => p.v.toLowerCase() === want.toLowerCase()) ? projects.find(p => p.v.toLowerCase() === want.toLowerCase()).v : projects[0].v;
   f.append(sel("Project", "np", projects, cur));
+  const aw = sel("Area", "na", [], ""); f.append(aw);
+  const fillAreas = (want) => { const s = aw.querySelector("select"); s.replaceChildren(); const list = [{ v: "", l: "No area" }].concat(areasOf(f.querySelector("#np").value).map(a => ({ v: a.path, l: "  ".repeat(a.depth) + a.name })));
+    for (const it of list) { const o = el("option", null, it.l); o.value = it.v; if (it.v === want) o.selected = true; s.append(o); } aw.style.display = list.length > 1 ? "" : "none"; };
+  fillAreas(newArea);
   const two = el("div", "two");
   two.append(sel("Model", "nm", state.models, prefs.model || ""), sel("Permissions", "nd", state.modes, prefs.mode || "auto"));
   f.append(two);
   f.append(el("div", "hint", "Type your first message below. The chat is named from it, and it shows up on the PC too."));
   m.append(f);
-  for (const id of ["np", "nm", "nd"]) $(id).onchange = () => { prefs.project = $("np").value; prefs.model = $("nm").value; prefs.mode = $("nd").value; savePrefs(); };
+  for (const id of ["np", "nm", "nd"]) $(id).onchange = () => { prefs.project = $("np").value; prefs.model = $("nm").value; prefs.mode = $("nd").value; savePrefs(); if (id === "np") fillAreas(""); };
   showDock(true, "new");
 }
 
@@ -544,27 +797,46 @@ function markdown(text) {
 
 // ---------- chat ----------
 function nearBottom() { return window.innerHeight + window.scrollY >= document.body.scrollHeight - 160; }
+function setChatView(v) { chatView = v; barSig = ""; conSig = ""; feedKey = ""; $("main").replaceChildren(); $("jump").style.display = "none"; window.scrollTo(0, 0); tick(); }
 function renderBar(f) {
   const h = f.head, bar = $("bar");
-  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.project, h.model, h.mode, h.savedModel, h.ctx, h.branch, h.ours, h.live, (f.pend || []).length]);
+  const con = state ? ((state.console || {})[h.id] || [])[0] : null;
+  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.project, h.model, h.ctx, h.branch, h.stopped, h.topic, chatView, con ? con.state : "", (f.pend || []).length]);
   bar.className = "on lv-" + h.level; if (sig === barSig) return; barSig = sig;
   bar.replaceChildren();
   const st = el("div", "st"); st.append(el("span", "orb"));
-  let txt = h.level === "you" && (f.pend || []).length ? "Needs your answer" : (h.label || LABEL[h.level] || "");
+  let txt = h.level === "you" && (f.pend || []).length ? "Needs your answer" : h.stopped && h.level !== "busy" ? "Stopped early" : (h.label || LABEL[h.level] || "");
   if (h.level === "busy" && h.agents) txt += " · " + h.agents + " agent" + (h.agents > 1 ? "s" : "");
   if (h.project) txt += " · " + h.project;
-  st.append(el("span", "txt", txt)); bar.append(st);
+  st.append(el("span", "txt", txt));
+  const cb = el("button", "ib" + (chatView === "console" ? " on" : ""), chatView === "console" ? "‹ Chat" : (con && con.state === "running" ? "● " : "") + "Console"); cb.title = "Shell commands this chat ran"; cb.onclick = () => setChatView(chatView === "console" ? "chat" : "console");
+  const mb = el("button", "ib", "···"); mb.title = "Model, area, links, close"; mb.onclick = chatSheet;
+  st.append(cb, mb); bar.append(st);
   const ctl = el("div", "ctl");
-  if (h.ours) {
-    const models = state ? state.models : [], modes = state ? state.modes : [];
-    const cur = h.savedModel != null ? h.savedModel : "";
-    ctl.append(selects(models, cur, async v => { try { await post("/api/model", { id: h.id, model: v }); toast("Model switched: it answers from your next message", true); } catch (e) { toast(e.message); } barSig = ""; }));
-    if (h.mode) ctl.append(selects(modes, h.mode, async v => { try { await post("/api/mode", { id: h.id, mode: v }); toast("Permission mode saved", true); } catch (e) { toast(e.message); } barSig = ""; }));
-  } else if (h.model) ctl.append(el("span", "chip", h.model));
+  if (h.model) ctl.append(el("span", "chip", h.model));
+  if (h.topic) ctl.append(el("span", "chip", areaLabel(h.topic)));
   if (h.branch) ctl.append(el("span", "chip", "⎇ " + h.branch));
   if (h.ctx != null) { const c = el("span", "chip", "Context " + Math.round(h.ctx) + "%"), mt = el("span", "meter"), i = el("i"); i.style.width = Math.min(100, h.ctx) + "%"; i.style.background = pctColor(h.ctx); mt.append(i); c.append(mt); ctl.append(c); }
-  if (h.ours && h.live) { const x = el("button", "x", "Close chat"); x.onclick = async () => { if (!confirm("Close this chat? Type to it again any time to pick it back up.")) return; try { await post("/api/close", { id: h.id }); toast("Closed", true); feedKey = ""; barSig = ""; tick(); } catch (e) { toast(e.message); } }; ctl.append(x); }
   if (ctl.children.length) bar.append(ctl);
+}
+const CSTATE = { running: "Running", exited: "Done", failed: "Failed", killed: "Stopped" };
+function renderConsole(c, h) {
+  const sig = JSON.stringify(c.entries); if (sig === conSig && $("main").querySelector(".conw")) return; conSig = sig;
+  document.body.classList.add("sub-mode"); $("title").textContent = h.name; document.title = h.name;
+  const m = $("main"); const keep = window.scrollY; m.replaceChildren(); const wrap = el("div", "wrapw conw"); m.append(wrap);
+  const list = c.entries.slice().reverse().sort((a, b) => (b.state === "running") - (a.state === "running"));
+  if (!list.length) wrap.append(el("div", "empty", "No shell commands in this chat yet."));
+  for (const e of list) {
+    const bad = e.state === "failed" || (e.state === "exited" && e.code);
+    const d = el("div", "cent " + (e.state === "running" ? "running" : bad ? "failed" : "")), ch = el("div", "ch");
+    const cmd = el("div", "cmd", "$ " + e.command); cmd.onclick = () => d.classList.toggle("open");
+    ch.append(cmd, el("span", "pill " + (e.state === "running" ? "running" : bad ? "failed" : "done"), (CSTATE[e.state] || e.state) + (e.code != null && e.code !== 0 ? " " + e.code : "") + (e.background ? " · bg" : ""))); d.append(ch);
+    if (e.description) d.append(el("div", "cd", e.description));
+    const tail = (e.tail || "").trim(); if (tail) { const p = el("pre", null, tail); d.append(p); }
+    wrap.append(d);
+  }
+  wrap.querySelectorAll("pre").forEach(p => { p.scrollTop = p.scrollHeight; });
+  window.scrollTo(0, keep);
 }
 function renderFeed(f) {
   const h = f.head, stick = nearBottom() || !feedKey;
@@ -717,7 +989,8 @@ async function send() {
   try {
     let res;
     if (r.v === "new") {
-      res = await post("/api/send", { text, project: $("np") ? $("np").value : "", model: $("nm") ? $("nm").value : "", mode: $("nd") ? $("nd").value : "auto" });
+      res = await post("/api/send", { text, project: $("np") ? $("np").value : "", model: $("nm") ? $("nm").value : "", mode: $("nd") ? $("nd").value : "auto", area: $("na") ? $("na").value : "" });
+      newArea = "";
       drafts.new = ""; $("box").value = ""; autosize();
       sentEcho = { id: res.id, text, at: Date.now() }; graceUntil = Date.now() + 30000;
       dockFor = res.id; location.hash = "#" + encodeURIComponent(res.id);
@@ -754,7 +1027,7 @@ async function runTick() {
   try {
     if (r.v === "chat") {
       const id = r.id;
-      if (id !== feedId) { feedId = id; feedKey = ""; pendKey = null; head = null; barSig = ""; $("jump").style.display = "none"; $("bar").className = ""; }
+      if (id !== feedId) { feedId = id; feedKey = ""; pendKey = null; head = null; barSig = ""; chatView = "chat"; conSig = ""; $("jump").style.display = "none"; $("bar").className = ""; }
       if (!state || (wide() && Date.now() - stateAt > 2800)) { try { await loadState(); if (stale()) return 0; renderSide(); } catch (e) { if (stale()) return 0; if (!state) throw e; } }
       let f;
       try { f = await api("/api/feed?id=" + encodeURIComponent(id) + (feedKey ? "&since=" + encodeURIComponent(feedKey) : "")); }
@@ -762,12 +1035,20 @@ async function runTick() {
       if (stale()) return 0;
       setConn(true);
       if (f.head && f.head.id && f.head.id !== id) { history.replaceState(null, "", "#" + encodeURIComponent(f.head.id)); feedId = f.head.id; dockFor = f.head.id; drafts[f.head.id] = drafts[id] || ""; }
+      if (chatView === "console") {
+        head = f.head; renderBar(f); if (!f.same) { renderPend(f.pend || [], f.head.id); feedKey = f.key; } showDock(true, "chat");
+        let c = null; try { c = await api("/api/console?id=" + encodeURIComponent(f.head.id)); } catch (e) { c = { entries: [] }; }
+        if (stale() || chatView !== "console") return 0;
+        renderConsole(c, f.head); return document.hidden ? 15000 : 2000;
+      }
       if (!f.same) { renderFeed(f); feedKey = f.key; } else { head = f.head; renderBar(f); showDock(true, "chat"); }
     } else {
       feedId = null; feedKey = ""; head = null;
       const changed = await loadState();
       if (stale()) return 0;
-      if (r.v === "new") { if (!$("np")) renderNew(r); renderSide(changed); } else renderTab(changed);
+      let got = false;
+      if (r.v === "tab" && r.tab === "usage" && Date.now() - histAt > 60000) { try { hist = await api("/api/history"); histAt = Date.now(); got = true; } catch (e) { histAt = Date.now() - 50000; } if (stale()) return 0; }
+      if (r.v === "new") { if (!$("np")) renderNew(r); renderSide(changed); } else renderTab(changed || got);
     }
   } catch (e) {
     if (stale()) return 0;
@@ -778,6 +1059,7 @@ async function runTick() {
   return document.hidden ? 15000 : (r.v === "chat" ? 1500 : r.v === "new" ? 10000 : 2500);
 }
 function onRoute() {
+  closeSheet();
   routeGen++; window.scrollTo(0, 0); feedKey = ""; pendKey = null; barSig = ""; $("bar").className = "";
   $("main").dataset.sig = ""; $("main").dataset.tab = "";
   const r = route();
@@ -790,8 +1072,8 @@ window.addEventListener("hashchange", onRoute);
 wideMq.addEventListener("change", () => { $("side").dataset.sig = ""; $("side").dataset.tab = ""; $("main").dataset.sig = ""; $("main").dataset.tab = ""; onRoute(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 $("back").onclick = () => { location.hash = tab === "chats" ? "" : "#" + tab; };
-$("newbtn").onclick = () => { location.hash = "#new"; };
-$("rstbtn").onclick = async () => { if (!confirm("Restart Catz Code on the PC? Running chats keep going and reconnect. This page reconnects in a few seconds.")) return; try { await post("/api/restart", {}); toast("Restarting…", true); } catch (e) { toast(e.message); } };
+$("newbtn").onclick = () => { newArea = ""; location.hash = "#new"; };
+$("rstbtn").onclick = () => { if (state) menuSheet(); };
 $("jump").onclick = () => { window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" }); $("jump").style.display = "none"; };
 window.addEventListener("scroll", () => { if (nearBottom()) $("jump").style.display = "none"; });
 renderNav(); onRoute();

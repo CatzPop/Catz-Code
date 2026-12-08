@@ -6,7 +6,7 @@
 // snapshot, folders only from the dashboard's project list, modes/models only from the UI's lists, small bodies.
 // Release builds use panic = "abort", so nothing here may panic on request data: no unwrap/indexing on input.
 use crate::backend::{Backend, Level, PhoneChat};
-use crate::ui::{MODELS, MODES};
+use crate::ui::{EFFORTS, MODELS, MODES};
 use crate::transcript::FeedKind;
 use crate::util::*;
 use serde_json::{json, Value};
@@ -202,7 +202,9 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         b.phone_seen.store(now_ms() as u64, Ordering::Relaxed);
         let r = match path { "/api/send" => post_send(b, &v), "/api/answer" => post_answer(b, &v), "/api/stop" => post_stop(b, &v),
-            "/api/mode" => post_mode(b, &v), "/api/model" => post_model(b, &v), "/api/close" => post_close(b, &v), "/api/board" => post_board(b, &v), "/api/restart" => post_restart(),  _ => Err((404, "not found".into())) };
+            "/api/mode" => post_mode(b, &v), "/api/model" => post_model(b, &v), "/api/close" => post_close(b, &v), "/api/board" => post_board(b, &v), "/api/restart" => post_restart(),
+            "/api/delete" => post_delete(b, &v), "/api/effort" => post_effort(b, &v), "/api/stopall" => post_stopall(b), "/api/area" => post_area(b, &v),
+            "/api/topic" => post_topic(b, &v), "/api/link" => post_link(b, &v), "/api/plan" => post_plan(b, &v), _ => Err((404, "not found".into())) };
         return match r {
             Ok(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
             Err((code, e)) => respond(&mut s, if code == 404 { "404 Not Found" } else { "400 Bad Request" }, "application/json", json!({ "error": e }).to_string().as_bytes()),
@@ -219,6 +221,12 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         "/" => respond(&mut s, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
         "/api/state" => { b.phone_seen.store(now_ms() as u64, Ordering::Relaxed); respond(&mut s, "200 OK", "application/json", state_json(b).to_string().as_bytes()) }
         "/api/feed" => match q("id").and_then(|id| feed_json(b, id, q("since").unwrap_or(""))) {
+            Some(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
+            None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"not found"}"#),
+        },
+        // Heavier, rarely needed data stays out of /api/state (the page polls that every few seconds).
+        "/api/history" => respond(&mut s, "200 OK", "application/json", history_json(b).to_string().as_bytes()),
+        "/api/console" => match q("id").and_then(|id| console_full_json(b, id)) {
             Some(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
             None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"not found"}"#),
         },
@@ -239,6 +247,8 @@ fn state_json(b: &Backend) -> Value {
         "canSend": can_send(s), "remote": if can_send(s) { None } else { s.remote_url.clone() },
         "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step,
         "topic": snap.chat_topics.get(&s.session_id), "lastAction": snap.last_action.get(&s.session_id),
+        "ppath": crate::backend::project_key(&snap.projects, &s.cwd), "ours": s.is_our_chat, "stopped": snap.stopped_early.contains(&s.session_id),
+        "tokens": s.tokens_total, "ask": if s.level == Level::You { ask_json(b, &s.session_id) } else { Value::Null },
     })).collect();
     let lim = |l: &Option<crate::usage::Limit>| l.as_ref().map(|l| json!({ "pct": l.pct, "resets": l.resets_at, "stale": l.stale }));
     let win = |w: &crate::usage::Window| json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests });
@@ -253,27 +263,57 @@ fn state_json(b: &Backend) -> Value {
         let stages: Vec<Value> = bd.stages.iter().enumerate().map(|(i, st)| json!({ "title": st.title, "locked": bd.stage_locked(i), "done": bd.stage_done(i),
             "steps": st.steps.iter().filter_map(|id| bd.step(*id)).map(|s| { let t = tasks.and_then(|t| t.get(&s.id));
                 json!({ "id": s.id, "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
-                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "session": t.and_then(|t| t.session.clone()) }) }).collect::<Vec<_>>() })).collect();
+                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "needs": bd.open_needs(s.id) }) }).collect::<Vec<_>>() })).collect();
         boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
-            "auto": snap.board_auto.on.contains(key) }));
+            "auto": snap.board_auto.on.contains(key), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
+            "held": snap.board_auto.held.get(key).cloned().unwrap_or_default() }));
     }
-    let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly }));
+    let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
     let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect();
     let modes: Vec<Value> = MODES.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let models: Vec<Value> = MODELS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
+    let efforts: Vec<Value> = EFFORTS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     // Links, topic tree, plan parts and shell commands (read only): the same data the PC's new home view shows.
     let links: Vec<Value> = snap.links.iter().map(|l| json!({ "a": l.a, "b": l.b, "budget": l.budget, "max": l.max_budget, "queued": l.queued })).collect();
     let topics = serde_json::to_value(&snap.topics.projects).unwrap_or(Value::Null);
     let plans = serde_json::to_value(&snap.plans.projects).unwrap_or(Value::Null);
-    let console: serde_json::Map<String, Value> = snap.console.iter().map(|(id, v)| (id.clone(), Value::Array(v.iter().rev().take(5).rev().map(console_json).collect()))).collect();
+    let console: serde_json::Map<String, Value> = snap.console.iter().map(|(id, v)| (id.clone(), Value::Array(v.iter().rev().take(1).map(|e| console_json(e, 160, 160)).collect()))).collect();
     json!({ "ready": snap.ready, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
-        "links": links, "topics": topics, "plans": plans, "console": console })
+        "links": links, "topics": topics, "plans": plans, "console": console, "efforts": efforts })
 }
 
-fn console_json(e: &crate::console::Entry) -> Value {
+/// What a chat is waiting for, for the answer buttons on its row: its first pending request (None = it isn't one of our chats, or nothing pending).
+fn ask_json(b: &Backend, id: &str) -> Value {
+    let Some(c) = b.chats.get(id) else { return Value::Null };
+    let g = c.lock().unwrap();
+    let Some(p) = g.pending.first() else { return Value::Null };
+    json!({ "request": p.request_id, "tool": p.tool, "question": p.tool == "AskUserQuestion", "summary": cut(&p.summary, 300), "description": p.description, "more": g.pending.len().saturating_sub(1) })
+}
+
+/// Saved token history for the Usage tab (24 hourly, 7 + 30 daily, 12 monthly bars).
+fn history_json(b: &Backend) -> Value {
+    let snap = b.snapshot.read().unwrap().clone();
+    let h = &snap.history;
+    let bars = |v: &[crate::history::Bar]| v.iter().map(|x| json!({ "l": x.label, "t": x.tip, "out": x.w.output, "in": x.w.input, "cache": x.w.cache_read + x.w.cache_write, "req": x.w.requests })).collect::<Vec<_>>();
+    let hour: Vec<Value> = snap.usage.last_hour.iter().map(|w| json!({ "out": w.output, "in": w.input, "cache": w.cache_read + w.cache_write, "req": w.requests })).collect();
+    json!({ "loaded": h.loaded, "since": h.since, "hour": hour, "h24": bars(&h.hours24), "d7": bars(&h.days7), "d30": bars(&h.days30), "m12": bars(&h.months12) })
+}
+
+/// A chat's shell commands with their output tails (the Console tab), newest last.
+fn console_full_json(b: &Backend, id: &str) -> Option<Value> {
+    let id = resolve(b, id)?;
+    let snap = b.snapshot.read().unwrap().clone();
+    let list: Vec<Value> = snap.console.get(&id).map(|v| v.iter().rev().take(30).rev().map(|e| console_json(e, 1500, 4000)).collect()).unwrap_or_default();
+    Some(json!({ "id": id, "entries": list }))
+}
+
+fn console_json(e: &crate::console::Entry, cmd: usize, tail: usize) -> Value {
     use crate::console::State;
     let (state, code) = match e.state { State::Running => ("running", None), State::Exited(c) => ("exited", Some(c)), State::Failed(c) => ("failed", c), State::Killed => ("killed", None) };
-    json!({ "command": cut(&e.command, 300), "state": state, "code": code, "background": e.background, "live": e.live, "tail": cut(&e.output_tail, 600) })
+    let t = e.output_tail.trim_end();
+    // The END of the output is what matters (the error, the last line), so cut from the front.
+    let tail_cut: String = { let n = t.chars().count(); if n > tail { t.chars().skip(n - tail).collect() } else { t.to_string() } };
+    json!({ "command": cut(&e.command, cmd), "description": cut(&e.description, 200), "state": state, "code": code, "background": e.background, "live": e.live, "tail": tail_cut })
 }
 
 /// Live sessions that aren't our chats are open in a terminal or running in the background: reply there.
@@ -322,13 +362,16 @@ fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "project": sv.map(|s| basename(&s.cwd)), "canSend": send_ok, "remote": if send_ok { None } else { sv.and_then(|s| s.remote_url.clone()) },
         "busy": chat.as_ref().is_some_and(|c| c.busy), "queued": chat.as_ref().map_or(0, |c| c.queued),
         "ctx": sv.and_then(|s| s.context_pct), "branch": sv.and_then(|s| s.branch.clone()), "ours": chat.is_some() || sv.is_some_and(|s| s.is_our_chat),
-        "savedModel": sv.and_then(|s| s.saved_model.clone()),
+        "savedModel": sv.and_then(|s| s.saved_model.clone()), "effort": sv.and_then(|s| s.saved_effort.clone()),
+        "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "tokens": sv.and_then(|s| s.tokens_total),
+        "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step),
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()) });
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
     let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));
     // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
-    let key = feed_key(&format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64)));
+    let key = feed_key(&(format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64))
+        + &format!(".{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"))));
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
     let items: Vec<Value> = sum.iter().flat_map(|s| s.feed.iter()).map(|f| json!({
         "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
@@ -363,7 +406,10 @@ fn post_send(b: &Backend, v: &Value) -> PostResult {
     let model = vstr(v, "model").unwrap_or("");
     if !MODELS.iter().any(|(m, _)| *m == model) { return Err(bad("Unknown model")); }
     let model = Some(model.to_string()).filter(|m| !m.is_empty());
+    let area = crate::topics::normalize(vstr(v, "area").unwrap_or(""));
+    if !area.is_empty() && !snap.topics.exists(&proj.path, &area) { return Err(bad("That area doesn't exist")); }
     let id = b.phone_send(None, text, Some(&proj.path), Some(mode.to_string()), model).map_err(bad)?;
+    if !area.is_empty() { b.chat_set_topic(&id, &proj.path, &area); }
     Ok(json!({ "id": id }))
 }
 
@@ -427,24 +473,217 @@ fn post_close(b: &Backend, v: &Value) -> PostResult {
     Ok(json!({ "ok": true }))
 }
 
-/// {project, step, mode?, model?}: start a chat for a board step that is "to do" and not locked behind an earlier stage.
-fn post_board(b: &Backend, v: &Value) -> PostResult {
+fn passive() -> bool { crate::backend::PASSIVE.load(Ordering::Relaxed) }
+fn no_tokens(what: &str) -> (u16, String) { bad(format!("{what} is off in a no-tokens run")) }
+fn ok() -> PostResult { Ok(json!({ "ok": true })) }
+
+/// The dashboard project named by `project` (its saved path).
+fn project_of(snap: &crate::backend::Snapshot, v: &Value) -> Result<String, (u16, String)> {
     let want = vstr(v, "project").unwrap_or("");
+    snap.projects.iter().find(|p| !want.is_empty() && norm_path(&p.path) == norm_path(want)).map(|p| p.path.clone()).ok_or_else(|| bad("Pick one of your projects"))
+}
+
+/// A short piece of typed text (a name, a title, a goal): trimmed, not empty, at most `max` bytes.
+fn text_of<'a>(v: &'a Value, key: &str, max: usize, what: &str) -> Result<&'a str, (u16, String)> {
+    let t = vstr(v, key).unwrap_or("").trim();
+    if t.is_empty() { return Err(bad(format!("{what} is empty"))); }
+    if t.len() > max { return Err(bad(format!("{what} is too long"))); }
+    Ok(t)
+}
+
+/// {project, op?, step?, mode?, model?, on?, goal?, status?}: the Dev board's buttons. `op`:
+/// start (default: one to-do step of an unlocked stage) · stage (every to-do step of the current stage) · run (auto-advance on + stage) ·
+/// auto (`on`) · retry (a step whose chat stopped) · resolve (a new chat finishes a stuck step) · set (`status` todo|done) ·
+/// plan (`goal` -> a chat that writes steps) · regroup · anyway (ignore the limit pause; no project needed).
+fn post_board(b: &Backend, v: &Value) -> PostResult {
+    use crate::board::{Status, TaskState};
+    let op = vstr(v, "op").filter(|o| !o.is_empty()).unwrap_or("start");
+    if !["start", "stage", "run", "auto", "retry", "resolve", "set", "plan", "regroup", "anyway"].contains(&op) { return Err(bad("Unknown board action")); }
+    if op == "anyway" { if passive() { return Err(no_tokens("Starting steps")); } b.board_start_anyway(); return ok(); }
     let snap = b.snapshot.read().unwrap().clone();
-    let proj = snap.projects.iter().find(|p| !want.is_empty() && norm_path(&p.path) == norm_path(want)).ok_or_else(|| bad("Pick one of your projects"))?;
-    let bd = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&proj.path)).map(|(_, bd)| bd.clone()).ok_or_else(|| bad("That project has no board"))?;
-    let id = v["step"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad("Missing step"))?;
-    let step = bd.step(id).ok_or_else(|| bad("That step isn't on the board"))?;
-    if step.status != crate::board::Status::Todo { return Err(bad("That step is already started or done")); }
-    if bd.stage_of(id).is_some_and(|i| bd.stage_locked(i)) { return Err(bad("An earlier stage isn't finished yet")); }
-    if let Some(e) = bd.errors.first() { return Err(bad(format!("Board file needs fixing first: {e}"))); }
+    let path = project_of(&snap, v)?;
     let mode = vstr(v, "mode").filter(|m| !m.is_empty()).unwrap_or("auto");
     if !MODES.iter().any(|(m, _)| *m == mode) { return Err(bad("Unknown permission mode")); }
     let model = vstr(v, "model").unwrap_or("");
     if !MODELS.iter().any(|(m, _)| *m == model) { return Err(bad("Unknown model")); }
-    if crate::backend::PASSIVE.load(Ordering::Relaxed) { return Err(bad("Starting steps is off in a no-tokens run")); }
-    b.board_start(&proj.path, id, Some(mode.to_string()), Some(model.to_string()).filter(|m| !m.is_empty()));
-    Ok(json!({ "ok": true }))
+    let (mode, model) = (Some(mode.to_string()), Some(model.to_string()).filter(|m| !m.is_empty()));
+    if op == "plan" {
+        let goal = text_of(v, "goal", 8 * 1024, "The goal")?;
+        if passive() { return Err(no_tokens("Planning")); }
+        b.board_plan(&path, goal, mode, model);
+        return ok();
+    }
+    let (key, bd) = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&path)).map(|(k, bd)| (k.clone(), bd.clone())).ok_or_else(|| bad("That project has no board"))?;
+    let broken = || bd.errors.first().map(|e| bad(format!("Board file needs fixing first: {e}")));
+    if op == "auto" {
+        let Some(on) = v["on"].as_bool() else { return Err(bad("Missing on")) };
+        if on { if let Some(e) = broken() { return Err(e); } }
+        if passive() { return Err(no_tokens("Changing the board")); }
+        b.board_auto_set(&path, on, mode, model);
+        return ok();
+    }
+    if op == "regroup" {
+        if let Some(e) = broken() { return Err(e); }
+        if passive() { return Err(no_tokens("Regrouping")); }
+        b.board_regroup(&path, mode, model);
+        return ok();
+    }
+    if op == "stage" || op == "run" {
+        if let Some(e) = broken() { return Err(e); }
+        let ids: Vec<u32> = bd.current_stage().and_then(|i| bd.stages.get(i)).map(|st| st.steps.iter().copied().filter(|id| bd.step(*id).is_some_and(|s| s.status == Status::Todo)).collect()).unwrap_or_default();
+        if ids.is_empty() && op == "stage" { return Err(bad("Nothing in the current stage is waiting to start")); }
+        if passive() { return Err(no_tokens("Starting steps")); }
+        if op == "run" { b.board_auto_set(&path, true, mode.clone(), model.clone()); }
+        let n = ids.len();
+        if n > 0 { b.board_start_many(&path, ids, mode, model); }
+        return Ok(json!({ "ok": true, "started": n }));
+    }
+    let id = v["step"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad("Missing step"))?;
+    let step = bd.step(id).ok_or_else(|| bad("That step isn't on the board"))?;
+    let state = snap.board_tasks.get(&key).and_then(|t| t.get(&id)).map(|t| t.state);
+    match op {
+        "start" => {
+            if step.status != Status::Todo { return Err(bad("That step is already started or done")); }
+            { let w = bd.open_needs(id); if !w.is_empty() { return Err(bad(format!("Waits on step {}", w.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")))); } }
+            if let Some(e) = broken() { return Err(e); }
+            if passive() { return Err(no_tokens("Starting steps")); }
+            b.board_start(&path, id, mode, model);
+        }
+        "retry" => {
+            if !matches!(state, Some(TaskState::Failed | TaskState::Check | TaskState::Paused)) { return Err(bad("That step has nothing to carry on with")); }
+            if passive() { return Err(no_tokens("Starting steps")); }
+            b.board_retry(&path, id, mode, model);
+        }
+        "resolve" => {
+            if step.status == Status::Done { return Err(bad("That step is already done")); }
+            if let Some(e) = broken() { return Err(e); }
+            if passive() { return Err(no_tokens("Starting steps")); }
+            b.board_resolve(&path, id, mode, model);
+        }
+        _ => { // set
+            let status = match vstr(v, "status") { Some("todo") => Status::Todo, Some("done") => Status::Done, _ => return Err(bad("Unknown status")) };
+            if let Some(e) = broken() { return Err(e); }
+            if passive() { return Err(no_tokens("Changing the board")); }
+            b.board_set(&path, id, status);
+        }
+    }
+    ok()
+}
+
+/// {id}: take a chat off the dashboard (stops it if it is ours; its transcript stays on disk). Same as the PC's ✕ on a chat row.
+fn post_delete(b: &Backend, v: &Value) -> PostResult {
+    if passive() { return Err(no_tokens("Deleting")); } // first: `chat_delete` has no guard of its own
+    let id = vstr(v, "id").and_then(|id| resolve(b, id)).ok_or_else(gone)?;
+    let snap = b.snapshot.read().unwrap().clone();
+    if snap.sessions.iter().any(|s| s.session_id == id && s.live && !s.is_our_chat) { return Err(bad("That one is open in a terminal on the PC. Close it there.")); }
+    b.chat_delete(&id);
+    ok()
+}
+
+/// {id, effort}: a chat's effort level (an idle running chat restarts with it, like on the PC).
+fn post_effort(b: &Backend, v: &Value) -> PostResult {
+    if passive() { return Err(no_tokens("Changing settings")); } // first: `set_chat_effort` has no guard of its own
+    let id = our_chat(b, v)?;
+    let effort = vstr(v, "effort").unwrap_or("");
+    if !EFFORTS.iter().any(|(e, _)| *e == effort) { return Err(bad("Unknown effort level")); }
+    b.set_chat_effort(&id, effort);
+    ok()
+}
+
+/// Stop every chat that is mid-turn ("Pause all").
+fn post_stopall(b: &Backend) -> PostResult {
+    if passive() { return Err(no_tokens("Stopping chats")); }
+    let n = b.busy_chat_count();
+    b.chat_interrupt_all();
+    Ok(json!({ "ok": true, "stopped": n }))
+}
+
+/// {id, project, area}: file a chat under an area of its project ("" = no area).
+fn post_area(b: &Backend, v: &Value) -> PostResult {
+    let id = vstr(v, "id").and_then(|id| resolve(b, id)).ok_or_else(gone)?;
+    let snap = b.snapshot.read().unwrap().clone();
+    let path = project_of(&snap, v)?;
+    let area = crate::topics::normalize(vstr(v, "area").unwrap_or(""));
+    if !area.is_empty() && !snap.topics.exists(&path, &area) { return Err(bad("That area doesn't exist")); }
+    if passive() { return Err(no_tokens("Moving chats")); }
+    b.chat_set_topic(&id, &path, &area);
+    ok()
+}
+
+/// {project, op: add|rename|delete, path, name?}: edit a project's areas. Deleting an area keeps its chats (they move up).
+fn post_topic(b: &Backend, v: &Value) -> PostResult {
+    let snap = b.snapshot.read().unwrap().clone();
+    let project = project_of(&snap, v)?;
+    let path = crate::topics::normalize(text_of(v, "path", 200, "The area name")?);
+    if path.is_empty() { return Err(bad("The area name is empty")); }
+    match vstr(v, "op").unwrap_or("") {
+        "add" => {
+            if snap.topics.exists(&project, &path) { return Err(bad("That area already exists")); }
+            if passive() { return Err(no_tokens("Changing areas")); }
+            b.topic_add(&project, &path);
+        }
+        "rename" => {
+            let name = text_of(v, "name", 80, "The new name")?;
+            if name.contains('/') { return Err(bad("A name can't contain /")); }
+            if !snap.topics.exists(&project, &path) { return Err(bad("That area doesn't exist")); }
+            if passive() { return Err(no_tokens("Changing areas")); }
+            b.topic_rename(&project, &path, name);
+        }
+        "delete" => {
+            if !snap.topics.exists(&project, &path) { return Err(bad("That area doesn't exist")); }
+            if passive() { return Err(no_tokens("Changing areas")); }
+            b.topic_delete(&project, &path);
+        }
+        _ => return Err(bad("Unknown area action")),
+    }
+    ok()
+}
+
+/// {a, b, on}: link two chats so they can message each other, or unlink them.
+fn post_link(b: &Backend, v: &Value) -> PostResult {
+    let x = vstr(v, "a").and_then(|id| resolve(b, id)).ok_or_else(gone)?;
+    let y = vstr(v, "b").and_then(|id| resolve(b, id)).ok_or_else(gone)?;
+    if x == y { return Err(bad("Pick two different chats")); }
+    let Some(on) = v["on"].as_bool() else { return Err(bad("Missing on")) };
+    if passive() { return Err(no_tokens("Linking chats")); }
+    if on { b.link_add(&x, &y); } else { b.link_remove(&x, &y); }
+    ok()
+}
+
+/// {project, area, op: add|state|remove|next, title?, id?, state?}: an area's plan parts ("" = the whole project).
+/// `next` asks the area's newest chat to plan the first part still to do.
+fn post_plan(b: &Backend, v: &Value) -> PostResult {
+    let snap = b.snapshot.read().unwrap().clone();
+    let project = project_of(&snap, v)?;
+    let area = crate::topics::normalize(vstr(v, "area").unwrap_or(""));
+    if area.len() > 200 || (!area.is_empty() && !snap.topics.exists(&project, &area)) { return Err(bad("That area doesn't exist")); }
+    let part = || v["id"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|id| snap.plans.parts(&project, &area).iter().any(|p| p.id == *id)).ok_or_else(|| bad("That part isn't in the plan"));
+    match vstr(v, "op").unwrap_or("") {
+        "add" => {
+            let title = text_of(v, "title", 200, "The part's title")?;
+            if passive() { return Err(no_tokens("Changing the plan")); }
+            b.plan_add_part(&project, &area, title);
+        }
+        "state" => {
+            let id = part()?;
+            let state = vstr(v, "state").and_then(crate::plan::PartState::parse).ok_or_else(|| bad("Unknown state"))?;
+            if passive() { return Err(no_tokens("Changing the plan")); }
+            b.plan_update_part(&project, &area, id, crate::plan::PartUpdate { state: Some(state), ..Default::default() });
+        }
+        "remove" => {
+            let id = part()?;
+            if passive() { return Err(no_tokens("Changing the plan")); }
+            b.plan_remove_part(&project, &area, id);
+        }
+        "next" => {
+            if snap.plans.next_todo(&project, &area).is_none() { return Err(bad("No part left to plan in this area")); }
+            if crate::backend::area_chat(&snap, &project, &area).is_none() { return Err(bad("This area has no chat yet: start one in it first")); }
+            if passive() { return Err(no_tokens("Planning")); }
+            b.plan_next_part(&project, &area);
+        }
+        _ => return Err(bad("Unknown plan action")),
+    }
+    ok()
 }
 
 fn qr_svg(text: &str) -> String {
@@ -564,6 +803,65 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     check("/api/mode without key refused", st.contains("403"), st);
     let (st, e) = post("/api/board", Some(&t), j, r#"{"project":"C:\\Windows","step":1}"#, None);
     check("board start for a non-project refused", st.contains("400"), format!("{st} · {}", e["error"]));
+    // Routes added with the phone redesign: every one needs the key, refuses what isn't on the dashboard, and changes nothing in a no-tokens run.
+    for route in ["/api/delete", "/api/effort", "/api/stopall", "/api/area", "/api/topic", "/api/link", "/api/plan"] {
+        let (st, _) = post(route, None, j, "{}", None);
+        check(&format!("{route} without key refused"), st.contains("403"), st);
+    }
+    for (route, body) in [("/api/delete", r#"{"id":"nope"}"#), ("/api/effort", r#"{"id":"nope","effort":"high"}"#), ("/api/stopall", "{}")] {
+        let (st, e) = post(route, Some(&t), j, body, None);
+        check(&format!("{route} refused in a no-tokens run"), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
+    }
+    for (route, body) in [("/api/area", r#"{"id":"nope","project":"C:\\Windows","area":""}"#), ("/api/link", r#"{"a":"nope","b":"nope2","on":true}"#)] {
+        let (st, _) = post(route, Some(&t), j, body, None);
+        check(&format!("{route} for unknown chat refused"), st.contains("404"), st);
+    }
+    for (route, body) in [("/api/topic", r#"{"project":"C:\\Windows","op":"add","path":"X"}"#), ("/api/plan", r#"{"project":"C:\\Windows","area":"","op":"add","title":"x"}"#),
+        ("/api/board", r#"{"project":"C:\\Windows","op":"run"}"#), ("/api/board", r#"{"project":"C:\\Windows","op":"plan","goal":"x"}"#)] {
+        let (st, e) = post(route, Some(&t), j, body, None);
+        check(&format!("{route} for a non-project refused"), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("projects")), format!("{st} · {}", e["error"]));
+    }
+    let (st, e) = post("/api/board", Some(&t), j, r#"{"project":"C:\\Windows","op":"wipe"}"#, None);
+    check("unknown board action refused", st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("Unknown")), format!("{st} · {}", e["error"]));
+    let (st, e) = post("/api/board", Some(&t), j, r#"{"op":"anyway"}"#, None);
+    check("board 'start anyway' refused in a no-tokens run", st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
+    if let Some(p) = v["projects"].as_array().and_then(|a| a.first()) {
+        // Valid project, bad contents: refused by the checks, before anything is changed.
+        for (route, body, want) in [
+            ("/api/topic", json!({ "project": p["path"], "op": "add", "path": "  " }), "empty"),
+            ("/api/topic", json!({ "project": p["path"], "op": "delete", "path": "no such area 9f3" }), "exist"),
+            ("/api/topic", json!({ "project": p["path"], "op": "zap", "path": "x" }), "Unknown"),
+            ("/api/plan", json!({ "project": p["path"], "area": "no such area 9f3", "op": "add", "title": "x" }), "exist"),
+            ("/api/plan", json!({ "project": p["path"], "area": "", "op": "state", "id": 4000000000u32, "state": "done" }), "part"),
+            ("/api/plan", json!({ "project": p["path"], "area": "", "op": "add", "title": "x".repeat(300) }), "long"),
+            ("/api/send", json!({ "text": "hi", "project": p["path"], "mode": "auto", "model": "", "area": "no such area 9f3" }), "area"),
+            ("/api/board", json!({ "project": p["path"], "op": "plan", "goal": "" }), "empty"),
+            ("/api/board", json!({ "project": p["path"], "op": "plan", "goal": "x", "model": "gpt" }), "model"),
+        ] {
+            let (st, e) = post(route, Some(&t), j, &body.to_string(), None);
+            check(&format!("{route} {} refused ({want})", body["op"].as_str().unwrap_or("send")), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains(want)), format!("{st} · {}", e["error"]));
+        }
+        // Valid requests whose backend calls also guard themselves: stopped by the no-tokens check.
+        for (route, body) in [("/api/topic", json!({ "project": p["path"], "op": "add", "path": "Selftest area 9f3" })), ("/api/plan", json!({ "project": p["path"], "area": "", "op": "add", "title": "selftest part" })),
+            ("/api/board", json!({ "project": p["path"], "op": "plan", "goal": "selftest" }))] {
+            let (st, e) = post(route, Some(&t), j, &body.to_string(), None);
+            check(&format!("valid {route} refused in a no-tokens run"), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
+        }
+    }
+    if let Some(id) = v["sessions"].as_array().and_then(|a| a.first()).and_then(|s| s["id"].as_str()) {
+        let (st, e) = post("/api/link", Some(&t), j, &json!({ "a": id, "b": id, "on": true }).to_string(), None);
+        check("link a chat to itself refused", st.contains("400"), format!("{st} · {}", e["error"]));
+        let (st, body) = get(&format!("/api/console?t={t}&id={id}"));
+        check("console", st.contains("200") && serde_json::from_str::<Value>(&body).is_ok_and(|c| c["entries"].is_array()), st);
+    }
+    let (st, _) = get(&format!("/api/console?t={t}&id=nope"));
+    check("console for unknown chat refused", st.contains("404"), st);
+    let (st, _) = get("/api/history");
+    check("history without key refused", st.contains("403"), st);
+    let (st, body) = get(&format!("/api/history?t={t}"));
+    let hv: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    check("history", st.contains("200") && hv["h24"].is_array() && hv["m12"].is_array() && hv["hour"].as_array().is_some_and(|a| a.len() == 12), st);
+    check("state has efforts and per-chat project path", v["efforts"].is_array() && v["sessions"].as_array().is_none_or(|a| a.iter().all(|s| s.get("ppath").is_some() && s.get("ask").is_some())), String::new());
     let (st, _) = get("/manifest.json");
     check("manifest is public", st.contains("200"), st);
     check("state has usage and boards", v["usage"].is_object() && v["boards"].is_array(), String::new());
