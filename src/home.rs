@@ -114,21 +114,14 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
             ui.add_space(14.0);
             for (m, label) in [(Mode::Tree, "Tree"), (Mode::Status, "By status")] { if look::seg_item(ui, label, v.st.mode == m, None).clicked() { acts.push(HomeAction::SetMode(m)); } }
             ui.add_space(6.0);
-            egui::ComboBox::from_id_salt("home_chat_density").selected_text(if v.st.condensed { "Chats: condensed" } else { "Chats: full" }).show_ui(ui, |ui| {
-                if ui.selectable_label(!v.st.condensed, "Full").clicked() { acts.push(HomeAction::SetCondensed(false)); }
-                if ui.selectable_label(v.st.condensed, "Condense all").clicked() { acts.push(HomeAction::SetCondensed(true)); }
-            });
+            // The app's search box and All / Needs me / Working (chat density, hide closed and the project filter are in its ••• menu).
+            app(ui, Slot::Filters);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if look::button(ui, "+ New chat", Btn::Primary, true).on_hover_text("Ctrl+N").clicked() { acts.push(HomeAction::NewChat { project: v.st.sel_project.clone() }); }
-                // The app's part of the bar (menu, Dev board, Usage, meters), right of the counts.
+                // The app's part of the bar (menu, Usage, Dev board, slim meters), right of the filters.
                 app(ui, Slot::Bar);
             });
         });
-    });
-
-    // Second bar row: search, All / Needs me / Working, hide closed, project.
-    egui::Panel::top("home_filters").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(14, 16, 22, 150)).inner_margin(Margin::symmetric(18, 5))).show(ui, |ui| {
-        ui.horizontal(|ui| app(ui, Slot::Filters));
     });
 
     // Right panel width (chat and inspector share it): dragged by the user, else automatic: the tree keeps what it needs, the panel gets the rest.

@@ -280,6 +280,37 @@ pub fn seg_item(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, C
     resp
 }
 
+/// Slim plan meters for the top bar: "5h ▬ 7%" per limit, then a ▾. One click target (it drops the full meters down).
+pub fn slim_meters(ui: &mut egui::Ui, items: &[(&str, f64)], open: bool) -> Response {
+    const BAR: f32 = 46.0;
+    let gs: Vec<_> = items.iter().map(|(l, pct)| (ui.painter().layout_no_wrap(l.to_string(), FontId::proportional(11.5), DIM), ui.painter().layout_no_wrap(format!("{}%", (pct.round() as i64).clamp(0, 100)), semibold(11.5), TEXT))).collect();
+    let none = items.is_empty().then(|| ui.painter().layout_no_wrap("Plan limits".to_string(), FontId::proportional(11.5), DIM));
+    let arrow = ui.painter().layout_no_wrap("▾".to_string(), FontId::proportional(13.0), DIM);
+    let w = 8.0 + gs.iter().map(|(a, b)| a.size().x + 6.0 + BAR + 6.0 + b.size().x + 14.0).sum::<f32>() + none.as_ref().map_or(0.0, |g| g.size().x + 8.0) + arrow.size().x + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hot = resp.hovered() || open;
+    let p = ui.painter();
+    if hot { p.rect(rect, 8.0, white(0.05), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); }
+    let cy = rect.center().y;
+    let mut x = rect.left() + 8.0;
+    for ((label, pct_g), (_, pct)) in gs.into_iter().zip(items) {
+        let (lw, pw) = (label.size().x, pct_g.size().x);
+        p.galley(Pos2::new(x, cy - label.size().y / 2.0), label, DIM);
+        x += lw + 6.0;
+        p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new(BAR, 4.0)), 2.0, white(0.08));
+        let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
+        p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new((BAR * frac).max(3.0), 4.0)), 2.0, bar_color(*pct));
+        x += BAR + 6.0;
+        p.galley(Pos2::new(x, cy - pct_g.size().y / 2.0), pct_g, TEXT);
+        x += pw + 14.0;
+    }
+    if let Some(g) = none { p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, DIM); }
+    p.galley_with_override_text_color(Pos2::new(rect.right() - 8.0 - arrow.size().x, cy - arrow.size().y / 2.0), arrow, if hot { TEXT } else { DIM });
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
 /// Usage ring (CSS .ring): track + rounded arc in the bar colour, with a faint glow.
 pub fn ring(ui: &mut egui::Ui, pct: f64, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());

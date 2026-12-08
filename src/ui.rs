@@ -126,7 +126,7 @@ pub struct Ui {
     starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
     sel_feed_version: u64, // feed version when the session was selected; older feeds are stale
     sel_at: Instant,
-    meters_out: bool, // the plan meters in the top bar are hidden (memory only)
+    condensed: bool, set_condensed: Option<bool>, // chat density as the ••• menu shows it; a choice made there is applied after the home view is drawn
     text_focus_prev: bool, // a text field had focus at the end of the last frame (egui drops focus on Esc before we see it)
     popup_prev: bool, // a popup/menu was open at the end of the last frame
     /// `--shot --demo [perm|ask]` only: draw fake pending cards and subagents over the selected session (see demo_feed).
@@ -198,7 +198,7 @@ impl Ui {
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
-            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), meters_out: false, text_focus_prev: false, popup_prev: false, demo: None,
+            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
             board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None }
     }
 
@@ -276,6 +276,7 @@ impl Ui {
             if let Sel::Session(id) = &self.sel { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| &s.session_id == id) { home.state().sel_chat = Some(id.clone()); } }
             { let st = home.state(); st.search = self.search.clone(); st.hide_done = self.prefs.hide_done; st.project = self.prefs.project.clone();
               st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
+            self.condensed = home.state().condensed;
             let home_snap = snap.clone();
             let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), chat_w, &mut |ui, slot| match slot {
                 crate::home::Slot::Bar => self.home_bar(ui, &snap),
@@ -286,6 +287,7 @@ impl Ui {
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
             self.home = home;
             if let Some((id, t)) = self.home_tab.take() { let st = self.home.state(); st.sel_chat = Some(id); st.sel_project = None; st.sel_area = None; st.tab = t; }
+            if let Some(c) = self.set_condensed.take() { self.home.state().condensed = c; }
             self.focus_search = false;
             match exit {
                 Some(crate::home::Exit::NewChat(p)) => {
@@ -341,7 +343,7 @@ impl Ui {
         }
     }
 
-    /// The home view's second row: search box, All / Needs me / Working, hide finished, project picker.
+    /// The home bar's left part: search box, All / Needs me / Working, and the project filter while one is set.
     fn home_filters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.spacing_mut().item_spacing.x = 8.0;
         let sid = egui::Id::new("home_search_box");
@@ -349,7 +351,7 @@ impl Ui {
         input_frame(focused, 9, Margin::symmetric(9, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("⌕").size(15.0).color(DIM));
-                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(sid).frame(egui::Frame::NONE).font(egui::FontId::proportional(13.5)).hint_text("Search chats…  ( / )").desired_width(190.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(sid).frame(egui::Frame::NONE).font(egui::FontId::proportional(13.5)).hint_text("Search chats…  ( / )").desired_width((ui.ctx().content_rect().width() - 1180.0).clamp(80.0, 190.0)));
                 if self.focus_search { r.request_focus(); }
                 if !self.search.is_empty() && ui.add(egui::Button::new(RichText::new("✕").size(12.0).color(DIM)).frame(false)).on_hover_text("Clear search").clicked() { self.search.clear(); }
             });
@@ -359,22 +361,25 @@ impl Ui {
         if seg_item(ui, "All", self.filter == Filter::All, None).clicked() { self.filter = Filter::All; }
         if seg_item(ui, "Needs me", self.filter == Filter::You, Some((you, YOU, true))).clicked() { self.filter = Filter::You; }
         if seg_item(ui, "Working", self.filter == Filter::Busy, Some((busy, BUSY, false))).clicked() { self.filter = Filter::Busy; }
-        ui.add_space(4.0);
-        if seg_item(ui, if self.prefs.hide_done { "◉ Hide closed" } else { "○ Hide closed" }, self.prefs.hide_done, None).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
-        ui.add_space(4.0);
+        // Only one project shown (picked in the ••• menu): say so here, a click shows all again.
         let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
-        egui::ComboBox::from_id_salt("home_project_filter").selected_text(cur.unwrap_or_else(|| "All projects".into())).show_ui(ui, |ui| {
-            if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); }
-            for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); } }
-        });
+        if let Some(n) = cur { if button(ui, &format!("{n}  ✕"), Btn::Normal, true).on_hover_text("Only this project is shown. Click to show all projects").clicked() { self.prefs.project = None; self.prefs.save(); } }
     }
 
     /// The home view's bar, right side (drawn right to left, so the first item ends up rightmost): a "•••" menu with the
-    /// rarely used items, then Restart to update, Pause all, Usage, Dev board, and the plan meters in the space left over.
+    /// rarely used items, then Restart to update, Pause all, Usage, Dev board, and the slim plan meters (a click drops the full ones down).
     fn home_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: sound, phone, add a project, restart");
+        let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: view options, sound, phone, add a project, restart");
         egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(230.0);
+            if ui.button(if self.prefs.hide_done { "◉ Hide closed chats" } else { "○ Hide closed chats" }).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); ui.close(); }
+            if ui.button(if self.condensed { "◉ Condense chats" } else { "○ Condense chats" }).on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); ui.close(); }
+            let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
+            ui.menu_button(format!("Show: {}", cur.unwrap_or_else(|| "all projects".into())), |ui| {
+                if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); ui.close(); }
+                for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); ui.close(); } }
+            });
+            ui.separator();
             if ui.button("+ Add a project…").clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
             if ui.button(if self.prefs.sound { "Sound: on (turn off)" } else { "Sound: off (turn on)" }).on_hover_text("Sound when a session finishes or needs you").clicked() { self.prefs.sound = !self.prefs.sound; self.prefs.save(); ui.close(); }
             ui.separator();
@@ -404,16 +409,22 @@ impl Ui {
         if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
             if on { self.select(Sel::None); } else { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); }
         }
-        if button(ui, if self.meters_out { "Show meters" } else { "Hide meters" }, Btn::Ghost, true).on_hover_text("Hide or show the plan usage meters in this bar").clicked() { self.meters_out = !self.meters_out; }
         ui.add_space(6.0);
-        if self.meters_out { return; }
-        // Meters fill what's left, left to right; too narrow scrolls them sideways (scrollbar hidden).
+        // Slim plan meters (one thin bar and a percentage each); a click drops the full meters down: rings, tokens left, reset times.
+        let lim = &snap.limits;
+        let items: Vec<(&str, f64)> = [("5h", &lim.five_hour), ("Week", &lim.seven_day), ("Fable", &lim.fable)].into_iter().filter_map(|(n, l)| l.as_ref().map(|l| (n, l.pct))).collect();
         let w = ui.available_width();
-        if w < 140.0 { return; } // no room (a side panel is open on a small window): Usage has the numbers
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            egui::ScrollArea::horizontal().id_salt("home_meters").max_width(w).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 10.0; self.meters(ui, snap); });
-            });
+        if w < 110.0 { return; } // no room on a small window: Usage has the numbers
+        let fit = (((w - 30.0) / 115.0) as usize).min(items.len()); // each meter is about 110 wide
+        let pid = egui::Id::new("home_meters_popup");
+        if self.demo.as_deref() == Some("meters") { egui::Popup::open_id(ui.ctx(), pid); }
+        let open = egui::Popup::is_id_open(ui.ctx(), pid);
+        let r = slim_meters(ui, &items[..fit], open);
+        let r = if open { r } else { r.on_hover_text("Plan usage. Click for tokens left and reset times") };
+        let max_w = (ui.ctx().content_rect().width() - 40.0).max(200.0);
+        egui::Popup::menu(&r).id(pid).align(egui::RectAlign::BOTTOM_END).gap(6.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_max_width(max_w);
+            ui.horizontal_wrapped(|ui| { ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0); self.meters(ui, snap); });
         });
     }
 
