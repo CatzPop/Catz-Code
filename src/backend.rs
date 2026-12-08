@@ -1621,12 +1621,28 @@ Title:")), 60)?;
         let exists = crate::board::path_for(project).exists();
         let text = format!("Plan this as steps on the project board, for work that will take several sessions. Don't start the work itself.\n\n{goal}\n\n---\n{}\n{}",
             crate::board::FORMAT,
-            if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, in new stages, numbered on from its highest step number." } else { "Create BOARD.md." });
+            if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, numbered on from its highest step number. A new step that can run alongside a stage in which nothing has started yet (every step [ ]) goes into that stage; the rest go in new stages, as few as possible." } else { "Create BOARD.md." });
         let project = project.to_string();
         self.job(move |b| {
             let agents = crate::board::agents(&project);
             let text = if agents.is_empty() { format!("{text}\nThis project has no Claude Code agents: write no `Agent:` lines.") }
                 else { format!("{text}\nAgents a step can suggest with an `Agent:` line (only these): {}.", agents.join(", ")) };
+            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, true) { b.toast(e, true); }
+            (b.repaint)();
+        });
+    }
+
+    /// "Regroup": a chat that moves the board's not-started steps into as few stages as possible, so they run at the same time.
+    pub fn board_regroup(&self, project: &str, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let text = format!("Regroup the open steps of this project's BOARD.md so that steps which can run at the same time share a stage. Don't start the work itself.
+
+Rules: only steps marked [ ] move. Steps marked [x] or [~], their stages and their order stay exactly as they are, and so do every step's number, title, text and status. Read each open step (and enough of the code it points at) to know which files it will edit and which earlier step's result it needs. Then put every open step in the earliest stage it can run in: later only when it needs the finished result of another open step, or edits a file a step of that stage also edits. Rewrite the `# Stage <n>: <title>` headings of the open part to match (as few stages as possible, numbered on from the last started stage; a board without stage headings gets them for the open part only). Write BOARD.md in one edit after re-reading it. When two steps only collide on one shared file and are otherwise independent, say so in your report instead of splitting them. End with the new stages, and for each one-step stage what it waits on.
+
+---
+{}", crate::board::FORMAT);
+        let project = project.to_string();
+        self.job(move |b| {
             if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, true) { b.toast(e, true); }
             (b.repaint)();
         });
