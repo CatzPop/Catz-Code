@@ -790,7 +790,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 if let Some((_, p, b)) = with.iter().find(|x| x.1.path == cur) {
                     self.pipeline(ui, snap, p, b, &mode, &model);
                     ui.add_space(10.0);
-                    ui.label(RichText::new("Click a step to see its prompt under its stage. Steps side by side run at the same time. Tip: in any dashboard chat in a project you can also just say \"do step 3\".").size(11.5).color(DIM2));
+                    ui.label(RichText::new("Click a station to see its prompt, what it needs and what it unlocks. Steps on different lines run at the same time. Tip: in any dashboard chat in a project you can also just say \"do step 3\".").size(11.5).color(DIM2));
                 } else if cur.is_empty() {
                     ui.label(RichText::new("Dev board").font(bold(21.0)).color(TEXT));
                     ui.add_space(6.0);
@@ -847,17 +847,16 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         let tasks = snap.board_tasks.get(&p.path);
         let state = |id: u32| tasks.and_then(|t| t.get(&id)).map(|t| t.state).unwrap_or_else(|| crate::board::task_state(b.step(id).map_or(Status::Todo, |s| s.status), b.stage_of(id).is_some_and(|i| b.stage_locked(i)), None));
         let n = b.stages.len();
-        // Under a locked stage `i` (0-based): what has to finish first. A board without stages talks about steps.
         let auto = &snap.board_auto;
         let auto_on = auto.on.contains(&p.path);
         // Starts that wait for the limit pause to end.
         let held: &[u32] = auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let at_or_in = |ts: f64| { let w = crate::util::clock_or_in(ts); if w.starts_with("in ") { w } else { format!("at {w}") } };
-        let lock_word = if auto_on { "Starts by itself" } else { "Unlocks" };
-        let lock_hint = |i: usize| match i.checked_sub(1).and_then(|j| b.stages.get(j)).and_then(|s| s.steps.last()) { Some(id) if !b.staged => format!("{lock_word} after step {id}"), _ => format!("{lock_word} after stage {i}") };
         let lead = b.current_stage().unwrap_or(n);
         let pick: Option<u32> = self.board_pick.get(&p.path).copied().filter(|id| b.step(*id).is_some())
-            .or_else(|| b.stages.get(lead.min(n.saturating_sub(1))).and_then(|s| s.steps.iter().copied().find(|id| state(*id) != T::Done).or(s.steps.first().copied())));
+            .or_else(|| b.steps.iter().map(|s| s.id).find(|id| state(*id) != T::Done).or(b.steps.first().map(|s| s.id)));
+        // Only a station the user clicked lights up its line of needs and what it unlocks; the rest dims.
+        let lit_pick: Option<u32> = self.board_pick.get(&p.path).copied().filter(|id| b.step(*id).is_some());
         // What a task says about itself and its buttons (main one first, "mark done" last): shared by its card and the prompt pane.
         let info = |id: u32, ts: T| -> (String, Color32, Vec<(&'static str, Btn, Act, &'static str)>) {
             let sid = tasks.and_then(|t| t.get(&id)).and_then(|t| t.session.as_ref());
@@ -869,7 +868,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => ("Starts by itself when the pause ends".into(), YOU),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), DIM),
-                T::Waiting => (b.stage_of(id).map(&lock_hint).unwrap_or_default(), DIM2),
+                T::Waiting => (format!("Waits on {}", b.open_needs(id).iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")), DIM2),
                 _ => (String::new(), DIM),
             };
             let mut acts: Vec<(&'static str, Btn, Act, &'static str)> = match ts {
@@ -880,7 +879,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 T::Check => vec![("Review", Btn::Primary, Act::Open, "Open its chat and see how far it got")],
                 T::Paused => vec![("Continue", Btn::Primary, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "The chat that worked on this step")],
                 T::Ready => vec![("Start", Btn::Primary, Act::Start, "Open a new chat in this project that works on this step")],
-                T::Waiting => vec![("Start anyway", Btn::Normal, Act::Start, "Start it now, before the stages ahead are done")],
+                T::Waiting => vec![("Start anyway", Btn::Normal, Act::Start, "Start it now, before what it waits on is done")],
             };
             if sid.is_none() { acts.retain(|a| !matches!(a.2, Act::Open)); }
             if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) { acts.push(("Resolve", Btn::Normal, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
@@ -920,11 +919,11 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 }
                 if button(ui, "Open file", Btn::Ghost, true).on_hover_text(&file).clicked() { self.b.open_file(&file); }
                 if writable && auto_on {
-                    if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: when a stage is completely done, the next one starts by itself.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
+                    if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
                 } else if writable && lead < n {
-                    if button(ui, "Run board", Btn::Primary, true).on_hover_text("Starts every ready step of the current stage now, each in its own chat, then each next stage by itself when the one before is completely done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nIts chats use the model and permission mode picked on the new-chat screen.").clicked() {
+                    if button(ui, "Run board", Btn::Primary, true).on_hover_text("Starts every ready step now, each in its own chat, then each next step by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nIts chats use the model and permission mode picked on the new-chat screen.").clicked() {
                         self.b.board_auto_set(&p.path, true, mode.clone(), model.clone());
-                        let ids: Vec<u32> = b.stages[lead].steps.iter().copied().filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
+                        let ids: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
                         if !ids.is_empty() { self.b.board_start_many(&p.path, ids, mode.clone(), model.clone()); }
                     }
                 }
@@ -968,176 +967,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             });
             ui.add_space(12.0);
         }
-        let stage_name = |i: usize| {
-            let s = &b.stages[i];
-            let name = if !s.title.is_empty() { s.title.clone() } else if s.steps.len() == 1 { format!("Step {}", s.steps[0]) } else { format!("Stage {}", i + 1) };
-            if b.staged && !s.title.is_empty() { format!("{} · {name}", i + 1) } else { name }
-        };
-
-        // Finished stages before the current one: one line, opened on request.
-        if lead > 0 {
-            let open = self.board_unfold.contains(&p.path);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                task_glyph(ui, T::Done);
-                ui.label(RichText::new(format!("{lead} finished {}{}", if b.staged { "stage" } else { "step" }, if lead == 1 { "" } else { "s" })).font(semibold(13.0)).color(DIM));
-                if button(ui, if open { "Hide" } else { "Show" }, Btn::Ghost, true).on_hover_text("The stages that are completely done").clicked() { if open { self.board_unfold.remove(&p.path); } else { self.board_unfold.insert(p.path.clone()); } }
-            });
-            if open {
-                ui.add_space(4.0);
-                for i in 0..lead {
-                    let s = &b.stages[i];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
-                        ui.add_space(22.0);
-                        if b.staged && !s.title.is_empty() { ui.label(RichText::new(stage_name(i)).font(semibold(12.0)).color(DIM2)); }
-                        for st in s.steps.iter().filter_map(|id| b.step(*id)) {
-                            let r = ui.add(egui::Label::new(RichText::new(format!("{}. {}", st.id, st.title)).size(12.5).color(if pick == Some(st.id) { TEXT } else { DIM })).wrap().selectable(false).sense(Sense::click()));
-                            if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                            if r.clicked() { self.board_pick.insert(p.path.clone(), st.id); }
-                        }
-                    });
-                    if let Some(st) = pick.filter(|id| s.steps.contains(id)).and_then(|id| b.step(id)) {
-                        let ts = state(st.id);
-                        let (note, note_col, acts) = info(st.id, ts);
-                        self.board_detail(ui, snap, p, st, ts, &note, note_col, &acts, writable, &mut hit);
-                    }
-                }
-            }
-            ui.add_space(10.0);
-        }
-
-        // Stages with work left, top to bottom in the order they run. The steps of a stage sit side by side: they run at the same time.
-        let gap = 8.0;
-        for i in lead..n {
-            let s = &b.stages[i];
-            let kind = if b.stage_done(i) { Stop::Done } else if b.stage_locked(i) { Stop::Locked } else { Stop::Current };
-            let states: Vec<(u32, T)> = s.steps.iter().map(|id| (*id, state(*id))).collect();
-            let done_n = states.iter().filter(|x| x.1 == T::Done).count();
-            let ids: Vec<u32> = states.iter().filter(|x| x.1 == if kind == Stop::Locked { T::Waiting } else { T::Ready } && !held.contains(&x.0)).map(|x| x.0).collect();
-            let many = s.steps.len() > 1;
-            egui::Frame::new().fill(if kind == Stop::Current { Color32::from_rgb(0x10, 0x12, 0x19) } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if kind == Stop::Current { alpha(ACCENT, 0.6) } else { LINE })).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                let w = ui.available_width();
-                ui.set_width(w);
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                // A locked stage with one step: a single line, so what comes next stays in view.
-                if let (true, false, Some(st)) = (kind == Stop::Locked, many, s.steps.first().and_then(|id| b.step(*id))) {
-                    let r = ui.horizontal_top(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if writable && !ids.is_empty() && button(ui, "Start anyway", Btn::Ghost, true).on_hover_text("Starts it now, before the stages ahead are done").clicked() { self.b.board_start(&p.path, st.id, mode.clone(), model.clone()); }
-                            ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                lock_icon(ui, DIM2);
-                                // One wrapping label: stage name, its step, and a note when its start is waiting on the limit.
-                                let mut job = egui::text::LayoutJob::default();
-                                let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { font_id: font, color, ..Default::default() };
-                                if b.staged && !s.title.is_empty() { job.append(&format!("{}   ", stage_name(i)), 0.0, fmt(semibold(12.5), DIM)); }
-                                job.append(&format!("{}. {}", st.id, st.title), 0.0, fmt(egui::FontId::proportional(12.5), if pick == Some(st.id) { TEXT } else { DIM }));
-                                if held.contains(&st.id) { job.append("   starts by itself when the pause ends", 0.0, fmt(egui::FontId::proportional(11.5), YOU)); }
-                                let r = ui.add(egui::Label::new(job).wrap().selectable(false).sense(Sense::click()));
-                                if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                                if r.on_hover_text("Show this step's prompt under it").clicked() { self.board_pick.insert(p.path.clone(), st.id); }
-                            });
-                        });
-                    }).response;
-                    r.on_hover_text(lock_hint(i));
-                    return;
-                }
-                let r = ui.horizontal_top(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        // One button for the whole stage.
-                        if writable && kind != Stop::Done && !ids.is_empty() {
-                            let c = ids.len();
-                            let chats = format!("{c} chat{}", if c == 1 { "" } else { "s" });
-                            let (label, look, tip) = if kind == Stop::Locked { ("Start anyway".to_string(), Btn::Ghost, format!("Starts {chats} now, before the stages ahead are done")) }
-                                else if !many { ("Start".to_string(), Btn::Primary, "Open a new chat in this project that works on this step".to_string()) }
-                                else { (format!("{} · {chats}", if c == s.steps.len() { "Start stage" } else { "Start the rest" }), Btn::Primary, "Starts a chat for each ready step. They run at the same time.".to_string()) };
-                            let tip = if auto.pause.is_some() { "Paused on the usage limit: they start by themselves when it resets".to_string() } else { tip };
-                            if button(ui, &label, look, true).on_hover_text(tip).clicked() {
-                                if ids.len() == 1 { self.b.board_start(&p.path, ids[0], mode.clone(), model.clone()); } else { self.b.board_start_many(&p.path, ids.clone(), mode.clone(), model.clone()); }
-                            }
-                        }
-                        match kind { Stop::Done => { label_chip(ui, "Done", OK); } Stop::Current => { label_chip(ui, "Now", ACCENT2); } Stop::Locked => {} }
-                        if many && kind != Stop::Done { ui.label(RichText::new(format!("{done_n}/{} done", s.steps.len())).size(11.5).color(DIM2)); }
-                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                            if kind == Stop::Locked { lock_icon(ui, DIM2); }
-                            ui.add(egui::Label::new(RichText::new(stage_name(i)).font(semibold(13.5)).color(if kind == Stop::Locked { DIM } else { TEXT })).wrap())
-                        }).inner
-                    }).inner
-                }).inner;
-                let tip = [if kind == Stop::Locked { lock_hint(i) } else { String::new() }, s.note.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n");
-                if !tip.is_empty() { r.on_hover_text(tip); }
-                if many {
-                    ui.add_space(3.0);
-                    ui.label(RichText::new(format!("{} steps run at the same time", s.steps.len())).size(11.5).color(if kind == Stop::Current { ACCENT2 } else { DIM2 }));
-                }
-                if kind == Stop::Current && many { ui.add_space(6.0); thin_bar(ui, done_n as f32 / s.steps.len().max(1) as f32, OK); }
-                ui.add_space(8.0);
-                // Cards, as many in a row as fit. The card itself is the click target (registered first), so a button on it still gets its own click.
-                let per = (((w + gap) / (230.0 + gap)).floor() as usize).clamp(1, s.steps.len().clamp(1, 4));
-                let cw = ((w - (per - 1) as f32 * gap) / per as f32).floor();
-                let steps: Vec<&crate::board::Step> = s.steps.iter().filter_map(|id| b.step(*id)).collect();
-                for (ri, row) in steps.chunks(per).enumerate() {
-                    if ri > 0 { ui.add_space(6.0); }
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for st in row.iter().copied() {
-                            ui.allocate_ui_with_layout(Vec2::new(cw, 0.0), Layout::top_down(Align::Min), |ui| {
-                                ui.set_width(cw);
-                                let ts = state(st.id);
-                                let quiet = matches!(ts, T::Done | T::Waiting);
-                                let picked = pick == Some(st.id);
-                                let (note, note_col, acts) = info(st.id, ts);
-                                let main = acts.first().copied().filter(|a| !matches!(a.2, Act::Set(_)) && matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused));
-                                let bg = ui.painter().add(egui::Shape::Noop);
-                                let resp = ui.scope_builder(egui::UiBuilder::new().id_salt(("board_task", &p.path, st.id)).sense(Sense::click()), |ui| {
-                                    egui::Frame::new().inner_margin(Margin::symmetric(9, 7)).show(ui, |ui| {
-                                        ui.set_width(cw - 18.0);
-                                        if !quiet {
-                                            let word = task_word(ts);
-                                            label_chip(ui, &format!("{}{}", word[..1].to_uppercase(), &word[1..]), task_color(ts));
-                                            ui.add_space(5.0);
-                                        }
-                                        let mut title = RichText::new(format!("{}. {}", st.id, st.title)).size(13.0).color(if quiet { DIM } else { TEXT });
-                                        if ts == T::Done { title = title.strikethrough(); }
-                                        ui.add(egui::Label::new(title).wrap().selectable(false));
-                                        if !quiet && (main.is_some() || !note.is_empty()) {
-                                            ui.add_space(6.0);
-                                            ui.horizontal(|ui| {
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    if let Some((label, look, act, tip)) = main {
-                                                        let on = writable || matches!(act, Act::Open);
-                                                        if ui.add_enabled_ui(on, |ui| button(ui, label, look, true)).inner.on_hover_text(if on { tip } else { "Fix the board file first" }).clicked() { hit = Some((st.id, act)); }
-                                                    }
-                                                    if !note.is_empty() {
-                                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| { ui.add(egui::Label::new(RichText::new(&note).size(11.5).color(note_col)).truncate().selectable(false)).on_hover_text(&note); });
-                                                    }
-                                                });
-                                            });
-                                        }
-                                    });
-                                }).response;
-                                let hov = resp.contains_pointer();
-                                let line = if picked { ACCENT } else if hov { LINE2 } else if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) { alpha(task_color(ts), 0.32) } else { LINE };
-                                let fill = if !quiet || picked { PANEL2 } else if hov { white(0.03) } else { Color32::TRANSPARENT };
-                                ui.painter().set(bg, egui::epaint::RectShape::new(resp.rect, 8, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside));
-                                if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                                if resp.on_hover_text("Show this step's prompt under its stage").clicked() { self.board_pick.insert(p.path.clone(), st.id); }
-                            });
-                        }
-                    });
-                }
-            });
-            // The picked step's prompt and buttons, right under its stage.
-            if let Some(st) = pick.filter(|id| s.steps.contains(id)).and_then(|id| b.step(id)) {
-                let ts = state(st.id);
-                let (note, note_col, acts) = info(st.id, ts);
-                self.board_detail(ui, snap, p, st, ts, &note, note_col, &acts, writable, &mut hit);
-            }
-            ui.add_space(8.0);
-        }
+        self.metro_view(ui, p, b, &state, &info, pick, lit_pick, writable, &mut hit, snap);
         if let Some((id, act)) = hit {
             match act {
                 Act::Open => if let Some(s) = tasks.and_then(|t| t.get(&id)).and_then(|t| t.session.clone()) { self.select(Sel::Session(s)); },
@@ -1147,6 +977,147 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 Act::Delete => self.board_del = Some((p.path.clone(), id)),
                 Act::Set(s) => self.b.board_set(&p.path, id, s),
             }
+        }
+    }
+
+    /// The board as a metro map: `board_metro::build` lays the steps out (column = how deep its needs go, a chain stays on one row).
+    /// Station ring in the state colour (filled = done, dashed = waiting), name above, action or "waits on" chips below; the line
+    /// out of a station takes that station's state (green solid = done, blue moving dashes = running, dashed = not finished).
+    /// A clicked station lights up what it needs and what it unlocks and dims the rest; its prompt opens below the map.
+    #[allow(clippy::too_many_arguments)]
+    fn metro_view(&mut self, ui: &mut egui::Ui, p: &Project, b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, info: &dyn Fn(u32, crate::board::TaskState) -> (String, Color32, Vec<(&'static str, Btn, BoardAct, &'static str)>), pick: Option<u32>, lit_pick: Option<u32>, writable: bool, hit: &mut Option<(u32, BoardAct)>, snap: &Snapshot) {
+        use crate::board::TaskState as T;
+        use egui::{pos2, vec2, Pos2, Shape};
+        let held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
+        let g = crate::board_metro::Geom { row_h: 78.0, hit_w: 172.0, hit_h: 72.0, ..Default::default() };
+        let raw: Vec<(u32, Vec<u32>)> = b.steps.iter().map(|s| (s.id, b.needs(s.id))).collect();
+        let m = crate::board_metro::build(&crate::board_metro::reduce(&raw), &g);
+        if m.nodes.is_empty() { return; }
+        // The clicked station, what it needs (all the way back) and what it unlocks (all the way on).
+        let lit: Option<HashSet<u32>> = lit_pick.map(|id| {
+            let mut set: HashSet<u32> = [id].into();
+            for fwd in [false, true] {
+                let mut todo = vec![id];
+                while let Some(x) = todo.pop() {
+                    for e in &m.edges {
+                        let (a, z) = if fwd { (e.from, e.to) } else { (e.to, e.from) };
+                        if a == x && set.insert(z) { todo.push(z); }
+                    }
+                }
+            }
+            set
+        });
+        let on = |id: u32| lit.as_ref().is_none_or(|l| l.contains(&id));
+        let t = ui.input(|i| i.time) as f32;
+        let mut clicked: Option<u32> = None;
+        let mut bg_clicked = false;
+        egui::ScrollArea::horizontal().id_salt(("metro", &p.path)).auto_shrink([false, true]).show(ui, |ui| {
+            let (rect, bg) = ui.allocate_exact_size(vec2(m.size.x.max(ui.available_width()), m.size.y.max(110.0)), Sense::click());
+            bg_clicked = bg.clicked();
+            let o = rect.min.to_vec2();
+            let painter = ui.painter_at(rect);
+            let mut moving = false;
+            // Lines first, stations over them.
+            for e in &m.edges {
+                let fs = state(e.from);
+                let lit_line = on(e.from) && on(e.to);
+                let strong = lit_pick.is_some() && lit_line;
+                let base = match fs { T::Done => OK, T::Running => BUSY, T::Ready => alpha(TEXT, 0.7), s => task_color(s) };
+                let stroke = Stroke::new(if strong { 4.5 } else { 3.0 }, if lit_line { alpha(base, 0.85) } else { alpha(base, 0.12) });
+                let pts: Vec<Pos2> = e.path.iter().map(|q| *q + o).collect();
+                match fs {
+                    T::Done => { painter.add(Shape::line(pts, stroke)); }
+                    T::Running => { moving = true; painter.extend(Shape::dashed_line_with_offset(&pts, stroke, &[9.0], &[6.0], -t * 22.0)); }
+                    _ => { painter.extend(Shape::dashed_line(&pts, stroke, 3.0, 7.0)); }
+                }
+            }
+            if moving { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
+            // A long board opens on the step you are at, not at step 1 (once per board while this window lives).
+            let seen = egui::Id::new(("metro-seen", &p.path));
+            if !ui.data(|d| d.get_temp::<bool>(seen).unwrap_or(false)) {
+                ui.data_mut(|d| d.insert_temp(seen, true));
+                if let Some(n) = pick.and_then(|id| m.node(id)) { ui.scroll_to_rect(n.hit.translate(o).expand2(vec2(120.0, 0.0)), Some(Align::Center)); }
+            }
+            for n in &m.nodes {
+                let Some(st) = b.step(n.id) else { continue };
+                let ts = state(n.id);
+                let col = task_color(ts);
+                let d = |c: Color32| if on(n.id) { c } else { alpha(c, 0.22) };
+                let c = n.center + o;
+                let r = ui.interact(n.hit.translate(o), ui.id().with(("metro", n.id)), Sense::click());
+                if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                if r.clone().on_hover_text(format!("{}. {}", st.id, st.title)).clicked() { clicked = Some(n.id); }
+                // Ring
+                if pick == Some(n.id) { painter.circle_stroke(c, 14.0, Stroke::new(2.0, white(0.35))); }
+                match ts {
+                    T::Done => { painter.circle_filled(c, 9.0, d(col)); }
+                    T::Waiting => {
+                        painter.circle_filled(c, 9.0, BG);
+                        let ring: Vec<Pos2> = (0..=24).map(|k| { let a = k as f32 / 24.0 * std::f32::consts::TAU; c + vec2(a.cos(), a.sin()) * 8.0 }).collect();
+                        painter.extend(Shape::dashed_line(&ring, Stroke::new(2.0, d(col)), 3.0, 3.0));
+                    }
+                    _ => { painter.circle_filled(c, 9.0, BG); painter.circle_stroke(c, 7.5, Stroke::new(3.5, d(col))); }
+                }
+                // Name above
+                let quiet = matches!(ts, T::Done | T::Waiting);
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&format!("{}  ", st.id), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: d(DIM2), ..Default::default() });
+                job.append(&st.title, 0.0, egui::TextFormat { font_id: if quiet { egui::FontId::proportional(12.5) } else { semibold(12.5) }, color: d(if quiet { DIM } else { TEXT }), ..Default::default() });
+                job.wrap = egui::text::TextWrapping { max_width: g.hit_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let gal = painter.layout_job(job);
+                let tr = egui::Rect::from_min_size(pos2(c.x - gal.size().x / 2.0, c.y - 17.0 - gal.size().y), gal.size());
+                painter.rect_filled(tr.expand2(vec2(4.0, 1.0)), 4.0, BG);
+                painter.galley(tr.min, gal, TEXT);
+                // Below: what it waits on, or what to do
+                let by = c.y + 17.0;
+                let small = egui::FontId::proportional(11.5);
+                if ts == T::Waiting {
+                    let open = b.open_needs(n.id);
+                    let shown: Vec<(String, Color32)> = open.iter().take(4).map(|x| (x.to_string(), task_color(state(*x)))).chain((open.len() > 4).then(|| (format!("+{}", open.len() - 4), DIM2))).collect();
+                    let lead = painter.layout_no_wrap("waits on".into(), small.clone(), d(DIM2));
+                    let chips: Vec<_> = shown.iter().map(|(s, cc)| (painter.layout_no_wrap(s.clone(), semibold(11.0), d(*cc)), *cc)).collect();
+                    let total = lead.size().x + chips.iter().map(|(g, _)| g.size().x + 14.0).sum::<f32>();
+                    let mut x = c.x - total / 2.0;
+                    painter.rect_filled(egui::Rect::from_min_size(pos2(x - 4.0, by - 1.0), vec2(total + 8.0, 18.0)), 4.0, BG);
+                    painter.galley(pos2(x, by + 9.0 - lead.size().y / 2.0), lead.clone(), DIM2);
+                    x += lead.size().x;
+                    for (gl, cc) in chips {
+                        let w = gl.size().x + 10.0;
+                        let cr = egui::Rect::from_min_size(pos2(x + 4.0, by), vec2(w, 16.0));
+                        painter.rect_filled(cr, 8.0, d(alpha(cc, 0.18)));
+                        painter.galley(cr.center() - gl.size() / 2.0, gl, cc);
+                        x += w + 4.0;
+                    }
+                } else if ts != T::Done {
+                    let (_, _, acts) = info(n.id, ts);
+                    let main = acts.first().copied().filter(|a| matches!(a.2, BoardAct::Start | BoardAct::Open | BoardAct::Retry) && !matches!(ts, T::Running));
+                    let (text, tc, act) = match (ts, main) {
+                        (T::Ready, _) if held.contains(&n.id) => ("held up".to_string(), YOU, None),
+                        (T::Running, _) => ("running".to_string(), BUSY, None),
+                        (_, Some(a)) => (a.0.to_string(), col, Some(a)),
+                        _ => (task_word(ts).to_string(), col, None),
+                    };
+                    let gl = painter.layout_no_wrap(text, semibold(11.5), d(tc));
+                    let pr = egui::Rect::from_center_size(pos2(c.x, by + 9.0), vec2(gl.size().x + 18.0, 18.0));
+                    if let Some((label, _, a, tip)) = act {
+                        let en = writable || matches!(a, BoardAct::Open);
+                        let pr_r = ui.interact(pr, ui.id().with(("metro-act", n.id)), if en { Sense::click() } else { Sense::hover() });
+                        if pr_r.hovered() && en { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                        painter.rect_filled(pr, 9.0, d(alpha(tc, if pr_r.hovered() && en { 0.34 } else { 0.18 })));
+                        painter.rect_stroke(pr, 9.0, Stroke::new(1.0, d(alpha(tc, 0.5))), egui::StrokeKind::Inside);
+                        if pr_r.on_hover_text(if en { tip } else { "Fix the board file first" }).clicked() && en { *hit = Some((n.id, a)); }
+                        let _ = label;
+                    }
+                    painter.galley(pr.center() - gl.size() / 2.0, gl, tc);
+                }
+            }
+        });
+        if let Some(id) = clicked { if lit_pick == Some(id) { self.board_pick.remove(&p.path); } else { self.board_pick.insert(p.path.clone(), id); } }
+        else if bg_clicked { self.board_pick.remove(&p.path); }
+        if let Some(st) = pick.and_then(|id| b.step(id)) {
+            let ts = state(st.id);
+            let (note, note_col, acts) = info(st.id, ts);
+            self.board_detail(ui, snap, p, st, ts, &note, note_col, &acts, writable, hit);
         }
     }
 
@@ -1973,7 +1944,7 @@ fn demo_board(snap: &mut Snapshot, which: &str) {
     let raw = match which {
         "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",
         "board-bad" => "# Board: Space shooter\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [ ] 2. Player ship\nWASD movement, screen bounds.\n\n## [ ] 2. Shooting\nSpace fires bullets.\n\n## [?] 3. Enemies\nWaves.\n",
-        _ => "# Board: Space shooter\nA small top-down shooter in Rust + macroquad.\n\n# Stage 1: Setup\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [x] 2. Player ship with WASD movement inside the screen bounds\nWASD movement, screen bounds.\n\n# Stage 2: Gameplay\n## [x] 3. Shooting\nSpace fires bullets; bullets despawn off screen.\n\n## [~] 4. Enemies in waves that speed up as the score climbs\nSpawn enemies in waves that speed up. Done when wave 5 is clearly faster than wave 1.\n\n## [~] 5. Collisions between bullets, enemies and the player, with hit boxes that match the sprites\nCircle hit boxes sized from the sprites.\n\n## [~] 6. Sound effects\nShoot, hit and explode sounds.\n\n## [~] 7. Particle explosions\nA burst of fading squares when an enemy dies.\n\n## [~] 8. Power-ups\nRapid fire and a shield, dropped by every tenth enemy.\n\n## [ ] 9. Boss fight\nAgent: game-designer\nA boss every five waves.\n\n# Stage 3: Finish\n## [ ] 10. Score and game over\nAgent: investigator\nScore top-left, game-over screen with restart.\n\n## [ ] 11. Title screen\nStart screen with the controls.\n",
+        _ => "# Board: Space shooter\nA small top-down shooter in Rust + macroquad.\n\n# Stage 1: Setup\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [x] 2. Player ship with WASD movement inside the screen bounds\nWASD movement, screen bounds.\n\n# Stage 2: Gameplay\n## [x] 3. Shooting\nNeeds: 1\nSpace fires bullets; bullets despawn off screen.\n\n## [~] 4. Enemies in waves that speed up as the score climbs\nNeeds: 3\nSpawn enemies in waves that speed up. Done when wave 5 is clearly faster than wave 1.\n\n## [~] 5. Collisions between bullets, enemies and the player, with hit boxes that match the sprites\nNeeds: 3\nCircle hit boxes sized from the sprites.\n\n## [~] 6. Sound effects\nNeeds: 3\nShoot, hit and explode sounds.\n\n## [~] 7. Particle explosions\nNeeds: 3\nA burst of fading squares when an enemy dies.\n\n## [~] 8. Power-ups\nNeeds: 1\nRapid fire and a shield, dropped by every tenth enemy.\n\n## [ ] 9. Boss fight\nAgent: game-designer\nNeeds: 4, 5, 7\nA boss every five waves.\n\n# Stage 3: Finish\n## [ ] 10. Score and game over\nAgent: investigator\nNeeds: 2\nScore top-left, game-over screen with restart.\n\n## [ ] 11. Title screen\nNeeds: 9\nStart screen with the controls.\n",
     };
     // `board-long`: the real-life case of a long board planned one step per stage.
     let long: String = std::iter::once("# Board: Space trader\nA long board, planned one step per stage.\n".to_string()).chain((1..=30).map(|i| format!("\n# Stage {i}: Part {i}\n## [{}] {i}. Step number {i} of the plan\nWhat a fresh chat needs for step {i}.\n", if i <= 22 { 'x' } else if i == 23 { '~' } else { ' ' }))).collect();

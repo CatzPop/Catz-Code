@@ -268,6 +268,24 @@ pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro {
     Metro { nodes, edges, size, bad }
 }
 
+/// Drops every need that another need of the same step already leads to (3 -> 5 -> 9 makes "9 needs 3" a repeat), so a board on the
+/// plain stage rule (a step needs every step before its stage) draws as chains. Unknown ids are kept so `build` reports them.
+pub fn reduce(steps: &[(u32, Vec<u32>)]) -> Vec<(u32, Vec<u32>)> {
+    let map: HashMap<u32, &Vec<u32>> = steps.iter().map(|(i, n)| (*i, n)).collect();
+    // Everything `id` needs, directly or not (a cycle can't loop: each id is visited once).
+    let up = |id: u32| {
+        let mut seen: std::collections::HashSet<u32> = Default::default();
+        let mut todo: Vec<u32> = map.get(&id).map(|n| n.to_vec()).unwrap_or_default();
+        while let Some(x) = todo.pop() { if seen.insert(x) { if let Some(n) = map.get(&x) { todo.extend(n.iter().copied()); } } }
+        seen
+    };
+    let ups: HashMap<u32, std::collections::HashSet<u32>> = steps.iter().map(|(i, _)| (*i, up(*i))).collect();
+    steps.iter().map(|(id, needs)| {
+        let keep = needs.iter().copied().filter(|n| !needs.iter().any(|m| m != n && m != id && ups.get(m).is_some_and(|u| u.contains(n) && !ups.get(n).is_some_and(|un| un.contains(m))))).collect();
+        (*id, keep)
+    }).collect()
+}
+
 /// Segment `a`-`b` touches rect `r` (Liang-Barsky).
 fn seg_hits_rect(a: Pos2, b: Pos2, r: Rect) -> bool {
     let (mut t0, mut t1) = (0.0f32, 1.0f32);
@@ -392,6 +410,18 @@ mod tests {
         assert!(m.bad.iter().any(|&(a, b)| (a, b) == (2, 3) || (a, b) == (3, 2)));
         assert_eq!(m.lines_through_stations(), vec![]);
         assert!(build(&[], &Geom::default()).nodes.is_empty());
+    }
+
+    #[test]
+    fn reduce_drops_needs_another_need_already_covers() {
+        // plain stage rule: 1 | 2 | 3 -> every step needs all before it; drawn as a chain
+        let r = reduce(&[(1, vec![]), (2, vec![1]), (3, vec![1, 2]), (4, vec![1, 2, 3])]);
+        assert_eq!(r, vec![(1, vec![]), (2, vec![1]), (3, vec![2]), (4, vec![3])]);
+        // two parallel needs stay; unknown ids and cycles survive for `build` to report
+        assert_eq!(reduce(&[(1, vec![]), (2, vec![]), (3, vec![1, 2])])[2].1, vec![1, 2]);
+        assert_eq!(reduce(&[(1, vec![2, 9]), (2, vec![1])]).len(), 2);
+        let m = build(&reduce(&[(1, vec![]), (2, vec![1]), (3, vec![1, 2]), (4, vec![1, 2, 3])]), &Geom::default());
+        assert_eq!(m.edges.len(), 3);
     }
 
     #[test]
