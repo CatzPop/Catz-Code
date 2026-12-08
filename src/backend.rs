@@ -1484,7 +1484,9 @@ Title:")), 60)?;
 
     /// Resolve a step that's stuck or half done: open a new chat that checks what's really finished, completes the rest,
     /// and ticks the step off. Works even while another chat is still on the step (the new chat takes over the step's link).
-    pub fn board_resolve(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
+    pub fn board_resolve(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) { self.board_resolve_sel(project, id, mode, model, true) }
+    /// `select` = open the new chat on the PC (false for the phone: it must not move the PC window's selection).
+    pub fn board_resolve_sel(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>, select: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
         self.job(move |b| {
@@ -1497,7 +1499,7 @@ Title:")), 60)?;
                 If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. \
                 When the step is truly done, change its heading in {rel} to `## [x] {id}.`. {}",
                 step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, crate::board::UNFINISHED);
-            match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), true) {
+            match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), select) {
                 Ok(sid) => {
                     chat_meta_set(&sid, json!({ "boardStep": id }));
                     let remapped = b.phone_remap.lock().unwrap().get(&sid).cloned();
@@ -1617,7 +1619,8 @@ Title:")), 60)?;
     }
 
     /// Start a new chat that turns `goal` into board steps (it writes the file; it doesn't do the work).
-    pub fn board_plan(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>) {
+    pub fn board_plan(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>) { self.board_plan_sel(project, goal, mode, model, true) }
+    pub fn board_plan_sel(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>, select: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let exists = crate::board::path_for(project).exists();
         let text = format!("Plan this as steps on the project board, for work that will take several sessions. Don't start the work itself.\n\n{goal}\n\n---\n{}\n{}",
@@ -1628,13 +1631,14 @@ Title:")), 60)?;
             let agents = crate::board::agents(&project);
             let text = if agents.is_empty() { format!("{text}\nThis project has no Claude Code agents: write no `Agent:` lines.") }
                 else { format!("{text}\nAgents a step can suggest with an `Agent:` line (only these): {}.", agents.join(", ")) };
-            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, true) { b.toast(e, true); }
+            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, select) { b.toast(e, true); }
             (b.repaint)();
         });
     }
 
     /// "Regroup": a chat that moves the board's not-started steps into as few stages as possible, so they run at the same time.
-    pub fn board_regroup(&self, project: &str, mode: Option<String>, model: Option<String>) {
+    pub fn board_regroup(&self, project: &str, mode: Option<String>, model: Option<String>) { self.board_regroup_sel(project, mode, model, true) }
+    pub fn board_regroup_sel(&self, project: &str, mode: Option<String>, model: Option<String>, select: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let text = format!("Regroup the open steps of this project's BOARD.md so that steps which can run at the same time share a stage. Don't start the work itself.
 
@@ -1644,7 +1648,7 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
 {}", crate::board::FORMAT);
         let project = project.to_string();
         self.job(move |b| {
-            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, true) { b.toast(e, true); }
+            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, select) { b.toast(e, true); }
             (b.repaint)();
         });
     }

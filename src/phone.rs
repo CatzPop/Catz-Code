@@ -248,7 +248,7 @@ fn state_json(b: &Backend) -> Value {
         "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step,
         "topic": snap.chat_topics.get(&s.session_id), "lastAction": snap.last_action.get(&s.session_id),
         "ppath": crate::backend::project_key(&snap.projects, &s.cwd), "ours": s.is_our_chat, "stopped": snap.stopped_early.contains(&s.session_id),
-        "tokens": s.tokens_total, "ask": if s.level == Level::You { ask_json(b, &s.session_id) } else { Value::Null },
+        "ask": if s.level == Level::You { ask_json(b, &s.session_id) } else { Value::Null },
     })).collect();
     let lim = |l: &Option<crate::usage::Limit>| l.as_ref().map(|l| json!({ "pct": l.pct, "resets": l.resets_at, "stale": l.stale }));
     let win = |w: &crate::usage::Window| json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests });
@@ -510,7 +510,7 @@ fn post_board(b: &Backend, v: &Value) -> PostResult {
     if op == "plan" {
         let goal = text_of(v, "goal", 8 * 1024, "The goal")?;
         if passive() { return Err(no_tokens("Planning")); }
-        b.board_plan(&path, goal, mode, model);
+        b.board_plan_sel(&path, goal, mode, model, false);
         return ok();
     }
     let (key, bd) = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&path)).map(|(k, bd)| (k.clone(), bd.clone())).ok_or_else(|| bad("That project has no board"))?;
@@ -525,7 +525,7 @@ fn post_board(b: &Backend, v: &Value) -> PostResult {
     if op == "regroup" {
         if let Some(e) = broken() { return Err(e); }
         if passive() { return Err(no_tokens("Regrouping")); }
-        b.board_regroup(&path, mode, model);
+        b.board_regroup_sel(&path, mode, model, false);
         return ok();
     }
     if op == "stage" || op == "run" {
@@ -547,7 +547,7 @@ fn post_board(b: &Backend, v: &Value) -> PostResult {
             { let w = bd.open_needs(id); if !w.is_empty() { return Err(bad(format!("Waits on step {}", w.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")))); } }
             if let Some(e) = broken() { return Err(e); }
             if passive() { return Err(no_tokens("Starting steps")); }
-            b.board_start(&path, id, mode, model);
+            b.board_start_many(&path, vec![id], mode, model); // not `board_start`: that one opens the chat on the PC
         }
         "retry" => {
             if !matches!(state, Some(TaskState::Failed | TaskState::Check | TaskState::Paused)) { return Err(bad("That step has nothing to carry on with")); }
@@ -558,7 +558,7 @@ fn post_board(b: &Backend, v: &Value) -> PostResult {
             if step.status == Status::Done { return Err(bad("That step is already done")); }
             if let Some(e) = broken() { return Err(e); }
             if passive() { return Err(no_tokens("Starting steps")); }
-            b.board_resolve(&path, id, mode, model);
+            b.board_resolve_sel(&path, id, mode, model, false);
         }
         _ => { // set
             let status = match vstr(v, "status") { Some("todo") => Status::Todo, Some("done") => Status::Done, _ => return Err(bad("Unknown status")) };
