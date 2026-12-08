@@ -69,13 +69,20 @@ pub fn dash_segments(pts: &[Pos2], dash: f32, gap: f32, offset: f32) -> Vec<(Pos
     out
 }
 
+fn exact_count(t: u64) -> String {
+    let s = t.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); } out.push(ch); }
+    out
+}
+
 /// Second line of a chat card: project (status mode only), part, model, tokens.
 pub fn card_sub(c: &ChatBox, status_mode: bool) -> String {
     let mut v: Vec<String> = vec![];
     if status_mode && !c.project_name.is_empty() { v.push(c.project_name.clone()); }
     if !c.part.is_empty() { v.push(c.part.clone()); }
     if let Some(m) = &c.model { if !m.is_empty() { v.push(m.clone()); } }
-    if let Some(t) = c.tokens { if t > 0 { v.push(format!("{} tok", tokens_label(t))); } }
+    if let Some(t) = c.tokens { if t > 0 { v.push(format!("{} tokens", exact_count(t))); } }
     v.join(" · ")
 }
 
@@ -107,14 +114,14 @@ fn line(p: &Painter, x: f32, cy: f32, text: &str, font: FontId, color: Color32, 
 }
 fn poly(p: &Painter, pts: Vec<Pos2>, stroke: Stroke) { p.add(Shape::line(pts, stroke)); }
 
-fn draw_fibre(p: &Painter, f: &Fibre, time: f32, animate: &mut bool) {
+fn draw_fibre(p: &Painter, f: &Fibre, phase: f32, time: f32, animate: &mut bool) {
     let col = fibre_color(f.kind);
     let pts = flatten(f, FIBRE_STEPS);
     if f.kind != FibreKind::Thread { poly(p, pts.clone(), Stroke::new(4.5, alpha(col, 0.05))); }
     poly(p, pts.clone(), Stroke::new(if f.kind == FibreKind::Thread { 1.0 } else { 1.4 }, alpha(col, fibre_core_alpha(f.kind))));
     if has_light(f.kind) {
         *animate = true;
-        let t = light_t(time, if f.kind == FibreKind::Need { 0.22 } else { 0.32 }, fibre_phase(f));
+        let t = light_t(time, if f.kind == FibreKind::Need { 0.22 } else { 0.32 }, phase);
         // short bright trail ending at the light
         let trail: Vec<Pos2> = (0..=6).map(|i| f.at((t - 0.07 * (6 - i) as f32 / 6.0).max(0.0))).collect();
         for (i, w) in trail.windows(2).enumerate() { p.line_segment([w[0], w[1]], Stroke::new(1.8, alpha(col, 0.15 + 0.7 * (i as f32 + 1.0) / 6.0))); }
@@ -145,6 +152,7 @@ fn draw_now_icon(p: &Painter, c: Pos2, icon: NowIcon, col: Color32) {
 fn project_menu(ui: &mut Ui, out: &mut Vec<HomeAction>, path: &str, name: &str, _movable: bool) {
     if ui.button("Open folder").clicked() { out.push(HomeAction::OpenFolder(path.to_string())); ui.close(); }
     if ui.button("New chat here").clicked() { out.push(HomeAction::NewChat { project: Some(path.to_string()) }); ui.close(); }
+    if ui.button("Add area…").clicked() { out.push(HomeAction::EditArea { project: path.to_string(), path: None }); ui.close(); }
     if ui.button("Rename…").clicked() { out.push(HomeAction::RenameProject { path: path.to_string(), name: name.to_string() }); ui.close(); }
     ui.separator();
     for (label, dir) in [("Move to top", -2), ("Move up", -1), ("Move down", 1), ("Move to bottom", 2)] {
@@ -153,6 +161,9 @@ fn project_menu(ui: &mut Ui, out: &mut Vec<HomeAction>, path: &str, name: &str, 
     ui.separator();
     if ui.button("Remove from dashboard").clicked() { out.push(HomeAction::RemoveProject(path.to_string())); ui.close(); }
 }
+
+/// Is `area` a real topic of `project` (so it can be renamed / deleted)?
+pub fn is_topic(l: &Layout, project: &str, area: &str) -> bool { !area.is_empty() && l.area_names.get(project).is_some_and(|v| v.iter().any(|n| n.eq_ignore_ascii_case(area))) }
 
 // ---------- the painter
 /// Paint the layout inside `ui` (allocates `layout.size`; put it in a scroll area) and return what the user did.
@@ -186,7 +197,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     if layout.empty { p.text(at(pos2(X_P, TOP + 8.0)), Align2::LEFT_TOP, "No chats yet. Start one from the + button.", FontId::proportional(13.0), alpha(DIM, 0.8)); }
 
     // fibres
-    for f in &layout.fibres { if rr(fibre_bounds(f)).intersects(clip) { let g = Fibre { from: at(f.from), c1: at(f.c1), c2: at(f.c2), to: at(f.to), kind: f.kind }; draw_fibre(&p, &g, time, &mut animate); } }
+    for f in &layout.fibres { if rr(fibre_bounds(f)).intersects(clip) { let g = Fibre { from: at(f.from), c1: at(f.c1), c2: at(f.c2), to: at(f.to), kind: f.kind }; draw_fibre(&p, &g, fibre_phase(f), time, &mut animate); } }
 
     // drop target highlight during a drag
     let preview = st.drag_preview(layout);
@@ -208,8 +219,18 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let cy = r.min.y + 40.0;
         for (i, (t, s)) in summary_pieces(pb).iter().enumerate() {
             if i > 0 { x += line(&p, x, cy, " · ", FontId::proportional(10.5), alpha(DIM, 0.6), 20.0); }
-            if x > r.max.x - 20.0 { break; }
-            x += line(&p, x, cy, t, FontId::proportional(10.5), status_color(*s, false), r.max.x - 10.0 - x);
+            let lim = r.max.x - if pb.path.is_empty() { 10.0 } else { 68.0 };
+            if x > lim - 10.0 { break; }
+            x += line(&p, x, cy, t, FontId::proportional(10.5), status_color(*s, false), lim - x);
+        }
+        if !pb.path.is_empty() {
+            let ar = rr(add_area_rect(pb.rect));
+            let arsp = ui.interact(ar, idb.with(("addarea", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Add an area to this project");
+            let hot = arsp.hovered();
+            p.rect_filled(ar, 7.0, alpha(OK, if hot { 0.16 } else { 0.06 }));
+            p.rect_stroke(ar, 7.0, Stroke::new(1.0, alpha(OK, if hot { 0.55 } else { 0.28 })), StrokeKind::Inside);
+            p.text(ar.center(), Align2::CENTER_CENTER, "+ Area", semibold(10.0), alpha(OK, if hot { 1.0 } else { 0.85 }));
+            if arsp.clicked() { if let Some(a) = layout.action_for(&Hit::AddArea(pb.path.clone())) { out.push(a); } }
         }
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Project(pb.path.clone())) { out.push(a); } }
         if rsp.dragged() { ui.set_cursor_icon(CursorIcon::Grabbing); proj_drag = Some(pb.path.clone()); }
@@ -237,6 +258,13 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         p.text(pos2(r.max.x - 9.0, r.center().y), Align2::RIGHT_CENTER, &cnt, FontId::proportional(10.5), alpha(DIM, 0.7));
         line(&p, r.min.x + 20.0, r.center().y, &ab.label, semibold(11.5), TEXT, r.width() - 46.0);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Area { project: ab.project.clone(), area: ab.path.clone() }) { out.push(a); } }
+        // General ("" path) and areas that only exist through a chat's stored path have no topic to rename or delete.
+        if is_topic(layout, &ab.project, &ab.path) {
+            rsp.context_menu(|ui| {
+                if ui.button("Rename…").clicked() { out.push(HomeAction::EditArea { project: ab.project.clone(), path: Some(ab.path.clone()) }); ui.close(); }
+                if ui.button("Delete (chats go to General)").clicked() { out.push(HomeAction::TopicDelete { project: ab.project.clone(), path: ab.path.clone() }); ui.close(); }
+            });
+        }
     }
 
     // gold links under the cards' dots (drawn before cards so the cards stay readable)
@@ -262,7 +290,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             p.text(r.center(), Align2::CENTER_CENTER, format!("▾  {} chat{} · drop down", bar.count, if bar.count == 1 { "" } else { "s" }), FontId::proportional(10.5), alpha(DIM, if hot { 1.0 } else { 0.85 }));
         } else {
             let line_r = Rect::from_center_size(r.center(), vec2(r.width(), if hot { 3.5 } else { 2.5 }));
-            p.rect_filled(line_r, 2.0, Color32::from_gray(if hot { 190 } else { 130 }));
+            p.rect_filled(line_r, 2.0, Color32::from_white_alpha(if hot { 70 } else { 26 }));
         }
         if rsp.clicked() { out.push(HomeAction::ToggleArea(bar.key.clone())); }
     }
@@ -299,6 +327,17 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         rsp.context_menu(|ui| {
             if !cb.cwd.is_empty() && ui.button("Open folder").clicked() { out.push(HomeAction::OpenFolder(cb.cwd.clone())); ui.close(); }
             if let Some(u) = &cb.remote { if ui.button("Open in claude.ai").clicked() { out.push(HomeAction::OpenUrl(u.clone())); ui.close(); } }
+            if !cb.project.is_empty() {
+                ui.menu_button("Move to area ›", |ui| {
+                    let cur = cb.area.to_lowercase();
+                    let mut names: Vec<(String, String)> = vec![("General".into(), String::new())];
+                    names.extend(layout.area_names.get(&cb.project).into_iter().flatten().map(|n| (n.clone(), n.clone())));
+                    for (label, path) in names {
+                        let here = path.to_lowercase() == cur;
+                        if ui.button(if here { format!("✓ {label}") } else { label }).clicked() { if !here { out.push(HomeAction::SetChatTopic { chat: cb.id.clone(), project: cb.project.clone(), path }); } ui.close(); }
+                    }
+                });
+            }
             if ui.button("Copy session id").clicked() { ui.ctx().copy_text(cb.id.clone()); ui.close(); }
         });
     }
@@ -532,8 +571,8 @@ mod tests {
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
         let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false };
-        assert_eq!(card_sub(&c, false), "ui · opus · 12k tok");
-        assert_eq!(card_sub(&c, true), "Proj · ui · opus · 12k tok");
+        assert_eq!(card_sub(&c, false), "ui · opus · 12,000 tokens");
+        assert_eq!(card_sub(&c, true), "Proj · ui · opus · 12,000 tokens");
     }
 
     #[test]

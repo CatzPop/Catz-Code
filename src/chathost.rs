@@ -1,0 +1,735 @@
+// Chat host: a small detached process that owns one `claude` child, appends its stdout lines to a log file
+// and serves a dashboard over loopback TCP. The dashboard is only a client; it can go away and come back.
+//
+// Wire protocol: line-JSON over 127.0.0.1. The client's first line is the raw token from `<id>.json`.
+//   client -> host  {"t":"attach","from_offset":N} | {"t":"stdin","line":"..."} | {"t":"kill"} | {"t":"ping"}
+//   host -> client  {"t":"hello","protocol":N,"version":"..","claude_pid":N,"log_len":N}   (answer to attach)
+//                   {"t":"line","off":N,"line":"..."}   (one stdout line; `off` = byte offset of the line in `<id>.out`,
+//                                                         the next line starts at off + bytes + 1; replay, then live)
+//                   {"t":"err","text":".."}  {"t":"exit","code":N|null}  {"t":"pong"}
+// One attached client at a time: a new attach drops the old connection. The host outlives the client.
+// `protocol` (here and in `<id>.json`) changes only when the wire format does; `version` is the build.
+// The dashboard side is `run_client` (used by chat.rs).
+#![allow(dead_code)] // ping/pong and some fields are for later steps (reattach, cleanup)
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Wire protocol version, separate from the build `VERSION`.
+pub const PROTOCOL: u32 = 1;
+/// How long the host lingers after `claude` exits so an attached client can read the tail and the exit.
+pub const EXIT_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Attach { #[serde(default)] from_offset: u64 },
+    Stdin { line: String },
+    Kill,
+    Ping,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum HostMsg {
+    Hello { #[serde(default)] protocol: u32, version: String, claude_pid: u32, log_len: u64 },
+    Line { off: u64, line: String },
+    Err { text: String },
+    Exit { code: Option<i32> },
+    Pong,
+}
+
+pub fn parse_client(line: &str) -> Result<ClientMsg, String> { serde_json::from_str(line.trim()).map_err(|e| e.to_string()) }
+pub fn parse_host(line: &str) -> Result<HostMsg, String> { serde_json::from_str(line.trim()).map_err(|e| e.to_string()) }
+
+/// What `<id>.json` holds.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HostInfo { pub port: u16, pub token: String, pub pid: u32, pub version: String, #[serde(default)] pub protocol: u32 }
+
+pub fn hosts_dir() -> PathBuf { let d = crate::util::data_dir().join("hosts"); let _ = std::fs::create_dir_all(&d); d }
+pub fn info_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.json")) }
+pub fn log_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.out")) }
+pub fn err_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.err")) }
+pub fn read_info(dir: &Path, id: &str) -> Option<HostInfo> { serde_json::from_slice(&std::fs::read(info_path(dir, id)).ok()?).ok() }
+
+/// Start a host for `exe` fully detached (no console, own process group, not in the dashboard's job).
+/// It also breaks away from any job the dashboard runs in (a terminal or IDE), so it never dies with that job;
+/// a job that forbids breakaway makes that spawn fail, so then it starts without the flag.
+pub fn spawn_detached(exe: &Path, id: &str, cwd: &str, claude_args: &[String]) -> std::io::Result<u32> {
+    use std::os::windows::process::CommandExt;
+    // Run from a per-build copy, so a running host never locks the installed exe (the self-update has to replace it).
+    let copy = host_exe_copy(&hosts_dir().join("bin"), exe);
+    let exe = copy.as_deref().unwrap_or(exe);
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let build = |flags: u32| {
+        let mut c = Command::new(exe);
+        c.args(["--chat-host", id, "--cwd", cwd, "--"]).args(claude_args)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(flags | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | crate::util::CREATE_NO_WINDOW);
+        c
+    };
+    match build(CREATE_BREAKAWAY_FROM_JOB).spawn() {
+        Ok(ch) => Ok(ch.id()),
+        Err(_) => Ok(build(0).spawn()?.id()),
+    }
+}
+
+/// Copy `exe` to `<bin>/catz-host-<buildhash>.exe` (once per build: tmp + rename, then reused) and delete the copies of
+/// other builds. A copy a live host runs can't be deleted on Windows, so it stays until that host is gone.
+/// None = the copy failed; the caller then runs `exe` itself.
+pub fn host_exe_copy(bin: &Path, exe: &Path) -> Option<PathBuf> {
+    let md = std::fs::metadata(exe).ok()?;
+    let mt = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let name = format!("catz-host-{:x}-{:x}.exe", md.len(), mt);
+    let dest = bin.join(&name);
+    std::fs::create_dir_all(bin).ok()?;
+    if std::fs::metadata(&dest).map(|m| m.len() == md.len()).unwrap_or(false) { prune_host_copies(bin, &name); return Some(dest); }
+    let tmp = bin.join(format!("{name}.tmp{}", std::process::id()));
+    let ok = std::fs::copy(exe, &tmp).is_ok() && std::fs::rename(&tmp, &dest).is_ok();
+    if !ok { let _ = std::fs::remove_file(&tmp); if !dest.is_file() { return None; } }
+    prune_host_copies(bin, &name);
+    Some(dest)
+}
+
+fn prune_host_copies(bin: &Path, keep: &str) {
+    for e in std::fs::read_dir(bin).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with("catz-host-") && n != keep { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+
+/// Can this dashboard keep talking to a host that wrote `info`? (Same wire protocol. Otherwise it's an "old host":
+/// let it finish, never kill it.)
+pub fn protocol_compatible(info: &HostInfo) -> bool { info.protocol == PROTOCOL }
+
+/// After `spawn_detached`: wait until the host has written `<id>.json`. Err = the host died first (with its
+/// `<id>.err` text) or never got ready (then it is stopped, so nothing runs that no one can talk to).
+pub fn wait_ready(dir: &Path, id: &str, host_pid: u32, timeout: Duration) -> Result<HostInfo, String> {
+    let t = Instant::now();
+    loop {
+        if let Some(i) = read_info(dir, id).filter(|i| i.pid == host_pid) { return Ok(i); }
+        if !crate::util::pid_alive(host_pid) {
+            let e = std::fs::read_to_string(err_path(dir, id)).unwrap_or_default();
+            return Err(if e.trim().is_empty() { "Couldn't start Claude (the chat host stopped)".into() } else { crate::util::clip(e.trim(), 400) });
+        }
+        if t.elapsed() > timeout { kill_pid(host_pid); return Err("Couldn't start Claude (the chat host didn't answer)".into()); }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Last resort when a host can't be reached: end the host (its job then ends `claude`).
+pub fn kill_pid(pid: u32) {
+    if pid != 0 { let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags_no_window().stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+}
+
+fn connect(info: &HostInfo, timeout: Duration) -> Option<TcpStream> {
+    let s = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], info.port)), timeout).ok()?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut w = &s;
+    w.write_all(format!("{}\n", info.token).as_bytes()).ok()?;
+    Some(s)
+}
+fn send_msg(mut w: &TcpStream, m: &ClientMsg) -> bool { let mut b = serde_json::to_vec(m).unwrap(); b.push(b'\n'); w.write_all(&b).is_ok() }
+
+/// Send `{kill}` on a short connection of its own (no attach). For quitting, where a queued kill may never be sent.
+pub fn kill_direct(dir: &Path, id: &str, host_pid: u32) -> bool {
+    let Some(info) = read_info(dir, id).filter(|i| i.pid == host_pid) else { return false };
+    connect(&info, Duration::from_millis(500)).is_some_and(|s| send_msg(&s, &ClientMsg::Kill))
+}
+
+// ---- dashboard side ----
+
+#[derive(Debug, PartialEq)]
+pub enum ClientEnd { Exit(Option<i32>), HostGone }
+
+/// Keep one host attached until `claude` exits or the host is gone. `out` holds what to send (stdin lines, kill);
+/// it is kept in order across reconnects. `on_line` gets each stdout line once, in order: a dropped connection
+/// (host still alive) is reattached from the offset of the last line seen, with backoff, and replayed lines are skipped.
+/// `stopping` = the chat was asked to stop: if the host then can't be reached for 2 s, it is ended by pid.
+pub fn run_client(dir: &Path, id: &str, host_pid: u32, out: &std::sync::mpsc::Receiver<ClientMsg>, stopping: &dyn Fn() -> bool,
+    on_line: &mut (dyn FnMut(&str) + Send), on_err: &mut (dyn FnMut(&str) + Send)) -> ClientEnd {
+    let mut held: std::collections::VecDeque<ClientMsg> = Default::default();
+    let mut last: Option<u64> = None;
+    let mut backoff = Duration::from_millis(50);
+    let mut unreachable: Option<Instant> = None;
+    loop {
+        // No `<id>.json` (the host removes it on its way out) or a dead pid = the host is gone.
+        let Some(info) = read_info(dir, id).filter(|i| i.pid == host_pid) else { return ClientEnd::HostGone };
+        if !crate::util::pid_alive(host_pid) { return ClientEnd::HostGone; }
+        let Some(s) = connect(&info, Duration::from_secs(2)) else {
+            let since = *unreachable.get_or_insert_with(Instant::now);
+            if stopping() && since.elapsed() > Duration::from_secs(2) { kill_pid(host_pid); return ClientEnd::HostGone; }
+            while let Ok(m) = out.try_recv() { held.push_back(m); }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+            continue;
+        };
+        unreachable = None;
+        let (end, got_any) = client_session(s, &mut last, &mut held, out, on_line, on_err);
+        if let Some(code) = end { return ClientEnd::Exit(code); }
+        if got_any { backoff = Duration::from_millis(50); } else { std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(2)); }
+    }
+}
+
+/// One connection: attach, then send queued messages and read until `exit` (Some) or the socket drops (None).
+/// Reads block on their own thread (no read timeouts: a timed-out Winsock receive leaves the socket in an unknown state);
+/// this thread writes, and shuts the socket down on a failed write so the reader ends too.
+fn client_session(s: TcpStream, last: &mut Option<u64>, held: &mut std::collections::VecDeque<ClientMsg>, out: &std::sync::mpsc::Receiver<ClientMsg>,
+    on_line: &mut (dyn FnMut(&str) + Send), on_err: &mut (dyn FnMut(&str) + Send)) -> (Option<Option<i32>>, bool) {
+    if !send_msg(&s, &ClientMsg::Attach { from_offset: last.unwrap_or(0) }) { return (None, false); }
+    let s = &s;
+    std::thread::scope(|sc| {
+        let reader = sc.spawn(move || {
+            let mut r = BufReader::new(s);
+            let (mut buf, mut got_any) = (Vec::new(), false);
+            loop {
+                buf.clear();
+                match r.read_until(b'\n', &mut buf) { Ok(0) | Err(_) => return (None, got_any), Ok(_) => {} }
+                if buf.last() != Some(&b'\n') { return (None, got_any); } // the stream ended mid-line
+                got_any = true;
+                match parse_host(&String::from_utf8_lossy(&buf)) {
+                    Ok(HostMsg::Line { off, line }) => { if last.is_some_and(|l| off <= l) { continue; } *last = Some(off); on_line(&line); }
+                    Ok(HostMsg::Err { text }) => on_err(&text),
+                    Ok(HostMsg::Exit { code }) => return (Some(code), true),
+                    Ok(HostMsg::Hello { .. } | HostMsg::Pong) | Err(_) => {}
+                }
+            }
+        });
+        while !reader.is_finished() {
+            // A message leaves the queue only once written; one that fails is sent again on the next connection.
+            while let Some(m) = held.front() { if !send_msg(s, m) { let _ = s.shutdown(std::net::Shutdown::Both); break; } held.pop_front(); }
+            match out.recv_timeout(Duration::from_millis(50)) {
+                Ok(m) => held.push_back(m),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        reader.join().unwrap_or((None, false))
+    })
+}
+
+/// `--chat-host <id> --cwd <dir> -- <claude args>`. None = the flag isn't there; Some(code) = run as a host, then exit with code.
+pub fn run_from_args(args: &[String]) -> Option<i32> {
+    let i = args.iter().position(|a| a == "--chat-host")?;
+    let id = args.get(i + 1)?.clone();
+    let cwd = args.iter().position(|a| a == "--cwd").and_then(|j| args.get(j + 1)).cloned().unwrap_or_default();
+    let rest: Vec<&String> = args.iter().skip_while(|a| *a != "--").skip(1).collect();
+    let mut cmd = crate::util::claude_cmd();
+    cmd.args(rest);
+    if !cwd.is_empty() { cmd.current_dir(&cwd); }
+    Some(run_host(HostOpts { dir: hosts_dir(), id, cmd, grace: EXIT_GRACE }))
+}
+
+pub struct HostOpts { pub dir: PathBuf, pub id: String, pub cmd: Command, pub grace: Duration }
+
+// ---- shared host state ----
+
+enum Out { Hello(HostMsg), Replay { from: u64, to: u64 }, Msg(HostMsg), Close }
+
+#[derive(Default)]
+struct Shared {
+    log_len: u64,
+    attach_gen: u64,
+    slot: Option<(u64, Sender<Out>)>, // the attached client's writer queue
+    exit: Option<Option<i32>>,
+}
+
+struct Ctx {
+    dir: PathBuf,
+    id: String,
+    token: String,
+    claude_pid: u32,
+    shared: Mutex<Shared>,
+    stdin: Mutex<Option<std::process::ChildStdin>>,
+    job: usize,
+    stop: AtomicBool,
+    last_client: Mutex<Instant>, // last time a dashboard was attached (or dropped); the idle limit counts from here
+}
+
+/// A host nobody has attached to for this long ends `claude` and exits (the chat is abandoned).
+pub const IDLE_LIMIT: Duration = Duration::from_secs(24 * 3600);
+pub fn idle_expired(detached_for: Duration, attached: bool) -> bool { !attached && detached_for >= IDLE_LIMIT }
+
+/// Run one host to completion. Returns the process exit code (0 = `claude` ran and ended, 1 = couldn't start it).
+pub fn run_host(opts: HostOpts) -> i32 {
+    let HostOpts { dir, id, mut cmd, grace } = opts;
+    let _ = std::fs::create_dir_all(&dir);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let listener = match TcpListener::bind("127.0.0.1:0") { Ok(l) => l, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("host: no port: {e}")); return 1; } };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    // Our own kill-on-close job: if this host dies, `claude` (and what it started) dies with it.
+    let job = job_new();
+    // Created suspended and put in the job before its first instruction, so nothing it starts can escape the job.
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(crate::util::CREATE_NO_WINDOW | 0x0000_0004); }
+    let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("Couldn't start Claude: {e}")); job_close(job); return 1; } };
+    job_assign(job, &child);
+    resume_process(&child);
+    let claude_pid = child.id();
+    let log = match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(log_path(&dir, &id)) { Ok(f) => f, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("host: no log: {e}")); job_close(job); return 1; } };
+    let ctx = Arc::new(Ctx { dir: dir.clone(), id: id.clone(), token: format!("{}{}", crate::util::new_uuid(), crate::util::new_uuid()).replace('-', ""), claude_pid,
+        shared: Mutex::new(Shared::default()), stdin: Mutex::new(child.stdin.take()), job, stop: AtomicBool::new(false), last_client: Mutex::new(Instant::now()) });
+
+    // stdout -> log + client
+    let out_done = Arc::new(AtomicBool::new(false));
+    { let (ctx, done, stdout) = (ctx.clone(), out_done.clone(), child.stdout.take().unwrap());
+      std::thread::spawn(move || { pump_stdout(&ctx, stdout, log); done.store(true, Ordering::SeqCst); }); }
+    // stderr -> `<id>.err` + client
+    { let (ctx, stderr) = (ctx.clone(), child.stderr.take().unwrap());
+      std::thread::spawn(move || pump_stderr(&ctx, stderr)); }
+    // connections
+    { let ctx = ctx.clone();
+      listener.set_nonblocking(true).ok();
+      std::thread::spawn(move || {
+        while !ctx.stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((s, _)) => { let ctx = ctx.clone(); std::thread::spawn(move || serve_conn(ctx, s)); }
+                Err(_) => std::thread::sleep(Duration::from_millis(30)),
+            }
+        }
+      }); }
+    // idle watcher: no dashboard for IDLE_LIMIT -> end `claude`; the wait below then returns and the host exits normally
+    { let ctx = ctx.clone();
+      std::thread::spawn(move || {
+        while !ctx.stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(30));
+            let attached = ctx.shared.lock().unwrap().slot.is_some();
+            let mut last = ctx.last_client.lock().unwrap();
+            if attached { *last = Instant::now(); }
+            if idle_expired(last.elapsed(), attached) { drop(last); job_terminate(ctx.job, ctx.claude_pid); return; }
+        }
+      }); }
+    write_info(&ctx, port);
+
+    let code = child.wait().ok().and_then(|s| s.code());
+    // Everything `claude` printed must be in the log (and queued for the client) before we announce the exit.
+    let t = Instant::now();
+    while !out_done.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(10)); }
+    { let mut s = ctx.shared.lock().unwrap();
+      s.exit = Some(code);
+      if let Some((_, tx)) = &s.slot { let _ = tx.send(Out::Msg(HostMsg::Exit { code })); } }
+    std::thread::sleep(grace);
+    ctx.stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(info_path(&dir, &id));
+    job_close(job); // kills anything `claude` left behind
+    0
+}
+
+fn write_info(ctx: &Ctx, port: u16) {
+    let info = HostInfo { port, token: ctx.token.clone(), pid: std::process::id(), version: VERSION.into(), protocol: PROTOCOL };
+    let tmp = ctx.dir.join(format!("{}.json.{}.tmp", ctx.id, std::process::id()));
+    if std::fs::write(&tmp, serde_json::to_vec(&info).unwrap()).is_ok() { let _ = std::fs::rename(&tmp, info_path(&ctx.dir, &ctx.id)); }
+}
+
+fn pump_stdout(ctx: &Ctx, stdout: std::process::ChildStdout, mut log: std::fs::File) {
+    let mut r = BufReader::new(stdout);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) { Ok(0) | Err(_) => break, Ok(_) => {} }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) { buf.pop(); }
+        buf.push(b'\n');
+        // Append and publish under one lock: a client attaching sees either the replay or the live line, never both or neither.
+        let mut s = ctx.shared.lock().unwrap();
+        if log.write_all(&buf).is_err() { continue; }
+        let off = s.log_len;
+        s.log_len += buf.len() as u64;
+        if let Some((_, tx)) = &s.slot { let _ = tx.send(Out::Msg(HostMsg::Line { off, line: String::from_utf8_lossy(&buf[..buf.len() - 1]).into_owned() })); }
+    }
+}
+
+fn pump_stderr(ctx: &Ctx, mut stderr: std::process::ChildStderr) {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(err_path(&ctx.dir, &ctx.id)).ok();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = stderr.read(&mut buf) {
+        if n == 0 { break; }
+        if let Some(f) = &mut f { let _ = f.write_all(&buf[..n]); }
+        let s = ctx.shared.lock().unwrap();
+        if let Some((_, tx)) = &s.slot { let _ = tx.send(Out::Msg(HostMsg::Err { text: String::from_utf8_lossy(&buf[..n]).into_owned() })); }
+    }
+}
+
+fn serve_conn(ctx: Arc<Ctx>, stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_nonblocking(false);
+    let Ok(wstream) = stream.try_clone() else { return };
+    let mut rd = BufReader::new(stream);
+    // First line = the token. Anything else (or silence) and the connection is dropped.
+    let _ = rd.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
+    let mut first = String::new();
+    if rd.read_line(&mut first).is_err() || first.trim() != ctx.token { let _ = wstream.shutdown(std::net::Shutdown::Both); return; }
+    let _ = rd.get_ref().set_read_timeout(None);
+    let (tx, rx) = channel::<Out>();
+    { let ctx = ctx.clone(); std::thread::spawn(move || write_loop(&ctx, wstream, rx)); }
+    let mut my_gen = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match rd.read_line(&mut line) { Ok(0) | Err(_) => break, Ok(_) => {} }
+        let Ok(msg) = parse_client(&line) else { continue };
+        match msg {
+            ClientMsg::Ping => { let _ = tx.send(Out::Msg(HostMsg::Pong)); }
+            ClientMsg::Stdin { line } => {
+                if let Some(si) = ctx.stdin.lock().unwrap().as_mut() { let _ = si.write_all(line.as_bytes()); let _ = si.write_all(b"\n"); let _ = si.flush(); }
+            }
+            ClientMsg::Kill => { job_terminate(ctx.job, ctx.claude_pid); }
+            ClientMsg::Attach { from_offset } => {
+                let mut s = ctx.shared.lock().unwrap();
+                if let Some((_, old)) = s.slot.take() { let _ = old.send(Out::Close); } // a new attach drops the old client
+                s.attach_gen += 1;
+                my_gen = Some(s.attach_gen);
+                let snap = s.log_len;
+                let _ = tx.send(Out::Hello(HostMsg::Hello { protocol: PROTOCOL, version: VERSION.into(), claude_pid: ctx.claude_pid, log_len: snap }));
+                let _ = tx.send(Out::Replay { from: from_offset.min(snap), to: snap });
+                if let Some(code) = s.exit { let _ = tx.send(Out::Msg(HostMsg::Exit { code })); }
+                s.slot = Some((s.attach_gen, tx.clone()));
+                *ctx.last_client.lock().unwrap() = Instant::now();
+            }
+        }
+    }
+    // Gone: free the slot only if it's still ours (a newer attach may have replaced it).
+    let mut s = ctx.shared.lock().unwrap();
+    if let (Some(g), Some((sg, _))) = (my_gen, &s.slot) { if g == *sg { s.slot = None; *ctx.last_client.lock().unwrap() = Instant::now(); } }
+    let _ = tx.send(Out::Close);
+}
+
+fn write_loop(ctx: &Ctx, mut w: TcpStream, rx: std::sync::mpsc::Receiver<Out>) {
+    fn send(w: &mut TcpStream, m: &HostMsg) -> bool { let mut b = serde_json::to_vec(m).unwrap(); b.push(b'\n'); w.write_all(&b).is_ok() }
+    while let Ok(o) = rx.recv() {
+        let ok = match o {
+            Out::Hello(m) | Out::Msg(m) => send(&mut w, &m),
+            Out::Replay { from, to } => replay(ctx, &mut w, from, to),
+            Out::Close => false,
+        };
+        if !ok { break; }
+    }
+    let _ = w.shutdown(std::net::Shutdown::Both);
+}
+
+/// Send the log lines in `[from, to)` (`to` is a line boundary).
+fn replay(ctx: &Ctx, w: &mut TcpStream, from: u64, to: u64) -> bool {
+    let Ok(mut f) = std::fs::File::open(log_path(&ctx.dir, &ctx.id)) else { return true };
+    if f.seek(SeekFrom::Start(from)).is_err() { return true; }
+    let mut r = BufReader::new(f);
+    let (mut pos, mut buf, mut out) = (from, Vec::new(), Vec::new());
+    while pos < to {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) { Ok(0) | Err(_) => break, Ok(_) => {} }
+        let m = HostMsg::Line { off: pos, line: String::from_utf8_lossy(&buf[..buf.len().saturating_sub(1)]).into_owned() };
+        pos += buf.len() as u64;
+        serde_json::to_writer(&mut out, &m).ok();
+        out.push(b'\n');
+        if out.len() > 1 << 20 { if w.write_all(&out).is_err() { return false; } out.clear(); }
+    }
+    out.is_empty() || w.write_all(&out).is_ok()
+}
+
+// ---- job object (Windows) ----
+
+fn job_new() -> usize {
+    use windows_sys::Win32::System::JobObjects::*;
+    unsafe {
+        let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if j.is_null() { return 0; }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+        j as usize
+    }
+}
+fn job_assign(job: usize, child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    if job != 0 { unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job as _, child.as_raw_handle() as _); } }
+}
+/// Let a process created with CREATE_SUSPENDED run (all its threads).
+fn resume_process(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" { fn NtResumeProcess(h: *mut std::ffi::c_void) -> i32; }
+    unsafe { NtResumeProcess(child.as_raw_handle() as _); }
+}
+fn job_close(job: usize) { if job != 0 { unsafe { windows_sys::Win32::Foundation::CloseHandle(job as _); } } }
+/// Kill `claude` and everything it started (claude.cmd shims and tool processes included).
+fn job_terminate(job: usize, pid: u32) {
+    if job != 0 && unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job as _, 1) } != 0 { return; }
+    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags_no_window().status();
+}
+trait NoWindow { fn creation_flags_no_window(&mut self) -> &mut Self; }
+impl NoWindow for Command { fn creation_flags_no_window(&mut self) -> &mut Self { use std::os::windows::process::CommandExt; self.creation_flags(crate::util::CREATE_NO_WINDOW) } }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn idle_limit() {
+        use super::*;
+        assert!(!idle_expired(IDLE_LIMIT, true));
+        assert!(!idle_expired(IDLE_LIMIT - Duration::from_secs(1), false));
+        assert!(idle_expired(IDLE_LIMIT, false));
+    }
+    use super::*;
+
+    #[test]
+    fn parses_client_messages() {
+        assert_eq!(parse_client(r#"{"t":"attach","from_offset":42}"#), Ok(ClientMsg::Attach { from_offset: 42 }));
+        assert_eq!(parse_client(r#"{"t":"attach"}"#), Ok(ClientMsg::Attach { from_offset: 0 }));
+        assert_eq!(parse_client("{\"t\":\"stdin\",\"line\":\"{\\\"a\\\":1}\"}\r\n"), Ok(ClientMsg::Stdin { line: "{\"a\":1}".into() }));
+        assert_eq!(parse_client(r#"{"t":"kill"}"#), Ok(ClientMsg::Kill));
+        assert_eq!(parse_client(r#"{"t":"ping"}"#), Ok(ClientMsg::Ping));
+        assert!(parse_client(r#"{"t":"nope"}"#).is_err());
+        assert!(parse_client("not json").is_err());
+        assert!(parse_client(r#"{"t":"stdin"}"#).is_err());
+    }
+
+    #[test]
+    fn host_messages_round_trip() {
+        // a hello without `protocol` (an older host) reads as protocol 0
+        assert_eq!(parse_host(r#"{"t":"hello","version":"1","claude_pid":7,"log_len":9}"#), Ok(HostMsg::Hello { protocol: 0, version: "1".into(), claude_pid: 7, log_len: 9 }));
+        for m in [HostMsg::Hello { protocol: PROTOCOL, version: "1".into(), claude_pid: 7, log_len: 9 }, HostMsg::Line { off: 3, line: "a \"b\"".into() }, HostMsg::Exit { code: Some(2) }, HostMsg::Exit { code: None }, HostMsg::Pong, HostMsg::Err { text: "x".into() }] {
+            assert_eq!(parse_host(&serde_json::to_string(&m).unwrap()), Ok(m));
+        }
+    }
+
+    struct Client { r: BufReader<TcpStream>, w: TcpStream }
+    impl Client {
+        fn connect(dir: &Path, id: &str, token: Option<&str>) -> Client {
+            let t = Instant::now();
+            let info = loop { if let Some(i) = read_info(dir, id) { break i; } assert!(t.elapsed() < Duration::from_secs(10), "no host info"); std::thread::sleep(Duration::from_millis(20)); };
+            let s = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            let mut c = Client { r: BufReader::new(s.try_clone().unwrap()), w: s };
+            c.send_raw(token.unwrap_or(&info.token));
+            c
+        }
+        fn send_raw(&mut self, s: &str) { let _ = self.w.write_all(format!("{s}\n").as_bytes()); }
+        fn send(&mut self, m: &ClientMsg) { self.send_raw(&serde_json::to_string(m).unwrap()); }
+        fn next(&mut self) -> Option<HostMsg> { let mut l = String::new(); match self.r.read_line(&mut l) { Ok(0) | Err(_) => None, Ok(_) => Some(parse_host(&l).unwrap()) } }
+        /// Read until a line message containing `needle` (returns it and everything before).
+        fn until_line(&mut self, needle: &str) -> Vec<HostMsg> {
+            let mut got = vec![];
+            while let Some(m) = self.next() { let hit = matches!(&m, HostMsg::Line { line, .. } if line.contains(needle)); got.push(m); if hit { return got; } }
+            panic!("closed before {needle:?}: {got:?}");
+        }
+    }
+
+    fn temp(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("catz-host-{tag}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    fn lines(v: &[HostMsg]) -> Vec<(u64, String)> { v.iter().filter_map(|m| if let HostMsg::Line { off, line } = m { Some((*off, line.clone())) } else { None }).collect() }
+
+    /// Fake claude: prints a banner, then echoes each stdin line (powershell is on every Windows box).
+    fn echo_cmd() -> Command {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::Out.WriteLine('banner'); while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine('echo:' + $l) }"]);
+        c
+    }
+
+    #[test]
+    fn loopback_attach_replay_stdin_reattach_kill() {
+        let dir = temp("loop");
+        let d2 = dir.clone();
+        let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t1".into(), cmd: echo_cmd(), grace: Duration::from_millis(300) }));
+
+        // wrong token: dropped, nothing served
+        let mut bad = Client::connect(&dir, "t1", Some("nope"));
+        bad.send(&ClientMsg::Ping);
+        assert_eq!(bad.next(), None);
+
+        let mut a = Client::connect(&dir, "t1", None);
+        a.send(&ClientMsg::Ping);
+        assert_eq!(a.next(), Some(HostMsg::Pong)); // ping works before attach
+        a.send(&ClientMsg::Attach { from_offset: 0 });
+        assert!(matches!(a.next(), Some(HostMsg::Hello { .. })));
+        let got = a.until_line("banner");
+        assert_eq!(lines(&got)[0], (0, "banner".to_string()));
+        a.send(&ClientMsg::Stdin { line: "one".into() });
+        a.send(&ClientMsg::Stdin { line: "two".into() });
+        let got = a.until_line("echo:two");
+        assert_eq!(lines(&got), vec![(7, "echo:one".into()), (16, "echo:two".into())]); // "banner\n" = 7 bytes, "echo:one\n" = 9
+
+        // a second attach from an offset: replay of the tail, then live; the first client is dropped
+        let mut b = Client::connect(&dir, "t1", None);
+        b.send(&ClientMsg::Attach { from_offset: 7 });
+        match b.next() { Some(HostMsg::Hello { log_len, claude_pid, .. }) => { assert_eq!(log_len, 25); assert!(claude_pid > 0); } m => panic!("{m:?}") }
+        let got = b.until_line("echo:two");
+        assert_eq!(lines(&got), vec![(7, "echo:one".into()), (16, "echo:two".into())]);
+        b.send(&ClientMsg::Stdin { line: "three".into() });
+        assert_eq!(lines(&b.until_line("echo:three")).last().unwrap(), &(25, "echo:three".to_string()));
+        while a.next().is_some() {} // old client's socket was closed by the host
+        assert!(a.next().is_none());
+
+        // the host survives its client leaving
+        drop(b);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut c = Client::connect(&dir, "t1", None);
+        c.send(&ClientMsg::Attach { from_offset: 25 });
+        c.send(&ClientMsg::Stdin { line: "four".into() });
+        assert_eq!(lines(&c.until_line("echo:four")), vec![(25, "echo:three".into()), (36, "echo:four".into())]);
+
+        // kill: exit is announced, the host removes its info file and returns
+        c.send(&ClientMsg::Kill);
+        let mut exit = None;
+        while let Some(m) = c.next() { if let HostMsg::Exit { code } = m { exit = Some(code); break; } }
+        assert_eq!(exit, Some(Some(1)));
+        assert_eq!(host.join().unwrap(), 0);
+        assert!(read_info(&dir, "t1").is_none());
+        assert_eq!(std::fs::read_to_string(log_path(&dir, "t1")).unwrap(), "banner\necho:one\necho:two\necho:three\necho:four\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_that_exits_is_announced_and_host_leaves() {
+        let dir = temp("exit");
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "echo first& echo second& exit 3"]);
+        let d2 = dir.clone();
+        let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t2".into(), cmd, grace: Duration::from_millis(1500) }));
+        let mut a = Client::connect(&dir, "t2", None);
+        std::thread::sleep(Duration::from_millis(600)); // let it exit first: attach after the fact still gets log + exit
+        a.send(&ClientMsg::Attach { from_offset: 0 });
+        let mut got = vec![];
+        while let Some(m) = a.next() { let end = matches!(m, HostMsg::Exit { .. }); got.push(m); if end { break; } }
+        assert_eq!(lines(&got), vec![(0, "first".into()), (6, "second".into())]);
+        assert_eq!(got.last(), Some(&HostMsg::Exit { code: Some(3) }));
+        assert_eq!(host.join().unwrap(), 0);
+        assert!(read_info(&dir, "t2").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_reconnects_without_loss_and_kill_ends_it() {
+        let dir = temp("client");
+        let d2 = dir.clone();
+        let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t4".into(), cmd: echo_cmd(), grace: Duration::from_millis(300) }));
+        let t = Instant::now();
+        let info = loop { if let Some(i) = read_info(&dir, "t4") { break i; } assert!(t.elapsed() < Duration::from_secs(10), "no host info"); std::thread::sleep(Duration::from_millis(20)); };
+        assert_eq!(info.protocol, PROTOCOL);
+        let (tx, rx) = channel();
+        let got = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (g2, d3, pid) = (got.clone(), dir.clone(), info.pid);
+        let cl = std::thread::spawn(move || run_client(&d3, "t4", pid, &rx, &|| false, &mut |l| g2.lock().unwrap().push(l.into()), &mut |_| {}));
+        let wait_for = |needle: &str| { let t = Instant::now(); while !got.lock().unwrap().iter().any(|l| l == needle) { assert!(t.elapsed() < Duration::from_secs(15), "no {needle:?}: {:?}", got.lock().unwrap()); std::thread::sleep(Duration::from_millis(20)); } };
+        tx.send(ClientMsg::Stdin { line: "one".into() }).unwrap();
+        wait_for("echo:one");
+
+        // force a drop: another client attaches, so the host closes ours; ours reattaches (closing this one) and carries on
+        let mut other = Client::connect(&dir, "t4", None);
+        other.send(&ClientMsg::Attach { from_offset: 0 });
+        other.until_line("echo:one");
+        while other.next().is_some() {}
+        tx.send(ClientMsg::Stdin { line: "two".into() }).unwrap();
+        wait_for("echo:two");
+        assert!(!cl.is_finished(), "a dropped socket must not end the chat");
+        assert_eq!(*got.lock().unwrap(), vec!["banner", "echo:one", "echo:two"]); // nothing lost or doubled
+
+        tx.send(ClientMsg::Kill).unwrap();
+        assert_eq!(cl.join().unwrap(), ClientEnd::Exit(Some(1)));
+        assert_eq!(host.join().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_claude_is_reported_not_served() {
+        let dir = temp("nobin");
+        let code = run_host(HostOpts { dir: dir.clone(), id: "t3".into(), cmd: Command::new("definitely-not-a-program-xyz"), grace: Duration::from_millis(10) });
+        assert_eq!(code, 1);
+        assert!(read_info(&dir, "t3").is_none());
+        assert!(std::fs::read_to_string(err_path(&dir, "t3")).unwrap().contains("Couldn't start Claude"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---- no-token selftest (`--host-selftest`): real host processes with a fake `claude`, in a temp folder ----
+
+/// Fake claude: banner, a `late` line 2 s later (printed while no dashboard is attached), then echoes each stdin line.
+fn selftest_cmd() -> Command {
+    let mut c = Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::Out.WriteLine('banner'); Start-Sleep -Milliseconds 2000; [Console]::Out.WriteLine('late'); while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine('echo:' + $l) }"]);
+    c
+}
+
+/// `--host-selftest-host <dir> <id>`: the selftest's host process (this exe, hosting the fake claude). None = flag absent.
+pub fn selftest_host_from_args(args: &[String]) -> Option<i32> {
+    let i = args.iter().position(|a| a == "--host-selftest-host")?;
+    let (dir, id) = (args.get(i + 1)?, args.get(i + 2)?);
+    Some(run_host(HostOpts { dir: PathBuf::from(dir), id: id.clone(), cmd: selftest_cmd(), grace: Duration::from_millis(300) }))
+}
+
+fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) -> Result<(), String> {
+    let t = Instant::now();
+    while !f() { if t.elapsed() > Duration::from_secs(secs) { return Err(format!("timed out: {what}")); } std::thread::sleep(Duration::from_millis(20)); }
+    Ok(())
+}
+
+fn start_selftest_host(dir: &Path, id: &str) -> Result<(std::process::Child, HostInfo), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let child = Command::new(exe).arg("--host-selftest-host").arg(dir).arg(id).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags_no_window().spawn().map_err(|e| format!("can't start host: {e}"))?;
+    let info = wait_ready(dir, id, child.id(), Duration::from_secs(15))?;
+    Ok((child, info))
+}
+
+/// Attach on a plain socket, read until the hello and the `banner` line, return the hello's claude pid. The socket is dropped on return.
+fn first_attach(info: &HostInfo) -> Result<u32, String> {
+    let s = connect(info, Duration::from_secs(2)).ok_or("can't connect")?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    if !send_msg(&s, &ClientMsg::Attach { from_offset: 0 }) { return Err("attach not sent".into()); }
+    let mut r = BufReader::new(&s);
+    let (mut pid, mut banner) = (0, false);
+    while pid == 0 || !banner {
+        let mut l = String::new();
+        if r.read_line(&mut l).map_err(|e| e.to_string())? == 0 { return Err("host closed before banner".into()); }
+        match parse_host(&l) { Ok(HostMsg::Hello { claude_pid, .. }) => pid = claude_pid, Ok(HostMsg::Line { line, .. }) if line == "banner" => banner = true, _ => {} }
+    }
+    Ok(pid)
+}
+
+pub fn selftest() -> bool {
+    let dir = std::env::temp_dir().join(format!("catz-host-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let r = selftest_run(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    match r { Ok(()) => { println!("host selftest: PASS"); true } Err(e) => { println!("host selftest: FAIL: {e}"); false } }
+}
+
+fn selftest_run(dir: &Path) -> Result<(), String> {
+    // 1. dashboard exits mid-chat, claude keeps printing, a new dashboard attaches: nothing lost, nothing doubled
+    let (mut host, info) = start_selftest_host(dir, "s1")?;
+    let claude = first_attach(&info)?; // attach, see `banner`, then the socket is dropped = the dashboard went away
+    println!("  host {} up, claude {claude}; client dropped, waiting for output while detached", host.id());
+    std::thread::sleep(Duration::from_millis(3000)); // `late` is printed with nobody attached
+    if !crate::util::pid_alive(host.id()) || !crate::util::pid_alive(claude) { return Err("host or claude died when the client left".into()); }
+    let (tx, rx) = channel();
+    let got = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (g2, d2, hp) = (got.clone(), dir.to_path_buf(), host.id());
+    let cl = std::thread::spawn(move || run_client(&d2, "s1", hp, &rx, &|| false, &mut |l| g2.lock().unwrap().push(l.into()), &mut |_| {}));
+    let has = |n: &str| got.lock().unwrap().iter().any(|l| l == n);
+    wait_until("replay of banner+late", 15, || has("late"))?;
+    tx.send(ClientMsg::Stdin { line: "x".into() }).map_err(|e| e.to_string())?;
+    wait_until("echo:x", 15, || has("echo:x"))?;
+    if *got.lock().unwrap() != ["banner", "late", "echo:x"] { return Err(format!("lines lost or doubled: {:?}", got.lock().unwrap())); }
+    println!("  reattached: banner, late, echo:x once each, in order");
+    tx.send(ClientMsg::Kill).map_err(|e| e.to_string())?;
+    let end = cl.join().map_err(|_| "client thread panicked")?;
+    if !matches!(end, ClientEnd::Exit(_)) { return Err(format!("client ended with {end:?}, not exit")); }
+    wait_until("host and claude gone after kill", 10, || !crate::util::pid_alive(host.id()) && !crate::util::pid_alive(claude))?;
+    let _ = host.wait();
+    if read_info(dir, "s1").is_some() { return Err("info file left behind after kill".into()); }
+    println!("  {{kill}}: host, claude and info file gone");
+
+    // 2. the host itself is killed (crash / end task): its job takes claude down with it
+    let (mut host, info) = start_selftest_host(dir, "s2")?;
+    let claude = first_attach(&info)?;
+    host.kill().map_err(|e| e.to_string())?;
+    let _ = host.wait();
+    wait_until("claude to die with its host", 10, || !crate::util::pid_alive(claude))?;
+    println!("  host killed: claude {claude} died with it");
+    Ok(())
+}

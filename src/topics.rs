@@ -24,6 +24,51 @@ pub struct Topics {
     pub projects: BTreeMap<String, Vec<Node>>,
 }
 
+/// The area seed file (`D:\Projects\Manager\areas-seed.json`): `projects` maps a project path to its area names. Other keys are ignored.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seed {
+    #[serde(default)]
+    pub projects: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportReport { pub added: usize, pub skipped: usize, pub unknown: Vec<String>, pub bad: Vec<String> }
+
+impl ImportReport {
+    pub fn text(&self) -> String {
+        let mut s = format!("Areas import: {} added, {} already there", self.added, self.skipped);
+        if !self.unknown.is_empty() { s.push_str(&format!("; unknown projects (not created): {}", self.unknown.join(", "))); }
+        if !self.bad.is_empty() { s.push_str(&format!("; refused: {}", self.bad.join(" | "))); }
+        s
+    }
+}
+
+/// Parse a seed file's text (BOM tolerated).
+pub fn parse_seed(text: &str) -> Result<Seed, String> {
+    serde_json::from_str::<Seed>(text.trim_start_matches('\u{feff}')).map_err(|e| format!("Not an areas seed file: {e}"))
+}
+
+// ---- `--areas-import <file>`: the file's text is dropped into `areas-inbox/`; the running dashboard applies it (never a direct topics.json write) ----
+pub fn inbox_dir(data: &Path) -> std::path::PathBuf { data.join("areas-inbox") }
+
+/// Called by `catz-code.exe --areas-import`: tmp + rename so the poller never sees half a file.
+pub fn write_inbox(dir: &Path, text: &str, now_ms: f64) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let name = format!("{:015}-{}", now_ms as u64, std::process::id());
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, text)?;
+    let f = dir.join(format!("{name}.json"));
+    std::fs::rename(&tmp, &f)?;
+    Ok(f)
+}
+
+/// Text of every `.json` file in the inbox, oldest first; each file is deleted whether it was readable or not.
+pub fn drain_inbox(dir: &Path) -> Vec<String> {
+    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json")).collect();
+    files.sort();
+    files.into_iter().filter_map(|f| { let t = std::fs::read_to_string(&f).ok(); let _ = std::fs::remove_file(&f); t }).collect()
+}
+
 /// "Rewrite every chat path under `from` to be under `to`" (to == "" = project root).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Remap { pub from: String, pub to: String }
@@ -223,6 +268,37 @@ impl Topics {
         best.map(|b| b.2)
     }
 
+    /// Area for a chat started for a board step: the step's `Area:` line (true = it had one), else the best `suggest()` match
+    /// for the stage title, else "General". Not created here: the caller `add`s it.
+    pub fn step_area(&self, project: &str, step_area: Option<&str>, stage_title: &str) -> (String, bool) {
+        if let Some(a) = step_area.map(normalize).filter(|a| !a.is_empty()) { return (self.canonical(project, &a).unwrap_or(a), true); }
+        (self.suggest(project, stage_title, &[]).unwrap_or_else(|| "General".into()), false)
+    }
+
+    /// `path` spelled the way the tree already has it (case-insensitive match), None if it isn't in the tree.
+    pub fn canonical(&self, project: &str, path: &str) -> Option<String> {
+        let p = segs(path);
+        let mut cur = self.roots(project);
+        let mut out = vec![];
+        for s in &p { let n = &cur[find(cur, s)?]; out.push(n.name.clone()); cur = &n.children; }
+        (!out.is_empty()).then(|| out.join("/"))
+    }
+
+    /// Add the areas of a seed to the projects it names. Adds only: nothing is renamed, moved or removed.
+    /// `known` = the dashboard's project paths; a seed path that matches none is reported, not created.
+    pub fn import(&mut self, seed: &Seed, known: &[String]) -> ImportReport {
+        let norm = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
+        let mut r = ImportReport::default();
+        for (path, areas) in &seed.projects {
+            let Some(key) = known.iter().find(|k| norm(k) == norm(path)) else { r.unknown.push(path.clone()); continue };
+            for a in areas {
+                if self.canonical(key, a).is_some() { r.skipped += 1; continue; }
+                match self.add(key, a) { Ok(_) => r.added += 1, Err(e) => r.bad.push(format!("{path}: {a}: {e}")) }
+            }
+        }
+        r
+    }
+
     /// Read `topics.json`. A file that exists but doesn't parse is moved aside (never overwritten) and an empty tree returned.
     pub fn load(file: &Path) -> Topics {
         let Ok(s) = std::fs::read_to_string(file) else { return Topics::default() };
@@ -358,6 +434,31 @@ mod tests {
         assert_eq!(t.suggest(P, "Pairing flow rework", &chats).as_deref(), Some("Phone"));
         assert_eq!(t.suggest(P, "Pairing flow rework", &[]), None);
         assert_eq!(t.suggest("other", "Empire", &[]), None);
+    }
+
+    #[test]
+    fn import_adds_missing_areas_only() {
+        let seed = parse_seed("\u{feff}{\"_note\":\"x\",\"projects\":{\"D:\\\\Proj\\\\A\":[\"Phone\",\"phone\",\"Board\"],\"D:\\\\Nowhere\":[\"X\"],\"D:/Proj/B\":[\"Bad/Name/Ok\"]}}").unwrap();
+        let known = vec!["D:\\Proj\\A".to_string(), "d:\\proj\\b\\".to_string()];
+        let mut t = Topics::default();
+        t.add(&known[0], "PHONE").unwrap();
+        let r = t.import(&seed, &known);
+        assert_eq!((r.added, r.skipped), (2, 2), "{r:?}");   // Board + Bad/Name/Ok added; PHONE and phone already there
+        assert_eq!(r.unknown, vec!["D:\\Nowhere".to_string()]);
+        assert!(!t.projects.contains_key("D:\\Nowhere"), "unknown projects are not created");
+        assert_eq!(t.paths(&known[0]), vec!["Board", "PHONE"], "existing names are never renamed");
+        let r2 = t.import(&seed, &known);
+        assert_eq!((r2.added, r2.skipped), (0, 4), "second run changes nothing");
+        assert!(parse_seed("[1]").is_err());
+    }
+
+    #[test]
+    fn step_area_line_then_stage_title_then_general() {
+        let t = tree();
+        assert_eq!(t.step_area(P, Some("phone"), "Anything"), ("Phone".into(), true));
+        assert_eq!(t.step_area(P, Some("Brand new"), ""), ("Brand new".into(), true));
+        assert_eq!(t.step_area(P, None, "Phone page layout"), ("Phone".into(), false));
+        assert_eq!(t.step_area(P, None, "Rewrite the updater"), ("General".into(), false));
     }
 
     #[test]

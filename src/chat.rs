@@ -1,12 +1,18 @@
 // Dashboard chats: `claude -p --input-format stream-json` processes we keep stdin open to.
+// Each runs inside a detached chat host (chathost.rs); we are its client, so a chat outlives a dropped connection
+// and a dashboard restart: on start the dashboard finds its hosts again (`scan_hosts`) and reattaches (`Chats::reattach`).
 // Permission prompts arrive as `control_request` lines and are answered from the UI.
+use crate::chathost::{self, ClientMsg, HostInfo, HostMsg};
 use crate::usage::save_stream_limits;
 use crate::util::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Pending {
@@ -35,10 +41,17 @@ pub struct Chat {
     pub error: Option<String>,
     /// Request ids of our `set_model` calls still waiting for an answer.
     model_reqs: Vec<String>,
+    /// Permission request id -> its tool_use id (when Claude sends one), so a later tool result clears the prompt.
+    tool_ids: HashMap<String, String>,
+    /// Requests answered before a dashboard restart (`<host_id>.answered`): a replayed prompt with one of these ids is not shown again.
+    answered: HashSet<String>,
     stderr: String,
     stopping: bool,
-    stdin: Option<ChildStdin>,
-    child: Option<Child>,
+    /// To the connection thread (stdin lines, kill). Sending never does IO, so it is fine under the chat lock. None = ended.
+    out: Option<Sender<ClientMsg>>,
+    /// The host's own id (`hosts/<host_id>.json`), fixed for its life; not the session id, which can be remapped.
+    host_id: String,
+    host_pid: u32,
 }
 
 pub type ChatRef = Arc<Mutex<Chat>>;
@@ -51,16 +64,120 @@ pub type OnRemap = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct StartOpts {
     pub session_id: String, pub resume: bool, pub cwd: String, pub name: Option<String>, pub permission_mode: String, pub model: Option<String>,
+    /// `--effort` level (low|medium|high|xhigh|max); None = Claude Code's default.
+    pub effort: Option<String>,
     pub add_dirs: Vec<String>,
+    /// Claude Code agent the chat runs as (`--agent`), passed again on every resume.
+    pub agent: Option<String>,
     pub on_remap: Option<OnRemap>,
 }
 
+/// What the dashboard saves next to a host's files (`hosts/<host_id>.chat.json`), so a restarted dashboard knows
+/// which chat a host runs. Name, mode, model and folders come from chat-meta; these are only the fallback.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostChat {
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default)] pub started_at: f64,
+    #[serde(default)] pub permission_mode: Option<String>,
+    #[serde(default)] pub model: Option<String>,
+}
+
+pub fn chat_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.chat.json")) }
+pub fn answered_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.answered")) }
+fn write_host_chat(dir: &Path, id: &str, hc: &HostChat) {
+    let tmp = dir.join(format!("{id}.chat.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, serde_json::to_vec(hc).unwrap_or_default()).is_ok() { let _ = std::fs::rename(&tmp, chat_path(dir, id)); }
+}
+/// Every file the dashboard or the host keeps for host `id` (the host removes `<id>.json` itself when it ends).
+fn remove_host_files(dir: &Path, id: &str) {
+    for p in [chathost::info_path(dir, id), chathost::log_path(dir, id), chathost::err_path(dir, id), chat_path(dir, id), answered_path(dir, id)] { let _ = std::fs::remove_file(p); }
+}
+
+/// Which chat a host runs: the saved `<id>.chat.json`, else the session id and folder from the init line in its log.
+pub fn host_chat(dir: &Path, id: &str) -> Option<HostChat> {
+    if let Some(hc) = std::fs::read(chat_path(dir, id)).ok().and_then(|b| serde_json::from_slice::<HostChat>(&b).ok()).filter(|h| !h.session_id.is_empty()) { return Some(hc); }
+    let log = std::fs::read(chathost::log_path(dir, id)).ok()?;
+    String::from_utf8_lossy(&log).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|m| vstr(m, "type") == Some("system") && vstr(m, "subtype") == Some("init"))
+        .and_then(|m| Some(HostChat { session_id: vstr(&m, "session_id")?.into(), cwd: vstr(&m, "cwd").unwrap_or("").into(), started_at: 0.0,
+            permission_mode: vstr(&m, "permissionMode").map(Into::into), model: vstr(&m, "model").map(Into::into) }))
+}
+
+/// What a dashboard start does with a host it finds.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum HostFate {
+    /// Alive, answers, same wire protocol: reattach.
+    Attach,
+    /// Its process is gone: its files are stale.
+    Drop,
+    /// Alive but silent, or an older protocol: leave it running and its files alone (never kill a host we can't talk to).
+    Leave,
+}
+pub fn host_fate(alive: bool, pong: bool, compatible: bool) -> HostFate {
+    if !alive { HostFate::Drop } else if pong && compatible { HostFate::Attach } else { HostFate::Leave }
+}
+
+/// Files of a host that ended while no dashboard was attached (no `<id>.json` left) are removed once this old.
+const ORPHAN_AGE: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone)]
+pub struct FoundHost { pub host_id: String, pub info: HostInfo, pub chat: Option<HostChat> }
+
+/// Look at every `hosts/<id>.json`: drop the files of hosts whose process is dead, return the ones to reattach.
+/// `alive(pid)` / `ping(info)` are passed in so the tests can fake them (live: `pid_alive`, `ping_host`).
+/// Also removes leftover log/err/chat files of hosts that ended long ago. Never kills anything.
+pub fn scan_hosts(dir: &Path, alive: &dyn Fn(u32) -> bool, ping: &dyn Fn(&HostInfo) -> bool) -> Vec<FoundHost> {
+    let names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut found = vec![];
+    for n in &names {
+        // `<id>.json` only: not `<id>.chat.json`, nor a temp file.
+        let Some(id) = n.strip_suffix(".json").filter(|id| !id.is_empty() && !id.contains('.')) else { continue };
+        let Some(info) = chathost::read_info(dir, id) else { continue }; // unreadable: leave it
+        let live = alive(info.pid);
+        match host_fate(live, live && ping(&info), chathost::protocol_compatible(&info)) {
+            HostFate::Drop => remove_host_files(dir, id),
+            HostFate::Attach => found.push(FoundHost { host_id: id.to_string(), chat: host_chat(dir, id), info }),
+            HostFate::Leave => eprintln!("chat host {id} (pid {}) is running but can't be reattached; left alone", info.pid),
+        }
+    }
+    let now = std::time::SystemTime::now();
+    for n in &names {
+        let Some((id, ext)) = n.split_once('.') else { continue };
+        if !matches!(ext, "out" | "err" | "chat.json" | "answered") || chathost::info_path(dir, id).exists() { continue; }
+        let old = std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > ORPHAN_AGE);
+        if old { let _ = std::fs::remove_file(dir.join(n)); }
+    }
+    found
+}
+
+/// Is a host alive and talking? Token + `{ping}` on a short connection of its own (no attach, so it takes no client's place).
+pub fn ping_host(info: &HostInfo) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    (0..3).any(|i| {
+        if i > 0 { std::thread::sleep(Duration::from_millis(300)); }
+        let Ok(s) = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], info.port)), Duration::from_millis(500)) else { return false };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let msg = format!("{}\n{}\n", info.token, serde_json::to_string(&ClientMsg::Ping).unwrap_or_default());
+        if (&s).write_all(msg.as_bytes()).is_err() { return false; }
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).is_ok() && chathost::parse_host(&line) == Ok(HostMsg::Pong)
+    })
+}
+
 impl Chat {
+    #[allow(clippy::too_many_arguments)]
+    fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
+        out: Option<Sender<ClientMsg>>, host_id: String, host_pid: u32) -> Chat {
+        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
+            error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid }
+    }
+
+    /// Queue one stdin line for the host. false = this chat has ended.
     fn write(&mut self, v: &Value) -> bool {
-        let Some(si) = self.stdin.as_mut() else { return false };
-        let mut line = v.to_string();
-        line.push('\n');
-        si.write_all(line.as_bytes()).and_then(|_| si.flush()).is_ok()
+        self.out.as_ref().is_some_and(|t| t.send(ClientMsg::Stdin { line: v.to_string() }).is_ok())
     }
 
     /// Send (or queue, if Claude is mid-turn) a user message.
@@ -94,6 +211,10 @@ impl Chat {
             return Err("Claude for this chat has stopped".into());
         }
         self.pending.remove(idx);
+        self.tool_ids.remove(request_id);
+        // Remembered next to the host's log (off this lock, on a thread of its own), so a dashboard restart doesn't ask again.
+        let (hid, rid) = (self.host_id.clone(), request_id.to_string());
+        std::thread::spawn(move || { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(answered_path(&chathost::hosts_dir(), &hid)) { let _ = writeln!(f, "{rid}"); } });
         Ok(())
     }
 
@@ -109,15 +230,19 @@ impl Chat {
         if let Some(m) = model { req["model"] = json!(m); }
         if !self.write(&json!({ "type": "control_request", "request_id": rid, "request": req })) { return Err("Claude for this chat has stopped".into()); }
         self.model_reqs.push(rid);
+        if let Some(m) = model { self.model = Some(m.into()); } // shown right away; the answer (or the next turn) corrects it
         Ok(())
     }
 
+    /// Ask the host to end `claude` (queued; the connection thread sends it, reconnecting if needed).
     pub fn kill(&mut self) {
         self.stopping = true;
-        if let Some(c) = self.child.as_mut() { let _ = c.kill(); }
+        if let Some(t) = &self.out { let _ = t.send(ClientMsg::Kill); }
     }
 
-    fn on_message(&mut self, m: &Value) -> Option<String> {
+    /// One stdout line from Claude. `replay` = an old line from the host's log, read again after a dashboard restart:
+    /// it rebuilds the state (busy, pending prompts, model) but has no side effects (no limit readings, no queued sends).
+    fn on_message(&mut self, m: &Value, replay: bool) -> Option<String> {
         let mut new_id = None;
         match vstr(m, "type").unwrap_or("") {
             "system" => {
@@ -137,12 +262,24 @@ impl Chat {
                 }
             }
             "assistant" => { self.busy = true; self.draft.clear(); }
+            // A tool result: the prompt for that tool was answered. Our answers aren't in the log, so in a replay a result also
+            // clears the prompts Claude sent without a tool id.
+            "user" if m["parent_tool_use_id"].is_null() => {
+                let done: Vec<&str> = m["message"]["content"].as_array().into_iter().flatten().filter(|b| vstr(b, "type") == Some("tool_result")).filter_map(|b| vstr(b, "tool_use_id")).collect();
+                if !done.is_empty() {
+                    let ids = &self.tool_ids;
+                    self.pending.retain(|p| match ids.get(&p.request_id) { Some(t) => !done.contains(&t.as_str()), None => !replay });
+                    self.tool_ids.retain(|_, t| !done.contains(&t.as_str()));
+                }
+            }
             "control_request" => {
                 let r = &m["request"];
-                if vstr(r, "subtype") == Some("can_use_tool") {
+                let rid = vstr(m, "request_id").unwrap_or("");
+                if vstr(r, "subtype") == Some("can_use_tool") && !self.answered.contains(rid) {
                     let tool = vstr(r, "tool_name").unwrap_or("?").to_string();
+                    if let Some(t) = vstr(r, "tool_use_id") { self.tool_ids.insert(rid.into(), t.into()); }
                     self.pending.push(Pending {
-                        request_id: vstr(m, "request_id").unwrap_or("").into(),
+                        request_id: rid.into(),
                         summary: describe_tool(&tool, &r["input"]),
                         tool, input: r["input"].clone(),
                         description: vstr(r, "description").map(Into::into),
@@ -159,13 +296,16 @@ impl Chat {
                     else { self.error = Some(format!("Couldn't switch model: {}", vstr(r, "error").unwrap_or("unknown error"))); }
                 }
             }
-            "control_cancel_request" => { let id = vstr(m, "request_id").unwrap_or(""); self.pending.retain(|p| p.request_id != id); }
-            "rate_limit_event" => { let w = &m["rate_limit_info"]["unifiedWindows"]; if !w.is_null() { save_stream_limits(w); } }
+            "control_cancel_request" => { let id = vstr(m, "request_id").unwrap_or(""); self.pending.retain(|p| p.request_id != id); self.tool_ids.remove(id); }
+            "rate_limit_event" if !replay => { let w = &m["rate_limit_info"]["unifiedWindows"]; if !w.is_null() { save_stream_limits(w); } }
             "result" => {
                 self.busy = false;
                 self.draft.clear();
+                // The turn is over, so nothing it asked can still be waiting.
+                self.pending.clear();
+                self.tool_ids.clear();
                 if m["is_error"].as_bool() == Some(true) { if let Some(r) = vstr(m, "result") { self.error = Some(clip(r, 400)); } }
-                if let Some(next) = self.queue.pop_front() { if let Err(e) = self.send(next) { self.error = Some(e); } }
+                if !replay { if let Some(next) = self.queue.pop_front() { if let Err(e) = self.send(next) { self.error = Some(e); } } }
             }
             _ => {}
         }
@@ -177,78 +317,270 @@ impl Chats {
     pub fn get(&self, id: &str) -> Option<ChatRef> { self.map.lock().unwrap().get(id).cloned() }
 
     pub fn start(&self, o: StartOpts, on_change: Arc<dyn Fn() + Send + Sync>) -> Result<ChatRef, String> {
-        let mut cmd = claude_cmd();
-        cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", &o.permission_mode]);
-        if o.resume { cmd.args(["--resume", &o.session_id]); } else { cmd.args(["--session-id", &o.session_id]); }
-        if let Some(n) = &o.name { cmd.args(["-n", n]); }
-        if let Some(m) = &o.model { cmd.args(["--model", m]); }
-        for d in &o.add_dirs { cmd.arg(format!("--add-dir={d}")); }
+        let mut args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", o.permission_mode.as_str()].map(String::from).into();
+        if o.resume { args.extend(["--resume".into(), o.session_id.clone()]); } else { args.extend(["--session-id".into(), o.session_id.clone()]); }
+        if let Some(n) = &o.name { args.extend(["-n".into(), n.clone()]); }
+        if let Some(m) = &o.model { args.extend(["--model".into(), m.clone()]); }
+        if let Some(e) = &o.effort { args.extend(["--effort".into(), e.clone()]); }
+        for d in &o.add_dirs { args.push(format!("--add-dir={d}")); }
+        if let Some(a) = &o.agent { args.extend(["--agent".into(), a.clone()]); }
         // How the project task board works, so "do step 3" means something in any chat (a file: claude.cmd would mangle newlines).
-        if let Some(f) = crate::board::note_file() { cmd.arg("--append-system-prompt-file").arg(f); }
-        cmd.current_dir(&o.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("Couldn't start Claude: {e}"))?;
-        #[cfg(windows)]
-        adopt_child(&child);
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let stdin = child.stdin.take();
-        let chat = Arc::new(Mutex::new(Chat {
-            session_id: o.session_id.clone(), cwd: o.cwd, name: o.name, alive: true, busy: false, draft: String::new(),
-            pending: vec![], queue: VecDeque::new(), started_at: now_ms(), permission_mode: o.permission_mode, model: o.model, add_dirs: o.add_dirs,
-            error: None, model_reqs: vec![], stderr: String::new(), stopping: false, stdin, child: Some(child),
-        }));
-        self.map.lock().unwrap().insert(o.session_id, chat.clone());
+        // Only when the project folder has a BOARD.md.
+        if std::path::Path::new(&o.cwd).join("BOARD.md").is_file() { if let Some(f) = crate::board::note_file() { args.extend(["--append-system-prompt-file".into(), f.to_string_lossy().into_owned()]); } }
+        // The host runs `claude` (this exe with `--chat-host`); a fresh host id per start, so a restart never meets the old host's files.
+        let dir = chathost::hosts_dir();
+        let host_id = new_uuid();
+        let exe = std::env::current_exe().map_err(|e| format!("Couldn't start Claude: {e}"))?;
+        let host_pid = chathost::spawn_detached(&exe, &host_id, &o.cwd, &args).map_err(|e| format!("Couldn't start Claude: {e}"))?;
+        chathost::wait_ready(&dir, &host_id, host_pid, Duration::from_secs(20))?;
+        // Which chat this host runs, for a dashboard that restarts while it lives.
+        let hc = HostChat { session_id: o.session_id.clone(), cwd: o.cwd.clone(), started_at: now_ms(), permission_mode: Some(o.permission_mode.clone()), model: o.model.clone() };
+        write_host_chat(&dir, &host_id, &hc);
+        let (tx, rx) = channel::<ClientMsg>();
+        let chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, hc.started_at, Some(tx), host_id, host_pid);
+        Ok(self.attach(chat, rx, dir, hc, 0, o.on_remap, on_change).0)
+    }
 
-        // stderr: keep the last few KB for error messages.
-        { let chat = chat.clone();
-          std::thread::spawn(move || {
-            let mut r = BufReader::new(stderr);
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 { break; }
-                let mut c = chat.lock().unwrap();
-                c.stderr.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if c.stderr.len() > 4000 { let cut = c.stderr.len() - 4000; let cut = (cut..c.stderr.len()).find(|i| c.stderr.is_char_boundary(*i)).unwrap_or(0); c.stderr.drain(..cut); }
-            }
-          }); }
+    /// A host found by `scan_hosts` after a dashboard restart: rebuild its chat (name, mode, model and folders from `o`,
+    /// i.e. chat-meta) and attach from offset 0. The log is replayed to rebuild busy / pending prompts / model; this waits
+    /// (up to 5 s) until the replay is through, so the first snapshot already shows the chat as it is.
+    pub fn reattach(&self, dir: &Path, h: &FoundHost, hc: HostChat, o: StartOpts, on_change: Arc<dyn Fn() + Send + Sync>) -> ChatRef {
+        let replay_to = std::fs::metadata(chathost::log_path(dir, &h.host_id)).map(|m| m.len()).unwrap_or(0);
+        let answered: HashSet<String> = std::fs::read_to_string(answered_path(dir, &h.host_id)).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let (tx, rx) = channel::<ClientMsg>();
+        let started = if hc.started_at > 0.0 { hc.started_at } else { now_ms() };
+        let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, started, Some(tx), h.host_id.clone(), h.info.pid);
+        chat.answered = answered;
+        let (c, caught_up) = self.attach(chat, rx, dir.to_path_buf(), hc, replay_to, o.on_remap, on_change);
+        let t = Instant::now();
+        while !caught_up.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(20)); }
+        c
+    }
 
-        // stdout: one JSON message per line.
-        { let chat = chat.clone(); let map = self.map.clone(); let on_remap = o.on_remap;
+    /// Put `chat` in the map and run its connection thread. Lines before byte `replay_to` of the log are a replay.
+    /// Returns the chat and a flag set once the replay is through (or the chat ended).
+    #[allow(clippy::too_many_arguments)]
+    fn attach(&self, chat: Chat, rx: std::sync::mpsc::Receiver<ClientMsg>, dir: PathBuf, mut hc: HostChat, replay_to: u64, on_remap: Option<OnRemap>,
+        on_change: Arc<dyn Fn() + Send + Sync>) -> (ChatRef, Arc<AtomicBool>) {
+        let (sid, host_id, host_pid) = (chat.session_id.clone(), chat.host_id.clone(), chat.host_pid);
+        let chat = Arc::new(Mutex::new(chat));
+        self.map.lock().unwrap().insert(sid, chat.clone());
+        let caught_up = Arc::new(AtomicBool::new(replay_to == 0));
+
+        // The connection: attach from offset 0, one JSON message per stdout line, reattach on a drop while the host lives.
+        { let chat = chat.clone(); let map = self.map.clone(); let caught = caught_up.clone();
           std::thread::spawn(move || {
-            let r = BufReader::new(stdout);
-            for line in r.lines() {
-                let Ok(line) = line else { break };
-                let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
-                let new_id = chat.lock().unwrap().on_message(&m);
-                if let Some(nid) = new_id {
-                    // Never hold a chat lock while taking the map lock (stop_all locks map -> chat).
-                    let old = { let mut c = chat.lock().unwrap(); std::mem::replace(&mut c.session_id, nid.clone()) };
-                    { let mut mp = map.lock().unwrap(); mp.remove(&old); mp.insert(nid.clone(), chat.clone()); }
-                    if let Some(f) = &on_remap { f(&old, &nid); }
+            let stopping = || chat.lock().unwrap().stopping;
+            let mut seen: u64 = 0; // bytes of the log delivered so far (each line + its '\n'), to tell the replay from live lines
+            let mut on_line = |line: &str| {
+                let replay = seen < replay_to;
+                seen += line.len() as u64 + 1;
+                if let Ok(m) = serde_json::from_str::<Value>(line) {
+                    let new_id = chat.lock().unwrap().on_message(&m, replay);
+                    if let Some(nid) = new_id {
+                        // Never hold a chat lock while taking the map lock (stop_all locks map -> chat).
+                        let old = { let mut c = chat.lock().unwrap(); std::mem::replace(&mut c.session_id, nid.clone()) };
+                        { let mut mp = map.lock().unwrap(); mp.remove(&old); mp.insert(nid.clone(), chat.clone()); }
+                        hc.session_id = nid.clone();
+                        write_host_chat(&dir, &host_id, &hc);
+                        if let Some(f) = &on_remap { f(&old, &nid); }
+                    }
                 }
-                on_change();
-            }
-            // Process ended. Take the child (and close stdin) under the lock, but wait without holding it.
-            let (child, stdin) = { let mut c = chat.lock().unwrap(); (c.child.take(), c.stdin.take()) };
-            drop(stdin);
-            let code = child.and_then(|mut ch| ch.wait().ok()).and_then(|s| s.code());
+                // Replayed lines are shown once, when the replay is through; live lines right away.
+                if replay { if seen >= replay_to && !caught.swap(true, Ordering::SeqCst) { on_change(); } } else { caught.store(true, Ordering::SeqCst); on_change(); }
+            };
+            // stderr: keep the last few KB for error messages.
+            let mut on_err = |text: &str| {
+                let mut c = chat.lock().unwrap();
+                c.stderr.push_str(text);
+                if c.stderr.len() > 4000 { let cut = c.stderr.len() - 4000; let cut = (cut..c.stderr.len()).find(|i| c.stderr.is_char_boundary(*i)).unwrap_or(0); c.stderr.drain(..cut); }
+            };
+            let end = chathost::run_client(&dir, &host_id, host_pid, &rx, &stopping, &mut on_line, &mut on_err);
+            // Ended. Read the host's stderr file (it has what came before we attached) before taking the lock.
+            let err_file = std::fs::read_to_string(chathost::err_path(&dir, &host_id)).unwrap_or_default();
+            let failed = match end { chathost::ClientEnd::Exit(code) => code.is_some_and(|x| x != 0), chathost::ClientEnd::HostGone => true };
             let mut c = chat.lock().unwrap();
             let unsent = c.queue.len();
-            c.alive = false; c.busy = false; c.pending.clear(); c.draft.clear(); c.queue.clear();
+            c.alive = false; c.busy = false; c.pending.clear(); c.draft.clear(); c.queue.clear(); c.out = None;
             if !c.stopping {
-                if code.is_some_and(|x| x != 0) { c.error = Some(clip(if c.stderr.trim().is_empty() { "Claude exited unexpectedly" } else { &c.stderr }, 400)); }
+                let stderr = if err_file.trim().is_empty() { c.stderr.clone() } else { err_file };
+                if failed { c.error = Some(clip(if stderr.trim().is_empty() { "Claude exited unexpectedly" } else { stderr.trim() }, 400)); }
                 if unsent > 0 { let e = format!("{unsent} queued message{} not sent.", if unsent > 1 { "s were" } else { " was" }); c.error = Some(match &c.error { Some(x) => format!("{x}\n{e}"), None => e }); }
             }
             drop(c);
+            caught.store(true, Ordering::SeqCst);
             on_change();
+            // The chat is over: its host files are no longer needed (best effort; the host removes `<id>.json` itself).
+            for p in [chathost::log_path(&dir, &host_id), chathost::err_path(&dir, &host_id), chat_path(&dir, &host_id), answered_path(&dir, &host_id)] { let _ = std::fs::remove_file(p); }
           }); }
-        Ok(chat)
+        (chat, caught_up)
     }
 
     pub fn all(&self) -> Vec<ChatRef> { self.map.lock().unwrap().values().cloned().collect() }
 
+    /// Stop every chat now (quitting). Besides the queued kill, each live host gets `{kill}` on a direct connection,
+    /// because the process may exit before a connection thread sends it; a host that can't be reached is ended by pid.
     pub fn stop_all(&self) {
-        for c in self.all() { c.lock().unwrap().kill(); }
+        let mut hosts = vec![];
+        for c in self.all() { let mut g = c.lock().unwrap(); g.kill(); if g.alive { hosts.push((g.host_id.clone(), g.host_pid)); } }
+        let dir = chathost::hosts_dir();
+        // Hosts of no chat we know (left by an earlier run): same treatment, `{kill}` only on a pong.
+        for f in scan_hosts(&dir, &pid_alive, &ping_host) { if !hosts.iter().any(|(id, _)| *id == f.host_id) { hosts.push((f.host_id, f.info.pid)); } }
+        let ts: Vec<_> = hosts.into_iter().map(|(id, pid)| { let dir = dir.clone(); std::thread::spawn(move || { if !chathost::kill_direct(&dir, &id, pid) && pid_alive(pid) { chathost::kill_pid(pid); } }) }).collect();
+        for t in ts { let _ = t.join(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("catz-chat-test-{tag}-{}", new_uuid())); std::fs::create_dir_all(&d).unwrap(); d }
+    fn info(pid: u32, protocol: u32) -> HostInfo { HostInfo { port: 1, token: "t".into(), pid, version: "0".into(), protocol } }
+    fn put(dir: &Path, name: &str, body: &str) { std::fs::write(dir.join(name), body).unwrap(); }
+    fn age(dir: &Path, name: &str, secs: u64) {
+        let f = std::fs::OpenOptions::new().write(true).open(dir.join(name)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn fates() {
+        assert_eq!(host_fate(false, false, true), HostFate::Drop);
+        assert_eq!(host_fate(false, true, true), HostFate::Drop);
+        assert_eq!(host_fate(true, true, true), HostFate::Attach);
+        assert_eq!(host_fate(true, false, true), HostFate::Leave); // alive but silent: never deleted or killed
+        assert_eq!(host_fate(true, true, false), HostFate::Leave); // older protocol: let it finish
+    }
+
+    #[test]
+    fn scan_drops_dead_hosts_and_finds_live_ones() {
+        let dir = temp_dir("scan");
+        let p = chathost::PROTOCOL;
+        // live: pid 100, answers. Its chat file says which session it runs.
+        put(&dir, "live.json", &serde_json::to_string(&info(100, p)).unwrap());
+        write_host_chat(&dir, "live", &HostChat { session_id: "s-live".into(), cwd: "C:\\p".into(), started_at: 5.0, permission_mode: Some("auto".into()), model: None });
+        put(&dir, "live.out", "");
+        // dead: pid 200 is gone -> every file of it goes.
+        put(&dir, "dead.json", &serde_json::to_string(&info(200, p)).unwrap());
+        for ext in ["out", "err", "chat.json", "answered"] { put(&dir, &format!("dead.{ext}"), "x"); }
+        // silent: pid 300 alive but no pong -> left alone.
+        put(&dir, "silent.json", &serde_json::to_string(&info(300, p)).unwrap());
+        put(&dir, "silent.out", "x");
+        // old protocol: alive, answers, left alone.
+        put(&dir, "old.json", &serde_json::to_string(&info(400, p + 1)).unwrap());
+        // no chat file: the session comes from the init line of its log.
+        put(&dir, "noside.json", &serde_json::to_string(&info(500, p)).unwrap());
+        put(&dir, "noside.out", "{\"type\":\"stream_event\"}\n{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-init\",\"cwd\":\"C:\\\\q\",\"model\":\"claude-x\"}\n");
+        // garbage json: left alone.
+        put(&dir, "junk.json", "not json");
+        // orphans (no <id>.json): old ones go, fresh ones stay; temp files are not hosts.
+        put(&dir, "gone.out", "x"); age(&dir, "gone.out", 3600);
+        put(&dir, "gone.chat.json", "{}"); age(&dir, "gone.chat.json", 3600);
+        put(&dir, "fresh.out", "x");
+        put(&dir, "live.json.123.tmp", "x");
+
+        let alive = |pid: u32| pid != 200;
+        let ping = |i: &HostInfo| i.pid != 300;
+        let mut found = scan_hosts(&dir, &alive, &ping);
+        found.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+        let ids: Vec<&str> = found.iter().map(|f| f.host_id.as_str()).collect();
+        assert_eq!(ids, ["live", "noside"]);
+        assert_eq!(found[0].chat.as_ref().map(|c| (c.session_id.as_str(), c.started_at)), Some(("s-live", 5.0)));
+        assert_eq!(found[1].chat.as_ref().map(|c| (c.session_id.as_str(), c.cwd.as_str(), c.model.as_deref())), Some(("s-init", "C:\\q", Some("claude-x"))));
+        let exists = |n: &str| dir.join(n).exists();
+        for ext in ["json", "out", "err", "chat.json", "answered"] { assert!(!exists(&format!("dead.{ext}")), "dead.{ext} should be gone"); }
+        for n in ["live.json", "live.chat.json", "live.out", "silent.json", "silent.out", "old.json", "junk.json", "fresh.out", "live.json.123.tmp"] { assert!(exists(n), "{n} should stay"); }
+        assert!(!exists("gone.out") && !exists("gone.chat.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn blank() -> Chat { Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, None, "h".into(), 0) }
+    fn ask(rid: &str, tool_id: Option<&str>) -> Value {
+        let mut r = json!({ "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } });
+        if let Some(t) = tool_id { r["tool_use_id"] = json!(t); }
+        json!({ "type": "control_request", "request_id": rid, "request": r })
+    }
+    fn result_for(tool_id: &str) -> Value { json!({ "type": "user", "parent_tool_use_id": null, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": tool_id }] } }) }
+
+    #[test]
+    fn replay_rebuilds_state_without_old_prompts() {
+        let mut c = blank();
+        c.answered.insert("r-answered".into());
+        let lines = [
+            json!({ "type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus" }),
+            json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": { "model": "claude-opus" } } }),
+            ask("r1", Some("tu1")), result_for("tu1"),            // answered, then its tool ran
+            ask("r2", None), result_for("tu2"),                   // no tool id: a later result clears it in a replay
+            ask("r-answered", Some("tu3")),                       // answered before the restart, tool still running
+            json!({ "type": "result", "is_error": false }),       // turn over
+            json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": {} } }),
+            ask("r4", Some("tu4")),                               // still waiting for you
+        ];
+        for l in &lines { assert_eq!(c.on_message(l, true), None); }
+        assert!(c.busy);
+        assert_eq!(c.model.as_deref(), Some("claude-opus"));
+        assert_eq!(c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>(), ["r4"]);
+        // An init with another session id asks for a remap.
+        assert_eq!(c.on_message(&json!({ "type": "system", "subtype": "init", "session_id": "s2" }), true).as_deref(), Some("s2"));
+    }
+
+    /// A host left running by an earlier dashboard (fake claude: prints an init, a turn start and a prompt, then echoes stdin):
+    /// the scan pings it for real, reattach replays the log into the same state, and the chat is live again.
+    #[test]
+    fn reattach_to_a_running_host() {
+        let dir = temp_dir("reattach");
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", concat!(
+            "[Console]::Out.WriteLine('{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-e2e\",\"cwd\":\"C:\\\\p\",\"model\":\"claude-x\"}');",
+            "[Console]::Out.WriteLine('{\"type\":\"stream_event\",\"parent_tool_use_id\":null,\"event\":{\"type\":\"message_start\",\"message\":{}}}');",
+            "[Console]::Out.WriteLine('{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu1\",\"input\":{\"command\":\"ls\"}}}');",
+            "while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine($l) }")]);
+        let d2 = dir.clone();
+        let host = std::thread::spawn(move || chathost::run_host(chathost::HostOpts { dir: d2, id: "h1".into(), cmd, grace: Duration::from_millis(200) }));
+        let t = Instant::now();
+        while std::fs::metadata(chathost::log_path(&dir, "h1")).map(|m| m.len()).unwrap_or(0) < 200 || chathost::read_info(&dir, "h1").is_none() {
+            assert!(t.elapsed() < Duration::from_secs(20), "host never got ready"); std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200)); // let the last banner line land
+
+        let found = scan_hosts(&dir, &pid_alive, &ping_host);
+        assert_eq!(found.len(), 1);
+        let hc = found[0].chat.clone().expect("session from the log's init line");
+        assert_eq!(hc.session_id, "s-e2e");
+        let chats = Chats::default();
+        let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ch = changes.clone();
+        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, on_remap: None };
+        let c = chats.reattach(&dir, &found[0], hc, opts, Arc::new(move || { ch.fetch_add(1, Ordering::SeqCst); }));
+        { let g = c.lock().unwrap();
+          assert!(g.alive && g.busy, "replayed turn start");
+          assert_eq!(g.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>(), ["r1"]);
+          assert_eq!((g.model.as_deref(), g.name.as_deref()), (Some("claude-x"), Some("kept name"))); }
+        assert!(chats.get("s-e2e").is_some());
+        assert_eq!(changes.load(Ordering::SeqCst), 1, "the replay is shown once");
+        // Live again: what we send reaches claude (echoed back as its own output).
+        assert!(c.lock().unwrap().write(&json!({ "type": "result", "is_error": false })));
+        let t = Instant::now();
+        while c.lock().unwrap().busy { assert!(t.elapsed() < Duration::from_secs(10), "live line never came"); std::thread::sleep(Duration::from_millis(20)); }
+        assert!(c.lock().unwrap().pending.is_empty());
+        c.lock().unwrap().kill();
+        let t = Instant::now();
+        while c.lock().unwrap().alive { assert!(t.elapsed() < Duration::from_secs(10), "kill didn't end it"); std::thread::sleep(Duration::from_millis(20)); }
+        assert_eq!(host.join().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_results_keep_untagged_prompts() {
+        let mut c = blank();
+        c.on_message(&ask("a", None), false);
+        c.on_message(&ask("b", Some("tb")), false);
+        c.on_message(&result_for("tother"), false);
+        assert_eq!(c.pending.len(), 2); // live: an unrelated result clears nothing
+        c.on_message(&result_for("tb"), false);
+        assert_eq!(c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>(), ["a"]);
+        c.on_message(&json!({ "type": "result" }), false);
+        assert!(c.pending.is_empty() && !c.busy);
     }
 }

@@ -218,7 +218,29 @@ pub fn selftest() -> bool {
     prune(&bin.join("Catz Code.exe"), "old-auto-");
     check("prune keeps the newest 3 of its own old exes", count(".old-auto-") == KEEP_OLD);
     check("prune leaves hand-named backups alone", hand.exists());
-    std::thread::sleep(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&root);
+    // 5. A running host copy doesn't lock the installed exe; its copy stays while it runs and goes once it's gone.
+    {
+        let (inst, hosts) = (bin.join("Catz Code.exe"), root.join("hosts-bin"));
+        let _ = std::fs::create_dir_all(&bin);
+        let copy_a = std::fs::copy(&me, &inst).ok().and_then(|_| crate::chathost::host_exe_copy(&hosts, &inst));
+        check("host copy made, installed exe untouched", copy_a.as_ref().is_some_and(|c| c.is_file() && inst.is_file()));
+        let again = crate::chathost::host_exe_copy(&hosts, &inst);
+        check("host copy reused for the same build", again == copy_a);
+        if let Some(a) = copy_a {
+            let mut child = std::process::Command::new(&a).args(["--update-probe", "ok"]).spawn();
+            std::thread::sleep(Duration::from_millis(500));
+            check("host copy runs", child.as_mut().is_ok_and(|c| c.try_wait().ok().flatten().is_none()));
+            let replaced = std::fs::OpenOptions::new().append(true).open(&inst).and_then(|mut f| f.write_all(b"new-build")).is_ok();
+            check("installed exe replaceable while a host copy runs", replaced);
+            let b = crate::chathost::host_exe_copy(&hosts, &inst);
+            check("new build gets its own host copy", b.as_ref().is_some_and(|b| b != &a && b.is_file()));
+            check("copy a live host runs is kept", a.is_file());
+            if let Ok(c) = child.as_mut() { let _ = c.kill(); let _ = c.wait(); }
+            let _ = crate::chathost::host_exe_copy(&hosts, &inst);
+            check("old copy removed once no host runs it", !a.exists());
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
     println!("{}", if ok { "update selftest passed" } else { "update selftest FAILED" });
     ok

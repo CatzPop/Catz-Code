@@ -36,12 +36,15 @@ pub struct SessionView {
     pub last_ts: f64,
     pub started_at: f64,
     pub tokens_today: Option<(u64, u64)>,
+    /// Output + input + cache writes over the whole session.
+    pub tokens_total: Option<u64>,
     pub model: Option<String>,
     pub agents_running: usize,
     pub context_pct: Option<f64>,
     pub is_our_chat: bool,
     /// Model picked for this chat in the dashboard (alias, "" = default); None = never picked.
     pub saved_model: Option<String>,
+    pub saved_effort: Option<String>,
     /// Extra folders the chat can use besides `cwd`.
     pub add_dirs: Vec<String>,
     /// Git branch checked out in `cwd` (None = not a git repo).
@@ -66,7 +69,26 @@ pub struct Snapshot {
     /// What each board step is doing (its status + the chat started for it): project path -> step id.
     pub board_tasks: HashMap<String, HashMap<u32, crate::board::Task>>,
     pub board_auto: BoardAuto,
+    /// Claude Code agents (`board::agents`) a chat can run as, for each project with a board.
+    pub agents: HashMap<String, Vec<String>>,
+    /// Chat-to-chat links with the message budget left (`links.rs`).
+    pub links: Vec<LinkView>,
+    /// Shell commands each chat ran, by session id (`console.rs`; newest last, recent chats only).
+    pub console: Arc<HashMap<String, Vec<crate::console::Entry>>>,
+    /// Topic tree per project path (`topics.rs`), and each chat's topic path (only chats that have one; already resolved to an existing topic).
+    pub topics: Arc<crate::topics::Topics>,
+    pub chat_topics: HashMap<String, String>,
+    /// Parts of each area (`plan.rs`).
+    pub plans: Arc<crate::plan::Plans>,
+    /// One line on what each chat did last: its newest shell command, else its last activity.
+    pub last_action: HashMap<String, String>,
+    /// Chats whose last turn stopped early (usage limit / API error), live or closed: the home view paints them red.
+    pub stopped_early: HashSet<String>,
 }
+
+/// A chat link as the UI shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkView { pub a: String, pub b: String, pub budget: u32, pub max_budget: u32, pub queued: usize }
 
 /// The board automation, as the UI shows it (see `board::auto_step`).
 #[derive(Clone, Debug, Default)]
@@ -140,6 +162,7 @@ pub struct Backend {
     pub chats: Chats,
     transcripts: Mutex<Transcripts>,
     usage: Mutex<UsageScanner>,
+    usage_last: Mutex<crate::usage::UsageSummary>, // last summary; build_state shows it while a scan holds `usage`
     history: Mutex<Arc<crate::history::TokenHistory>>,
     bg_list: Mutex<Vec<Value>>,
     closed: Mutex<(Instant, Vec<Value>)>,
@@ -174,7 +197,20 @@ pub struct Backend {
     board_mem: Mutex<HashMap<String, crate::board::AutoMem>>,
     /// "Start now anyway": the limit pause is ignored until this time (ms).
     board_override: AtomicU64,
+    /// Agent picked on the dev board for a step, over the one its `Agent:` line suggests ("" = no agent). Memory only.
+    board_agent: Mutex<HashMap<(String, u32), String>>,
     feed_key: Mutex<String>,
+    links: Mutex<crate::links::Links>,
+    /// (chat, peer) pairs whose chat was already told how to reach the peer. Memory only: after a restart it is told once more.
+    link_told: Mutex<HashSet<(String, String)>>,
+    topics: Mutex<Arc<crate::topics::Topics>>,
+    plans: Mutex<Arc<crate::plan::Plans>>,
+    /// Console entries per chat, refreshed by their own thread; (hash of what changed, entries).
+    console_out: Mutex<(u64, Arc<HashMap<String, Vec<crate::console::Entry>>>)>,
+    /// Parsed transcript tail per chat, reused while the file is unchanged: (len, mtime) -> entries.
+    console_parsed: Mutex<HashMap<String, ((u64, u64), Vec<crate::console::Entry>)>>,
+    /// Chats kept until deleted (`kept-chats.json`).
+    kept: Mutex<KeptChats>,
     me: std::sync::Weak<Backend>,
 }
 
@@ -182,6 +218,36 @@ pub struct Backend {
 fn projects_file() -> PathBuf { data_dir().join("projects.json") }
 fn chat_meta_file() -> PathBuf { data_dir().join("chat-meta.json") }
 fn board_auto_file() -> PathBuf { data_dir().join("board-auto.json") }
+fn links_file() -> PathBuf { data_dir().join("links.json") }
+fn topics_file() -> PathBuf { data_dir().join("topics.json") }
+fn plans_file() -> PathBuf { data_dir().join("plans.json") }
+fn kept_file() -> PathBuf { data_dir().join("kept-chats.json") }
+
+/// Chats stay listed until the user deletes them: every chat once shown is `kept` (it skips the 2-day / 30-day "too old" cuts);
+/// a deleted one is hidden until it gets new activity after the delete (`deleted` = id -> delete time, ms). Transcripts are never touched.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct KeptChats { #[serde(default)] pub kept: HashSet<String>, #[serde(default)] pub deleted: HashMap<String, f64> }
+impl KeptChats {
+    fn load(file: &std::path::Path) -> Self {
+        let Ok(s) = fs::read_to_string(file) else { return Self::default() };
+        match serde_json::from_str(s.trim_start_matches('\u{feff}')) {
+            Ok(k) => k,
+            Err(_) => { let _ = fs::rename(file, file.with_extension(format!("bad-{}.json", now_ms() as u64))); Self::default() } // never overwrite what we couldn't read
+        }
+    }
+    fn save(&self, file: &std::path::Path) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        if let Ok(s) = serde_json::to_string(self) { if fs::write(&tmp, s).is_ok() { let _ = fs::rename(&tmp, file); } }
+    }
+    /// Hide a deleted chat? It comes back (and the mark is dropped) once it works / needs you again or has activity after the delete.
+    pub fn hides(&mut self, id: &str, active: bool, last_ts: f64) -> bool {
+        let Some(&at) = self.deleted.get(id) else { return false };
+        if active || last_ts > at + 2000.0 { self.deleted.remove(id); return false; }
+        true
+    }
+}
+
 fn load_board_auto() -> HashMap<String, (Option<String>, Option<String>)> {
     let v = read_json(&board_auto_file()).unwrap_or(json!({}));
     v["boards"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), (vstr(x, "mode").map(String::from), vstr(x, "model").map(String::from)))).collect()
@@ -193,6 +259,11 @@ fn limits_pause(l: &crate::usage::Limits) -> Option<crate::board::Pause> {
 }
 /// Set by `--shot`: a read-only instance that must not spend tokens (no AI titles, no Fable checks).
 pub static PASSIVE: AtomicBool = AtomicBool::new(false);
+/// Set only by `--phone-selftest live`: lets `phone_send` through while PASSIVE.
+pub static PHONE_LIVE: AtomicBool = AtomicBool::new(false);
+/// Set by `main` for the one real dashboard (single instance, not `--shot`/selftests/`--bench`): on start it finds the
+/// chat hosts still running from before and reattaches them. Another copy must not: a new attach drops the old client.
+pub static REATTACH: AtomicBool = AtomicBool::new(false);
 
 fn titles_file() -> PathBuf { data_dir().join("titles.json") }
 
@@ -298,6 +369,58 @@ fn level_of(s: &Sess, sum: Option<&Summary>) -> (Level, String) {
     (Level::Busy, if status.is_empty() { "Working".into() } else { status.into() })
 }
 
+/// The project (its path as listed in `projects`) a folder belongs to: exact match, else the deepest project that contains it.
+pub fn project_key(projects: &[Project], cwd: &str) -> Option<String> {
+    let c = norm_path(cwd);
+    projects.iter().filter(|p| { let n = norm_path(&p.path); !n.is_empty() && (c == n || c.starts_with(&format!("{n}\\"))) })
+        .max_by_key(|p| norm_path(&p.path).len()).map(|p| p.path.clone())
+}
+
+/// What a chat did last, for one line: its newest shell command (running or not), else its last activity text.
+pub fn last_action_line(console: Option<&[crate::console::Entry]>, activity: Option<&str>) -> Option<String> {
+    if let Some(e) = console.and_then(|c| c.last()) {
+        let first = e.command.lines().next().unwrap_or("").trim();
+        let verb = match e.state { crate::console::State::Running => "Running", crate::console::State::Exited(_) => "Ran", crate::console::State::Failed(_) => "Failed", crate::console::State::Killed => "Stopped" };
+        if !first.is_empty() { return Some(format!("{verb}: {}", clip(first, 90))); }
+    }
+    activity.filter(|a| !a.is_empty()).map(|a| clip(a, 120))
+}
+
+/// Cheap fingerprint of the console map, to see whether anything a viewer could notice changed.
+pub fn console_sig(m: &HashMap<String, Vec<crate::console::Entry>>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut ids: Vec<&String> = m.keys().collect(); ids.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for id in ids { id.hash(&mut h); for e in &m[id] { (&e.tool_id, format!("{:?}", e.state), e.output_tail.len(), e.live).hash(&mut h); } }
+    h.finish()
+}
+
+/// Topic changes a structure edit causes in chat-meta: (chat id, new path) for every chat of `project` whose stored topic moves.
+pub fn remap_meta_topics(all_meta: &Value, project: &str, r: &crate::topics::Remap) -> Vec<(String, String)> {
+    all_meta.as_object().into_iter().flatten().filter(|(_, m)| vstr(m, "topicProject") == Some(project))
+        .filter_map(|(id, m)| { let old = vstr(m, "topic")?; let new = r.apply(old); (new != crate::topics::normalize(old)).then(|| (id.clone(), new)) }).collect()
+}
+
+/// Read the `links-inbox/` folder into the link queue (each file is deleted whether it was accepted or not).
+/// Returns how many messages were queued and the refusals (sender, why).
+pub fn drain_inbox(links: &mut crate::links::Links, dir: &std::path::Path, now: f64) -> (usize, Vec<(String, &'static str)>) {
+    let (mut ok, mut refused) = (0, vec![]);
+    for f in crate::links::list_inbox(dir) {
+        if let Some(m) = crate::links::read_inbox_file(&f) {
+            match links.enqueue(&m.from, &m.to, &m.text, now) { Ok(()) => ok += 1, Err(e) => refused.push((m.from, e.why())) }
+        }
+        let _ = fs::remove_file(&f);
+    }
+    (ok, refused)
+}
+
+/// The chat that "plan next part" talks to: the newest chat of the project filed under `area` that the dashboard may send to.
+pub fn area_chat(snap: &Snapshot, project: &str, area: &str) -> Option<String> {
+    snap.sessions.iter()
+        .filter(|s| (s.is_our_chat || !s.live) && project_key(&snap.projects, &s.cwd).as_deref() == Some(project) && snap.chat_topics.get(&s.session_id).map(String::as_str).unwrap_or("") == area)
+        .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at))).map(|s| s.session_id.clone())
+}
+
 impl Backend {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         if !PASSIVE.load(Ordering::Relaxed) { import_web_titles(); }
@@ -314,6 +437,7 @@ impl Backend {
             chats: Chats::default(),
             transcripts: Mutex::new(Transcripts::default()),
             usage: Mutex::new(UsageScanner::default()),
+            usage_last: Mutex::new(Default::default()),
             history: Mutex::new(Arc::new(Default::default())),
             bg_list: Mutex::new(vec![]),
             closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
@@ -337,6 +461,14 @@ impl Backend {
             board_auto: Mutex::new(load_board_auto()),
             board_mem: Mutex::new(HashMap::new()),
             board_override: AtomicU64::new(0),
+            board_agent: Mutex::new(HashMap::new()),
+            links: Mutex::new(crate::links::Links::load(&links_file())),
+            link_told: Mutex::new(HashSet::new()),
+            topics: Mutex::new(Arc::new(crate::topics::Topics::load(&topics_file()))),
+            plans: Mutex::new(Arc::new(crate::plan::Plans::load(&plans_file()))),
+            console_out: Mutex::new((0, Arc::new(HashMap::new()))),
+            console_parsed: Mutex::new(HashMap::new()),
+            kept: Mutex::new(KeptChats::load(&kept_file())),
         });
         b.clone().spawn_threads(rx, jrx);
         b
@@ -382,6 +514,12 @@ impl Backend {
                 std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 30 } else { 120 }));
             }
         }); }
+        // Shell commands per chat (`console.rs`): parsed from the transcript tail, live output read from the task files.
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            b.console_tick();
+            std::thread::sleep(Duration::from_secs(if b.fast_poll() { 3 } else { 20 }));
+        }); }
         // Fable weekly limit check (only when the shared reading is stale; the Node dashboard shares the file).
         { let b = self.clone(); std::thread::spawn(move || loop {
             b.maybe_check_fable();
@@ -389,12 +527,17 @@ impl Backend {
         }); }
         // Main loop: rebuild the feed of the open session often, the full state every ~1.5s or when poked.
         { let b = self.clone(); std::thread::spawn(move || {
+            // Chats whose host outlived the last dashboard come back first, so the first snapshot (and the board
+            // automation) already sees them running; only chats whose host is really gone read as ended.
+            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.reattach_hosts(); }
             let mut last_full = Instant::now() - Duration::from_secs(10);
             let mut last_feed_key = String::new();
+            let mut last_links = Instant::now();
             loop {
                 let poked = rx.recv_timeout(Duration::from_millis(250)).is_ok();
                 while rx.try_recv().is_ok() {}
                 if b.quitting.load(Ordering::Relaxed) { return; }
+                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); b.links_tick(); b.areas_tick(); }
                 // A poke usually means you did something in the open chat: show it before the slower full rebuild.
                 if poked { let key = b.build_feed(); if key != last_feed_key { last_feed_key = key; (b.repaint)(); } }
                 let every = if b.fast_poll() { 1500 } else { 4000 };
@@ -426,9 +569,11 @@ impl Backend {
     /// Phone send: same path as the composer, but run on the action worker (so it can't race a PC send)
     /// and the result comes back to the caller instead of a PC toast. A phone-started chat doesn't open on the PC.
     pub fn phone_send(&self, session_id: Option<&str>, text: &str, cwd: Option<&str>, mode: Option<String>, model: Option<String>) -> Result<String, String> {
+        // No-tokens runs (--phone-selftest, --shot) never start or reply to a chat, except `--phone-selftest live`.
+        if PASSIVE.load(Ordering::Relaxed) && !PHONE_LIVE.load(Ordering::Relaxed) { return Err("Sending is off in a no-tokens run".into()); }
         let (tx, rx) = channel();
         let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
-        self.job(move |b| { let _ = tx.send(b.chat_send_now(sid.as_deref(), &text, &[], cwd.as_deref(), mode, model, vec![], false)); (b.repaint)(); });
+        self.job(move |b| { let r = b.chat_send_now(sid.as_deref(), &text, &[], cwd.as_deref(), mode, model, vec![], None, false); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); (b.repaint)(); });
         rx.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| Err("The dashboard took too long to start the chat".into()))
     }
 
@@ -443,6 +588,241 @@ impl Backend {
     /// Stop the current turn from the phone.
     pub fn phone_interrupt(&self, id: &str) -> bool {
         match self.chats.get(id) { Some(c) => { c.lock().unwrap().interrupt(); self.poke(); true } None => false }
+    }
+
+    // ---------- chat-to-chat links, console, topics, plan (steps 45-47 wired up) ----------
+    fn save_links(&self) { self.links.lock().unwrap().save(&links_file(), PASSIVE.load(Ordering::Relaxed)); }
+    fn save_plans(&self) { let p = self.plans.lock().unwrap().clone(); p.save(&plans_file(), PASSIVE.load(Ordering::Relaxed)); }
+    fn save_topics(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let t = self.topics.lock().unwrap().clone();
+        if let Err(e) = t.save(&topics_file()) { self.toast(format!("Couldn't save topics: {e}"), true); }
+    }
+
+    /// Name and project of a chat, for the "from chat X (project Y)" label.
+    fn who(&self, id: &str) -> crate::links::Who {
+        let snap = self.snapshot.read().unwrap().clone();
+        let Some(s) = snap.sessions.iter().find(|s| s.session_id == id) else { return crate::links::Who::default() };
+        let project = project_key(&snap.projects, &s.cwd).and_then(|k| snap.projects.iter().find(|p| p.path == k).map(|p| p.name.clone())).unwrap_or_else(|| basename(&s.cwd));
+        crate::links::Who { name: s.name.clone(), project }
+    }
+
+    /// Text to put before the next prompt of `id`: how to reach each linked peer it hasn't been told about yet.
+    /// Also returns the (chat, peer) pairs to mark as told once the prompt really went out.
+    fn link_note(&self, id: &str) -> (String, Vec<(String, String)>) {
+        let peers = self.links.lock().unwrap().peers(id);
+        let new: Vec<String> = { let t = self.link_told.lock().unwrap(); peers.into_iter().filter(|p| !t.contains(&(id.to_string(), p.clone()))).collect() };
+        if new.is_empty() { return (String::new(), vec![]); }
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "catz-code.exe".into());
+        let mut note = String::new();
+        for p in &new { note.push_str(&format!("[{}]\n", crate::links::instructions(id, p, &self.who(p), &exe))); }
+        note.push('\n');
+        (note, new.into_iter().map(|p| (id.to_string(), p)).collect())
+    }
+
+    /// The user wrote in this chat: its links get their message budget back.
+    fn user_spoke(&self, id: &str) {
+        let changed = { let mut l = self.links.lock().unwrap(); let before: Vec<u32> = l.links.iter().map(|k| k.budget).collect(); l.user_spoke(id); before != l.links.iter().map(|k| k.budget).collect::<Vec<_>>() };
+        if changed { self.save_links(); self.poke(); }
+    }
+
+    /// Once a second from the state thread: `--send` files -> queue, then deliver to chats whose turn has ended.
+    fn links_tick(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; } // a `--shot` copy must never eat the running dashboard's messages
+        let dir = crate::links::inbox_dir(&data_dir());
+        let now = now_ms();
+        let (ready, refused, queued) = {
+            let mut l = self.links.lock().unwrap();
+            let (queued, refused) = if dir.exists() { drain_inbox(&mut l, &dir, now) } else { (0, vec![]) };
+            let (ready, _gone) = l.take_ready(&|id| self.chat_busy(id));
+            (ready, refused, queued)
+        };
+        for (from, why) in &refused { let w = self.who(from); self.toast(format!("Message from \"{}\" refused: {why}", w.name), true); }
+        if queued > 0 || !refused.is_empty() { self.save_links(); }
+        if ready.is_empty() { return; }
+        for d in ready {
+            let text = crate::links::format_delivery(&d, &self.who(&d.from));
+            self.job(move |b| match b.chat_send_now(Some(&d.to), &text, &[], None, None, None, vec![], None, false) {
+                Ok(_) => (b.repaint)(),
+                Err(e) => { let w = b.who(&d.to); b.toast(format!("Couldn't deliver a chat message to \"{}\": {e}", w.name), true); }
+            });
+        }
+        self.poke();
+    }
+
+    /// Once a second: apply `--areas-import` files from `areas-inbox/` (add missing areas only) and say what happened.
+    fn areas_tick(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; } // a `--shot` copy must never eat the running dashboard's import
+        let dir = crate::topics::inbox_dir(&data_dir());
+        if !dir.exists() { return; }
+        let texts = crate::topics::drain_inbox(&dir);
+        if texts.is_empty() { return; }
+        let known: Vec<String> = load_projects().into_iter().map(|p| p.path).collect();
+        for text in texts {
+            let msg = match crate::topics::parse_seed(&text) {
+                Ok(seed) => {
+                    let r = { let mut g = self.topics.lock().unwrap(); let mut t = (**g).clone(); let r = t.import(&seed, &known); if r.added > 0 { *g = Arc::new(t); } r };
+                    if r.added > 0 { self.save_topics(); self.feed_key.lock().unwrap().clear(); self.poke(); (self.repaint)(); }
+                    r.text()
+                }
+                Err(e) => e,
+            };
+            let _ = fs::write(data_dir().join("areas-last-import.txt"), &msg);
+            self.toast(msg, false);
+        }
+    }
+
+    /// File chat `id` (project `project`) under `area`, creating the area when it is missing. Writes the chat's meta: the user's later moves overwrite it.
+    fn file_chat(&self, id: &str, project: &str, area: &str) {
+        let area = crate::topics::normalize(area);
+        if area.is_empty() { return; }
+        let canon = {
+            let mut g = self.topics.lock().unwrap();
+            if let Some(c) = g.canonical(project, &area) { c } else {
+                let mut t = (**g).clone();
+                match t.add(project, &area) { Ok(c) => { *g = Arc::new(t); drop(g); self.save_topics(); c } Err(e) => { drop(g); self.toast(format!("Couldn't create area \"{area}\": {e}"), true); return; } }
+            }
+        };
+        chat_meta_set(id, json!({ "topic": canon, "topicProject": project }));
+        self.feed_key.lock().unwrap().clear();
+    }
+
+    /// File a chat started for a board step (under its new id `sid` and, once init remapped it, `remapped`).
+    fn file_step_chat(&self, project: &str, step: &crate::board::Step, stage: &str, sid: &str, remapped: Option<&str>) {
+        let (area, from_line) = self.topics.lock().unwrap().step_area(project, step.area.as_deref(), stage);
+        self.file_chat(sid, project, &area);
+        if let Some(n) = remapped { self.file_chat(n, project, &area); }
+        if !from_line { self.toast(format!("Step {} has no Area: line; its chat is filed under \"{area}\"", step.id), true); }
+    }
+
+    /// Some(true) while the chat is mid-turn (or has a prompt open / input queued), Some(false) when a message may be handed over
+    /// (a stopped chat that is still known counts: sending resumes it), None for a chat the dashboard doesn't know.
+    fn chat_busy(&self, id: &str) -> Option<bool> {
+        if let Some(c) = self.chats.get(id) { if c.lock().unwrap().alive { return Some(is_mid_turn(&c)); } }
+        self.snapshot.read().unwrap().sessions.iter().any(|s| s.session_id == id).then_some(false)
+    }
+
+    /// Refresh `console_out` from the transcripts of live and recent chats. Own thread: reads files.
+    fn console_tick(&self) {
+        let snap = self.snapshot.read().unwrap().clone();
+        let now = now_ms();
+        let mut ids: Vec<(&String, f64)> = snap.sessions.iter().filter(|s| s.live || s.last_ts > now - 6.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at))).collect();
+        ids.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ids.truncate(30);
+        let mut out: HashMap<String, Vec<crate::console::Entry>> = HashMap::new();
+        for (id, _) in ids {
+            if self.quitting.load(Ordering::Relaxed) { return; }
+            let Some(path) = self.transcripts.lock().unwrap().find(id) else { continue };
+            let Ok(md) = fs::metadata(&path) else { continue };
+            let sig = (md.len(), mtime_ms(&md) as u64);
+            let cached = self.console_parsed.lock().unwrap().get(id).filter(|(s, _)| *s == sig).map(|(_, e)| e.clone());
+            let mut entries = match cached {
+                Some(e) => e,
+                None => {
+                    let Some(text) = crate::console::read_file_tail(&path, 3 * 1024 * 1024) else { continue };
+                    let mut e = crate::console::parse_jsonl(&text, 12);
+                    let n = e.len(); if n > 20 { e.drain(..n - 20); }
+                    self.console_parsed.lock().unwrap().insert(id.clone(), (sig, e.clone()));
+                    e
+                }
+            };
+            if entries.is_empty() { continue; }
+            crate::console::refresh_live(&mut entries, 12);
+            out.insert(id.clone(), entries);
+        }
+        { let mut c = self.console_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }
+        let sig = console_sig(&out);
+        let changed = { let mut g = self.console_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
+        if changed { self.poke(); }
+    }
+
+    pub fn link_add(&self, a: &str, b: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let (a, b) = (a.to_string(), b.to_string());
+        self.job(move |s| {
+            let r = s.links.lock().unwrap().add(&a, &b, now_ms());
+            match r { Ok(()) => { s.save_links(); s.poke(); (s.repaint)(); } Err(e) => s.toast(e.why(), true) }
+        });
+    }
+
+    pub fn link_remove(&self, a: &str, b: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let (a, b) = (a.to_string(), b.to_string());
+        self.job(move |s| {
+            s.links.lock().unwrap().remove(&a, &b);
+            s.link_told.lock().unwrap().retain(|(x, y)| !((x == &a && y == &b) || (x == &b && y == &a)));
+            s.save_links(); s.poke(); (s.repaint)();
+        });
+    }
+
+    /// Apply a topic structure edit to everything that stores topic paths: chat-meta (every chat of the project) and the plan areas.
+    fn apply_topic_remap(&self, project: &str, r: &crate::topics::Remap) {
+        for (id, new) in remap_meta_topics(&chat_meta_all(), project, r) { chat_meta_set(&id, json!({ "topic": new })); }
+        { let mut p = self.plans.lock().unwrap(); Arc::make_mut(&mut p).remap(project, r); }
+        self.save_plans();
+    }
+
+    fn topic_edit(&self, f: impl FnOnce(&mut crate::topics::Topics) -> Result<Option<crate::topics::Remap>, String> + Send + 'static, project: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |s| {
+            let r = { let mut g = s.topics.lock().unwrap(); let mut t = (**g).clone(); let r = f(&mut t); if r.is_ok() { *g = Arc::new(t); } r };
+            match r {
+                Ok(remap) => { s.save_topics(); if let Some(r) = remap { s.apply_topic_remap(&project, &r); } s.feed_key.lock().unwrap().clear(); s.poke(); (s.repaint)(); }
+                Err(e) => s.toast(e, true),
+            }
+        });
+    }
+
+    pub fn topic_add(&self, project: &str, path: &str) { let p = path.to_string(); let pr = project.to_string(); self.topic_edit(move |t| t.add(&pr, &p).map(|_| None), project); }
+    pub fn topic_rename(&self, project: &str, path: &str, new_name: &str) { let (p, n, pr) = (path.to_string(), new_name.to_string(), project.to_string()); self.topic_edit(move |t| t.rename(&pr, &p, &n).map(Some), project); }
+    pub fn topic_move(&self, project: &str, path: &str, new_parent: &str) { let (p, n, pr) = (path.to_string(), new_parent.to_string(), project.to_string()); self.topic_edit(move |t| t.move_to(&pr, &p, &n).map(Some), project); }
+    pub fn topic_delete(&self, project: &str, path: &str) { let (p, pr) = (path.to_string(), project.to_string()); self.topic_edit(move |t| t.delete(&pr, &p).map(Some), project); }
+
+    /// Put a chat under a topic of `project` ("" = project root). The topic must exist.
+    pub fn chat_set_topic(&self, id: &str, project: &str, path: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let (id, project, path) = (id.to_string(), project.to_string(), crate::topics::normalize(path));
+        self.job(move |s| {
+            if !path.is_empty() && !s.topics.lock().unwrap().exists(&project, &path) { s.toast("That topic doesn't exist", true); return; }
+            chat_meta_set(&id, json!({ "topic": path, "topicProject": project }));
+            s.feed_key.lock().unwrap().clear(); s.poke(); (s.repaint)();
+        });
+    }
+
+    fn plan_edit(&self, f: impl FnOnce(&mut crate::plan::Plans) -> Result<(), String> + Send + 'static) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        self.job(move |s| {
+            let r = { let mut g = s.plans.lock().unwrap(); let mut p = (**g).clone(); let r = f(&mut p); if r.is_ok() { *g = Arc::new(p); } r };
+            match r { Ok(()) => { s.save_plans(); s.poke(); (s.repaint)(); } Err(e) => s.toast(e, true) }
+        });
+    }
+    pub fn plan_add_part(&self, project: &str, area: &str, title: &str) { let (p, a, t) = (project.to_string(), area.to_string(), title.to_string()); self.plan_edit(move |pl| pl.add_part(&p, &a, &t).map(|_| ())); }
+    pub fn plan_update_part(&self, project: &str, area: &str, id: u32, u: crate::plan::PartUpdate) { let (p, a) = (project.to_string(), area.to_string()); self.plan_edit(move |pl| pl.update_part(&p, &a, id, u)); }
+    pub fn plan_remove_part(&self, project: &str, area: &str, id: u32) { let (p, a) = (project.to_string(), area.to_string()); self.plan_edit(move |pl| if pl.remove_part(&p, &a, id) { Ok(()) } else { Err("No such part".into()) }); }
+
+    /// "Plan next part": ask the area's chat to plan the first part still to do. Sent once, now, because the user clicked
+    /// (queued behind the chat's current turn if it is busy); nothing starts the work and nothing repeats. The part becomes "doing".
+    pub fn plan_next_part(&self, project: &str, area: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let (project, area) = (project.to_string(), crate::topics::normalize(area));
+        self.job(move |s| {
+            let (part, prompt) = {
+                let g = s.plans.lock().unwrap();
+                let Some(p) = g.next_todo(&project, &area).cloned() else { drop(g); s.toast("No part left to plan in this area", true); return };
+                let prompt = crate::plan::next_part_prompt(&area, g.parts(&project, &area), &p);
+                (p, prompt)
+            };
+            let snap = s.snapshot.read().unwrap().clone();
+            let Some(chat) = area_chat(&snap, &project, &area) else { s.toast("This area has no chat yet: start one in it first", true); return };
+            match s.chat_send_now(Some(&chat), &prompt, &[], None, None, None, vec![], None, false) {
+                Ok(id) => {
+                    { let mut g = s.plans.lock().unwrap(); let _ = Arc::make_mut(&mut g).update_part(&project, &area, part.id, crate::plan::PartUpdate { state: Some(crate::plan::PartState::Doing), chat: Some(Some(id)), ..Default::default() }); }
+                    s.save_plans(); s.poke(); (s.repaint)();
+                }
+                Err(e) => s.toast(e, true),
+            }
+        });
     }
 
     fn arc(&self) -> Arc<Backend> { self.me.upgrade().expect("backend alive") }
@@ -534,26 +914,34 @@ impl Backend {
         order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
     }
 
-    /// Sessions whose terminal was closed, from transcripts touched in the last day.
+    /// Sessions whose terminal was closed, from transcripts touched in the last 30 days.
     fn recent_closed(&self) -> Vec<Value> {
         let mut c = self.closed.lock().unwrap();
         if c.0.elapsed() < Duration::from_secs(15) { return c.1.clone(); }
-        let cutoff = now_ms() - 24.0 * 3600e3;
+        // 30 days (Claude Code's own transcript cleanup); per-file results are cached by mtime so the 15 s rescan stays cheap.
+        let cutoff = now_ms() - 30.0 * 24.0 * 3600e3;
+        static CACHE: std::sync::OnceLock<Mutex<HashMap<std::path::PathBuf, (f64, Option<Value>)>>> = std::sync::OnceLock::new();
+        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+        let kept: HashSet<String> = self.kept.lock().unwrap().kept.clone(); // kept chats skip the 30-day cut
         let mut list = vec![];
         for d in fs::read_dir(projects_dir()).into_iter().flatten().flatten() {
             for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
                 let p = f.path();
                 if p.extension().is_none_or(|x| x != "jsonl") { continue; }
                 let Ok(md) = f.metadata() else { continue };
-                if mtime_ms(&md) < cutoff { continue; }
+                let mt = mtime_ms(&md);
+                if mt < cutoff && !p.file_stem().is_some_and(|s| kept.contains(&*s.to_string_lossy())) { continue; }
+                if let Some((m, v)) = cache.get(&p) { if *m == mt { if let Some(v) = v { list.push(v.clone()); } continue; } }
                 let tail = read_tail(&p, 64 * 1024);
-                let Some(cwd) = tail.iter().rev().find_map(|e| vstr(e, "cwd")) else { continue };
+                let Some(cwd) = tail.iter().rev().find_map(|e| vstr(e, "cwd")) else { cache.insert(p, (mt, None)); continue };
                 let low = cwd.to_lowercase();
-                if low.contains("appdata") || low.contains("\\temp") { continue; }
+                if low.contains("appdata") || low.contains("\\temp") { cache.insert(p, (mt, None)); continue; }
                 let title = tail.iter().rev().find(|e| matches!(vstr(e, "type"), Some("custom-title" | "ai-title" | "summary")));
                 let name = title.and_then(|t| vstr(t, "customTitle").or(vstr(t, "aiTitle")).or(vstr(t, "title")).or(vstr(t, "summary")));
                 let born = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
-                list.push(json!({ "sessionId": p.file_stem().unwrap().to_string_lossy(), "cwd": cwd, "name": name, "startedAt": born }));
+                let v = json!({ "sessionId": p.file_stem().unwrap().to_string_lossy(), "cwd": cwd, "name": name, "startedAt": born });
+                cache.insert(p, (mt, Some(v.clone())));
+                list.push(v);
             }
         }
         *c = (Instant::now(), list.clone());
@@ -577,14 +965,27 @@ impl Backend {
     fn build_state(&self) {
         let sessions = self.collect_sessions();
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
-        let usage = self.usage.lock().unwrap().summary();
+        // Don't wait for a running scan (the first one reads a week of transcripts): show the last summary instead.
+        let usage = match self.usage.try_lock() {
+            Ok(u) => { let s = u.summary(); *self.usage_last.lock().unwrap() = s.clone(); s }
+            Err(_) => self.usage_last.lock().unwrap().clone(),
+        };
         let now = now_ms();
         let mut out = vec![];
         let mut want_titles = vec![];
         let mut limit_stopped: HashSet<String> = HashSet::new();
         let all_meta = chat_meta_all();
         let quick = !self.snapshot.read().unwrap().ready; // first snapshot: get the window filled fast
+        // Work on a copy; a delete clicked meanwhile (`chat_delete`) is merged back at the end.
+        let (mut kept, kept_at_start) = { let k = self.kept.lock().unwrap(); (KeptChats { kept: k.kept.clone(), deleted: k.deleted.clone() }, k.deleted.clone()) };
+        let mut stopped_early: HashSet<String> = HashSet::new();
         for s in &sessions {
+            let is_kept = kept.kept.contains(&s.session_id);
+            // Old closed sessions are never shown unless kept: skip reading their transcripts (the first pass used to read all 30 days).
+            if !is_kept && !s.live && s.chat.is_none() && s.started_at <= now - 2.0 * 86400e3 {
+                let mt = { let mut tr = self.transcripts.lock().unwrap(); tr.find(&s.session_id).and_then(|f| fs::metadata(f).ok()).map(|md| mtime_ms(&md)) };
+                if mt.is_some_and(|mt| mt <= now - 2.0 * 86400e3) { continue; }
+            }
             let m = &all_meta[&s.session_id];
             let sum = self.transcripts.lock().unwrap().summarize(&s.session_id, 8, 900);
             let sl = session_status_line(&s.session_id);
@@ -592,6 +993,12 @@ impl Backend {
             let (mut level, mut label) = level_of(s, sum.as_deref());
             if level == Level::Ready { if let Some((kind, text)) = sum.as_ref().and_then(|x| x.api_error.as_ref()) { level = Level::Failed; label = stop_label(kind, text); if is_limit_stop(kind, text) { limit_stopped.insert(s.session_id.clone()); } } }
             if level == Level::Ready && agents_running > 0 { level = Level::Busy; label = format!("{agents_running} subagent{} working", if agents_running > 1 { "s" } else { "" }); }
+            if level == Level::Ready {
+                if let Some(x) = sum.as_ref() {
+                    if x.asks_you { level = Level::You; label = "Needs you".into(); }
+                    else if x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3 { level = Level::Busy; label = format!("Waiting on {} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" }); }
+                }
+            }
             let fallback = s.name.clone().or(sum.as_ref().and_then(|x| x.last_user_prompt.as_ref().map(|p| clip(p, 48)))).unwrap_or_else(|| s.session_id.chars().take(8).collect());
             let chat_model = s.chat.as_ref().and_then(|c| { let g = c.lock().unwrap(); if g.busy { g.model.clone() } else { None } });
             let last_ts = sum.as_ref().map(|x| x.last_ts).unwrap_or(0.0);
@@ -600,20 +1007,37 @@ impl Backend {
                 remote_url: s.bridge.as_ref().filter(|b| s.kind != "dashboard" && s.live && b.starts_with("session_") && b[8..].chars().all(|c| c.is_ascii_alphanumeric())).map(|b| format!("https://claude.ai/code/{b}")),
                 kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick), cwd: s.cwd.clone(), live: s.live, level, label,
                 last_activity: sum.as_ref().and_then(|x| x.last_activity.clone()), last_ts, started_at: s.started_at,
-                tokens_today: usage.per_session_today.get(&s.session_id).copied(),
+                tokens_today: usage.per_session_today.get(&s.session_id).copied(), tokens_total: usage.per_session_total.get(&s.session_id).copied(),
                 model: chat_model.or(sum.as_ref().and_then(|x| x.model.clone())).or(sl.as_ref().and_then(|x| x.model.clone())),
                 agents_running, context_pct: sl.and_then(|x| x.context_pct), is_our_chat: s.chat.is_some(),
                 saved_model: vstr(m, "model").map(Into::into),
+                saved_effort: vstr(m, "effort").filter(|e| !e.is_empty()).map(Into::into),
                 add_dirs: meta_dirs(m),
                 branch: crate::util::git_branch(&s.cwd),
                 board_step: m["boardStep"].as_u64().map(|x| x as u32),
             };
-            if s.live || (last_ts.max(s.started_at)) > now - 2.0 * 86400e3 {
+            let active = s.live && matches!(level, Level::You | Level::Busy | Level::Failed);
+            if level == Level::Failed || (!s.live && sum.as_ref().is_some_and(|x| x.api_error.is_some())) { stopped_early.insert(s.session_id.clone()); }
+            if kept.hides(&s.session_id, active, last_ts) { continue; }
+            if is_kept || s.live || (last_ts.max(s.started_at)) > now - 2.0 * 86400e3 {
                 if s.live || last_ts > now - 6.0 * 3600e3 { if let Some(sum) = &sum { want_titles.push((s.session_id.clone(), sum.clone())); } }
                 out.push(v);
             }
         }
         for (id, sum) in want_titles { self.want_title(&id, &sum); }
+        // Every chat shown once stays until the user deletes it. A delete made while this pass ran wins (merge, don't overwrite).
+        let new_ids: Vec<String> = out.iter().map(|s| s.session_id.clone()).filter(|id| !kept.kept.contains(id)).collect();
+        let undeleted: Vec<String> = kept_at_start.keys().filter(|id| !kept.deleted.contains_key(*id)).cloned().collect();
+        {
+            let mut k = self.kept.lock().unwrap();
+            let mut dirty = !new_ids.is_empty();
+            for id in new_ids { if !k.deleted.contains_key(&id) { k.kept.insert(id); } }
+            // Came back (new activity) during this pass: drop the mark, unless it was deleted again meanwhile.
+            for id in undeleted { if k.deleted.get(&id) == kept_at_start.get(&id) { k.deleted.remove(&id); dirty = true; } }
+            // Deleted while this pass ran: keep it out of this snapshot too.
+            out.retain(|s| !k.deleted.get(&s.session_id).is_some_and(|at| s.last_ts <= *at + 2000.0));
+            if dirty { k.save(&kept_file()); }
+        }
         // Notices: a live session that just finished or started needing you.
         {
             let mut last = self.last_levels.lock().unwrap();
@@ -639,12 +1063,33 @@ impl Backend {
         let limits = plan_limits();
         let (board_auto, starts, continues) = self.board_auto_tick(&boards, &board_tasks, &limits, now);
         let history = self.history.lock().unwrap().clone();
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto };
+        let agents = boards.keys().map(|p| (p.clone(), crate::board::agents(p))).collect();
+        let topics = self.topics.lock().unwrap().clone();
+        let plans = self.plans.lock().unwrap().clone();
+        let console = self.console_out.lock().unwrap().1.clone();
+        let links: Vec<LinkView> = { let l = self.links.lock().unwrap(); l.links.iter().map(|k| LinkView { a: k.a.clone(), b: k.b.clone(), budget: k.budget, max_budget: k.max_budget, queued: l.queued_for(&k.a) + l.queued_for(&k.b) }).collect() };
+        // New dashboard chats nobody has filed (no `topic` in their meta, not even ""): once named, file by the best area match. A chat the user filed is never touched.
+        let mut auto_filed: HashMap<String, String> = HashMap::new();
+        if !PASSIVE.load(Ordering::Relaxed) {
+            for s in out.iter().filter(|s| s.is_our_chat && all_meta[&s.session_id].get("topic").is_none() && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
+                let Some(key) = project_key(&projects, &s.cwd) else { continue };
+                let learned: Vec<(&str, &str)> = out.iter().filter(|o| o.session_id != s.session_id && project_key(&projects, &o.cwd).as_deref() == Some(key.as_str()))
+                    .filter_map(|o| vstr(&all_meta[&o.session_id], "topic").filter(|t| !t.is_empty()).map(|t| (t, o.name.as_str()))).collect();
+                if let Some(area) = topics.suggest(&key, &s.name, &learned) { self.file_chat(&s.session_id, &key, &area); auto_filed.insert(s.session_id.clone(), area); }
+            }
+        }
+        let chat_topics: HashMap<String, String> = out.iter().filter_map(|s| {
+            let key = project_key(&projects, &s.cwd)?;
+            let t = topics.resolve(&key, auto_filed.get(&s.session_id).map(String::as_str).or(vstr(&all_meta[&s.session_id], "topic")).unwrap_or(""));
+            if t.is_empty() { None } else { Some((s.session_id.clone(), t)) }
+        }).collect();
+        let last_action: HashMap<String, String> = out.iter().filter_map(|s| last_action_line(console.get(&s.session_id).map(|v| v.as_slice()), s.last_activity.as_deref()).map(|l| (s.session_id.clone(), l))).collect();
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); }
+            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); }
             for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); }
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h);
             let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);
@@ -653,6 +1098,10 @@ impl Backend {
             a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);
             let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
             let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
+            snap.links.iter().map(|l| (&l.a, &l.b, l.budget, l.queued)).collect::<Vec<_>>().hash(&mut h);
+            format!("{:?}{:?}", snap.topics, snap.plans).hash(&mut h);
+            let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h);
+            console_sig(&snap.console).hash(&mut h);
             h.finish()
         };
         *self.snapshot.write().unwrap() = Arc::new(snap);
@@ -738,7 +1187,7 @@ impl Backend {
     /// Feed for the open session. Returns a change key so the UI only repaints when something moved.
     fn build_feed(&self) -> String {
         let Some(id) = self.selected.lock().unwrap().clone() else { return String::new() };
-        let sum = self.transcripts.lock().unwrap().summarize(&id, 80, 6000);
+        let sum = self.transcripts.lock().unwrap().summarize(&id, 400, 6000);
         let chat = self.chats.get(&id);
         let live = match &chat { Some(c) => c.lock().unwrap().alive, None => self.live_ids.lock().unwrap().contains(&id) };
         let subagents = self.transcripts.lock().unwrap().subagents(&id, live, true);
@@ -888,14 +1337,42 @@ Title:")), 60)?;
         let mode = mode.or(vstr(&meta, "permissionMode").map(Into::into)).unwrap_or_else(|| "auto".into());
         let name = name.or(vstr(&meta, "name").map(Into::into));
         let model = model.or(vstr(&meta, "model").map(Into::into)).filter(|m| !m.is_empty());
+        let effort = vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from);
         let add_dirs: Vec<String> = add_dirs.unwrap_or_else(|| meta_dirs(&meta)).into_iter().filter(|d| is_dir(d) && !same_path(d, cwd)).collect();
         chat_meta_set(id, json!({ "permissionMode": mode, "name": name, "cwd": cwd, "model": model.clone().unwrap_or_default(), "addDirs": add_dirs }));
+        // Set once when a board step starts the chat (`chat_send_now`); every resume runs as the same agent.
+        let agent = vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from);
+        let (on_change, on_remap) = self.chat_hooks();
+        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, on_remap: Some(on_remap) }, on_change)
+    }
+
+    /// What a chat calls when it changes / when its session id is remapped.
+    fn chat_hooks(&self) -> (Arc<dyn Fn() + Send + Sync>, OnRemap) {
         let repaint = self.repaint.clone();
         let me = self.me.clone();
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(b) = me.upgrade() { b.feed_key.lock().unwrap().clear(); } repaint(); });
         let me = self.me.clone();
         let on_remap: OnRemap = Arc::new(move |old: &str, new: &str| { if let Some(b) = me.upgrade() { b.on_remap(old, new); } });
-        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, add_dirs, on_remap: Some(on_remap) }, on_change)
+        (on_change, on_remap)
+    }
+
+    /// Dashboard start: find the chat hosts still running (`hosts/*.json`), drop the files of dead ones, and reattach
+    /// the rest as dashboard chats with their saved chat-meta (name, mode, model, folders; the board step is read from
+    /// chat-meta by `build_state` as for any chat). Runs on the state thread before its first rebuild.
+    fn reattach_hosts(&self) {
+        let dir = crate::chathost::hosts_dir();
+        for h in crate::chat::scan_hosts(&dir, &pid_alive, &crate::chat::ping_host) {
+            let Some(hc) = h.chat.clone() else { eprintln!("chat host {} runs a chat that can't be identified; left alone", h.host_id); continue };
+            if self.chats.get(&hc.session_id).is_some() { continue; }
+            let meta = chat_meta(&hc.session_id);
+            let cwd = vstr(&meta, "cwd").filter(|c| !c.is_empty()).map(String::from).unwrap_or_else(|| hc.cwd.clone());
+            let mode = vstr(&meta, "permissionMode").map(String::from).or(hc.permission_mode.clone()).unwrap_or_else(|| "auto".into());
+            let model = vstr(&meta, "model").map(String::from).or(hc.model.clone()).filter(|m| !m.is_empty());
+            let add_dirs: Vec<String> = meta_dirs(&meta).into_iter().filter(|d| !same_path(d, &cwd)).collect();
+            let (on_change, on_remap) = self.chat_hooks();
+            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), on_remap: Some(on_remap) };
+            self.chats.reattach(&dir, &h, hc, opts, on_change);
+        }
     }
 
     /// Claude reported a different session id than the one we started the chat with: follow it.
@@ -904,6 +1381,10 @@ Title:")), 60)?;
         { let mut q = self.select_queue.lock().unwrap(); for x in q.iter_mut() { if x == old { *x = new.to_string(); } } }
         let was_selected = { let mut sel = self.selected.lock().unwrap(); if sel.as_deref() == Some(old) { *sel = Some(new.to_string()); true } else { false } };
         if was_selected { self.select_queue.lock().unwrap().push(new.to_string()); }
+        self.links.lock().unwrap().rename_chat(old, new);
+        { let mut t = self.link_told.lock().unwrap(); *t = t.drain().map(|(a, b)| (if a == old { new.to_string() } else { a }, if b == old { new.to_string() } else { b })).collect(); }
+        { let mut p = self.plans.lock().unwrap(); if p.projects.values().flat_map(|m| m.values()).flatten().any(|x| x.chat.as_deref() == Some(old)) { Arc::make_mut(&mut p).rename_chat(old, new); } }
+        self.save_links(); self.save_plans();
         // Carry the chat's name/mode over to the new id (no locks held here).
         let meta = chat_meta(old);
         if meta.as_object().is_some_and(|m| !m.is_empty()) && chat_meta(new).as_object().is_none_or(|m| m.is_empty()) { chat_meta_set(new, meta); }
@@ -929,9 +1410,14 @@ Title:")), 60)?;
     /// and a failure via `take_failed_sends` plus an error toast.
     /// `add_dirs`: extra folders for a brand-new chat (ignored for existing ones).
     pub fn chat_send(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, draft_key: &str) {
+        self.chat_send_e(session_id, text, images, cwd, mode, model, add_dirs, None, draft_key)
+    }
+
+    /// Like `chat_send`, with the effort level picked for a new chat.
+    pub fn chat_send_e(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, draft_key: &str) {
         let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
-        self.job(move |b| match b.chat_send_now(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, true) {
-            Ok(_) => (b.repaint)(), // a new chat's id is already in select_queue
+        self.job(move |b| match b.chat_send_now_e(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, true) {
+            Ok(id) => { b.user_spoke(&id); (b.repaint)() } // a new chat's id is already in select_queue
             Err(e) => {
                 b.failed_sends.lock().unwrap().push((key, orig, images));
                 b.toast(e, true);
@@ -947,6 +1433,43 @@ Title:")), 60)?;
         self.job(move |b| { if let Err(e) = crate::board::set_status(&project, id, status) { b.toast(e, true); } b.poke(); });
     }
 
+    /// Take step `id` off the board (its heading and body are removed from BOARD.md).
+    pub fn board_delete(&self, project: &str, id: u32) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| { if let Err(e) = crate::board::delete_step(&project, id) { b.toast(e, true); } b.poke(); });
+    }
+
+    /// Resolve a step that's stuck or half done: open a new chat that checks what's really finished, completes the rest,
+    /// and ticks the step off. Works even while another chat is still on the step (the new chat takes over the step's link).
+    pub fn board_resolve(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
+            let board = crate::board::parse(&raw);
+            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            let rel = crate::board::REL_PATH;
+            let text = format!("Resolve board step {id}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
+                Your job is to get it resolved: look at the repo (git status, git log, the files this step names) and check what is really finished. \
+                If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. \
+                When the step is truly done, change its heading in {rel} to `## [x] {id}.`. {}",
+                step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, crate::board::UNFINISHED);
+            match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), true) {
+                Ok(sid) => {
+                    chat_meta_set(&sid, json!({ "boardStep": id }));
+                    let remapped = b.phone_remap.lock().unwrap().get(&sid).cloned();
+                    if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id })); }
+                    let stage = board.stage_of(id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
+                    b.file_step_chat(&project, step, stage, &sid, remapped.as_deref());
+                    if step.status == crate::board::Status::Todo { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } }
+                }
+                Err(e) => b.toast(e, true),
+            }
+            (b.repaint)();
+        });
+    }
+
     /// Start a new chat in `project` that works on board step `id`; marks the step in progress once the chat is running.
     pub fn board_start(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
         if PASSIVE.load(Ordering::Relaxed) || self.board_hold(project, &[id], &mode, &model) { return; }
@@ -955,7 +1478,7 @@ Title:")), 60)?;
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
             let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
-            b.board_start_now(&project, step, mode, model, true);
+            b.board_start_now(&project, &board, step, mode, model, true);
             (b.repaint)();
         });
     }
@@ -979,7 +1502,7 @@ Title:")), 60)?;
             let busy = |id: u32| b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
             for (id, mode, model) in list {
                 let Some(step) = board.step(id).filter(|s| s.status == crate::board::Status::Todo && !busy(s.id)) else { continue };
-                b.board_start_now(&project, step, mode, model, false);
+                b.board_start_now(&project, &board, step, mode, model, false);
             }
             (b.repaint)();
         });
@@ -998,35 +1521,54 @@ Title:")), 60)?;
             match session {
                 Some(sid) => {
                     let rel = crate::board::REL_PATH;
-                    let text = format!("Carry on with board step {id} ({}) from where you stopped. When it's finished and verified, change its heading in {rel} to `## [x] {id}.`; if you can't finish, leave it [~] and say what's left.", step.title);
-                    match b.chat_send_now(Some(&sid), &text, &[], Some(&project), None, None, vec![], false) {
+                    let text = format!("Carry on with board step {id} ({}) from where you stopped. When it's finished and verified, change its heading in {rel} to `## [x] {id}.`. {}", step.title, crate::board::UNFINISHED);
+                    match b.chat_send_now(Some(&sid), &text, &[], Some(&project), None, None, vec![], None, false) {
                         Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
                         Err(e) => b.toast(e, true),
                     }
                 }
-                None => b.board_start_now(&project, step, mode, model, false),
+                None => b.board_start_now(&project, &board, step, mode, model, false),
             }
             (b.repaint)();
         });
     }
 
     /// Start a new chat on one step and mark it in progress. Runs on the job worker; `select` opens the chat.
-    fn board_start_now(&self, project: &str, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool) {
+    fn board_start_now(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool) {
+        let stage = board.stage_of(step.id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
         let (id, rel) = (step.id, crate::board::REL_PATH);
         let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. \
-            When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`; if you can't finish, leave it [~] and say what's left.",
-            step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body });
-        match self.chat_send_now(None, &text, &[], Some(project), mode, model, vec![], select) {
+            When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`. {}",
+            step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, crate::board::UNFINISHED);
+        match self.chat_send_now(None, &text, &[], Some(project), mode, model, vec![], self.step_agent(project, step), select) {
             // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
             Ok(sid) => {
                 // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
                 chat_meta_set(&sid, json!({ "boardStep": id }));
                 let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();
-                if let Some(n) = remapped { chat_meta_set(&n, json!({ "boardStep": id })); }
+                if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id })); }
                 if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); }
+                // File it: the step's `Area:` line, else the stage title's best match, else General. A step without a line is flagged.
+                self.file_step_chat(project, step, stage, &sid, remapped.as_deref());
             }
             Err(e) => self.toast(e, true),
         }
+    }
+
+    /// The agent a step's new chat runs as: the one picked on the dev board, else the step's `Agent:` line.
+    /// A name that isn't one of the project's agents is dropped (the chat starts as plain Claude) rather than failing the start.
+    fn step_agent(&self, project: &str, step: &crate::board::Step) -> Option<String> {
+        let picked = self.board_agent.lock().unwrap().get(&(project.to_string(), step.id)).cloned();
+        picked.or(step.agent.clone()).filter(|a| !a.is_empty() && crate::board::agents(project).contains(a))
+    }
+
+    /// The agent picked on the dev board for step `id` (None = the step's suggestion, "" = no agent).
+    pub fn board_agent(&self, project: &str, id: u32) -> Option<String> { self.board_agent.lock().unwrap().get(&(project.to_string(), id)).cloned() }
+
+    /// Pick the agent step `id` starts with; None goes back to the step's suggestion.
+    pub fn board_set_agent(&self, project: &str, id: u32, agent: Option<String>) {
+        let mut g = self.board_agent.lock().unwrap();
+        match agent { Some(a) => { g.insert((project.to_string(), id), a); } None => { g.remove(&(project.to_string(), id)); } }
     }
 
     /// Start a new chat that turns `goal` into board steps (it writes the file; it doesn't do the work).
@@ -1037,10 +1579,21 @@ Title:")), 60)?;
             crate::board::FORMAT,
             if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, in new stages, numbered on from its highest step number." } else { "Create BOARD.md." });
         let project = project.to_string();
-        self.job(move |b| { if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], true) { b.toast(e, true); } (b.repaint)(); });
+        self.job(move |b| {
+            let agents = crate::board::agents(&project);
+            let text = if agents.is_empty() { format!("{text}\nThis project has no Claude Code agents: write no `Agent:` lines.") }
+                else { format!("{text}\nAgents a step can suggest with an `Agent:` line (only these): {}.", agents.join(", ")) };
+            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, true) { b.toast(e, true); }
+            (b.repaint)();
+        });
     }
 
-    fn chat_send_now(&self, session_id: Option<&str>, text: &str, images: &[crate::attach::Image], cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, select: bool) -> Result<String, String> {
+    fn chat_send_now(&self, session_id: Option<&str>, text: &str, images: &[crate::attach::Image], cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, agent: Option<String>, select: bool) -> Result<String, String> {
+        self.chat_send_now_e(session_id, text, images, cwd, mode, model, add_dirs, agent, None, select)
+    }
+
+    /// `effort`: `--effort` level for a brand-new chat (None / empty = Claude Code's default); existing chats keep their saved one.
+    fn chat_send_now_e(&self, session_id: Option<&str>, text: &str, images: &[crate::attach::Image], cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, agent: Option<String>, effort: Option<String>, select: bool) -> Result<String, String> {
         let text = text.trim();
         if text.is_empty() && images.is_empty() { return Err("Type a message first".into()); }
         let existing = session_id.and_then(|id| self.chats.get(id));
@@ -1063,9 +1616,15 @@ Title:")), 60)?;
             (None, _) => {
                 let cwd = cwd.unwrap_or("");
                 if !is_dir(cwd) { return Err("Pick a project folder".into()); }
-                self.start_chat(&new_uuid(), false, cwd, None, mode, model, Some(add_dirs))?
+                let id = new_uuid();
+                // `start_chat` reads the agent from chat-meta, so resumes keep it too.
+                if let Some(a) = agent.filter(|a| !a.is_empty()) { chat_meta_set(&id, json!({ "agent": a })); }
+                if let Some(e) = effort.filter(|e| !e.is_empty()) { chat_meta_set(&id, json!({ "effort": e })); }
+                self.start_chat(&id, false, cwd, None, mode, model, Some(add_dirs))?
             }
         };
+        // Linked chats learn once how to reach their peer: the note rides on the next prompt.
+        let (note, told) = session_id.map(|id| self.link_note(id)).unwrap_or_default();
         let (id, first_name) = {
             let mut g = chat.lock().unwrap();
             // Like the Claude app: an unnamed chat takes its title from your first message.
@@ -1073,12 +1632,13 @@ Title:")), 60)?;
                 let n = if text.is_empty() { if images.len() > 1 { format!("{} images", images.len()) } else { "Image".into() } } else { clip(text, 48) };
                 g.name = Some(n.clone()); Some(n)
             } else { None };
-            g.send(crate::attach::content(text, images))?;
+            g.send(crate::attach::content(&format!("{note}{text}"), images))?;
             // Queue a new chat for selection under its lock: a remap swaps the id under this lock too,
             // so either we read the new id or on_remap rewrites our queued old one.
             if session_id.is_none() && select { self.select_queue.lock().unwrap().push(g.session_id.clone()); }
             (g.session_id.clone(), first_name)
         };
+        if !told.is_empty() { self.link_told.lock().unwrap().extend(told); }
         // File write only after the chat lock is released.
         if let Some(n) = first_name { chat_meta_set(&id, json!({ "name": n, "firstName": n })); }
         self.feed_key.lock().unwrap().clear();
@@ -1098,12 +1658,61 @@ Title:")), 60)?;
         if let Some(c) = self.chats.get(id) { c.lock().unwrap().interrupt(); self.toast("Stopping…", false); }
     }
 
+    /// `/now`: stop the current turn and send this message next (the interrupted turn's result releases it).
+    /// Not busy: same as a normal send.
+    pub fn chat_send_now_interrupting(&self, id: &str, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, draft_key: &str) {
+        if let Some(c) = self.chats.get(id) {
+            let mut g = c.lock().unwrap();
+            if g.alive && g.busy { g.interrupt(); }
+        }
+        self.chat_send(Some(id), text, images, cwd, None, None, vec![], draft_key);
+    }
+
+    pub fn busy_chat_count(&self) -> usize { self.chats.all().iter().filter(|c| c.lock().unwrap().busy).count() }
+
+    /// Interrupt every chat that is mid-turn (queued messages are dropped, like a single Stop).
+    pub fn chat_interrupt_all(&self) {
+        let mut n = 0;
+        for c in self.chats.all() {
+            let mut g = c.lock().unwrap();
+            if g.busy { g.interrupt(); n += 1; }
+        }
+        self.toast(if n == 0 { "No chat is working".to_string() } else { format!("Pausing {n} chat{}…", if n == 1 { "" } else { "s" }) }, false);
+        self.poke();
+    }
+
+    /// Remove a chat from the dashboard (home view ✕): stops it if it is ours, then hides it until it has new activity.
+    /// The transcript stays on disk.
+    pub fn chat_delete(&self, id: &str) {
+        let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).unwrap_or_default();
+        if self.chats.get(id).is_some() { self.chat_close_quiet(id); }
+        { let mut k = self.kept.lock().unwrap(); k.kept.remove(id); k.deleted.insert(id.to_string(), now_ms()); k.save(&kept_file()); }
+        let peers: Vec<(String, String)> = self.links.lock().unwrap().links.iter().filter(|l| l.a == id || l.b == id).map(|l| (l.a.clone(), l.b.clone())).collect();
+        for (a, b) in peers { self.link_remove(&a, &b); }
+        { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone(); snap.sessions.retain(|s| s.session_id != id); *w = Arc::new(snap); }
+        (self.repaint)();
+        self.toast(format!("Deleted \"{}\" from the dashboard (its transcript stays on disk)", clip(&name, 40)), false);
+        self.poke();
+    }
+
     pub fn chat_close(&self, id: &str) {
-        let removed = self.chats.map.lock().unwrap().remove(id); // map guard dropped here, before we lock the chat
-        if let Some(c) = removed { c.lock().unwrap().kill(); }
-        self.closed.lock().unwrap().0 = Instant::now() - Duration::from_secs(3600);
+        self.chat_close_quiet(id);
         self.toast("Closed. Type to it again any time to pick it back up.", false);
         self.poke();
+    }
+
+    fn chat_close_quiet(&self, id: &str) {
+        let removed = self.chats.map.lock().unwrap().remove(id); // map guard dropped here, before we lock the chat
+        let mut entry = None;
+        if let Some(c) = removed { let mut g = c.lock().unwrap(); entry = Some(json!({ "sessionId": id, "cwd": g.cwd, "name": g.name, "startedAt": g.started_at })); g.kill(); }
+        // Put it straight into the cached closed list instead of forcing a full transcript rescan per close:
+        // closing many chats in a row used to rescan every project folder each time and the rows flickered.
+        if let Some(e) = entry { let mut c = self.closed.lock().unwrap(); c.1.retain(|s| vstr(s, "sessionId") != Some(id)); c.1.push(e); }
+        // Show it closed right away; the full state rebuild (slow) confirms it a moment later.
+        { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone();
+          if let Some(s) = snap.sessions.iter_mut().find(|s| s.session_id == id) { s.live = false; s.is_our_chat = false; s.level = Level::Done; s.label = "Closed".into(); s.agents_running = 0; }
+          *w = Arc::new(snap); }
+        (self.repaint)();
     }
 
     pub fn set_chat_mode(&self, id: &str, mode: &str) {
@@ -1121,10 +1730,33 @@ Title:")), 60)?;
         let (jid, jmodel) = (id.to_string(), model.to_string());
         self.job(move |b| { chat_meta_set(&jid, json!({ "model": jmodel })); b.poke(); });
         let label = crate::ui::MODELS.iter().find(|m| m.0 == model).map_or(model, |m| m.1);
-        let alive = self.chats.get(id).is_some_and(|c| { let mut g = c.lock().unwrap(); g.alive && g.set_model(Some(model).filter(|m| !m.is_empty())).is_ok() });
+        // "Default" on a live process: asking for no model may not reset it, so switch to what the settings name (if any).
+        let alive = self.chats.get(id).is_some_and(|c| { let mut g = c.lock().unwrap(); let want = if model.is_empty() { crate::util::default_model_setting(&g.cwd) } else { Some(model.to_string()) }; g.alive && g.set_model(want.as_deref()).is_ok() });
         self.toast(if alive { format!("Switched to {label}: it answers from your next message") } else { format!("{label} saved: used when this chat starts again") }, false);
         self.feed_key.lock().unwrap().clear();
         self.poke();
+    }
+
+    /// Set a chat's effort level ("" = default). `--effort` is a launch flag, so an idle running chat is restarted
+    /// (same session, the conversation carries on); a busy one gets it the next time it starts.
+    pub fn set_chat_effort(&self, id: &str, effort: &str) {
+        let (id, effort) = (id.to_string(), effort.to_string());
+        self.job(move |b| {
+            chat_meta_set(&id, json!({ "effort": effort }));
+            let label = if effort.is_empty() { "default".to_string() } else { effort.clone() };
+            let c = b.chats.get(&id).filter(|c| c.lock().unwrap().alive);
+            match c {
+                None => b.toast(format!("Effort {label} saved: used when this chat starts again"), false),
+                Some(c) if is_mid_turn(&c) => b.toast(format!("Effort {label} saved: Claude is mid-turn, so it applies the next time this chat starts"), false),
+                Some(c) => match b.restart_chat(&id, &c) {
+                    Ok(_) => b.toast(format!("Effort {label}: Claude restarted for this chat; the conversation carries on."), false),
+                    Err(e) => b.toast(e, true),
+                },
+            }
+            b.feed_key.lock().unwrap().clear();
+            b.poke();
+            (b.repaint)();
+        });
     }
 
     /// Set a chat's extra folders. Claude only takes these at launch, so an idle running chat is restarted
@@ -1253,17 +1885,24 @@ Title:")), 60)?;
     }
 
     /// Checks the folder now (so the UI can close its dialog), saves on the action worker.
-    pub fn add_project(&self, path: &str, name: &str) -> bool {
+    pub fn add_project(&self, path: &str, name: &str, setup: Option<(usize, String, String)>) -> bool {
         let path = path.trim().trim_matches('"').to_string();
-        if !is_dir(&path) { self.toast("That folder does not exist", true); return false; }
+        if path.is_empty() { self.toast("Enter a folder path", true); return false; }
+        if setup.is_none() && !is_dir(&path) { self.toast("That folder does not exist", true); return false; }
         if self.snapshot.read().unwrap().projects.iter().any(|p| norm_path(&p.path) == norm_path(&path)) { self.toast("Already added", true); return false; }
         let name = if name.trim().is_empty() { basename(&path) } else { name.trim().into() };
         self.job(move |b| {
             let mut list = load_projects();
             if list.iter().any(|p| norm_path(&p.path) == norm_path(&path)) { return b.toast("Already added", true); }
+            let mut msg = "Project added".to_string();
+            if let Some((kind, desc, model)) = setup {
+                let made = crate::scaffold::generate(&path, &name, kind, &desc, &model);
+                if !is_dir(&path) { return b.toast("Could not create that folder", true); }
+                msg = format!("Project added, {} file(s) created", made.len());
+            }
             list.push(Project { name, path });
             save_projects(&list);
-            b.toast("Project added", false);
+            b.toast(&msg, false);
             b.poke();
         });
         true
@@ -1277,6 +1916,35 @@ Title:")), 60)?;
             let mut list = load_projects();
             let Some(p) = list.iter_mut().find(|p| norm_path(&p.path) == norm_path(&path)) else { return b.toast("Project not found", true) };
             p.name = name;
+            save_projects(&list);
+            b.poke();
+        });
+    }
+
+    /// Moves a project up (-1) or down (+1) in the saved order, or to the very top/bottom (-2 / +2).
+    pub fn move_project(&self, path: &str, dir: i32) {
+        let path = path.to_string();
+        self.job(move |b| {
+            let mut list = load_projects();
+            let Some(i) = list.iter().position(|p| norm_path(&p.path) == norm_path(&path)) else { return };
+            let j = match dir { -2 => 0, 2 => list.len() - 1, d => (i as i32 + d).clamp(0, list.len() as i32 - 1) as usize };
+            if j == i { return; }
+            let p = list.remove(i);
+            list.insert(j, p);
+            save_projects(&list);
+            b.poke();
+        });
+    }
+
+    /// Puts a project right before `before` in the saved order (None = last).
+    pub fn move_project_before(&self, path: &str, before: Option<&str>) {
+        let (path, before) = (path.to_string(), before.map(|s| s.to_string()));
+        self.job(move |b| {
+            let mut list = load_projects();
+            let Some(i) = list.iter().position(|p| norm_path(&p.path) == norm_path(&path)) else { return };
+            let p = list.remove(i);
+            let j = before.and_then(|bf| list.iter().position(|q| norm_path(&q.path) == norm_path(&bf))).unwrap_or(list.len());
+            list.insert(j, p);
             save_projects(&list);
             b.poke();
         });
@@ -1303,15 +1971,95 @@ Title:")), 60)?;
         t("load_projects", &|| { load_projects(); });
     }
 
-    pub fn shutdown(&self) {
+    /// `stop_chats` = false (tray "Restart"): leave the chat hosts running; the next start reattaches them.
+    pub fn shutdown(&self, stop_chats: bool) {
         self.quitting.store(true, Ordering::Relaxed);
-        self.chats.stop_all();
+        if stop_chats { self.chats.stop_all(); }
     }
 }
 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inbox_to_delivery() {
+        use crate::links::{Links, write_inbox_file, format_delivery, Who};
+        let d = std::env::temp_dir().join(format!("inbox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut l = Links::default();
+        l.add("a", "b", 0.0).unwrap();
+        write_inbox_file(&d, "a", "b", "hello b", 1.0).unwrap();
+        write_inbox_file(&d, "a", "zzz", "nobody linked", 2.0).unwrap();   // refused: no link
+        write_inbox_file(&d, "b", "a", "   ", 3.0).unwrap();                // refused: empty
+        std::fs::write(d.join("junk.json"), "not json").unwrap();            // unreadable: just removed
+        let (ok, refused) = super::drain_inbox(&mut l, &d, 5.0);
+        assert_eq!(ok, 1);
+        assert_eq!(refused.len(), 2);
+        assert!(crate::links::list_inbox(&d).is_empty(), "every file is consumed");
+        assert_eq!(l.find("a", "b").unwrap().budget, crate::links::DEFAULT_BUDGET - 1);
+        // target mid-turn: stays queued; unknown: dropped; idle: delivered with the label
+        let (r, gone) = l.take_ready(&|_| Some(true));
+        assert!(r.is_empty() && gone.is_empty() && l.queued_for("b") == 1);
+        let (r, _) = l.take_ready(&|_| Some(false));
+        assert_eq!(r.len(), 1);
+        let text = format_delivery(&r[0], &Who { name: "Chat A".into(), project: "Proj".into() });
+        assert!(text.contains("Chat A") && text.contains("NOT from the user") && text.contains("hello b"));
+        assert_eq!(l.queued_for("b"), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn topic_remap_reaches_chat_meta_and_plans() {
+        use crate::topics::{Remap, Topics};
+        use serde_json::json;
+        let mut t = Topics::default();
+        t.add("P", "UI/Home").unwrap();
+        let meta = json!({
+            "c1": { "topic": "UI/Home", "topicProject": "P" },
+            "c2": { "topic": "UI", "topicProject": "P" },
+            "c3": { "topic": "UI/Home", "topicProject": "OTHER" },
+            "c4": { "name": "no topic" },
+        });
+        let r = t.rename("P", "UI", "Front").unwrap();
+        let mut ch = super::remap_meta_topics(&meta, "P", &r); ch.sort();
+        assert_eq!(ch, vec![("c1".to_string(), "Front/Home".to_string()), ("c2".to_string(), "Front".to_string())]);
+        // delete: chats land in the parent
+        let r = t.delete("P", "Front/Home").unwrap();
+        let meta2 = json!({ "c1": { "topic": "Front/Home", "topicProject": "P" } });
+        assert_eq!(super::remap_meta_topics(&meta2, "P", &r), vec![("c1".to_string(), "Front".to_string())]);
+        // a plan area follows the same remap
+        let mut p = crate::plan::Plans::default();
+        p.add_part("P", "UI/Home", "x").unwrap();
+        p.remap("P", &Remap { from: "UI".into(), to: "Front".into() });
+        assert_eq!(p.parts("P", "Front/Home").len(), 1);
+    }
+
+    #[test]
+    fn project_keys_and_area_chat() {
+        use super::{project_key, last_action_line, Project};
+        let ps = vec![Project { name: "A".into(), path: "D:/a".into() }, Project { name: "AB".into(), path: "D:/a/b".into() }];
+        assert_eq!(project_key(&ps, r"D:\a").as_deref(), Some("D:/a"));
+        assert_eq!(project_key(&ps, "d:/A/b/src").as_deref(), Some("D:/a/b"));
+        assert_eq!(project_key(&ps, "D:/ab"), None);
+        assert_eq!(project_key(&ps, "E:/a"), None);
+        assert_eq!(last_action_line(None, Some("Last: x")).as_deref(), Some("Last: x"));
+        assert_eq!(last_action_line(None, Some("")), None);
+    }
+
+    #[test]
+    fn kept_chats_delete_and_return() {
+        let mut k = super::KeptChats::default();
+        k.kept.insert("a".into());
+        assert!(!k.hides("a", false, 0.0), "not deleted: shown");
+        k.kept.remove("a"); k.deleted.insert("a".into(), 10_000.0);
+        assert!(k.hides("a", false, 9_000.0) && k.hides("a", false, 11_000.0), "idle, no activity since: stays hidden");
+        assert!(!k.hides("a", false, 20_000.0) && !k.deleted.contains_key("a"), "new activity: back, mark dropped");
+        k.deleted.insert("b".into(), 10_000.0);
+        assert!(!k.hides("b", true, 0.0) && k.deleted.is_empty(), "working / needs you again: back");
+        let j: super::KeptChats = serde_json::from_str("{}").unwrap();
+        assert!(j.kept.is_empty() && j.deleted.is_empty());
+    }
+
     #[test]
     fn board_chat_states() {
         use crate::board::ChatState as C;

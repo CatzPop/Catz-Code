@@ -60,8 +60,8 @@ fn session(i: usize, r: &Row, paths: &[Project]) -> SessionView {
         session_id: id_of(i), bg_id: None, remote_url: None, kind: "dashboard".into(), name: name.into(), cwd: paths[pi].path.clone(), live, level,
         label: match level { Level::You => "Needs you", Level::Busy => "Working", Level::Ready => "Done", Level::Done => "Closed", Level::Failed => "Limit hit" }.into(),
         last_activity: Some(act.into()), last_ts: NOW - ago * 1000.0, started_at: NOW - (ago + 900.0) * 1000.0,
-        tokens_today: Some(((i as u64 * 7919) % 190 * 1000 + 12_000, 20_000)), model: Some(["claude-opus-5-5", "claude-sonnet-5-5"][i % 2].into()),
-        agents_running: 0, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true, saved_model: None, add_dirs: vec![], branch: Some("main".into()), board_step: None,
+        tokens_today: Some(((i as u64 * 7919) % 190 * 1000 + 12_000, 20_000)), tokens_total: Some((i as u64 * 7919) % 190 * 3000 + 40_000), model: Some(["claude-opus-5-5", "claude-sonnet-5-5"][i % 2].into()),
+        agents_running: 0, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true, saved_model: None, saved_effort: None, add_dirs: vec![], branch: Some("main".into()), board_step: None,
     }
 }
 

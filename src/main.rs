@@ -311,11 +311,32 @@ fn save_window_state(ctx: &egui::Context) {
     let prev: Option<serde_json::Value> = prev.and_then(|s| serde_json::from_str(&s).ok());
     let (w, h, x, y) = if max {
         match &prev { Some(p) => (p["w"].as_f64().unwrap_or(1280.0), p["h"].as_f64().unwrap_or(820.0), p["x"].as_f64(), p["y"].as_f64()), None => (1280.0, 820.0, None, None) }
-    } else { (inner.width() as f64, inner.height() as f64, Some(outer.min.x as f64), Some(outer.min.y as f64)) };
+    } else { // egui points shrink with the UI zoom; the window is created in native points, so scale back
+        let z = ctx.zoom_factor() as f64;
+        (inner.width() as f64 * z, inner.height() as f64 * z, Some(outer.min.x as f64 * z), Some(outer.min.y as f64 * z))
+    };
     let s = serde_json::json!({ "w": w, "h": h, "x": x, "y": y, "max": max }).to_string();
-    if last.as_ref().is_some_and(|l| l.0 == s || l.1.elapsed() < std::time::Duration::from_millis(500)) { return; }
+    if last.as_ref().is_some_and(|l| l.0 == s) { return; }
+    if last.as_ref().is_some_and(|l| l.1.elapsed() < std::time::Duration::from_millis(500)) { ctx.request_repaint_after(std::time::Duration::from_millis(600)); return; } // else the final resize could go unsaved
     util::write_json(&window_file(), &serde_json::from_str(&s).unwrap());
     *last = Some((s, std::time::Instant::now()));
+}
+
+/// Remember the UI scale (Ctrl +/- / Ctrl wheel zoom): applied on the first frame, saved whenever it changes. Not for --shot copies.
+fn sync_zoom(ctx: &egui::Context) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<f32>> = Mutex::new(None);
+    if backend::PASSIVE.load(Ordering::Relaxed) { return; }
+    let file = util::data_dir().join("zoom.json");
+    let mut last = LAST.lock().unwrap();
+    let Some(prev) = *last else {
+        let saved = util::read_json(&file).and_then(|v| v["zoom"].as_f64()).map(|z| z as f32).filter(|z| (0.5..=3.0).contains(z));
+        if let Some(z) = saved { ctx.set_zoom_factor(z); }
+        *last = Some(saved.unwrap_or_else(|| ctx.zoom_factor()));
+        return;
+    };
+    let now = ctx.zoom_factor();
+    if (now - prev).abs() > 1e-4 { util::write_json(&file, &serde_json::json!({ "zoom": now })); *last = Some(now); }
 }
 
 /// Saved (size, position, maximized), if sane.
@@ -343,6 +364,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         save_window_state(ctx);
+        sync_zoom(ctx);
         let visible = ctx.input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested()) && self.shown;
         self.b.visible.store(visible, Ordering::Relaxed);
         self.notify(ctx);
@@ -449,8 +471,23 @@ fn send_from_args(args: &[String]) -> Option<i32> {
     }
 }
 
+/// `--areas-import <file>`: hand an areas seed file (`projects: { path: [area names] }`) to the running dashboard through `areas-inbox/`;
+/// it adds the missing areas only. Never opens a window and never writes `topics.json`. None = not this flag.
+fn areas_import_from_args(args: &[String]) -> Option<i32> {
+    let i = args.iter().position(|a| a == "--areas-import")?;
+    #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+    let Some(file) = args.get(i + 1) else { eprintln!("usage: catz-code --areas-import <seed file>"); return Some(2); };
+    let text = match std::fs::read_to_string(file) { Ok(t) => t, Err(e) => { eprintln!("not imported: can't read {file}: {e}"); return Some(1); } };
+    let seed = match topics::parse_seed(&text) { Ok(s) => s, Err(e) => { eprintln!("not imported: {e}"); return Some(2); } };
+    match topics::write_inbox(&topics::inbox_dir(&util::data_dir()), &text, util::now_ms()) {
+        Ok(_) => { println!("queued {} project(s): the running dashboard adds the missing areas within a second (result in areas-last-import.txt in its data folder)", seed.projects.len()); Some(0) }
+        Err(e) => { eprintln!("not imported: {e}"); Some(1) }
+    }
+}
+
 fn main() -> eframe::Result {
     update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
+    if let Some(code) = areas_import_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --areas-import: no window, tray or mutex
     if let Some(code) = send_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --send: a chat messages its linked peer; no window, tray or mutex
     if let Some(code) = chathost::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --chat-host: no window, tray or mutex
     if let Some(code) = chathost::selftest_host_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // the host process of --host-selftest
@@ -542,7 +579,8 @@ fn main() -> eframe::Result {
             ui_state.prefs.game = view == "game" || view.starts_with("game-");
             // --view home: the home view (memory only); pair it with --demo home|home-empty|home-one for fake data.
             ui_state.prefs.home = false; // home is the default UI, but any other --view still shoots the classic one
-            if view == "home" { ui_state.prefs.home = true; view = "overview".into(); }
+            // --view home-board|home-usage|home-new|home-first|home-<id>: the home view with that view open in its right panel.
+            if view == "home" { ui_state.prefs.home = true; view = "overview".into(); } else if let Some(v) = view.strip_prefix("home-") { ui_state.prefs.home = true; view = v.to_string(); }
             if view == "game" { view = "overview".into(); } else if let Some(v) = view.strip_prefix("game-") { view = v.to_string(); }
             // --view popup: show sample notification cards and screenshot that window instead.
             let mut popups = popup::Popups::default();

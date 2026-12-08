@@ -215,6 +215,8 @@ pub struct Layout {
     pub buttons: Vec<ActionButton>,
     pub folds: Vec<FoldBox>,
     pub news: Vec<NewBox>,
+    /// Project key -> its topic (area) names, for the "Move to area" menu and the area edit entries. Filled in every mode.
+    pub area_names: HashMap<String, Vec<String>>,
     pub bars: Vec<AreaBar>,
     pub quiet_head: Option<Pos2>,
     pub quiet: Vec<QuietChip>,
@@ -254,9 +256,17 @@ pub struct HomeState {
     pub project: Option<String>,
     /// Keyboard moved the selection: the tree scrolls this chat into view once, then clears it.
     pub scroll_to: Option<String>,
+    /// The add / rename area dialog (drawn by home.rs).
+    pub area_edit: Option<AreaEdit>,
 }
+
+/// `path` None = a new area in `project`; Some = renaming that area. `text` is what the box holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AreaEdit { pub project: String, pub path: Option<String>, pub text: String }
 impl HomeState {
     /// Search / status filter / hide-closed narrow the chats (the project filter alone does not).
+    /// Search / status filter drop projects with no matching chat; hide-closed alone keeps every project listed.
+    pub fn prunes(&self) -> bool { !self.search.trim().is_empty() || self.filter != ChatFilter::All }
     pub fn narrowed(&self) -> bool { !self.search.trim().is_empty() || self.filter != ChatFilter::All || self.hide_done }
     /// Does this chat pass the bar filters? (The project filter is applied on projects.)
     pub fn keeps(&self, s: &SessionView) -> bool {
@@ -307,6 +317,8 @@ pub enum HomeAction {
     MoveProjectBefore { path: String, before: Option<String> },
     AddLink { a: String, b: String },
     RemoveLink { a: String, b: String },
+    /// Open the add (`path` None) / rename area dialog. View-only.
+    EditArea { project: String, path: Option<String> },
     TopicAdd { project: String, path: String },
     TopicRename { project: String, path: String, name: String },
     TopicMove { project: String, path: String, parent: String },
@@ -329,6 +341,7 @@ impl HomeState {
             HomeAction::SetMode(m) => { self.mode = *m; true }
             HomeAction::SetCondensed(v) => { self.condensed = *v; true }
             HomeAction::ToggleArea(k) => { if !self.collapsed.remove(k) { self.collapsed.insert(k.clone()); } true }
+            HomeAction::EditArea { project, path } => { self.area_edit = Some(AreaEdit { project: project.clone(), path: path.clone(), text: path.clone().unwrap_or_default() }); true }
             HomeAction::ToggleFold(p) => { if !self.expanded.remove(p) { self.expanded.insert(p.clone()); } true }
             _ => false,
         }
@@ -364,6 +377,9 @@ impl HomeState {
 }
 
 // ---------- hit-testing
+/// The small "+ Area" button in a project box's bottom-right corner.
+pub fn add_area_rect(r: Rect) -> Rect { Rect::from_min_size(pos2(r.max.x - 60.0, r.max.y - 24.0), vec2(52.0, 18.0)) }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     None,
@@ -371,6 +387,7 @@ pub enum Hit {
     Button(String, ButtonKind, Option<String>),
     Fold(String),
     New(String),
+    AddArea(String),
     Delete(String),
     Close(String),
     Chat(String),
@@ -402,6 +419,7 @@ impl Layout {
         if let Some(c) = self.chats.iter().find(|c| c.rect.contains(p)) { return Hit::Chat(c.id.clone()); }
         if let Some(n) = self.nows.iter().find(|n| n.rect.contains(p)) { return Hit::Now(n.chat.clone()); }
         if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
+        if let Some(x) = self.projects.iter().find(|x| !x.path.is_empty() && add_area_rect(x.rect).contains(p)) { return Hit::AddArea(x.path.clone()); }
         if let Some(a) = self.areas.iter().find(|a| a.rect.contains(p)) { return Hit::Area { project: a.project.clone(), area: a.path.clone() }; }
         if let Some(x) = self.projects.iter().find(|x| x.rect.contains(p)) { return Hit::Project(x.path.clone()); }
         if let Some(q) = self.quiet.iter().find(|q| q.rect.contains(p)) { return Hit::Quiet(q.project.clone()); }
@@ -429,6 +447,7 @@ impl Layout {
             Hit::Button(chat, ButtonKind::Answer, _) => HomeAction::SelectChat(chat.clone()),
             Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
             Hit::New(p) => HomeAction::NewChat { project: Some(p.clone()) },
+            Hit::AddArea(p) => HomeAction::EditArea { project: p.clone(), path: None },
             Hit::Delete(id) => HomeAction::DeleteChat(id.clone()),
             Hit::Close(id) => HomeAction::CloseChat(id.clone()),
             Hit::Chat(id) | Hit::Now(id) => HomeAction::SelectChat(id.clone()),
@@ -473,7 +492,7 @@ pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail
     }
     if by_proj.contains_key("") { order.push((String::new(), "Other".into())); }
     if let Some(pf) = &st.project { order.retain(|(k, _)| k == pf); }
-    let narrowed = st.narrowed();
+    let narrowed = st.prunes();
     if narrowed { order.retain(|(k, _)| by_proj.get(k).is_some_and(|v| !v.is_empty())); }
     for lk in &snap.links { l.link_pairs.insert(pair(&lk.a, &lk.b)); }
     let linked_ids: HashSet<&str> = snap.links.iter().flat_map(|k| [k.a.as_str(), k.b.as_str()]).collect();
@@ -482,6 +501,7 @@ pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail
     l.no_match = none && (narrowed || st.project.is_some()) && !snap.sessions.is_empty();
     l.empty = none && !l.no_match && snap.plans.projects.is_empty();
 
+    for p in &snap.projects { l.area_names.insert(p.path.clone(), snap.topics.roots(&p.path).iter().map(|n| n.name.clone()).collect()); }
     let ctx = Ctx { snap, asks, st, now_ms, linked: &linked_ids };
     match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj, avail_w), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
 
@@ -508,7 +528,7 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
     ChatBox {
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
         status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st.condensed), close: close_rect(s, it.status, failed, rect, c.st.condensed), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
-        age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_today.map(|(a, b)| a + b), model: s.model.clone(),
+        age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_total.or(s.tokens_today.map(|(a, b)| a + b)), model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
     }
 }
@@ -623,7 +643,16 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
                     y += row_h;
                 }
             }
-            if rows.is_empty() { continue; }
+            if rows.is_empty() {
+                // A real area with no chats yet (just added): a bare box so it can be renamed, deleted and picked.
+                if area.is_empty() || collapsed || c.st.narrowed() || items.iter().any(|i| same(&i.area, area)) { continue; }
+                let arect = Rect::from_min_size(pos2(xa, y), vec2(W_A, AREA_H));
+                l.areas.push(AreaBox { project: key.clone(), path: area.clone(), label: area.clone(), rect: arect, count: 0, status: Status::Done });
+                first_cy.get_or_insert(arect.center().y);
+                last_cy = arect.center().y;
+                y += AREA_H + 6.0;
+                continue;
+            }
             let cy = (rows[0] + rows[rows.len() - 1]) / 2.0;
             let arect = Rect::from_center_size(pos2(xa + W_A / 2.0, cy), vec2(W_A, AREA_H));
             let count = items.iter().filter(|i| same(&i.area, area)).count();
@@ -755,6 +784,33 @@ mod tests {
     fn tree_layout(st: &HomeState) -> (Snapshot, Layout) { let (s, a) = demo(); let l = build(&s, &a, st, 1600.0, home_demo::NOW); (s, l) }
     fn no_overlap(rects: &[Rect]) {
         for (i, a) in rects.iter().enumerate() { for b in &rects[i + 1..] { assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "overlap {a:?} {b:?}"); } }
+    }
+
+    #[test]
+    fn area_editing_hits_and_empty_areas() {
+        let (mut s, a) = demo();
+        let proj = s.projects[0].path.clone();
+        std::sync::Arc::make_mut(&mut s.topics).add(&proj, "Brand New Area").unwrap();
+        let st = HomeState::default();
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        let ab = l.areas.iter().find(|x| x.project == proj && x.path == "Brand New Area").expect("empty area is on the tree");
+        assert_eq!(ab.count, 0);
+        assert!(l.area_names[&proj].iter().any(|n| n == "Brand New Area"));
+        let rects: Vec<Rect> = l.areas.iter().map(|x| x.rect).collect();
+        no_overlap(&rects);
+        let pb = l.projects.iter().find(|p| p.path == proj).unwrap();
+        let c = add_area_rect(pb.rect).center();
+        assert_eq!(l.hit(c), Hit::AddArea(proj.clone()));
+        let act = l.click(c).unwrap();
+        assert_eq!(act, HomeAction::EditArea { project: proj.clone(), path: None });
+        let mut st2 = HomeState::default();
+        assert!(st2.apply(&act));
+        assert_eq!(st2.area_edit.as_ref().map(|e| (e.project.as_str(), e.path.clone(), e.text.as_str())), Some((proj.as_str(), None, "")));
+        assert!(st2.apply(&HomeAction::EditArea { project: proj.clone(), path: Some("X".into()) }));
+        assert_eq!(st2.area_edit.unwrap().text, "X");
+        // narrowing the chats hides empty areas
+        let st3 = HomeState { search: "zzzz".into(), ..Default::default() };
+        assert!(build(&s, &a, &st3, 1600.0, home_demo::NOW).areas.iter().all(|x| x.count > 0));
     }
 
     #[test]

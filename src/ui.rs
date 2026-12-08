@@ -70,7 +70,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// Game mode: the whole window is the space scene (`game.rs`) instead of the cards and lists.
     pub game: bool,
     /// Home view (`home.rs`): the project tree + inspector instead of the list and chat window.
-    pub home: bool }
+    pub home: bool,
+    /// Home view: right panel (chat / inspector) width the user dragged out (None = automatic).
+    pub home_w: Option<f32> }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -84,13 +86,14 @@ impl Prefs {
             list_frac: v["listFrac"].as_f64().map(|w| w as f32), compact: v["compact"].as_bool().unwrap_or(false),
             closed_boards: v["closedBoards"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
             game: vstr(&v, "uiMode") == Some("game"), home: matches!(vstr(&v, "uiMode"), None | Some("home")), // home is the default; "classic" (saved by the Classic button) stays classic
+            home_w: v["homePanelW"].as_f64().map(|w| w as f32).filter(|w| w.is_finite() && *w > 0.0),
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project, "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
             "model": self.model, "mode": self.mode, "newProject": self.new_project, "listFrac": self.list_frac, "compact": self.compact,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "uiMode": if self.game { "game" } else if self.home { "home" } else { "classic" } }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "uiMode": if self.game { "game" } else if self.home { "home" } else { "classic" }, "homePanelW": self.home_w }));
     }
 }
 
@@ -133,9 +136,12 @@ pub struct Ui {
     answered: HashSet<String>, // request_ids already answered: hide their cards until the feed catches up
     req_owner: HashMap<String, String>, // request_id -> session id, so answers/qsel/answered can be cleaned per session
     new_effort: String, // new-chat screen: --effort for the chat about to start ("" = default); resets after each send
+    new_area: String, // new-chat screen: area (topic path) the chat is filed under once it starts ("" = let the dashboard suggest one)
+    new_pending: Option<(String, String)>, // (project, area) of the send in flight
     starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
     sel_feed_version: u64, // feed version when the session was selected; older feeds are stale
     sel_at: Instant,
+    meters_out: bool, // the plan meters in the top bar are hidden (memory only)
     text_focus_prev: bool, // a text field had focus at the end of the last frame (egui drops focus on Esc before we see it)
     popup_prev: bool, // a popup/menu was open at the end of the last frame
     /// `--shot --demo [perm|ask]` only: draw fake pending cards and subagents over the selected session (see demo_feed).
@@ -221,14 +227,15 @@ fn local_hour() -> u16 {
 impl Ui {
     pub fn new(b: Arc<Backend>) -> Self {
         let prefs = Prefs::load();
+        let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         Ui { b, md: CommonMarkCache::default(), sel: Sel::None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             scroll_to_sel: false, logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
-            new_effort: String::new(), starting: false, sel_feed_version: 0, sel_at: Instant::now(), text_focus_prev: false, popup_prev: false, demo: None,
-            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new(), game_world: None, home: Default::default() }
+            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), meters_out: false, text_focus_prev: false, popup_prev: false, demo: None,
+            list_w_seen: 0.0, win_w_seen: 0.0, list_dragging: false, board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_scrolled: None, board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), game: catz_game::GameView::new(), game_world: None, home }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -254,7 +261,7 @@ impl Ui {
             if !images.is_empty() { let a = self.attach.entry(key.clone()).or_default(); images.append(a); *a = images; }
             if key == "new" { self.starting = false; }
         }
-        if let Some(id) = self.b.take_select() { if self.starting { self.new_dirs.clear(); } self.select(Sel::Session(id)); }
+        if let Some(id) = self.b.take_select() { if self.starting { self.new_dirs.clear(); if let Some((p, a)) = self.new_pending.take() { if !a.is_empty() { self.b.chat_set_topic(&id, &p, &a); } } } self.select(Sel::Session(id)); }
         while let Ok((target, picked)) = self.dir_rx.try_recv() {
             let add = |list: &mut Vec<String>, cwd: &str| for d in &picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } };
             match target {
@@ -298,6 +305,8 @@ impl Ui {
             let mut home = std::mem::take(&mut self.home);
             let (b, demo) = (self.b.clone(), self.demo.clone());
             // Same filter choices as the classic list (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
+            // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).
+            if let Sel::Session(id) = &self.sel { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| &s.session_id == id) { home.state().sel_chat = Some(id.clone()); } }
             { let st = home.state(); st.search = self.search.clone(); st.hide_done = self.prefs.hide_done; st.project = self.prefs.project.clone();
               st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
             let home_snap = snap.clone();
@@ -306,10 +315,18 @@ impl Ui {
                 crate::home::Slot::Filters => self.home_filters(ui, &snap),
                 crate::home::Slot::Panel => self.game_panel(ui, &snap),
             });
+            // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
+            if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
             self.home = home;
             self.focus_search = false;
             match exit {
-                Some(crate::home::Exit::NewChat(p)) => { let p = p.unwrap_or_else(|| self.default_project(&snap)); self.select(Sel::New(p)); }
+                Some(crate::home::Exit::NewChat(p)) => {
+                    let p = p.unwrap_or_else(|| self.default_project(&snap));
+                    // Preset the new chat's area to the one selected in the tree (same project only).
+                    let st = self.home.state();
+                    self.new_area = if st.sel_project.as_deref() == Some(p.as_str()) { st.sel_area.clone().unwrap_or_default() } else { String::new() };
+                    self.select(Sel::New(p));
+                }
                 Some(crate::home::Exit::OpenChat(id)) => self.select(Sel::Session(id)),
                 Some(crate::home::Exit::RenameProject(p, n)) => self.rename_project = Some((p, n)),
                 None => {}
@@ -501,7 +518,9 @@ impl Ui {
         if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
             if on { self.select(Sel::None); } else { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); }
         }
+        if button(ui, if self.meters_out { "Show meters" } else { "Hide meters" }, Btn::Ghost, true).on_hover_text("Hide or show the plan usage meters in this bar").clicked() { self.meters_out = !self.meters_out; }
         ui.add_space(6.0);
+        if self.meters_out { return; }
         // Meters fill what's left, left to right; too narrow scrolls them sideways (scrollbar hidden), like the classic header.
         let w = ui.available_width();
         if w < 140.0 { return; } // no room (a side panel is open on a small window): Usage has the numbers
@@ -581,12 +600,12 @@ impl Ui {
             let right_id = egui::Id::new("header_right_w");
             let right_w = ui.data(|d| d.get_temp::<f32>(right_id)).unwrap_or(300.0) + ui.spacing().item_spacing.x * 2.0;
             let meters_w = (ui.available_width() - right_w).max(60.0);
-            egui::ScrollArea::horizontal().id_salt("meters").max_width(meters_w).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            if !self.meters_out { egui::ScrollArea::horizontal().id_salt("meters").max_width(meters_w).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     self.meters(ui, snap);
                 });
-            });
+            }); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = crate::UPDATE_READY.load(std::sync::atomic::Ordering::Relaxed);
                 if button(ui, if ready { "Restart to update" } else { "Restart" }, if ready { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Restart Catz Code. Running chats keep going and reconnect.").clicked() {
@@ -609,6 +628,7 @@ impl Ui {
                 if button(ui, "Game mode", Btn::Normal, false).on_hover_text("Show everything as a space scene: projects are stars, chats are planets").clicked() {
                     self.prefs.game = true; self.prefs.save();
                 }
+                if button(ui, if self.meters_out { "Show meters" } else { "Hide meters" }, Btn::Ghost, false).on_hover_text("Hide or show the plan usage meters in this bar").clicked() { self.meters_out = !self.meters_out; }
                 let on = self.sel == Sel::Usage;
                 if button(ui, "Usage", if on { Btn::Primary } else { Btn::Normal }, false).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() {
                     self.select(if on { Sel::None } else { Sel::Usage });
@@ -1150,6 +1170,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         let mut model = self.prefs.model.clone();
         let mut mode = self.prefs.mode.clone();
         let mut effort = self.new_effort.clone();
+        let mut area = self.new_area.clone();
         let pname = snap.projects.iter().find(|p| p.path == project).map(|p| p.name.clone()).unwrap_or_else(|| if project.is_empty() { "a project".into() } else { basename(&project) });
         let mut sent = false;
         let mut dir_act = DirAct::None;
@@ -1169,10 +1190,18 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         ui.add_space(8.0);
                     }
                     let projects = &snap.projects;
-                    let (pr, mo, md, da, ef) = (&mut project, &mut model, &mut mode, &mut dir_act, &mut effort);
+                    let (pr, mo, md, da, ef, area) = (&mut project, &mut model, &mut mode, &mut dir_act, &mut effort, &mut area);
                     let nd = self.new_dirs.clone();
                     sent = !self.starting && self.composer(ui, &key, false, false, |ui| {
                         *da = folders_combo(ui, "nc_proj", pr, &nd, projects, true);
+                        let names: Vec<&str> = snap.topics.roots(pr).iter().map(|n| n.name.as_str()).collect();
+                        if !names.is_empty() {
+                            let al = if area.is_empty() { "Area: auto".to_string() } else { format!("Area: {area}") };
+                            egui::ComboBox::from_id_salt("nc_area").selected_text(al).show_ui(ui, |ui| {
+                                if ui.selectable_label(area.is_empty(), "Auto (suggested from the title)").clicked() { area.clear(); }
+                                for n in names { if ui.selectable_label(area.eq_ignore_ascii_case(n), n).clicked() { *area = n.to_string(); } }
+                            });
+                        }
                         let dflt = default_model_label(pr);
                         let ml = if mo.is_empty() { dflt.as_str() } else { MODELS.iter().find(|m| m.0 == mo.as_str()).map_or("Default model", |m| m.1) };
                         egui::ComboBox::from_id_salt("nc_model").selected_text(ml).show_ui(ui, |ui| {
@@ -1191,10 +1220,11 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             });
         });
         self.new_effort = effort;
+        self.new_area = area;
         if model != self.prefs.model || mode != self.prefs.mode { self.prefs.model = model; self.prefs.mode = mode; self.prefs.save(); }
         match dir_act {
             DirAct::Add => self.pick_folders(ui.ctx(), None),
-            DirAct::Set(main, extras) => { if main != project && !self.prefs.model.is_empty() { self.prefs.model.clear(); self.prefs.save(); } project = main; self.new_dirs = extras; }
+            DirAct::Set(main, extras) => { if main != project { self.new_area.clear(); } if main != project && !self.prefs.model.is_empty() { self.prefs.model.clear(); self.prefs.save(); } project = main; self.new_dirs = extras; }
             DirAct::None => {}
         }
         if sent {
@@ -1205,6 +1235,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             self.drafts.remove(&key);
             let images = self.attach.remove(&key).unwrap_or_default();
             self.starting = true;
+            self.new_pending = Some((project.clone(), std::mem::take(&mut self.new_area)));
             let effort = Some(std::mem::take(&mut self.new_effort)).filter(|e| !e.is_empty());
             self.b.chat_send_e(None, &text, images, Some(&project), Some(self.prefs.mode.clone()), model, self.new_dirs.clone(), effort, &key);
         }
@@ -2535,7 +2566,7 @@ fn demo_sessions(snap: &mut Snapshot) {
         name: (*name).into(), cwd: paths[i % paths.len()].clone(), live: *live, level: *level,
         label: match level { Level::You => "Needs you", Level::Busy => "Working", Level::Ready => "Done", Level::Done => "Closed", Level::Failed => "Limit hit · resets 6:50am" }.into(),
         last_activity: Some((*act).into()), last_ts: now - ago_s * 1000.0, started_at: now - (ago_s + 600.0) * 1000.0,
-        tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), model: Some(models[i % models.len()].into()),
+        tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), tokens_total: Some((i as u64 * 7919) % 90 * 3000 + 5_000), model: Some(models[i % models.len()].into()),
         agents_running: if i % 6 == 1 { 2 } else { 0 }, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true,
         saved_model: None, saved_effort: None, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
         branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),

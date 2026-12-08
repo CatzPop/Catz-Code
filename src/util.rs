@@ -105,6 +105,17 @@ pub fn read_tail(file: &Path, bytes: u64) -> Vec<Value> {
     lines.filter_map(|l| if l.trim().is_empty() { None } else { serde_json::from_str(l).ok() }).collect()
 }
 
+/// Read the first `bytes` of a JSONL file and parse each complete line.
+pub fn read_head(file: &Path, bytes: u64) -> Vec<Value> {
+    let Ok(f) = fs::File::open(file) else { return vec![] };
+    let mut buf = Vec::new();
+    if f.take(bytes).read_to_end(&mut buf).is_err() { return vec![]; }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    lines.pop(); // last piece is probably partial or empty
+    lines.into_iter().filter_map(|l| if l.trim().is_empty() { None } else { serde_json::from_str(l).ok() }).collect()
+}
+
 /// Read newly appended bytes of a file from `offset`; returns complete lines and the new offset.
 pub fn read_from(file: &Path, offset: u64, size: u64) -> Option<(String, u64)> {
     let mut f = fs::File::open(file).ok()?;
@@ -368,8 +379,16 @@ pub fn write_png(path: &str, w: u32, h: u32, rgba: &[eframe::egui::Color32]) -> 
     std::fs::write(path, out)
 }
 
-/// What Claude Code picks when no `--model` is passed, as a label ("Default (Sonnet)"): the project's
-/// `.claude/settings.local.json`, then `.claude/settings.json`, then `~/.claude/settings.json`. Cached for a few seconds (called per frame).
+/// The `model` Claude Code uses when no `--model` is passed: the project's `.claude/settings.local.json`, then
+/// `.claude/settings.json`, then `~/.claude/settings.json`. None = nothing configured.
+pub fn default_model_setting(cwd: &str) -> Option<String> {
+    let mut files = vec![];
+    if !cwd.is_empty() { files.push(Path::new(cwd).join(".claude").join("settings.local.json")); files.push(Path::new(cwd).join(".claude").join("settings.json")); }
+    files.push(claude_dir().join("settings.json"));
+    files.iter().find_map(|f| read_json(f).and_then(|v| vstr(&v, "model").filter(|m| !m.is_empty()).map(String::from)))
+}
+
+/// `default_model_setting` as a label ("Default (Sonnet)"). Cached for a few seconds (called per frame).
 pub fn default_model_label(cwd: &str) -> String {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -377,11 +396,7 @@ pub fn default_model_label(cwd: &str) -> String {
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((t, s)) = cache.lock().unwrap().get(cwd) { if t.elapsed().as_secs() < 5 { return s.clone(); } }
-    let mut files = vec![];
-    if !cwd.is_empty() { files.push(Path::new(cwd).join(".claude").join("settings.local.json")); files.push(Path::new(cwd).join(".claude").join("settings.json")); }
-    files.push(claude_dir().join("settings.json"));
-    let m = files.iter().find_map(|f| read_json(f).and_then(|v| vstr(&v, "model").filter(|m| !m.is_empty()).map(String::from)));
-    let label = match m {
+    let label = match default_model_setting(cwd) {
         Some(m) => { let low = m.to_lowercase(); let a = ["opus", "fable", "sonnet", "haiku"].iter().find(|a| low == **a).map(|a| { let mut c = a.chars(); c.next().unwrap().to_uppercase().chain(c).collect::<String>() }); format!("Default ({})", a.unwrap_or_else(|| pretty_model(&m))) }
         None => "Default model".into(),
     };

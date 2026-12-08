@@ -436,35 +436,50 @@ pub fn task_glyph(ui: &mut egui::Ui, state: crate::board::TaskState) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Stop { Done, Current, Locked }
 
-/// One stop of the board pipeline: a 32px circle with the stage number (a tick when `label` is empty) at the left
-/// of a `w`-wide row, and the line running on to the next stop `gap` further right (none after the last one).
-pub fn stage_stop(ui: &mut egui::Ui, w: f32, gap: f32, label: &str, kind: Stop, last: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
-    let p = ui.painter();
-    let c = Pos2::new(rect.left() + 16.0, rect.center().y);
-    if !last { p.line_segment([Pos2::new(c.x + 26.0, c.y), Pos2::new(rect.right() + gap - 10.0, c.y)], Stroke::new(2.0, if kind == Stop::Done { OK } else { LINE2 })); }
-    let ink = match kind {
-        Stop::Done => { p.circle_filled(c, 16.0, OK); Color32::from_rgb(0x06, 0x24, 0x14) }
-        Stop::Current => { p.circle_stroke(c, 15.0, Stroke::new(2.0, ACCENT)); ACCENT2 }
-        Stop::Locked => { p.circle_stroke(c, 15.0, Stroke::new(2.0, LINE2)); DIM }
-    };
-    if label.is_empty() { p.line(vec![c + Vec2::new(-5.5, 0.5), c + Vec2::new(-1.5, 4.5), c + Vec2::new(6.0, -4.5)], Stroke::new(2.4, ink)); }
-    else { p.text(c, egui::Align2::CENTER_CENTER, label, bold(if label.len() > 2 { 11.0 } else { 13.5 }), ink); }
+/// Small square-cornered state label on a board card or list ("Needs you", "Current").
+pub fn label_chip(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
+    let g = ui.painter().layout_no_wrap(text.to_string(), semibold(10.5), color);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 17.0), Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, alpha(color, 0.18));
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
+    resp
 }
 
-/// Board tab: project colour dot · name · done/total. `on` = the board being shown.
-pub fn board_tab(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, total: usize, on: bool) -> Response {
+/// 3px progress bar across the available width (a board list's done share).
+pub fn thin_bar(ui: &mut egui::Ui, frac: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
+    ui.painter().rect_filled(rect, 1.5, white(0.07));
+    if frac > 0.0 { ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac.min(1.0), 3.0)), 1.5, color); }
+}
+
+/// Small padlock in front of a locked board list's name.
+pub fn lock_icon(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(13.0, 18.0), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    p.rect_filled(egui::Rect::from_center_size(c + Vec2::new(0.0, 3.0), Vec2::new(10.0, 7.5)), 2.0, color);
+    p.line(vec![c + Vec2::new(-3.0, -0.5), c + Vec2::new(-3.0, -2.6), c + Vec2::new(-1.8, -4.4), c + Vec2::new(0.0, -5.0), c + Vec2::new(1.8, -4.4), c + Vec2::new(3.0, -2.6), c + Vec2::new(3.0, -0.5)], Stroke::new(1.5, color));
+}
+
+/// Board tab: project colour dot · name · done/total · badge (count of tasks that need you, or are running). `on` = the board being shown.
+pub fn board_tab(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, total: usize, on: bool, badge: Option<(usize, Color32)>) -> Response {
     let g = ui.painter().layout_no_wrap(name.to_string(), if on { semibold(13.0) } else { FontId::proportional(13.0) }, TEXT);
     let cg = ui.painter().layout_no_wrap(format!("{done}/{total}"), FontId::proportional(11.5), DIM2);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0 + 8.0 + 8.0 + g.size().x + 8.0 + cg.size().x + 12.0, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0 + 8.0 + 8.0 + g.size().x + 8.0 + cg.size().x + if badge.is_some() { 24.0 } else { 0.0 } + 12.0, 34.0), Sense::click());
     let p = ui.painter();
     let hov = resp.hovered();
-    p.rect(rect, 17.0, if on { PANEL2 } else if hov { white(0.04) } else { Color32::TRANSPARENT }, Stroke::new(1.0, if on || hov { LINE2 } else { LINE }), egui::StrokeKind::Inside);
+    p.rect(rect, 17.0, if on { alpha(color, 0.2) } else if hov { white(0.04) } else { Color32::TRANSPARENT }, Stroke::new(if on { 1.5 } else { 1.0 }, if on { color } else if hov { LINE2 } else { LINE }), egui::StrokeKind::Inside);
     let y = rect.center().y;
     p.circle_filled(Pos2::new(rect.left() + 16.0, y), 4.0, color);
     let x = rect.left() + 28.0;
     p.galley_with_override_text_color(Pos2::new(x, y - g.size().y / 2.0), g.clone(), if on || hov { TEXT } else { DIM });
+    let bx = x + g.size().x + 8.0 + cg.size().x + 7.0;
     p.galley(Pos2::new(x + g.size().x + 8.0, y - cg.size().y / 2.0), cg, DIM2);
+    if let Some((n, col)) = badge {
+        let r = egui::Rect::from_min_size(Pos2::new(bx, y - 8.5), Vec2::new(17.0, 17.0));
+        p.rect_filled(r, 8.5, col);
+        p.text(r.center(), egui::Align2::CENTER_CENTER, n.min(99).to_string(), bold(10.5), Color32::from_rgb(0x14, 0x10, 0x06));
+    }
     if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     resp
 }
@@ -493,7 +508,8 @@ pub fn living_bg(ui: &egui::Ui, rect: Rect, level: Level, live: bool) {
     let t = if moving { animate(ui, rect) } else if live { ui.input(|i| i.time) as f32 } else { 0.0 };
     let k = match level { Level::Done => 0.55, Level::Ready => 0.85, _ => 1.0 };
     let p = ui.painter().with_clip_rect(rect);
-    let (w, h) = (rect.width(), rect.height());
+    // Orb layout follows a smoothed size, so dragging a panel edge glides them instead of speeding them up.
+    let (w, h) = (ui.ctx().animate_value_with_time(egui::Id::new("living_bg_w"), rect.width(), 0.6), ui.ctx().animate_value_with_time(egui::Id::new("living_bg_h"), rect.height(), 0.6));
     // Wash of colour from the top.
     let mut m = Mesh::default();
     let band = Rect::from_min_size(rect.min, Vec2::new(w, h * 0.55));

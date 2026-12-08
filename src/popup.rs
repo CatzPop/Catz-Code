@@ -42,7 +42,7 @@ impl Popups {
 
         let n = self.items.len() as f32;
         let size = Vec2::new(W + 2.0 * PAD, n * CARD_H + (n - 1.0) * GAP + 2.0 * PAD);
-        let pos = corner(ctx, size);
+        let pos = if self.shot.is_some() && std::env::var_os("POPUP_SHOT_ONSCREEN").is_none() { Pos2::new(-32000.0, -32000.0) } else { corner(ctx, size) }; // --shot: off-screen, never over the user's windows
         let vid = egui::ViewportId::from_hash_of("claude-dashboard-popups");
         let builder = egui::ViewportBuilder::default().with_title(TITLE).with_decorations(false).with_resizable(false)
             .with_taskbar(false).with_active(false).with_window_level(egui::WindowLevel::AlwaysOnTop)
@@ -195,6 +195,8 @@ fn grab_window(path: &str) -> Result<(), String> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+    // The window sits off-screen in --shot (never over the user's windows), so a screen grab would be empty.
+    if std::env::var_os("POPUP_SHOT_ONSCREEN").is_none() { return Err("popup view is not captured: it would have to pop up over your windows".into()); }
     let title: Vec<u16> = TITLE.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());

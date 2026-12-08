@@ -166,7 +166,8 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         body.truncate(len);
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         b.phone_seen.store(now_ms() as u64, Ordering::Relaxed);
-        let r = match path { "/api/send" => post_send(b, &v), "/api/answer" => post_answer(b, &v), "/api/stop" => post_stop(b, &v), _ => Err((404, "not found".into())) };
+        let r = match path { "/api/send" => post_send(b, &v), "/api/answer" => post_answer(b, &v), "/api/stop" => post_stop(b, &v),
+            "/api/mode" => post_mode(b, &v), "/api/model" => post_model(b, &v), "/api/close" => post_close(b, &v), "/api/board" => post_board(b, &v), "/api/restart" => post_restart(),  _ => Err((404, "not found".into())) };
         return match r {
             Ok(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
             Err((code, e)) => respond(&mut s, if code == 404 { "404 Not Found" } else { "400 Bad Request" }, "application/json", json!({ "error": e }).to_string().as_bytes()),
@@ -177,6 +178,8 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         .filter(|v| v.len() <= 200 && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_.|".contains(c)));
     // The app icon (public, no key needed): browser tab and Add to Home Screen.
     if path == "/favicon.ico" || path == "/icon.png" { return respond(&mut s, "200 OK", "image/png", include_bytes!("../assets/cat.png")); }
+    // Install-as-app manifest (public, holds nothing private; no start_url, so the browser installs the keyed link you opened).
+    if path == "/manifest.json" { return respond(&mut s, "200 OK", "application/manifest+json", br##"{"name":"Catz Code","short_name":"Catz Code","display":"standalone","background_color":"#0d0f14","theme_color":"#0d0f14","icons":[{"src":"/icon.png","sizes":"512x512","type":"image/png"}]}"##); }
     if q("t") != Some(token) { return respond(&mut s, "403 Forbidden", "text/plain; charset=utf-8", "This link is missing its key. Open \u{201c}Phone view\u{201d} from the dashboard's tray menu to get the right one.".as_bytes()); }
     match path {
         "/" => respond(&mut s, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
@@ -200,11 +203,43 @@ fn state_json(b: &Backend) -> Value {
         "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "live": s.live, "kind": s.kind,
         "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
         "canSend": can_send(s), "remote": if can_send(s) { None } else { s.remote_url.clone() },
+        "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step,
+        "topic": snap.chat_topics.get(&s.session_id), "lastAction": snap.last_action.get(&s.session_id),
     })).collect();
+    let lim = |l: &Option<crate::usage::Limit>| l.as_ref().map(|l| json!({ "pct": l.pct, "resets": l.resets_at, "stale": l.stale }));
+    let win = |w: &crate::usage::Window| json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests });
+    let usage = json!({ "five": lim(&snap.limits.five_hour), "week": lim(&snap.limits.seven_day), "fable": lim(&snap.limits.fable),
+        "h5": win(&snap.usage.last5h), "today": win(&snap.usage.today), "d7": win(&snap.usage.last7d),
+        "models": snap.usage.by_model_5h.iter().take(6).map(|(m, n)| json!({ "m": pretty_model(m), "n": n })).collect::<Vec<_>>(), "hourly": snap.usage.hourly });
+    // Boards: only projects the dashboard lists. `state` is the same word the PC board shows.
+    let mut boards: Vec<Value> = Vec::new();
+    for p in &snap.projects {
+        let Some((key, bd)) = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&p.path)) else { continue };
+        let tasks = snap.board_tasks.get(key);
+        let stages: Vec<Value> = bd.stages.iter().enumerate().map(|(i, st)| json!({ "title": st.title, "locked": bd.stage_locked(i), "done": bd.stage_done(i),
+            "steps": st.steps.iter().filter_map(|id| bd.step(*id)).map(|s| { let t = tasks.and_then(|t| t.get(&s.id));
+                json!({ "id": s.id, "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
+                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "session": t.and_then(|t| t.session.clone()) }) }).collect::<Vec<_>>() })).collect();
+        boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
+            "auto": snap.board_auto.on.contains(key) }));
+    }
+    let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly }));
     let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect();
     let modes: Vec<Value> = MODES.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let models: Vec<Value> = MODELS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
-    json!({ "ready": snap.ready, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "now": now_ms() })
+    // Links, topic tree, plan parts and shell commands (read only): the same data the PC's new home view shows.
+    let links: Vec<Value> = snap.links.iter().map(|l| json!({ "a": l.a, "b": l.b, "budget": l.budget, "max": l.max_budget, "queued": l.queued })).collect();
+    let topics = serde_json::to_value(&snap.topics.projects).unwrap_or(Value::Null);
+    let plans = serde_json::to_value(&snap.plans.projects).unwrap_or(Value::Null);
+    let console: serde_json::Map<String, Value> = snap.console.iter().map(|(id, v)| (id.clone(), Value::Array(v.iter().rev().take(5).rev().map(console_json).collect()))).collect();
+    json!({ "ready": snap.ready, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
+        "links": links, "topics": topics, "plans": plans, "console": console })
+}
+
+fn console_json(e: &crate::console::Entry) -> Value {
+    use crate::console::State;
+    let (state, code) = match e.state { State::Running => ("running", None), State::Exited(c) => ("exited", Some(c)), State::Failed(c) => ("failed", c), State::Killed => ("killed", None) };
+    json!({ "command": cut(&e.command, 300), "state": state, "code": code, "background": e.background, "live": e.live, "tail": cut(&e.output_tail, 600) })
 }
 
 /// Live sessions that aren't our chats are open in a terminal or running in the background: reply there.
@@ -252,12 +287,14 @@ fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "model": sv.and_then(|s| s.model.as_deref()).map(pretty_model), "agents": sv.map_or(0, |s| s.agents_running),
         "project": sv.map(|s| basename(&s.cwd)), "canSend": send_ok, "remote": if send_ok { None } else { sv.and_then(|s| s.remote_url.clone()) },
         "busy": chat.as_ref().is_some_and(|c| c.busy), "queued": chat.as_ref().map_or(0, |c| c.queued),
+        "ctx": sv.and_then(|s| s.context_pct), "branch": sv.and_then(|s| s.branch.clone()), "ours": chat.is_some() || sv.is_some_and(|s| s.is_our_chat),
+        "savedModel": sv.and_then(|s| s.saved_model.clone()),
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()) });
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
     let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));
     // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
-    let key = format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()));
+    let key = format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64));
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
     let items: Vec<Value> = sum.iter().flat_map(|s| s.feed.iter()).map(|f| json!({
         "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
@@ -313,6 +350,69 @@ fn post_stop(b: &Backend, v: &Value) -> PostResult {
     if b.phone_interrupt(&id) { Ok(json!({ "ok": true })) } else { Err(bad("That chat isn't running")) }
 }
 
+/// A chat the phone may change settings of: in the snapshot or running, and one of ours (not a terminal session).
+fn our_chat(b: &Backend, v: &Value) -> Result<String, (u16, String)> {
+    let id = vstr(v, "id").and_then(|id| resolve(b, id)).ok_or_else(gone)?;
+    let snap = b.snapshot.read().unwrap().clone();
+    let ours = b.chats.get(&id).is_some() || snap.sessions.iter().any(|s| s.session_id == id && s.is_our_chat);
+    if ours { Ok(id) } else { Err(bad("That chat isn't one the dashboard runs")) }
+}
+
+/// {id, mode}: save a chat's permission mode (applies when it next starts, like the PC).
+fn post_mode(b: &Backend, v: &Value) -> PostResult {
+    let id = our_chat(b, v)?;
+    let mode = vstr(v, "mode").unwrap_or("");
+    if !MODES.iter().any(|(m, _)| *m == mode) { return Err(bad("Unknown permission mode")); }
+    if crate::backend::PASSIVE.load(Ordering::Relaxed) { return Err(bad("Changing settings is off in a no-tokens run")); }
+    b.set_chat_mode(&id, mode);
+    Ok(json!({ "ok": true }))
+}
+
+/// {id, model}: switch a chat's model from its next turn.
+fn post_model(b: &Backend, v: &Value) -> PostResult {
+    let id = our_chat(b, v)?;
+    let model = vstr(v, "model").unwrap_or("");
+    if !MODELS.iter().any(|(m, _)| *m == model) { return Err(bad("Unknown model")); }
+    if crate::backend::PASSIVE.load(Ordering::Relaxed) { return Err(bad("Changing settings is off in a no-tokens run")); }
+    b.set_chat_model(&id, model);
+    Ok(json!({ "ok": true }))
+}
+
+/// {id}: close a dashboard chat (it can be picked up again by typing to it).
+/// Same path as the header's Restart button: chat hosts keep running, the new copy reattaches them.
+fn post_restart() -> PostResult {
+    if crate::backend::PASSIVE.load(Ordering::Relaxed) { return Err(bad("Restart is off in a no-tokens run")); }
+    crate::RESTART_CLICKED.store(true, Ordering::SeqCst);
+    Ok(json!({ "ok": true }))
+}
+
+fn post_close(b: &Backend, v: &Value) -> PostResult {
+    let id = our_chat(b, v)?;
+    if crate::backend::PASSIVE.load(Ordering::Relaxed) { return Err(bad("Closing is off in a no-tokens run")); }
+    b.chat_close(&id);
+    Ok(json!({ "ok": true }))
+}
+
+/// {project, step, mode?, model?}: start a chat for a board step that is "to do" and not locked behind an earlier stage.
+fn post_board(b: &Backend, v: &Value) -> PostResult {
+    let want = vstr(v, "project").unwrap_or("");
+    let snap = b.snapshot.read().unwrap().clone();
+    let proj = snap.projects.iter().find(|p| !want.is_empty() && norm_path(&p.path) == norm_path(want)).ok_or_else(|| bad("Pick one of your projects"))?;
+    let bd = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&proj.path)).map(|(_, bd)| bd.clone()).ok_or_else(|| bad("That project has no board"))?;
+    let id = v["step"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad("Missing step"))?;
+    let step = bd.step(id).ok_or_else(|| bad("That step isn't on the board"))?;
+    if step.status != crate::board::Status::Todo { return Err(bad("That step is already started or done")); }
+    if bd.stage_of(id).is_some_and(|i| bd.stage_locked(i)) { return Err(bad("An earlier stage isn't finished yet")); }
+    if let Some(e) = bd.errors.first() { return Err(bad(format!("Board file needs fixing first: {e}"))); }
+    let mode = vstr(v, "mode").filter(|m| !m.is_empty()).unwrap_or("auto");
+    if !MODES.iter().any(|(m, _)| *m == mode) { return Err(bad("Unknown permission mode")); }
+    let model = vstr(v, "model").unwrap_or("");
+    if !MODELS.iter().any(|(m, _)| *m == model) { return Err(bad("Unknown model")); }
+    if crate::backend::PASSIVE.load(Ordering::Relaxed) { return Err(bad("Starting steps is off in a no-tokens run")); }
+    b.board_start(&proj.path, id, Some(mode.to_string()), Some(model.to_string()).filter(|m| !m.is_empty()));
+    Ok(json!({ "ok": true }))
+}
+
 fn qr_svg(text: &str) -> String {
     use qrcodegen::{QrCode, QrCodeEcc};
     let Ok(qr) = QrCode::encode_text(text, QrCodeEcc::Medium) else { return String::new() };
@@ -338,6 +438,7 @@ h1{{font-weight:600;font-size:24px}}.qr{{background:#fff;display:inline-block;pa
 pub fn selftest(b: Arc<Backend>) -> bool {
     let port = PORT + 1;
     let b2 = b.clone();
+    if std::env::args().any(|a| a == "live") { crate::backend::PHONE_LIVE.store(true, std::sync::atomic::Ordering::SeqCst); }
     if let Err(e) = start(b, Ipv4Addr::LOCALHOST, port) { println!("FAIL start: {e}"); return false; }
     std::thread::sleep(Duration::from_secs(5)); // let the backend build its first snapshot
     let get = |path: &str| -> (String, String) {
@@ -373,6 +474,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let n = v["sessions"].as_array().map_or(0, |a| a.len());
     check("state", st.contains("200") && v["ready"] == true, format!("{st} · {n} sessions"));
+    check("state has links/topics/plans/console", v["links"].is_array() && v["topics"].is_object() && v["plans"].is_object() && v["console"].is_object(), String::new());
     let (st, _) = get(&format!("/api/feed?t={t}&id=..%2F..%2Fsecret"));
     check("bad id refused", st.contains("404"), st);
     if let Some(id) = v["sessions"].as_array().and_then(|a| a.iter().find(|s| s["live"] == true).or(a.first())).and_then(|s| s["id"].as_str()) {
@@ -404,6 +506,19 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     check("answer for unknown chat refused", st.contains("404"), st);
     let (st, _) = post("/api/stop", Some(&t), j, r#"{"id":"nope"}"#, None);
     check("stop for unknown chat refused", st.contains("404"), st);
+    let (st, _) = post("/api/restart", None, j, "{}", None);
+    check("restart without key refused", st.contains("403"), st);
+    for (route, body) in [("/api/mode", r#"{"id":"nope","mode":"auto"}"#), ("/api/model", r#"{"id":"nope","model":"opus"}"#), ("/api/close", r#"{"id":"nope"}"#)] {
+        let (st, _) = post(route, Some(&t), j, body, None);
+        check(&format!("{route} for unknown chat refused"), st.contains("404"), st);
+    }
+    let (st, _) = post("/api/mode", None, j, r#"{"id":"nope","mode":"auto"}"#, None);
+    check("/api/mode without key refused", st.contains("403"), st);
+    let (st, e) = post("/api/board", Some(&t), j, r#"{"project":"C:\\Windows","step":1}"#, None);
+    check("board start for a non-project refused", st.contains("400"), format!("{st} · {}", e["error"]));
+    let (st, _) = get("/manifest.json");
+    check("manifest is public", st.contains("200"), st);
+    check("state has usage and boards", v["usage"].is_object() && v["boards"].is_array(), String::new());
     let (st, _) = post("/api/send", Some(&t), j, "not json", None);
     check("bad json refused", st.contains("400"), st);
     let (st, _) = get(&format!("/api/send?t={t}"));
@@ -415,6 +530,12 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let body = json!({ "text": "hi", "project": p["path"], "model": "gpt" }).to_string();
         let (st, e) = post("/api/send", Some(&t), j, &body, None);
         check("model not in the list refused", st.contains("400"), format!("{st} · {}", e["error"]));
+        if !std::env::args().any(|a| a == "live") {
+            // A fully valid send to a real project must still be stopped by the no-tokens guard.
+            let body = json!({ "text": "hi", "project": p["path"], "mode": "auto", "model": "" }).to_string();
+            let (st, e) = post("/api/send", Some(&t), j, &body, None);
+            check("valid send refused in a no-tokens run", st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
+        }
     }
     check("state lists projects", v["projects"].is_array() && v["modes"].is_array(), format!("{} projects", v["projects"].as_array().map_or(0, |a| a.len())));
 

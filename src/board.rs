@@ -27,7 +27,13 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Step { pub id: u32, pub status: Status, pub title: String, pub body: String }
+pub struct Step {
+    pub id: u32, pub status: Status, pub title: String, pub body: String,
+    /// From an `Agent: <name>` line at the top of the step's text (not part of `body`): the Claude Code agent (`claude --agent`) suggested for its chat.
+    pub agent: Option<String>,
+    /// From an `Area: <name>` line as the last line of the step's text (not part of `body`): the area its chat is filed under.
+    pub area: Option<String>,
+}
 
 /// Steps that can run at the same time. Stages run in file order: one is locked until every stage before it is done.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,6 +57,8 @@ pub struct Board {
     pub staged: bool,
     /// Why the file can't be trusted for writes (bad step heading, duplicate number). Empty = fine.
     pub errors: Vec<String>,
+    /// Ids of the steps that aren't done and have no `Area:` line (their chats are filed by the stage title, else General).
+    pub no_area: Vec<u32>,
     pub raw: String,
 }
 
@@ -244,6 +252,24 @@ pub fn selftest() -> bool {
     let a = auto_step(&mut m, &done, &done_t, true, None, false, now);
     check("stage done -> the next stage starts, every task of it", ids(&a) == [3, 4] && matches!(&a[0], A::Start(h) if h.iter().all(|h| h.auto)));
     check("...and only once, though the tasks still read as ready", auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty());
+    // A chat that can't finish splits: the rest becomes a new stage right after its own, and its step is [x] in the same write.
+    let split = parse("# Board: t
+# Stage 1: A
+## [x] 1. a
+## [x] 2. b
+Done: x. Left: y.
+# Stage 2: Rest of 2
+## [ ] 6. b rest
+# Stage 3: B
+## [ ] 3. c
+## [ ] 4. d
+");
+    let split_t = split.tasks(|_| None);
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, None, false, now);
+    let a = auto_step(&mut m, &split, &split_t, true, None, false, now);
+    check("a split into a new stage auto-starts the rest, not the stage after it", split.errors.is_empty() && ids(&a) == [6] && matches!(&a[0], A::Start(h) if h.iter().all(|h| h.auto)));
+    check("...and only once", auto_step(&mut m, &split, &split_t, true, None, false, now).is_empty());
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, false, None, false, now);
     check("toggle off: nothing starts", auto_step(&mut m, &done, &done_t, false, None, false, now).is_empty() && auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty());
@@ -315,11 +341,19 @@ pub fn selftest() -> bool {
     auto_step(&mut m, &lim, &lim_t, false, hot, false, now + 2.0 * h);
     check("...but not hours later", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 5.0 * h).is_empty());
 
-    // Dashboard restart: its chats are gone, so they read as finished.
+    // Dashboard restart. Chats run in hosts that outlive it and are reattached before the first look,
+    // so only a chat whose host is really gone reads as finished.
     let dead_t = lim.tasks(chats(&[(3, C::Finished), (4, C::Finished)]));
-    check("restart: a task whose chat died shows as to check", dead_t[&3].state == T::Check && dead_t[&4].state == T::Check);
+    check("restart: a task whose host is gone shows as to check", dead_t[&3].state == T::Check && dead_t[&4].state == T::Check);
     let mut m = AutoMem::default();
     check("restart: nothing is started or continued", auto_step(&mut m, &lim, &dead_t, true, None, false, now).is_empty() && auto_step(&mut m, &lim, &dead_t, true, None, false, now + 9.0 * h).is_empty());
+    let kept_t = lim.tasks(chats(&[(3, C::Busy), (4, C::NeedsYou)]));
+    let mut m = AutoMem::default();
+    check("restart: a reattached chat keeps its task running / needing you", kept_t[&3].state == T::Running && kept_t[&4].state == T::NeedsYou);
+    check("...and nothing starts beside it", auto_step(&mut m, &lim, &kept_t, true, None, false, now).is_empty() && auto_step(&mut m, &lim, &kept_t, true, None, false, now + h).is_empty());
+    let mut m = AutoMem::default();
+    check("restart: a reattached limit-stopped chat waits for the reset showing now", auto_step(&mut m, &lim, &lim_t, true, hot, false, now).is_empty() && m.resume_at().get(&3) == Some(&(now + h)));
+    check("...then continues in its live host", auto_step(&mut m, &lim, &lim_t, true, None, false, now + 2.0 * h) == [A::Continue(3)]);
     println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
     ok
 }
@@ -349,6 +383,56 @@ fn parse_stage(line: &str) -> Option<String> {
     Some(rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')', ':', '-', ' ']).trim().to_string())
 }
 
+/// `# Stage One` / `# Stage - X`: starts like a stage heading but isn't one parse_stage accepts. Other words (`# Stage fright`) stay text.
+fn stage_error(line: &str) -> Option<String> {
+    let head = line.get(..7)?;
+    if !head.eq_ignore_ascii_case("# stage") { return None; }
+    let rest = &line[7..];
+    let spaced = rest.starts_with(char::is_whitespace);
+    let rest = rest.trim_start();
+    let first = rest.chars().next()?;
+    if !spaced && !first.is_ascii_punctuation() { return None; }
+    let word: String = rest.chars().take_while(|c| c.is_alphabetic()).collect::<String>().to_ascii_lowercase();
+    const NUMS: [&str; 20] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+    if (first.is_ascii_punctuation() && first != ':') || NUMS.contains(&word.as_str()) { Some(format!("Bad stage heading (write `# Stage 2: Title`): {line}")) } else { None }
+}
+
+/// `Agent: name` (also `**Agent:** name`, `` `name` ``) -> the agent name. Names are letters, digits, `-`, `_`, `:`, `.`.
+fn agent_line(line: &str) -> Option<String> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    let head = l.get(..6)?;
+    if !head.eq_ignore_ascii_case("agent:") { return None; }
+    let name = l[6..].trim().trim_start_matches(['*', '_']).trim().trim_matches(['`', '*', '_', '"']).trim();
+    (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))).then(|| name.to_string())
+}
+
+/// `Area: name` (also `**Area:** name`) -> the area name.
+fn area_line(line: &str) -> Option<String> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    let head = l.get(..5)?;
+    if !head.eq_ignore_ascii_case("area:") { return None; }
+    let name = l[5..].trim().trim_start_matches(['*', '_']).trim().trim_matches(['`', '*', '_', '"']).trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Names of the Claude Code agents a chat in `project` can run as: `<project>/.claude/agents/*.md` and `~/.claude/agents/*.md`
+/// (the `name:` in the file's front matter, else the file name). Sorted, no duplicates. Small directory reads: backend threads only.
+pub fn agents(project: &str) -> Vec<String> {
+    let mut dirs = vec![Path::new(project).join(".claude").join("agents")];
+    if let Some(h) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) { dirs.push(PathBuf::from(h).join(".claude").join("agents")); }
+    let mut out: Vec<String> = dirs.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).filter_map(|e| {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("md") { return None; }
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let front = text.trim_start().strip_prefix("---").and_then(|r| r.split("\n---").next()).unwrap_or("");
+        front.lines().find_map(|l| l.trim().strip_prefix("name:")).map(|n| n.trim().trim_matches(['"', '\'']).to_string()).filter(|n| !n.is_empty())
+            .or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+    }).collect();
+    out.sort_by_key(|a| a.to_lowercase());
+    out.dedup();
+    out
+}
+
 pub fn parse(raw: &str) -> Board {
     let mut b = Board { raw: raw.to_string(), ..Default::default() };
     let mut intro: Vec<&str> = vec![];
@@ -356,20 +440,32 @@ pub fn parse(raw: &str) -> Board {
     // Steps before the first stage heading (all of them in a file without stages), then the headed stages with their note lines.
     let mut lead: Vec<u32> = vec![];
     let mut stages: Vec<(Stage, Vec<&str>)> = vec![];
-    let flush = |cur: &mut Option<(Step, Vec<&str>)>, b: &mut Board| if let Some((mut s, body)) = cur.take() { s.body = body.join("\n").trim().to_string(); b.steps.push(s); };
+    let mut fenced = false;
+    let flush = |cur: &mut Option<(Step, Vec<&str>)>, b: &mut Board| if let Some((mut s, mut body)) = cur.take() {
+        // `Agent: <name>` as the first written line of a step suggests the agent its chat runs as.
+        if let Some(i) = body.iter().position(|l| !l.trim().is_empty()) { if let Some(a) = agent_line(body[i]) { s.agent = Some(a); body.remove(i); } }
+        // `Area: <name>` as the last written line files the step's chat under that area.
+        if let Some(i) = body.iter().rposition(|l| !l.trim().is_empty()) { if let Some(a) = area_line(body[i]) { s.area = Some(a); body.remove(i); } }
+        if s.area.is_none() && s.status != Status::Done { b.no_area.push(s.id); }
+        s.body = body.join("\n").trim().to_string(); b.steps.push(s);
+    };
     for line in raw.lines() {
         let line = line.trim_end_matches('\r');
-        if let Some(title) = parse_stage(line) {
-            flush(&mut cur, &mut b);
-            stages.push((Stage { title, ..Default::default() }, vec![]));
-            continue;
+        if line.trim_start().starts_with("```") { fenced = !fenced; }
+        if !fenced {
+            if let Some(title) = parse_stage(line) {
+                flush(&mut cur, &mut b);
+                stages.push((Stage { title, ..Default::default() }, vec![]));
+                continue;
+            }
+            if let Some(e) = stage_error(line) { b.errors.push(e); }
         }
         match parse_heading(line) {
             Some(Ok((status, id, title))) => {
                 flush(&mut cur, &mut b);
                 if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {id} appears twice")); }
                 match stages.last_mut() { Some((s, _)) => s.steps.push(id), None => lead.push(id) }
-                cur = Some((Step { id, status, title, body: String::new() }, vec![]));
+                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None }, vec![]));
             }
             other => {
                 if let Some(Err(e)) = other { b.errors.push(e); }
@@ -414,6 +510,34 @@ pub fn set_status(project: &str, id: u32, status: Status) -> Result<(), String> 
     Ok(())
 }
 
+/// The file text without step `id`: its heading and everything under it up to the next step or stage heading.
+/// A stage left with no steps keeps its heading line (it parses as nothing).
+pub fn without_step(raw: &str, id: u32) -> Result<String, String> {
+    let b = parse(raw);
+    if !b.errors.is_empty() { return Err(format!("Board file needs fixing first: {}", b.errors[0])); }
+    let (mut out, mut hit, mut skipping, mut fenced) = (String::with_capacity(raw.len()), false, false, false);
+    for line in raw.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        let was_fenced = fenced;
+        if bare.trim_start().starts_with("```") { fenced = !fenced; }
+        // Like `parse`: a step heading counts even inside a fence, a stage heading doesn't.
+        let is_step = matches!(parse_heading(bare), Some(Ok((_, i, _))) if i == id);
+        if is_step && !hit { hit = true; skipping = true; continue; }
+        if skipping && (matches!(parse_heading(bare), Some(Ok(_))) || (!(was_fenced || fenced) && parse_stage(bare).is_some())) { skipping = false; }
+        if !skipping { out.push_str(line); }
+    }
+    if !hit { return Err(format!("Step {id} isn't on the board")); }
+    Ok(out)
+}
+
+/// Read, drop one step, write. Runs on a backend job (file IO).
+pub fn delete_step(project: &str, id: u32) -> Result<(), String> {
+    let p = path_for(project);
+    let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
+    let new = without_step(&raw, id)?;
+    std::fs::write(&p, new).map_err(|e| format!("Couldn't save the board: {e}"))
+}
+
 /// The format, as told to Claude when it plans a board or is asked about one.
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\
 # Board: <plan name>\n<short notes about the overall goal>\n\n\
@@ -422,6 +546,8 @@ pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project
 ## [ ] 2. <another step of this stage>\n...\n\n\
 # Stage 2: <next stage title>\n\
 ## [ ] 3. <step>\n...\n\n\
+Optional: when one of the project's Claude Code agents (`.claude/agents/*.md` or `~/.claude/agents/*.md`) fits a step, put `Agent: <its name>` as the first line under that step's heading; the dashboard starts the step's chat as that agent. Use only agents that exist; leave the line out otherwise.\n\n\
+Every step ends with `Area: <name>` as its last line (after any `Model:` line): the area of the project its chat is filed under. Use one of the project's existing areas; a new name creates one.\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
 Status goes in the brackets: [ ] to do, [~] in progress, [x] done. Step numbers are fixed ids, unique in the whole file and counting on across stages: never renumber; a new step gets the next unused number. \
 Each step must fit in one session. Stages run in order; the steps of one stage may all run at the same time, in separate sessions. \
@@ -433,8 +559,12 @@ pub fn system_note() -> String {
     format!("This dashboard keeps a task board per project for work that spans several sessions. {FORMAT}\n\
 When the user says something like \"do step 3\" or \"work on board step 3\", read that step in BOARD.md and do it as if its text were their prompt: \
 change its heading to [~] when you start and to [x] only when it's finished and verified. \
-When asked to plan work that will take several sessions, write the steps to the board instead of giving prompts to paste.")
+When asked to plan work that will take several sessions, write the steps to the board instead of giving prompts to paste. {UNFINISHED}")
 }
+
+/// What a chat does with a step it can't finish (step prompts and `system_note`). A step left [~] reads as "to check" and stalls auto-advance;
+/// [x] written together with the new stage is what starts the next stage early. Keep the wording in line with the Manager's hooks/board-guard.js.
+pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage, written so a fresh chat can start from it, AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage is in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
 
 /// `system_note()` saved under the app's data folder, for `--append-system-prompt-file`. None if it can't be written.
 pub fn note_file() -> Option<PathBuf> {
@@ -487,6 +617,31 @@ mod tests {
     }
 
     #[test]
+    fn area_line_is_the_last_line_and_left_out_of_the_prompt() {
+        let raw = "## [ ] 1. A\nAgent: x\nFind it.\nModel: Opus\nArea: Dev board\n\n## [ ] 2. B\nDo it.\n**Area:** `Phone`\r\n## [ ] 3. C\nArea: first\nthen text\n## [ ] 4. D\nno line\n## [x] 5. E\nold\n";
+        let b = parse(raw);
+        let a = |i: usize| (b.steps[i].area.as_deref(), b.steps[i].body.as_str());
+        assert_eq!(a(0), (Some("Dev board"), "Find it.\nModel: Opus"));
+        assert_eq!(a(1), (Some("Phone"), "Do it."));
+        assert_eq!(a(2), (None, "Area: first\nthen text"));
+        assert_eq!(a(3), (None, "no line"));
+        assert_eq!(b.no_area, vec![3, 4], "open steps without a line are flagged, done ones are not");
+    }
+
+    #[test]
+    fn agent_line_is_read_and_left_out_of_the_prompt() {
+        let raw = "## [ ] 1. A\r\n\r\nAgent: investigator\r\nFind the bug.\r\n## [ ] 2. B\n**Agent:** `code-reviewer`\n## [ ] 3. C\nDo it.\nAgent: late\n## [ ] 4. D\nAgent: two words\n";
+        let b = parse(raw);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!((b.steps[0].agent.as_deref(), b.steps[0].body.as_str()), (Some("investigator"), "Find the bug."));
+        assert_eq!((b.steps[1].agent.as_deref(), b.steps[1].body.as_str()), (Some("code-reviewer"), ""));
+        assert_eq!((b.steps[2].agent.as_deref(), b.steps[2].body.as_str()), (None, "Do it.\nAgent: late"));
+        assert_eq!(b.steps[3].agent, None);
+        assert_eq!(parse(SAMPLE).steps.iter().filter(|s| s.agent.is_some()).count(), 0);
+        assert_eq!(with_status(raw, 1, Status::Done).unwrap(), raw.replacen("## [ ] 1.", "## [x] 1.", 1));
+    }
+
+    #[test]
     fn crlf_and_status_edit() {
         let raw = SAMPLE.replace('\n', "\r\n");
         let b = parse(&raw);
@@ -495,6 +650,18 @@ mod tests {
         assert_eq!(out, raw.replace("## [ ] 3: Enemies", "## [x] 3: Enemies"));
         assert!(out.contains("\r\n## [x] 3"));
         assert!(with_status(&raw, 9, Status::Done).is_err());
+    }
+
+    #[test]
+    fn delete_step_drops_heading_and_body_only() {
+        let raw = "# Board: x\n\n# Stage 1: A\n## [ ] 1. one\nbody 1\n```\n# Stage 7: fake\n```\n\n## [ ] 2. two\nbody 2\n\n# Stage 2: B\n## [ ] 3. three\nbody 3\n";
+        let out = without_step(raw, 1).unwrap();
+        assert_eq!(out, "# Board: x\n\n# Stage 1: A\n## [ ] 2. two\nbody 2\n\n# Stage 2: B\n## [ ] 3. three\nbody 3\n");
+        let out = without_step(raw, 2).unwrap();
+        assert!(out.contains("# Stage 2: B\n## [ ] 3. three") && !out.contains("body 2") && out.contains("body 1"));
+        assert_eq!(parse(&without_step(raw, 3).unwrap()).steps.len(), 2);
+        assert!(without_step(raw, 9).is_err());
+        assert!(!without_step(raw, 1).unwrap().contains("fake"));
     }
 
     #[test]
@@ -594,5 +761,24 @@ mod tests {
         assert_eq!(parse_stage("# STAGE 12").as_deref(), Some(""));
         assert_eq!(parse("# Board: x\n# Stage 1: A\n## [ ] 1. a\n# Stages of grief\n").steps[0].body, "# Stages of grief");
         assert!(parse("").stages.is_empty() && parse("").current_stage().is_none());
+    }
+
+    #[test]
+    fn bad_stage_headings_are_errors() {
+        for bad in ["# Stage One", "# stage TWENTY: x", "# Stage - X", "# Stage (x)", "# Stage. x"] {
+            assert!(!parse(&format!("# Stage 1: A\n## [ ] 1. a\n{bad}\n## [ ] 2. b\n")).errors.is_empty(), "{bad}");
+        }
+        for ok in ["# Stage fright", "# Stages of the plan", "# Stage 2: x", "# Stage: x", "# Stage", "# Stage twentyone"] {
+            assert!(parse(&format!("## [ ] 1. a\n{ok}\n")).errors.is_empty(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn stage_headings_in_fences_are_text() {
+        let b = parse("# Stage 1: A\n## [ ] 1. a\n```\n# Stage 2: B\n# Stage One\n```\n## [ ] 2. b\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!(b.stages.len(), 1);
+        assert_eq!(b.stages[0].steps, vec![1, 2]);
+        assert_eq!(b.step(1).unwrap().body, "```\n# Stage 2: B\n# Stage One\n```");
     }
 }

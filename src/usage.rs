@@ -9,7 +9,7 @@ const WEEK: f64 = 7.0 * 24.0 * 3600e3;
 
 struct Ev { ts: f64, model: String, sid: String, inp: u64, out: u64, cr: u64, cc: u64 }
 #[derive(Default)]
-struct FileRec { offset: u64, events: Vec<Ev> }
+struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache writes over the whole file (not cut to a week) */ totals: HashMap<String, u64> }
 
 #[derive(Default)]
 pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<String> }
@@ -24,6 +24,8 @@ pub struct UsageSummary {
     pub last7d: Window,
     pub by_model_5h: Vec<(String, u64)>,
     pub per_session_today: HashMap<String, (u64, u64)>, // sid -> (output, input incl. cache)
+    /// sid -> output + input + cache writes since the session began (cache reads left out); only for transcripts this scanner read.
+    pub per_session_total: HashMap<String, u64>,
     pub hourly: [u64; 24],
     /// The last hour in 5-minute slices, oldest first.
     pub last_hour: [Window; 12],
@@ -60,8 +62,9 @@ impl UsageScanner {
                 if u.is_null() { continue; }
                 if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { if !self.seen.insert(id.to_string()) { continue; } }
                 let Some(ts) = vstr(&e, "timestamp").and_then(parse_iso) else { continue };
-                if ts < cutoff { continue; }
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                *rec.totals.entry(vstr(&e, "sessionId").unwrap_or("").to_string()).or_default() += n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens");
+                if ts < cutoff { continue; }
                 rec.events.push(Ev { ts, model: vstr(m, "model").unwrap_or("?").to_string(), sid: vstr(&e, "sessionId").unwrap_or("").to_string(),
                     inp: n("input_tokens"), out: n("output_tokens"), cr: n("cache_read_input_tokens"), cc: n("cache_creation_input_tokens") });
             }
@@ -77,6 +80,7 @@ impl UsageScanner {
         let mut s = UsageSummary::default();
         let mut by_model: HashMap<String, u64> = HashMap::new();
         for rec in self.files.values() {
+            for (sid, t) in &rec.totals { *s.per_session_total.entry(sid.clone()).or_default() += t; }
             for ev in &rec.events {
                 let add = |w: &mut Window| { w.input += ev.inp; w.output += ev.out; w.cache_read += ev.cr; w.cache_write += ev.cc; w.requests += 1; };
                 if ev.ts >= now - WEEK { add(&mut s.last7d); }

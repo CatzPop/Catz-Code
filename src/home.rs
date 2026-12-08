@@ -3,7 +3,7 @@
 use crate::backend::{Backend, Snapshot};
 use crate::home_layout::{self as hl, Ask, AskKind, HomeAction, HomeState, Mode, Status};
 use crate::look::{self, Btn};
-use crate::ui::{BG, DIM, TEXT};
+use crate::ui::{BG, TEXT};
 use eframe::egui::{self, Color32, Margin, RichText};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ pub struct HomeView {
     /// `--shot --demo home*`: the fake data, built once.
     demo: Option<(String, Arc<Snapshot>, HashMap<String, Ask>)>,
     /// Chat panel width the user dragged out (None = automatic: the tree gets what it needs, the chat the rest).
-    user_w: Option<f32>,
+    pub user_w: Option<f32>,
     /// Chat ids in the tree's drawing order (last frame): what J/K walk.
     pub order: Vec<String>,
 }
@@ -73,7 +73,7 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanRemovePart { project, area, id } => b.plan_remove_part(&project, &area, id),
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
-        SelectChat(_) | OpenChat(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | NewChat { .. } | RenameProject { .. } => {}
+        SelectChat(_) | OpenChat(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } => {}
     }
 }
 
@@ -109,16 +109,12 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         ui.horizontal(|ui| {
             ui.label(RichText::new("Catz Code").size(16.0).strong().color(TEXT));
             ui.add_space(14.0);
-            let count = |s: Status| snap.sessions.iter().filter(|x| hl::status_of(x) == s).count();
-            let (need, work) = (count(Status::Need), count(Status::Work));
             for (m, label) in [(Mode::Tree, "Tree"), (Mode::Status, "By status")] { if look::seg_item(ui, label, v.st.mode == m, None).clicked() { acts.push(HomeAction::SetMode(m)); } }
             ui.add_space(6.0);
             egui::ComboBox::from_id_salt("home_chat_density").selected_text(if v.st.condensed { "Chats: condensed" } else { "Chats: full" }).show_ui(ui, |ui| {
                 if ui.selectable_label(!v.st.condensed, "Full").clicked() { acts.push(HomeAction::SetCondensed(false)); }
                 if ui.selectable_label(v.st.condensed, "Condense all").clicked() { acts.push(HomeAction::SetCondensed(true)); }
             });
-            ui.add_space(10.0);
-            ui.label(RichText::new(format!("{need} need you · {work} working · {} chats", snap.sessions.len())).size(12.5).color(DIM));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if look::button(ui, "+ New chat", Btn::Primary, true).on_hover_text("Ctrl+N").clicked() { acts.push(HomeAction::NewChat { project: v.st.sel_project.clone() }); }
                 // The app's part of the bar (menu, Dev board, Usage, meters), right of the counts.
@@ -169,6 +165,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         egui::ScrollArea::both().id_salt("home-tree").auto_shrink([false, false]).show(ui, |ui| { acts.extend(crate::home_tree::show(ui, &l, &mut v.st)); });
     });
 
+    area_dialog(ui.ctx(), &mut v.st, &mut acts);
     for a in acts {
         if let HomeAction::NewChat { project } = &a { exit = exit.or(Some(Exit::NewChat(project.clone()))); continue; }
         // With a chat panel open the inspector (and its Open chat button) is hidden: picking another chat swaps the panel to it.
@@ -179,4 +176,33 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         if demo_home.is_none() { run(b, &snap, a); }
     }
     exit
+}
+
+/// The add / rename area box (a small centred window). Enter or OK sends `TopicAdd` / `TopicRename`; Esc or Cancel closes it.
+fn area_dialog(ctx: &egui::Context, st: &mut HomeState, acts: &mut Vec<HomeAction>) {
+    let Some(mut ed) = st.area_edit.take() else { return };
+    let renaming = ed.path.is_some();
+    let check = crate::topics::check_name(&ed.text);
+    let (mut ok, mut cancel) = (false, ctx.input(|i| i.key_pressed(egui::Key::Escape)));
+    egui::Window::new(if renaming { "Rename area" } else { "New area" }).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut ed.text).desired_width(240.0).hint_text("Area name"));
+        if !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+        if r.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) { ok = true; }
+        if let (Err(e), false) = (&check, ed.text.trim().is_empty()) { ui.label(RichText::new(e.as_str()).size(11.5).color(crate::ui::BAD)); }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(check.is_ok(), egui::Button::new(if renaming { "Rename" } else { "Add" })).clicked() { ok = true; }
+            if ui.button("Cancel").clicked() { cancel = true; }
+        });
+    });
+    if cancel { return; }
+    if ok {
+        if let Ok(name) = check {
+            acts.push(match &ed.path {
+                Some(p) => HomeAction::TopicRename { project: ed.project.clone(), path: p.clone(), name },
+                None => HomeAction::TopicAdd { project: ed.project.clone(), path: name },
+            });
+            return;
+        }
+    }
+    st.area_edit = Some(ed);
 }

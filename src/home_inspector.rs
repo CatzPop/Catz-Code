@@ -107,6 +107,7 @@ pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, S
     let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)" } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" } }.to_string())];
     if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
+    if let Some(t) = s.tokens_total { v.push(("Tokens (session)", tokens_label(t))); }
     if let Some((i, o)) = s.tokens_today { v.push(("Tokens today", tokens_label(i + o))); }
     if let Some(c) = s.context_pct { v.push(("Context", format!("{c:.0}% used"))); }
     if let Some(b) = s.branch.as_deref().filter(|b| !b.is_empty()) { v.push(("Branch", b.to_string())); }
