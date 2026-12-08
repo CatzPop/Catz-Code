@@ -49,7 +49,7 @@ impl Subject {
 pub enum Tone { Run, Ok, Bad, Dim }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ConsoleRow { pub command: String, pub state: String, pub tone: Tone, pub background: bool, pub live: bool, pub tail: Vec<String> }
+pub struct ConsoleRow { pub running: bool, pub command: String, pub state: String, pub tone: Tone, pub background: bool, pub live: bool, pub tail: Vec<String> }
 
 pub fn state_text(s: State) -> (String, Tone) {
     match s {
@@ -68,11 +68,14 @@ pub fn tail_lines(s: &str, n: usize) -> Vec<String> {
     lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
 }
 
-/// Newest first, at most `MAX_ENTRIES`.
+/// Everything still running first (never cut), then finished ones; each group newest first, finished ones fill up to `MAX_ENTRIES`.
 pub fn console_rows(entries: &[Entry]) -> Vec<ConsoleRow> {
-    entries.iter().rev().take(MAX_ENTRIES).map(|e| {
+    let running = entries.iter().rev().filter(|e| e.is_running());
+    let n_run = entries.iter().filter(|e| e.is_running()).count();
+    let done = entries.iter().rev().filter(|e| !e.is_running()).take(MAX_ENTRIES.saturating_sub(n_run));
+    running.chain(done).map(|e| {
         let (state, tone) = state_text(e.state);
-        ConsoleRow { command: if e.command.trim().is_empty() { e.description.clone() } else { e.command.trim().to_string() }, state, tone, background: e.background, live: e.live, tail: tail_lines(&e.output_tail, TAIL_LINES) }
+        ConsoleRow { running: e.is_running(), command: if e.command.trim().is_empty() { e.description.clone() } else { e.command.trim().to_string() }, state, tone, background: e.background, live: e.live, tail: tail_lines(&e.output_tail, TAIL_LINES) }
     }).collect()
 }
 
@@ -266,9 +269,12 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, sub: &Subject, n
 fn tab_console(ui: &mut egui::Ui, snap: &Snapshot, sub: &Subject) {
     let Subject::Chat { id, .. } = sub else { ui.label(RichText::new("The console shows one chat's shell commands. Pick a chat.").color(DIM)); return };
     let rows = snap.console.get(id).map(|e| console_rows(e)).unwrap_or_default();
-    if rows.is_empty() { ui.label(RichText::new("No shell commands from this chat yet.").color(DIM)); return; }
+    section(ui, "RUNNING NOW");
+    if !rows.iter().any(|r| r.running) { ui.label(RichText::new("Nothing running. Programs and commands this chat starts show up here while they run.").size(12.0).color(DIM2)); }
     for (i, r) in rows.iter().enumerate() {
+        if !r.running && (i == 0 || rows[i - 1].running) { section(ui, "EARLIER"); }
         ui.push_id(("home-con", i), |ui| card(ui, |ui| {
+            if !r.running { ui.multiply_opacity(0.7); }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("●").color(tone_color(r.tone)).size(11.0));
                 ui.label(RichText::new(&r.state).font(look::semibold(11.5)).color(tone_color(r.tone)));
@@ -385,11 +391,14 @@ mod tests {
     }
 
     #[test]
-    fn console_rows_newest_first_capped_with_tail() {
-        let many: Vec<Entry> = (0..20).map(|i| entry(&format!("cmd {i}"), State::Exited(0), "")).collect();
+    fn console_rows_running_first_then_newest_capped_with_tail() {
+        let mut many: Vec<Entry> = vec![entry("server", State::Running, "listening")];
+        many.extend((0..20).map(|i| entry(&format!("cmd {i}"), State::Exited(0), "")));
         let rows = console_rows(&many);
         assert_eq!(rows.len(), MAX_ENTRIES);
-        assert_eq!(rows[0].command, "cmd 19");
+        assert!(rows[0].running && rows[0].command == "server", "an old running program stays on top");
+        assert_eq!(rows[1].command, "cmd 19");
+        assert!(rows[1..].iter().all(|r| !r.running));
         let r = console_rows(&[entry("make", State::Failed(Some(2)), "a\nb\nc\nd\ne\nf\ng\nh\n\n")]);
         assert_eq!(r[0].tail, vec!["c", "d", "e", "f", "g", "h"]);
         assert_eq!((r[0].state.as_str(), r[0].tone), ("failed 2", Tone::Bad));

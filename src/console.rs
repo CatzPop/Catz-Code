@@ -135,6 +135,28 @@ fn notification_texts(e: &Value) -> Vec<&str> {
     v.into_iter().filter(|t| t.contains("<task-notification>")).collect()
 }
 
+/// A user line that is a typed prompt (not a tool result, a task notification or a meta line).
+fn is_prompt(e: &Value) -> bool {
+    if e["isMeta"].as_bool() == Some(true) { return false; }
+    match &e["message"]["content"] {
+        Value::String(t) => !t.contains("<task-notification>"),
+        Value::Array(a) => !a.is_empty() && a.iter().all(|c| s(c, "type") != Some("tool_result")) && a.iter().any(|c| s(c, "type") == Some("text") && !s(c, "text").unwrap_or("").contains("<task-notification>")),
+        _ => false,
+    }
+}
+
+/// Keep every running entry and the last `finished` finished ones (order kept), so a long-running program never drops out.
+pub fn keep_recent(entries: &mut Vec<Entry>, finished: usize) {
+    let done = entries.iter().filter(|e| !e.is_running()).count();
+    let mut skip = done.saturating_sub(finished);
+    entries.retain(|e| if e.is_running() || skip == 0 { true } else { skip -= 1; false });
+}
+
+/// The chat's process is gone: nothing it started can still be running (no closing line will ever come).
+pub fn settle_dead(entries: &mut [Entry]) {
+    for en in entries.iter_mut().filter(|e| e.is_running()) { en.state = State::Killed; }
+}
+
 /// Build the console entries (oldest first) from transcript / `.out` lines in file order. `tail_lines`: lines of output kept per entry.
 pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
     let mut out: Vec<Entry> = vec![];
@@ -161,6 +183,10 @@ pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
         }
         let ty = s(e, "type").unwrap_or("");
         let content = e["message"]["content"].as_array();
+        if ty == "user" && is_prompt(e) {
+            // A new prompt means the turn ended: a foreground call still open was interrupted (its result never came).
+            for en in out.iter_mut().filter(|en| !en.background && en.is_running()) { en.state = State::Killed; en.ts_end = ts.clone(); }
+        }
         if ty == "assistant" {
             for c in content.into_iter().flatten() {
                 if s(c, "type") != Some("tool_use") { continue; }
@@ -301,6 +327,36 @@ mod tests {
         let e = parse_jsonl(&t, 5);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].output_tail, "x\ny\nwarn");
+    }
+
+    #[test]
+    fn prompt_closes_open_foreground_only() {
+        let l = vec![
+            tu("f", "Bash", json!({"command":"sleep 99"})),
+            tu("tb", "Bash", json!({"command":"srv","run_in_background":true})),
+            tr("tb", "Command running in background with ID: b1. Output is being written to: C:/t/b1.output. You will be notified", false, Value::Null),
+            json!({"type":"user","message":{"content":NOTE.replace("tb", "zz").replace("b1", "zz")}}),
+        ];
+        let e = parse_entries(&l, 5);
+        assert!(e[0].is_running() && e[1].is_running(), "a notification is not a prompt");
+        let mut l2 = l.clone(); l2.push(json!({"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}));
+        let e = parse_entries(&l2, 5);
+        assert_eq!(e[0].state, State::Killed);
+        assert!(e[1].is_running(), "background task outlives the turn");
+    }
+
+    #[test]
+    fn keep_recent_never_drops_running() {
+        let mut l = vec![tu("old", "Bash", json!({"command":"srv","run_in_background":true})),
+            tr("old", "Command running in background with ID: b1. Output is being written to: C:/t/b1.output.", false, Value::Null)];
+        for i in 0..30 { let id = format!("c{i}"); l.push(tu(&id, "Bash", json!({"command":"ls"}))); l.push(tr(&id, "x", false, Value::Null)); }
+        let mut e = parse_entries(&l, 5);
+        keep_recent(&mut e, 20);
+        assert_eq!(e.len(), 21);
+        assert_eq!(e[0].tool_id, "old");
+        assert_eq!(e[20].tool_id, "c29");
+        settle_dead(&mut e);
+        assert_eq!(e[0].state, State::Killed);
     }
 
     #[test]

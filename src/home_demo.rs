@@ -93,7 +93,7 @@ pub fn demo_snapshot() -> Snapshot {
     plans.add_part(&projects[1].path, "Transcode", "Hardware presets").unwrap();
 
     let mut console = HashMap::new();
-    console.insert(by_title("Erosion pass"), vec![entry(1, "cargo run --example erosion", State::Running, "generating 2048² heightmap…\nerosion step 340/1000")]);
+    console.insert(by_title("Erosion pass"), vec![entry(5, "cargo build --release --example erosion", State::Exited(0), "Finished `release` profile [optimized] target(s) in 41.2s"), entry(1, "cargo run --example erosion", State::Running, "generating 2048² heightmap…\nerosion step 340/1000")]);
     console.insert(by_title("Wall jump"), vec![entry(2, "cargo test movement", State::Running, "test wall_jump ... ok\ntest coyote_time ... running")]);
     console.insert(by_title("Patrol + chase"), vec![entry(3, "cargo test ai::", State::Failed(Some(101)), "test patrol ... ok\ntest chase_lost ... FAILED")]);
     console.insert(by_title("Jellyfin compose"), vec![entry(4, "docker compose up -d", State::Exited(0), "✔ jellyfin  Started")]);

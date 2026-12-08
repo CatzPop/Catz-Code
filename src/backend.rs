@@ -735,11 +735,11 @@ impl Backend {
     fn console_tick(&self) {
         let snap = self.snapshot.read().unwrap().clone();
         let now = now_ms();
-        let mut ids: Vec<(&String, f64)> = snap.sessions.iter().filter(|s| s.live || s.last_ts > now - 6.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at))).collect();
+        let mut ids: Vec<(&String, f64, bool)> = snap.sessions.iter().filter(|s| s.live || s.last_ts > now - 6.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at), s.live)).collect();
         ids.sort_by(|a, b| b.1.total_cmp(&a.1));
         ids.truncate(30);
         let mut out: HashMap<String, Vec<crate::console::Entry>> = HashMap::new();
-        for (id, _) in ids {
+        for (id, _, live) in ids {
             if self.quitting.load(Ordering::Relaxed) { return; }
             let Some(path) = self.transcripts.lock().unwrap().find(id) else { continue };
             let Ok(md) = fs::metadata(&path) else { continue };
@@ -750,12 +750,13 @@ impl Backend {
                 None => {
                     let Some(text) = crate::console::read_file_tail(&path, 3 * 1024 * 1024) else { continue };
                     let mut e = crate::console::parse_jsonl(&text, 12);
-                    let n = e.len(); if n > 20 { e.drain(..n - 20); }
+                    crate::console::keep_recent(&mut e, 20);
                     self.console_parsed.lock().unwrap().insert(id.clone(), (sig, e.clone()));
                     e
                 }
             };
             if entries.is_empty() { continue; }
+            if !live { crate::console::settle_dead(&mut entries); }
             crate::console::refresh_live(&mut entries, 12);
             out.insert(id.clone(), entries);
         }
