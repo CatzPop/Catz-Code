@@ -5,6 +5,8 @@ mod attach;
 mod autostart;
 mod backend;
 mod board;
+#[allow(dead_code)]
+mod board_metro;
 mod chat;
 mod chathost;
 #[allow(dead_code)]
