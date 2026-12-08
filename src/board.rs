@@ -74,10 +74,10 @@ impl Board {
     pub fn stage_done(&self, i: usize) -> bool { self.stages.get(i).is_some_and(|s| s.steps.iter().all(|id| self.step(*id).is_some_and(|x| x.status == Status::Done))) }
     /// A stage before `i` still has work left, so `i` shouldn't start yet.
     pub fn stage_locked(&self, i: usize) -> bool { (0..i.min(self.stages.len())).any(|j| !self.stage_done(j)) }
-    /// How many stages are left, when there are 3 or more and each holds a single step: the board runs one chat at a time.
+    /// How many not-started stages hold a single step, when there are 3 or more: that part of the board runs one chat at a time.
     pub fn serial_open(&self) -> Option<usize> {
-        let open: Vec<&Stage> = (0..self.stages.len()).filter(|&i| !self.stage_done(i)).map(|i| &self.stages[i]).collect();
-        (open.len() >= 3 && open.iter().all(|s| s.steps.len() == 1)).then_some(open.len())
+        let n = self.stages.iter().filter(|s| s.steps.len() == 1 && self.step(s.steps[0]).is_some_and(|x| x.status == Status::Todo)).count();
+        (n >= 3).then_some(n)
     }
     /// The first stage with work left. None when everything is done (or the board is empty).
     pub fn current_stage(&self) -> Option<usize> { (0..self.stages.len()).find(|&i| !self.stage_done(i)) }
@@ -619,7 +619,7 @@ Stages are how the board saves time: every step of a stage starts at the same mo
 1. Cut the work into steps that each own their files (by module, screen, system or asset). If two steps would edit the same file, merge them or move the shared part into its own earlier step.
 2. Put every step in the EARLIEST stage it can run in. It goes in a later stage only when it needs the finished result of an earlier step, or edits a file a step of that stage also edits. Being later in the plan, or a different topic, is not a reason.
 3. Use as few stages as you can. A stage with one step is right only when that step really waits on the stage before it or the rest waits on it; say in its text what it waits on.
-A stage heading is a line starting `# Stage` (one #, never `## [`). A board without stage headings runs its steps strictly in order, one at a time.";
+On a board where work has started, a new step may join only a stage whose steps are all still [ ]; otherwise it goes in a new stage after it (the board never starts a step added to a stage that already began). A stage heading is a line starting `# Stage` (one #, never `## [`). A board without stage headings runs its steps strictly in order, one at a time.";
 
 /// Appended to every dashboard chat's system prompt (`--append-system-prompt`), so "do step 3" works in any chat.
 pub fn system_note() -> String {

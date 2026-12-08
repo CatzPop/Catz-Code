@@ -942,8 +942,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                    ui.label(RichText::new("Runs one chat at a time").font(semibold(12.5)).color(BUSY));
-                    ui.label(RichText::new(format!("The {left} {} left hold one step each, so nothing runs side by side.", if b.staged { "stages" } else { "steps" })).size(12.5).color(TEXT));
+                    ui.label(RichText::new("One chat at a time").font(semibold(12.5)).color(BUSY));
+                    ui.label(RichText::new(if b.staged { format!("{left} stages not started yet hold one step each, so they run one after another.") } else { format!("This board has no stages, so its {left} steps left run one after another.") }).size(12.5).color(TEXT));
                     if button(ui, "Regroup", Btn::Normal, true).on_hover_text("Opens a chat that reads the steps not started yet and puts the ones that don't need each other or the same files into the same stage.\nDone and running steps stay as they are; it doesn't start any work.").clicked() { self.b.board_regroup(&p.path, mode.clone(), model.clone()); }
                 });
             });
@@ -1001,6 +1001,30 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 let w = ui.available_width();
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                // A locked stage with one step: a single line, so what comes next stays in view.
+                if let (true, false, Some(st)) = (kind == Stop::Locked, many, s.steps.first().and_then(|id| b.step(*id))) {
+                    let r = ui.horizontal_top(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if writable && !ids.is_empty() && button(ui, "Start anyway", Btn::Ghost, true).on_hover_text("Starts it now, before the stages ahead are done").clicked() { self.b.board_start(&p.path, st.id, mode.clone(), model.clone()); }
+                            ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                lock_icon(ui, DIM2);
+                                // One wrapping label: stage name, its step, and a note when its start is waiting on the limit.
+                                let mut job = egui::text::LayoutJob::default();
+                                let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { font_id: font, color, ..Default::default() };
+                                if b.staged && !s.title.is_empty() { job.append(&format!("{}   ", stage_name(i)), 0.0, fmt(semibold(12.5), DIM)); }
+                                job.append(&format!("{}. {}", st.id, st.title), 0.0, fmt(egui::FontId::proportional(12.5), if pick == Some(st.id) { TEXT } else { DIM }));
+                                if held.contains(&st.id) { job.append("   starts by itself when the pause ends", 0.0, fmt(egui::FontId::proportional(11.5), YOU)); }
+                                let r = ui.add(egui::Label::new(job).wrap().selectable(false).sense(Sense::click()));
+                                if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                                if r.on_hover_text("Show this step's prompt under it").clicked() { self.board_pick.insert(p.path.clone(), st.id); }
+                            });
+                        });
+                    }).response;
+                    r.on_hover_text(lock_hint(i));
+                    return;
+                }
                 let r = ui.horizontal_top(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
