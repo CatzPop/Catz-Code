@@ -122,9 +122,6 @@ pub fn arc(p: &Painter, c: Pos2, r: f32, from: f32, sweep: f32, stroke: Stroke) 
     p.add(Shape::line(pts, stroke));
 }
 
-/// Status orb on the left of each card.
-pub fn orb(ui: &mut egui::Ui, level: Level, live: bool) { orb_sized(ui, level, live, 26.0); }
-
 /// Status orb at any size (26 = the card size; the compact rows use ~18).
 pub fn orb_sized(ui: &mut egui::Ui, level: Level, live: bool, size: f32) {
     let k = size / 26.0;
@@ -161,21 +158,6 @@ pub fn orb_sized(ui: &mut egui::Ui, level: Level, live: bool, size: f32) {
     }
 }
 
-/// Small status mark for the one-line sidebar rows: a spinner while working, otherwise an 8px dot in the status colour.
-pub fn status_dot(ui: &mut egui::Ui, level: Level, live: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-    let c = rect.center();
-    let p = ui.painter().clone();
-    if level == Level::Busy && live {
-        let t = animate(ui, rect);
-        p.circle_stroke(c, 5.5, Stroke::new(2.0, alpha(BUSY, 0.2)));
-        arc(&p, c, 5.5, t * TAU / 0.9, FRAC_PI_2 * 1.6, Stroke::new(2.0, BUSY));
-    } else {
-        let col = match level { Level::You => YOU, Level::Failed => BAD, Level::Ready => OK, Level::Busy => BUSY, Level::Done => DONE };
-        p.circle_filled(c, 4.0, col);
-    }
-}
-
 /// Small rounded label with a tinted background (CSS .badge).
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) {
     let (bg, fg) = if tint { (alpha(color, 0.15), color) } else { (white(0.06), DIM) };
@@ -187,24 +169,6 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) {
 pub fn model_pill(ui: &mut egui::Ui, text: &str) -> Response {
     egui::Frame::new().fill(alpha(ACCENT, 0.12)).stroke(Stroke::new(1.0, alpha(ACCENT, 0.35))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(9, 1))
         .show(ui, |ui| { ui.label(egui::RichText::new(text).font(semibold(11.5)).color(ACCENT2)); }).response
-}
-
-/// Little bordered chip for metadata (CSS .card .meta span). `accent` = the model chip.
-pub fn meta_chip(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui), accent: bool) {
-    let (fill, stroke) = if accent { (alpha(ACCENT, 0.08), alpha(ACCENT, 0.3)) } else { (white(0.04), LINE) };
-    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(CornerRadius::same(7)).inner_margin(Margin::symmetric(7, 0))
-        .show(ui, |ui| { ui.spacing_mut().item_spacing.x = 4.0; ui.horizontal(add); });
-}
-
-pub fn meta_text(ui: &mut egui::Ui, text: &str, color: Color32) { ui.label(egui::RichText::new(text).size(11.5).color(color)); }
-
-/// Tiny context-usage bar (CSS .ctxbar).
-pub fn ctx_bar(ui: &mut egui::Ui, pct: f64) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 4.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 2.0, white(0.1));
-    let w = rect.width() * (pct / 100.0).clamp(0.0, 1.0) as f32;
-    if w > 0.0 { p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(w, rect.height())), 2.0, bar_color(pct)); }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -336,17 +300,6 @@ pub fn caps(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
     let mut job = egui::text::LayoutJob::default();
     job.append(&text.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(11.5), color, extra_letter_spacing: 1.1, ..Default::default() });
     ui.add(egui::Label::new(job).selectable(false))
-}
-
-/// Horizontal line fading out to the right (CSS .project-head .grow).
-pub fn fade_line(ui: &mut egui::Ui) {
-    let w = ui.available_width().max(0.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-    let mut m = Mesh::default();
-    m.colored_vertex(rect.left_top(), LINE2); m.colored_vertex(rect.right_top(), Color32::TRANSPARENT);
-    m.colored_vertex(rect.right_bottom(), Color32::TRANSPARENT); m.colored_vertex(rect.left_bottom(), LINE2);
-    m.add_triangle(0, 1, 2); m.add_triangle(0, 2, 3);
-    ui.painter().add(Shape::mesh(m));
 }
 
 /// Moving highlight along the top edge of a busy card (CSS .card.busy::before).

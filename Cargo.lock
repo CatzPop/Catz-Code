@@ -633,7 +633,6 @@ name = "catz-code"
 version = "0.1.0"
 dependencies = [
  "base64",
- "catz-game",
  "eframe",
  "egui_commonmark",
  "embed-resource",
@@ -646,13 +645,6 @@ dependencies = [
  "tray-icon",
  "uuid",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "catz-game"
-version = "0.1.0"
-dependencies = [
- "egui",
 ]
 
 [[package]]

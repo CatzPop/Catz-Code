@@ -9,7 +9,6 @@ mod chat;
 mod chathost;
 #[allow(dead_code)]
 mod console;
-mod game_bridge;
 #[allow(dead_code)]
 mod home;
 mod home_demo;
@@ -212,7 +211,7 @@ struct App {
     update_shown: bool,
 }
 
-/// `--shot <file.png> [--view overview|new|first] [--demo [perm|ask]]`: a read-only second copy (no tray, no single-instance check,
+/// `--shot <file.png> [--view home|new|first|board|usage|<id>] [--demo [perm|ask]]`: a read-only second copy (no tray, no single-instance check,
 /// no token spending) that renders the real UI, saves one screenshot and exits. For checking the look without
 /// touching the running app or sending any input.
 /// `resize`: `--resize WxH` resizes the window ~1 s after launch (like maximizing), to check the layout follows.
@@ -569,19 +568,11 @@ fn main() -> eframe::Result {
 
         if let Some(path) = shot_path.clone() {
             let mut ui_state = ui::Ui::new(b.clone());
-            ui_state.prefs.collapsed.clear(); // show every group's cards (in memory only; --shot never saves prefs)
-            if args.iter().any(|a| a == "--compact") { ui_state.prefs.compact = true; } // --compact: shoot the one-line rows
             // --demo [perm|ask] (only with --shot): fake pending cards, subagents and toasts, drawn by the UI only.
             ui_state.demo = args.iter().position(|a| a == "--demo").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned().unwrap_or_else(|| "all".into()));
             let mut view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| "overview".into());
-            // --view game: game mode (memory only), with nothing selected under it; any other view shows the classic UI.
-            // --view game-first|game-new|game-board|game-<id>: game mode with that view open in its side panel.
-            ui_state.prefs.game = view == "game" || view.starts_with("game-");
-            // --view home: the home view (memory only); pair it with --demo home|home-empty|home-one for fake data.
-            ui_state.prefs.home = false; // home is the default UI, but any other --view still shoots the classic one
-            // --view home-board|home-usage|home-new|home-first|home-<id>: the home view with that view open in its right panel.
-            if view == "home" { ui_state.prefs.home = true; view = "overview".into(); } else if let Some(v) = view.strip_prefix("home-") { ui_state.prefs.home = true; view = v.to_string(); }
-            if view == "game" { view = "overview".into(); } else if let Some(v) = view.strip_prefix("game-") { view = v.to_string(); }
+            // --view home|home-<view> still work: every view is the home view now, "home-" is just dropped.
+            if view == "home" { view = "overview".into(); } else if let Some(v) = view.strip_prefix("home-") { view = v.to_string(); }
             // --view popup: show sample notification cards and screenshot that window instead.
             let mut popups = popup::Popups::default();
             if view == "popup" {
