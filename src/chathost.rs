@@ -7,7 +7,13 @@
 //                   {"t":"line","off":N,"line":"..."}   (one stdout line; `off` = byte offset of the line in `<id>.out`,
 //                                                         the next line starts at off + bytes + 1; replay, then live)
 //                   {"t":"err","text":".."}  {"t":"exit","code":N|null}  {"t":"pong"}
-// One attached client at a time: a new attach drops the old connection. The host outlives the client.
+// Delivery acks (added without a protocol bump; every new field is optional and unknown types/fields are ignored both ways):
+//   the client names itself in attach ("client":"<uuid>") and numbers its stdin lines ("seq":N, from 1). A host that says
+//   "acks":true in its hello hands each numbered line to `claude` once per client (a resent seq <= the last one is skipped)
+//   and answers {"t":"ack","seq":N}. The client keeps a line until it is acked and resends it after a reattach.
+//   Old clients send no seq (never acked, as before); with an old host (no "acks") the client works as before.
+// One attached client at a time: a new attach drops the old client (its writes end; what it already sent is still read).
+// The host outlives the client.
 // `protocol` (here and in `<id>.json`) changes only when the wire format does; `version` is the build.
 // The dashboard side is `run_client` (used by chat.rs).
 #![allow(dead_code)] // ping/pong and some fields are for later steps (reattach, cleanup)
@@ -30,20 +36,28 @@ pub const EXIT_GRACE: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
-    Attach { #[serde(default)] from_offset: u64 },
-    Stdin { line: String },
+    Attach { #[serde(default)] from_offset: u64, #[serde(default, skip_serializing_if = "String::is_empty")] client: String },
+    /// `seq` 0 = not numbered (never acked). `run_client` numbers the lines it sends.
+    Stdin { line: String, #[serde(default, skip_serializing_if = "is_zero")] seq: u64 },
     Kill,
     Ping,
+}
+fn is_zero(n: &u64) -> bool { *n == 0 }
+impl ClientMsg {
+    pub fn stdin(line: impl Into<String>) -> ClientMsg { ClientMsg::Stdin { line: line.into(), seq: 0 } }
+    fn seq(&self) -> u64 { if let ClientMsg::Stdin { seq, .. } = self { *seq } else { 0 } }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum HostMsg {
-    Hello { #[serde(default)] protocol: u32, version: String, claude_pid: u32, log_len: u64 },
+    Hello { #[serde(default)] protocol: u32, version: String, claude_pid: u32, log_len: u64, #[serde(default)] acks: bool },
     Line { off: u64, line: String },
     Err { text: String },
     Exit { code: Option<i32> },
     Pong,
+    /// Stdin line `seq` (of the attached client) has been handed to `claude`.
+    Ack { seq: u64 },
 }
 
 pub fn parse_client(line: &str) -> Result<ClientMsg, String> { serde_json::from_str(line.trim()).map_err(|e| e.to_string()) }
@@ -214,11 +228,12 @@ pub enum ClientEnd { Exit(Option<i32>), HostGone }
 /// it is kept in order across reconnects. `on_line` gets each stdout line once, in order: a dropped connection
 /// (host still alive) is reattached from the offset of the last line seen, with backoff, and replayed lines are skipped.
 /// `stopping` = the chat was asked to stop: if the host then can't be reached for 2 s, it is ended by pid.
-/// `on_line` gets the line's log offset too. `on_sent` gets each message once it is written to the host.
+/// `on_line` gets the line's log offset too. `on_sent` gets each message once the host has it: on its ack, or (an older
+/// host without acks, or a message that isn't a stdin line) once it is written.
 /// A host that ended while we were away left its exit code in `<id>.exit`: that is returned as the `Exit`.
 pub fn run_client(dir: &Path, id: &str, host_pid: u32, out: &std::sync::mpsc::Receiver<ClientMsg>, stopping: &dyn Fn() -> bool,
-    on_line: &mut (dyn FnMut(u64, &str) + Send), on_err: &mut (dyn FnMut(&str) + Send), on_sent: &mut dyn FnMut(&ClientMsg)) -> ClientEnd {
-    let mut held: std::collections::VecDeque<ClientMsg> = Default::default();
+    on_line: &mut (dyn FnMut(u64, &str) + Send), on_err: &mut (dyn FnMut(&str) + Send), on_sent: &mut (dyn FnMut(&ClientMsg) + Send)) -> ClientEnd {
+    let mut q = Queue { held: Default::default(), unacked: Default::default(), next_seq: 1, client: crate::util::new_uuid() };
     let mut last: Option<u64> = None;
     let mut backoff = Duration::from_millis(50);
     let mut unreachable: Option<Instant> = None;
@@ -230,13 +245,13 @@ pub fn run_client(dir: &Path, id: &str, host_pid: u32, out: &std::sync::mpsc::Re
         let Some(s) = connect(&info, Duration::from_secs(2)) else {
             let since = *unreachable.get_or_insert_with(Instant::now);
             if stopping() && since.elapsed() > Duration::from_secs(2) { if host_alive(&info) { kill_pid(host_pid); } return gone(); }
-            while let Ok(m) = out.try_recv() { held.push_back(m); }
+            while let Ok(m) = out.try_recv() { q.push(m); }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(2));
             continue;
         };
         unreachable = None;
-        let (end, got_any) = client_session(s, &mut last, &mut held, out, on_line, on_err, on_sent);
+        let (end, got_any) = client_session(s, &mut last, &mut q, out, stopping, on_line, on_err, on_sent);
         if let Some(code) = end { return ClientEnd::Exit(code); }
         if got_any { backoff = Duration::from_millis(50); } else { std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(2)); }
     }
@@ -245,11 +260,32 @@ pub fn run_client(dir: &Path, id: &str, host_pid: u32, out: &std::sync::mpsc::Re
 /// One connection: attach, then send queued messages and read until `exit` (Some) or the socket drops (None).
 /// Reads block on their own thread (no read timeouts: a timed-out Winsock receive leaves the socket in an unknown state);
 /// this thread writes, and shuts the socket down on a failed write so the reader ends too.
-fn client_session(s: TcpStream, last: &mut Option<u64>, held: &mut std::collections::VecDeque<ClientMsg>, out: &std::sync::mpsc::Receiver<ClientMsg>,
-    on_line: &mut (dyn FnMut(u64, &str) + Send), on_err: &mut (dyn FnMut(&str) + Send), on_sent: &mut dyn FnMut(&ClientMsg)) -> (Option<Option<i32>>, bool) {
-    if !send_msg(&s, &ClientMsg::Attach { from_offset: last.unwrap_or(0) }) { return (None, false); }
+/// What the client still has to get to the host: `held` = not written yet, `unacked` = written to an acking host but not acked
+/// (sent again, first, on the next connection). Stdin lines are numbered as they enter.
+struct Queue { held: std::collections::VecDeque<ClientMsg>, unacked: std::collections::VecDeque<ClientMsg>, next_seq: u64, client: String }
+impl Queue {
+    fn push(&mut self, mut m: ClientMsg) {
+        if let ClientMsg::Stdin { seq, .. } = &mut m { *seq = self.next_seq; self.next_seq += 1; }
+        self.held.push_back(m);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn client_session(s: TcpStream, last: &mut Option<u64>, q: &mut Queue, out: &std::sync::mpsc::Receiver<ClientMsg>, stopping: &dyn Fn() -> bool,
+    on_line: &mut (dyn FnMut(u64, &str) + Send), on_err: &mut (dyn FnMut(&str) + Send), on_sent: &mut (dyn FnMut(&ClientMsg) + Send)) -> (Option<Option<i32>>, bool) {
+    if !send_msg(&s, &ClientMsg::Attach { from_offset: last.unwrap_or(0), client: q.client.clone() }) { return (None, false); }
+    // Unacked lines go again, before anything newer (an acking host skips the ones it already has). A stop asked for
+    // earlier is asked again: its `{kill}` may have been lost with the old connection (a second one is harmless).
+    while let Some(m) = q.unacked.pop_back() { q.held.push_front(m); }
+    if stopping() && !q.held.contains(&ClientMsg::Kill) { q.held.push_back(ClientMsg::Kill); }
     let s = &s;
-    std::thread::scope(|sc| {
+    // 0 = no hello yet, 1 = host without acks, 2 = acking host. Nothing is written before the hello says which.
+    let mode = std::sync::atomic::AtomicU8::new(0);
+    let unacked = Mutex::new(std::mem::take(&mut q.unacked));
+    let on_sent = Mutex::new(on_sent);
+    let (mode, unacked, on_sent) = (&mode, &unacked, &on_sent);
+    let held = &mut q.held;
+    let ended = std::thread::scope(|sc| {
         let reader = sc.spawn(move || {
             let mut r = BufReader::new(s);
             let (mut buf, mut got_any) = (Vec::new(), false);
@@ -262,21 +298,38 @@ fn client_session(s: TcpStream, last: &mut Option<u64>, held: &mut std::collecti
                     Ok(HostMsg::Line { off, line }) => { if last.is_some_and(|l| off <= l) { continue; } *last = Some(off); on_line(off, &line); }
                     Ok(HostMsg::Err { text }) => on_err(&text),
                     Ok(HostMsg::Exit { code }) => return (Some(code), true),
-                    Ok(HostMsg::Hello { .. } | HostMsg::Pong) | Err(_) => {}
+                    Ok(HostMsg::Hello { acks, .. }) => mode.store(if acks { 2 } else { 1 }, Ordering::SeqCst),
+                    Ok(HostMsg::Ack { seq }) => {
+                        let mut u = unacked.lock().unwrap();
+                        while u.front().is_some_and(|m| m.seq() <= seq) { let m = u.pop_front().unwrap(); (on_sent.lock().unwrap())(&m); }
+                    }
+                    Ok(HostMsg::Pong) | Err(_) => {}
                 }
             }
         });
         while !reader.is_finished() {
-            // A message leaves the queue only once written; one that fails is sent again on the next connection.
-            while let Some(m) = held.front() { if !send_msg(s, m) { let _ = s.shutdown(std::net::Shutdown::Both); break; } on_sent(m); held.pop_front(); }
+            let acks = match mode.load(Ordering::SeqCst) { 0 => None, m => Some(m == 2) };
+            // A message leaves `held` once written; one that fails is sent again on the next connection. To an acking host a
+            // stdin line is tracked as unacked before it is written (an ack can't overtake it), and stays so if the write fails.
+            while let (Some(acks), Some(m)) = (acks, held.front()) {
+                let track = acks && m.seq() > 0;
+                if track { unacked.lock().unwrap().push_back(m.clone()); }
+                let ok = send_msg(s, m);
+                if ok && !track { (on_sent.lock().unwrap())(m); }
+                if ok || track { held.pop_front(); }
+                if !ok { let _ = s.shutdown(std::net::Shutdown::Both); break; }
+            }
             match out.recv_timeout(Duration::from_millis(50)) {
-                Ok(m) => held.push_back(m),
+                Ok(mut m) => { if let ClientMsg::Stdin { seq, .. } = &mut m { *seq = q.next_seq; q.next_seq += 1; } held.push_back(m) }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
         reader.join().unwrap_or((None, false))
-    })
+    });
+    // Still unacked: with an acking host, sent again next time; with an older host nothing is ever unacked.
+    q.unacked = unacked.lock().unwrap().drain(..).collect();
+    ended
 }
 
 /// `--chat-host <id> --cwd <dir> -- <claude args>`. None = the flag isn't there; Some(code) = run as a host, then exit with code.
@@ -303,6 +356,8 @@ struct Shared {
     attach_gen: u64,
     slot: Option<(u64, Sender<Out>)>, // the attached client's writer queue
     exit: Option<Option<i32>>,
+    /// Per client (attach `client`): the last stdin `seq` handed to `claude`, so a resent line isn't run twice.
+    seqs: std::collections::HashMap<String, u64>,
 }
 
 struct Ctx {
@@ -450,25 +505,32 @@ fn serve_conn(ctx: Arc<Ctx>, stream: TcpStream) {
     let (tx, rx) = channel::<Out>();
     { let ctx = ctx.clone(); std::thread::spawn(move || write_loop(&ctx, wstream, rx)); }
     let mut my_gen = None;
+    let mut my_client = String::new();
     let mut line = String::new();
+    // Read until the client closes, also after a newer attach replaced it (its writer is closed then): lines it sent before
+    // it noticed still reach `claude`, and numbered ones are skipped when it resends them on its new connection.
     loop {
         line.clear();
         match rd.read_line(&mut line) { Ok(0) | Err(_) => break, Ok(_) => {} }
         let Ok(msg) = parse_client(&line) else { continue };
         match msg {
             ClientMsg::Ping => { let _ = tx.send(Out::Msg(HostMsg::Pong)); }
-            ClientMsg::Stdin { line } => {
+            ClientMsg::Stdin { line, seq } => {
                 // Queued, never written here: this loop must stay free to read a `{kill}` behind it.
-                if let Some(si) = ctx.stdin.lock().unwrap().as_ref() { let mut b = line.into_bytes(); b.push(b'\n'); let _ = si.send(b); }
+                let mut s = ctx.shared.lock().unwrap();
+                let fresh = seq == 0 || s.seqs.get(&my_client).is_none_or(|l| seq > *l);
+                if fresh { if let Some(si) = ctx.stdin.lock().unwrap().as_ref() { let mut b = line.into_bytes(); b.push(b'\n'); let _ = si.send(b); } }
+                if seq > 0 { if fresh { s.seqs.insert(my_client.clone(), seq); } let _ = tx.send(Out::Msg(HostMsg::Ack { seq })); }
             }
             ClientMsg::Kill => { job_terminate(ctx.job, ctx.claude_pid); }
-            ClientMsg::Attach { from_offset } => {
+            ClientMsg::Attach { from_offset, client } => {
+                my_client = client;
                 let mut s = ctx.shared.lock().unwrap();
                 if let Some((_, old)) = s.slot.take() { let _ = old.send(Out::Close); } // a new attach drops the old client
                 s.attach_gen += 1;
                 my_gen = Some(s.attach_gen);
                 let snap = s.log_len;
-                let _ = tx.send(Out::Hello(HostMsg::Hello { protocol: PROTOCOL, version: VERSION.into(), claude_pid: ctx.claude_pid, log_len: snap }));
+                let _ = tx.send(Out::Hello(HostMsg::Hello { protocol: PROTOCOL, version: VERSION.into(), claude_pid: ctx.claude_pid, log_len: snap, acks: true }));
                 let _ = tx.send(Out::Replay { from: from_offset.min(snap), to: snap });
                 if let Some(code) = s.exit { let _ = tx.send(Out::Msg(HostMsg::Exit { code })); }
                 s.slot = Some((s.attach_gen, tx.clone()));
@@ -510,7 +572,8 @@ fn write_loop(ctx: &Ctx, mut w: TcpStream, rx: std::sync::mpsc::Receiver<Out>) {
         };
         if !ok { break; }
     }
-    let _ = w.shutdown(std::net::Shutdown::Both);
+    // Write side only: the read loop keeps taking what the client already sent until it closes (see `serve_conn`).
+    let _ = w.shutdown(std::net::Shutdown::Write);
 }
 
 /// Send the log lines in `[from, to)` (`to` is a line boundary).
@@ -577,9 +640,15 @@ mod tests {
 
     #[test]
     fn parses_client_messages() {
-        assert_eq!(parse_client(r#"{"t":"attach","from_offset":42}"#), Ok(ClientMsg::Attach { from_offset: 42 }));
-        assert_eq!(parse_client(r#"{"t":"attach"}"#), Ok(ClientMsg::Attach { from_offset: 0 }));
-        assert_eq!(parse_client("{\"t\":\"stdin\",\"line\":\"{\\\"a\\\":1}\"}\r\n"), Ok(ClientMsg::Stdin { line: "{\"a\":1}".into() }));
+        assert_eq!(parse_client(r#"{"t":"attach","from_offset":42}"#), Ok(ClientMsg::Attach { from_offset: 42, client: String::new() }));
+        assert_eq!(parse_client(r#"{"t":"attach"}"#), Ok(ClientMsg::Attach { from_offset: 0, client: String::new() }));
+        assert_eq!(parse_client("{\"t\":\"stdin\",\"line\":\"{\\\"a\\\":1}\"}\r\n"), Ok(ClientMsg::stdin("{\"a\":1}")));
+        // the ack fields: optional both ways, and left out when unset (an old host sees the same lines as before)
+        assert_eq!(parse_client(r#"{"t":"stdin","line":"x","seq":4}"#), Ok(ClientMsg::Stdin { line: "x".into(), seq: 4 }));
+        assert_eq!(parse_client(r#"{"t":"attach","from_offset":1,"client":"c"}"#), Ok(ClientMsg::Attach { from_offset: 1, client: "c".into() }));
+        assert_eq!(serde_json::to_string(&ClientMsg::stdin("x")).unwrap(), r#"{"t":"stdin","line":"x"}"#);
+        assert_eq!(serde_json::to_string(&ClientMsg::Attach { from_offset: 2, client: String::new() }).unwrap(), r#"{"t":"attach","from_offset":2}"#);
+        assert!(parse_host(r#"{"t":"ack","seq":3}"#).is_ok() && parse_host(r#"{"t":"future_thing","x":1}"#).is_err()); // unknown types: Err, which the client skips
         assert_eq!(parse_client(r#"{"t":"kill"}"#), Ok(ClientMsg::Kill));
         assert_eq!(parse_client(r#"{"t":"ping"}"#), Ok(ClientMsg::Ping));
         assert!(parse_client(r#"{"t":"nope"}"#).is_err());
@@ -590,8 +659,8 @@ mod tests {
     #[test]
     fn host_messages_round_trip() {
         // a hello without `protocol` (an older host) reads as protocol 0
-        assert_eq!(parse_host(r#"{"t":"hello","version":"1","claude_pid":7,"log_len":9}"#), Ok(HostMsg::Hello { protocol: 0, version: "1".into(), claude_pid: 7, log_len: 9 }));
-        for m in [HostMsg::Hello { protocol: PROTOCOL, version: "1".into(), claude_pid: 7, log_len: 9 }, HostMsg::Line { off: 3, line: "a \"b\"".into() }, HostMsg::Exit { code: Some(2) }, HostMsg::Exit { code: None }, HostMsg::Pong, HostMsg::Err { text: "x".into() }] {
+        assert_eq!(parse_host(r#"{"t":"hello","version":"1","claude_pid":7,"log_len":9}"#), Ok(HostMsg::Hello { protocol: 0, version: "1".into(), claude_pid: 7, log_len: 9, acks: false }));
+        for m in [HostMsg::Hello { protocol: PROTOCOL, version: "1".into(), claude_pid: 7, log_len: 9, acks: false }, HostMsg::Line { off: 3, line: "a \"b\"".into() }, HostMsg::Exit { code: Some(2) }, HostMsg::Exit { code: None }, HostMsg::Pong, HostMsg::Err { text: "x".into() }, HostMsg::Ack { seq: 5 }] {
             assert_eq!(parse_host(&serde_json::to_string(&m).unwrap()), Ok(m));
         }
     }
@@ -642,22 +711,22 @@ mod tests {
         let mut a = Client::connect(&dir, "t1", None);
         a.send(&ClientMsg::Ping);
         assert_eq!(a.next(), Some(HostMsg::Pong)); // ping works before attach
-        a.send(&ClientMsg::Attach { from_offset: 0 });
+        a.send(&ClientMsg::Attach { from_offset: 0, client: String::new() });
         assert!(matches!(a.next(), Some(HostMsg::Hello { .. })));
         let got = a.until_line("banner");
         assert_eq!(lines(&got)[0], (0, "banner".to_string()));
-        a.send(&ClientMsg::Stdin { line: "one".into() });
-        a.send(&ClientMsg::Stdin { line: "two".into() });
+        a.send(&ClientMsg::stdin("one"));
+        a.send(&ClientMsg::stdin("two"));
         let got = a.until_line("echo:two");
         assert_eq!(lines(&got), vec![(7, "echo:one".into()), (16, "echo:two".into())]); // "banner\n" = 7 bytes, "echo:one\n" = 9
 
         // a second attach from an offset: replay of the tail, then live; the first client is dropped
         let mut b = Client::connect(&dir, "t1", None);
-        b.send(&ClientMsg::Attach { from_offset: 7 });
+        b.send(&ClientMsg::Attach { from_offset: 7, client: String::new() });
         match b.next() { Some(HostMsg::Hello { log_len, claude_pid, .. }) => { assert_eq!(log_len, 25); assert!(claude_pid > 0); } m => panic!("{m:?}") }
         let got = b.until_line("echo:two");
         assert_eq!(lines(&got), vec![(7, "echo:one".into()), (16, "echo:two".into())]);
-        b.send(&ClientMsg::Stdin { line: "three".into() });
+        b.send(&ClientMsg::stdin("three"));
         assert_eq!(lines(&b.until_line("echo:three")).last().unwrap(), &(25, "echo:three".to_string()));
         while a.next().is_some() {} // old client's socket was closed by the host
         assert!(a.next().is_none());
@@ -666,8 +735,8 @@ mod tests {
         drop(b);
         std::thread::sleep(Duration::from_millis(300));
         let mut c = Client::connect(&dir, "t1", None);
-        c.send(&ClientMsg::Attach { from_offset: 25 });
-        c.send(&ClientMsg::Stdin { line: "four".into() });
+        c.send(&ClientMsg::Attach { from_offset: 25, client: String::new() });
+        c.send(&ClientMsg::stdin("four"));
         assert_eq!(lines(&c.until_line("echo:four")), vec![(25, "echo:three".into()), (36, "echo:four".into())]);
 
         // kill: exit is announced, the host removes its info file and returns
@@ -690,7 +759,7 @@ mod tests {
         let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t2".into(), cmd, grace: Duration::from_millis(1500) }));
         let mut a = Client::connect(&dir, "t2", None);
         std::thread::sleep(Duration::from_millis(600)); // let it exit first: attach after the fact still gets log + exit
-        a.send(&ClientMsg::Attach { from_offset: 0 });
+        a.send(&ClientMsg::Attach { from_offset: 0, client: String::new() });
         let mut got = vec![];
         while let Some(m) = a.next() { let end = matches!(m, HostMsg::Exit { .. }); got.push(m); if end { break; } }
         assert_eq!(lines(&got), vec![(0, "first".into()), (6, "second".into())]);
@@ -713,15 +782,15 @@ mod tests {
         let (g2, d3, pid) = (got.clone(), dir.clone(), info.pid);
         let cl = std::thread::spawn(move || run_client(&d3, "t4", pid, &rx, &|| false, &mut |_, l| g2.lock().unwrap().push(l.into()), &mut |_| {}, &mut |_| {}));
         let wait_for = |needle: &str| { let t = Instant::now(); while !got.lock().unwrap().iter().any(|l| l == needle) { assert!(t.elapsed() < Duration::from_secs(15), "no {needle:?}: {:?}", got.lock().unwrap()); std::thread::sleep(Duration::from_millis(20)); } };
-        tx.send(ClientMsg::Stdin { line: "one".into() }).unwrap();
+        tx.send(ClientMsg::stdin("one")).unwrap();
         wait_for("echo:one");
 
         // force a drop: another client attaches, so the host closes ours; ours reattaches (closing this one) and carries on
         let mut other = Client::connect(&dir, "t4", None);
-        other.send(&ClientMsg::Attach { from_offset: 0 });
+        other.send(&ClientMsg::Attach { from_offset: 0, client: String::new() });
         other.until_line("echo:one");
         while other.next().is_some() {}
-        tx.send(ClientMsg::Stdin { line: "two".into() }).unwrap();
+        tx.send(ClientMsg::stdin("two")).unwrap();
         wait_for("echo:two");
         assert!(!cl.is_finished(), "a dropped socket must not end the chat");
         assert_eq!(*got.lock().unwrap(), vec!["banner", "echo:one", "echo:two"]); // nothing lost or doubled
@@ -742,11 +811,11 @@ mod tests {
         let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t5".into(), cmd, grace: Duration::from_millis(100) }));
         let mut a = Client::connect(&dir, "t5", None);
         a.w.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-        a.send(&ClientMsg::Attach { from_offset: 0 });
+        a.send(&ClientMsg::Attach { from_offset: 0, client: String::new() });
         a.until_line("banner");
         let big = "x".repeat(1 << 20);
-        a.send(&ClientMsg::Stdin { line: big.clone() });
-        a.send(&ClientMsg::Stdin { line: big });
+        a.send(&ClientMsg::stdin(big.clone()));
+        a.send(&ClientMsg::stdin(big));
         let t = Instant::now();
         a.send(&ClientMsg::Kill);
         let mut exit = None;
@@ -811,6 +880,144 @@ mod tests {
         drop(c);
     }
 
+    /// Our client keeps being replaced by another attach while it sends: every line reaches `claude` exactly once, in order,
+    /// and `on_sent` fires once per line (on its ack).
+    #[test]
+    fn lines_survive_replaced_clients_exactly_once() {
+        let dir = temp("acks");
+        let d2 = dir.clone();
+        let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t7".into(), cmd: echo_cmd(), grace: Duration::from_millis(200) }));
+        let t = Instant::now();
+        let info = loop { if let Some(i) = read_info(&dir, "t7") { break i; } assert!(t.elapsed() < Duration::from_secs(10), "no host info"); std::thread::sleep(Duration::from_millis(20)); };
+        let (tx, rx) = channel();
+        let sent = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let (s2, d3, pid) = (sent.clone(), dir.clone(), info.pid);
+        let cl = std::thread::spawn(move || run_client(&d3, "t7", pid, &rx, &|| false, &mut |_, _| {}, &mut |_| {}, &mut |m| s2.lock().unwrap().push(m.seq())));
+        const N: usize = 40;
+        for i in 0..N {
+            tx.send(ClientMsg::stdin(format!("m{i}"))).unwrap();
+            if i % 8 == 3 { let mut o = Client::connect(&dir, "t7", None); o.send(&ClientMsg::Attach { from_offset: 0, client: String::new() }); std::thread::sleep(Duration::from_millis(15)); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let want: Vec<String> = (0..N).map(|i| format!("echo:m{i}")).collect();
+        let echoes = || std::fs::read_to_string(log_path(&dir, "t7")).unwrap_or_default().lines().filter(|l| l.starts_with("echo:")).map(String::from).collect::<Vec<_>>();
+        let t = Instant::now();
+        while echoes().len() < N || sent.lock().unwrap().len() < N { assert!(t.elapsed() < Duration::from_secs(20), "got {:?}, acked {}", echoes(), sent.lock().unwrap().len()); std::thread::sleep(Duration::from_millis(50)); }
+        std::thread::sleep(Duration::from_millis(300)); // a duplicate would show up by now
+        assert_eq!(echoes(), want, "each line once, in order");
+        assert_eq!(*sent.lock().unwrap(), (1..=N as u64).collect::<Vec<_>>(), "on_sent once per line, in order");
+        tx.send(ClientMsg::Kill).unwrap();
+        assert!(matches!(cl.join().unwrap(), ClientEnd::Exit(_)));
+        assert_eq!(host.join().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An older host (hello without `acks`, never acks): the client works as before; `on_sent` fires on the write,
+    /// and a line written before the host dropped the connection is not sent again.
+    #[test]
+    fn old_host_without_acks_still_works() {
+        let dir = temp("oldhost");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = std::process::id();
+        let info = HostInfo { port: l.local_addr().unwrap().port(), token: "tok".into(), pid: me, version: "old".into(), protocol: PROTOCOL, started: process_started(me).unwrap() };
+        std::fs::write(info_path(&dir, "t8"), serde_json::to_vec(&info).unwrap()).unwrap();
+        let got = Arc::new(Mutex::new(Vec::<String>::new()));
+        let g2 = got.clone();
+        let fake = std::thread::spawn(move || {
+            let mut conns = 0;
+            for s in l.incoming() {
+                let s = s.unwrap();
+                conns += 1;
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                    let v: serde_json::Value = match serde_json::from_str(line.trim()) { Ok(v) => v, Err(_) => continue }; // the token
+                    match v["t"].as_str() {
+                        Some("attach") => { let _ = w.write_all(b"{\"t\":\"hello\",\"protocol\":1,\"version\":\"old\",\"claude_pid\":1,\"log_len\":0}\n"); }
+                        Some("stdin") => {
+                            let n = { let mut g = g2.lock().unwrap(); g.push(v["line"].as_str().unwrap().to_string()); g.len() };
+                            let _ = w.write_all(format!("{}\n", serde_json::to_string(&HostMsg::Line { off: n as u64 * 10, line: format!("echo:{}", v["line"].as_str().unwrap()) }).unwrap()).as_bytes());
+                            if conns == 1 { let _ = w.shutdown(std::net::Shutdown::Both); break; } // the first connection drops after one line
+                        }
+                        Some("kill") => { let _ = w.write_all(b"{\"t\":\"exit\",\"code\":0}\n"); return; }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let (tx, rx) = channel();
+        let (lines, sent) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(0usize)));
+        let (l2, s2, d2) = (lines.clone(), sent.clone(), dir.clone());
+        let cl = std::thread::spawn(move || run_client(&d2, "t8", me, &rx, &|| false, &mut |_, l| l2.lock().unwrap().push(l.into()), &mut |_| {}, &mut |_| *s2.lock().unwrap() += 1));
+        tx.send(ClientMsg::stdin("a")).unwrap();
+        let t = Instant::now();
+        while lines.lock().unwrap().len() < 1 { assert!(t.elapsed() < Duration::from_secs(10)); std::thread::sleep(Duration::from_millis(20)); }
+        tx.send(ClientMsg::stdin("b")).unwrap();
+        while lines.lock().unwrap().len() < 2 { assert!(t.elapsed() < Duration::from_secs(10), "{:?}", lines.lock().unwrap()); std::thread::sleep(Duration::from_millis(20)); }
+        tx.send(ClientMsg::Kill).unwrap();
+        assert_eq!(cl.join().unwrap(), ClientEnd::Exit(Some(0)));
+        fake.join().unwrap();
+        assert_eq!(*got.lock().unwrap(), ["a", "b"], "nothing resent to an old host");
+        assert_eq!(*lines.lock().unwrap(), ["echo:a", "echo:b"]);
+        assert_eq!(*sent.lock().unwrap(), 3, "on_sent on each write (a, b, kill)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An acking host that took a line but dropped the connection before acking it: the client sends it again on the
+    /// next connection (same seq), and `on_sent` waits for the ack.
+    #[test]
+    fn unacked_line_is_resent_after_reattach() {
+        let dir = temp("resend");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = std::process::id();
+        let info = HostInfo { port: l.local_addr().unwrap().port(), token: "tok".into(), pid: me, version: "new".into(), protocol: PROTOCOL, started: process_started(me).unwrap() };
+        std::fs::write(info_path(&dir, "t9"), serde_json::to_vec(&info).unwrap()).unwrap();
+        let got = Arc::new(Mutex::new(Vec::<(usize, String, u64)>::new())); // (connection, line, seq)
+        let g2 = got.clone();
+        let fake = std::thread::spawn(move || {
+            for (conn, s) in l.incoming().enumerate() {
+                let s = s.unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut r = BufReader::new(s);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                    let Ok(m) = parse_client(&line) else { continue }; // the token
+                    match m {
+                        ClientMsg::Attach { .. } => { let _ = w.write_all(format!("{}\n", serde_json::to_string(&HostMsg::Hello { protocol: PROTOCOL, version: "new".into(), claude_pid: 1, log_len: 0, acks: true }).unwrap()).as_bytes()); }
+                        ClientMsg::Stdin { line, seq } => {
+                            g2.lock().unwrap().push((conn, line, seq));
+                            if conn == 0 { let _ = w.shutdown(std::net::Shutdown::Both); break; } // took it, never acked
+                            let _ = w.write_all(format!("{}\n", serde_json::to_string(&HostMsg::Ack { seq }).unwrap()).as_bytes());
+                        }
+                        ClientMsg::Kill => { let _ = w.write_all(b"{\"t\":\"exit\",\"code\":0}\n"); return; }
+                        ClientMsg::Ping => {}
+                    }
+                }
+            }
+        });
+        let (tx, rx) = channel();
+        let sent = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let (s2, d2) = (sent.clone(), dir.clone());
+        let cl = std::thread::spawn(move || run_client(&d2, "t9", me, &rx, &|| false, &mut |_, _| {}, &mut |_| {}, &mut |m| s2.lock().unwrap().push(m.seq())));
+        tx.send(ClientMsg::stdin("a")).unwrap();
+        tx.send(ClientMsg::stdin("b")).unwrap();
+        let t = Instant::now();
+        while sent.lock().unwrap().len() < 2 { assert!(t.elapsed() < Duration::from_secs(10), "{:?}", got.lock().unwrap()); std::thread::sleep(Duration::from_millis(20)); }
+        tx.send(ClientMsg::Kill).unwrap();
+        assert_eq!(cl.join().unwrap(), ClientEnd::Exit(Some(0)));
+        fake.join().unwrap();
+        let g = got.lock().unwrap();
+        assert_eq!(g[0], (0, "a".to_string(), 1));
+        assert_eq!(g.iter().filter(|x| x.0 > 0).map(|x| (x.1.as_str(), x.2)).collect::<Vec<_>>(), [("a", 1), ("b", 2)], "a resent first, same seq");
+        assert_eq!(sent.lock().unwrap()[..2], [1, 2]); // on the acks (the kill after them is reported on its write)
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn missing_claude_is_reported_not_served() {
         let dir = temp("nobin");
@@ -856,7 +1063,7 @@ fn start_selftest_host(dir: &Path, id: &str) -> Result<(std::process::Child, Hos
 fn first_attach(info: &HostInfo) -> Result<u32, String> {
     let s = connect(info, Duration::from_secs(2)).ok_or("can't connect")?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-    if !send_msg(&s, &ClientMsg::Attach { from_offset: 0 }) { return Err("attach not sent".into()); }
+    if !send_msg(&s, &ClientMsg::Attach { from_offset: 0, client: String::new() }) { return Err("attach not sent".into()); }
     let mut r = BufReader::new(&s);
     let (mut pid, mut banner) = (0, false);
     while pid == 0 || !banner {
@@ -889,7 +1096,7 @@ fn selftest_run(dir: &Path) -> Result<(), String> {
     let cl = std::thread::spawn(move || run_client(&d2, "s1", hp, &rx, &|| false, &mut |_, l| g2.lock().unwrap().push(l.into()), &mut |_| {}, &mut |_| {}));
     let has = |n: &str| got.lock().unwrap().iter().any(|l| l == n);
     wait_until("replay of banner+late", 15, || has("late"))?;
-    tx.send(ClientMsg::Stdin { line: "x".into() }).map_err(|e| e.to_string())?;
+    tx.send(ClientMsg::stdin("x")).map_err(|e| e.to_string())?;
     wait_until("echo:x", 15, || has("echo:x"))?;
     if *got.lock().unwrap() != ["banner", "late", "echo:x"] { return Err(format!("lines lost or doubled: {:?}", got.lock().unwrap())); }
     println!("  reattached: banner, late, echo:x once each, in order");

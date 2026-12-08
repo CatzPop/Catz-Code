@@ -1443,9 +1443,18 @@ Title:")), 60)?;
 
     /// Like `chat_send`, with the effort level picked for a new chat.
     pub fn chat_send_e(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, draft_key: &str) {
+        self.chat_send_area(session_id, text, images, cwd, mode, model, add_dirs, effort, String::new(), draft_key)
+    }
+
+    /// `chat_send_e` that also files a brand-new chat under `area` (of project `cwd`) once it has started: the area goes with
+    /// this very send, so no other chat started at the same moment can take it.
+    pub fn chat_send_area(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, draft_key: &str) {
         let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
         self.job(move |b| match b.chat_send_now_e(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, true) {
-            Ok(id) => { b.user_spoke(&id); (b.repaint)() } // a new chat's id is already in select_queue
+            Ok(id) => {
+                if sid.is_none() && !area.is_empty() { if let Some(p) = cwd.as_deref() { b.chat_set_topic(&id, p, &area); } }
+                b.user_spoke(&id); (b.repaint)() // a new chat's id is already in select_queue
+            }
             Err(e) => {
                 b.failed_sends.lock().unwrap().push((key, orig, images));
                 b.toast(e, true);

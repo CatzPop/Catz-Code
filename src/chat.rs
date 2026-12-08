@@ -88,7 +88,7 @@ pub fn answered_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.a
 /// A message just reached host `id`: if it is a permission answer, remember its request id in `<id>.answered`.
 fn record_answered(dir: &Path, id: &str, m: &ClientMsg) {
     use std::io::Write;
-    let ClientMsg::Stdin { line } = m else { return };
+    let ClientMsg::Stdin { line, .. } = m else { return };
     let Ok(v) = serde_json::from_str::<Value>(line) else { return };
     if vstr(&v, "type") != Some("control_response") { return; }
     let Some(rid) = vstr(&v["response"], "request_id") else { return };
@@ -200,7 +200,7 @@ impl Chat {
 
     /// Queue one stdin line for the host. false = this chat has ended.
     fn write(&mut self, v: &Value) -> bool {
-        self.out.as_ref().is_some_and(|t| t.send(ClientMsg::Stdin { line: v.to_string() }).is_ok())
+        self.out.as_ref().is_some_and(|t| t.send(ClientMsg::stdin(v.to_string())).is_ok())
     }
 
     /// Send (or queue, if Claude is mid-turn) a user message.

@@ -136,6 +136,9 @@ pub fn task_state(status: Status, locked: bool, chat: Option<ChatState>) -> Task
 pub const PAUSE_PCT: f64 = 90.0;
 /// A limit-stopped chat is continued this long after the reset, so the new window is really open.
 const RESUME_GRACE_MS: f64 = 90e3;
+/// Auto-advance waits until the new current stage has looked the same this long: a chat that marks its step [x] and adds the
+/// "rest" stage in two edits would otherwise start the stage after it in between.
+pub const ADVANCE_SETTLE_MS: f64 = 30e3;
 /// How long after a limit stop is first seen its reset time may still be picked up from the meters.
 const RESUME_LATE_MS: f64 = 120e3;
 
@@ -178,6 +181,8 @@ pub struct AutoMem {
     pub held: Vec<Held>,
     /// Limit-stopped steps, by step id.
     resume: std::collections::HashMap<u32, Resume>,
+    /// A forward move not acted on yet: the new current stage's step ids, and when they were first seen.
+    advance: Option<(Vec<u32>, f64)>,
 }
 
 impl AutoMem {
@@ -198,13 +203,19 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     if !b.errors.is_empty() { return vec![]; }
     let state = |id: u32| tasks.get(&id).map(|t| t.state);
     let cur = b.current_stage();
+    let mut settled = true;
     if let (true, true, Some(c), Some(p)) = (mem.baseline, auto, cur, mem.current) {
-        // A stage with a failed or to-check task is the user's to sort out first.
-        if c > p && !b.stages[c].steps.iter().any(|id| matches!(state(*id), Some(T::Failed | T::Check))) {
-            for id in b.stages[c].steps.iter().filter(|id| state(**id) == Some(T::Ready)) { mem.hold(Held { id: *id, auto: true, mode: None, model: None }); }
+        if c > p {
+            // Same stage (by its steps) as last look? Else the settle time starts over.
+            let since = match &mem.advance { Some((ids, t)) if *ids == b.stages[c].steps => *t, _ => { mem.advance = Some((b.stages[c].steps.clone(), now)); now } };
+            if now - since < ADVANCE_SETTLE_MS { settled = false; }
+            // A stage with a failed or to-check task is the user's to sort out first.
+            else if !b.stages[c].steps.iter().any(|id| matches!(state(*id), Some(T::Failed | T::Check))) {
+                for id in b.stages[c].steps.iter().filter(|id| state(**id) == Some(T::Ready)) { mem.hold(Held { id: *id, auto: true, mode: None, model: None }); }
+            }
         }
     }
-    mem.current = cur;
+    if settled { mem.current = cur; mem.advance = None; }
     mem.baseline = true;
     // An auto-held step whose stage got locked again meanwhile (an earlier step reopened, a stage inserted before it) waits its turn.
     mem.held.retain(|h| matches!(state(h.id), Some(T::Ready | T::Waiting)) && (auto || !h.auto) && (!h.auto || b.stage_of(h.id).is_some_and(|i| !b.stage_locked(i))));
@@ -232,6 +243,7 @@ pub fn selftest() -> bool {
     let chats = |list: &'static [(u32, ChatState)]| move |id: u32| list.iter().find(|x| x.0 == id).map(|x| (format!("s{id}"), x.1));
     let ids = |acts: &[A]| -> Vec<u32> { acts.iter().flat_map(|a| match a { A::Start(h) => h.iter().map(|h| h.id).collect(), A::Continue(_) => vec![] }).collect() };
     let (h, now) = (3600e3, 1e12);
+    let s = ADVANCE_SETTLE_MS;
     let hot = Some(Pause { pct: 93.0, weekly: false, until: Some(now + h) });
 
     // The pause itself.
@@ -250,9 +262,10 @@ pub fn selftest() -> bool {
     check("a stage still running starts nothing", auto_step(&mut AutoMem::default(), &open, &open_t, true, None, false, now).is_empty() && { let mut m = AutoMem::default(); auto_step(&mut m, &open, &open_t, true, None, false, now); auto_step(&mut m, &open, &open_t, true, None, false, now).is_empty() });
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, true, None, false, now);
-    let a = auto_step(&mut m, &done, &done_t, true, None, false, now);
+    check("stage done -> waits for the board to settle first", auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty() && auto_step(&mut m, &done, &done_t, true, None, false, now + s - 1.0).is_empty());
+    let a = auto_step(&mut m, &done, &done_t, true, None, false, now + s);
     check("stage done -> the next stage starts, every task of it", ids(&a) == [3, 4] && matches!(&a[0], A::Start(h) if h.iter().all(|h| h.auto)));
-    check("...and only once, though the tasks still read as ready", auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty());
+    check("...and only once, though the tasks still read as ready", auto_step(&mut m, &done, &done_t, true, None, false, now + s).is_empty());
     // A chat that can't finish splits: the rest becomes a new stage right after its own, and its step is [x] in the same write.
     let split = parse("# Board: t
 # Stage 1: A
@@ -268,9 +281,17 @@ Done: x. Left: y.
     let split_t = split.tasks(|_| None);
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, true, None, false, now);
-    let a = auto_step(&mut m, &split, &split_t, true, None, false, now);
+    auto_step(&mut m, &split, &split_t, true, None, false, now);
+    let a = auto_step(&mut m, &split, &split_t, true, None, false, now + s);
     check("a split into a new stage auto-starts the rest, not the stage after it", split.errors.is_empty() && ids(&a) == [6] && matches!(&a[0], A::Start(h) if h.iter().all(|h| h.auto)));
-    check("...and only once", auto_step(&mut m, &split, &split_t, true, None, false, now).is_empty());
+    check("...and only once", auto_step(&mut m, &split, &split_t, true, None, false, now + s).is_empty());
+    // The same split written in two edits: [x] first (the board reads as stage B next), the rest stage a few seconds later.
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &open, &open_t, true, None, false, now);
+    let early = auto_step(&mut m, &done, &done_t, true, None, false, now + 1e3);
+    let mid = auto_step(&mut m, &split, &split_t, true, None, false, now + 8e3);
+    let a = auto_step(&mut m, &split, &split_t, true, None, false, now + 8e3 + s);
+    check("a split written in two edits still starts only the rest", early.is_empty() && mid.is_empty() && ids(&a) == [6]);
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, false, None, false, now);
     check("toggle off: nothing starts", auto_step(&mut m, &done, &done_t, false, None, false, now).is_empty() && auto_step(&mut m, &done, &done_t, true, None, false, now).is_empty());
@@ -296,12 +317,14 @@ Done: x. Left: y.
     // Auto-pause.
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, true, hot, false, now);
-    check("paused: the advance waits", auto_step(&mut m, &done, &done_t, true, hot, false, now).is_empty() && m.held.len() == 2);
+    auto_step(&mut m, &done, &done_t, true, hot, false, now);
+    check("paused: the advance waits", auto_step(&mut m, &done, &done_t, true, hot, false, now + s).is_empty() && m.held.len() == 2);
     check("...and goes when the limit has reset", ids(&auto_step(&mut m, &done, &done_t, true, None, false, now + h)) == [3, 4] && m.held.is_empty());
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, true, hot, false, now);
     auto_step(&mut m, &done, &done_t, true, hot, false, now);
-    check("\"Start now anyway\" releases it", ids(&auto_step(&mut m, &done, &done_t, true, hot, true, now)) == [3, 4]);
+    auto_step(&mut m, &done, &done_t, true, hot, false, now + s);
+    check("\"Start now anyway\" releases it", ids(&auto_step(&mut m, &done, &done_t, true, hot, true, now + s)) == [3, 4]);
     let mut m = AutoMem::default();
     m.hold(Held { id: 3, auto: false, mode: Some("auto".into()), model: None });
     m.hold(Held { id: 3, auto: false, mode: None, model: None });
@@ -312,6 +335,8 @@ Done: x. Left: y.
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, true, hot, false, now);
     auto_step(&mut m, &done, &done_t, true, hot, false, now);
+    auto_step(&mut m, &done, &done_t, true, hot, false, now + s);
+    check("(auto steps were held)", m.held.len() == 2);
     m.hold(Held { id: 5, auto: false, mode: None, model: None });
     auto_step(&mut m, &done, &done_t, false, hot, false, now);
     check("toggle switched off while waiting: only the clicked start is kept", m.held.iter().map(|h| h.id).collect::<Vec<_>>() == [5]);
