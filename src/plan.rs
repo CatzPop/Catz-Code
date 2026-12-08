@@ -108,8 +108,7 @@ impl Plans {
     /// tmp + rename; `passive` (selftests, `--shot` copies) never writes.
     pub fn save(&self, file: &Path, passive: bool) {
         if passive { return; }
-        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-        if let Ok(s) = serde_json::to_string_pretty(self) { if std::fs::write(&tmp, s).is_ok() { let _ = std::fs::rename(&tmp, file); } }
+        if let Ok(s) = serde_json::to_string_pretty(self) { let _ = crate::util::write_atomic(file, s.as_bytes()); }
     }
 }
 

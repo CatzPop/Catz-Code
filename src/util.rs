@@ -55,10 +55,22 @@ pub fn read_json(p: &Path) -> Option<Value> {
 
 pub fn write_json(p: &Path, v: &Value) {
     // Write to a temp file then rename, so a crash never leaves half a file.
-    let tmp = p.with_extension("tmp");
-    if let Ok(s) = serde_json::to_string_pretty(v) {
-        if fs::write(&tmp, s).is_ok() { let _ = fs::rename(&tmp, p); }
-    }
+    if let Ok(s) = serde_json::to_string_pretty(v) { let _ = write_atomic(p, s.as_bytes()); }
+}
+
+/// A temp name next to `p` that no other process or thread writing `p` at the same time uses.
+pub fn tmp_for(p: &Path) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    p.with_file_name(format!("{name}.tmp{}-{n}", std::process::id()))
+}
+
+/// Write via a unique temp file + rename, so readers never see half a file and two writers never share a temp file.
+pub fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = tmp_for(p);
+    if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, p)) { let _ = fs::remove_file(&tmp); return Err(e); }
+    Ok(())
 }
 
 /// Parse ISO-8601 timestamps like "2026-11-18T14:04:22.856Z" into epoch ms.

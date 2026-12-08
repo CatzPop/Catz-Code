@@ -121,6 +121,9 @@ impl Links {
     /// Messages whose target's turn has ended, one batch per (sender -> target), oldest first. Messages for a busy target stay
     /// queued. `is_busy(id)` must be true while the chat is working, has a prompt open or queued input; unknown chats count as
     /// not deliverable and are returned in the second list so the caller can drop them (`forget_chat`).
+    /// Recipients of the queued messages (deduped), so the caller can check who is busy before taking the lock for `take_ready`.
+    pub fn queued_to(&self) -> Vec<String> { let mut v: Vec<String> = self.queue.iter().map(|m| m.to.clone()).collect(); v.sort(); v.dedup(); v }
+
     pub fn take_ready(&mut self, is_busy: &dyn Fn(&str) -> Option<bool>) -> (Vec<Delivery>, Vec<String>) {
         let mut out: Vec<Delivery> = vec![];
         let mut gone: Vec<String> = vec![];
@@ -169,8 +172,7 @@ impl Links {
     /// tmp + rename. `passive` (selftests, `--shot` copies) never writes.
     pub fn save(&self, path: &Path, passive: bool) {
         if passive { return; }
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        if let Ok(s) = serde_json::to_string_pretty(&self.to_json()) { if std::fs::write(&tmp, s).is_ok() { let _ = std::fs::rename(&tmp, path); } }
+        if let Ok(s) = serde_json::to_string_pretty(&self.to_json()) { let _ = crate::util::write_atomic(path, s.as_bytes()); }
     }
 }
 

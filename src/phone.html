@@ -227,6 +227,7 @@ const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(p
 const wideMq = window.matchMedia("(min-width:900px)");
 const wide = () => wideMq.matches;
 let state = null, stateSig = "", stateAt = 0, feedKey = "", feedId = null, head = null, timer = null, failures = 0;
+let stepStarting = {};
 let pendKey = null, graceUntil = 0, sending = false, sentEcho = null, expanded = {}, tab = prefs.tab || "chats", filter = "all", query = "", toolOpen = {}, barSig = "";
 const drafts = {}, answers = {}, picks = {}, answered = new Set();
 
@@ -263,7 +264,7 @@ let toastTimer = null;
 function toast(msg, ok) { const t = $("toast"); t.textContent = msg; t.className = "toast" + (ok ? " ok" : ""); t.style.display = "block"; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = "none"; }, ok ? 2200 : 5000); }
 function setConn(ok) { failures = ok ? 0 : failures + 1; $("conn").classList.toggle("off", failures > 1); $("conn").title = failures > 1 ? "Can't reach the dashboard (is the PC on and the dashboard running?)" : "Connected"; }
 // Routes: "" chats · board · usage · new[:path] · <chat id>
-function route() { const h = decodeURIComponent(location.hash.slice(1)); if (!h) return { v: "tab", tab: "chats" }; if (h === "board" || h === "usage") return { v: "tab", tab: h };
+function route() { let h = ""; try { h = decodeURIComponent(location.hash.slice(1)); } catch (e) { h = ""; } if (!h) return { v: "tab", tab: "chats" }; if (h === "board" || h === "usage") return { v: "tab", tab: h };
   if (h === "new" || h.startsWith("new:")) return { v: "new", project: h.slice(4) }; return { v: "chat", id: h }; }
 function setFootPad() { const d = $("dock"); const h = document.body.classList.contains("sub-mode") && d.style.display !== "none" ? d.offsetHeight : 0; document.documentElement.style.setProperty("--foot", h + "px"); $("main").style.paddingBottom = (h + 24) + "px"; }
 new ResizeObserver(setFootPad).observe($("dock"));
@@ -463,7 +464,10 @@ function boardTab(m) {
         const key = b.path + "#" + s.id; if (toolOpen[key]) c.append(el("div", "body", s.body || "(no details)"));
         top.style.cursor = "pointer"; top.onclick = () => { toolOpen[key] = !toolOpen[key]; renderTab(true); };
         const row = el("div", "row");
-        if (s.state === "ready") { const go = el("button", "btn pri sm", "▶ Start"); go.onclick = async () => { go.disabled = true; try { await post("/api/board", { project: b.path, step: s.id, mode: prefs.bmode || "auto", model: prefs.bmodel || "" }); toast("Started step " + s.id, true); stateAt = 0; setTimeout(tick, 1500); } catch (e) { toast(e.message); go.disabled = false; } }; row.append(go); }
+        // A started step stays "ready" until its chat is up: keep its button off for that step until the state moves (or 20 s pass).
+        if (s.state !== "ready") delete stepStarting[key]; else if (stepStarting[key] && Date.now() - stepStarting[key] >= 20000) delete stepStarting[key];
+        if (s.state === "ready" && stepStarting[key]) { const go = el("button", "btn pri sm", "Starting…"); go.disabled = true; row.append(go); }
+        else if (s.state === "ready") { const go = el("button", "btn pri sm", "▶ Start"); go.onclick = async () => { go.disabled = true; go.textContent = "Starting…"; stepStarting[key] = Date.now(); try { await post("/api/board", { project: b.path, step: s.id, mode: prefs.bmode || "auto", model: prefs.bmodel || "" }); toast("Started step " + s.id, true); stepStarting[key] = Date.now(); setTimeout(() => { if (route().v === "tab") renderTab(true); }, 20500); stateAt = 0; setTimeout(tick, 1500); } catch (e) { delete stepStarting[key]; toast(e.message); go.disabled = false; go.textContent = "▶ Start"; } }; row.append(go); }
         if (s.session) { const op = el("button", "btn sm", "Open chat"); op.onclick = () => { location.hash = "#" + encodeURIComponent(s.session); }; row.append(op); }
         if (row.children.length) c.append(row);
         w.append(c);
@@ -736,34 +740,45 @@ async function loadState() {
   const s = await api("/api/state"); setConn(true);
   const { now, ...rest } = s; const sig = JSON.stringify(rest); state = s; const changed = sig !== stateSig; stateSig = sig; stateAt = Date.now(); return changed;
 }
-async function tick() {
+// One poll loop only: a tick asked for while one is fetching just reruns right after it, and a tick whose route
+// changed while it waited (routeGen bumped by onRoute) throws its result away instead of drawing over the new view.
+let ticking = false, tickAgain = false, routeGen = 0;
+function tick() {
   clearTimeout(timer);
-  const r = route();
+  if (ticking) { tickAgain = true; return; }
+  ticking = true; tickAgain = false;
+  runTick().catch(() => 2500).then(ms => { ticking = false; clearTimeout(timer); timer = setTimeout(tick, tickAgain ? 0 : ms); });
+}
+async function runTick() {
+  const r = route(), gen = routeGen, stale = () => gen !== routeGen;
   try {
     if (r.v === "chat") {
       const id = r.id;
       if (id !== feedId) { feedId = id; feedKey = ""; pendKey = null; head = null; barSig = ""; $("jump").style.display = "none"; $("bar").className = ""; }
-      if (!state || (wide() && Date.now() - stateAt > 2800)) { try { await loadState(); renderSide(); } catch (e) { if (!state) throw e; } }
+      if (!state || (wide() && Date.now() - stateAt > 2800)) { try { await loadState(); if (stale()) return 0; renderSide(); } catch (e) { if (stale()) return 0; if (!state) throw e; } }
       let f;
       try { f = await api("/api/feed?id=" + encodeURIComponent(id) + (feedKey ? "&since=" + encodeURIComponent(feedKey) : "")); }
-      catch (e) { if (String(e.message) === "404" && Date.now() < graceUntil) { setConn(true); if (!head || !feedKey) showStarting(id); timer = setTimeout(tick, 800); return; } throw e; }
+      catch (e) { if (stale()) return 0; if (String(e.message) === "404" && Date.now() < graceUntil) { setConn(true); if (!head || !feedKey) showStarting(id); return 800; } throw e; }
+      if (stale()) return 0;
       setConn(true);
       if (f.head && f.head.id && f.head.id !== id) { history.replaceState(null, "", "#" + encodeURIComponent(f.head.id)); feedId = f.head.id; dockFor = f.head.id; drafts[f.head.id] = drafts[id] || ""; }
       if (!f.same) { renderFeed(f); feedKey = f.key; } else { head = f.head; renderBar(f); showDock(true, "chat"); }
     } else {
       feedId = null; feedKey = ""; head = null;
       const changed = await loadState();
+      if (stale()) return 0;
       if (r.v === "new") { if (!$("np")) renderNew(r); renderSide(changed); } else renderTab(changed);
     }
   } catch (e) {
+    if (stale()) return 0;
     setConn(false);
     if (String(e.message) === "404" && r.v === "chat") { toast("That chat isn't on the dashboard any more"); location.hash = ""; }
     else if (r.v === "tab") renderTab(true);
   }
-  timer = setTimeout(tick, document.hidden ? 15000 : (r.v === "chat" ? 1500 : r.v === "new" ? 10000 : 2500));
+  return document.hidden ? 15000 : (r.v === "chat" ? 1500 : r.v === "new" ? 10000 : 2500);
 }
 function onRoute() {
-  window.scrollTo(0, 0); feedKey = ""; pendKey = null; barSig = ""; $("bar").className = "";
+  routeGen++; window.scrollTo(0, 0); feedKey = ""; pendKey = null; barSig = ""; $("bar").className = "";
   $("main").dataset.sig = ""; $("main").dataset.tab = "";
   const r = route();
   if (r.v === "new") { if (state) renderNew(r); else $("main").replaceChildren(); renderSide(true); }

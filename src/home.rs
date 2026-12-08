@@ -132,7 +132,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     let max_w = (full.width() - 320.0).max(300.0);
     let w = v.user_w.unwrap_or_else(|| (full.width() - hl::tree_min_width(v.st.mode) - 30.0).max(0.0)).clamp(if chat_w.is_some() { 420.0_f32 } else { 340.0_f32 }.min(max_w), max_w);
     let mut l = hl::Layout::default();
-    let mut panel_left = None;
+    let panel_left: Option<egui::Rect>;
     // A chat panel (drawn by the app before this) takes the right side; the inspector gives way to it.
     if chat_w.is_some() {
         // After the bar, so the bar spans the whole window; the inspector gives way to this panel.

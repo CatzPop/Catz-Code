@@ -9,7 +9,7 @@ const WEEK: f64 = 7.0 * 24.0 * 3600e3;
 
 struct Ev { ts: f64, model: String, sid: String, inp: u64, out: u64, cr: u64, cc: u64 }
 #[derive(Default)]
-struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache writes over the whole file (not cut to a week) */ totals: HashMap<String, u64> }
+struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache writes over the whole file (not cut to a week) */ totals: HashMap<String, u64>, /** message ids counted from this file, freed if it is rewritten */ ids: Vec<String> }
 
 #[derive(Default)]
 pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<String> }
@@ -49,7 +49,7 @@ impl UsageScanner {
         for (file, size, mtime) in files {
             if mtime < cutoff && !self.files.contains_key(&file) { continue; }
             let rec = self.files.entry(file.clone()).or_default();
-            if size < rec.offset { *rec = FileRec::default(); }
+            if size < rec.offset { for id in &rec.ids { self.seen.remove(id); } *rec = FileRec::default(); } // rewritten: count it again from the start
             if size == rec.offset { continue; }
             let Some((text, new_off)) = read_from(&file, rec.offset, size) else { continue };
             rec.offset = new_off;
@@ -60,7 +60,7 @@ impl UsageScanner {
                 let m = &e["message"];
                 let u = &m["usage"];
                 if u.is_null() { continue; }
-                if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { if !self.seen.insert(id.to_string()) { continue; } }
+                if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { if !self.seen.insert(id.to_string()) { continue; } rec.ids.push(id.to_string()); }
                 let Some(ts) = vstr(&e, "timestamp").and_then(parse_iso) else { continue };
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 *rec.totals.entry(vstr(&e, "sessionId").unwrap_or("").to_string()).or_default() += n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens");

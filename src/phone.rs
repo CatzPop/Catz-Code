@@ -13,13 +13,19 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 4788;
 const MAX_BODY: usize = 64 * 1024;
 const PAGE: &str = include_str!("phone.html");
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Open connections per peer address (capped at `PER_PEER`).
+static PEERS: LazyLock<Mutex<HashMap<IpAddr, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const PER_PEER: usize = 8;
+/// Whole request (headers + body) must arrive within this, however slowly it trickles.
+const READ_DEADLINE: Duration = Duration::from_secs(10);
 /// Bumped on every start/stop; the accept loop quits (closing the port) once it no longer matches its own number.
 static GEN: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -116,18 +122,38 @@ pub fn start(b: Arc<Backend>, bind: Ipv4Addr, port: u16) -> Result<(), String> {
     let token = Arc::new(token());
     std::thread::spawn(move || {
         while GEN.load(Ordering::SeqCst) == my_gen {
-            let stream = match listener.accept() {
-                Ok((s, _)) => s,
+            let (stream, ip) = match listener.accept() {
+                Ok((s, a)) => (s, a.ip()),
                 Err(_) => { std::thread::sleep(Duration::from_millis(100)); continue; } // WouldBlock (nothing waiting) or a dropped connection
             };
             let _ = stream.set_nonblocking(false); // accepted sockets inherit non-blocking on Windows; handle() wants timeouts instead
             if ACTIVE.load(Ordering::SeqCst) >= 16 { continue; } // dropped: the page just retries
+            // One device can hold at most half the slots, so a stuck or hostile one can't lock the real phone out.
+            { let mut peers = PEERS.lock().unwrap(); let n = peers.entry(ip).or_insert(0); if *n >= PER_PEER { continue; } *n += 1; }
             ACTIVE.fetch_add(1, Ordering::SeqCst);
             let (b, token) = (b.clone(), token.clone());
-            std::thread::spawn(move || { handle(stream, &b, &token); ACTIVE.fetch_sub(1, Ordering::SeqCst); });
+            std::thread::spawn(move || {
+                handle(stream, &b, &token);
+                { let mut peers = PEERS.lock().unwrap(); if let Some(n) = peers.get_mut(&ip) { *n = n.saturating_sub(1); if *n == 0 { peers.remove(&ip); } } }
+                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     });
     Ok(())
+}
+
+/// Query values are taken as-is (never percent-decoded), so only these plain characters are accepted.
+fn query_ok(v: &str) -> bool { v.len() <= 200 && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_.|".contains(c)) }
+fn query_get<'a>(query: &'a str, k: &str) -> Option<&'a str> { query.split('&').filter_map(|kv| kv.split_once('=')).find(|(a, _)| *a == k).map(|(_, v)| v).filter(|v| query_ok(v)) }
+
+/// Token check whose time doesn't depend on where the first wrong character is.
+fn ct_eq(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 }
+
+/// The feed's "unchanged" key: a hex digest (FNV-1a) of everything the page shows, so it only uses characters `q()` accepts
+/// (pending ids, model names like `[1m]` and errors can hold anything).
+fn feed_key(parts: &str) -> String {
+    let h = parts.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("{h:016x}.{}", parts.len())
 }
 
 fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
@@ -140,13 +166,21 @@ fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
 fn handle(mut s: TcpStream, b: &Backend, token: &str) {
     let Ok(peer) = s.peer_addr() else { return };
     if !lan_peer(peer.ip()) { return; }
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+    let deadline = Instant::now() + READ_DEADLINE;
+    // One read, never past the overall deadline (each read waits at most 5 s); None = closed, error or out of time.
+    let read_some = |s: &mut TcpStream, chunk: &mut [u8]| -> Option<usize> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return None; }
+        let _ = s.set_read_timeout(Some(left.min(Duration::from_secs(5)).max(Duration::from_millis(1))));
+        match s.read(chunk) { Ok(0) | Err(_) => None, Ok(n) => Some(n) }
+    };
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
         if buf.len() > 8192 { return; }
-        match s.read(&mut chunk) { Ok(0) | Err(_) => return, Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or(&[])) }
+        let Some(n) = read_some(&mut s, &mut chunk) else { return };
+        buf.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
     }
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
     let head = String::from_utf8_lossy(buf.get(..split).unwrap_or(&[])).to_string();
@@ -155,13 +189,14 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let header = |name: &str| head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string());
     if method == "POST" {
-        if header("x-token").as_deref() != Some(token) { return respond(&mut s, "403 Forbidden", "application/json", br#"{"error":"bad key"}"#); }
+        if !header("x-token").is_some_and(|h| ct_eq(&h, token)) { return respond(&mut s, "403 Forbidden", "application/json", br#"{"error":"bad key"}"#); }
         if !header("content-type").is_some_and(|c| c.to_ascii_lowercase().starts_with("application/json")) { return respond(&mut s, "415 Unsupported Media Type", "application/json", br#"{"error":"json only"}"#); }
         let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) else { return respond(&mut s, "411 Length Required", "application/json", br#"{"error":"length"}"#) };
         if len > MAX_BODY { return respond(&mut s, "413 Payload Too Large", "application/json", br#"{"error":"Message is too long"}"#); }
         let mut body = buf.get(split + 4..).unwrap_or(&[]).to_vec();
         while body.len() < len {
-            match s.read(&mut chunk) { Ok(0) | Err(_) => return, Ok(n) => body.extend_from_slice(chunk.get(..n).unwrap_or(&[])) }
+            let Some(n) = read_some(&mut s, &mut chunk) else { return };
+            body.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
         }
         body.truncate(len);
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -174,13 +209,12 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         };
     }
     if method != "GET" { return respond(&mut s, "405 Method Not Allowed", "text/plain", b"GET or POST only"); }
-    let q = |k: &str| query.split('&').filter_map(|kv| kv.split_once('=')).find(|(a, _)| *a == k).map(|(_, v)| v)
-        .filter(|v| v.len() <= 200 && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_.|".contains(c)));
+    let q = |k: &str| query_get(query, k);
     // The app icon (public, no key needed): browser tab and Add to Home Screen.
     if path == "/favicon.ico" || path == "/icon.png" { return respond(&mut s, "200 OK", "image/png", include_bytes!("../assets/cat.png")); }
     // Install-as-app manifest (public, holds nothing private; no start_url, so the browser installs the keyed link you opened).
     if path == "/manifest.json" { return respond(&mut s, "200 OK", "application/manifest+json", br##"{"name":"Catz Code","short_name":"Catz Code","display":"standalone","background_color":"#0d0f14","theme_color":"#0d0f14","icons":[{"src":"/icon.png","sizes":"512x512","type":"image/png"}]}"##); }
-    if q("t") != Some(token) { return respond(&mut s, "403 Forbidden", "text/plain; charset=utf-8", "This link is missing its key. Open \u{201c}Phone view\u{201d} from the dashboard's tray menu to get the right one.".as_bytes()); }
+    if !q("t").is_some_and(|t| ct_eq(t, token)) { return respond(&mut s, "403 Forbidden", "text/plain; charset=utf-8", "This link is missing its key. Open \u{201c}Phone view\u{201d} from the dashboard's tray menu to get the right one.".as_bytes()); }
     match path {
         "/" => respond(&mut s, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
         "/api/state" => { b.phone_seen.store(now_ms() as u64, Ordering::Relaxed); respond(&mut s, "200 OK", "application/json", state_json(b).to_string().as_bytes()) }
@@ -294,7 +328,7 @@ fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
     let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));
     // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
-    let key = format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64));
+    let key = feed_key(&format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64)));
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
     let items: Vec<Value> = sum.iter().flat_map(|s| s.feed.iter()).map(|f| json!({
         "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
@@ -487,6 +521,20 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let f2: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         check("unchanged feed is skipped", f2["same"] == true || f2["key"] != f["key"], String::new());
     } else { println!("skip feed: no sessions"); }
+    // A key built from 2 pending ids and a model like `[1m]` must survive the query filter, so `since` can match.
+    let k = feed_key("1700000000.12.You.0.false.0.req_01AbC,req_02xYz.auto.opus[1m].42");
+    check("feed key with 2 pending ids is query-safe", query_ok(&k) && query_get(&format!("id=x&since={k}"), "since") == Some(k.as_str()), k.clone());
+    check("feed key changes with the pending ids", feed_key("a.req_1,req_2") != feed_key("a.req_1"), String::new());
+    check("token compare", ct_eq(&t, &t) && !ct_eq(&t, "wrongtoken0000000") && !ct_eq(&t, &format!("{t}x")), String::new());
+    // Per-device cap: 8 idle connections from one address fill its share; the next is dropped, and it frees up once they close.
+    let idle: Vec<TcpStream> = (0..PER_PEER).filter_map(|_| TcpStream::connect(("127.0.0.1", port)).ok()).collect();
+    std::thread::sleep(Duration::from_millis(400));
+    let (st, _) = get(&format!("/?t={t}"));
+    check("per-device connection cap", !st.contains("200"), format!("{} idle · {st:?}", idle.len()));
+    drop(idle);
+    std::thread::sleep(Duration::from_millis(400));
+    let (st, _) = get(&format!("/?t={t}"));
+    check("slots free again after idle connections close", st.contains("200"), st);
     let j = "application/json";
     let (st, _) = post("/api/send", None, j, r#"{"text":"hi","project":"C:\\"}"#, None);
     check("POST without key refused", st.contains("403"), st);

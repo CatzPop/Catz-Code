@@ -85,13 +85,22 @@ pub struct HostChat {
 
 pub fn chat_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.chat.json")) }
 pub fn answered_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.answered")) }
+/// A message just reached host `id`: if it is a permission answer, remember its request id in `<id>.answered`.
+fn record_answered(dir: &Path, id: &str, m: &ClientMsg) {
+    use std::io::Write;
+    let ClientMsg::Stdin { line } = m else { return };
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+    if vstr(&v, "type") != Some("control_response") { return; }
+    let Some(rid) = vstr(&v["response"], "request_id") else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(answered_path(dir, id)) { let _ = writeln!(f, "{rid}"); }
+}
 fn write_host_chat(dir: &Path, id: &str, hc: &HostChat) {
     let tmp = dir.join(format!("{id}.chat.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec(hc).unwrap_or_default()).is_ok() { let _ = std::fs::rename(&tmp, chat_path(dir, id)); }
 }
 /// Every file the dashboard or the host keeps for host `id` (the host removes `<id>.json` itself when it ends).
 fn remove_host_files(dir: &Path, id: &str) {
-    for p in [chathost::info_path(dir, id), chathost::log_path(dir, id), chathost::err_path(dir, id), chat_path(dir, id), answered_path(dir, id)] { let _ = std::fs::remove_file(p); }
+    for p in [chathost::info_path(dir, id), chathost::log_path(dir, id), chathost::err_path(dir, id), chathost::exit_path(dir, id), chat_path(dir, id), answered_path(dir, id)] { let _ = std::fs::remove_file(p); }
 }
 
 /// Which chat a host runs: the saved `<id>.chat.json`, else the session id and folder from the init line in its log.
@@ -126,16 +135,30 @@ pub struct FoundHost { pub host_id: String, pub info: HostInfo, pub chat: Option
 
 /// Look at every `hosts/<id>.json`: drop the files of hosts whose process is dead, return the ones to reattach.
 /// `alive(pid)` / `ping(info)` are passed in so the tests can fake them (live: `pid_alive`, `ping_host`).
+/// A live pid counts only if it is still that host (`chathost::is_our_host`: a reused pid is a dead host).
 /// Also removes leftover log/err/chat files of hosts that ended long ago. Never kills anything.
 pub fn scan_hosts(dir: &Path, alive: &dyn Fn(u32) -> bool, ping: &dyn Fn(&HostInfo) -> bool) -> Vec<FoundHost> {
-    let names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    scan_hosts_with(dir, &|i: &HostInfo| alive(i.pid) && chathost::is_our_host(i), ping)
+}
+
+/// `<id>.json` names in `dir` (not `<id>.chat.json`, nor a temp file) with their file names.
+fn host_ids(names: &[String]) -> impl Iterator<Item = &str> { names.iter().filter_map(|n| n.strip_suffix(".json").filter(|id| !id.is_empty() && !id.contains('.'))) }
+fn dir_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+}
+
+/// Every host in `dir` that is running (whatever its protocol, answering or not), for stopping them all.
+pub fn running_hosts(dir: &Path) -> Vec<(String, HostInfo)> {
+    let names = dir_files(dir);
+    host_ids(&names).filter_map(|id| Some((id.to_string(), chathost::read_info(dir, id).filter(chathost::host_alive)?))).collect()
+}
+
+fn scan_hosts_with(dir: &Path, alive: &dyn Fn(&HostInfo) -> bool, ping: &dyn Fn(&HostInfo) -> bool) -> Vec<FoundHost> {
+    let names = dir_files(dir);
     let mut found = vec![];
-    for n in &names {
-        // `<id>.json` only: not `<id>.chat.json`, nor a temp file.
-        let Some(id) = n.strip_suffix(".json").filter(|id| !id.is_empty() && !id.contains('.')) else { continue };
+    for id in host_ids(&names) {
         let Some(info) = chathost::read_info(dir, id) else { continue }; // unreadable: leave it
-        let live = alive(info.pid);
+        let live = alive(&info);
         match host_fate(live, live && ping(&info), chathost::protocol_compatible(&info)) {
             HostFate::Drop => remove_host_files(dir, id),
             HostFate::Attach => found.push(FoundHost { host_id: id.to_string(), chat: host_chat(dir, id), info }),
@@ -145,7 +168,7 @@ pub fn scan_hosts(dir: &Path, alive: &dyn Fn(u32) -> bool, ping: &dyn Fn(&HostIn
     let now = std::time::SystemTime::now();
     for n in &names {
         let Some((id, ext)) = n.split_once('.') else { continue };
-        if !matches!(ext, "out" | "err" | "chat.json" | "answered") || chathost::info_path(dir, id).exists() { continue; }
+        if !matches!(ext, "out" | "err" | "exit" | "chat.json" | "answered") || chathost::info_path(dir, id).exists() { continue; }
         let old = std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > ORPHAN_AGE);
         if old { let _ = std::fs::remove_file(dir.join(n)); }
     }
@@ -207,14 +230,13 @@ impl Chat {
             };
             json!({ "behavior": "deny", "message": msg })
         };
+        // Written to `<host_id>.answered` by the connection thread once it has reached the host (`record_answered`), so a
+        // dashboard restart doesn't ask again, but an answer that never got there is asked again.
         if !self.write(&json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request_id, "response": response } })) {
             return Err("Claude for this chat has stopped".into());
         }
         self.pending.remove(idx);
         self.tool_ids.remove(request_id);
-        // Remembered next to the host's log (off this lock, on a thread of its own), so a dashboard restart doesn't ask again.
-        let (hid, rid) = (self.host_id.clone(), request_id.to_string());
-        std::thread::spawn(move || { use std::io::Write; if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(answered_path(&chathost::hosts_dir(), &hid)) { let _ = writeln!(f, "{rid}"); } });
         Ok(())
     }
 
@@ -372,16 +394,17 @@ impl Chats {
         { let chat = chat.clone(); let map = self.map.clone(); let caught = caught_up.clone();
           std::thread::spawn(move || {
             let stopping = || chat.lock().unwrap().stopping;
-            let mut seen: u64 = 0; // bytes of the log delivered so far (each line + its '\n'), to tell the replay from live lines
-            let mut on_line = |line: &str| {
-                let replay = seen < replay_to;
-                seen += line.len() as u64 + 1;
+            // The host's log offset of each line tells the replay (before `replay_to`) from live lines.
+            let mut on_line = |off: u64, line: &str| {
+                let replay = off < replay_to;
+                let seen = off + line.len() as u64 + 1; // end of this line (exact unless the line wasn't valid UTF-8)
                 if let Ok(m) = serde_json::from_str::<Value>(line) {
                     let new_id = chat.lock().unwrap().on_message(&m, replay);
                     if let Some(nid) = new_id {
                         // Never hold a chat lock while taking the map lock (stop_all locks map -> chat).
                         let old = { let mut c = chat.lock().unwrap(); std::mem::replace(&mut c.session_id, nid.clone()) };
-                        { let mut mp = map.lock().unwrap(); mp.remove(&old); mp.insert(nid.clone(), chat.clone()); }
+                        // Only our own entry goes: a newer chat may already be stored under the old id.
+                        { let mut mp = map.lock().unwrap(); if mp.get(&old).is_some_and(|c| Arc::ptr_eq(c, &chat)) { mp.remove(&old); } mp.insert(nid.clone(), chat.clone()); }
                         hc.session_id = nid.clone();
                         write_host_chat(&dir, &host_id, &hc);
                         if let Some(f) = &on_remap { f(&old, &nid); }
@@ -396,7 +419,8 @@ impl Chats {
                 c.stderr.push_str(text);
                 if c.stderr.len() > 4000 { let cut = c.stderr.len() - 4000; let cut = (cut..c.stderr.len()).find(|i| c.stderr.is_char_boundary(*i)).unwrap_or(0); c.stderr.drain(..cut); }
             };
-            let end = chathost::run_client(&dir, &host_id, host_pid, &rx, &stopping, &mut on_line, &mut on_err);
+            let mut on_sent = |m: &ClientMsg| record_answered(&dir, &host_id, m);
+            let end = chathost::run_client(&dir, &host_id, host_pid, &rx, &stopping, &mut on_line, &mut on_err, &mut on_sent);
             // Ended. Read the host's stderr file (it has what came before we attached) before taking the lock.
             let err_file = std::fs::read_to_string(chathost::err_path(&dir, &host_id)).unwrap_or_default();
             let failed = match end { chathost::ClientEnd::Exit(code) => code.is_some_and(|x| x != 0), chathost::ClientEnd::HostGone => true };
@@ -412,7 +436,7 @@ impl Chats {
             caught.store(true, Ordering::SeqCst);
             on_change();
             // The chat is over: its host files are no longer needed (best effort; the host removes `<id>.json` itself).
-            for p in [chathost::log_path(&dir, &host_id), chathost::err_path(&dir, &host_id), chat_path(&dir, &host_id), answered_path(&dir, &host_id)] { let _ = std::fs::remove_file(p); }
+            for p in [chathost::log_path(&dir, &host_id), chathost::err_path(&dir, &host_id), chathost::exit_path(&dir, &host_id), chat_path(&dir, &host_id), answered_path(&dir, &host_id)] { let _ = std::fs::remove_file(p); }
           }); }
         (chat, caught_up)
     }
@@ -421,14 +445,27 @@ impl Chats {
 
     /// Stop every chat now (quitting). Besides the queued kill, each live host gets `{kill}` on a direct connection,
     /// because the process may exit before a connection thread sends it; a host that can't be reached is ended by pid.
+    /// Hosts of no chat we know (left by an earlier run, an older protocol, or silent) are stopped the same way: the tray item
+    /// promises every chat stops. A pid is only ever ended while it is still that host (`chathost::stop_host`).
     pub fn stop_all(&self) {
         let mut hosts = vec![];
-        for c in self.all() { let mut g = c.lock().unwrap(); g.kill(); if g.alive { hosts.push((g.host_id.clone(), g.host_pid)); } }
+        for c in self.all() { let mut g = c.lock().unwrap(); g.kill(); if g.alive { hosts.push((g.host_id.clone(), g.host_pid, true)); } }
         let dir = chathost::hosts_dir();
-        // Hosts of no chat we know (left by an earlier run): same treatment, `{kill}` only on a pong.
-        for f in scan_hosts(&dir, &pid_alive, &ping_host) { if !hosts.iter().any(|(id, _)| *id == f.host_id) { hosts.push((f.host_id, f.info.pid)); } }
-        let ts: Vec<_> = hosts.into_iter().map(|(id, pid)| { let dir = dir.clone(); std::thread::spawn(move || { if !chathost::kill_direct(&dir, &id, pid) && pid_alive(pid) { chathost::kill_pid(pid); } }) }).collect();
+        // Unknown hosts may not take our `{kill}` (older protocol) or not read it (silent): ended by pid (its job takes `claude` along).
+        for (id, info) in running_hosts(&dir) { if !hosts.iter().any(|(h, _, _)| *h == id) { hosts.push((id, info.pid, false)); } }
+        let ts: Vec<_> = hosts.into_iter().map(|(id, pid, direct)| { let dir = dir.clone(); std::thread::spawn(move || chathost::stop_host(&dir, &id, pid, direct)) }).collect();
         for t in ts { let _ = t.join(); }
+    }
+
+    /// Wait (blocking, up to `limit`) until `chat` has ended, i.e. its `claude` has exited or its host is gone. Off the UI thread only.
+    /// false = still running after `limit`.
+    pub fn wait_ended(chat: &ChatRef, limit: Duration) -> bool {
+        let t = Instant::now();
+        loop {
+            if !chat.lock().unwrap().alive { return true; }
+            if t.elapsed() >= limit { return false; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
@@ -437,7 +474,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("catz-chat-test-{tag}-{}", new_uuid())); std::fs::create_dir_all(&d).unwrap(); d }
-    fn info(pid: u32, protocol: u32) -> HostInfo { HostInfo { port: 1, token: "t".into(), pid, version: "0".into(), protocol } }
+    fn info(pid: u32, protocol: u32) -> HostInfo { HostInfo { port: 1, token: "t".into(), pid, version: "0".into(), protocol, started: 0 } }
     fn put(dir: &Path, name: &str, body: &str) { std::fs::write(dir.join(name), body).unwrap(); }
     fn age(dir: &Path, name: &str, secs: u64) {
         let f = std::fs::OpenOptions::new().write(true).open(dir.join(name)).unwrap();
@@ -480,9 +517,9 @@ mod tests {
         put(&dir, "fresh.out", "x");
         put(&dir, "live.json.123.tmp", "x");
 
-        let alive = |pid: u32| pid != 200;
+        let alive = |i: &HostInfo| i.pid != 200;
         let ping = |i: &HostInfo| i.pid != 300;
-        let mut found = scan_hosts(&dir, &alive, &ping);
+        let mut found = scan_hosts_with(&dir, &alive, &ping);
         found.sort_by(|a, b| a.host_id.cmp(&b.host_id));
         let ids: Vec<&str> = found.iter().map(|f| f.host_id.as_str()).collect();
         assert_eq!(ids, ["live", "noside"]);

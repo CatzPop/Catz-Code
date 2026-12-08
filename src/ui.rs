@@ -122,7 +122,7 @@ pub struct Ui {
     req_owner: HashMap<String, String>, // request_id -> session id, so answers/qsel/answered can be cleaned per session
     new_effort: String, // new-chat screen: --effort for the chat about to start ("" = default); resets after each send
     new_area: String, // new-chat screen: area (topic path) the chat is filed under once it starts ("" = let the dashboard suggest one)
-    new_pending: Option<(String, String)>, // (project, area) of the send in flight
+    new_pending: Option<(String, String, f64)>, // (project, area, sent at ms) of the new-chat send in flight
     starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
     sel_feed_version: u64, // feed version when the session was selected; older feeds are stale
     sel_at: Instant,
@@ -223,9 +223,18 @@ impl Ui {
             let d = self.drafts.entry(key.clone()).or_default();
             if d.trim().is_empty() { *d = text; } else if !text.is_empty() { d.push('\n'); d.push_str(&text); }
             if !images.is_empty() { let a = self.attach.entry(key.clone()).or_default(); images.append(a); *a = images; }
-            if key == "new" { self.starting = false; }
+            // The new chat never started: put the area choice back for the retry.
+            if key == "new" { self.starting = false; if let Some((_, a, _)) = self.new_pending.take() { if self.new_area.is_empty() { self.new_area = a; } } }
         }
-        if let Some(id) = self.b.take_select() { if self.starting { self.new_dirs.clear(); if let Some((p, a)) = self.new_pending.take() { if !a.is_empty() { self.b.chat_set_topic(&id, &p, &a); } } } self.select(Sel::Session(id)); }
+        if let Some(id) = self.b.take_select() {
+            if self.starting { self.new_dirs.clear(); }
+            // The area belongs to the new chat we sent, not to whatever else gets selected meanwhile (e.g. a board step
+            // started from the PC): only a chat of ours in that project, started after the send, takes it.
+            let ours = self.new_pending.as_ref().is_some_and(|(p, _, at)| self.b.chats.get(&id).is_some_and(|c| { let c = c.lock().unwrap(); same_dir(&c.cwd, p) && c.started_at >= *at }));
+            if ours { if let Some((p, a, _)) = self.new_pending.take() { if !a.is_empty() { self.b.chat_set_topic(&id, &p, &a); } } }
+            else if self.new_pending.as_ref().is_some_and(|(_, _, at)| now_ms() - at > 120_000.0) { self.new_pending = None; }
+            self.select(Sel::Session(id));
+        }
         while let Ok((target, picked)) = self.dir_rx.try_recv() {
             let add = |list: &mut Vec<String>, cwd: &str| for d in &picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } };
             match target {
@@ -613,7 +622,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             self.drafts.remove(&key);
             let images = self.attach.remove(&key).unwrap_or_default();
             self.starting = true;
-            self.new_pending = Some((project.clone(), std::mem::take(&mut self.new_area)));
+            self.new_pending = Some((project.clone(), std::mem::take(&mut self.new_area), now_ms()));
             let effort = Some(std::mem::take(&mut self.new_effort)).filter(|e| !e.is_empty());
             self.b.chat_send_e(None, &text, images, Some(&project), Some(self.prefs.mode.clone()), model, self.new_dirs.clone(), effort, &key);
         }

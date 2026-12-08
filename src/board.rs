@@ -206,7 +206,8 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     }
     mem.current = cur;
     mem.baseline = true;
-    mem.held.retain(|h| matches!(state(h.id), Some(T::Ready | T::Waiting)) && (auto || !h.auto));
+    // An auto-held step whose stage got locked again meanwhile (an earlier step reopened, a stage inserted before it) waits its turn.
+    mem.held.retain(|h| matches!(state(h.id), Some(T::Ready | T::Waiting)) && (auto || !h.auto) && (!h.auto || b.stage_of(h.id).is_some_and(|i| !b.stage_locked(i))));
     let mut acts = vec![];
     // Taken out before they are started: the board file lags a moment behind the chats.
     if (pause.is_none() || overridden) && !mem.held.is_empty() { acts.push(AutoAct::Start(std::mem::take(&mut mem.held))); }
@@ -423,10 +424,18 @@ pub fn agents(project: &str) -> Vec<String> {
     let mut out: Vec<String> = dirs.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).filter_map(|e| {
         let p = e.path();
         if p.extension().and_then(|x| x.to_str()) != Some("md") { return None; }
+        // Called on every state rebuild: a file is only read again when its size or mtime changed.
+        type Names = std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, u64, Option<String>)>;
+        static CACHE: std::sync::Mutex<Option<Names>> = std::sync::Mutex::new(None);
+        let md = e.metadata().ok();
+        let stamp = (md.as_ref().and_then(|m| m.modified().ok()), md.as_ref().map_or(0, |m| m.len()));
+        if let Some((t, l, n)) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(&p)) { if (*t, *l) == stamp { return n.clone(); } }
         let text = std::fs::read_to_string(&p).unwrap_or_default();
         let front = text.trim_start().strip_prefix("---").and_then(|r| r.split("\n---").next()).unwrap_or("");
-        front.lines().find_map(|l| l.trim().strip_prefix("name:")).map(|n| n.trim().trim_matches(['"', '\'']).to_string()).filter(|n| !n.is_empty())
-            .or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        let name = front.lines().find_map(|l| l.trim().strip_prefix("name:")).map(|n| n.trim().trim_matches(['"', '\'']).to_string()).filter(|n| !n.is_empty())
+            .or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+        CACHE.lock().unwrap().get_or_insert_default().insert(p, (stamp.0, stamp.1, name.clone()));
+        name
     }).collect();
     out.sort_by_key(|a| a.to_lowercase());
     out.dedup();
@@ -449,9 +458,11 @@ pub fn parse(raw: &str) -> Board {
         if s.area.is_none() && s.status != Status::Done { b.no_area.push(s.id); }
         s.body = body.join("\n").trim().to_string(); b.steps.push(s);
     };
+    let mut hidden_stage = false; // a stage heading inside a code block: an error if that block is never closed
     for line in raw.lines() {
         let line = line.trim_end_matches('\r');
-        if line.trim_start().starts_with("```") { fenced = !fenced; }
+        fenced = fence_after(line, fenced);
+        if fenced && parse_stage(line).is_some() { hidden_stage = true; }
         if !fenced {
             if let Some(title) = parse_stage(line) {
                 flush(&mut cur, &mut b);
@@ -475,11 +486,21 @@ pub fn parse(raw: &str) -> Board {
         }
     }
     flush(&mut cur, &mut b);
+    if fenced && hidden_stage { b.errors.push("A ``` code block is never closed, so the stage headings after it are hidden".into()); }
     b.staged = !stages.is_empty();
     b.stages = lead.into_iter().map(|id| Stage { steps: vec![id], ..Default::default() })
         .chain(stages.into_iter().filter(|(s, _)| !s.steps.is_empty()).map(|(mut s, note)| { s.note = note.join("\n").trim().to_string(); s })).collect();
     b.intro = intro.iter().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_string();
     b
+}
+
+/// Whether a ``` code block is open after `line`. Like CommonMark: an opener is ``` (up to 3 spaces in) whose info text has no
+/// backtick (so "```cargo test``` first" is inline code, not a fence); a closer is a line of only 3+ backticks.
+fn fence_after(line: &str, fenced: bool) -> bool {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 || !t.starts_with("```") { return fenced; }
+    let rest = t.trim_start_matches('`');
+    if fenced { !rest.trim().is_empty() } else { !rest.contains('`') }
 }
 
 /// The file text with step `id`'s status changed, touching only that one heading character.
@@ -504,10 +525,22 @@ pub fn with_status(raw: &str, id: u32, status: Status) -> Result<String, String>
 /// Read, change one step's status, write. Runs on a backend job (file IO).
 pub fn set_status(project: &str, id: u32, status: Status) -> Result<(), String> {
     let p = path_for(project);
-    let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
-    let new = with_status(&raw, id, status)?;
-    if new != raw { std::fs::write(&p, new).map_err(|e| format!("Couldn't save the board: {e}"))?; }
-    Ok(())
+    let mut last = String::new();
+    for _ in 0..3 { // a chat writing the board at the same moment: read it again and redo the change on its text
+        let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
+        let new = with_status(&raw, id, status)?;
+        if new == raw { return Ok(()); }
+        match write_board(&p, &raw, &new) { Ok(()) => return Ok(()), Err(e) => last = e }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    Err(last)
+}
+
+/// Save a changed board: only if the file still holds `raw` (a chat may have edited it since we read it), via temp file + rename
+/// so a reader never sees half a board.
+fn write_board(p: &std::path::Path, raw: &str, new: &str) -> Result<(), String> {
+    if std::fs::read_to_string(p).map_err(|e| format!("Couldn't read the board: {e}"))? != raw { return Err("The board changed while saving; try again".into()); }
+    crate::util::write_atomic(p, new.as_bytes()).map_err(|e| format!("Couldn't save the board: {e}"))
 }
 
 /// The file text without step `id`: its heading and everything under it up to the next step or stage heading.
@@ -519,7 +552,7 @@ pub fn without_step(raw: &str, id: u32) -> Result<String, String> {
     for line in raw.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\r', '\n']);
         let was_fenced = fenced;
-        if bare.trim_start().starts_with("```") { fenced = !fenced; }
+        fenced = fence_after(bare, fenced);
         // Like `parse`: a step heading counts even inside a fence, a stage heading doesn't.
         let is_step = matches!(parse_heading(bare), Some(Ok((_, i, _))) if i == id);
         if is_step && !hit { hit = true; skipping = true; continue; }
@@ -535,7 +568,7 @@ pub fn delete_step(project: &str, id: u32) -> Result<(), String> {
     let p = path_for(project);
     let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
     let new = without_step(&raw, id)?;
-    std::fs::write(&p, new).map_err(|e| format!("Couldn't save the board: {e}"))
+    write_board(&p, &raw, &new)
 }
 
 /// The format, as told to Claude when it plans a board or is asked about one.
@@ -780,5 +813,21 @@ mod tests {
         assert_eq!(b.stages.len(), 1);
         assert_eq!(b.stages[0].steps, vec![1, 2]);
         assert_eq!(b.step(1).unwrap().body, "```\n# Stage 2: B\n# Stage One\n```");
+    }
+
+    #[test]
+    fn inline_triple_backticks_dont_hide_later_stages() {
+        let b = parse("# Stage 1: A\n## [ ] 1. a\nRun ```cargo test``` first.\nArea: X\n\n# Stage 2: B\n## [ ] 2. b\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!(b.stages.len(), 2);
+        assert!(b.stage_locked(1));
+        // A fence with an info string still opens a block; a closer may carry trailing spaces.
+        let b = parse("# Stage 1: A\n## [ ] 1. a\n```rust\n# Stage 9: no\n```  \nArea: X\n# Stage 2: B\n## [ ] 2. b\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!(b.stages.len(), 2);
+        // An unclosed block hiding a stage heading is an error (automation stops) instead of merging the stages.
+        let b = parse("# Stage 1: A\n## [ ] 1. a\n```\nArea: X\n# Stage 2: B\n## [ ] 2. b\nArea: X\n");
+        assert!(!b.errors.is_empty());
+        assert!(with_status("# Stage 1: A\n## [ ] 1. a\n```\n# Stage 2: B\n## [ ] 2. b\n", 1, Status::Working).is_err());
     }
 }

@@ -235,11 +235,6 @@ impl KeptChats {
             Err(_) => { let _ = fs::rename(file, file.with_extension(format!("bad-{}.json", now_ms() as u64))); Self::default() } // never overwrite what we couldn't read
         }
     }
-    fn save(&self, file: &std::path::Path) {
-        if PASSIVE.load(Ordering::Relaxed) { return; }
-        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-        if let Ok(s) = serde_json::to_string(self) { if fs::write(&tmp, s).is_ok() { let _ = fs::rename(&tmp, file); } }
-    }
     /// Hide a deleted chat? It comes back (and the mark is dropped) once it works / needs you again or has activity after the delete.
     pub fn hides(&mut self, id: &str, active: bool, last_ts: f64) -> bool {
         let Some(&at) = self.deleted.get(id) else { return false };
@@ -403,13 +398,24 @@ pub fn remap_meta_topics(all_meta: &Value, project: &str, r: &crate::topics::Rem
 
 /// Read the `links-inbox/` folder into the link queue (each file is deleted whether it was accepted or not).
 /// Returns how many messages were queued and the refusals (sender, why).
+#[cfg(test)]
 pub fn drain_inbox(links: &mut crate::links::Links, dir: &std::path::Path, now: f64) -> (usize, Vec<(String, &'static str)>) {
+    let files = read_inbox(dir);
+    let r = enqueue_inbox(links, &files, now);
+    for (f, _) in &files { let _ = fs::remove_file(f); }
+    r
+}
+
+/// `--send` files waiting in the inbox, read without holding any lock.
+fn read_inbox(dir: &std::path::Path) -> Vec<(PathBuf, Option<crate::links::Message>)> {
+    crate::links::list_inbox(dir).into_iter().map(|f| { let m = crate::links::read_inbox_file(&f); (f, m) }).collect()
+}
+
+/// Queue what `read_inbox` found: (queued, refused (from, why)).
+fn enqueue_inbox(links: &mut crate::links::Links, files: &[(PathBuf, Option<crate::links::Message>)], now: f64) -> (usize, Vec<(String, &'static str)>) {
     let (mut ok, mut refused) = (0, vec![]);
-    for f in crate::links::list_inbox(dir) {
-        if let Some(m) = crate::links::read_inbox_file(&f) {
-            match links.enqueue(&m.from, &m.to, &m.text, now) { Ok(()) => ok += 1, Err(e) => refused.push((m.from, e.why())) }
-        }
-        let _ = fs::remove_file(&f);
+    for m in files.iter().filter_map(|(_, m)| m.as_ref()) {
+        match links.enqueue(&m.from, &m.to, &m.text, now) { Ok(()) => ok += 1, Err(e) => refused.push((m.from.clone(), e.why())) }
     }
     (ok, refused)
 }
@@ -591,10 +597,30 @@ impl Backend {
     }
 
     // ---------- chat-to-chat links, console, topics, plan (steps 45-47 wired up) ----------
-    fn save_links(&self) { self.links.lock().unwrap().save(&links_file(), PASSIVE.load(Ordering::Relaxed)); }
-    fn save_plans(&self) { let p = self.plans.lock().unwrap().clone(); p.save(&plans_file(), PASSIVE.load(Ordering::Relaxed)); }
+    // Each save holds its own save lock while it copies the state and writes, so two threads saving at once can't
+    // land an older copy last; the data lock itself is only held for the copy, never across the file write.
+    fn save_links(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        static SAVE: Mutex<()> = Mutex::new(());
+        let _g = SAVE.lock().unwrap();
+        let v = self.links.lock().unwrap().to_json();
+        if let Ok(s) = serde_json::to_string_pretty(&v) { let _ = write_atomic(&links_file(), s.as_bytes()); }
+    }
+    fn save_plans(&self) {
+        static SAVE: Mutex<()> = Mutex::new(());
+        let _g = SAVE.lock().unwrap();
+        let p = self.plans.lock().unwrap().clone(); p.save(&plans_file(), PASSIVE.load(Ordering::Relaxed));
+    }
+    fn save_kept(&self) {
+        static SAVE: Mutex<()> = Mutex::new(());
+        let _g = SAVE.lock().unwrap();
+        let s = serde_json::to_string(&*self.kept.lock().unwrap());
+        if let Ok(s) = s { if !PASSIVE.load(Ordering::Relaxed) { let _ = write_atomic(&kept_file(), s.as_bytes()); } }
+    }
     fn save_topics(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
+        static SAVE: Mutex<()> = Mutex::new(());
+        let _g = SAVE.lock().unwrap();
         let t = self.topics.lock().unwrap().clone();
         if let Err(e) = t.save(&topics_file()) { self.toast(format!("Couldn't save topics: {e}"), true); }
     }
@@ -631,12 +657,13 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; } // a `--shot` copy must never eat the running dashboard's messages
         let dir = crate::links::inbox_dir(&data_dir());
         let now = now_ms();
-        let (ready, refused, queued) = {
-            let mut l = self.links.lock().unwrap();
-            let (queued, refused) = if dir.exists() { drain_inbox(&mut l, &dir, now) } else { (0, vec![]) };
-            let (ready, _gone) = l.take_ready(&|id| self.chat_busy(id));
-            (ready, refused, queued)
-        };
+        // File reads/deletes and the chat locks (busy check) happen outside the links lock.
+        let files = if dir.exists() { read_inbox(&dir) } else { vec![] };
+        let ((queued, refused), targets) = { let mut l = self.links.lock().unwrap(); (enqueue_inbox(&mut l, &files, now), l.queued_to()) };
+        for (f, _) in &files { let _ = fs::remove_file(f); }
+        let busy: HashMap<String, Option<bool>> = targets.into_iter().map(|t| { let b = self.chat_busy(&t); (t, b) }).collect();
+        // A recipient queued after the check above counts as busy: it waits for the next tick.
+        let (ready, _gone) = self.links.lock().unwrap().take_ready(&|id| busy.get(id).copied().unwrap_or(Some(true)));
         for (from, why) in &refused { let w = self.who(from); self.toast(format!("Message from \"{}\" refused: {why}", w.name), true); }
         if queued > 0 || !refused.is_empty() { self.save_links(); }
         if ready.is_empty() { return; }
@@ -1036,7 +1063,8 @@ impl Backend {
             for id in undeleted { if k.deleted.get(&id) == kept_at_start.get(&id) { k.deleted.remove(&id); dirty = true; } }
             // Deleted while this pass ran: keep it out of this snapshot too.
             out.retain(|s| !k.deleted.get(&s.session_id).is_some_and(|at| s.last_ts <= *at + 2000.0));
-            if dirty { k.save(&kept_file()); }
+            drop(k);
+            if dirty { self.save_kept(); }
         }
         // Notices: a live session that just finished or started needing you.
         {
@@ -1478,6 +1506,9 @@ Title:")), 60)?;
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
             let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            // A second tap (PC, phone) while the first start was still on its way: the file already says [~] by now (jobs run in order).
+            let busy = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
+            if step.status != crate::board::Status::Todo || busy { b.toast(format!("Step {id} is already started"), false); return; }
             b.board_start_now(&project, &board, step, mode, model, true);
             (b.repaint)();
         });
@@ -1686,9 +1717,10 @@ Title:")), 60)?;
     pub fn chat_delete(&self, id: &str) {
         let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).unwrap_or_default();
         if self.chats.get(id).is_some() { self.chat_close_quiet(id); }
-        { let mut k = self.kept.lock().unwrap(); k.kept.remove(id); k.deleted.insert(id.to_string(), now_ms()); k.save(&kept_file()); }
+        { let mut k = self.kept.lock().unwrap(); k.kept.remove(id); k.deleted.insert(id.to_string(), now_ms()); }
         let peers: Vec<(String, String)> = self.links.lock().unwrap().links.iter().filter(|l| l.a == id || l.b == id).map(|l| (l.a.clone(), l.b.clone())).collect();
-        for (a, b) in peers { self.link_remove(&a, &b); }
+        // File IO (kept list, links) off the UI thread.
+        self.job(move |b| { b.save_kept(); for (x, y) in peers { b.link_remove(&x, &y); } });
         { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone(); snap.sessions.retain(|s| s.session_id != id); *w = Arc::new(snap); }
         (self.repaint)();
         self.toast(format!("Deleted \"{}\" from the dashboard (its transcript stays on disk)", clip(&name, 40)), false);
@@ -1727,14 +1759,21 @@ Title:")), 60)?;
 
     /// Switch a chat's model ("" = default). A running chat switches from its next turn, without restarting.
     pub fn set_chat_model(&self, id: &str, model: &str) {
-        let (jid, jmodel) = (id.to_string(), model.to_string());
-        self.job(move |b| { chat_meta_set(&jid, json!({ "model": jmodel })); b.poke(); });
-        let label = crate::ui::MODELS.iter().find(|m| m.0 == model).map_or(model, |m| m.1);
-        // "Default" on a live process: asking for no model may not reset it, so switch to what the settings name (if any).
-        let alive = self.chats.get(id).is_some_and(|c| { let mut g = c.lock().unwrap(); let want = if model.is_empty() { crate::util::default_model_setting(&g.cwd) } else { Some(model.to_string()) }; g.alive && g.set_model(want.as_deref()).is_ok() });
-        self.toast(if alive { format!("Switched to {label}: it answers from your next message") } else { format!("{label} saved: used when this chat starts again") }, false);
-        self.feed_key.lock().unwrap().clear();
-        self.poke();
+        let (id, model) = (id.to_string(), model.to_string());
+        // On the job worker: the settings files are read for "Default", never on the UI thread or under the chat lock.
+        self.job(move |b| {
+            chat_meta_set(&id, json!({ "model": model }));
+            let label = crate::ui::MODELS.iter().find(|m| m.0 == model).map_or(model.as_str(), |m| m.1);
+            // "Default" on a live process: asking for no model may not reset it, so switch to what the settings name (if any).
+            let alive = b.chats.get(&id).is_some_and(|c| {
+                let cwd = c.lock().unwrap().cwd.clone();
+                let want = if model.is_empty() { crate::util::default_model_setting(&cwd) } else { Some(model.clone()) };
+                let mut g = c.lock().unwrap(); g.alive && g.set_model(want.as_deref()).is_ok()
+            });
+            b.toast(if alive { format!("Switched to {label}: it answers from your next message") } else { format!("{label} saved: used when this chat starts again") }, false);
+            b.feed_key.lock().unwrap().clear();
+            b.poke();
+        });
     }
 
     /// Set a chat's effort level ("" = default). `--effort` is a launch flag, so an idle running chat is restarted
@@ -1784,8 +1823,10 @@ Title:")), 60)?;
     fn restart_chat(&self, id: &str, c: &ChatRef) -> Result<ChatRef, String> {
         let (cwd, name, mode) = { let g = c.lock().unwrap(); (g.cwd.clone(), g.name.clone(), g.permission_mode.clone()) };
         let removed = self.chats.map.lock().unwrap().remove(id); // map guard dropped before we lock the chat
-        if let Some(c) = removed { c.lock().unwrap().kill(); }
-        std::thread::sleep(Duration::from_millis(400)); // let the old process let go of the session
+        let old = removed.unwrap_or_else(|| c.clone());
+        old.lock().unwrap().kill();
+        // Never two claudes on one session: the new one starts only once the old one has really exited (lock not held while waiting).
+        if !crate::chat::Chats::wait_ended(&old, Duration::from_secs(10)) { return Err("Claude for this chat didn't stop in time, so it wasn't restarted. Try again in a moment.".into()); }
         self.start_chat(id, true, &cwd, name, Some(mode), None, None)
     }
 

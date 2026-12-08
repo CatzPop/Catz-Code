@@ -590,7 +590,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
     for (label, x) in [("Projects", X_P), ("Areas", xa), ("Chats", xc)] { l.headers.push(Header { label: label.into(), pos: pos2(x, 12.0), count: None, status: None }); }
     let (chat_h, row_h) = if c.st.condensed { (CHAT_H_C, ROW_H_C) } else { (CHAT_H, ROW_H) };
     let mut y = TOP;
-    let mut quiet: Vec<(&str, &str)> = vec![];
+    let quiet: Vec<(&str, &str)> = vec![];
     for (key, name) in order {
         let empty: Vec<Item> = vec![];
         let items = by_proj.get(key).unwrap_or(&empty);

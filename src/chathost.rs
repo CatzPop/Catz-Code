@@ -51,13 +51,63 @@ pub fn parse_host(line: &str) -> Result<HostMsg, String> { serde_json::from_str(
 
 /// What `<id>.json` holds.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct HostInfo { pub port: u16, pub token: String, pub pid: u32, pub version: String, #[serde(default)] pub protocol: u32 }
+pub struct HostInfo { pub port: u16, pub token: String, pub pid: u32, pub version: String, #[serde(default)] pub protocol: u32,
+    /// The host process's start time (FILETIME ticks), so a reused pid is never taken for the host. 0 = an older host that didn't write it.
+    #[serde(default)] pub started: u64 }
 
 pub fn hosts_dir() -> PathBuf { let d = crate::util::data_dir().join("hosts"); let _ = std::fs::create_dir_all(&d); d }
 pub fn info_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.json")) }
 pub fn log_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.out")) }
 pub fn err_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.err")) }
+/// `claude`'s exit code (JSON `N` or `null`), written before the host removes `<id>.json`, so a client that was away then still learns it.
+pub fn exit_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.exit")) }
 pub fn read_info(dir: &Path, id: &str) -> Option<HostInfo> { serde_json::from_slice(&std::fs::read(info_path(dir, id)).ok()?).ok() }
+pub fn read_exit(dir: &Path, id: &str) -> Option<Option<i32>> { serde_json::from_slice(&std::fs::read(exit_path(dir, id)).ok()?).ok() }
+
+/// Start time of a live process (FILETIME ticks). None = gone or not ours to query.
+pub fn process_started(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 { return None; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+        CloseHandle(h);
+        ok.then(|| ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+    }
+}
+
+/// File name of a live process's exe (lowercase). None = gone or not ours to query.
+fn process_image(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 { return None; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok { return None; }
+        let p = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase())
+    }
+}
+
+/// Exe names a host has run under (the per-build copy, or the dashboard exe itself in older builds).
+pub fn is_host_image(name: &str) -> bool { name.starts_with("catz-host-") || name.starts_with("catz-code") || name.starts_with("claude dashboard") || name.starts_with("claude-dashboard") }
+
+/// Is the process `info.pid` really the host that wrote `info` (not a stranger that got its pid after it died)?
+/// Same start time when the info has one, else (older host) its exe must be a host / dashboard exe.
+pub fn is_our_host(info: &HostInfo) -> bool {
+    if info.started != 0 { process_started(info.pid) == Some(info.started) } else { process_image(info.pid).is_some_and(|n| is_host_image(&n)) }
+}
+/// The host of `info` is running (and is that host, see `is_our_host`).
+pub fn host_alive(info: &HostInfo) -> bool { crate::util::pid_alive(info.pid) && is_our_host(info) }
 
 /// Start a host for `exe` fully detached (no console, own process group, not in the dashboard's job).
 /// It also breaks away from any job the dashboard runs in (a terminal or IDE), so it never dies with that job;
@@ -143,8 +193,16 @@ fn send_msg(mut w: &TcpStream, m: &ClientMsg) -> bool { let mut b = serde_json::
 
 /// Send `{kill}` on a short connection of its own (no attach). For quitting, where a queued kill may never be sent.
 pub fn kill_direct(dir: &Path, id: &str, host_pid: u32) -> bool {
-    let Some(info) = read_info(dir, id).filter(|i| i.pid == host_pid) else { return false };
+    let Some(info) = read_info(dir, id).filter(|i| i.pid == host_pid && host_alive(i)) else { return false };
     connect(&info, Duration::from_millis(500)).is_some_and(|s| send_msg(&s, &ClientMsg::Kill))
+}
+
+/// Stop host `id` for good: `{kill}` on a direct connection, else (unreachable, or an older host) end it by pid,
+/// but only while `<id>.json` still names a live process that really is that host (never a stranger with a reused pid).
+/// `direct` = false: skip the `{kill}` and end it by pid straight away (a host that may not understand or read it).
+pub fn stop_host(dir: &Path, id: &str, host_pid: u32, direct: bool) {
+    if direct && kill_direct(dir, id, host_pid) { return; }
+    if read_info(dir, id).is_some_and(|i| i.pid == host_pid && host_alive(&i)) { kill_pid(host_pid); }
 }
 
 // ---- dashboard side ----
@@ -156,26 +214,29 @@ pub enum ClientEnd { Exit(Option<i32>), HostGone }
 /// it is kept in order across reconnects. `on_line` gets each stdout line once, in order: a dropped connection
 /// (host still alive) is reattached from the offset of the last line seen, with backoff, and replayed lines are skipped.
 /// `stopping` = the chat was asked to stop: if the host then can't be reached for 2 s, it is ended by pid.
+/// `on_line` gets the line's log offset too. `on_sent` gets each message once it is written to the host.
+/// A host that ended while we were away left its exit code in `<id>.exit`: that is returned as the `Exit`.
 pub fn run_client(dir: &Path, id: &str, host_pid: u32, out: &std::sync::mpsc::Receiver<ClientMsg>, stopping: &dyn Fn() -> bool,
-    on_line: &mut (dyn FnMut(&str) + Send), on_err: &mut (dyn FnMut(&str) + Send)) -> ClientEnd {
+    on_line: &mut (dyn FnMut(u64, &str) + Send), on_err: &mut (dyn FnMut(&str) + Send), on_sent: &mut dyn FnMut(&ClientMsg)) -> ClientEnd {
     let mut held: std::collections::VecDeque<ClientMsg> = Default::default();
     let mut last: Option<u64> = None;
     let mut backoff = Duration::from_millis(50);
     let mut unreachable: Option<Instant> = None;
+    let gone = || match read_exit(dir, id) { Some(code) => ClientEnd::Exit(code), None => ClientEnd::HostGone };
     loop {
         // No `<id>.json` (the host removes it on its way out) or a dead pid = the host is gone.
-        let Some(info) = read_info(dir, id).filter(|i| i.pid == host_pid) else { return ClientEnd::HostGone };
-        if !crate::util::pid_alive(host_pid) { return ClientEnd::HostGone; }
+        let Some(info) = read_info(dir, id).filter(|i| i.pid == host_pid) else { return gone() };
+        if !host_alive(&info) { return gone(); }
         let Some(s) = connect(&info, Duration::from_secs(2)) else {
             let since = *unreachable.get_or_insert_with(Instant::now);
-            if stopping() && since.elapsed() > Duration::from_secs(2) { kill_pid(host_pid); return ClientEnd::HostGone; }
+            if stopping() && since.elapsed() > Duration::from_secs(2) { if host_alive(&info) { kill_pid(host_pid); } return gone(); }
             while let Ok(m) = out.try_recv() { held.push_back(m); }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(2));
             continue;
         };
         unreachable = None;
-        let (end, got_any) = client_session(s, &mut last, &mut held, out, on_line, on_err);
+        let (end, got_any) = client_session(s, &mut last, &mut held, out, on_line, on_err, on_sent);
         if let Some(code) = end { return ClientEnd::Exit(code); }
         if got_any { backoff = Duration::from_millis(50); } else { std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(2)); }
     }
@@ -185,7 +246,7 @@ pub fn run_client(dir: &Path, id: &str, host_pid: u32, out: &std::sync::mpsc::Re
 /// Reads block on their own thread (no read timeouts: a timed-out Winsock receive leaves the socket in an unknown state);
 /// this thread writes, and shuts the socket down on a failed write so the reader ends too.
 fn client_session(s: TcpStream, last: &mut Option<u64>, held: &mut std::collections::VecDeque<ClientMsg>, out: &std::sync::mpsc::Receiver<ClientMsg>,
-    on_line: &mut (dyn FnMut(&str) + Send), on_err: &mut (dyn FnMut(&str) + Send)) -> (Option<Option<i32>>, bool) {
+    on_line: &mut (dyn FnMut(u64, &str) + Send), on_err: &mut (dyn FnMut(&str) + Send), on_sent: &mut dyn FnMut(&ClientMsg)) -> (Option<Option<i32>>, bool) {
     if !send_msg(&s, &ClientMsg::Attach { from_offset: last.unwrap_or(0) }) { return (None, false); }
     let s = &s;
     std::thread::scope(|sc| {
@@ -198,7 +259,7 @@ fn client_session(s: TcpStream, last: &mut Option<u64>, held: &mut std::collecti
                 if buf.last() != Some(&b'\n') { return (None, got_any); } // the stream ended mid-line
                 got_any = true;
                 match parse_host(&String::from_utf8_lossy(&buf)) {
-                    Ok(HostMsg::Line { off, line }) => { if last.is_some_and(|l| off <= l) { continue; } *last = Some(off); on_line(&line); }
+                    Ok(HostMsg::Line { off, line }) => { if last.is_some_and(|l| off <= l) { continue; } *last = Some(off); on_line(off, &line); }
                     Ok(HostMsg::Err { text }) => on_err(&text),
                     Ok(HostMsg::Exit { code }) => return (Some(code), true),
                     Ok(HostMsg::Hello { .. } | HostMsg::Pong) | Err(_) => {}
@@ -207,7 +268,7 @@ fn client_session(s: TcpStream, last: &mut Option<u64>, held: &mut std::collecti
         });
         while !reader.is_finished() {
             // A message leaves the queue only once written; one that fails is sent again on the next connection.
-            while let Some(m) = held.front() { if !send_msg(s, m) { let _ = s.shutdown(std::net::Shutdown::Both); break; } held.pop_front(); }
+            while let Some(m) = held.front() { if !send_msg(s, m) { let _ = s.shutdown(std::net::Shutdown::Both); break; } on_sent(m); held.pop_front(); }
             match out.recv_timeout(Duration::from_millis(50)) {
                 Ok(m) => held.push_back(m),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -250,7 +311,8 @@ struct Ctx {
     token: String,
     claude_pid: u32,
     shared: Mutex<Shared>,
-    stdin: Mutex<Option<std::process::ChildStdin>>,
+    /// To the stdin writer thread: a write to `claude` can block (it isn't reading), and must never hold up a `{kill}`.
+    stdin: Mutex<Option<Sender<Vec<u8>>>>,
     job: usize,
     stop: AtomicBool,
     last_client: Mutex<Instant>, // last time a dashboard was attached (or dropped); the idle limit counts from here
@@ -276,8 +338,13 @@ pub fn run_host(opts: HostOpts) -> i32 {
     resume_process(&child);
     let claude_pid = child.id();
     let log = match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(log_path(&dir, &id)) { Ok(f) => f, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("host: no log: {e}")); job_close(job); return 1; } };
+    // stdin writer: lines in order; ends when `claude`'s stdin breaks (it exited or was killed)
+    let (stdin_tx, stdin_rx) = channel::<Vec<u8>>();
+    if let Some(mut si) = child.stdin.take() {
+        std::thread::spawn(move || { while let Ok(b) = stdin_rx.recv() { if si.write_all(&b).and_then(|_| si.flush()).is_err() { break; } } });
+    }
     let ctx = Arc::new(Ctx { dir: dir.clone(), id: id.clone(), token: format!("{}{}", crate::util::new_uuid(), crate::util::new_uuid()).replace('-', ""), claude_pid,
-        shared: Mutex::new(Shared::default()), stdin: Mutex::new(child.stdin.take()), job, stop: AtomicBool::new(false), last_client: Mutex::new(Instant::now()) });
+        shared: Mutex::new(Shared::default()), stdin: Mutex::new(Some(stdin_tx)), job, stop: AtomicBool::new(false), last_client: Mutex::new(Instant::now()) });
 
     // stdout -> log + client
     let out_done = Arc::new(AtomicBool::new(false));
@@ -314,6 +381,9 @@ pub fn run_host(opts: HostOpts) -> i32 {
     // Everything `claude` printed must be in the log (and queued for the client) before we announce the exit.
     let t = Instant::now();
     while !out_done.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(10)); }
+    // Kept after `<id>.json` goes: a client reconnecting past the grace still gets the real exit, not "host gone".
+    { let tmp = dir.join(format!("{id}.exit.{}.tmp", std::process::id()));
+      if std::fs::write(&tmp, serde_json::to_vec(&code).unwrap_or_default()).is_ok() { let _ = std::fs::rename(&tmp, exit_path(&dir, &id)); } }
     { let mut s = ctx.shared.lock().unwrap();
       s.exit = Some(code);
       if let Some((_, tx)) = &s.slot { let _ = tx.send(Out::Msg(HostMsg::Exit { code })); } }
@@ -325,7 +395,7 @@ pub fn run_host(opts: HostOpts) -> i32 {
 }
 
 fn write_info(ctx: &Ctx, port: u16) {
-    let info = HostInfo { port, token: ctx.token.clone(), pid: std::process::id(), version: VERSION.into(), protocol: PROTOCOL };
+    let info = HostInfo { port, token: ctx.token.clone(), pid: std::process::id(), version: VERSION.into(), protocol: PROTOCOL, started: process_started(std::process::id()).unwrap_or(0) };
     let tmp = ctx.dir.join(format!("{}.json.{}.tmp", ctx.id, std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec(&info).unwrap()).is_ok() { let _ = std::fs::rename(&tmp, info_path(&ctx.dir, &ctx.id)); }
 }
@@ -340,11 +410,22 @@ fn pump_stdout(ctx: &Ctx, stdout: std::process::ChildStdout, mut log: std::fs::F
         buf.push(b'\n');
         // Append and publish under one lock: a client attaching sees either the replay or the live line, never both or neither.
         let mut s = ctx.shared.lock().unwrap();
-        if log.write_all(&buf).is_err() { continue; }
+        // `log_len` stays the file's real length (a failed or partial write advances it only by what landed); the line still goes out live.
         let off = s.log_len;
-        s.log_len += buf.len() as u64;
+        let n = write_counted(&mut log, &buf);
+        s.log_len += n;
+        if n > 0 && n < buf.len() as u64 { s.log_len += write_counted(&mut log, b"\n"); } // end the cut line, so the next one replays on its own
         if let Some((_, tx)) = &s.slot { let _ = tx.send(Out::Msg(HostMsg::Line { off, line: String::from_utf8_lossy(&buf[..buf.len() - 1]).into_owned() })); }
     }
+}
+
+/// Write all of `b` if possible; returns how many bytes were written (fewer on an error).
+fn write_counted(w: &mut impl Write, b: &[u8]) -> u64 {
+    let mut n = 0;
+    while n < b.len() {
+        match w.write(&b[n..]) { Ok(0) => break, Ok(k) => n += k, Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}, Err(_) => break }
+    }
+    n as u64
 }
 
 fn pump_stderr(ctx: &Ctx, mut stderr: std::process::ChildStderr) {
@@ -364,9 +445,7 @@ fn serve_conn(ctx: Arc<Ctx>, stream: TcpStream) {
     let Ok(wstream) = stream.try_clone() else { return };
     let mut rd = BufReader::new(stream);
     // First line = the token. Anything else (or silence) and the connection is dropped.
-    let _ = rd.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
-    let mut first = String::new();
-    if rd.read_line(&mut first).is_err() || first.trim() != ctx.token { let _ = wstream.shutdown(std::net::Shutdown::Both); return; }
+    if read_token_line(&mut rd, 256, Duration::from_secs(5)).is_none_or(|t| t.trim() != ctx.token) { let _ = wstream.shutdown(std::net::Shutdown::Both); return; }
     let _ = rd.get_ref().set_read_timeout(None);
     let (tx, rx) = channel::<Out>();
     { let ctx = ctx.clone(); std::thread::spawn(move || write_loop(&ctx, wstream, rx)); }
@@ -379,7 +458,8 @@ fn serve_conn(ctx: Arc<Ctx>, stream: TcpStream) {
         match msg {
             ClientMsg::Ping => { let _ = tx.send(Out::Msg(HostMsg::Pong)); }
             ClientMsg::Stdin { line } => {
-                if let Some(si) = ctx.stdin.lock().unwrap().as_mut() { let _ = si.write_all(line.as_bytes()); let _ = si.write_all(b"\n"); let _ = si.flush(); }
+                // Queued, never written here: this loop must stay free to read a `{kill}` behind it.
+                if let Some(si) = ctx.stdin.lock().unwrap().as_ref() { let mut b = line.into_bytes(); b.push(b'\n'); let _ = si.send(b); }
             }
             ClientMsg::Kill => { job_terminate(ctx.job, ctx.claude_pid); }
             ClientMsg::Attach { from_offset } => {
@@ -400,6 +480,24 @@ fn serve_conn(ctx: Arc<Ctx>, stream: TcpStream) {
     let mut s = ctx.shared.lock().unwrap();
     if let (Some(g), Some((sg, _))) = (my_gen, &s.slot) { if g == *sg { s.slot = None; *ctx.last_client.lock().unwrap() = Instant::now(); } }
     let _ = tx.send(Out::Close);
+}
+
+/// The first line of a connection, at most `limit` bytes, all of it within `total`. None = too long, too slow, or closed.
+/// Only what the line used is consumed (a message right behind it stays in `rd`).
+fn read_token_line(rd: &mut BufReader<TcpStream>, limit: usize, total: Duration) -> Option<String> {
+    let t = Instant::now();
+    let mut line = Vec::new();
+    loop {
+        let left = total.checked_sub(t.elapsed()).filter(|d| !d.is_zero())?;
+        rd.get_ref().set_read_timeout(Some(left)).ok()?;
+        let buf = rd.fill_buf().ok()?;
+        if buf.is_empty() { return None; }
+        let (n, end) = match buf.iter().position(|b| *b == b'\n') { Some(i) => (i + 1, true), None => (buf.len(), false) };
+        line.extend_from_slice(&buf[..n]);
+        rd.consume(n);
+        if line.len() > limit + 2 { return None; }
+        if end { return String::from_utf8(line).ok(); }
+    }
 }
 
 fn write_loop(ctx: &Ctx, mut w: TcpStream, rx: std::sync::mpsc::Receiver<Out>) {
@@ -613,7 +711,7 @@ mod tests {
         let (tx, rx) = channel();
         let got = Arc::new(Mutex::new(Vec::<String>::new()));
         let (g2, d3, pid) = (got.clone(), dir.clone(), info.pid);
-        let cl = std::thread::spawn(move || run_client(&d3, "t4", pid, &rx, &|| false, &mut |l| g2.lock().unwrap().push(l.into()), &mut |_| {}));
+        let cl = std::thread::spawn(move || run_client(&d3, "t4", pid, &rx, &|| false, &mut |_, l| g2.lock().unwrap().push(l.into()), &mut |_| {}, &mut |_| {}));
         let wait_for = |needle: &str| { let t = Instant::now(); while !got.lock().unwrap().iter().any(|l| l == needle) { assert!(t.elapsed() < Duration::from_secs(15), "no {needle:?}: {:?}", got.lock().unwrap()); std::thread::sleep(Duration::from_millis(20)); } };
         tx.send(ClientMsg::Stdin { line: "one".into() }).unwrap();
         wait_for("echo:one");
@@ -632,6 +730,85 @@ mod tests {
         assert_eq!(cl.join().unwrap(), ClientEnd::Exit(Some(1)));
         assert_eq!(host.join().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `claude` isn't reading stdin and a big stdin line is stuck in the pipe: a `{kill}` behind it still ends it.
+    #[test]
+    fn kill_works_while_stdin_is_blocked() {
+        let dir = temp("stuck");
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "echo banner& ping -n 60 127.0.0.1 >nul"]);
+        let d2 = dir.clone();
+        let host = std::thread::spawn(move || run_host(HostOpts { dir: d2, id: "t5".into(), cmd, grace: Duration::from_millis(100) }));
+        let mut a = Client::connect(&dir, "t5", None);
+        a.w.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        a.send(&ClientMsg::Attach { from_offset: 0 });
+        a.until_line("banner");
+        let big = "x".repeat(1 << 20);
+        a.send(&ClientMsg::Stdin { line: big.clone() });
+        a.send(&ClientMsg::Stdin { line: big });
+        let t = Instant::now();
+        a.send(&ClientMsg::Kill);
+        let mut exit = None;
+        while let Some(m) = a.next() { if let HostMsg::Exit { code } = m { exit = Some(code); break; } }
+        assert_eq!(exit, Some(Some(1)), "kill wasn't handled");
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert_eq!(host.join().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host ended while no client was attached (past the grace, `<id>.json` gone): the client still gets the real exit.
+    #[test]
+    fn exit_is_kept_for_a_client_that_was_away() {
+        let dir = temp("away");
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "exit 3"]);
+        assert_eq!(run_host(HostOpts { dir: dir.clone(), id: "t6".into(), cmd, grace: Duration::from_millis(10) }), 0);
+        assert!(read_info(&dir, "t6").is_none());
+        assert_eq!(read_exit(&dir, "t6"), Some(Some(3)));
+        let (_tx, rx) = channel();
+        let end = run_client(&dir, "t6", std::process::id(), &rx, &|| false, &mut |_, _| {}, &mut |_| {}, &mut |_| {});
+        assert_eq!(end, ClientEnd::Exit(Some(3)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reused_pid_is_not_our_host() {
+        let me = std::process::id();
+        let started = process_started(me).expect("own start time");
+        let mut i = HostInfo { port: 1, token: "t".into(), pid: me, version: "0".into(), protocol: PROTOCOL, started };
+        assert!(host_alive(&i));
+        i.started += 1; // same pid, another process start = a stranger
+        assert!(!host_alive(&i));
+        i.started = 0; // older info: judged by the exe name (this test binary isn't a host exe)
+        assert!(!is_our_host(&i));
+        assert!(is_host_image("catz-host-1a-2b.exe") && is_host_image("catz-code.exe") && is_host_image("claude dashboard.exe") && !is_host_image("notepad.exe"));
+        // an old info file without `started` still parses
+        assert_eq!(serde_json::from_str::<HostInfo>(r#"{"port":1,"token":"t","pid":5,"version":"0"}"#).unwrap().started, 0);
+    }
+
+    #[test]
+    fn token_line_is_capped() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (s, _) = l.accept().unwrap();
+        c.write_all(&vec![b'a'; 1000]).unwrap();
+        assert_eq!(read_token_line(&mut BufReader::new(s), 256, Duration::from_secs(2)), None);
+        let mut c2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (s2, _) = l.accept().unwrap();
+        c2.write_all(b"tok\n{\"t\":\"ping\"}\n").unwrap();
+        let mut r = BufReader::new(s2);
+        assert_eq!(read_token_line(&mut r, 256, Duration::from_secs(2)).as_deref(), Some("tok\n"));
+        let mut rest = String::new();
+        r.read_line(&mut rest).unwrap();
+        assert_eq!(rest.trim(), r#"{"t":"ping"}"#); // the message behind the token stays readable
+        let t = Instant::now(); // silence: dropped once the total time is up
+        let _c3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (s3, _) = l.accept().unwrap();
+        assert_eq!(read_token_line(&mut BufReader::new(s3), 256, Duration::from_millis(300)), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        drop(c);
     }
 
     #[test]
@@ -709,7 +886,7 @@ fn selftest_run(dir: &Path) -> Result<(), String> {
     let (tx, rx) = channel();
     let got = Arc::new(Mutex::new(Vec::<String>::new()));
     let (g2, d2, hp) = (got.clone(), dir.to_path_buf(), host.id());
-    let cl = std::thread::spawn(move || run_client(&d2, "s1", hp, &rx, &|| false, &mut |l| g2.lock().unwrap().push(l.into()), &mut |_| {}));
+    let cl = std::thread::spawn(move || run_client(&d2, "s1", hp, &rx, &|| false, &mut |_, l| g2.lock().unwrap().push(l.into()), &mut |_| {}, &mut |_| {}));
     let has = |n: &str| got.lock().unwrap().iter().any(|l| l == n);
     wait_until("replay of banner+late", 15, || has("late"))?;
     tx.send(ClientMsg::Stdin { line: "x".into() }).map_err(|e| e.to_string())?;

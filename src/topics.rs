@@ -314,10 +314,8 @@ impl Topics {
 
     /// Write via per-process temp file + rename.
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
-        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
         let s = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, s)?;
-        std::fs::rename(&tmp, file)
+        crate::util::write_atomic(file, s.as_bytes())
     }
 }
 
