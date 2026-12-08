@@ -145,6 +145,8 @@ pub struct Ui {
     /// Dev board: the board tab last shown, reopened by the sidebar button ("" = first with work left).
     board_plan_proj_last: String,
     home: crate::home::HomeView,
+    /// Activity / Console / Plan picked in an open chat's bar: closes the chat and shows that inspector tab for it (applied after home draws, `home` is taken then).
+    home_tab: Option<(String, crate::home_layout::Tab)>,
 }
 
 /// (needs you, working): drives the tray badge/tooltip.
@@ -197,7 +199,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), meters_out: false, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home }
+            board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -283,6 +285,7 @@ impl Ui {
             // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
             self.home = home;
+            if let Some((id, t)) = self.home_tab.take() { let st = self.home.state(); st.sel_chat = Some(id); st.sel_project = None; st.sel_area = None; st.tab = t; }
             self.focus_search = false;
             match exit {
                 Some(crate::home::Exit::NewChat(p)) => {
@@ -310,7 +313,7 @@ impl Ui {
     fn game_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let sel = self.sel.clone();
         let title = match &sel {
-            Sel::Session(_) => "Chat".to_string(),
+            Sel::Session(_) => String::new(), // its tabs (Chat / Activity / Console / Plan) say it
             Sel::New(_) => "New chat".to_string(),
             Sel::Board(p) => snap.projects.iter().find(|x| &x.path == p).map_or("Dev board".to_string(), |x| format!("Dev board · {}", x.name)),
             Sel::Usage => "Usage".to_string(),
@@ -319,6 +322,11 @@ impl Ui {
         egui::Panel::top("game_bar").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(Margin { left: 16, right: 10, top: 6, bottom: 6 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).font(semibold(13.0)).color(DIM));
+                // A chat's bar also has the inspector's tabs: Activity / Console / Plan swap the panel to that tab for this chat ("Chat" there swaps back).
+                if let Sel::Session(id) = &sel {
+                    seg_item(ui, "Chat", true, None);
+                    for t in crate::home_layout::Tab::ALL { if seg_item(ui, t.label(), false, None).clicked() { self.home_tab = Some((id.clone(), t)); self.select(Sel::None); } }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, "✕", Btn::Ghost, false).on_hover_text("Close (Esc)").clicked() { self.select(Sel::None); }
                 });

@@ -142,7 +142,10 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
         }
         if sub != Subject::None {
             ui.add_space(8.0);
-            ui.horizontal(|ui| { for t in Tab::ALL { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } } });
+            ui.horizontal(|ui| {
+                // A chat's tabs start with "Chat": opens it, as the chat panel's bar has these tabs to come back here.
+                if let Subject::Chat { id, .. } = &sub { if look::seg_item(ui, "Chat", false, None).clicked() { out.push(HomeAction::OpenChat(id.clone())); } }
+                for t in Tab::ALL { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } } });
             ui.add_space(6.0);
             match st.tab {
                 Tab::Activity => tab_activity(ui, snap, l, &sub, now_ms, &mut out),
