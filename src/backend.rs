@@ -295,7 +295,12 @@ fn check_from_json(v: &Value) -> Option<crate::board::StepCheck> {
 
 /// The saved checks, one `AutoMem` per project that has any (the rest of an `AutoMem` is memory only).
 fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
-    let v = read_json(&board_checks_file()).unwrap_or(json!({}));
+    let file = board_checks_file();
+    let v = read_json(&file).unwrap_or_else(|| {
+        // Never overwrite what couldn't be read: the next save would.
+        if file.exists() && !PASSIVE.load(Ordering::Relaxed) { let _ = fs::rename(&file, file.with_extension(format!("bad-{}.json", now_ms() as u64))); }
+        json!({})
+    });
     v["projects"].as_object().into_iter().flatten().filter_map(|(path, steps)| {
         let gates: HashMap<u32, crate::board::StepCheck> = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, check_from_json(c)?))).collect();
         (!gates.is_empty()).then(|| (path.clone(), crate::board::AutoMem::with_gates(gates)))
@@ -1356,6 +1361,11 @@ impl Backend {
         use crate::{board::Status, gate::Action as A};
         let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
         let Some(step) = board.step(id) else { return };
+        // The plan limit holds every new start and every message the gate would send: the step waits for the user instead.
+        if matches!(action, A::Fix { .. } | A::Retry { .. }) && self.board_pause_now().is_some() {
+            self.board_gate_pause(project, id, "the plan limit is nearly used up; use \"Fix it\" or \"Re-run check\" when it has reset");
+            return;
+        }
         match action {
             A::Done => if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { self.toast(e, true); } },
             A::Fix { prompt } => {
@@ -1809,9 +1819,12 @@ Title:")), 60)?;
         let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. {} {}{}",
             step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, done_clause(board, id), crate::board::UNFINISHED,
             extra.map(|e| format!("\n\n{e}")).unwrap_or_default());
+        let gate_retry = effort.is_some();
         match self.chat_send_now_e(None, &text, &[], Some(project), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select) {
             // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
             Ok(sid) => {
+                // Only the gate's own retry (it passes an effort) continues the gate; any other start begins the step afresh.
+                if !gate_retry { if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_reset(id); } self.board_checks_save(); }
                 // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
                 chat_meta_set(&sid, json!({ "boardStep": id }));
                 let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();

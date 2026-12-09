@@ -292,7 +292,8 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let mut settled = true;
     // A check is still being decided: the step it belongs to may yet be reopened, so nothing after it starts.
     let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Waiting));
-    if gating { settled = false; }
+    // ...and a start that was about to happen before the check began doesn't count any more: it waits out the settle time again afterwards.
+    if gating { settled = false; mem.advance = None; }
     if mem.baseline && auto && !gating {
         // Just startable: to do with every need done now, and waiting at the last look (or new on the board, in a stage that is new as a whole:
         // a step added to a stage that already began is never started by itself).
@@ -416,6 +417,8 @@ impl AutoMem {
         };
         act
     }
+    /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
+    pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
     /// A fresh memory that already holds these gates (loaded from `board-checks.json`).
@@ -446,7 +449,8 @@ pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap
                 if now - since < GATE_SETTLE_MS { continue; }
                 mem.worked.remove(&s.id);
                 mem.fin.remove(&s.id);
-                if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| g.phase == CheckPhase::Running) { continue; }
+                // Not a step to check: reset to "to do", its check running right now, or one that passed and is done (a follow-up question in its chat).
+                if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| g.phase == CheckPhase::Running || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
                 match c {
                     C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); },
                     _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); },
@@ -689,6 +693,7 @@ Files: `ui.rs` if needed
         let ctx = || GateCtx { effort: Some("medium"), model: Some("sonnet"), files: Some(&files), command: "cargo test" };
         let bad = |f: &[&str]| CheckResult { outcome: Outcome::Exited(101), tail: "boom".into(), files: f.iter().map(|s| s.to_string()).collect() };
         let ok_r = CheckResult { outcome: Outcome::Exited(0), tail: String::new(), files: vec![] };
+        let ok_r2 = || CheckResult { outcome: Outcome::Exited(0), tail: String::new(), files: vec![] };
         let run = || vec![GateAct::Check { id: 1, command: "cargo test".into() }];
         check("gate: the board's Check: line is the step's check", gb.check_for(1) == Some("cargo test") && gb_none.check_for(1).is_none());
 
@@ -780,6 +785,22 @@ Files: `ui.rs` if needed
         m.gate_decide(2, End::Finished, Some(ok_r), &ctx(), now + 3.0 * s);
         auto_step(&mut m, &done, &done_t, true, None, false, now + 3.0 * s);
         check("...it starts once the check passed", ids(&auto_step(&mut m, &done, &done_t, true, None, false, now + 4.0 * s)) == [3, 4]);
+        // a step its chat marked [x] whose check then fails: the stage after it must not start in between
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &open, &open_t, true, None, false, now);
+        auto_step(&mut m, &done, &done_t, true, None, false, now + 1e3);
+        m.gate_begin(2, &ctx(), now + 2e3);
+        auto_step(&mut m, &done, &done_t, true, None, false, now + 3e3);
+        m.gate_decide(2, End::Finished, Some(bad(&["src/a.rs"])), &ctx(), now + s + 5e3);
+        check("gate: a failed check of a self-marked step doesn't let the next stage start", auto_step(&mut m, &done, &done_t, true, None, false, now + s + 6e3).is_empty());
+        // a passed step whose chat is asked something later isn't checked again
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx(), now);
+        m.gate_decide(1, End::Finished, Some(ok_r2()), &ctx(), now);
+        gate_look(&mut m, &gb_done, &one(C::Busy), true, now + h);
+        gate_look(&mut m, &gb_done, &one(C::Finished), true, now + h);
+        check("gate: a passed, done step isn't checked again after a follow-up", gate_look(&mut m, &gb_done, &one(C::Finished), true, now + h + g).is_empty());
+        check("gate: a fresh start drops the gate", { m.gate_reset(1); m.gates.is_empty() });
     }
     println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
     ok
