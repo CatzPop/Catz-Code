@@ -251,6 +251,16 @@ pub struct Held {
 /// When a start held for this pause may go: the 5-hour limit's reset. None for the weekly limit or an unknown reset.
 pub fn queue_time(pause: Option<Pause>) -> Option<f64> { pause.filter(|p| !p.weekly).and_then(|p| p.until) }
 
+/// "Start now anyway": until when (ms) the limit pause is ignored. A pause that shows: its reset (5 hours from now if the time isn't known).
+/// No pause showing (a restart, stale meters) while starts are still queued for a reset: the latest of those resets, so they go now.
+/// None = nothing is waiting on a limit.
+pub fn override_until<'a>(pause: Option<Pause>, held: impl IntoIterator<Item = &'a Held>, now: f64) -> Option<f64> {
+    match pause {
+        Some(p) => Some(p.until.unwrap_or(now + crate::usage::FIVE_HOUR_MS)),
+        None => held.into_iter().filter_map(|h| h.at).filter(|at| *at > now).max_by(|a, b| a.total_cmp(b)),
+    }
+}
+
 /// A limit-stopped chat that will be continued at `at`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resume { pub session: String, pub seen: f64, pub at: Option<f64>, pub sent: bool }
@@ -692,6 +702,7 @@ Files: `ui.rs` if needed
     let mut m = AutoMem::default();
     check("limit stop: nothing while the limit is still full", lim_t[&3].state == T::Paused && auto_step(&mut m, &lim, &lim_t, false, hot, false, now).is_empty() && m.resume_at().get(&3) == Some(&(now + h)));
     check("...nor with \"Start now anyway\"", auto_step(&mut m, &lim, &lim_t, false, hot, true, now + 60e3).is_empty());
+    check("...nor with it while no pause shows", auto_step(&mut m, &lim, &lim_t, false, None, true, now + 120e3).is_empty() && m.resume_at().get(&3) == Some(&(now + h)));
     check("...nor right at the reset", auto_step(&mut m, &lim, &lim_t, false, None, false, now + h + 1e3).is_empty());
     check("...nor while the weekly limit holds", auto_step(&mut m, &lim, &lim_t, false, Some(Pause { pct: 95.0, weekly: true, until: Some(now + 9.0 * h) }), false, now + 2.0 * h).is_empty());
     check("after the reset it continues, the failed one doesn't", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 2.0 * h) == [A::Continue(3)]);
@@ -739,6 +750,14 @@ Files: `ui.rs` if needed
     auto_step(&mut m, &done, &done_t, true, None, false, now);
     auto_step(&mut m, &done, &done_t, true, hot, false, now + 1e3);
     check("limit queue: \"Start now anyway\" releases it", ids(&auto_step(&mut m, &done, &done_t, true, hot, true, now + 2e3)) == [3, 4]);
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &done, &done_t, true, None, false, now);
+    auto_step(&mut m, &done, &done_t, true, hot, false, now + 1e3);
+    let skip = override_until(None, &m.held, now + 2e3);
+    check("limit queue: \"Start now anyway\" with no pause showing (a restart, stale meters) skips the reset the starts wait for", skip == Some(at) && ids(&auto_step(&mut m, &done, &done_t, true, None, skip.is_some_and(|t| now + 2e3 < t), now + 2e3)) == [3, 4]);
+    check("...a pause that shows is skipped until its reset, or for 5 hours when that isn't known", override_until(hot, &m.held, now) == Some(now + h) && override_until(Some(Pause { pct: 99.0, weekly: false, until: None }), &[], now) == Some(now + 5.0 * h));
+    let free = [Held { id: 3, auto: true, mode: None, model: None, at: None }, Held { id: 4, auto: true, mode: None, model: None, at: Some(now - 1.0) }];
+    check("...and with nothing waiting on a limit there is nothing to skip", override_until(None, &free, now).is_none() && override_until(None, &[], now).is_none());
     let wk = Some(Pause { pct: 95.0, weekly: true, until: Some(now + 50.0 * h) });
     let mut m = AutoMem::default();
     auto_step(&mut m, &done, &done_t, true, None, false, now);

@@ -1518,10 +1518,14 @@ impl Backend {
     }
 
     /// "Start now anyway": ignore the limit pause until that limit resets (5 hours if the time isn't known).
+    /// With no pause showing, the starts still queued for a reset go now (`board::override_until`).
     pub fn board_start_anyway(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let Some(p) = self.board_pause_now() else { return };
-        self.board_override.store(p.until.unwrap_or(now_ms() + crate::usage::FIVE_HOUR_MS) as u64, Ordering::Relaxed);
+        let pause = self.board_pause_now();
+        let until = { let mem = self.board_mem.lock().unwrap(); crate::board::override_until(pause, mem.values().flat_map(|m| m.held.iter()), now_ms()) };
+        let Some(until) = until else { return };
+        // Never shortens a pause that is already being ignored (a second click before the queue went).
+        self.board_override.fetch_max(until as u64, Ordering::Relaxed);
         self.poke();
     }
 
