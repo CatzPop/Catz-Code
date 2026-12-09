@@ -25,12 +25,17 @@ answer Claude from your phone.
 - **Dev board:** a per-project task board kept in `<project>/BOARD.md`, drawn as a metro map. Steps are grouped
   in stages; each step can list the steps it `Needs`, the `Files` it edits and its `Effort`. With
   "Runs by itself" on, the board starts every step whose needs are done and whose files are free, each in its
-  own chat, side by side, and pauses when your 5-hour limit runs low.
+  own chat, side by side, and pauses when your 5-hour limit runs low. A step can name a `Check:` command: when its
+  chat finishes the board runs it, sends failures back to the same chat as a fix prompt, retries one effort level
+  up, then pauses for you. `Worktree: yes` runs a step in its own git worktree. Steps and areas show their token totals.
+- **Changed files:** each chat lists the files it touched (flagging those outside its step's `Files`) with a diff.
+- **Saved prompts and search:** prompt chips per project, and full-text search across every chat.
 - **Plan limits and usage:** slim 5-hour, weekly and per-model meters in the top bar (click for the full ring
   tiles), a heads-up when you're on pace to hit one, and a Usage view with token history (hourly chart,
   totals up to the last 12 months) that outlives Claude Code's transcript cleanup.
-- **Phone remote:** projects, chats, answers and approvals, new chats, boards (run, retry, plan), areas,
-  links, console and usage history from your phone on the same Wi-Fi.
+- **Phone remote:** projects, chats, answers and approvals, new chats, boards (run, retry, plan, check results),
+  areas, links, console, changed files, saved prompts, search and usage history from your phone on the same Wi-Fi.
+  Optional alerts through [ntfy](https://ntfy.sh) (off by default; messages are generic unless you turn on names).
 - **Single small exe**, Rust + egui, no Electron, no background service.
 
 ![Dev board drawn as a metro map (demo data)](docs/board.png)
