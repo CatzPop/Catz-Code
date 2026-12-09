@@ -100,11 +100,17 @@ pub fn demo_snapshot() -> Snapshot {
     let last_action: HashMap<String, String> = [("Erosion pass", "Running cargo run --example erosion"), ("Wall jump", "Running cargo test movement"), ("Patrol + chase", "Running cargo test ai::"), ("Jellyfin compose", "Running docker compose up -d")]
         .iter().map(|(t, a)| (by_title(t), (*a).to_string())).collect();
 
+    let mut changes = HashMap::new();
+    changes.insert(by_title("Erosion pass"), crate::backend::ChatChanges { touched: vec!["src/world/erosion.rs".into(), "src/world/mod.rs".into(), "assets/noise.png".into()], out_of_scope: vec!["assets/noise.png".into()] });
+    let mut tokens = crate::backend::TokenTotals::default();
+    let w = |n: u64| crate::history::Tokens { input: n / 10, output: n - n / 10, cache_read: 0, cache_write: 0, requests: 3 };
+    for (i, r) in CHATS.iter().enumerate() { if let Some(path) = chat_topics.get(&id_of(i)) { let m = tokens.by_area.entry(projects[r.0].path.clone()).or_default(); let t = m.entry(path.clone()).or_default(); t.input += 1_200 * (i as u64 + 1); t.output += 9_000 * (i as u64 + 1); } }
+    tokens.by_step.entry(projects[0].path.clone()).or_default().insert(1, w(184_000));
     let link = |a: &str, b: &str, budget: u32| LinkView { a: by_title(a), b: by_title(b), budget, max_budget: 8, queued: 0 };
     Snapshot {
         ready: true, sessions, projects,
         links: vec![link("Inventory UI", "Recipe format", 8), link("Cave noise", "Erosion pass", 5), link("Library grid", "Jellyfin compose", 8)],
-        console: Arc::new(console), topics: Arc::new(topics), chat_topics, plans: Arc::new(plans), last_action,
+        console: Arc::new(console), topics: Arc::new(topics), chat_topics, plans: Arc::new(plans), last_action, changes: Arc::new(changes), tokens: Arc::new(tokens),
         ..Default::default()
     }
 }

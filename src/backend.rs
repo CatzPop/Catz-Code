@@ -102,6 +102,13 @@ pub struct TokenTotals {
     pub by_area: HashMap<String, HashMap<String, crate::history::Tokens>>,
 }
 
+impl TokenTotals {
+    /// Input + output tokens of a board step's chats (0 = none saved).
+    pub fn step_total(&self, project: &str, step: u32) -> u64 { self.by_step.get(project).and_then(|m| m.get(&step)).map_or(0, |w| w.input + w.output) }
+    /// Input + output tokens of an area and everything under it (area path compared without case).
+    pub fn area_total(&self, project: &str, area: &str) -> u64 { self.by_area.get(project).map_or(0, |m| m.iter().filter(|(k, _)| k.eq_ignore_ascii_case(area)).map(|(_, w)| w.input + w.output).sum()) }
+}
+
 fn add_tokens(to: &mut crate::history::Tokens, x: &crate::history::Tokens) { to.input += x.input; to.output += x.output; to.cache_read += x.cache_read; to.cache_write += x.cache_write; to.requests += x.requests; }
 
 /// Sum the saved per-chat totals per board step (chats with a `board_step`) and per area (`chat_topics`: chat -> resolved topic path).

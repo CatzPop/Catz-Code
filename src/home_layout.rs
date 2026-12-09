@@ -116,7 +116,7 @@ pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, 
 pub struct ProjectBox { pub path: String, pub name: String, pub rect: Rect, pub needs: usize, pub working: usize, pub finished: usize, pub planned: usize, pub selected: bool }
 
 #[derive(Clone, Debug)]
-pub struct AreaBox { pub project: String, pub path: String, pub label: String, pub rect: Rect, pub count: usize, pub status: Status }
+pub struct AreaBox { pub project: String, pub path: String, pub label: String, pub rect: Rect, pub count: usize, pub status: Status, /** input + output tokens of the area (0 = none saved) */ pub tokens: u64 }
 
 #[derive(Clone, Debug)]
 pub struct ChatBox {
@@ -258,6 +258,9 @@ pub struct HomeState {
     pub scroll_to: Option<String>,
     /// The add / rename area dialog (drawn by home.rs).
     pub area_edit: Option<AreaEdit>,
+    /// Activity tab: the changed-files diff being shown (chat, only the out-of-scope files) and its text once git has answered.
+    pub diff: Option<(String, bool)>,
+    pub diff_text: Option<String>,
 }
 
 /// `path` None = a new area in `project`; Some = renaming that area. `text` is what the box holds.
@@ -324,6 +327,8 @@ pub enum HomeAction {
     TopicMove { project: String, path: String, parent: String },
     TopicDelete { project: String, path: String },
     SetChatTopic { chat: String, project: String, path: String },
+    /// Activity tab: show the `git diff` of what a chat changed (`out_of_scope`: only the files outside its step). Sets the view state and asks the backend.
+    ShowDiff { chat: String, out_of_scope: bool },
     PlanAddPart { project: String, area: String, title: String },
     PlanRemovePart { project: String, area: String, id: u32 },
     PlanNextPart { project: String, area: String },
@@ -338,6 +343,7 @@ impl HomeState {
             HomeAction::SelectArea { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); true }
             HomeAction::OpenPlan { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); self.tab = Tab::Plan; true }
             HomeAction::SetTab(t) => { self.tab = *t; true }
+            HomeAction::ShowDiff { chat, out_of_scope } => { self.diff = Some((chat.clone(), *out_of_scope)); self.diff_text = None; false }
             HomeAction::SetMode(m) => { self.mode = *m; true }
             HomeAction::SetCondensed(v) => { self.condensed = *v; true }
             HomeAction::ToggleArea(k) => { if !self.collapsed.remove(k) { self.collapsed.insert(k.clone()); } true }
@@ -504,6 +510,7 @@ pub fn build(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, avail
     for p in &snap.projects { l.area_names.insert(p.path.clone(), snap.topics.roots(&p.path).iter().map(|n| n.name.clone()).collect()); }
     let ctx = Ctx { snap, asks, st, now_ms, linked: &linked_ids };
     match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj, avail_w), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
+    for a in &mut l.areas { if !a.path.is_empty() { a.tokens = snap.tokens.area_total(&a.project, &a.path); } }
 
     // gold links between visible chats
     let mut lanes: Vec<(f32, f32, usize)> = vec![]; // (y_min, y_max, lane) of links placed so far
@@ -647,7 +654,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
                 // A real area with no chats yet (just added): a bare box so it can be renamed, deleted and picked.
                 if area.is_empty() || collapsed || c.st.narrowed() || items.iter().any(|i| same(&i.area, area)) { continue; }
                 let arect = Rect::from_min_size(pos2(xa, y), vec2(W_A, AREA_H));
-                l.areas.push(AreaBox { project: key.clone(), path: area.clone(), label: area.clone(), rect: arect, count: 0, status: Status::Done });
+                l.areas.push(AreaBox { project: key.clone(), path: area.clone(), label: area.clone(), rect: arect, count: 0, status: Status::Done, tokens: 0 });
                 first_cy.get_or_insert(arect.center().y);
                 last_cy = arect.center().y;
                 y += AREA_H + 6.0;
@@ -660,7 +667,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             let label = if area.is_empty() { "Unfiled".to_string() } else { area.clone() };
             let apath = area.clone();
             for rcy in &rows { l.fibres.push(s_fibre(pos2(arect.max.x, cy), pos2(xc, *rcy), FibreKind::Done)); }
-            l.areas.push(AreaBox { project: key.clone(), path: apath, label, rect: arect, count, status: astatus });
+            l.areas.push(AreaBox { project: key.clone(), path: apath, label, rect: arect, count, status: astatus, tokens: 0 });
             first_cy.get_or_insert(rows[0]);
             last_cy = rows[rows.len() - 1];
         }

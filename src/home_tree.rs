@@ -256,7 +256,8 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         p.circle_filled(pos2(r.min.x + 10.0, r.center().y), 3.0, c);
         let cnt = ab.count.to_string();
         p.text(pos2(r.max.x - 9.0, r.center().y), Align2::RIGHT_CENTER, &cnt, FontId::proportional(10.5), alpha(DIM, 0.7));
-        line(&p, r.min.x + 20.0, r.center().y, &ab.label, semibold(11.5), TEXT, r.width() - 46.0);
+        let tok = if ab.tokens > 0 { p.text(pos2(r.max.x - 9.0 - p.layout_no_wrap(cnt.clone(), FontId::proportional(10.5), DIM).size().x - 8.0, r.center().y), Align2::RIGHT_CENTER, crate::util::fmt_tokens(ab.tokens), FontId::proportional(10.0), alpha(DIM, 0.6)).width() + 8.0 } else { 0.0 };
+        line(&p, r.min.x + 20.0, r.center().y, &ab.label, semibold(11.5), TEXT, r.width() - 46.0 - tok);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Area { project: ab.project.clone(), area: ab.path.clone() }) { out.push(a); } }
         // General ("" path) and areas that only exist through a chat's stored path have no topic to rename or delete.
         if ab.path.is_empty() && !ab.project.is_empty() {

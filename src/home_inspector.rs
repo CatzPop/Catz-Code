@@ -154,7 +154,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
         if sub != Subject::None {
             ui.add_space(8.0);
             match st.tab {
-                Tab::Activity => tab_activity(ui, snap, l, &sub, now_ms, &mut out),
+                Tab::Activity => tab_activity(ui, snap, st, l, &sub, now_ms, &mut out),
                 Tab::Console => tab_console(ui, snap, &sub),
                 Tab::Plan => tab_plan(ui, snap, st, &sub, &mut out),
             }
@@ -261,7 +261,7 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
     });
 }
 
-fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, sub: &Subject, now_ms: f64, out: &mut Vec<HomeAction>) {
+fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, st: &HomeState, l: &Layout, sub: &Subject, now_ms: f64, out: &mut Vec<HomeAction>) {
     match sub {
         Subject::Chat { id, .. } => {
             let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) else { return };
@@ -270,6 +270,7 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, sub: &Subject, n
                 ui.add_space(6.0);
             }
             for (k, v) in facts(s, l.chat(id).is_some_and(|c| c.failed), now_ms) { ui.horizontal(|ui| { ui.label(RichText::new(k).size(12.0).color(DIM2)); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(v).size(12.5).color(TEXT)); }); }); }
+            changed_files(ui, snap, id, st, out);
         }
         Subject::Area { project, area } => {
             for c in l.chats.iter().filter(|c| &c.project == project && &c.area == area) {
@@ -281,6 +282,40 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, sub: &Subject, n
             if ui.link("New chat in this project").clicked() { out.push(HomeAction::NewChat { project: Some(p.clone()) }); }
         }
         Subject::None => {}
+    }
+}
+
+/// Files the chat changed (project-relative); the ones outside its step's `Files:` in amber. Clicking one (or "Show diff") shows the git diff below.
+fn changed_files(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, st: &HomeState, out: &mut Vec<HomeAction>) {
+    let Some(c) = snap.changes.get(chat).filter(|c| !c.touched.is_empty()) else { return };
+    section(ui, &format!("FILES CHANGED ({})", c.touched.len()));
+    let shown = |oos: bool| st.diff.as_ref().is_some_and(|(id, o)| id == chat && *o == oos);
+    for p in c.touched.iter().take(40) {
+        let oos = c.out_of_scope.contains(p);
+        let col = if oos { YOU } else { TEXT };
+        let r = ui.add(egui::Label::new(RichText::new(format!("{}{p}", if oos { "⚠ " } else { "" })).monospace().size(12.0).color(col)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if oos { "Outside this step's Files: line. Click for its diff." } else { "Click for the diff" });
+        if r.clicked() { out.push(HomeAction::ShowDiff { chat: chat.to_string(), out_of_scope: oos }); }
+    }
+    if c.touched.len() > 40 { ui.label(RichText::new(format!("+{} more", c.touched.len() - 40)).size(11.5).color(DIM2)); }
+    ui.horizontal(|ui| {
+        if ui.link("Diff of all").clicked() { out.push(HomeAction::ShowDiff { chat: chat.to_string(), out_of_scope: false }); }
+        if !c.out_of_scope.is_empty() && ui.link(RichText::new(format!("Diff of the {} out of scope", c.out_of_scope.len())).color(YOU)).clicked() { out.push(HomeAction::ShowDiff { chat: chat.to_string(), out_of_scope: true }); }
+    });
+    if shown(true) || shown(false) {
+        ui.add_space(4.0);
+        match &st.diff_text {
+            None => { ui.label(RichText::new("Reading the diff…").size(12.0).color(DIM2)); }
+            Some(t) => {
+                card(ui, |ui| {
+                    egui::ScrollArea::both().id_salt("changes-diff").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                        for (i, ln) in t.lines().take(600).enumerate() {
+                            let col = if ln.starts_with("+++") || ln.starts_with("---") || ln.starts_with("diff ") { DIM } else if ln.starts_with('+') { OK } else if ln.starts_with('-') { BAD } else if ln.starts_with("@@") { BUSY } else { DIM };
+                            ui.push_id(i, |ui| ui.add(egui::Label::new(RichText::new(ln).monospace().size(11.0).color(col)).extend()));
+                        }
+                    });
+                });
+            }
+        }
     }
 }
 

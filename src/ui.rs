@@ -1098,6 +1098,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 let mut job = egui::text::LayoutJob::default();
                 job.append(&format!("{}  ", st.id), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: d(DIM2), ..Default::default() });
                 job.append(&st.title, 0.0, egui::TextFormat { font_id: if quiet { egui::FontId::proportional(12.5) } else { semibold(12.5) }, color: d(if quiet { DIM } else { TEXT }), ..Default::default() });
+                let spent = snap.tokens.step_total(&p.path, n.id);
+                if spent > 0 { job.append(&format!("  {}", crate::util::fmt_tokens(spent)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: d(DIM2), ..Default::default() }); }
                 job.wrap = egui::text::TextWrapping { max_width: g.hit_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                 let gal = painter.layout_job(job);
                 let tr = egui::Rect::from_min_size(pos2(c.x - gal.size().x / 2.0, c.y - 17.0 - gal.size().y), gal.size());
@@ -1182,6 +1184,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting));
                                 if !note.is_empty() { ui.label(RichText::new(note).size(12.5).color(note_col)); }
+                                let spent = snap.tokens.step_total(&p.path, st.id);
+                                if spent > 0 { ui.label(RichText::new(format!("{} tokens", crate::util::fmt_tokens(spent))).size(12.0).color(DIM2)); }
                             });
                             // Which Claude Code agent the step's new chat runs as: its `Agent:` line, or what's picked here.
                             let list = snap.agents.get(&p.path).cloned().unwrap_or_default();

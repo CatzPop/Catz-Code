@@ -72,6 +72,7 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanAddPart { project, area, title } => b.plan_add_part(&project, &area, &title),
         PlanRemovePart { project, area, id } => b.plan_remove_part(&project, &area, id),
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
+        ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
         SelectChat(_) | OpenChat(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } => {}
     }
@@ -103,6 +104,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         if cur != v.st.sel_chat && cur.as_ref().is_some_and(|id| snap.sessions.iter().any(|s| &s.session_id == id)) { v.st.sel_chat = cur; }
     }
     v.st.fix_selection(&snap);
+    if demo_home.is_none() { if let Some((id, t)) = b.chat_diff.lock().unwrap().clone() { if v.st.diff.as_ref().is_some_and(|(c, _)| *c == id) { v.st.diff_text = t; } } }
     let full = ui.ctx().content_rect();
     ui.painter().rect_filled(full, 0.0, BG);
     let mut exit = None;
