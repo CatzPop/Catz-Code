@@ -868,7 +868,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => ("Starts by itself when the pause ends".into(), YOU),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), DIM),
-                T::Waiting => (format!("Waits on {}", b.open_needs(id).iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")), DIM2),
+                T::Waiting => (format!("Waits on {}", b.waits_on(id, |y| b.is_working(y))), DIM2),
                 _ => (String::new(), DIM),
             };
             let mut acts: Vec<(&'static str, Btn, Act, &'static str)> = match ts {
@@ -1072,8 +1072,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 let by = c.y + 17.0;
                 let small = egui::FontId::proportional(11.5);
                 if ts == T::Waiting {
-                    let open = b.open_needs(n.id);
-                    let shown: Vec<(String, Color32)> = open.iter().take(4).map(|x| (x.to_string(), task_color(state(*x)))).chain((open.len() > 4).then(|| (format!("+{}", open.len() - 4), DIM2))).collect();
+                    let open = b.waits_list(n.id, |y| b.is_working(y));
+                    let shown: Vec<(String, Color32)> = open.iter().take(4).map(|(x, f)| (match f { Some(f) => format!("{x}: {}", cut(f, 18)), None => x.to_string() }, task_color(state(*x)))).chain((open.len() > 4).then(|| (format!("+{}", open.len() - 4), DIM2))).collect();
                     let lead = painter.layout_no_wrap("waits on".into(), small.clone(), d(DIM2));
                     let chips: Vec<_> = shown.iter().map(|(s, cc)| (painter.layout_no_wrap(s.clone(), semibold(11.0), d(*cc)), *cc)).collect();
                     let total = lead.size().x + chips.iter().map(|(g, _)| g.size().x + 14.0).sum::<f32>();

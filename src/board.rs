@@ -120,11 +120,17 @@ impl Board {
     }
     /// `open_needs` as text, with the file each holder shares: "3, 4: src/ui.rs". Empty = nothing.
     pub fn waits_on(&self, id: u32, active: impl Fn(u32) -> bool) -> String {
-        let deps = self.open_deps(id);
-        let mut out: Vec<String> = deps.iter().map(|n| n.to_string()).collect();
-        for (y, f) in self.holders(id, active) { if !deps.contains(&y) { out.push(format!("{y}: {f}")); } }
-        out.join(", ")
+        self.waits_list(id, active).iter().map(|(y, f)| match f { Some(f) => format!("{y}: {f}"), None => y.to_string() }).collect::<Vec<_>>().join(", ")
     }
+    /// `waits_on` as (step, shared files; None for a plain need).
+    pub fn waits_list(&self, id: u32, active: impl Fn(u32) -> bool) -> Vec<(u32, Option<String>)> {
+        let deps = self.open_deps(id);
+        let mut out: Vec<(u32, Option<String>)> = deps.iter().map(|n| (*n, None)).collect();
+        for (y, f) in self.holders(id, active) { if !deps.contains(&y) { out.push((y, Some(f))); } }
+        out
+    }
+    /// The `active` test for display: a step marked [~].
+    pub fn is_working(&self, y: u32) -> bool { self.step(y).is_some_and(|s| s.status == Status::Working) }
     /// Something step `id` needs is still open, or a step holds its files, so it may not start yet.
     #[cfg(test)]
     pub fn locked(&self, id: u32) -> bool { !self.open_needs(id).is_empty() }

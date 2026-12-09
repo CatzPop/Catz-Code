@@ -704,7 +704,7 @@ function boardTab(m) {
     for (const s of st.steps) {
       const key = b.path + "#" + s.id, held = (b.held || []).includes(s.id);
       const wait = s.needs || [], c = el("div", "step" + (wait.length && s.status === "todo" ? " dim" : "")), top = el("div", "top"); top.append(el("span", "n", "#" + s.id), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.state), held ? "Waits for limit" : WORD[s.state] || s.state)); c.append(top);
-      if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + wait.map(n => "#" + n).join(", ")));
+      if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + (s.waits ? s.waits.split(", ").map(w => /^\d/.test(w) ? "#" + w : w).join(", ") : wait.map(n => "#" + n).join(", "))));
       top.style.cursor = "pointer"; top.onclick = () => { toolOpen[key] = !toolOpen[key]; renderTab(true); };
       const row = el("div", "row");
       // A started step stays "ready" until its chat is up: keep its button off for that step until the state moves (or 20 s pass).

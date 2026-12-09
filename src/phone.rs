@@ -263,7 +263,7 @@ fn state_json(b: &Backend) -> Value {
         let stages: Vec<Value> = bd.stages.iter().enumerate().map(|(i, st)| json!({ "title": st.title, "locked": bd.stage_locked(i), "done": bd.stage_done(i),
             "steps": st.steps.iter().filter_map(|id| bd.step(*id)).map(|s| { let t = tasks.and_then(|t| t.get(&s.id));
                 json!({ "id": s.id, "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
-                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "needs": bd.open_needs(s.id) }) }).collect::<Vec<_>>() })).collect();
+                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "needs": bd.open_needs(s.id), "waits": bd.waits_on(s.id, |y| bd.is_working(y)) }) }).collect::<Vec<_>>() })).collect();
         boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
             "auto": snap.board_auto.on.contains(key), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
             "held": snap.board_auto.held.get(key).cloned().unwrap_or_default() }));
