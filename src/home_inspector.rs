@@ -245,7 +245,9 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
             AskKind::Question => {
                 let key = format!("ask:{id}");
                 let text = st.drafts.entry(key.clone()).or_default();
-                ui.add(egui::TextEdit::multiline(text).id_salt(("home-ask", &id)).desired_rows(2).desired_width(f32::INFINITY).hint_text("Your answer…"));
+                let h = look::box_height(ui.ctx(), "ask").unwrap_or(0.0);
+                let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-ask", &id)).desired_rows(2).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, h)).hint_text("Your answer…"));
+                look::size_grip(ui, "ask", r.rect, r.rect.height(), false, 30.0, 900.0);
                 let empty = text.trim().is_empty();
                 if ui.add_enabled(!empty, egui::Button::new("Answer")).clicked() { let t = std::mem::take(text); out.push(HomeAction::Answer { chat: id.clone(), request_id: ask.request_id.clone(), text: t.trim().to_string() }); }
             }
@@ -349,7 +351,9 @@ fn talking_with(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, out: &mut Vec<Ho
 fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, chat: &str, out: &mut Vec<HomeAction>) {
     section(ui, "REPLY");
     let text = st.drafts.entry(format!("reply:{chat}")).or_default();
-    ui.add(egui::TextEdit::multiline(text).id_salt(("home-reply", chat)).desired_rows(3).desired_width(f32::INFINITY).hint_text("Message this chat…"));
+    let h = look::box_height(ui.ctx(), "reply").unwrap_or(0.0);
+    let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-reply", chat)).desired_rows(3).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, h)).hint_text("Message this chat…"));
+    look::size_grip(ui, "reply", r.rect, r.rect.height(), false, 40.0, 900.0);
     let ctrl_enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
     let can = !text.trim().is_empty();
     ui.horizontal(|ui| {

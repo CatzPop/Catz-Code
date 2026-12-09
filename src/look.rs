@@ -764,3 +764,36 @@ pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)]
         ui.interact(col, id.with(i), Sense::hover()).on_hover_text(tip);
     }
 }
+
+/// Text box heights the user dragged out with `size_grip`, by box kind ("chat", "new", "board", "reply", "ask").
+/// Live in egui memory; `ui.rs` loads them from ui-prefs on the first frame and saves them when a drag ends.
+pub type BoxHeights = std::collections::BTreeMap<String, f32>;
+fn heights_id() -> egui::Id { egui::Id::new("look_box_heights") }
+pub fn box_heights(ctx: &egui::Context) -> BoxHeights { ctx.data(|d| d.get_temp::<BoxHeights>(heights_id()).unwrap_or_default()) }
+/// Seed from ui-prefs once (before the first draw), so a save never writes an empty map over the saved one.
+pub fn init_box_heights(ctx: &egui::Context, h: &BoxHeights) { if ctx.data(|d| d.get_temp::<BoxHeights>(heights_id()).is_none()) { set_box_heights(ctx, h.clone()); } }
+pub fn set_box_heights(ctx: &egui::Context, h: BoxHeights) { ctx.data_mut(|d| d.insert_temp(heights_id(), h)); }
+/// The height the user gave box `key` (None = its default rows).
+pub fn box_height(ctx: &egui::Context, key: &str) -> Option<f32> { box_heights(ctx).get(key).copied() }
+
+/// Drag strip on the top (`top`) or bottom edge of `edge`: dragging resizes text box `key`, which is `cur` tall now (min..max).
+/// A strip on top grows the box when dragged up (boxes docked at the bottom). Double-click = back to the default height.
+pub fn size_grip(ui: &mut egui::Ui, key: &str, edge: Rect, cur: f32, top: bool, min: f32, max: f32) {
+    let y = if top { edge.top() } else { edge.bottom() };
+    let strip = Rect::from_min_max(Pos2::new(edge.left() + 12.0, y - 4.0), Pos2::new(edge.right() - 12.0, y + 4.0));
+    let r = ui.interact(strip, egui::Id::new(("size_grip", key)), Sense::click_and_drag()).on_hover_text("Drag to resize · double-click to reset");
+    if r.hovered() || r.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        ui.painter().line_segment([Pos2::new(strip.left(), y), Pos2::new(strip.right(), y)], Stroke::new(2.0, Color32::from_rgba_unmultiplied(120, 170, 255, 140)));
+    }
+    let mut all = box_heights(ui.ctx());
+    if r.double_clicked() { all.remove(key); set_box_heights(ui.ctx(), all); return; }
+    if r.dragged() {
+        let dy = r.drag_delta().y;
+        if dy != 0.0 {
+            let h = all.get(key).copied().unwrap_or(cur).max(cur);
+            all.insert(key.to_string(), (h + if top { -dy } else { dy }).clamp(min, max.max(min)));
+            set_box_heights(ui.ctx(), all);
+        }
+    }
+}

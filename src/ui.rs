@@ -61,7 +61,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// Dev board: projects whose board the user closed (hidden from the tabs and the count; BOARD.md stays).
     pub closed_boards: HashSet<String>,
     /// Home view: right panel (chat / inspector) width the user dragged out (None = automatic).
-    pub home_w: Option<f32> }
+    pub home_w: Option<f32>,
+    /// Text box heights the user dragged out (`look::size_grip`), by box kind.
+    pub box_h: crate::look::BoxHeights }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -73,13 +75,14 @@ impl Prefs {
             model: vstr(&v, "model").unwrap_or("").into(), mode: vstr(&v, "mode").unwrap_or("auto").into(), new_project: vstr(&v, "newProject").unwrap_or("").into(),
             closed_boards: v["closedBoards"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
             home_w: v["homePanelW"].as_f64().map(|w| w as f32).filter(|w| w.is_finite() && *w > 0.0),
+            box_h: v["boxHeights"].as_object().into_iter().flatten().filter_map(|(k, h)| h.as_f64().map(|h| (k.clone(), h as f32))).filter(|(_, h)| h.is_finite() && *h > 0.0).collect(),
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "boxHeights": self.box_h }));
     }
 }
 
@@ -269,6 +272,7 @@ impl Ui {
                 let wide = matches!(self.sel, Sel::Board(_) | Sel::Usage);
                 (full.width() * if wide { 0.55 } else { 0.5 }).clamp(420.0, if wide { 900.0 } else { 820.0 }).min((full.width() - 320.0).max(300.0))
             });
+            crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
             let mut home = std::mem::take(&mut self.home);
             let (b, demo) = (self.b.clone(), self.demo.clone());
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
@@ -285,6 +289,9 @@ impl Ui {
             });
             // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
+            // Same for text box heights (`look::size_grip`).
+            let bh = crate::look::box_heights(ui.ctx());
+            if bh != self.prefs.box_h && !ui.input(|i| i.pointer.any_down()) { self.prefs.box_h = bh; self.prefs.save(); }
             self.home = home;
             if let Some((id, t)) = self.home_tab.take() { let st = self.home.state(); st.sel_chat = Some(id); st.sel_project = None; st.sel_area = None; st.tab = t; }
             if let Some(c) = self.set_condensed.take() { self.home.state().condensed = c; }
@@ -819,10 +826,13 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 let te_id = egui::Id::unique(("board_goal", &cur));
                 let focused = ui.memory(|m| m.has_focus(te_id));
                 let draft = self.drafts.entry(key.clone()).or_default();
-                input_frame(focused, 12, Margin::same(10)).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(draft).id(te_id).frame(egui::Frame::NONE).desired_rows(3).desired_width(f32::INFINITY)
-                        .hint_text("Describe what you want to build. Claude breaks it into steps on the board; it won't start the work."));
+                let user_h = crate::look::box_height(ui.ctx(), "board");
+                let mut te_h = 0.0;
+                let frame = input_frame(focused, 12, Margin::same(10)).show(ui, |ui| {
+                    te_h = ui.add(egui::TextEdit::multiline(draft).id(te_id).frame(egui::Frame::NONE).desired_rows(3).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, user_h.unwrap_or(0.0)))
+                        .hint_text("Describe what you want to build. Claude breaks it into steps on the board; it won't start the work.")).rect.height();
                 });
+                crate::look::size_grip(ui, "board", frame.response.rect, te_h, false, 40.0, 900.0);
                 ui.add_space(6.0);
                 let ready = !target.is_empty() && self.drafts.get(&key).is_some_and(|d| !d.trim().is_empty());
                 ui.horizontal(|ui| {
@@ -1240,11 +1250,16 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
             }
         }
         let text = self.drafts.entry(key.to_string()).or_default();
-        input_frame(focused || hovering, 16, Margin { left: 12, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
+        // The box's top edge drags to make it taller (one height for every chat, another for the new-chat screen).
+        let gk = if key == "new" { "new" } else { "chat" };
+        let user_h = crate::look::box_height(ui.ctx(), gk);
+        let mut te_h = 0.0;
+        let frame = input_frame(focused || hovering, 16, Margin { left: 12, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
             let te = egui::TextEdit::multiline(text).id(te_id).hint_text(if busy { "Message Claude… (queued until this turn ends)" } else { "Message Claude…" })
-                .desired_rows(2).desired_width(f32::INFINITY).frame(egui::Frame::NONE)
+                .desired_rows(2).desired_width(f32::INFINITY).frame(egui::Frame::NONE).min_size(egui::vec2(0.0, user_h.unwrap_or(0.0)))
                 .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)));
             let r = ui.add(te);
+            te_h = r.rect.height();
             if self.focus_composer { r.request_focus(); self.focus_composer = false; }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) { send = true; }
             ui.add_space(2.0);
@@ -1261,6 +1276,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 });
             });
         });
+        crate::look::size_grip(ui, gk, frame.response.rect, te_h, true, 36.0, (ui.ctx().content_rect().height() * 0.6).max(80.0));
         if stop { if let Sel::Session(id) = &self.sel { self.b.chat_interrupt(id); } }
         if pick {
             // Off the UI thread: the dialog is modal and decoding a big photo takes a moment.
