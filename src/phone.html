@@ -151,6 +151,10 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .send:disabled { opacity:.4; }
 .stopc { border:0; width:42px; height:42px; border-radius:50%; background:#3a1b1b; color:#ffb4b4; flex:none; display:none; position:relative; }
 .stopc::after { content:""; position:absolute; left:15px; top:15px; width:12px; height:12px; border-radius:2px; background:currentColor; }
+#pchips { display:none; gap:6px; overflow-x:auto; margin:0 0 6px; padding-bottom:2px; -webkit-overflow-scrolling:touch; }
+.pchip { flex:none; max-width:70vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:5px 11px; font-size:13px; color:var(--faint); }
+.hit { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:9px 12px; margin-bottom:7px; cursor:pointer; }
+.hit b { display:block; font-size:13px; } .hit span { display:block; font-size:12.5px; color:var(--faint); margin-top:2px; word-break:break-word; }
 .cinfo { font-size:12px; color:var(--faint); margin:0 4px 6px; display:none; }
 .cinfo.err { color:var(--bad); }
 .blocked { font-size:13.5px; color:var(--dim); padding:6px 4px; }
@@ -250,6 +254,7 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 <button class="jump" id="jump">↓ New activity</button>
 <div id="dock">
   <div id="pend"></div>
+  <div id="pchips"></div>
   <div class="cinfo" id="cinfo"></div>
   <div id="blocked" class="blocked" style="display:none"></div>
   <div class="comp" id="comp">
@@ -432,11 +437,21 @@ function usageMini() {
     const bar = el("div", "bar"), i = el("i"); i.style.width = Math.min(100, l.pct) + "%"; i.style.background = pctColor(l.pct); bar.append(i); d.append(bar); d.onclick = () => { setTab("usage"); location.hash = "#usage"; }; return d; };
   box.append(one("5-hour", u.five), one("weekly", u.week)); return box;
 }
+// Full-text search of chat contents (/api/search): debounced; the hits show under the name matches.
+let hits = null, hitsFor = "", searchTimer = null;
+function runSearch() {
+  clearTimeout(searchTimer);
+  if (query.length < 2) { hits = null; hitsFor = ""; return; }
+  const asked = query;
+  searchTimer = setTimeout(async () => {
+    try { const r = await api("/api/search?q=" + encodeURIComponent(asked)); if (query !== asked) return; hits = r.hits || []; hitsFor = asked; if (wide()) renderSide(true); else if (route().v === "tab") renderTab(true); } catch (e) {}
+  }, 350);
+}
 function chatsTab(top, body, r) {
   if (!top.dataset.built) {
     top.dataset.built = "1";
     const q = el("input", "srch"); q.type = "search"; q.placeholder = "Search chats"; q.value = query; q.id = "srch";
-    q.oninput = () => { query = q.value.trim().toLowerCase(); renderTab(true); };
+    q.oninput = () => { query = q.value.trim().toLowerCase(); renderTab(true); runSearch(); };
     top.append(el("div", "minibox"), q, el("div", "chips"));
   }
   // Closed chats stay out of the way unless asked for (the switch is in the ··· menu) or searched for.
@@ -493,7 +508,14 @@ function chatsTab(top, body, r) {
       if (rest.length > show.length) { const b = el("button", "more", "Show " + (rest.length - show.length) + " more finished"); b.onclick = () => { expanded[id] = true; renderTab(true); }; m.append(b); }
     }
   });
-  if (!ss.length && filtering) m.append(el("div", "empty", query ? "Nothing matches." : filter === "you" ? "Nothing needs you right now." : filter === "busy" ? "Nothing is working right now." : "Nothing here."));
+  if (query.length >= 2 && hitsFor === query) {
+    const hs = (hits || []).filter(h => state.sessions.some(s => s.id === h.id));
+    if (hs.length) {
+      m.append(el("div", "area", "Found in conversations"));
+      for (const h of hs.slice(0, 30)) { const s = state.sessions.find(x => x.id === h.id); const c = el("div", "hit"); c.append(el("b", null, (s.name || "Chat") + " · " + s.project), el("span", null, h.snippet)); c.onclick = () => { location.hash = "#" + encodeURIComponent(h.id); }; m.append(c); }
+    }
+  }
+  if (!ss.length && filtering && !(query.length >= 2 && hitsFor === query && (hits || []).some(h => state.sessions.some(s => s.id === h.id)))) m.append(el("div", "empty", query ? "Nothing matches." : filter === "you" ? "Nothing needs you right now." : filter === "busy" ? "Nothing is working right now." : "Nothing here."));
   else if (!groups.length) m.append(el("div", "empty", "No projects yet. Add one in Catz Code on your PC."));
   m.append(el("div", "note", "Live from your PC · works on your network while Catz Code is running"));
 }
@@ -982,7 +1004,27 @@ function showDock(on, kind) {
   $("box").placeholder = kind === "new" ? "What should Claude do?" : (h && h.busy ? "Add to the queue…" : "Message Claude…");
   $("send").disabled = sending;
   if (kind === "new") $("pend").replaceChildren();
+  promptChips(kind);
   setFootPad();
+}
+// Saved prompts as chips over the box (tap = put the text in the box, then edit or send). Cached per project.
+const promptCache = {}; let chipSig = "";
+function promptChips(kind) {
+  const box = $("pchips"); const h = kind === "chat" ? head : null;
+  const project = kind === "new" ? ($("np") ? $("np").value : "") : (h && h.ppath) || "";
+  const qs = project ? "project=" + encodeURIComponent(project) : h && h.id ? "id=" + encodeURIComponent(h.id) : "";
+  const list = qs ? promptCache[qs] : null;
+  if (qs && !(qs in promptCache)) { promptCache[qs] = null; api("/api/prompts?" + qs).then(r => { promptCache[qs] = r.prompts || []; chipSig = ""; promptChips(kind); }).catch(() => { delete promptCache[qs]; }); }
+  const sig = qs + "|" + (list ? list.length : -1) + "|" + $("comp").style.display;
+  if (sig === chipSig) return; chipSig = sig;
+  box.replaceChildren();
+  if (!list || !list.length || $("comp").style.display === "none") { box.style.display = "none"; return; }
+  for (const p of list) {
+    const c = el("button", "pchip", p.label); c.title = p.text;
+    c.onclick = () => { const b = $("box"); b.value = b.value && !b.value.endsWith("\n") && !b.value.endsWith(" ") ? b.value + " " + p.text : b.value + p.text; if (dockFor) drafts[dockFor] = b.value; autosize(); b.focus(); };
+    box.append(c);
+  }
+  box.style.display = "flex"; setFootPad();
 }
 function autosize() { const b = $("box"); b.style.height = "auto"; b.style.height = Math.min(b.scrollHeight + 2, window.innerHeight * 0.4) + "px"; }
 $("box").addEventListener("input", () => { autosize(); if (dockFor) drafts[dockFor] = $("box").value; });

@@ -146,6 +146,57 @@ pub fn start(b: Arc<Backend>, bind: Ipv4Addr, port: u16) -> Result<(), String> {
 fn query_ok(v: &str) -> bool { v.len() <= 200 && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_.|".contains(c)) }
 fn query_get<'a>(query: &'a str, k: &str) -> Option<&'a str> { query.split('&').filter_map(|kv| kv.split_once('=')).find(|(a, _)| *a == k).map(|(_, v)| v).filter(|v| query_ok(v)) }
 
+/// A free-text query value, percent-decoded (UTF-8), at most 100 chars; None when absent or malformed.
+fn query_text(query: &str, k: &str) -> Option<String> {
+    let raw = query.split('&').filter_map(|kv| kv.split_once('=')).find(|(a, _)| *a == k).map(|(_, v)| v)?;
+    if raw.len() > 1200 { return None; }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => { out.push(b' '); i += 1; }
+            b'%' => { let h = raw.get(i + 1..i + 3)?; out.push(u8::from_str_radix(h, 16).ok()?); i += 3; }
+            c => { out.push(c); i += 1; }
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    Some(s.chars().take(100).collect())
+}
+
+/// The phone's own search handle; the index thread starts on the first search (read-only on the transcripts).
+fn searcher() -> &'static crate::search::Search { static S: std::sync::OnceLock<crate::search::Search> = std::sync::OnceLock::new(); S.get_or_init(crate::search::Search::start) }
+
+/// Full-text hits for `text`, asked of the index thread and polled briefly for the answer.
+fn search_json(text: &str) -> Value {
+    let text = text.trim().to_string();
+    if text.chars().count() < 2 { return json!({ "query": text, "ready": true, "hits": [] }); }
+    let s = searcher();
+    s.query(&text);
+    let until = Instant::now() + Duration::from_millis(1500);
+    let mut r = s.results();
+    while r.query != text && Instant::now() < until { std::thread::sleep(Duration::from_millis(40)); r = s.results(); }
+    let hits: Vec<Value> = if r.query == text { r.hits.iter().take(60).map(|h| json!({ "id": h.chat_id, "project": h.project, "snippet": h.snippet, "time": h.time })).collect() } else { vec![] };
+    json!({ "query": text, "ready": r.ready && r.query == text, "hits": hits })
+}
+
+/// Saved prompts for a chat's project (`id`) or a dashboard project folder (`project`); None when neither is known.
+fn prompts_json(b: &Backend, id: Option<&str>, project: Option<&str>) -> Option<Value> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(crate::prompts::init);
+    let snap = b.snapshot.read().unwrap().clone();
+    let key = if let Some(id) = id {
+        let id = resolve(b, id)?;
+        let s = snap.sessions.iter().find(|s| s.session_id == id)?;
+        crate::backend::project_key(&snap.projects, &s.cwd)
+    } else {
+        let p = project?;
+        Some(snap.projects.iter().find(|x| norm_path(&x.path) == norm_path(p))?.path.clone())
+    };
+    let list: Vec<Value> = crate::prompts::get(key.as_deref().unwrap_or("")).iter().take(40).map(|p| json!({ "label": p.label, "text": p.text })).collect();
+    Some(json!({ "prompts": list }))
+}
+
 /// Token check whose time doesn't depend on where the first wrong character is.
 fn ct_eq(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0 }
 
@@ -225,6 +276,14 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
             None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"not found"}"#),
         },
         // Heavier, rarely needed data stays out of /api/state (the page polls that every few seconds).
+        "/api/search" => respond(&mut s, "200 OK", "application/json", search_json(&query_text(query, "q").unwrap_or_default()).to_string().as_bytes()),
+        "/api/prompts" => {
+            let project = query_text(query, "project");
+            match prompts_json(b, q("id"), project.as_deref()) {
+                Some(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
+                None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"not found"}"#),
+            }
+        }
         "/api/history" => respond(&mut s, "200 OK", "application/json", history_json(b).to_string().as_bytes()),
         "/api/console" => match q("id").and_then(|id| console_full_json(b, id)) {
             Some(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
@@ -858,6 +917,23 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     check("console for unknown chat refused", st.contains("404"), st);
     let (st, _) = get("/api/history");
     check("history without key refused", st.contains("403"), st);
+    let (st, _) = get("/api/search?q=hello");
+    check("search without key refused", st.contains("403"), st);
+    let (st, _) = get("/api/prompts");
+    check("prompts without key refused", st.contains("403"), st);
+    let (st, body) = get(&format!("/api/search?t={t}&q=a"));
+    check("search too short gives no hits", st.contains("200") && serde_json::from_str::<Value>(&body).is_ok_and(|v| v["hits"].as_array().is_some_and(|a| a.is_empty())), st);
+    let (st, body) = get(&format!("/api/search?t={t}&q=the%20quick+brown"));
+    check("search answers with hits array", st.contains("200") && serde_json::from_str::<Value>(&body).is_ok_and(|v| v["hits"].is_array() && v["query"] == "the quick brown"), st);
+    let (st, _) = get(&format!("/api/prompts?t={t}&id=nope"));
+    check("prompts for unknown chat refused", st.contains("404"), st);
+    let (st, _) = get(&format!("/api/prompts?t={t}&project=C%3A%5CWindows"));
+    check("prompts for non-project folder refused", st.contains("404"), st);
+    if let Some(p) = v["projects"].as_array().and_then(|a| a.first()) {
+        let enc: String = p["path"].as_str().unwrap_or("").bytes().map(|c| if c.is_ascii_alphanumeric() { (c as char).to_string() } else { format!("%{c:02X}") }).collect();
+        let (st, body) = get(&format!("/api/prompts?t={t}&project={enc}"));
+        check("prompts for a project", st.contains("200") && serde_json::from_str::<Value>(&body).is_ok_and(|v| v["prompts"].as_array().is_some_and(|a| !a.is_empty())), st);
+    }
     let (st, body) = get(&format!("/api/history?t={t}"));
     let hv: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     check("history", st.contains("200") && hv["h24"].is_array() && hv["m12"].is_array() && hv["hour"].as_array().is_some_and(|a| a.len() == 12), st);
