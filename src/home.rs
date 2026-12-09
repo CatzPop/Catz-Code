@@ -140,7 +140,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     }
     else {
         let panel = egui::Panel::right("home_inspector").resizable(false).exact_size(w).show_separator_line(false)
-        .frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9, 11, 15, 190)).inner_margin(Margin::symmetric(14, 12))).show(ui, |ui| {
+        .frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9, 11, 15, 190)).inner_margin(Margin::same(0))).show(ui, |ui| {
             // The layout is built here (not in the centre) because the inspector needs it too and the centre's width is known: window minus this panel.
             let avail = (full.width() - w - 2.0).max(300.0);
             l = hl::build(&snap, &asks, &v.st, avail, now);
@@ -164,7 +164,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     area_dialog(ui.ctx(), &mut v.st, &mut acts);
     for a in acts {
         if let HomeAction::NewChat { project } = &a { exit = exit.or(Some(Exit::NewChat(project.clone()))); continue; }
-        // With a chat panel open the inspector (and its Open chat button) is hidden: picking another chat swaps the panel to it.
+        // With a chat panel open the inspector (and its Chat tab) is hidden: picking another chat swaps the panel to it.
         if let (HomeAction::SelectChat(id), Some(_)) = (&a, chat_w) { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
         if let HomeAction::RenameProject { path, name } = &a { exit = exit.or(Some(Exit::RenameProject(path.clone(), name.clone()))); continue; }
         if let HomeAction::OpenChat(id) = &a { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }

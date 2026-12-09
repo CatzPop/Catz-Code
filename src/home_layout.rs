@@ -284,7 +284,7 @@ pub enum ChatFilter { #[default] All, Need, Work }
 #[derive(Clone, Debug, PartialEq)]
 pub enum HomeAction {
     SelectChat(String),
-    /// The inspector's "Open chat" button: select the chat and open its chat panel.
+    /// The inspector's "Chat" tab: select the chat and open its chat panel.
     OpenChat(String),
     SelectProject(String),
     SelectArea { project: String, area: String },

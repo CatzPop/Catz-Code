@@ -132,21 +132,27 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mut HomeState, l: &Layout, now_ms: f64) -> Vec<HomeAction> {
     let mut out = Vec::new();
     let sub = subject(st, l);
+    // Tabs in a bar across the top, the same bar the chat panel has (`ui.rs` `game_panel`). A chat's tabs start with "Chat": opens it.
+    if sub != Subject::None {
+        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(egui::Margin { left: 16, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if let Subject::Chat { id, .. } = &sub { if look::seg_item(ui, "Chat", false, None).on_hover_text("Open this chat").clicked() { out.push(HomeAction::OpenChat(id.clone())); } }
+                for t in Tab::ALL { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } }
+            });
+        });
+    }
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
     egui::ScrollArea::vertical().id_salt("home-inspector").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width());
         match &sub {
             Subject::None => start_screen(ui, snap, l),
             Subject::Project(p) => header_project(ui, snap, p),
             Subject::Area { project, area } => header_area(ui, snap, l, project, area),
-            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ui.add_space(6.0); if look::button(ui, "Open chat", look::Btn::Primary, true).clicked() { out.push(HomeAction::OpenChat(id.clone())); } ask_box(ui, s, asks, st, &mut out); } }
+            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ask_box(ui, s, asks, st, &mut out); } }
         }
         if sub != Subject::None {
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                // A chat's tabs start with "Chat": opens it, as the chat panel's bar has these tabs to come back here.
-                if let Subject::Chat { id, .. } = &sub { if look::seg_item(ui, "Chat", false, None).clicked() { out.push(HomeAction::OpenChat(id.clone())); } }
-                for t in Tab::ALL { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } } });
-            ui.add_space(6.0);
             match st.tab {
                 Tab::Activity => tab_activity(ui, snap, l, &sub, now_ms, &mut out),
                 Tab::Console => tab_console(ui, snap, &sub),
@@ -157,6 +163,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
             talking_with(ui, snap, id, &mut out);
             reply_box(ui, st, id, &mut out);
         }
+    });
     });
     out
 }
