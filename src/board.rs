@@ -33,6 +33,12 @@ pub struct Step {
     pub agent: Option<String>,
     /// From an `Area: <name>` line as the last line of the step's text (not part of `body`): the area its chat is filed under.
     pub area: Option<String>,
+    /// From a `Needs: 3, 5` line in the step's text (not part of `body`): the steps that must be done before this one may start.
+    /// None = no line = every step of every stage before its own (the plain stage rule). `Needs: none` = Some(empty).
+    pub needs: Option<Vec<u32>>,
+    /// From a strict `Files: src/a.rs, assets/, src/phone.*` line (kept in `body`): the files and folders it edits, lower case with `/`.
+    /// None = no line, or a line that isn't only paths (unknown: overlaps every file, and the step keeps the stage rule). `Files: none` = Some(empty).
+    pub files: Option<Vec<String>>,
 }
 
 /// Steps that can run at the same time. Stages run in file order: one is locked until every stage before it is done.
@@ -76,17 +82,64 @@ impl Board {
     pub fn stage_locked(&self, i: usize) -> bool { (0..i.min(self.stages.len())).any(|j| !self.stage_done(j)) }
     /// How many not-started stages hold a single step, when there are 3 or more: that part of the board runs one chat at a time.
     pub fn serial_open(&self) -> Option<usize> {
-        let n = self.stages.iter().filter(|s| s.steps.len() == 1 && self.step(s.steps[0]).is_some_and(|x| x.status == Status::Todo)).count();
+        // A step with a usable `Files:` list doesn't wait on its stage, so it doesn't count.
+        let n = self.stages.iter().filter(|s| s.steps.len() == 1 && self.step(s.steps[0]).is_some_and(|x| x.status == Status::Todo && x.files.is_none())).count();
         (n >= 3).then_some(n)
     }
+    /// The steps step `id` waits for: its `Needs:` line; else none if it has a usable `Files:` list (it waits only on steps holding its
+    /// files, see `holders`); else every step of the stages before its own. Unknown id = none.
+    pub fn needs(&self, id: u32) -> Vec<u32> {
+        let Some(s) = self.step(id) else { return vec![] };
+        match &s.needs {
+            Some(n) => n.clone(),
+            None if s.files.is_some() => vec![],
+            None => self.stage_of(id).map(|i| self.stages[..i].iter().flat_map(|st| st.steps.iter().copied()).collect()).unwrap_or_default(),
+        }
+    }
+    /// The steps of `needs(id)` that aren't done (a step that isn't on the board counts as not done).
+    fn open_deps(&self, id: u32) -> Vec<u32> { self.needs(id).into_iter().filter(|n| !self.step(*n).is_some_and(|x| x.status == Status::Done)).collect() }
+    /// The to-do step `id` and step Y share files (at least one of them has a usable list; an unknown list overlaps everything; two steps without
+    /// lists keep the stage rule), Y isn't done, and Y holds them: it is `active` (started: [~], or its chat runs / needs you), or it comes earlier
+    /// on the board and is `free` (everything it needs is done: of two ready steps that overlap the earlier goes first; a step that can't start
+    /// yet holds nothing, so holds never deadlock). -> (Y, the shared file).
+    pub fn holders_with(&self, id: u32, active: &dyn Fn(u32) -> bool, free: &dyn Fn(u32) -> bool) -> Vec<(u32, String)> {
+        let Some(pos) = self.steps.iter().position(|s| s.id == id) else { return vec![] };
+        let x = &self.steps[pos];
+        if x.status != Status::Todo { return vec![]; }
+        self.steps.iter().enumerate().filter(|(_, y)| y.id != id && y.status != Status::Done && (x.files.is_some() || y.files.is_some()))
+            .filter_map(|(i, y)| overlap(x.files.as_deref(), y.files.as_deref()).map(|f| (i, y.id, f)))
+            .filter(|(i, y, _)| active(*y) || (*i < pos && free(*y))).map(|(_, y, f)| (y, f)).collect()
+    }
+    /// `holders_with`, with "free" worked out from the board.
+    pub fn holders(&self, id: u32, active: impl Fn(u32) -> bool) -> Vec<(u32, String)> { self.holders_with(id, &active, &|y| self.open_deps(y).is_empty()) }
+    /// What step `id` waits on: its open needs, then the steps holding its files ([~] counts as started; `tasks` also counts a running chat).
+    pub fn open_needs(&self, id: u32) -> Vec<u32> {
+        let mut out = self.open_deps(id);
+        for (y, _) in self.holders(id, |y| self.step(y).is_some_and(|s| s.status == Status::Working)) { if !out.contains(&y) { out.push(y); } }
+        out
+    }
+    /// `open_needs` as text, with the file each holder shares: "3, 4: src/ui.rs". Empty = nothing.
+    pub fn waits_on(&self, id: u32, active: impl Fn(u32) -> bool) -> String {
+        let deps = self.open_deps(id);
+        let mut out: Vec<String> = deps.iter().map(|n| n.to_string()).collect();
+        for (y, f) in self.holders(id, active) { if !deps.contains(&y) { out.push(format!("{y}: {f}")); } }
+        out.join(", ")
+    }
+    /// Something step `id` needs is still open, or a step holds its files, so it may not start yet.
+    #[cfg(test)]
+    pub fn locked(&self, id: u32) -> bool { !self.open_needs(id).is_empty() }
     /// The first stage with work left. None when everything is done (or the board is empty).
     pub fn current_stage(&self) -> Option<usize> { (0..self.stages.len()).find(|&i| !self.stage_done(i)) }
     /// Every step's state. `chat(id)` = the latest chat started for that step: its session id and how it's doing.
     pub fn tasks(&self, chat: impl Fn(u32) -> Option<(String, ChatState)>) -> std::collections::HashMap<u32, Task> {
+        let chats: std::collections::HashMap<u32, (String, ChatState)> = self.steps.iter().filter_map(|s| chat(s.id).map(|c| (s.id, c))).collect();
+        // A step holds its files while it is [~] or its chat runs / needs you (also in the moment before the heading turns [~]).
+        let active = |id: u32| self.step(id).is_some_and(|s| s.status == Status::Working) || chats.get(&id).is_some_and(|c| matches!(c.1, ChatState::Busy | ChatState::NeedsYou));
+        let free: std::collections::HashSet<u32> = self.steps.iter().map(|s| s.id).filter(|id| self.open_deps(*id).is_empty()).collect();
         self.steps.iter().map(|s| {
-            let c = chat(s.id);
-            let locked = self.stage_of(s.id).is_some_and(|i| self.stage_locked(i));
-            (s.id, Task { state: task_state(s.status, locked, c.as_ref().map(|x| x.1)), session: c.map(|x| x.0) })
+            let c = chats.get(&s.id);
+            let locked = !self.open_deps(s.id).is_empty() || !self.holders_with(s.id, &active, &|y| free.contains(&y)).is_empty();
+            (s.id, Task { state: task_state(s.status, locked, c.map(|x| x.1)), session: c.map(|x| x.0.clone()) })
         }).collect()
     }
 }
@@ -180,13 +233,14 @@ struct Resume { session: String, seen: f64, at: Option<f64>, sent: bool }
 /// What the automation remembers about one board while the dashboard runs. Never saved: after a restart nothing starts unasked.
 #[derive(Clone, Debug, Default)]
 pub struct AutoMem {
-    /// `current` holds a reading from this run.
+    /// `prev` holds a reading from this run.
     baseline: bool,
-    current: Option<usize>,
+    /// Every step's state at the last settled look.
+    prev: std::collections::HashMap<u32, TaskState>,
     pub held: Vec<Held>,
     /// Limit-stopped steps, by step id.
     resume: std::collections::HashMap<u32, Resume>,
-    /// A forward move not acted on yet: the new current stage's step ids, and when they were first seen.
+    /// Steps that just became startable and weren't acted on yet: their ids, and when they were first seen.
     advance: Option<(Vec<u32>, f64)>,
 }
 
@@ -207,23 +261,32 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     use TaskState as T;
     if !b.errors.is_empty() { return vec![]; }
     let state = |id: u32| tasks.get(&id).map(|t| t.state);
-    let cur = b.current_stage();
+    let now_state: std::collections::HashMap<u32, TaskState> = b.steps.iter().filter_map(|x| state(x.id).map(|t| (x.id, t))).collect();
     let mut settled = true;
-    if let (true, true, Some(c), Some(p)) = (mem.baseline, auto, cur, mem.current) {
-        if c > p {
-            // Same stage (by its steps) as last look? Else the settle time starts over.
-            let since = match &mem.advance { Some((ids, t)) if *ids == b.stages[c].steps => *t, _ => { mem.advance = Some((b.stages[c].steps.clone(), now)); now } };
+    if mem.baseline && auto {
+        // Just startable: to do with every need done now, and waiting at the last look (or new on the board, in a stage that is new as a whole:
+        // a step added to a stage that already began is never started by itself).
+        let cand: Vec<u32> = b.steps.iter().map(|x| x.id).filter(|id| now_state.get(id) == Some(&T::Ready) && match mem.prev.get(id) {
+            Some(p) => *p == T::Waiting,
+            None => b.stage_of(*id).is_some_and(|i| b.stages[i].steps.iter().all(|o| o == id || !mem.prev.contains_key(o))),
+        }).collect();
+        if !cand.is_empty() {
+            // Same set as last look? Else the settle time starts over.
+            let since = match &mem.advance { Some((ids, t)) if *ids == cand => *t, _ => { mem.advance = Some((cand.clone(), now)); now } };
             if now - since < ADVANCE_SETTLE_MS { settled = false; }
-            // A stage with a failed or to-check task is the user's to sort out first.
-            else if !b.stages[c].steps.iter().any(|id| matches!(state(*id), Some(T::Failed | T::Check))) {
-                for id in b.stages[c].steps.iter().filter(|id| state(**id) == Some(T::Ready)) { mem.hold(Held { id: *id, auto: true, mode: None, model: None }); }
+            else {
+                for id in cand {
+                    // A stage with a failed or to-check task is the user's to sort out first.
+                    let sorted_out = b.stage_of(id).is_some_and(|i| !b.stages[i].steps.iter().any(|o| matches!(state(*o), Some(T::Failed | T::Check))));
+                    if sorted_out { mem.hold(Held { id, auto: true, mode: None, model: None }); }
+                }
             }
         }
     }
-    if settled { mem.current = cur; mem.advance = None; }
+    if settled { mem.prev = now_state; mem.advance = None; }
     mem.baseline = true;
-    // An auto-held step whose stage got locked again meanwhile (an earlier step reopened, a stage inserted before it) waits its turn.
-    mem.held.retain(|h| matches!(state(h.id), Some(T::Ready | T::Waiting)) && (auto || !h.auto) && (!h.auto || b.stage_of(h.id).is_some_and(|i| !b.stage_locked(i))));
+    // An auto-held step that got locked again meanwhile (an earlier step reopened, a stage inserted before it, a step took its files) waits its turn.
+    mem.held.retain(|h| matches!(state(h.id), Some(T::Ready | T::Waiting)) && (auto || !h.auto) && (!h.auto || state(h.id) != Some(T::Waiting)));
     let mut acts = vec![];
     // Taken out before they are started: the board file lags a moment behind the chats.
     if (pause.is_none() || overridden) && !mem.held.is_empty() { acts.push(AutoAct::Start(std::mem::take(&mut mem.held))); }
@@ -318,6 +381,72 @@ Done: x. Left: y.
     auto_step(&mut m, &open, &open_t, true, None, false, now);
     m.hold(Held { id: 2, auto: false, mode: None, model: None });
     check("a board file with errors starts nothing", !bad.errors.is_empty() && auto_step(&mut m, &bad, &bad.tasks(|_| None), true, None, false, now).is_empty());
+
+    // Needs: a step starts when what it needs is done, not when its whole stage before is.
+    let nb = |marks: [char; 3]| parse(&format!("# Stage 1: A
+## [{}] 1. a
+## [{}] 2. b
+# Stage 2: B
+## [ ] 3. c
+Needs: 1
+## [ ] 4. d
+## [{}] 5. e
+Needs: none
+", marks[0], marks[1], marks[2]));
+    let (n0, n1) = (nb([' ', '~', ' ']), nb(['x', '~', ' ']));
+    let (n0_t, n1_t) = (n0.tasks(chats(&[(2, C::Busy)])), n1.tasks(chats(&[(2, C::Busy)])));
+    check("needs: only what has its needs done is ready", [1, 3, 4, 5].map(|i| n0_t[&i].state) == [T::Ready, T::Waiting, T::Waiting, T::Ready]);
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &n0, &n0_t, true, None, false, now);
+    check("needs: nothing moves while nothing finished", auto_step(&mut m, &n0, &n0_t, true, None, false, now + s).is_empty());
+    check("needs: step 1 done -> its dependant waits for the board to settle", auto_step(&mut m, &n1, &n1_t, true, None, false, now + s).is_empty());
+    let a = auto_step(&mut m, &n1, &n1_t, true, None, false, now + 2.0 * s);
+    check("...then starts alone while step 2 still runs, and not the step needing the whole stage", n1_t[&4].state == T::Waiting && ids(&a) == [3] && matches!(&a[0], A::Start(h) if h.iter().all(|h| h.auto)));
+    check("...once", auto_step(&mut m, &n1, &n1_t, true, None, false, now + 3.0 * s).is_empty());
+    let cyc = parse("# Stage 1: A
+## [x] 1. a
+## [ ] 2. b
+Needs: 3
+## [ ] 3. c
+Needs: 2
+");
+    let mut m = AutoMem::default();
+    m.hold(Held { id: 2, auto: false, mode: None, model: None });
+    check("needs: a cycle starts nothing and is an error", !cyc.errors.is_empty() && auto_step(&mut m, &cyc, &cyc.tasks(|_| None), true, None, false, now).is_empty());
+
+    // Files: a step with a list waits only on its Needs and on unfinished steps that share its files, not on the stages before it.
+    let fb = |marks: [char; 3]| parse(&format!("# Stage 1: A
+## [{}] 1. a
+Files: src/ui.rs
+## [ ] 2. b
+Files: src/UI.rs, src/look.rs
+## [{}] 3. c
+Files: src/phone.rs
+# Stage 2: B
+## [{}] 4. d
+Files: src/phone.*
+## [ ] 5. e
+Files: assets/
+## [ ] 6. f
+Files: `ui.rs` if needed
+", marks[0], marks[1], marks[2]));
+    let f0 = fb(['~', ' ', ' ']);
+    let f0_t = f0.tasks(chats(&[(1, C::Busy)]));
+    check("files: a started step holds its files, the earlier of two ready ones goes first, others start at once",
+        f0.errors.is_empty() && [1, 2, 3, 4, 5, 6].map(|i| f0_t[&i].state) == [T::Running, T::Waiting, T::Ready, T::Waiting, T::Ready, T::Waiting]);
+    check("files: a held step says what holds it", f0.waits_on(2, |y| y == 1) == "1: src/ui.rs" && f0.waits_on(4, |_| false) == "3: src/phone.rs" && f0.waits_on(6, |_| false) == "1, 2, 3, 4: src/phone.*, 5: assets");
+    let f1 = fb(['x', ' ', ' ']);
+    let f1_t = f1.tasks(|_| None);
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &f0, &f0_t, true, None, false, now);
+    auto_step(&mut m, &f1, &f1_t, true, None, false, now);
+    let a = auto_step(&mut m, &f1, &f1_t, true, None, false, now + s);
+    check("files: the holder done -> the held step starts by itself, alone", ids(&a) == [2]);
+    let f2 = fb(['x', '~', ' ']);
+    let f2_t = f2.tasks(chats(&[(3, C::Failed)]));
+    check("files: a failed step still holds its files", f2_t[&3].state == T::Failed && f2_t[&4].state == T::Waiting);
+    let f3 = fb(['x', 'x', ' ']);
+    check("files: ...until it is done", f3.tasks(|_| None)[&4].state == T::Ready);
 
     // Auto-pause.
     let mut m = AutoMem::default();
@@ -437,6 +566,86 @@ fn agent_line(line: &str) -> Option<String> {
     (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))).then(|| name.to_string())
 }
 
+/// `Needs: 3, 5` (also `**Needs:** #3 and #5`, `Needs: none`) -> the ids. A line that has anything else after `Needs:` isn't a Needs line.
+fn needs_line(line: &str) -> Option<Vec<u32>> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    let head = l.get(..6)?;
+    if !head.eq_ignore_ascii_case("needs:") { return None; }
+    let rest = l[6..].trim().trim_start_matches(['*', '_']).trim().trim_end_matches(['.', '*', '_']);
+    if rest.eq_ignore_ascii_case("none") || rest == "-" { return Some(vec![]); }
+    let toks: Vec<&str> = rest.split(|c: char| c == ',' || c == '&' || c.is_whitespace()).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("and")).collect();
+    if toks.is_empty() { return None; }
+    let mut out = vec![];
+    for t in toks { let id = t.trim_start_matches('#').parse::<u32>().ok()?; if !out.contains(&id) { out.push(id); } }
+    Some(out)
+}
+
+/// `Files: src/board.rs, assets/, src/phone.*` (also `**Files:**`, items in backticks, a `.` at the end, `Files: none`). None = not a Files line;
+/// Some(None) = a Files line that isn't only paths separated by commas (words, brackets, spaces inside an item: "`ui.rs` if needed",
+/// "Not `look.rs`"), so nothing on it can be trusted. Paths come out lower case with `/`, without `./` in front or `/` at the end.
+fn files_line(line: &str) -> Option<Option<Vec<String>>> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    let head = l.get(..6)?;
+    if !head.eq_ignore_ascii_case("files:") { return None; }
+    let rest = l[6..].trim_start_matches(['*', '_']).trim();
+    let rest = rest.strip_suffix('.').unwrap_or(rest).trim();
+    if rest.eq_ignore_ascii_case("none") || rest == "-" { return Some(Some(vec![])); }
+    let mut out = vec![];
+    for item in rest.split(',') {
+        let t = item.trim();
+        let t = t.strip_prefix('`').and_then(|x| x.strip_suffix('`')).unwrap_or(t);
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '\\' | '*' | '+')) { return Some(None); }
+        let mut p = t.replace('\\', "/").to_ascii_lowercase();
+        while let Some(x) = p.strip_prefix("./") { p = x.to_string(); }
+        let p = p.trim_end_matches('/').to_string();
+        if p.is_empty() || p == "." { return Some(None); }
+        if !out.contains(&p) { out.push(p); }
+    }
+    Some(Some(out))
+}
+
+/// `*` in a `Files:` path matches any run of characters, `/` included.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
+    while si < s.len() {
+        if pi < p.len() && p[pi] != b'*' && p[pi] == s[si] { pi += 1; si += 1; }
+        else if pi < p.len() && p[pi] == b'*' { star = Some(pi); mark = si; pi += 1; }
+        else if let Some(st) = star { pi = st + 1; mark += 1; si = mark; }
+        else { return false; }
+    }
+    while pi < p.len() && p[pi] == b'*' { pi += 1; }
+    pi == p.len()
+}
+
+/// Two `Files:` paths can name the same file: equal, one is a folder holding the other, or a pattern reaches it.
+/// Two patterns are compared by the text before their first `*` (may say yes when they don't really meet: safe side).
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let under = |x: &str, dir: &str| x == dir || x.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+    let lit = |p: &str| p[..p.find('*').unwrap_or(p.len())].to_string();
+    match (a.contains('*'), b.contains('*')) {
+        (false, false) => under(a, b) || under(b, a),
+        (true, true) => { let (x, y) = (lit(a), lit(b)); x.starts_with(&y) || y.starts_with(&x) }
+        (pa, _) => {
+            let (p, l) = if pa { (a, b) } else { (b, a) };
+            // The pattern names the file, or a folder it is in, or reaches into the folder `l` names.
+            let (pre, dir) = (lit(p), format!("{l}/"));
+            glob(p.as_bytes(), l.as_bytes()) || l.match_indices('/').any(|(i, _)| glob(p.as_bytes(), &l.as_bytes()[..i])) || pre.starts_with(&dir) || dir.starts_with(&pre)
+        }
+    }
+}
+
+/// The first file two steps' lists share (None = they don't). An unknown list (None) shares every file, except with a step that edits none.
+fn overlap(x: Option<&[String]>, y: Option<&[String]>) -> Option<String> {
+    match (x, y) {
+        (None, None) => Some("any file".into()),
+        (Some(xs), None) => xs.first().map(|_| "files not listed".into()),
+        (None, Some(ys)) => ys.first().cloned(),
+        (Some(xs), Some(ys)) => xs.iter().flat_map(|a| ys.iter().map(move |b| (a, b))).find(|(a, b)| paths_overlap(a, b))
+            // Name the more exact of the two: a file over its folder, a plain path over a pattern.
+            .map(|(a, b)| if (a.contains('*'), std::cmp::Reverse(a.len())) <= (b.contains('*'), std::cmp::Reverse(b.len())) { a.clone() } else { b.clone() }),
+    }
+}
+
 /// `Area: name` (also `**Area:** name`) -> the area name.
 fn area_line(line: &str) -> Option<String> {
     let l = line.trim().trim_start_matches(['*', '_']);
@@ -481,11 +690,15 @@ pub fn parse(raw: &str) -> Board {
     let mut stages: Vec<(Stage, Vec<&str>)> = vec![];
     let mut fenced = false;
     let flush = |cur: &mut Option<(Step, Vec<&str>)>, b: &mut Board| if let Some((mut s, mut body)) = cur.take() {
+        // `Needs: 3, 5` anywhere in the text: the steps that must be done first.
+        if let Some((i, n)) = body.iter().enumerate().find_map(|(i, l)| needs_line(l).map(|n| (i, n))) { s.needs = Some(n); body.remove(i); }
         // `Agent: <name>` as the first written line of a step suggests the agent its chat runs as.
         if let Some(i) = body.iter().position(|l| !l.trim().is_empty()) { if let Some(a) = agent_line(body[i]) { s.agent = Some(a); body.remove(i); } }
         // `Area: <name>` as the last written line files the step's chat under that area.
         if let Some(i) = body.iter().rposition(|l| !l.trim().is_empty()) { if let Some(a) = area_line(body[i]) { s.area = Some(a); body.remove(i); } }
         if s.area.is_none() && s.status != Status::Done { b.no_area.push(s.id); }
+        // The first `Files:` line decides (it stays in the prompt: the chat should see it too).
+        s.files = body.iter().find_map(|l| files_line(l)).flatten();
         s.body = body.join("\n").trim().to_string(); b.steps.push(s);
     };
     let mut hidden_stage = false; // a stage heading inside a code block: an error if that block is never closed
@@ -506,7 +719,7 @@ pub fn parse(raw: &str) -> Board {
                 flush(&mut cur, &mut b);
                 if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {id} appears twice")); }
                 match stages.last_mut() { Some((s, _)) => s.steps.push(id), None => lead.push(id) }
-                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None }, vec![]));
+                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, files: None }, vec![]));
             }
             other => {
                 if let Some(Err(e)) = other { b.errors.push(e); }
@@ -520,8 +733,37 @@ pub fn parse(raw: &str) -> Board {
     b.staged = !stages.is_empty();
     b.stages = lead.into_iter().map(|id| Stage { steps: vec![id], ..Default::default() })
         .chain(stages.into_iter().filter(|(s, _)| !s.steps.is_empty()).map(|(mut s, note)| { s.note = note.join("\n").trim().to_string(); s })).collect();
+    check_needs(&mut b);
     b.intro = intro.iter().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_string();
     b
+}
+
+/// `Needs:` errors: a step that isn't on the board, a step that needs itself, steps that wait on each other (counting the default
+/// stage rule, so a step can't need one of a later stage that in turn waits on every earlier stage).
+fn check_needs(b: &mut Board) {
+    let mut errs = vec![];
+    for s in &b.steps {
+        let Some(n) = &s.needs else { continue };
+        if n.contains(&s.id) { errs.push(format!("Step {} needs itself", s.id)); }
+        for id in n.iter().filter(|id| **id != s.id && b.step(**id).is_none()) { errs.push(format!("Step {} needs step {id}, which isn't on the board", s.id)); }
+    }
+    // Depth-first walk: 1 = on the current path, 2 = finished.
+    let mut mark: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    let mut cyc: Vec<u32> = vec![];
+    fn walk(b: &Board, id: u32, mark: &mut std::collections::HashMap<u32, u8>, path: &mut Vec<u32>, cyc: &mut Vec<u32>) {
+        mark.insert(id, 1); path.push(id);
+        for n in b.needs(id).into_iter().filter(|n| *n != id && b.step(*n).is_some()) {
+            match mark.get(&n) {
+                Some(1) => { for x in &path[path.iter().position(|p| *p == n).unwrap_or(0)..] { if !cyc.contains(x) { cyc.push(*x); } } }
+                Some(_) => {}
+                None => walk(b, n, mark, path, cyc),
+            }
+        }
+        path.pop(); mark.insert(id, 2);
+    }
+    for s in &b.steps { if !mark.contains_key(&s.id) { walk(b, s.id, &mut mark, &mut vec![], &mut cyc); } }
+    if !cyc.is_empty() { cyc.sort(); errs.push(format!("Steps {} wait on each other (check their Needs: lines)", cyc.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))); }
+    b.errors.extend(errs);
 }
 
 /// Whether a ``` code block is open after `line`. Like CommonMark: an opener is ``` (up to 3 spaces in) whose info text has no
@@ -605,11 +847,13 @@ pub fn delete_step(project: &str, id: u32) -> Result<(), String> {
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\
 # Board: <plan name>\n<short notes about the overall goal>\n\n\
 # Stage 1: <stage title>\n\
-## [ ] 1. <step title>\n<a few lines a fresh session with no memory of this chat can start from: the goal, the main files, decisions it couldn't work out from the code, how to check it's done.>\n\n\
+## [ ] 1. <step title>\n<a few lines a fresh session with no memory of this chat can start from: the goal, the main files, decisions it couldn't work out from the code, how to check it's done.>\nFiles: <the files and folders it edits, comma-separated>\n\n\
 ## [ ] 2. <another step of this stage>\n...\n\n\
 # Stage 2: <next stage title>\n\
 ## [ ] 3. <step>\n...\n\n\
 Optional: when one of the project's Claude Code agents (`.claude/agents/*.md` or `~/.claude/agents/*.md`) fits a step, put `Agent: <its name>` as the first line under that step's heading; the dashboard starts the step's chat as that agent. Use only agents that exist; leave the line out otherwise.\n\n\
+Every step has a `Files:` line (any line of its text, not the last): the files and folders it will edit, separated by commas, and nothing else on that line, e.g. `Files: src/board.rs, src/backend.rs, assets/icons/, src/phone.*` (a folder covers everything in it, `*` matches any characters, case doesn't matter; `Files: none` = it edits no files). The dashboard reads it to decide what may run together: a step with this line waits only for its `Needs:` steps and for unfinished steps whose files overlap its own (a started step holds its files until it is [x]; of two that overlap, the one earlier on the board goes first). Only paths go on that line: a line with words, brackets or notes in it (`ui.rs` if needed, not `look.rs`) can't be read and counts as touching every file, and a step without a readable line waits for every step of the stages before its own. Put notes about files on another line.\n\n\
+Optional: `Needs: 3, 5` (any line of the step's text, not the last) lists the steps whose finished result this one uses: they must be done before it starts. It is the only way to say that: sharing files is not a need (the `Files:` lines handle that), so a step with a readable `Files:` line and no `Needs:` line can start at once. Without it, a step with no readable `Files:` line waits for every step of the stages before its own; when it really needs only some of them, write the line (`Needs: none` = it can start at once). Ids must exist and not wait on each other.\n\n\
 Every step ends with `Area: <name>` as its last line (after any `Model:` line): the area of the project its chat is filed under. Use one of the project's existing areas; a new name creates one.\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
 Status goes in the brackets: [ ] to do, [~] in progress, [x] done. Step numbers are fixed ids, unique in the whole file and counting on across stages: never renumber; a new step gets the next unused number. \
@@ -618,7 +862,7 @@ Each step must fit in one session.
 Stages are how the board saves time: every step of a stage starts at the same moment, each in its own chat, and the next stage starts by itself when all of them are done. A board of one-step stages runs one chat at a time and wastes that. So plan for width, not a list in order:
 1. Cut the work into steps that each own their files (by module, screen, system or asset). If two steps would edit the same file, merge them or move the shared part into its own earlier step.
 2. Put every step in the EARLIEST stage it can run in. It goes in a later stage only when it needs the finished result of an earlier step, or edits a file a step of that stage also edits. Being later in the plan, or a different topic, is not a reason.
-3. Use as few stages as you can. A stage with one step is right only when that step really waits on the stage before it or the rest waits on it; say in its text what it waits on.
+3. Give each step its exact `Files:` line, and `Needs:` only for the steps whose result it really uses, not the whole stage before it. Use as few stages as you can. A stage with one step is right only when that step really waits on the stage before it or the rest waits on it; say in its text what it waits on.
 On a board where work has started, a new step may join only a stage whose steps are all still [ ]; otherwise it goes in a new stage after it (the board never starts a step added to a stage that already began). A stage heading is a line starting `# Stage` (one #, never `## [`). A board without stage headings runs its steps strictly in order, one at a time.";
 
 /// Appended to every dashboard chat's system prompt (`--append-system-prompt`), so "do step 3" works in any chat.
@@ -631,7 +875,7 @@ When asked to plan work that will take several sessions, write the steps to the 
 
 /// What a chat does with a step it can't finish (step prompts and `system_note`). A step left [~] reads as "to check" and stalls auto-advance;
 /// [x] written together with the new stage is what starts the next stage early. Keep the wording in line with the Manager's hooks/board-guard.js.
-pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage, written so a fresh chat can start from it, AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage is in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
+pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage, written so a fresh chat can start from it, with a `Files:` line listing the files it will still edit and a `Needs: <this step's number>` line (so it doesn't hold up the steps after it), AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage is in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
 
 /// `system_note()` saved under the app's data folder, for `--append-system-prompt-file`. None if it can't be written.
 pub fn note_file() -> Option<PathBuf> {
@@ -779,6 +1023,46 @@ mod tests {
     }
 
     #[test]
+    fn needs_line_parses_and_leaves_the_prompt() {
+        let b = parse("## [ ] 1. A\nDo it.\nNeeds: 3, #5 and 7\nArea: X\n## [ ] 2. B\n**Needs:** none\n## [ ] 3. C\nNeeds: the parser\n## [ ] 4. D\nNeeds: 2\nmore\n");
+        assert_eq!(b.steps[0].needs, Some(vec![3, 5, 7]));
+        assert_eq!((b.steps[0].body.as_str(), b.steps[0].area.as_deref()), ("Do it.", Some("X")));
+        assert_eq!(b.steps[1].needs, Some(vec![]));
+        assert_eq!((b.steps[2].needs.clone(), b.steps[2].body.as_str()), (None, "Needs: the parser"));
+        assert_eq!((b.steps[3].needs.clone(), b.steps[3].body.as_str()), (Some(vec![2]), "more"));
+    }
+
+    const NEEDY: &str = "# Stage 1: A\n## [ ] 1. a\n## [ ] 2. b\n# Stage 2: B\n## [ ] 3. c\nNeeds: 1\n## [ ] 4. d\n# Stage 3: C\n## [ ] 5. e\nNeeds: none\n";
+
+    #[test]
+    fn needs_default_rule_and_explicit_needs() {
+        let b = parse(NEEDY);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        // No line = every step of the stages before; the old stage rule.
+        assert_eq!((b.needs(1), b.needs(4), b.needs(3), b.needs(5)), (vec![], vec![1, 2], vec![1], vec![]));
+        assert_eq!([1, 2, 3, 4, 5].map(|i| b.locked(i)), [false, false, true, true, false]);
+        let b = parse(&with_status(NEEDY, 1, Status::Done).unwrap());
+        assert_eq!((b.open_needs(3), b.open_needs(4), b.locked(3), b.locked(4)), (vec![], vec![2], false, true));
+        let t = b.tasks(|_| None);
+        assert_eq!([3, 4, 5].map(|i| t[&i].state), [TaskState::Ready, TaskState::Waiting, TaskState::Ready]);
+        // A board without any Needs line behaves as the stage rule did.
+        let b = parse(STAGED);
+        for i in 0..b.stages.len() { for id in &b.stages[i].steps { assert_eq!(b.locked(*id), b.stage_locked(i), "step {id}"); } }
+    }
+
+    #[test]
+    fn needs_errors_are_reported() {
+        for (bad, what) in [("## [ ] 1. a\nNeeds: 9\n", "isn't on the board"), ("## [ ] 1. a\nNeeds: 1\n", "itself"),
+            ("## [ ] 1. a\nNeeds: 2\n## [ ] 2. b\nNeeds: 1\n", "wait on each other"),
+            ("# Stage 1: A\n## [ ] 1. a\nNeeds: 2\n# Stage 2: B\n## [ ] 2. b\n", "wait on each other")] {
+            let b = parse(bad);
+            assert!(b.errors.iter().any(|e| e.contains(what)), "{bad:?} {:?}", b.errors);
+            assert!(with_status(bad, 1, Status::Working).is_err());
+            assert!(b.tasks(|_| None).values().all(|t| t.state == TaskState::Waiting), "never ready: {bad:?}");
+        }
+    }
+
+    #[test]
     fn serial_open_flags_boards_that_run_one_at_a_time() {
         assert_eq!(parse("## [x] 1. a
 ## [ ] 2. b
@@ -884,5 +1168,92 @@ mod tests {
         let b = parse("# Stage 1: A\n## [ ] 1. a\n```\nArea: X\n# Stage 2: B\n## [ ] 2. b\nArea: X\n");
         assert!(!b.errors.is_empty());
         assert!(with_status("# Stage 1: A\n## [ ] 1. a\n```\n# Stage 2: B\n## [ ] 2. b\n", 1, Status::Working).is_err());
+    }
+
+    #[test]
+    fn files_line_is_strict() {
+        let f = |l: &str| files_line(l);
+        let v = |x: &[&str]| Some(Some(x.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        assert_eq!(f("Files: src/a.rs, `src/B.rs`, assets/, ./src\\Phone.*."), v(&["src/a.rs", "src/b.rs", "assets", "src/phone.*"]));
+        assert_eq!(f("**Files:** none"), Some(Some(vec![])));
+        assert_eq!(f("Files: src/a.rs,src/a.rs"), v(&["src/a.rs"]));
+        // Prose the boards already have: unknown, never a guess at some of its words.
+        for bad in ["Files: `src/board.rs` (parse, `needs`), `src/backend.rs` (plan prompts).", "Files: Not `ui.rs`", "Files: `look.rs` if needed", "Files: a.rs and b.rs", "Files:", "Files: a.rs,, b.rs", "Files: C:/x.rs", "Files: ."] {
+            assert_eq!(f(bad), Some(None), "{bad}");
+        }
+        assert_eq!(f("The files: a.rs"), None);
+        // The line stays in the prompt; the first Files line decides.
+        let b = parse("## [ ] 1. a\nDo it.\nFiles: src/a.rs\nFiles: src/b.rs\n## [ ] 2. b\nFiles: `x.rs` if needed\n## [ ] 3. c\n");
+        assert_eq!((b.steps[0].files.clone(), b.steps[0].body.as_str()), (Some(vec!["src/a.rs".to_string()]), "Do it.\nFiles: src/a.rs\nFiles: src/b.rs"));
+        assert_eq!((b.steps[1].files.clone(), b.steps[2].files.clone()), (None, None));
+    }
+
+    #[test]
+    fn file_overlap() {
+        for (a, b, want) in [("src/ui.rs", "src/ui.rs", true), ("src", "src/ui.rs", true), ("src/ui", "src/ui.rs", false), ("src/ui.rs", "src/ui.rs.bak", false),
+            ("src/phone.*", "src/phone.rs", true), ("src/phone.*", "src/phone.html", true), ("src/phone.*", "src/home.rs", false), ("src/phone.*", "src", true),
+            ("*.rs", "src", true), ("assets/*", "src", false), ("src/*/tests", "src/a/tests/x.rs", true), ("src/*", "src/a/b.rs", true),
+            ("src/h*", "src/p*", false), ("src/*", "src/a*", true)] {
+            assert_eq!(paths_overlap(a, b), want, "{a} {b}");
+            assert_eq!(paths_overlap(b, a), want, "{b} {a}");
+        }
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(overlap(Some(&s(&["src/ui.rs", "src"])), Some(&s(&["src/look.rs"]))).as_deref(), Some("src/look.rs"), "the file, not its folder");
+        assert_eq!(overlap(Some(&s(&["a.rs"])), Some(&s(&["b.rs"]))), None);
+        // Unknown overlaps everything, except a step that edits nothing.
+        assert!(overlap(Some(&s(&["a.rs"])), None).is_some() && overlap(None, Some(&s(&["a.rs"]))).is_some());
+        assert!(overlap(Some(&[]), None).is_none() && overlap(None, Some(&[])).is_none());
+        // Case and folders through the parser.
+        let b = parse("## [~] 1. a\nFiles: SRC/UI.rs\n## [ ] 2. b\nFiles: src/\n## [ ] 3. c\nFiles: none\n");
+        let t = b.tasks(|_| None);
+        assert_eq!([2, 3].map(|i| t[&i].state), [TaskState::Waiting, TaskState::Ready]);
+        assert_eq!(b.waits_on(2, |y| y == 1), "1: src/ui.rs");
+    }
+
+    #[test]
+    fn unknown_list_and_no_list_keep_the_stage_rule() {
+        // Prose Files lines and no line at all: exactly the stage rule, and steps of one stage still run side by side.
+        let raw = "# Stage 1: A\n## [~] 1. a\nFiles: `src/ui.rs` (the panel)\n## [ ] 2. b\nFiles: Not `ui.rs`\n## [ ] 3. c\n# Stage 2: B\n## [ ] 4. d\nFiles: `look.rs` if needed\n";
+        let b = parse(raw);
+        assert!(b.steps.iter().all(|s| s.files.is_none()));
+        let t = b.tasks(|id| (id == 1).then(|| ("s1".to_string(), ChatState::Busy)));
+        assert_eq!([1, 2, 3, 4].map(|i| t[&i].state), [TaskState::Running, TaskState::Ready, TaskState::Ready, TaskState::Waiting]);
+        for i in 0..b.stages.len() { for id in &b.stages[i].steps { assert_eq!(b.locked(*id), b.stage_locked(i), "step {id}"); } }
+        assert_eq!(b.needs(4), vec![1, 2, 3]);
+        // An unknown list overlaps every file: a listed step waits for a started one, and an unknown one waits for a started listed step.
+        let b = parse("# Stage 1: A\n## [~] 1. a\nFiles: `ui.rs` if needed\n## [ ] 2. b\nFiles: assets/\n## [ ] 3. c\nFiles: none\n# Stage 2: B\n## [ ] 4. d\nFiles: src/x.rs\n");
+        let t = b.tasks(|_| None);
+        assert_eq!([2, 3, 4].map(|i| t[&i].state), [TaskState::Waiting, TaskState::Ready, TaskState::Waiting]);
+        assert_eq!(b.waits_on(2, |y| y == 1), "1: files not listed");
+        let b = parse("# Stage 1: A\n## [~] 1. a\nFiles: src/x.rs\n## [ ] 2. b\n");
+        assert_eq!(b.tasks(|_| None)[&2].state, TaskState::Waiting);
+        assert_eq!(b.waits_on(2, |y| y == 1), "1: src/x.rs");
+    }
+
+    #[test]
+    fn held_files_and_overlapping_ready_pair() {
+        use {ChatState as C, TaskState as T};
+        // 1 and 2 share a file and are both free: only the earlier is ready. 3 needs 1's result.
+        let raw = "# Stage 1: A\n## [ ] 1. a\nFiles: src/ui.rs\n## [ ] 2. b\nFiles: src/ui.rs, src/x.rs\n# Stage 2: B\n## [ ] 3. c\nNeeds: 1\nFiles: docs/\n## [ ] 4. d\nFiles: src/x.rs\n";
+        let b = parse(raw);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let t = b.tasks(|_| None);
+        assert_eq!([1, 2, 3, 4].map(|i| t[&i].state), [T::Ready, T::Waiting, T::Waiting, T::Waiting], "4 shares src/x.rs with 2, which comes first");
+        assert_eq!((b.open_needs(2), b.open_needs(3), b.open_needs(4)), (vec![1], vec![1], vec![2]));
+        // A chat on a to-do step holds its files before the heading turns [~]; so do [~] steps whatever their chat is doing.
+        let t = b.tasks(|id| (id == 2).then(|| ("s2".to_string(), C::NeedsYou)));
+        assert_eq!((t[&2].state, t[&1].state), (T::NeedsYou, T::Waiting));
+        for chat in [None, Some(C::Busy), Some(C::NeedsYou), Some(C::Failed), Some(C::LimitHit), Some(C::Finished)] {
+            let b = parse(&with_status(raw, 1, Status::Working).unwrap());
+            let t = b.tasks(|id| (id == 1).then_some(chat).flatten().map(|c| ("s1".to_string(), c)));
+            assert_eq!(t[&2].state, T::Waiting, "{chat:?}");
+        }
+        // A to-do step whose chat stopped holds nothing by being started; done holds nothing at all.
+        let b = parse(&with_status(raw, 1, Status::Done).unwrap());
+        assert_eq!(b.tasks(|_| None)[&2].state, T::Ready);
+        // The batch start check: two overlapping steps never start in one go.
+        let b = parse("## [ ] 1. a\nNeeds: none\nFiles: src/a.rs\n## [ ] 2. b\nNeeds: none\nFiles: SRC/A.RS\n");
+        assert_eq!(b.holders_with(2, &|y| y == 1, &|_| false), vec![(1, "src/a.rs".to_string())]);
+        assert!(b.holders_with(1, &|_| false, &|_| false).is_empty());
     }
 }

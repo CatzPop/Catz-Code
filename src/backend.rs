@@ -1548,9 +1548,16 @@ Title:")), 60)?;
             if let Some(e) = board.errors.first() { if loud { b.toast(format!("Board file needs fixing first: {e}"), true); } return; }
             // Not the ones a chat is already on: the heading turns [~] a moment after its chat starts.
             let busy = |id: u32| b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
+            // Two steps that share files never start in the same batch: the one earlier in the list goes, the other waits its turn on the board.
+            let mut started: Vec<u32> = vec![];
             for (id, mode, model) in list {
                 let Some(step) = board.step(id).filter(|s| s.status == crate::board::Status::Todo && !busy(s.id)) else { continue };
+                if let Some((y, f)) = board.holders_with(id, &|y| started.contains(&y), &|_| false).into_iter().next() {
+                    if loud { b.toast(format!("Step {id} waits: step {y} just started on {f}"), false); }
+                    continue;
+                }
                 b.board_start_now(&project, &board, step, mode, model, false);
+                started.push(id);
             }
             (b.repaint)();
         });
@@ -1626,7 +1633,7 @@ Title:")), 60)?;
         let exists = crate::board::path_for(project).exists();
         let text = format!("Plan this as steps on the project board, for work that will take several sessions. Don't start the work itself.\n\n{goal}\n\n---\n{}\n{}",
             crate::board::FORMAT,
-            if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, numbered on from its highest step number. A new step that can run alongside a stage in which nothing has started yet (every step [ ]) goes into that stage; the rest go in new stages, as few as possible." } else { "Create BOARD.md." });
+            if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, numbered on from its highest step number. Every new step gets its `Files:` line. A new step that can run alongside a stage in which nothing has started yet (every step [ ]) goes into that stage; the rest go in new stages, as few as possible." } else { "Create BOARD.md." });
         let project = project.to_string();
         self.job(move |b| {
             let agents = crate::board::agents(&project);
@@ -1643,7 +1650,7 @@ Title:")), 60)?;
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let text = format!("Regroup the open steps of this project's BOARD.md so that steps which can run at the same time share a stage. Don't start the work itself.
 
-Rules: only steps marked [ ] move. An open step never moves into a stage that holds a [x] or [~] step (the board would never start it there): it goes into the stages after the last started one. Steps marked [x] or [~], their stages and their order stay exactly as they are, and so do every step's number, title, text and status. Read each open step (and enough of the code it points at) to know which files it will edit and which earlier step's result it needs. Then put every open step in the earliest stage it can run in: later only when it needs the finished result of another open step, or edits a file a step of that stage also edits. Rewrite the `# Stage <n>: <title>` headings of the open part to match (as few stages as possible, numbered on from the last started stage; a board without stage headings gets them for the open part only). Write BOARD.md in one edit after re-reading it. When two steps only collide on one shared file and are otherwise independent, say so in your report instead of splitting them. End with the new stages, and for each one-step stage what it waits on.
+Rules: only steps marked [ ] move. An open step never moves into a stage that holds a [x] or [~] step (the board would never start it there): it goes into the stages after the last started one. Steps marked [x] or [~], their stages and their order stay exactly as they are, and so do every step's number, title, text and status, except that each open step gets a correct `Files:` line and `Needs:` line. Read each open step (and enough of the code it points at) to know which files it will edit and which earlier step's result it needs. Write the files as its `Files:` line (only comma-separated paths; replace a `Files:` line that has words or notes in it, and keep those notes on another line) and the steps whose result it uses as its `Needs:` line (only those: sharing files is not a need). Then put every open step in the earliest stage it can run in: later only when it needs the finished result of another open step, or edits a file a step of that stage also edits. Rewrite the `# Stage <n>: <title>` headings of the open part to match (as few stages as possible, numbered on from the last started stage; a board without stage headings gets them for the open part only). Write BOARD.md in one edit after re-reading it. When two steps only collide on one shared file and are otherwise independent, say so in your report instead of splitting them. End with the new stages, and for each one-step stage what it waits on.
 
 ---
 {}", crate::board::FORMAT);
