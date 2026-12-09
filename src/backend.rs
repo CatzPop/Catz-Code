@@ -136,6 +136,15 @@ pub fn chat_worktree(project: &str, cwd: &str, board_step: Option<u32>) -> Optio
     board_step.filter(|id| same_path(cwd, &crate::worktree::dir(std::path::Path::new(project), *id).to_string_lossy()))
 }
 
+/// Whether a board step's git worktree `dir` may go now that a chat of the step was deleted from the dashboard: the board is done with
+/// the step (ticked off and its check passed, so its branch is merged) and no chat that is still listed lives in that folder
+/// (a retry or a fix shares it, and a closed chat can be picked back up there).
+pub fn worktree_done_with(step: Option<&crate::board::Step>, check: Option<&crate::board::StepCheck>, dir: &str, listed_cwds: &[&str]) -> bool {
+    let d = norm_path(dir);
+    step.is_some_and(|s| s.worktree && s.status == crate::board::Status::Done) && check.is_some_and(|c| c.phase == crate::board::CheckPhase::Passed)
+        && !listed_cwds.iter().any(|c| { let c = norm_path(c); c == d || c.starts_with(&format!("{d}\\")) })
+}
+
 /// A chat's touched paths with the ones outside its step's `Files:` (`files`: None = no step or an unreadable line: nothing is out of scope).
 pub fn chat_changes(touched: Vec<String>, files: Option<&[String]>) -> ChatChanges {
     let out_of_scope = match files {
@@ -1611,7 +1620,8 @@ impl Backend {
                 // A worktree step is done once its branch is in the main tree. A conflict (or a tree that can't take the merge) stops here:
                 // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
                 let blocked = if step.worktree {
-                    match crate::worktree::merge(std::path::Path::new(project), id) {
+                    // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
+                    match crate::worktree::merge_finished(std::path::Path::new(project), id, step.status == Status::Done) {
                         Ok(crate::worktree::Merged::Conflict(files)) => Some(format!("merging {} into the main tree conflicts in {}; resolve it (in {} or in the main tree), then use \"Re-run check\"",
                             crate::worktree::branch_name(id), files.join(", "), crate::worktree::dir(std::path::Path::new(project), id).display())),
                         Err(e) => Some(format!("merging {} failed: {e}; fix that, then use \"Re-run check\"", crate::worktree::branch_name(id))),
@@ -2251,6 +2261,8 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
     /// The transcript stays on disk.
     pub fn chat_delete(&self, id: &str) {
         let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).unwrap_or_default();
+        // The board step's git worktree this chat ran in, if it did: read before the chat is dropped from the list.
+        let worktree = { let snap = self.snapshot.read().unwrap().clone(); snap.sessions.iter().find(|s| s.session_id == id).and_then(|s| { let p = project_key(&snap.projects, &s.cwd)?; chat_worktree(&p, &s.cwd, s.board_step).map(|n| (p, n)) }) };
         if self.chats.get(id).is_some() { self.chat_close_quiet(id); }
         { let mut k = self.kept.lock().unwrap(); k.kept.remove(id); k.deleted.insert(id.to_string(), now_ms()); }
         let peers: Vec<(String, String)> = self.links.lock().unwrap().links.iter().filter(|l| l.a == id || l.b == id).map(|l| (l.a.clone(), l.b.clone())).collect();
@@ -2260,6 +2272,35 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
         (self.repaint)();
         self.toast(format!("Deleted \"{}\" from the dashboard (its transcript stays on disk)", clip(&name, 40)), false);
         self.poke();
+        if let Some((project, step)) = worktree { self.worktree_cleanup(project, step); }
+    }
+
+    /// A chat of board step `step` was deleted from the dashboard: remove the step's git worktree and its merged branch when the board is
+    /// done with them (`worktree_done_with`, then `worktree::remove_merged`: never forced, all or nothing, only a branch that is merged).
+    /// A closed chat keeps its worktree: it can still be picked back up there.
+    /// Own thread: git runs, and the deleted chat's process needs a moment to leave the folder, so it tries a few times.
+    fn worktree_cleanup(&self, project: String, step: u32) {
+        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) { return; }
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            for attempt in 0..6 {
+                std::thread::sleep(Duration::from_secs(if attempt == 0 { 1 } else { 3 }));
+                let Some(b) = me.upgrade() else { return };
+                if PASSIVE.load(Ordering::Relaxed) || b.quitting.load(Ordering::Relaxed) { return; }
+                let snap = b.snapshot.read().unwrap().clone();
+                let Some(key) = snap.boards.keys().find(|k| same_path(k, &project)).cloned() else { return };
+                let dir = crate::worktree::dir(std::path::Path::new(&key), step).to_string_lossy().into_owned();
+                let cwds: Vec<&str> = snap.sessions.iter().map(|s| s.cwd.as_str()).collect();
+                if !worktree_done_with(snap.boards.get(&key).and_then(|bd| bd.step(step)), snap.board_auto.checks.get(&key).and_then(|c| c.get(&step)), &dir, &cwds) { return; }
+                match crate::worktree::remove_merged(std::path::Path::new(&key), step) {
+                    crate::worktree::Cleanup::Removed => { b.toast(format!("Step {step}: its worktree and branch {} were removed (the work is in the main tree)", crate::worktree::branch_name(step)), false); b.poke(); return; }
+                    crate::worktree::Cleanup::Nothing => return,
+                    crate::worktree::Cleanup::InUse if attempt < 5 => {}
+                    crate::worktree::Cleanup::InUse => { b.toast(format!("Step {step}'s worktree was kept: something is still open in {dir}"), false); return; }
+                    crate::worktree::Cleanup::Kept(why) => { b.toast(format!("Step {step}'s worktree was kept: {why}"), false); return; }
+                }
+            }
+        });
     }
 
     pub fn chat_close(&self, id: &str) {
@@ -2731,5 +2772,23 @@ mod tests {
         assert_eq!(super::chat_worktree(project, project, Some(7)), None, "a step's chat in the project folder");
         assert_eq!(super::chat_worktree(project, cwd, None), None, "not a board chat");
         assert_eq!(super::chat_worktree(project, cwd, Some(8)), None, "another step's folder");
+    }
+
+    #[test]
+    fn a_worktree_goes_only_when_the_board_is_done_with_it() {
+        use crate::board::{parse, CheckPhase as P, StepCheck};
+        let mk = |phase| StepCheck { phase, attempt: crate::gate::Attempt::new(None, None), retries: 0, command: String::new(), result: None, at: 0.0 };
+        let b = parse("# Board: t\n\n## [x] 1. a\nWorktree: yes\n\n## [~] 2. b\nWorktree: yes\n\n## [x] 3. c\n");
+        let (dir, ok) = ("D:\\Proj\\.worktrees\\board-1", super::worktree_done_with);
+        assert!(ok(b.step(1), Some(&mk(P::Passed)), dir, &[]), "done, merged, no chat left in it");
+        assert!(ok(b.step(1), Some(&mk(P::Passed)), dir, &["D:\\Proj", "D:\\Proj\\.worktrees\\board-12"]), "chats elsewhere don't hold it");
+        assert!(!ok(b.step(1), Some(&mk(P::Passed)), dir, &["d:/proj/.worktrees/board-1/"]), "another chat of the step (a retry, a fix) is still listed there");
+        assert!(!ok(b.step(1), Some(&mk(P::Passed)), dir, &["D:\\Proj\\.worktrees\\board-1\\src"]), "...or in a folder of it");
+        assert!(!ok(b.step(1), None, dir, &[]), "ticked off by hand: the board never merged it");
+        assert!(!ok(b.step(1), Some(&mk(P::Running)), dir, &[]), "its check is running again");
+        assert!(!ok(b.step(1), Some(&mk(P::Paused("merging board/1 failed".into()))), dir, &[]), "the merge didn't go through");
+        assert!(!ok(b.step(2), Some(&mk(P::Passed)), dir, &[]), "not ticked off yet");
+        assert!(!ok(b.step(3), Some(&mk(P::Passed)), dir, &[]), "not a worktree step");
+        assert!(!ok(None, Some(&mk(P::Passed)), dir, &[]), "the step is off the board");
     }
 }

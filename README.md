@@ -27,7 +27,9 @@ answer Claude from your phone.
   "Runs by itself" on, the board starts every step whose needs are done and whose files are free, each in its
   own chat, side by side, and pauses when your 5-hour limit runs low. A step can name a `Check:` command: when its
   chat finishes the board runs it, sends failures back to the same chat as a fix prompt, retries one effort level
-  up, then pauses for you. `Worktree: yes` runs a step in its own git worktree. Steps and areas show their token totals.
+  up, then pauses for you. `Worktree: yes` runs a step in its own git worktree: its branch is merged when the check
+  passes, and the worktree and branch are removed once you delete the finished step's chat. Steps and areas show
+  their token totals.
 - **Changed files:** each chat lists the files it touched (flagging those outside its step's `Files`) with a diff.
 - **Saved prompts and search:** prompt chips per project, and full-text search across every chat.
 - **Plan limits and usage:** slim 5-hour, weekly and per-model meters in the top bar (click for the full ring

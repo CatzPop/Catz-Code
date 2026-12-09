@@ -1,6 +1,7 @@
 //! Git worktrees for chats: one per board step (`<project>/.worktrees/board-<n>` on branch `board/<n>`).
 //! Never forces anything and never touches uncommitted work in the main tree: it refuses and says why.
-#![allow(dead_code)] // wired up by the board automation in a later step
+//! The board makes one when a `Worktree: yes` step starts, merges it when the step's check passes, and removes it (with the merged
+//! branch) once a chat of the finished step is deleted from the dashboard.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -79,6 +80,8 @@ pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
     is_repo(project)?;
     let branch = branch_name(step);
     let wt = dir(project, step);
+    // An empty folder that a removal couldn't delete (something was still open in it) is not in the way.
+    if wt.is_dir() && !wt.join(".git").exists() { let _ = std::fs::remove_dir(&wt); }
     if wt.exists() {
         let on = git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|r| r.0).map(|r| r.1).unwrap_or_default();
         return if on == branch { Ok(wt) } else { Err(format!("{} already exists and is not the worktree of branch {branch}", wt.display())) };
@@ -138,27 +141,120 @@ pub fn base(project: &Path, step: u32) -> Option<String> {
     log.lines().last().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
 }
 
-/// Remove the step's worktree (never forced: refuses when it has uncommitted changes) and delete its branch when it is
-/// merged into HEAD. An unmerged branch is kept so no work is lost. Returns whether the branch was deleted.
-pub fn remove(project: &Path, step: u32) -> Result<bool, String> {
-    is_repo(project)?;
-    let branch = branch_name(step);
-    let wt = dir(project, step);
-    if wt.exists() {
-        let d = dirty(&wt)?;
-        if !d.is_empty() { return Err(dirty_msg(&format!("the worktree of {branch}"), &d)); }
-        git_ok(project, &["worktree", "remove", &wt.to_string_lossy()])?;
+/// What `remove_merged` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    /// The step's worktree folder and its branch are gone.
+    Removed,
+    /// Nothing to clean up, or the branch isn't fully in the main tree's HEAD: nothing was touched.
+    Nothing,
+    /// Something still has the folder, or a file in it, open (a chat, a terminal, a build): nothing was touched. Worth another try a moment later.
+    InUse,
+    /// Left as it was, and why (files that aren't committed, locked, submodules, not this step's worktree, git failed).
+    Kept(String),
+}
+
+/// The worktrees git knows in `project`: (folder, branch or "" on a detached HEAD, locked).
+fn linked(project: &Path) -> Result<Vec<(PathBuf, String, bool)>, String> {
+    let mut all: Vec<(PathBuf, String, bool)> = vec![];
+    for l in git_ok(project, &["worktree", "list", "--porcelain"])?.lines() {
+        if let Some(p) = l.strip_prefix("worktree ") { all.push((PathBuf::from(p), String::new(), false)); }
+        else if let Some(w) = all.last_mut() {
+            if let Some(b) = l.strip_prefix("branch refs/heads/") { w.1 = b.to_string(); }
+            else if l == "locked" || l.starts_with("locked ") { w.2 = true; }
+        }
     }
+    Ok(all)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) { (Ok(x), Ok(y)) => x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy()), _ => false }
+}
+
+/// Delete what earlier removals moved aside and couldn't delete at once (`.worktrees/removing-board-*`).
+fn sweep(project: &Path) {
+    let Ok(rd) = std::fs::read_dir(project.join(".worktrees")) else { return };
+    for e in rd.flatten() { if e.file_name().to_string_lossy().starts_with("removing-board-") { let _ = std::fs::remove_dir_all(e.path()); } }
+}
+
+/// Take the folder of step `step`'s worktree away, all or nothing (no folder: nothing to do). `Err` = it is exactly as it was, and why.
+/// `git worktree remove` can't be used for it: it empties the folder before it finds that it can't delete it (a process still sitting
+/// in it) and drops its record of it anyway, which leaves a dead folder that stops `create`. So the folder is first moved aside in
+/// one step, which fails while anything in it is open and then changes nothing; what was moved aside is deleted after that.
+/// The deleting is done here, so the checks of git's unforced removal are too: the folder must be the worktree git has on the step's
+/// branch, with no changed or untracked file (ignored ones go with it, as with git), not locked and without submodules.
+fn take_out(project: &Path, step: u32) -> Result<(), Cleanup> {
+    let (branch, wt) = (branch_name(step), dir(project, step));
+    if !wt.exists() { return Ok(()); }
+    let me = linked(project).map_err(Cleanup::Kept)?.into_iter().find(|w| same_dir(&w.0, &wt)).filter(|_| wt.join(".git").is_file());
+    let Some((_, on, locked)) = me else {
+        // An empty folder (what a removal that failed half-way leaves) holds nothing to lose.
+        if !std::fs::read_dir(&wt).map(|mut d| d.next().is_none()).unwrap_or(false) { return Err(Cleanup::Kept(format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display()))); }
+        return std::fs::remove_dir(&wt).map_err(|_| Cleanup::InUse);
+    };
+    if on != branch { return Err(Cleanup::Kept(format!("{} is not the worktree of branch {branch} (it is on {}); move it away by hand", wt.display(), if on.is_empty() { "a detached HEAD" } else { on.as_str() }))); }
+    if locked { return Err(Cleanup::Kept(format!("the worktree of {branch} is locked; `git worktree unlock` it first"))); }
+    let d = dirty(&wt).map_err(Cleanup::Kept)?;
+    if !d.is_empty() { return Err(Cleanup::Kept(dirty_msg(&format!("the worktree of {branch}"), &d))); }
+    let all = git_ok(&wt, &["status", "--porcelain", "--ignore-submodules=none"]).map_err(Cleanup::Kept)?;
+    let loose: Vec<&str> = all.lines().map(|l| l.get(3..).unwrap_or(l).trim()).filter(|l| !l.is_empty()).take(5).collect();
+    if !loose.is_empty() { return Err(Cleanup::Kept(format!("the worktree of {branch} has files that aren't committed ({}); commit or delete them first", loose.join(", ")))); }
+    let admin = git_ok(&wt, &["rev-parse", "--absolute-git-dir"]).map_err(Cleanup::Kept)?;
+    if wt.join(".gitmodules").exists() || Path::new(&admin).join("modules").exists() { return Err(Cleanup::Kept(format!("the worktree of {branch} has submodules; remove it by hand with `git worktree remove`"))); }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let aside = wt.with_file_name(format!("removing-board-{step}-{}-{stamp}", std::process::id()));
+    if let Err(e) = std::fs::rename(&wt, &aside) {
+        // 5 = access denied, 32 = sharing violation: what Windows answers while something is open in the folder.
+        return Err(if matches!(e.raw_os_error(), Some(5) | Some(32)) { Cleanup::InUse } else { Cleanup::Kept(format!("{} can't be moved out of the way: {e}", wt.display())) });
+    }
+    // From here the step's folder is gone, and what was moved aside holds nothing that isn't in git.
+    let _ = std::fs::remove_file(aside.join(".git")); // first: what is left of it must never pass for a worktree
+    let _ = git(project, &["worktree", "remove", &wt.to_string_lossy()]); // git forgets it; the folder is missing, so it has nothing to delete
     let _ = git(project, &["worktree", "prune"]);
-    if !branch_exists(project, &branch) { return Ok(false); }
-    if !is_ancestor(project, &branch, "HEAD") { return Ok(false); }
-    git_ok(project, &["branch", "-d", &branch])?;
-    Ok(true)
+    sweep(project);
+    Ok(())
+}
+
+/// Remove a finished step's worktree and its branch, never forced and only when that branch is fully in the main tree's HEAD:
+/// an unmerged step is left exactly as it is, so no work is lost. All or nothing (`take_out`): with everything as it was it
+/// refuses a worktree that has changed or untracked files, is locked, has submodules or is in use, and a folder that isn't
+/// this step's worktree.
+pub fn remove_merged(project: &Path, step: u32) -> Cleanup {
+    let branch = branch_name(step);
+    if is_repo(project).is_err() || !branch_exists(project, &branch) || !is_ancestor(project, &branch, "HEAD") { return Cleanup::Nothing; }
+    if let Err(kept) = take_out(project, step) { return kept; }
+    let _ = git(project, &["worktree", "prune"]); // a folder that was deleted by hand: git must forget it before the branch can go
+    match git_ok(project, &["branch", "-d", &branch]) { Ok(_) => Cleanup::Removed, Err(e) => Cleanup::Kept(e) }
+}
+
+/// The step has neither its worktree folder nor its branch (any more): what `remove_merged` leaves.
+pub fn gone(project: &Path, step: u32) -> bool { !dir(project, step).exists() && !branch_exists(project, &branch_name(step)) }
+
+/// `merge` as the board runs it when a step's check has passed. `done` = the step is already ticked off: with its worktree and
+/// branch both gone by then (removed after an earlier merge) there is nothing left to merge.
+pub fn merge_finished(project: &Path, step: u32, done: bool) -> Result<Merged, String> {
+    if done && gone(project, step) { return Ok(Merged::UpToDate); }
+    merge(project, step)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process whose current folder is `dir`, as a chat's `claude` has. Ended when dropped.
+    struct Sitter(std::process::Child);
+    impl Sitter {
+        fn in_dir(dir: &Path) -> Sitter {
+            let mut c = Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
+            let s = Sitter(c.spawn().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            s
+        }
+    }
+    impl Drop for Sitter { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
 
     fn repo(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("catz-wt-{tag}-{}", std::process::id()));
@@ -215,10 +311,10 @@ mod tests {
         commit(&wt, "add b");
         assert_eq!(merge(&p, 1).unwrap(), Merged::FastForward);
         assert!(p.join("b.txt").exists());
-        assert_eq!(remove(&p, 1).unwrap(), true);
+        assert_eq!(remove_merged(&p, 1), Cleanup::Removed);
         assert!(!wt.exists());
         assert!(!branch_exists(&p, "board/1"));
-        assert_eq!(remove(&p, 1).unwrap(), false, "removing again is harmless");
+        assert_eq!(remove_merged(&p, 1), Cleanup::Nothing, "removing again is harmless");
         cleanup(&p);
     }
 
@@ -233,7 +329,7 @@ mod tests {
         assert_eq!(merge(&p, 2).unwrap(), Merged::Merge);
         assert!(p.join("b.txt").exists() && p.join("c.txt").exists());
         assert_eq!(git_ok(&p, &["log", "-1", "--format=%s"]).unwrap(), "Merge board step 2");
-        remove(&p, 2).unwrap();
+        assert_eq!(remove_merged(&p, 2), Cleanup::Removed);
         cleanup(&p);
     }
 
@@ -251,9 +347,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap().trim(), "ours");
         assert_eq!(git_ok(&p, &["status", "--porcelain", "--untracked-files=no"]).unwrap(), "");
         assert!(git(&p, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).unwrap().0 == false);
-        // unmerged branch: remove drops the worktree but keeps the branch
-        assert_eq!(remove(&p, 4).unwrap(), false);
-        assert!(branch_exists(&p, "board/4") && !wt.exists());
+        // unmerged branch: the worktree and the branch both stay
+        assert_eq!(remove_merged(&p, 4), Cleanup::Nothing);
+        assert!(branch_exists(&p, "board/4") && wt.join("a.txt").exists());
         cleanup(&p);
     }
 
@@ -276,8 +372,8 @@ mod tests {
         let p = repo("rmdirty");
         let wt = create(&p, 6).unwrap();
         std::fs::write(wt.join("a.txt"), "edited\n").unwrap();
-        assert!(remove(&p, 6).unwrap_err().contains("uncommitted"));
-        assert!(wt.exists());
+        match remove_merged(&p, 6) { Cleanup::Kept(why) => assert!(why.contains("uncommitted") && why.contains("a.txt"), "{why}"), x => panic!("{x:?}") }
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "edited\n");
         cleanup(&p);
     }
 
@@ -328,6 +424,124 @@ mod tests {
         let main = git_ok(&p, &["rev-parse", "HEAD"]).unwrap();
         git_ok(&wt, &["merge", "-q", "--no-edit", "main"]).unwrap();
         assert_eq!(base(&p, 3), Some(main), "what the main tree already has is not the step's work");
+        cleanup(&p);
+    }
+
+    fn listed(p: &Path, step: u32) -> bool { git_ok(p, &["worktree", "list"]).unwrap().contains(&format!("board-{step}")) }
+    fn in_worktrees(p: &Path) -> usize { std::fs::read_dir(p.join(".worktrees")).map(|d| d.count()).unwrap_or(0) }
+
+    #[test]
+    fn remove_with_a_process_inside_changes_nothing() {
+        let p = repo("busy");
+        let wt = create(&p, 1).unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join("sub/b.txt"), "b\n").unwrap();
+        commit(&wt, "b");
+        assert_eq!(merge(&p, 1).unwrap(), Merged::FastForward);
+        let intact = |why: &str| {
+            assert!(wt.join("a.txt").exists() && wt.join("sub/b.txt").exists() && wt.join(".git").is_file(), "{why}: nothing was deleted");
+            assert!(listed(&p, 1), "{why}: git still knows the worktree");
+            assert!(branch_exists(&p, "board/1"), "{why}: the branch is still there");
+            assert_eq!(git_ok(&wt, &["status", "--porcelain"]).unwrap(), "", "{why}: and it still works as one");
+            assert_eq!(in_worktrees(&p), 1, "{why}: nothing was moved aside");
+        };
+        // Where a chat's `claude` sits: the worktree itself, or a folder in it.
+        for at in [wt.clone(), wt.join("sub")] {
+            let sitter = Sitter::in_dir(&at);
+            assert_eq!(remove_merged(&p, 1), Cleanup::InUse, "a process in {}", at.display());
+            intact("with a process inside");
+            drop(sitter);
+        }
+        // Once nothing is in it any more it goes, and the step can use the folder again.
+        assert_eq!(remove_merged(&p, 1), Cleanup::Removed);
+        assert!(!wt.exists() && !branch_exists(&p, "board/1") && !listed(&p, 1));
+        assert_eq!(in_worktrees(&p), 0, "nothing is left behind");
+        assert_eq!(remove_merged(&p, 1), Cleanup::Nothing, "again: nothing to do");
+        create(&p, 1).unwrap();
+        cleanup(&p);
+    }
+
+    #[test]
+    fn remove_refuses_untracked_files_and_a_locked_worktree() {
+        let p = repo("untracked");
+        let wt = create(&p, 2).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        commit(&wt, "b");
+        std::fs::write(wt.join("notes.txt"), "not committed\n").unwrap(); // `merge` lets an untracked file be
+        assert_eq!(merge(&p, 2).unwrap(), Merged::FastForward);
+        match remove_merged(&p, 2) { Cleanup::Kept(why) => assert!(why.contains("notes.txt"), "{why}"), x => panic!("{x:?}") }
+        assert_eq!(std::fs::read_to_string(wt.join("notes.txt")).unwrap(), "not committed\n");
+        assert!(wt.join(".git").is_file() && branch_exists(&p, "board/2") && listed(&p, 2));
+        std::fs::remove_file(wt.join("notes.txt")).unwrap();
+        git_ok(&p, &["worktree", "lock", &wt.to_string_lossy()]).unwrap();
+        match remove_merged(&p, 2) { Cleanup::Kept(why) => assert!(why.contains("locked"), "{why}"), x => panic!("{x:?}") }
+        assert!(wt.join("a.txt").exists() && listed(&p, 2) && branch_exists(&p, "board/2"));
+        git_ok(&p, &["worktree", "unlock", &wt.to_string_lossy()]).unwrap();
+        assert_eq!(remove_merged(&p, 2), Cleanup::Removed);
+        assert!(!wt.exists() && !branch_exists(&p, "board/2"));
+        cleanup(&p);
+    }
+
+    #[test]
+    fn remove_leaves_a_folder_that_is_not_the_worktree() {
+        let p = repo("stray-dir");
+        create(&p, 8).unwrap(); // `.worktrees/` is excluded now, as on a real board: git calls anything in it clean
+        let stray = dir(&p, 3);
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("keep.txt"), "mine\n").unwrap();
+        git_ok(&p, &["branch", "board/3"]).unwrap(); // merged (it is HEAD), so the automatic removal gets as far as the folder
+        match remove_merged(&p, 3) { Cleanup::Kept(why) => assert!(why.contains("not the worktree"), "{why}"), x => panic!("{x:?}") }
+        assert_eq!(std::fs::read_to_string(stray.join("keep.txt")).unwrap(), "mine\n");
+        assert!(branch_exists(&p, "board/3"), "its branch stays too");
+        // An empty folder (what a removal that failed half-way used to leave) holds nothing: it goes, and `create` isn't stopped by one.
+        std::fs::remove_file(stray.join("keep.txt")).unwrap();
+        assert_eq!(remove_merged(&p, 3), Cleanup::Removed);
+        assert!(!stray.exists() && !branch_exists(&p, "board/3"));
+        std::fs::create_dir_all(&stray).unwrap();
+        let wt = create(&p, 3).unwrap();
+        assert!(wt.join("a.txt").exists() && listed(&p, 3));
+        cleanup(&p);
+    }
+
+    #[test]
+    fn remove_merged_leaves_an_unmerged_step_alone() {
+        let p = repo("unmerged");
+        let wt = create(&p, 4).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        commit(&wt, "b");
+        assert_eq!(remove_merged(&p, 4), Cleanup::Nothing, "its work is not in the main tree yet");
+        assert!(wt.join("b.txt").exists() && branch_exists(&p, "board/4") && listed(&p, 4));
+        assert_eq!(remove_merged(&p, 9), Cleanup::Nothing, "no such step");
+        // Merged, but the main tree has moved to a branch without that merge: not merged as far as this tree goes.
+        assert_eq!(merge(&p, 4).unwrap(), Merged::FastForward);
+        git_ok(&p, &["checkout", "-q", "-b", "other", "HEAD~1"]).unwrap();
+        assert_eq!(remove_merged(&p, 4), Cleanup::Nothing);
+        assert!(wt.join("b.txt").exists() && branch_exists(&p, "board/4"));
+        git_ok(&p, &["checkout", "-q", "main"]).unwrap();
+        assert_eq!(remove_merged(&p, 4), Cleanup::Removed);
+        cleanup(&p);
+    }
+
+    #[test]
+    fn a_cleaned_up_step_has_nothing_left_to_merge() {
+        let p = repo("gone");
+        let wt = create(&p, 5).unwrap();
+        assert!(!gone(&p, 5));
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        commit(&wt, "b");
+        assert_eq!(merge_finished(&p, 5, false).unwrap(), Merged::FastForward, "the usual merge");
+        assert_eq!(remove_merged(&p, 5), Cleanup::Removed);
+        assert!(gone(&p, 5));
+        assert!(merge(&p, 5).unwrap_err().contains("doesn't exist"));
+        assert_eq!(merge_finished(&p, 5, true).unwrap(), Merged::UpToDate, "\"Re-run check\" on the finished step must not stop at the missing branch");
+        assert!(merge_finished(&p, 5, false).unwrap_err().contains("doesn't exist"), "a step that isn't done yet and has no branch is still an error");
+        // Only the folder gone (removed by hand, its unmerged branch still there): that is not cleaned up.
+        let wt = create(&p, 6).unwrap();
+        std::fs::write(wt.join("c.txt"), "c\n").unwrap();
+        commit(&wt, "c");
+        git_ok(&p, &["worktree", "remove", &wt.to_string_lossy()]).unwrap();
+        assert!(!wt.exists() && branch_exists(&p, "board/6") && !gone(&p, 6));
+        assert!(merge_finished(&p, 6, true).is_ok() && p.join("c.txt").exists(), "its branch is merged as usual");
         cleanup(&p);
     }
 
