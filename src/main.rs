@@ -2,6 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod attach;
+mod changes;
+mod gate;
+mod notify;
+mod prompts;
+mod search;
+mod worktree;
 mod autostart;
 mod backend;
 mod board;
