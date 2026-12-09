@@ -101,6 +101,16 @@ pub struct BoardAuto {
     pub held: HashMap<String, Vec<u32>>,
     /// Limit-stopped steps that continue by themselves, and about when (ms): project path -> step id.
     pub resume_at: HashMap<String, HashMap<u32, f64>>,
+    /// Each step's check: where it stands, the attempt (effort / model / fix rounds) and the last result. Project path -> step id.
+    pub checks: HashMap<String, HashMap<u32, crate::board::StepCheck>>,
+}
+
+/// What the gate hands to the job worker after a look at a board.
+enum GateWork {
+    /// Run this step's check, then decide.
+    Check { project: String, id: u32, command: String },
+    /// Carry out what `gate::decide` said.
+    Act { project: String, id: u32, action: crate::gate::Action },
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +228,7 @@ pub struct Backend {
 fn projects_file() -> PathBuf { data_dir().join("projects.json") }
 fn chat_meta_file() -> PathBuf { data_dir().join("chat-meta.json") }
 fn board_auto_file() -> PathBuf { data_dir().join("board-auto.json") }
+fn board_checks_file() -> PathBuf { data_dir().join("board-checks.json") }
 fn links_file() -> PathBuf { data_dir().join("links.json") }
 fn topics_file() -> PathBuf { data_dir().join("topics.json") }
 fn plans_file() -> PathBuf { data_dir().join("plans.json") }
@@ -247,6 +258,59 @@ fn load_board_auto() -> HashMap<String, (Option<String>, Option<String>)> {
     let v = read_json(&board_auto_file()).unwrap_or(json!({}));
     v["boards"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), (vstr(x, "mode").map(String::from), vstr(x, "model").map(String::from)))).collect()
 }
+// ---------- board-checks.json: each step's check state, so a restart keeps the attempts and the last output ----------
+fn check_to_json(c: &crate::board::StepCheck) -> Value {
+    use crate::board::CheckPhase as P;
+    use crate::gate::Outcome as O;
+    let (phase, reason) = match &c.phase { P::Running => ("running", ""), P::Fixing => ("fixing", ""), P::Retrying => ("retrying", ""), P::Waiting => ("waiting", ""), P::Passed => ("passed", ""), P::Paused(r) => ("paused", r.as_str()) };
+    let mut v = json!({ "phase": phase, "reason": reason, "effort": c.attempt.effort, "model": c.attempt.model, "fixes": c.attempt.fixes, "retries": c.retries, "command": c.command, "at": c.at });
+    if let Some(r) = &c.result {
+        let (o, code, msg) = match &r.outcome { O::Exited(n) => ("exited", *n, String::new()), O::TimedOut => ("timeout", 0, String::new()), O::NotStarted(m) => ("notstarted", 0, m.clone()) };
+        // A passed check's output is of no use any more.
+        v["result"] = json!({ "outcome": o, "code": code, "message": msg, "tail": if c.phase == crate::board::CheckPhase::Passed { "" } else { r.tail.as_str() }, "files": r.files });
+    }
+    v
+}
+
+fn check_from_json(v: &Value) -> Option<crate::board::StepCheck> {
+    use crate::board::CheckPhase as P;
+    use crate::gate::Outcome as O;
+    let phase = match vstr(v, "phase")? {
+        "fixing" => P::Fixing, "retrying" => P::Retrying, "passed" => P::Passed,
+        "paused" => P::Paused(vstr(v, "reason").unwrap_or("").to_string()),
+        // The check or the wait for the other chats was cut short by the restart.
+        _ => P::Paused("the dashboard restarted while this was waiting".into()),
+    };
+    let result = v.get("result").filter(|r| r.is_object()).map(|r| crate::gate::CheckResult {
+        outcome: match vstr(r, "outcome") { Some("timeout") => O::TimedOut, Some("notstarted") => O::NotStarted(vstr(r, "message").unwrap_or("").to_string()), _ => O::Exited(r["code"].as_i64().unwrap_or(-1) as i32) },
+        tail: vstr(r, "tail").unwrap_or("").to_string(),
+        files: r["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect(),
+    });
+    let s = |k: &str| vstr(v, k).filter(|x| !x.is_empty());
+    Some(crate::board::StepCheck {
+        phase, retries: v["retries"].as_u64().unwrap_or(0) as u32, command: vstr(v, "command").unwrap_or("").to_string(), result, at: v["at"].as_f64().unwrap_or(0.0),
+        attempt: crate::gate::Attempt { effort: s("effort").map(Into::into), model: s("model").map(Into::into), fixes: v["fixes"].as_u64().unwrap_or(0) as u32 },
+    })
+}
+
+/// The saved checks, one `AutoMem` per project that has any (the rest of an `AutoMem` is memory only).
+fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
+    let v = read_json(&board_checks_file()).unwrap_or(json!({}));
+    v["projects"].as_object().into_iter().flatten().filter_map(|(path, steps)| {
+        let gates: HashMap<u32, crate::board::StepCheck> = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, check_from_json(c)?))).collect();
+        (!gates.is_empty()).then(|| (path.clone(), crate::board::AutoMem::with_gates(gates)))
+    }).collect()
+}
+
+/// What a step's chat is told about finishing: with a check the dashboard marks the step done once it passes, else the chat marks it.
+fn done_clause(board: &crate::board::Board, id: u32) -> String {
+    let rel = crate::board::REL_PATH;
+    match board.check_for(id) {
+        Some(cmd) => format!("When it's finished and verified, stop: the dashboard runs `{cmd}` itself and marks the step done when it passes, so don't change its heading in {rel} (the last paragraph is for a step you can't finish)."),
+        None => format!("When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`."),
+    }
+}
+
 /// What the plan limits mean for the boards. A limit that just reset (stale) holds nothing.
 fn limits_pause(l: &crate::usage::Limits) -> Option<crate::board::Pause> {
     let w = |x: &Option<crate::usage::Limit>| x.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
@@ -465,7 +529,7 @@ impl Backend {
             state_sig: Mutex::new(0),
             boards: Mutex::new(Default::default()),
             board_auto: Mutex::new(load_board_auto()),
-            board_mem: Mutex::new(HashMap::new()),
+            board_mem: Mutex::new(load_board_mem()),
             board_override: AtomicU64::new(0),
             board_agent: Mutex::new(HashMap::new()),
             links: Mutex::new(crate::links::Links::load(&links_file())),
@@ -1089,11 +1153,12 @@ impl Backend {
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
         // A step's chat = the newest session the board started for it in that project.
-        let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| out.iter().filter(|s| s.board_step == Some(id) && same_path(&s.cwd, path))
+        let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && same_path(&s.cwd, path))
             .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
-            .map(|s| (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id))))))).collect();
+            .map(|s| (st.id, (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id)))))).collect())).collect();
+        let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
         let limits = plan_limits();
-        let (board_auto, starts, continues) = self.board_auto_tick(&boards, &board_tasks, &limits, now);
+        let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now);
         let history = self.history.lock().unwrap().clone();
         let agents = boards.keys().map(|p| (p.clone(), crate::board::agents(p))).collect();
         let topics = self.topics.lock().unwrap().clone();
@@ -1131,6 +1196,7 @@ impl Backend {
             a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);
             let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
             let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
+            let mut chk: Vec<String> = a.checks.iter().flat_map(|(k, m)| m.iter().map(move |(id, c)| format!("{k}|{id}|{:?}|{:?}|{}|{:?}", c.phase, c.attempt, c.retries, c.result.as_ref().map(|r| (&r.outcome, r.tail.len()))))).collect(); chk.sort(); chk.hash(&mut h);
             snap.links.iter().map(|l| (&l.a, &l.b, l.budget, l.queued)).collect::<Vec<_>>().hash(&mut h);
             format!("{:?}{:?}", snap.topics, snap.plans).hash(&mut h);
             let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h);
@@ -1145,25 +1211,31 @@ impl Backend {
         if hold { return; }
         for (project, list) in starts { self.board_start_job(&project, list, false); }
         for (project, id) in continues { self.board_retry(&project, id, None, None); }
+        for w in gate_work { self.board_gate_run(w); }
     }
 
     /// One look at every board (`board::auto_step`): what to show, which steps to start (with mode and model) and which to continue.
     /// Called from the state thread; decides only, the caller hands the work to the job worker.
     #[allow(clippy::type_complexity)]
-    fn board_auto_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, limits: &crate::usage::Limits, now: f64)
-        -> (BoardAuto, Vec<(String, Vec<(u32, Option<String>, Option<String>)>)>, Vec<(String, u32)>) {
-        let (mut starts, mut continues) = (vec![], vec![]);
+    fn board_auto_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, chats: &HashMap<String, HashMap<u32, (String, crate::board::ChatState)>>, sessions: &[SessionView], limits: &crate::usage::Limits, now: f64)
+        -> (BoardAuto, Vec<(String, Vec<(u32, Option<String>, Option<String>)>)>, Vec<(String, u32)>, Vec<GateWork>) {
+        let (mut starts, mut continues, mut gate_work) = (vec![], vec![], vec![]);
         let pause = limits_pause(limits);
         let over = now < self.board_override.load(Ordering::Relaxed) as f64;
         let on = self.board_auto.lock().unwrap().clone();
         let mut view = BoardAuto { on: on.keys().cloned().collect(), pause: pause.filter(|_| !over), ..Default::default() };
         // A read-only copy (`--shot`) shows the toggle and the pause, and decides nothing.
-        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) { return (view, starts, continues); }
+        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) {
+            view.checks = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty()).map(|(k, m)| (k.clone(), m.gates.clone())).collect();
+            return (view, starts, continues, gate_work);
+        }
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k));
+        let mut gates_changed = false;
         for (path, b) in boards {
             let Some(t) = tasks.get(path) else { continue };
             let m = mem.entry(path.clone()).or_default();
+            m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
             for act in crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now) {
                 match act {
                     crate::board::AutoAct::Start(held) => {
@@ -1173,11 +1245,31 @@ impl Backend {
                     crate::board::AutoAct::Continue(id) => continues.push((path.clone(), id)),
                 }
             }
+            // Chats that just finished: their check runs, or (stopped early) the step is retried one level up.
+            let states: HashMap<u32, crate::board::ChatState> = chats.get(path).map(|c| c.iter().map(|(id, x)| (*id, x.1)).collect()).unwrap_or_default();
+            let before = m.gates.clone();
+            for g in crate::board::gate_look(m, b, &states, on.contains_key(path), now) {
+                let id = match &g { crate::board::GateAct::Check { id, .. } => *id, crate::board::GateAct::Stopped(id) => *id };
+                let Some(step) = b.step(id) else { continue };
+                // The step's chat says what the first attempt ran with.
+                let sess = chats.get(path).and_then(|c| c.get(&id)).and_then(|c| sessions.iter().find(|s| s.session_id == c.0));
+                let (effort, model) = (sess.and_then(|s| s.saved_effort.clone()).or(step.effort.clone()), sess.and_then(|s| s.saved_model.clone()).filter(|x| !x.is_empty()));
+                let command = b.check_for(id).unwrap_or("").to_string();
+                let ctx = crate::board::GateCtx { effort: effort.as_deref(), model: model.as_deref(), files: step.files.as_deref(), command: &command };
+                match g {
+                    crate::board::GateAct::Check { .. } => { m.gate_begin(id, &ctx, now); gate_work.push(GateWork::Check { project: path.clone(), id, command: command.clone() }); }
+                    crate::board::GateAct::Stopped(_) => { let action = m.gate_decide(id, crate::gate::End::StoppedEarly, None, &ctx, now); gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
+                }
+            }
+            gates_changed |= m.gates != before;
+            if !m.gates.is_empty() { view.checks.insert(path.clone(), m.gates.clone()); }
             if !m.held.is_empty() { view.held.insert(path.clone(), m.held.iter().map(|h| h.id).collect()); }
             let r = m.resume_at();
             if !r.is_empty() { view.resume_at.insert(path.clone(), r); }
         }
-        (view, starts, continues)
+        drop(mem);
+        if gates_changed { self.board_checks_save(); }
+        (view, starts, continues, gate_work)
     }
 
     /// The limit pause in effect right now, for a start the user just clicked.
@@ -1216,6 +1308,120 @@ impl Backend {
     pub fn board_unhold(&self, project: &str) {
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.held.clear(); }
         self.poke();
+    }
+
+    /// Save every step's check state (`board-checks.json`) on the job worker.
+    fn board_checks_save(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let all: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty())
+            .map(|(k, m)| (k.clone(), Value::Object(m.gates.iter().map(|(id, c)| (id.to_string(), check_to_json(c))).collect()))).collect();
+        self.job(move |_| write_json(&board_checks_file(), &json!({ "projects": all })));
+    }
+
+    /// Start what the gate decided: a check runs on its own thread (the result comes back as a job), the rest is a job.
+    fn board_gate_run(&self, w: GateWork) {
+        match w {
+            GateWork::Check { project, id, command } => {
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    let r = crate::gate::run(&project, &command, crate::gate::CHECK_TIMEOUT);
+                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r)); } }
+                });
+            }
+            GateWork::Act { project, id, action } => self.job(move |b| b.board_gate_apply(&project, id, action)),
+        }
+    }
+
+    /// A step's check finished: decide, record it, carry it out. Runs on the job worker.
+    fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult) {
+        let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
+        let action = {
+            let mut mem = self.board_mem.lock().unwrap();
+            let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id)) else { return };
+            m.gate_decide(id, crate::gate::End::Finished, Some(result), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
+        };
+        self.board_checks_save();
+        self.board_gate_apply(project, id, action);
+    }
+
+    /// Stop the automation on a step for the user, and say so.
+    fn board_gate_pause(&self, project: &str, id: u32, why: &str) {
+        if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_pause(id, why, now_ms()); }
+        self.board_checks_save();
+        self.toast(format!("Board step {id} needs you: {why}"), true);
+    }
+
+    /// Carry out what `gate::decide` said about step `id` (job worker).
+    fn board_gate_apply(&self, project: &str, id: u32, action: crate::gate::Action) {
+        use crate::{board::Status, gate::Action as A};
+        let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+        let Some(step) = board.step(id) else { return };
+        match action {
+            A::Done => if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { self.toast(e, true); } },
+            A::Fix { prompt } => {
+                let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+                match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(project), None, None, vec![], None, false)) {
+                    None => self.board_gate_pause(project, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
+                    Some(Err(e)) => self.board_gate_pause(project, id, &format!("the fix could not be sent: {e}")),
+                    // A step its chat had already marked [x] is open again until the check passes.
+                    Some(Ok(_)) => if step.status != Status::Working { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } },
+                }
+            }
+            A::Retry { effort, model } => {
+                let (mode, auto_model) = self.board_auto.lock().unwrap().get(project).cloned().unwrap_or_default();
+                let last = self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).map(|g| (g.command.clone(), g.result.clone()));
+                let extra = match last {
+                    Some((cmd, Some(r))) if !r.passed() => format!("An earlier attempt at this step did not pass its check `{cmd}`. Start from what is in the repo (git status, git diff) and don't redo finished work. Last check output:\n```\n{}\n```", r.tail),
+                    _ => "An earlier attempt at this step stopped early. Start from what is in the repo (git status, git diff) and don't redo finished work.".to_string(),
+                };
+                if !self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra)) { self.board_gate_pause(project, id, "the retry could not be started"); }
+            }
+            A::Pause { reason } => self.board_gate_pause(project, id, &reason),
+            A::WaitForSiblings => {}
+        }
+        self.poke();
+        (self.repaint)();
+    }
+
+    /// "Re-run check": run step `id`'s check again now, with its fix rounds back (the dev board's and the phone's button).
+    #[allow(dead_code)]
+    pub fn board_check_rerun(&self, project: &str, id: u32) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default());
+            let Some(step) = board.step(id) else { return };
+            let Some(command) = board.check_for(id).map(String::from) else { b.toast(format!("Step {id} has no check"), false); return };
+            {
+                let mut mem = b.board_mem.lock().unwrap();
+                let m = mem.entry(project.clone()).or_default();
+                m.gate_begin(id, &crate::board::GateCtx { effort: step.effort.as_deref(), model: None, files: step.files.as_deref(), command: &command }, now_ms());
+                if let Some(g) = m.gates.get_mut(&id) { g.attempt.fixes = 0; }
+            }
+            b.board_checks_save();
+            b.poke();
+            b.board_gate_run(GateWork::Check { project, id, command });
+        });
+    }
+
+    /// "Fix it": send the last failed check's output to the step's chat now.
+    #[allow(dead_code)]
+    pub fn board_check_fix(&self, project: &str, id: u32) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let prompt = {
+                let mut mem = b.board_mem.lock().unwrap();
+                let Some(g) = mem.get_mut(&project).and_then(|m| m.gates.get_mut(&id)) else { return };
+                let Some(r) = g.result.as_ref().filter(|r| !r.passed()) else { return };
+                let p = crate::gate::fix_prompt(&g.command, r, (g.attempt.fixes + 1).min(crate::gate::MAX_FIX_ROUNDS));
+                g.attempt.fixes += 1;
+                g.phase = crate::board::CheckPhase::Fixing;
+                p
+            };
+            b.board_checks_save();
+            b.board_gate_apply(&project, id, crate::gate::Action::Fix { prompt });
+        });
     }
 
     /// Feed for the open session. Returns a change key so the UI only repaints when something moved.
@@ -1578,8 +1784,7 @@ Title:")), 60)?;
             let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
             match session {
                 Some(sid) => {
-                    let rel = crate::board::REL_PATH;
-                    let text = format!("Carry on with board step {id} ({}) from where you stopped. When it's finished and verified, change its heading in {rel} to `## [x] {id}.`. {}", step.title, crate::board::UNFINISHED);
+                    let text = format!("Carry on with board step {id} ({}) from where you stopped. {} {}", step.title, done_clause(&board, id), crate::board::UNFINISHED);
                     match b.chat_send_now(Some(&sid), &text, &[], Some(&project), None, None, vec![], None, false) {
                         Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
                         Err(e) => b.toast(e, true),
@@ -1593,12 +1798,18 @@ Title:")), 60)?;
 
     /// Start a new chat on one step and mark it in progress. Runs on the job worker; `select` opens the chat.
     fn board_start_now(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool) {
+        self.board_start_now_e(project, board, step, mode, model, select, None, None);
+    }
+
+    /// `board_start_now` with an effort that replaces the step's own (the gate's retry one level up) and a note for the chat. False = it didn't start.
+    #[allow(clippy::too_many_arguments)]
+    fn board_start_now_e(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool, effort: Option<String>, extra: Option<&str>) -> bool {
         let stage = board.stage_of(step.id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
         let (id, rel) = (step.id, crate::board::REL_PATH);
-        let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. \
-            When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`. {}",
-            step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, crate::board::UNFINISHED);
-        match self.chat_send_now_e(None, &text, &[], Some(project), mode, model, vec![], self.step_agent(project, step), step.effort.clone(), select) {
+        let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. {} {}{}",
+            step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, done_clause(board, id), crate::board::UNFINISHED,
+            extra.map(|e| format!("\n\n{e}")).unwrap_or_default());
+        match self.chat_send_now_e(None, &text, &[], Some(project), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select) {
             // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
             Ok(sid) => {
                 // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
@@ -1608,8 +1819,9 @@ Title:")), 60)?;
                 if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); }
                 // File it: the step's `Area:` line, else the stage title's best match, else General. A step without a line is flagged.
                 self.file_step_chat(project, step, stage, &sid, remapped.as_deref());
+                true
             }
-            Err(e) => self.toast(e, true),
+            Err(e) => { self.toast(e, true); false }
         }
     }
 
@@ -2144,6 +2356,23 @@ mod tests {
         assert!(!k.hides("b", true, 0.0) && k.deleted.is_empty(), "working / needs you again: back");
         let j: super::KeptChats = serde_json::from_str("{}").unwrap();
         assert!(j.kept.is_empty() && j.deleted.is_empty());
+    }
+
+    #[test]
+    fn board_checks_roundtrip_and_restart() {
+        use super::{check_from_json, check_to_json};
+        use crate::board::{CheckPhase as P, StepCheck};
+        use crate::gate::{Attempt, CheckResult, Outcome};
+        let c = StepCheck { phase: P::Fixing, attempt: Attempt { effort: Some("high".into()), model: Some("opus".into()), fixes: 1 }, retries: 2, command: "cargo test".into(),
+            result: Some(CheckResult { outcome: Outcome::Exited(101), tail: "boom".into(), files: vec!["src/a.rs".into()] }), at: 5.0 };
+        assert_eq!(check_from_json(&check_to_json(&c)), Some(c.clone()));
+        let timed = StepCheck { result: Some(CheckResult { outcome: Outcome::TimedOut, tail: "x".into(), files: vec![] }), phase: P::Paused("why".into()), ..c.clone() };
+        assert_eq!(check_from_json(&check_to_json(&timed)), Some(timed));
+        // A passed check keeps no output; a check cut short by a restart waits for the user.
+        let passed = check_from_json(&check_to_json(&StepCheck { phase: P::Passed, ..c.clone() })).unwrap();
+        assert_eq!((passed.phase, passed.result.map(|r| r.tail)), (P::Passed, Some(String::new())));
+        for phase in [P::Running, P::Waiting] { assert!(matches!(check_from_json(&check_to_json(&StepCheck { phase, ..c.clone() })).unwrap().phase, P::Paused(_))); }
+        assert_eq!(check_from_json(&serde_json::json!({})), None);
     }
 
     #[test]

@@ -38,6 +38,10 @@ pub struct Step {
     pub needs: Option<Vec<u32>>,
     /// From an `Effort: low|medium|high|xhigh` line (not part of `body`): the effort its chat starts with. None = no line or any other value (Claude Code's default).
     pub effort: Option<String>,
+    /// From a `Check: <shell command>` line (not part of `body`): this step's own check, overriding the board's. `Check: none` is kept as "none" (skip). None = no line.
+    pub check: Option<String>,
+    /// From a `Worktree: yes` line (not part of `body`): run the step's chat in its own git worktree.
+    pub worktree: bool,
     /// From a strict `Files: src/a.rs, assets/, src/phone.*` line (kept in `body`): the files and folders it edits, lower case with `/`.
     /// None = no line, or a line that isn't only paths (unknown: overlaps every file, and the step keeps the stage rule). `Files: none` = Some(empty).
     pub files: Option<Vec<String>>,
@@ -67,6 +71,8 @@ pub struct Board {
     pub errors: Vec<String>,
     /// Ids of the steps that aren't done and have no `Area:` line (their chats are filed by the stage title, else General).
     pub no_area: Vec<u32>,
+    /// From a `Check: <shell command>` line in the board's notes (above the first step): the default check of every step. `Check: none` is kept as "none".
+    pub check: Option<String>,
     pub raw: String,
 }
 
@@ -76,6 +82,11 @@ impl Board {
 
 impl Board {
     pub fn step(&self, id: u32) -> Option<&Step> { self.steps.iter().find(|s| s.id == id) }
+    /// The command to run when step `id` finishes: its own `Check:` line, else the board's. None = no check (no line anywhere, or `Check: none`).
+    pub fn check_for(&self, id: u32) -> Option<&str> {
+        let c = self.step(id).and_then(|s| s.check.as_deref()).or(self.check.as_deref())?;
+        (!c.eq_ignore_ascii_case("none")).then_some(c)
+    }
     /// Index of the stage holding step `id`.
     pub fn stage_of(&self, id: u32) -> Option<usize> { self.stages.iter().position(|s| s.steps.contains(&id)) }
     /// Every step of stage `i` is marked done.
@@ -250,6 +261,14 @@ pub struct AutoMem {
     resume: std::collections::HashMap<u32, Resume>,
     /// Steps that just became startable and weren't acted on yet: their ids, and when they were first seen.
     advance: Option<(Vec<u32>, f64)>,
+    /// Steps whose chat was seen working in this run (so a chat that was already finished at a restart isn't checked again).
+    worked: std::collections::HashSet<u32>,
+    /// Steps whose chat has looked finished since this time (ms), waiting out `GATE_SETTLE_MS`.
+    fin: std::collections::HashMap<u32, f64>,
+    /// The gate (check + fix rounds + retries) per step. Saved in `board-checks.json` by the backend.
+    pub gates: std::collections::HashMap<u32, StepCheck>,
+    /// Set by the backend before each look: another chat in this project is working (a failing check may be its doing).
+    pub siblings_busy: bool,
 }
 
 impl AutoMem {
@@ -271,7 +290,10 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let state = |id: u32| tasks.get(&id).map(|t| t.state);
     let now_state: std::collections::HashMap<u32, TaskState> = b.steps.iter().filter_map(|x| state(x.id).map(|t| (x.id, t))).collect();
     let mut settled = true;
-    if mem.baseline && auto {
+    // A check is still being decided: the step it belongs to may yet be reopened, so nothing after it starts.
+    let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Waiting));
+    if gating { settled = false; }
+    if mem.baseline && auto && !gating {
         // Just startable: to do with every need done now, and waiting at the last look (or new on the board, in a stage that is new as a whole:
         // a step added to a stage that already began is never started by itself).
         let cand: Vec<u32> = b.steps.iter().map(|x| x.id).filter(|id| now_state.get(id) == Some(&T::Ready) && match mem.prev.get(id) {
@@ -306,6 +328,139 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
         if r.at.is_none() && !r.sent && now - r.seen <= RESUME_LATE_MS { r.at = pause.and_then(|p| p.until); }
         // "Start now anyway" doesn't hurry these: a chat sent back into a full limit just stops again.
         if !r.sent && pause.is_none() && r.at.is_some_and(|at| now >= at + RESUME_GRACE_MS) { r.sent = true; acts.push(AutoAct::Continue(id)); }
+    }
+    acts
+}
+
+// ---------- the gate: what happens when a step's chat finishes ----------
+// `gate_look` finds the chats that just finished (pure); the backend runs the check (`gate::run`) and asks `AutoMem::gate_decide`
+// (`gate::decide` plus the bookkeeping) what to do with the result.
+
+/// A chat must look finished this long before its check runs (a turn that ends and starts again at once isn't "finished").
+pub const GATE_SETTLE_MS: f64 = 10e3;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CheckPhase {
+    /// The check is running.
+    Running,
+    /// The check failed and the fix prompt went to the step's chat.
+    Fixing,
+    /// The step was started again, one level up.
+    Retrying,
+    /// The failure points outside the step's files: waits for the other chats in the project, then checks again.
+    Waiting,
+    Passed,
+    /// Automation stopped on this step for the user (why).
+    Paused(String),
+}
+
+/// Where a step stands with its check. `attempt` = the effort/model of the current try and the fix rounds used on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepCheck {
+    pub phase: CheckPhase,
+    pub attempt: crate::gate::Attempt,
+    /// How many times the step was started again one level up.
+    pub retries: u32,
+    pub command: String,
+    /// The latest check that ran (its output tail and the files it names).
+    pub result: Option<crate::gate::CheckResult>,
+    /// When the phase last changed (ms).
+    pub at: f64,
+}
+
+/// A chat that just finished (or just stopped early) and what to do about it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GateAct {
+    /// Run this step's check, then `AutoMem::gate_decide`.
+    Check { id: u32, command: String },
+    /// The chat stopped early: `AutoMem::gate_decide` with `End::StoppedEarly` (no check runs).
+    Stopped(u32),
+}
+
+/// What `gate_decide` needs to know about the step beyond the check's result.
+pub struct GateCtx<'a> {
+    /// Effort and model the step's chat runs with (the first attempt starts from these).
+    pub effort: Option<&'a str>,
+    pub model: Option<&'a str>,
+    /// The step's `Files:` (None = unknown).
+    pub files: Option<&'a [String]>,
+    pub command: &'a str,
+}
+
+impl AutoMem {
+    fn gate_entry(&mut self, id: u32, ctx: &GateCtx, now: f64) -> &mut StepCheck {
+        self.gates.entry(id).or_insert_with(|| StepCheck { phase: CheckPhase::Running, attempt: crate::gate::Attempt::new(ctx.effort, ctx.model), retries: 0, command: ctx.command.to_string(), result: None, at: now })
+    }
+    /// The backend is about to run the check of step `id`. A step that passed before starts over.
+    pub fn gate_begin(&mut self, id: u32, ctx: &GateCtx, now: f64) {
+        if self.gates.get(&id).is_some_and(|g| g.phase == CheckPhase::Passed) { self.gates.remove(&id); }
+        let g = self.gate_entry(id, ctx, now);
+        g.phase = CheckPhase::Running; g.command = ctx.command.to_string(); g.at = now;
+    }
+    /// The check finished (`result`), or the chat stopped early (`End::StoppedEarly`, no result): what to do next. Records it.
+    pub fn gate_decide(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, ctx: &GateCtx, now: f64) -> crate::gate::Action {
+        use crate::gate::Action;
+        let siblings_busy = self.siblings_busy;
+        let g = self.gate_entry(id, ctx, now);
+        let act = crate::gate::decide(&crate::gate::Input { end, result: result.as_ref(), attempt: &g.attempt, files: ctx.files, siblings_busy, command: ctx.command });
+        if result.is_some() { g.result = result; }
+        g.attempt.apply(&act);
+        g.command = ctx.command.to_string();
+        g.at = now;
+        g.phase = match &act {
+            Action::Done => CheckPhase::Passed,
+            Action::Fix { .. } => CheckPhase::Fixing,
+            Action::WaitForSiblings => CheckPhase::Waiting,
+            Action::Retry { .. } => { g.retries += 1; CheckPhase::Retrying }
+            Action::Pause { reason } => CheckPhase::Paused(reason.clone()),
+        };
+        act
+    }
+    /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
+    pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
+    /// A fresh memory that already holds these gates (loaded from `board-checks.json`).
+    pub fn with_gates(gates: std::collections::HashMap<u32, StepCheck>) -> AutoMem { AutoMem { gates, ..Default::default() } }
+}
+
+/// One look at the chats of a board's steps. `chats` = how the newest chat of each step is doing. Fires once per chat that was seen working
+/// and has looked finished for `GATE_SETTLE_MS`:
+/// - finished: its check runs when the step has one (`Check:` line); the step's own chat marking it [x] doesn't skip it;
+/// - stopped early (error, not the usage limit): only with `auto` on, and not for a step that is already [x];
+/// - a failure that waited for the other chats in the project is checked again once none of them is working.
+/// A chat already finished when the dashboard started is left alone; so is a step whose check is running right now.
+pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, auto: bool, now: f64) -> Vec<GateAct> {
+    use ChatState as C;
+    let mut acts = vec![];
+    if !b.errors.is_empty() { return acts; }
+    mem.gates.retain(|id, _| b.step(*id).is_some());
+    for s in &b.steps {
+        match chats.get(&s.id) {
+            Some(C::Busy | C::NeedsYou) => {
+                mem.worked.insert(s.id);
+                mem.fin.remove(&s.id);
+                // The user is working on a step that was paused for them: it gets its fix rounds again.
+                if let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Paused(_))) { g.phase = CheckPhase::Fixing; g.attempt.fixes = 0; g.at = now; }
+            }
+            Some(c @ (C::Finished | C::Failed)) if mem.worked.contains(&s.id) => {
+                let since = *mem.fin.entry(s.id).or_insert(now);
+                if now - since < GATE_SETTLE_MS { continue; }
+                mem.worked.remove(&s.id);
+                mem.fin.remove(&s.id);
+                if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| g.phase == CheckPhase::Running) { continue; }
+                match c {
+                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); },
+                    _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); },
+                }
+            }
+            // A limit stop is continued later (`auto_step`), the chat is still the step's.
+            Some(C::LimitHit) => {}
+            _ => { mem.fin.remove(&s.id); }
+        }
+    }
+    if !mem.siblings_busy {
+        let mut waiting: Vec<u32> = mem.gates.iter().filter(|(_, g)| g.phase == CheckPhase::Waiting).map(|(id, _)| *id).collect();
+        waiting.sort();
+        for id in waiting { if let Some(cmd) = b.check_for(id) { acts.push(GateAct::Check { id, command: cmd.to_string() }); } }
     }
     acts
 }
@@ -522,6 +677,110 @@ Files: `ui.rs` if needed
     let mut m = AutoMem::default();
     check("restart: a reattached limit-stopped chat waits for the reset showing now", auto_step(&mut m, &lim, &lim_t, true, hot, false, now).is_empty() && m.resume_at().get(&3) == Some(&(now + h)));
     check("...then continues in its live host", auto_step(&mut m, &lim, &lim_t, true, None, false, now + 2.0 * h) == [A::Continue(3)]);
+
+    // The gate: a step's check when its chat finishes.
+    {
+        use crate::gate::{Action as G, CheckResult, End, Outcome};
+        let gb = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: A\n## [~] 1. a\nFiles: src/a.rs\n\n## [ ] 2. b\nFiles: src/b.rs\n\n# Stage 2: B\n## [ ] 3. c\nNeeds: 1\nFiles: src/c.rs\n");
+        let gb_done = parse(&gb.raw.replace("[~] 1.", "[x] 1."));
+        let gb_none = parse(&gb.raw.replace("Check: cargo test", "Check: none"));
+        let one = |c: ChatState| std::collections::HashMap::from([(1u32, c)]);
+        let (g, files) = (GATE_SETTLE_MS, vec!["src/a.rs".to_string()]);
+        let ctx = || GateCtx { effort: Some("medium"), model: Some("sonnet"), files: Some(&files), command: "cargo test" };
+        let bad = |f: &[&str]| CheckResult { outcome: Outcome::Exited(101), tail: "boom".into(), files: f.iter().map(|s| s.to_string()).collect() };
+        let ok_r = CheckResult { outcome: Outcome::Exited(0), tail: String::new(), files: vec![] };
+        let run = || vec![GateAct::Check { id: 1, command: "cargo test".into() }];
+        check("gate: the board's Check: line is the step's check", gb.check_for(1) == Some("cargo test") && gb_none.check_for(1).is_none());
+
+        let mut m = AutoMem::default();
+        check("gate: a chat already finished at a restart isn't checked", gate_look(&mut m, &gb, &one(C::Finished), true, now).is_empty() && gate_look(&mut m, &gb, &one(C::Finished), true, now + 9.0 * h).is_empty());
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb, &one(C::Busy), true, now);
+        check("gate: a finished chat has to look finished a moment", gate_look(&mut m, &gb, &one(C::Finished), true, now + 1e3).is_empty() && gate_look(&mut m, &gb, &one(C::Finished), true, now + 1e3 + g - 1.0).is_empty());
+        check("...then its check runs, once", gate_look(&mut m, &gb, &one(C::Finished), true, now + 1e3 + g) == run() && gate_look(&mut m, &gb, &one(C::Finished), true, now + 2e3 + g).is_empty());
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb, &one(C::Busy), true, now);
+        gate_look(&mut m, &gb, &one(C::Finished), true, now + 1e3);
+        gate_look(&mut m, &gb, &one(C::Busy), true, now + 2e3);
+        check("gate: a chat that went on working starts the wait again", gate_look(&mut m, &gb, &one(C::Finished), true, now + 3e3 + g - 1.0).is_empty());
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb, &one(C::Busy), true, now);
+        gate_look(&mut m, &gb_none, &one(C::Finished), true, now);
+        check("gate: `Check: none` runs nothing", gate_look(&mut m, &gb_none, &one(C::Finished), true, now + g).is_empty());
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb_done, &one(C::Busy), true, now);
+        gate_look(&mut m, &gb_done, &one(C::Finished), true, now);
+        check("gate: a step its chat marked [x] is checked too", gate_look(&mut m, &gb_done, &one(C::Finished), true, now + g) == run());
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb, &one(C::Busy), true, now);
+        gate_look(&mut m, &gb, &one(C::LimitHit), true, now + g);
+        check("gate: a limit stop isn't a finish (the chat is continued later)", gate_look(&mut m, &gb, &one(C::LimitHit), true, now + 2.0 * g).is_empty() && { gate_look(&mut m, &gb, &one(C::Busy), true, now + 3.0 * g); gate_look(&mut m, &gb, &one(C::Finished), true, now + 4.0 * g); gate_look(&mut m, &gb, &one(C::Finished), true, now + 5.0 * g) == run() });
+
+        // pass -> done
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx(), now);
+        check("gate: a pass marks the step done", m.gates[&1].phase == CheckPhase::Running && m.gate_decide(1, End::Finished, Some(ok_r.clone()), &ctx(), now) == G::Done && m.gates[&1].phase == CheckPhase::Passed);
+        m.gate_begin(1, &ctx(), now + h);
+        check("...and a later run of the same step starts over", m.gates[&1].phase == CheckPhase::Running && m.gates[&1].attempt.fixes == 0 && m.gates[&1].result.is_none());
+
+        // fail -> fix twice, then one rung up, ... then pause
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx(), now);
+        let fix = |m: &mut AutoMem| matches!(m.gate_decide(1, End::Finished, Some(bad(&["src/a.rs"])), &ctx(), now), G::Fix { .. });
+        check("gate: a failing check sends the output to the same chat, twice", fix(&mut m) && m.gates[&1].phase == CheckPhase::Fixing && m.gates[&1].attempt.fixes == 1 && fix(&mut m) && m.gates[&1].attempt.fixes == 2);
+        let a = m.gate_decide(1, End::Finished, Some(bad(&["src/a.rs"])), &ctx(), now);
+        check("...then the step is retried one effort up", a == G::Retry { effort: "high".into(), model: Some("sonnet".into()) } && m.gates[&1].phase == CheckPhase::Retrying && m.gates[&1].retries == 1 && m.gates[&1].attempt.fixes == 0 && m.gates[&1].attempt.effort.as_deref() == Some("high"));
+        check("...and the tail of the failure is kept", m.gates[&1].result.as_ref().is_some_and(|r| r.tail == "boom" && r.code() == Some(101)));
+        let (mut seen, mut last) = (vec![], G::Done);
+        for _ in 0..12 { last = m.gate_decide(1, End::Finished, Some(bad(&["src/a.rs"])), &ctx(), now); if let G::Retry { effort, model } = &last { seen.push((effort.clone(), model.clone())); } if matches!(last, G::Pause { .. }) { break; } }
+        check("...up to xhigh, then Opus, then it pauses for you", seen == [("xhigh".to_string(), Some("sonnet".to_string())), ("xhigh".to_string(), Some("opus".to_string()))] && matches!(&last, G::Pause { .. }) && matches!(m.gates[&1].phase, CheckPhase::Paused(_)));
+        let mut m2 = AutoMem::default();
+        m2.gates = m.gates.clone();
+        gate_look(&mut m2, &gb, &one(C::Busy), true, now);
+        check("gate: working on a paused step again gives it fix rounds again", m2.gates[&1].phase == CheckPhase::Fixing && m2.gates[&1].attempt.fixes == 0);
+
+        // a sibling chat may have broken the check
+        let mut m = AutoMem::default();
+        m.siblings_busy = true;
+        m.gate_begin(1, &ctx(), now);
+        check("gate: a failure in files that aren't the step's waits for the other chats", m.gate_decide(1, End::Finished, Some(bad(&["src/other.rs"])), &ctx(), now) == G::WaitForSiblings && m.gates[&1].phase == CheckPhase::Waiting && m.gates[&1].attempt.fixes == 0);
+        check("...nothing runs while they work, and the board doesn't advance", gate_look(&mut m, &gb, &Default::default(), true, now + 9.0 * h).is_empty());
+        m.siblings_busy = false;
+        check("...the check runs again when they are done", gate_look(&mut m, &gb, &Default::default(), true, now + 9.0 * h) == run());
+        m.gate_begin(1, &ctx(), now + 9.0 * h);
+        check("...and then it is the step's", matches!(m.gate_decide(1, End::Finished, Some(bad(&["src/other.rs"])), &ctx(), now), G::Fix { .. }));
+
+        // stopped early
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb, &one(C::Busy), true, now);
+        gate_look(&mut m, &gb, &one(C::Failed), true, now);
+        check("gate: a chat that stopped early is retried one level up", gate_look(&mut m, &gb, &one(C::Failed), true, now + g) == [GateAct::Stopped(1)]
+            && m.gate_decide(1, End::StoppedEarly, None, &ctx(), now) == G::Retry { effort: "high".into(), model: Some("sonnet".into()) });
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb, &one(C::Busy), false, now);
+        gate_look(&mut m, &gb, &one(C::Failed), false, now);
+        check("...only with auto-advance on", gate_look(&mut m, &gb, &one(C::Failed), false, now + g).is_empty());
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &gb_done, &one(C::Busy), true, now);
+        gate_look(&mut m, &gb_done, &one(C::Failed), true, now);
+        check("...and not once the step is marked done", gate_look(&mut m, &gb_done, &one(C::Failed), true, now + g).is_empty());
+        let top = GateCtx { effort: Some("xhigh"), model: Some("opus"), files: None, command: "cargo test" };
+        check("...at the top it pauses the step", matches!(AutoMem::default().gate_decide(1, End::StoppedEarly, None, &top, now), G::Pause { .. }));
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx(), now);
+        check("gate: a check that can't start pauses the step", matches!(m.gate_decide(1, End::Finished, Some(CheckResult { outcome: Outcome::NotStarted("no shell".into()), tail: String::new(), files: vec![] }), &ctx(), now), G::Pause { .. }));
+        check("gate: a step that left the board loses its gate", { let mut m = AutoMem::default(); m.gate_begin(9, &ctx(), now); gate_look(&mut m, &gb, &Default::default(), true, now); m.gates.is_empty() });
+
+        // the board waits for a check that is still running
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &open, &open_t, true, None, false, now);
+        m.gate_begin(2, &ctx(), now);
+        auto_step(&mut m, &done, &done_t, true, None, false, now + s);
+        check("gate: the next stage doesn't start while a check runs", auto_step(&mut m, &done, &done_t, true, None, false, now + 3.0 * s).is_empty());
+        m.gate_decide(2, End::Finished, Some(ok_r), &ctx(), now + 3.0 * s);
+        auto_step(&mut m, &done, &done_t, true, None, false, now + 3.0 * s);
+        check("...it starts once the check passed", ids(&auto_step(&mut m, &done, &done_t, true, None, false, now + 4.0 * s)) == [3, 4]);
+    }
     println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
     ok
 }
@@ -600,10 +859,29 @@ fn effort_line(line: &str) -> Option<Option<String>> {
     Some(["low", "medium", "high", "xhigh"].contains(&v.as_str()).then_some(v))
 }
 
+/// `Check: cargo check && cargo test` (also `**Check:**`, the command in backticks). None = not a Check line or nothing after it.
+fn check_line(line: &str) -> Option<String> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    let head = l.get(..6)?;
+    if !head.eq_ignore_ascii_case("check:") { return None; }
+    let rest = l[6..].trim_start_matches(['*', '_']).trim();
+    let rest = rest.strip_prefix('`').and_then(|r| r.strip_suffix('`')).filter(|r| !r.contains('`')).unwrap_or(rest).trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// `Worktree: yes` (also `**Worktree:** yes`). None = not a Worktree line; Some(true) for yes/true, Some(false) for anything else.
+fn worktree_line(line: &str) -> Option<bool> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    let head = l.get(..9)?;
+    if !head.eq_ignore_ascii_case("worktree:") { return None; }
+    let v = l[9..].trim().trim_start_matches(['*', '_']).trim().trim_matches(['.', '*', '_', '`']).trim().to_ascii_lowercase();
+    Some(v == "yes" || v == "true")
+}
+
 /// `Files: src/board.rs, assets/, src/phone.*` (also `**Files:**`, items in backticks, a `.` at the end, `Files: none`). None = not a Files line;
 /// Some(None) = a Files line that isn't only paths separated by commas (words, brackets, spaces inside an item: "`ui.rs` if needed",
 /// "Not `look.rs`"), so nothing on it can be trusted. Paths come out lower case with `/`, without `./` in front or `/` at the end.
-fn files_line(line: &str) -> Option<Option<Vec<String>>> {
+pub(crate) fn files_line(line: &str) -> Option<Option<Vec<String>>> {
     let l = line.trim().trim_start_matches(['*', '_']);
     let head = l.get(..6)?;
     if !head.eq_ignore_ascii_case("files:") { return None; }
@@ -641,7 +919,7 @@ fn glob(p: &[u8], s: &[u8], prefix: bool) -> bool {
 
 /// Two `Files:` paths can name the same file: equal, one is a folder holding the other, or a pattern reaches it. A bare name (no `/`)
 /// is that name in any folder. Two patterns are compared by the text before their first `*` (may say yes when they don't really meet: safe side).
-fn paths_overlap(a: &str, b: &str) -> bool {
+pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
     let anywhere = |x: &str, y: &str| !x.contains('/') && x.contains(['.', '*']) && overlap_at(&format!("*/{x}"), y);
     overlap_at(a, b) || anywhere(a, b) || anywhere(b, a)
 }
@@ -721,6 +999,9 @@ pub fn parse(raw: &str) -> Board {
         if let Some((i, n)) = body.iter().enumerate().find_map(|(i, l)| needs_line(l).map(|n| (i, n))) { s.needs = Some(n); body.remove(i); }
         // `Effort: high` anywhere in the text: the effort its chat starts with (left out of the prompt).
         if let Some((i, e)) = body.iter().enumerate().find_map(|(i, l)| effort_line(l).map(|e| (i, e))) { s.effort = e; body.remove(i); }
+        // `Check: <command>` and `Worktree: yes` anywhere in the text (left out of the prompt).
+        if let Some((i, c)) = body.iter().enumerate().find_map(|(i, l)| check_line(l).map(|c| (i, c))) { s.check = Some(c); body.remove(i); }
+        if let Some((i, w)) = body.iter().enumerate().find_map(|(i, l)| worktree_line(l).map(|w| (i, w))) { s.worktree = w; body.remove(i); }
         // `Agent: <name>` as the first written line of a step suggests the agent its chat runs as.
         if let Some(i) = body.iter().position(|l| !l.trim().is_empty()) { if let Some(a) = agent_line(body[i]) { s.agent = Some(a); body.remove(i); } }
         // `Area: <name>` as the last written line files the step's chat under that area.
@@ -748,7 +1029,7 @@ pub fn parse(raw: &str) -> Board {
                 flush(&mut cur, &mut b);
                 if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {id} appears twice")); }
                 match stages.last_mut() { Some((s, _)) => s.steps.push(id), None => lead.push(id) }
-                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, effort: None, files: None }, vec![]));
+                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, effort: None, check: None, worktree: false, files: None }, vec![]));
             }
             other => {
                 if let Some(Err(e)) = other { b.errors.push(e); }
@@ -763,6 +1044,7 @@ pub fn parse(raw: &str) -> Board {
     b.stages = lead.into_iter().map(|id| Stage { steps: vec![id], ..Default::default() })
         .chain(stages.into_iter().filter(|(s, _)| !s.steps.is_empty()).map(|(mut s, note)| { s.note = note.join("\n").trim().to_string(); s })).collect();
     check_needs(&mut b);
+    b.check = intro.iter().find_map(|l| check_line(l));
     b.intro = intro.iter().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_string();
     b
 }
@@ -883,6 +1165,8 @@ pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project
 Optional: when one of the project's Claude Code agents (`.claude/agents/*.md` or `~/.claude/agents/*.md`) fits a step, put `Agent: <its name>` as the first line under that step's heading; the dashboard starts the step's chat as that agent. Use only agents that exist; leave the line out otherwise.\n\n\
 Every step has a `Files:` line (any line of its text, not the last): the files and folders it will edit, separated by commas, and nothing else on that line, e.g. `Files: src/board.rs, src/backend.rs, assets/icons/, src/phone.*` (paths from the project folder; a bare name like `ui.rs` means that name in any folder; a folder covers everything in it, `*` matches any characters, case doesn't matter; `Files: none` = it edits no files). The dashboard reads it to decide what may run together: a step with this line waits only for its `Needs:` steps and for unfinished steps whose files overlap its own (a started step holds its files until it is [x]; of two that overlap, the one earlier on the board goes first). Only paths go on that line: a line with words, brackets or notes in it (`ui.rs` if needed, not `look.rs`) can't be read and counts as touching every file, and a step without a readable line waits for every step of the stages before its own. Put notes about files on another line.\n\n\
 Every step also has an `Effort: low|medium|high|xhigh` line (any line of its text, not the last): the effort its chat starts with. low = docs/board/config edits, lookups; medium = clear-spec feature; high = multi-file change or debugging; xhigh = bug that survived a fix, or a design decision.\n\n\
+Optional: `Check: <shell command>` in the board's notes (above the first step) is the check run for every step; the same line in a step overrides it for that step; `Check: none` skips it. `Worktree: yes` on a step runs its chat in its own git worktree. Neither line is part of the step's prompt.
+
 Optional: `Needs: 3, 5` (any line of the step's text, not the last) lists the steps whose finished result this one uses: they must be done before it starts. It is the only way to say that: sharing files is not a need (the `Files:` lines handle that), so a step with a readable `Files:` line and no `Needs:` line can start at once. Without it, a step with no readable `Files:` line waits for every step of the stages before its own; when it really needs only some of them, write the line (`Needs: none` = it can start at once). Ids must exist and not wait on each other.\n\n\
 Every step ends with `Area: <name>` as its last line (after any `Model:` line): the area of the project its chat is filed under. Use one of the project's existing areas; a new name creates one.\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
@@ -1060,6 +1344,35 @@ mod tests {
         assert_eq!(b.steps[1].needs, Some(vec![]));
         assert_eq!((b.steps[2].needs.clone(), b.steps[2].body.as_str()), (None, "Needs: the parser"));
         assert_eq!((b.steps[3].needs.clone(), b.steps[3].body.as_str()), (Some(vec![2]), "more"));
+    }
+
+    #[test]
+    fn check_and_worktree_lines() {
+        let b = parse("# Board: X
+Check: `cargo check && cargo test`
+
+## [ ] 1. A
+Do it.
+Area: X
+## [ ] 2. B
+**Check:** cargo build
+Worktree: yes
+more
+## [ ] 3. C
+Check: none
+Worktree: no
+## [ ] 4. D
+Check:
+");
+        assert_eq!(b.check.as_deref(), Some("cargo check && cargo test"));
+        assert_eq!((b.check_for(1), b.check_for(2), b.check_for(3)), (Some("cargo check && cargo test"), Some("cargo build"), None));
+        assert_eq!((b.steps[0].check.clone(), b.steps[0].worktree, b.steps[0].body.as_str()), (None, false, "Do it."));
+        assert_eq!((b.steps[1].worktree, b.steps[1].body.as_str()), (true, "more"));
+        assert_eq!((b.steps[2].worktree, b.steps[2].body.as_str()), (false, ""));
+        assert_eq!((b.steps[3].check.clone(), b.steps[3].body.as_str()), (None, "Check:"));
+        assert_eq!(parse("## [ ] 1. A
+Check: x
+").check, None);
     }
 
     #[test]
