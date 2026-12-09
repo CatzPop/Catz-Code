@@ -1562,12 +1562,14 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         };
 
         // Composer + pending prompts at the bottom.
+        let under_head = ui.available_height();
         egui::Panel::bottom("composer").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 14 })).show(ui, |ui| {
             if let Some(c) = &chat {
                 let pending: Vec<_> = c.pending.iter().filter(|p| !self.answered.contains(&p.request_id)).cloned().collect();
                 if !pending.is_empty() {
                     // Tall prompts (long commands, several questions) scroll here instead of pushing the composer off-screen.
-                    let max_h = (ui.ctx().content_rect().height() * 0.5).max(160.0);
+                    // In a low window they stop where the composer needs its room, so nothing is drawn over the header.
+                    let max_h = (ui.ctx().content_rect().height() * 0.5).max(160.0).min(under_head - 130.0).max(100.0);
                     egui::ScrollArea::vertical().id_salt(("pending", id)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                         for p in &pending {
                             self.req_owner.insert(p.request_id.clone(), id.to_string());
@@ -1609,14 +1611,16 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         });
 
         // Subagents
-        if ready_feed && !feed.subagents.is_empty() {
+        // A prompt waiting for an answer comes first: with too little room left above it the list is left out instead of drawn over it.
+        let over_composer = ui.available_height();
+        if ready_feed && !feed.subagents.is_empty() && over_composer >= 90.0 {
             egui::Panel::top("agents").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 0, bottom: 6 })).show(ui, |ui| {
                 egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let running = feed.subagents.iter().filter(|a| a.state == "running").count();
                     let title = if running > 0 { format!("🤖 Subagents · {running} running · {} total", feed.subagents.len()) } else { format!("🤖 Subagents · {}", feed.subagents.len()) };
                     let r = egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(if running > 0 { BUSY } else { DIM })).id_salt("agents_hdr").open(Some(self.agents_open)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height(160.0).id_salt("agents_scroll").show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height((over_composer - 66.0).clamp(24.0, 160.0)).id_salt("agents_scroll").show(ui, |ui| {
                             for a in &feed.subagents {
                                 ui.horizontal(|ui| {
                                     let col = match a.state { "running" => BUSY, "done" => OK, _ => DONE };
