@@ -125,6 +125,19 @@ pub fn merge(project: &Path, step: u32) -> Result<Merged, String> {
     Ok(Merged::Conflict(files))
 }
 
+/// The commit a step's work is compared with: where branch `board/<step>` left the branch of the main tree. Once nothing separates
+/// the two (no commit yet, or merged), the commit the branch was made from: the oldest entry of its reflog. None = no such branch
+/// (or no reflog to tell).
+pub fn base(project: &Path, step: u32) -> Option<String> {
+    let branch = branch_name(step);
+    if !branch_exists(project, &branch) { return None; }
+    if !is_ancestor(project, &branch, "HEAD") {
+        if let Ok(b) = git_ok(project, &["merge-base", "HEAD", &branch]) { if !b.is_empty() { return Some(b); } }
+    }
+    let log = git_ok(project, &["log", "-g", "--format=%H", &format!("refs/heads/{branch}")]).unwrap_or_default();
+    log.lines().last().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+}
+
 /// Remove the step's worktree (never forced: refuses when it has uncommitted changes) and delete its branch when it is
 /// merged into HEAD. An unmerged branch is kept so no work is lost. Returns whether the branch was deleted.
 pub fn remove(project: &Path, step: u32) -> Result<bool, String> {
@@ -265,6 +278,56 @@ mod tests {
         std::fs::write(wt.join("a.txt"), "edited\n").unwrap();
         assert!(remove(&p, 6).unwrap_err().contains("uncommitted"));
         assert!(wt.exists());
+        cleanup(&p);
+    }
+
+    #[test]
+    fn base_is_where_the_branch_started_also_after_the_merge() {
+        // Paths as `changes::touched` gives them: lower case, whatever the file is really called.
+        let diff = |wt: &Path, base: &str| crate::changes::diff(&wt.to_string_lossy(), base, &["a.txt".to_string(), "sub/b.txt".to_string()]);
+        // Fast-forward: the main tree doesn't move while the step works.
+        let p = repo("base-ff");
+        let start = git_ok(&p, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(base(&p, 1), None, "no branch yet");
+        let wt = create(&p, 1).unwrap();
+        assert_eq!(base(&p, 1), Some(start.clone()), "nothing committed yet");
+        std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+        std::fs::create_dir_all(wt.join("Sub")).unwrap();
+        std::fs::write(wt.join("Sub/B.txt"), "b\n").unwrap();
+        let d = diff(&wt, &base(&p, 1).unwrap());
+        assert!(d.contains("+two") && d.contains("new file (untracked): Sub/B.txt"), "work that isn't committed yet shows: {d}");
+        commit(&wt, "work");
+        assert_eq!(diff(&wt, "HEAD"), "", "against HEAD a committed step shows nothing");
+        let d = diff(&wt, &base(&p, 1).unwrap());
+        assert!(d.contains("+two") && d.contains("+b"), "committed work shows, whatever the case of its path: {d}");
+        assert_eq!(merge(&p, 1).unwrap(), Merged::FastForward);
+        assert_eq!(base(&p, 1), Some(start.clone()), "after a fast-forward merge");
+        assert!(diff(&wt, &base(&p, 1).unwrap()).contains("+two"));
+        cleanup(&p);
+        // Merge commit: the main tree moved on meanwhile.
+        let p = repo("base-mc");
+        let start = git_ok(&p, &["rev-parse", "HEAD"]).unwrap();
+        let wt = create(&p, 2).unwrap();
+        std::fs::write(wt.join("a.txt"), "two\n").unwrap();
+        commit(&wt, "work");
+        std::fs::write(p.join("c.txt"), "c\n").unwrap();
+        commit(&p, "main moves on");
+        assert_eq!(base(&p, 2), Some(start.clone()), "before the merge");
+        assert_eq!(merge(&p, 2).unwrap(), Merged::Merge);
+        assert_eq!(base(&p, 2), Some(start.clone()), "after a merge commit");
+        let d = diff(&wt, &base(&p, 2).unwrap());
+        assert!(d.contains("+two") && !d.contains("c.txt"), "{d}");
+        cleanup(&p);
+        // The branch took the main tree in (a conflict resolved in the worktree): only what the branch adds is compared.
+        let p = repo("base-in");
+        let wt = create(&p, 3).unwrap();
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+        commit(&wt, "work");
+        std::fs::write(p.join("a.txt"), "main\n").unwrap();
+        commit(&p, "main moves on");
+        let main = git_ok(&p, &["rev-parse", "HEAD"]).unwrap();
+        git_ok(&wt, &["merge", "-q", "--no-edit", "main"]).unwrap();
+        assert_eq!(base(&p, 3), Some(main), "what the main tree already has is not the step's work");
         cleanup(&p);
     }
 

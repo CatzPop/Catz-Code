@@ -131,6 +131,11 @@ pub fn token_totals(sessions: &[SessionView], projects: &[Project], chat_topics:
     t
 }
 
+/// The board step whose git worktree (`worktree::dir`) a chat runs in: its paths are relative to that folder, not to the project.
+pub fn chat_worktree(project: &str, cwd: &str, board_step: Option<u32>) -> Option<u32> {
+    board_step.filter(|id| same_path(cwd, &crate::worktree::dir(std::path::Path::new(project), *id).to_string_lossy()))
+}
+
 /// A chat's touched paths with the ones outside its step's `Files:` (`files`: None = no step or an unreadable line: nothing is out of scope).
 pub fn chat_changes(touched: Vec<String>, files: Option<&[String]>) -> ChatChanges {
     let out_of_scope = match files {
@@ -967,14 +972,16 @@ impl Backend {
             let Some(path) = self.transcripts.lock().unwrap().find(&s.session_id) else { continue };
             let Ok(md) = fs::metadata(&path) else { continue };
             let project = project_key(&snap.projects, &s.cwd).unwrap_or_else(|| s.cwd.clone());
-            let sig = (md.len(), mtime_ms(&md) as u64, project.clone());
+            // A step's chat in its own git worktree names its files from there (as its `Files:` line does), not from the project folder.
+            let root = if chat_worktree(&project, &s.cwd, s.board_step).is_some() { s.cwd.clone() } else { project.clone() };
+            let sig = (md.len(), mtime_ms(&md) as u64, root.clone());
             let cached = self.changes_parsed.lock().unwrap().get(&s.session_id).filter(|(g, _)| *g == sig).map(|(_, t)| t.clone());
             let touched = match cached {
                 Some(t) => t,
                 None => {
                     let Some(text) = crate::console::read_file_tail(&path, 8 * 1024 * 1024) else { continue };
                     let lines: Vec<Value> = text.lines().filter(|l| l.contains("\"tool_use\"")).filter_map(|l| serde_json::from_str(l).ok()).collect();
-                    let t = crate::changes::touched(&lines, &project);
+                    let t = crate::changes::touched(&lines, &root);
                     self.changes_parsed.lock().unwrap().insert(s.session_id.clone(), (sig, t.clone()));
                     t
                 }
@@ -1008,10 +1015,20 @@ impl Backend {
                 let project = project_key(&snap.projects, &s.cwd).unwrap_or_else(|| s.cwd.clone());
                 // A path outside the project (absolute) is not in this repo's diff.
                 let paths: Vec<String> = (if out_of_scope { &c.out_of_scope } else { &c.touched }).iter().filter(|p| !p.contains(':') && !p.starts_with('/')).cloned().collect();
-                Some((project, paths))
+                let worktree = chat_worktree(&project, &s.cwd, s.board_step).map(|step| (step, s.cwd.clone()));
+                Some((project, worktree, paths))
             };
             let text = match paths_of() {
-                Some((project, paths)) if !paths.is_empty() => crate::changes::diff(&project, &paths),
+                // A step in its own worktree commits its work there, so against HEAD it always looks unchanged: it is compared with the commit its branch started from.
+                Some((project, Some((step, dir)), paths)) if !paths.is_empty() => {
+                    let branch = crate::worktree::branch_name(step);
+                    if !std::path::Path::new(&dir).is_dir() { format!("The worktree of {branch} is gone, so its changes can't be shown here. What was merged is in the main tree's history.") }
+                    else {
+                        let text = crate::changes::diff(&dir, crate::worktree::base(std::path::Path::new(&project), step).as_deref().unwrap_or("HEAD"), &paths);
+                        if text.trim().is_empty() { format!("No changes on {branch} since it started.") } else { text }
+                    }
+                }
+                Some((project, None, paths)) if !paths.is_empty() => crate::changes::diff(&project, "HEAD", &paths),
                 _ => String::new(),
             };
             let text = if text.trim().is_empty() { "No changes against HEAD.".to_string() } else { text };
@@ -2699,5 +2716,20 @@ mod tests {
         assert_eq!(c.out_of_scope, vec!["src/b.rs".to_string()]);
         assert_eq!(c.touched, touched);
         assert_eq!(super::chat_changes(touched.clone(), Some(&[])).out_of_scope, touched, "Files: none = everything is out of scope");
+    }
+
+    #[test]
+    fn worktree_chat_changes_are_relative_to_its_worktree() {
+        use serde_json::json;
+        let (project, cwd) =("D:\\Proj", "D:\\Proj\\.worktrees\\board-7");
+        let lines = vec![json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"Edit","input":{"file_path":"D:\\Proj\\.worktrees\\board-7\\src\\x.rs"}}]}})];
+        let root = |step| if super::chat_worktree(project, cwd, step).is_some() { cwd } else { project };
+        let c = super::chat_changes(crate::changes::touched(&lines, root(Some(7))), Some(&["src/x.rs".to_string()]));
+        assert_eq!(c.touched, vec!["src/x.rs".to_string()], "listed as the step names it, not under .worktrees/");
+        assert!(c.out_of_scope.is_empty(), "{:?}", c.out_of_scope);
+        assert_eq!(super::chat_worktree(project, "d:/proj/.worktrees/board-7/", Some(7)), Some(7), "slashes and case don't matter");
+        assert_eq!(super::chat_worktree(project, project, Some(7)), None, "a step's chat in the project folder");
+        assert_eq!(super::chat_worktree(project, cwd, None), None, "not a board chat");
+        assert_eq!(super::chat_worktree(project, cwd, Some(8)), None, "another step's folder");
     }
 }

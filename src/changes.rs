@@ -75,13 +75,15 @@ pub fn out_of_scope(touched: &[String], files_line: &str) -> Vec<String> {
     }).cloned().collect()
 }
 
-/// `git diff` text (against HEAD) for `paths` in `project`, plus a line per untracked file among them. Empty paths = empty text.
-/// Runs git and waits: call from a backend thread. A git failure comes back as text, not a panic.
-pub fn diff(project: &str, paths: &[String]) -> String {
+/// `git diff` text for `paths` in `root` against the commit `base` (`HEAD` = what isn't committed yet), plus a line per untracked file among them.
+/// Empty paths = empty text. Runs git and waits: call from a backend thread. A git failure comes back as text, not a panic.
+pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     if paths.is_empty() { return String::new(); }
+    // The paths are lower case (`touched`), and git matches a path by exact case unless told otherwise.
+    let specs: Vec<String> = paths.iter().map(|p| format!(":(icase,literal){p}")).collect();
     let run = |args: &[&str]| -> String {
         let mut c = Command::new("git");
-        c.current_dir(project).args(args).arg("--").args(paths);
+        c.current_dir(root).args(args).arg("--").args(&specs);
         #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
         match c.output() {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -89,7 +91,7 @@ pub fn diff(project: &str, paths: &[String]) -> String {
             Err(e) => format!("git failed: {e}"),
         }
     };
-    let mut text = run(&["diff", "--no-color", "HEAD"]);
+    let mut text = run(&["diff", "--no-color", base]);
     for f in run(&["ls-files", "--others", "--exclude-standard"]).lines().filter(|l| !l.is_empty()) { text.push_str(&format!("new file (untracked): {f}\n")); }
     text
 }
@@ -129,7 +131,7 @@ mod tests {
 
     #[test]
     fn diff_empty_and_bad_dir() {
-        assert_eq!(diff(".", &[]), "");
-        assert!(diff("D:/definitely/not/here", &["a".into()]).starts_with("git failed"));
+        assert_eq!(diff(".", "HEAD", &[]), "");
+        assert!(diff("D:/definitely/not/here", "HEAD", &["a".into()]).starts_with("git failed"));
     }
 }
