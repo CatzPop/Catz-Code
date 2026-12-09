@@ -11,7 +11,8 @@ const HOUR: f64 = 3600e3;
 const DAY: f64 = 24.0 * HOUR;
 /// Message ids are kept this long (by event time) so a file read again from the start isn't counted twice.
 const KEEP_IDS_H: i64 = 60 * 24;
-const MAGIC: &[u8; 4] = b"CTH1";
+const MAGIC: &[u8; 4] = b"CTH2";
+const MAGIC_V1: &[u8; 4] = b"CTH1";
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -23,8 +24,15 @@ pub struct History {
     pub hours: BTreeMap<i64, Window>,
     files: HashMap<String, u64>,
     ids: HashMap<u64, i64>,
+    /// Chat (session) id -> totals, same dedup as `hours`. Kept forever.
+    sessions: HashMap<String, Tokens>,
+    /// A v1 file had no per-chat totals: the next scan re-reads every transcript for `sessions` only.
+    backfill: bool,
     dirty: bool,
 }
+
+/// Token totals of one chat.
+pub type Tokens = Window;
 
 /// One bar of a chart: its label, a longer label for the tooltip, the totals.
 #[derive(Clone, Default, Debug)]
@@ -54,8 +62,8 @@ fn fnv(s: &str) -> u64 { s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as 
 
 fn add_to(w: &mut Window, x: &Window) { w.input += x.input; w.output += x.output; w.cache_read += x.cache_read; w.cache_write += x.cache_write; w.requests += x.requests; }
 
-/// One assistant line's (message id, time, usage), or None.
-fn parse_line(line: &str) -> Option<(Option<String>, f64, Window)> {
+/// One assistant line's (message id, session id, time, usage), or None.
+fn parse_line(line: &str) -> Option<(Option<String>, Option<String>, f64, Window)> {
     if !line.contains("\"usage\"") || !line.contains("\"assistant\"") { return None; }
     let e: Value = serde_json::from_str(line).ok()?;
     if vstr(&e, "type") != Some("assistant") { return None; }
@@ -65,22 +73,48 @@ fn parse_line(line: &str) -> Option<(Option<String>, f64, Window)> {
     let ts = vstr(&e, "timestamp").and_then(parse_iso)?;
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     let id = vstr(m, "id").or(vstr(&e, "requestId")).map(String::from);
-    Some((id, ts, Window { input: n("input_tokens"), output: n("output_tokens"), cache_read: n("cache_read_input_tokens"), cache_write: n("cache_creation_input_tokens"), requests: 1 }))
+    let sid = vstr(&e, "sessionId").map(String::from);
+    Some((id, sid, ts, Window { input: n("input_tokens"), output: n("output_tokens"), cache_read: n("cache_read_input_tokens"), cache_write: n("cache_creation_input_tokens"), requests: 1 }))
 }
 
 impl History {
     /// Count one message; false if its id was already counted.
-    fn add(&mut self, id: Option<&str>, ts: f64, w: &Window) -> bool {
+    fn add(&mut self, id: Option<&str>, sid: Option<&str>, ts: f64, w: &Window) -> bool {
         let h = (ts / HOUR).floor() as i64;
         if let Some(id) = id { if self.ids.insert(fnv(id), h).is_some() { return false; } }
         add_to(self.hours.entry(h).or_default(), w);
+        if let Some(sid) = sid { add_to(self.sessions.entry(sid.to_string()).or_default(), w); }
         if self.since == 0.0 || ts < self.since { self.since = ts; }
         self.dirty = true;
         true
     }
 
+    /// Total tokens per chat (session id), from every transcript ever read, also ones Claude Code deleted since.
+    pub fn per_session(&self) -> HashMap<String, Tokens> { self.sessions.clone() }
+
+    /// Re-read every transcript once, adding to `sessions` only (hours already hold these lines).
+    fn backfill_sessions(&mut self) {
+        let mut found = vec![];
+        crate::usage::walk(&projects_dir(), &mut found);
+        let mut seen = HashSet::new();
+        for (path, size, _) in found {
+            let key = path.to_string_lossy().into_owned();
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+            let Some((text, new_off)) = read_from(&path, 0, size) else { continue };
+            for line in text.split('\n') {
+                let Some((id, sid, _, w)) = parse_line(line) else { continue };
+                if let Some(id) = &id { if !seen.insert(fnv(id)) { continue; } }
+                if let Some(sid) = sid.or_else(|| stem.clone()) { add_to(self.sessions.entry(sid).or_default(), &w); }
+            }
+            self.files.insert(key, new_off);
+        }
+        self.backfill = false;
+        self.dirty = true;
+    }
+
     /// Read what was appended to every transcript since the last scan. The first one reads everything (several GB).
     pub fn scan(&mut self) {
+        if self.backfill { self.backfill_sessions(); }
         let mut found = vec![];
         crate::usage::walk(&projects_dir(), &mut found);
         let mut present = HashSet::new();
@@ -90,8 +124,9 @@ impl History {
             present.insert(key.clone());
             if size == off { continue; }
             let Some((text, new_off)) = read_from(&path, off, size) else { continue };
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
             for line in text.split('\n') {
-                if let Some((id, ts, w)) = parse_line(line) { self.add(id.as_deref(), ts, &w); }
+                if let Some((id, sid, ts, w)) = parse_line(line) { self.add(id.as_deref(), sid.as_deref().or(stem.as_deref()), ts, &w); }
             }
             self.files.insert(key, new_off);
             self.dirty = true;
@@ -140,6 +175,12 @@ impl History {
         }
         o.extend_from_slice(&(self.ids.len() as u32).to_le_bytes());
         for (id, h) in &self.ids { o.extend_from_slice(&id.to_le_bytes()); o.extend_from_slice(&h.to_le_bytes()); }
+        o.extend_from_slice(&(self.sessions.len() as u32).to_le_bytes());
+        for (k, w) in &self.sessions {
+            o.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            o.extend_from_slice(k.as_bytes());
+            for v in [w.input, w.output, w.cache_read, w.cache_write, w.requests] { o.extend_from_slice(&v.to_le_bytes()); }
+        }
         o
     }
 
@@ -186,7 +227,7 @@ fn decode(b: &[u8]) -> Option<History> {
         fn u64(&mut self) -> Option<u64> { Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?)) }
     }
     let mut r = R { b, i: 0 };
-    if r.take(4)? != MAGIC { return None; }
+    let v1 = match r.take(4)? { m if m == MAGIC => false, m if m == MAGIC_V1 => true, _ => return None };
     let mut h = History { since: f64::from_bits(r.u64()?), ..Default::default() };
     for _ in 0..r.u32()? {
         let k = r.u64()? as i64;
@@ -198,6 +239,12 @@ fn decode(b: &[u8]) -> Option<History> {
         h.files.insert(k, r.u64()?);
     }
     for _ in 0..r.u32()? { let id = r.u64()?; h.ids.insert(id, r.u64()? as i64); }
+    if v1 { h.backfill = true; h.dirty = true; return Some(h); }
+    for _ in 0..r.u32()? {
+        let n = r.u32()? as usize;
+        let k = String::from_utf8(r.take(n)?.to_vec()).ok()?;
+        h.sessions.insert(k, Window { input: r.u64()?, output: r.u64()?, cache_read: r.u64()?, cache_write: r.u64()?, requests: r.u64()? });
+    }
     Some(h)
 }
 
@@ -264,10 +311,10 @@ mod tests {
     fn dedup_and_roundtrip() {
         let mut h = History::default();
         let t = 1_780_000_000_000.0;
-        assert!(h.add(Some("msg_a"), t, &w(10)));
-        assert!(!h.add(Some("msg_a"), t + 5.0, &w(10)), "same id twice counts once");
-        assert!(h.add(Some("msg_b"), t + HOUR, &w(5)));
-        assert!(h.add(None, t, &w(1)));
+        assert!(h.add(Some("msg_a"), Some("s1"), t, &w(10)));
+        assert!(!h.add(Some("msg_a"), Some("s1"), t + 5.0, &w(10)), "same id twice counts once");
+        assert!(h.add(Some("msg_b"), Some("s2"), t + HOUR, &w(5)));
+        assert!(h.add(None, Some("s1"), t, &w(1)));
         h.files.insert("C:\\x\\a.jsonl".into(), 1234);
         let back = decode(&h.encode()).unwrap();
         assert_eq!(back.hours.len(), 2);
@@ -276,6 +323,20 @@ mod tests {
         assert_eq!(back.ids.len(), 2);
         assert_eq!(back.since, t);
         assert!(decode(b"nope").is_none());
+        let ps = back.per_session();
+        assert_eq!((ps["s1"].output, ps["s1"].requests, ps["s2"].output), (11, 2, 5), "per chat, deduped, survives save/load");
+    }
+
+    #[test]
+    fn reads_v1_file() {
+        let mut h = History::default();
+        h.add(Some("a"), Some("s1"), 1_780_000_000_000.0, &w(10));
+        let mut b = h.encode();
+        b.truncate(b.len() - 4 - (4 + 2 + 40)); // drop the sessions section
+        b[..4].copy_from_slice(MAGIC_V1);
+        let old = decode(&b).unwrap();
+        assert_eq!(old.hours.len(), 1);
+        assert!(old.backfill && old.per_session().is_empty(), "old file: totals per chat come from a re-read");
     }
 
     #[test]
@@ -284,10 +345,10 @@ mod tests {
         let noon = days_from_civil(2026, 11, 30) as f64 * DAY + 12.0 * HOUR;
         let off = -5.0 * HOUR;
         let mut h = History::default();
-        h.add(Some("a"), noon - HOUR, &w(100)); // today
-        h.add(Some("b"), days_from_civil(2026, 11, 30) as f64 * DAY + 3.0 * HOUR, &w(7)); // 03:00 UTC = 22:00 local the day before
-        h.add(Some("c"), days_from_civil(2026, 10, 15) as f64 * DAY, &w(50)); // October
-        h.add(Some("d"), noon - 400.0 * DAY, &w(9999)); // older than the year view
+        h.add(Some("a"), None, noon - HOUR, &w(100)); // today
+        h.add(Some("b"), None, days_from_civil(2026, 11, 30) as f64 * DAY + 3.0 * HOUR, &w(7)); // 03:00 UTC = 22:00 local the day before
+        h.add(Some("c"), None, days_from_civil(2026, 10, 15) as f64 * DAY, &w(50)); // October
+        h.add(Some("d"), None, noon - 400.0 * DAY, &w(9999)); // older than the year view
         let v = h.view(noon, off, true);
         assert_eq!(v.days7.last().unwrap().w.output, 100);
         assert_eq!(v.days7[5].w.output, 7);
