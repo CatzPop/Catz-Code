@@ -84,6 +84,54 @@ pub struct Snapshot {
     pub last_action: HashMap<String, String>,
     /// Chats whose last turn stopped early (usage limit / API error), live or closed: the home view paints them red.
     pub stopped_early: HashSet<String>,
+    /// Files each chat touched and which of them lie outside its board step's `Files:` (`changes.rs`), by session id. Only recent chats with edits.
+    pub changes: Arc<HashMap<String, ChatChanges>>,
+    /// Saved token totals (`history.rs`) per board step and per area.
+    pub tokens: Arc<TokenTotals>,
+}
+
+/// What one chat changed: every path it touched (project-relative, lower case, `/`) and the ones its step's `Files:` line doesn't cover.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatChanges { pub touched: Vec<String>, pub out_of_scope: Vec<String> }
+
+/// Tokens of the chats of each board step (project path -> step id) and of each area (project path -> area path; a chat counts in
+/// its area and in every parent area above it).
+#[derive(Clone, Debug, Default)]
+pub struct TokenTotals {
+    pub by_step: HashMap<String, HashMap<u32, crate::history::Tokens>>,
+    pub by_area: HashMap<String, HashMap<String, crate::history::Tokens>>,
+}
+
+fn add_tokens(to: &mut crate::history::Tokens, x: &crate::history::Tokens) { to.input += x.input; to.output += x.output; to.cache_read += x.cache_read; to.cache_write += x.cache_write; to.requests += x.requests; }
+
+/// Sum the saved per-chat totals per board step (chats with a `board_step`) and per area (`chat_topics`: chat -> resolved topic path).
+pub fn token_totals(sessions: &[SessionView], projects: &[Project], chat_topics: &HashMap<String, String>, per_session: &HashMap<String, crate::history::Tokens>) -> TokenTotals {
+    let mut t = TokenTotals::default();
+    for s in sessions {
+        let Some(w) = per_session.get(&s.session_id) else { continue };
+        let Some(key) = project_key(projects, &s.cwd) else { continue };
+        if let Some(step) = s.board_step { add_tokens(t.by_step.entry(key.clone()).or_default().entry(step).or_default(), w); }
+        if let Some(path) = chat_topics.get(&s.session_id) {
+            let areas = t.by_area.entry(key).or_default();
+            let mut prefix = String::new();
+            for seg in path.split('/').filter(|s| !s.is_empty()) {
+                if !prefix.is_empty() { prefix.push('/'); }
+                prefix.push_str(seg);
+                add_tokens(areas.entry(prefix.clone()).or_default(), w);
+            }
+        }
+    }
+    t
+}
+
+/// A chat's touched paths with the ones outside its step's `Files:` (`files`: None = no step or an unreadable line: nothing is out of scope).
+pub fn chat_changes(touched: Vec<String>, files: Option<&[String]>) -> ChatChanges {
+    let out_of_scope = match files {
+        None => vec![],
+        Some([]) => crate::changes::out_of_scope(&touched, "Files: none"),
+        Some(f) => crate::changes::out_of_scope(&touched, &format!("Files: {}", f.join(", "))),
+    };
+    ChatChanges { touched, out_of_scope }
 }
 
 /// A chat link as the UI shows it.
@@ -174,6 +222,8 @@ pub struct Backend {
     usage: Mutex<UsageScanner>,
     usage_last: Mutex<crate::usage::UsageSummary>, // last summary; build_state shows it while a scan holds `usage`
     history: Mutex<Arc<crate::history::TokenHistory>>,
+    /// Saved token totals per chat (`History::per_session`), refreshed with `history`.
+    history_sessions: Mutex<Arc<HashMap<String, crate::history::Tokens>>>,
     bg_list: Mutex<Vec<Value>>,
     closed: Mutex<(Instant, Vec<Value>)>,
     titles: Mutex<Titles>,
@@ -219,6 +269,12 @@ pub struct Backend {
     console_out: Mutex<(u64, Arc<HashMap<String, Vec<crate::console::Entry>>>)>,
     /// Parsed transcript tail per chat, reused while the file is unchanged: (len, mtime) -> entries.
     console_parsed: Mutex<HashMap<String, ((u64, u64), Vec<crate::console::Entry>)>>,
+    /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
+    changes_out: Mutex<(u64, Arc<HashMap<String, ChatChanges>>)>,
+    /// Touched paths per chat, reused while its transcript is unchanged: (len, mtime, project) -> paths.
+    changes_parsed: Mutex<HashMap<String, ((u64, u64, String), Vec<String>)>>,
+    /// The `git diff` asked for with `request_diff`: (chat id, text; None while git runs).
+    pub chat_diff: Mutex<Option<(String, Option<String>)>>,
     /// Chats kept until deleted (`kept-chats.json`).
     kept: Mutex<KeptChats>,
     me: std::sync::Weak<Backend>,
@@ -514,6 +570,7 @@ impl Backend {
             usage: Mutex::new(UsageScanner::default()),
             usage_last: Mutex::new(Default::default()),
             history: Mutex::new(Arc::new(Default::default())),
+            history_sessions: Mutex::new(Arc::new(HashMap::new())),
             bg_list: Mutex::new(vec![]),
             closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
             titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
@@ -543,6 +600,9 @@ impl Backend {
             plans: Mutex::new(Arc::new(crate::plan::Plans::load(&plans_file()))),
             console_out: Mutex::new((0, Arc::new(HashMap::new()))),
             console_parsed: Mutex::new(HashMap::new()),
+            changes_out: Mutex::new((0, Arc::new(HashMap::new()))),
+            changes_parsed: Mutex::new(HashMap::new()),
+            chat_diff: Mutex::new(None),
             kept: Mutex::new(KeptChats::load(&kept_file())),
         });
         b.clone().spawn_threads(rx, jrx);
@@ -577,6 +637,7 @@ impl Backend {
             let mut h = History::load(&path);
             let passive = PASSIVE.load(Ordering::Relaxed);
             *b.history.lock().unwrap() = Arc::new(h.view(now_ms(), local_offset_ms(), passive));
+            *b.history_sessions.lock().unwrap() = Arc::new(h.per_session());
             let mut saved: Option<Instant> = None;
             loop {
                 if b.quitting.load(Ordering::Relaxed) { return; }
@@ -585,6 +646,7 @@ impl Backend {
                     if h.dirty() && saved.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) { h.save(&path); saved = Some(Instant::now()); }
                 }
                 *b.history.lock().unwrap() = Arc::new(h.view(now_ms(), local_offset_ms(), true));
+                *b.history_sessions.lock().unwrap() = Arc::new(h.per_session());
                 b.poke();
                 std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 30 } else { 120 }));
             }
@@ -594,6 +656,12 @@ impl Backend {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.console_tick();
             std::thread::sleep(Duration::from_secs(if b.fast_poll() { 3 } else { 20 }));
+        }); }
+        // Files each recent chat touched (`changes.rs`): parsed from the transcripts, reused while a transcript is unchanged.
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            b.changes_tick();
+            std::thread::sleep(Duration::from_secs(if b.fast_poll() { 4 } else { 20 }));
         }); }
         // Fable weekly limit check (only when the shared reading is stale; the Node dashboard shares the file).
         { let b = self.clone(); std::thread::spawn(move || loop {
@@ -833,6 +901,72 @@ impl Backend {
         let sig = console_sig(&out);
         let changed = { let mut g = self.console_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
         if changed { self.poke(); }
+    }
+
+    /// Refresh `changes_out`: the files each live or recent (24 h) chat touched, from its transcript. Own thread: reads files.
+    fn changes_tick(&self) {
+        let snap = self.snapshot.read().unwrap().clone();
+        let now = now_ms();
+        let mut chats: Vec<&SessionView> = snap.sessions.iter().filter(|s| s.live || s.last_ts.max(s.started_at) > now - 24.0 * 3600e3).collect();
+        chats.sort_by(|a, b| b.last_ts.max(b.started_at).total_cmp(&a.last_ts.max(a.started_at)));
+        chats.truncate(40);
+        let mut out: HashMap<String, ChatChanges> = HashMap::new();
+        for s in chats {
+            if self.quitting.load(Ordering::Relaxed) { return; }
+            let Some(path) = self.transcripts.lock().unwrap().find(&s.session_id) else { continue };
+            let Ok(md) = fs::metadata(&path) else { continue };
+            let project = project_key(&snap.projects, &s.cwd).unwrap_or_else(|| s.cwd.clone());
+            let sig = (md.len(), mtime_ms(&md) as u64, project.clone());
+            let cached = self.changes_parsed.lock().unwrap().get(&s.session_id).filter(|(g, _)| *g == sig).map(|(_, t)| t.clone());
+            let touched = match cached {
+                Some(t) => t,
+                None => {
+                    let Some(text) = crate::console::read_file_tail(&path, 8 * 1024 * 1024) else { continue };
+                    let lines: Vec<Value> = text.lines().filter(|l| l.contains("\"tool_use\"")).filter_map(|l| serde_json::from_str(l).ok()).collect();
+                    let t = crate::changes::touched(&lines, &project);
+                    self.changes_parsed.lock().unwrap().insert(s.session_id.clone(), (sig, t.clone()));
+                    t
+                }
+            };
+            if touched.is_empty() { continue; }
+            let files = s.board_step.and_then(|id| snap.boards.iter().find(|(p, _)| same_path(p, &project)).and_then(|(_, b)| b.steps.iter().find(|st| st.id == id)).and_then(|st| st.files.clone()));
+            out.insert(s.session_id.clone(), chat_changes(touched, files.as_deref()));
+        }
+        { let mut c = self.changes_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut ids: Vec<&String> = out.keys().collect(); ids.sort();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for id in ids { (id, &out[id].touched, &out[id].out_of_scope).hash(&mut h); }
+            h.finish()
+        };
+        let changed = { let mut g = self.changes_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
+        if changed { self.poke(); }
+    }
+
+    /// Ask for the `git diff` of what a chat touched (`out_of_scope`: only the files outside its step's `Files:`).
+    /// The text lands in `chat_diff` (None while git runs); a newer request for another chat drops this reply.
+    pub fn request_diff(&self, chat: &str, out_of_scope: bool) {
+        let chat = chat.to_string();
+        *self.chat_diff.lock().unwrap() = Some((chat.clone(), None));
+        self.job(move |b| {
+            let snap = b.snapshot.read().unwrap().clone();
+            let paths_of = || {
+                let s = snap.sessions.iter().find(|s| s.session_id == chat)?;
+                let c = snap.changes.get(&chat)?;
+                let project = project_key(&snap.projects, &s.cwd).unwrap_or_else(|| s.cwd.clone());
+                // A path outside the project (absolute) is not in this repo's diff.
+                let paths: Vec<String> = (if out_of_scope { &c.out_of_scope } else { &c.touched }).iter().filter(|p| !p.contains(':') && !p.starts_with('/')).cloned().collect();
+                Some((project, paths))
+            };
+            let text = match paths_of() {
+                Some((project, paths)) if !paths.is_empty() => crate::changes::diff(&project, &paths),
+                _ => String::new(),
+            };
+            let text = if text.trim().is_empty() { "No changes against HEAD.".to_string() } else { text };
+            { let mut g = b.chat_diff.lock().unwrap(); if g.as_ref().is_some_and(|(id, _)| *id == chat) { *g = Some((chat.clone(), Some(text))); } }
+            (b.repaint)();
+        });
     }
 
     pub fn link_add(&self, a: &str, b: &str) {
@@ -1187,7 +1321,9 @@ impl Backend {
             if t.is_empty() { None } else { Some((s.session_id.clone(), t)) }
         }).collect();
         let last_action: HashMap<String, String> = out.iter().filter_map(|s| last_action_line(console.get(&s.session_id).map(|v| v.as_slice()), s.last_activity.as_deref()).map(|l| (s.session_id.clone(), l))).collect();
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early };
+        let (changes_sig, changes) = { let c = self.changes_out.lock().unwrap(); (c.0, c.1.clone()) };
+        let tokens = Arc::new(token_totals(&out, &projects, &chat_topics, &self.history_sessions.lock().unwrap()));
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early, changes, tokens };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
@@ -1206,14 +1342,22 @@ impl Backend {
             format!("{:?}{:?}", snap.topics, snap.plans).hash(&mut h);
             let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h);
             console_sig(&snap.console).hash(&mut h);
+            changes_sig.hash(&mut h);
+            let mut st: Vec<(&String, u32, u64, u64)> = snap.tokens.by_step.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w.output, w.input))).collect(); st.sort(); st.hash(&mut h);
+            let mut ar: Vec<(&String, &String, u64, u64)> = snap.tokens.by_area.iter().flat_map(|(k, m)| m.iter().map(move |(a, w)| (k, a, w.output, w.input))).collect(); ar.sort(); ar.hash(&mut h);
             h.finish()
         };
+        // For the phone alerts (`notify.rs`): the chats that are live with their level, and the boards with auto-advance on that stopped for the user.
+        let project_name = |cwd: &str| project_key(&snap.projects, cwd).and_then(|k| snap.projects.iter().find(|p| p.path == k)).map(|p| p.name.clone()).unwrap_or_default();
+        let alert_chats: Vec<(String, String, String, Level)> = snap.sessions.iter().filter(|s| s.live).map(|s| (s.session_id.clone(), project_name(&s.cwd), s.name.clone(), s.level)).collect();
+        let alert_boards: Vec<(String, bool)> = snap.board_auto.on.iter().map(|p| (project_name(p), snap.board_auto.checks.get(p).is_some_and(|m| m.values().any(|c| matches!(c.phase, crate::board::CheckPhase::Paused(_)))))).collect();
         *self.snapshot.write().unwrap() = Arc::new(snap);
         let mut last = self.state_sig.lock().unwrap();
         let notices = !self.notices.lock().unwrap().is_empty();
         if *last != sig || notices { *last = sig; drop(last); (self.repaint)(); } else { drop(last); }
         // The automation's decisions, now that the snapshot they were made from is the current one.
         if hold { return; }
+        if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards); }
         for (project, list) in starts { self.board_start_job(&project, list, false); }
         for (project, id) in continues { self.board_retry(&project, id, None, None); }
         for w in gate_work { self.board_gate_run(w); }
@@ -2405,5 +2549,39 @@ mod tests {
         assert_eq!(super::stop_label("rate_limit", "You've hit your session limit"), "Limit hit");
         assert_eq!(super::stop_label("authentication_failed", "Please run /login · API Error: 403"), "Stopped · login needed");
         assert_eq!(super::stop_label("server_error", "Failed to refresh OAuth token"), "Stopped · error");
+    }
+    fn view(id: &str, cwd: &str, step: Option<u32>) -> super::SessionView {
+        super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(),
+            last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
+            saved_model: None, saved_effort: None, add_dirs: vec![], branch: None, board_step: step }
+    }
+    fn tok(out: u64) -> crate::history::Tokens { crate::history::Tokens { input: 1, output: out, cache_read: 0, cache_write: 0, requests: 1 } }
+
+    #[test]
+    fn tokens_per_step_and_area() {
+        use std::collections::HashMap;
+        let ps = vec![super::Project { name: "P".into(), path: "D:/p".into() }];
+        let sessions = vec![view("a", r"D:\p", Some(7)), view("b", "D:/p", Some(7)), view("c", "D:/p", None), view("d", "E:/other", Some(7)), view("e", "D:/p", Some(8))];
+        let per: HashMap<String, crate::history::Tokens> = [("a", 10), ("b", 5), ("c", 100), ("d", 999)].iter().map(|(k, v)| (k.to_string(), tok(*v))).collect();
+        let topics: HashMap<String, String> = [("a", "Dev/Board"), ("c", "Dev"), ("d", "Dev")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let t = super::token_totals(&sessions, &ps, &topics, &per);
+        let steps = &t.by_step["D:/p"];
+        assert_eq!(steps[&7].output, 15, "two chats of step 7 add up; a chat outside every project and a chat with no totals add nothing");
+        assert_eq!(steps[&7].requests, 2);
+        assert!(!steps.contains_key(&8), "no saved totals for e");
+        let areas = &t.by_area["D:/p"];
+        assert_eq!(areas["Dev/Board"].output, 10);
+        assert_eq!(areas["Dev"].output, 110, "a chat counts in its area and every parent above it");
+        assert!(!t.by_step.contains_key("E:/other") && !t.by_area.contains_key("E:/other"));
+    }
+
+    #[test]
+    fn changes_out_of_scope_follows_the_step_files() {
+        let touched = vec!["src/a.rs".to_string(), "src/b.rs".to_string(), "docs/x.md".to_string()];
+        assert!(super::chat_changes(touched.clone(), None).out_of_scope.is_empty(), "no step or unreadable line: nothing to judge");
+        let c = super::chat_changes(touched.clone(), Some(&["src/a.rs".to_string(), "docs/".to_string()]));
+        assert_eq!(c.out_of_scope, vec!["src/b.rs".to_string()]);
+        assert_eq!(c.touched, touched);
+        assert_eq!(super::chat_changes(touched.clone(), Some(&[])).out_of_scope, touched, "Files: none = everything is out of scope");
     }
 }
