@@ -244,16 +244,25 @@ pub struct Held {
     pub auto: bool,
     pub mode: Option<String>,
     pub model: Option<String>,
+    /// Queued for a 5-hour limit: not before this time (ms: its reset). None = as soon as nothing is paused.
+    pub at: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
-struct Resume { session: String, seen: f64, at: Option<f64>, sent: bool }
+/// When a start held for this pause may go: the 5-hour limit's reset. None for the weekly limit or an unknown reset.
+pub fn queue_time(pause: Option<Pause>) -> Option<f64> { pause.filter(|p| !p.weekly).and_then(|p| p.until) }
 
-/// What the automation remembers about one board while the dashboard runs. Never saved: after a restart nothing starts unasked.
+/// A limit-stopped chat that will be continued at `at`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resume { pub session: String, pub seen: f64, pub at: Option<f64>, pub sent: bool }
+
+/// What the automation remembers about one board while the dashboard runs. Only `gates` (`board-checks.json`) and the queue
+/// (`held` + the continue times of `resume`, `board-auto.json`) are saved: the rest is rebuilt by the first look after a restart.
 #[derive(Clone, Debug, Default)]
 pub struct AutoMem {
     /// `prev` holds a reading from this run.
     baseline: bool,
+    /// A 5-hour pause was in effect at the last look (the edge that queues the ready steps is its start).
+    paused5: bool,
     /// Every step's state at the last settled look.
     prev: std::collections::HashMap<u32, TaskState>,
     pub held: Vec<Held>,
@@ -275,6 +284,17 @@ impl AutoMem {
     pub fn hold(&mut self, h: Held) { if !self.held.iter().any(|x| x.id == h.id) { self.held.push(h); } }
     /// Steps whose limit-stopped chat will be continued by itself, and about when.
     pub fn resume_at(&self) -> std::collections::HashMap<u32, f64> { self.resume.iter().filter(|(_, r)| !r.sent).filter_map(|(id, r)| r.at.map(|t| (*id, t))).collect() }
+    /// What survives a restart: the held starts, and the limit-stopped chats that have a continue time (sorted by step). One that was sent is not kept.
+    pub fn saved_queue(&self) -> (Vec<Held>, Vec<(u32, Resume)>) {
+        let mut r: Vec<(u32, Resume)> = self.resume.iter().filter(|(_, r)| !r.sent && r.at.is_some()).map(|(id, r)| (*id, r.clone())).collect();
+        r.sort_by_key(|x| x.0);
+        (self.held.clone(), r)
+    }
+    /// Put a saved queue back (loaded from `board-auto.json`). The first look drops what no longer fits the board.
+    pub fn restore_queue(&mut self, held: Vec<Held>, resume: Vec<(u32, Resume)>) {
+        for h in held { self.hold(h); }
+        for (id, r) in resume { self.resume.entry(id).or_insert(r); }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,7 +329,24 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
                 for id in cand {
                     // A stage with a failed or to-check task is the user's to sort out first.
                     let sorted_out = b.stage_of(id).is_some_and(|i| !b.stages[i].steps.iter().any(|o| matches!(state(*o), Some(T::Failed | T::Check))));
-                    if sorted_out { mem.hold(Held { id, auto: true, mode: None, model: None }); }
+                    if sorted_out { mem.hold(Held { id, auto: true, mode: None, model: None, at: queue_time(pause) }); }
+                }
+            }
+        }
+    }
+    // The 5-hour limit just paused the board: what is ready now waits for the reset (not on the first look after a start, which only records).
+    let five = pause.is_some_and(|p| !p.weekly && p.until.is_some());
+    if !five { mem.paused5 = false; }
+    else if !mem.paused5 {
+        if !mem.baseline { mem.paused5 = true; }
+        else if !gating {
+            mem.paused5 = true;
+            if auto && !overridden {
+                if let Some(cur) = b.current_stage() {
+                    for id in b.stages[cur].steps.clone() {
+                        let sorted_out = !b.stages[cur].steps.iter().any(|o| matches!(state(*o), Some(T::Failed | T::Check)));
+                        if sorted_out && state(id) == Some(T::Ready) { mem.hold(Held { id, auto: true, mode: None, model: None, at: queue_time(pause) }); }
+                    }
                 }
             }
         }
@@ -320,7 +357,9 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     mem.held.retain(|h| matches!(state(h.id), Some(T::Ready | T::Waiting)) && (auto || !h.auto) && (!h.auto || state(h.id) != Some(T::Waiting)));
     let mut acts = vec![];
     // Taken out before they are started: the board file lags a moment behind the chats.
-    if (pause.is_none() || overridden) && !mem.held.is_empty() { acts.push(AutoAct::Start(std::mem::take(&mut mem.held))); }
+    // A start queued for a reset also waits for its time: a reading that went stale or missing (a restart) doesn't release it early.
+    let due = |h: &Held| overridden || (pause.is_none() && h.at.is_none_or(|at| now >= at));
+    if mem.held.iter().any(due) { let (go, keep) = std::mem::take(&mut mem.held).into_iter().partition(|h| due(h)); mem.held = keep; acts.push(AutoAct::Start(go)); }
     mem.resume.retain(|id, r| tasks.get(id).is_some_and(|t| t.state == T::Paused && t.session.as_deref() == Some(r.session.as_str())));
     let mut stopped: Vec<(u32, &str)> = tasks.iter().filter(|(_, t)| t.state == T::Paused).filter_map(|(id, t)| t.session.as_deref().map(|s| (*id, s))).collect();
     stopped.sort();
@@ -452,7 +491,8 @@ pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap
                 // Not a step to check: reset to "to do", its check running right now, or one that passed and is done (a follow-up question in its chat).
                 if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| g.phase == CheckPhase::Running || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
                 match c {
-                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); },
+                    // A worktree step always goes through the gate: with no check it passes at once, and the merge is what follows.
+                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
                     _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); },
                 }
             }
@@ -546,7 +586,7 @@ Done: x. Left: y.
     let bad = parse("# Stage 1: A\n## [x] 1. a\n# Stage 2: B\n## [ ] 2. b\n## [ ] 2. c\n");
     let mut m = AutoMem::default();
     auto_step(&mut m, &open, &open_t, true, None, false, now);
-    m.hold(Held { id: 2, auto: false, mode: None, model: None });
+    m.hold(Held { id: 2, auto: false, mode: None, model: None, at: None });
     check("a board file with errors starts nothing", !bad.errors.is_empty() && auto_step(&mut m, &bad, &bad.tasks(|_| None), true, None, false, now).is_empty());
 
     // Needs: a step starts when what it needs is done, not when its whole stage before is.
@@ -578,7 +618,7 @@ Needs: 3
 Needs: 2
 ");
     let mut m = AutoMem::default();
-    m.hold(Held { id: 2, auto: false, mode: None, model: None });
+    m.hold(Held { id: 2, auto: false, mode: None, model: None, at: None });
     check("needs: a cycle starts nothing and is an error", !cyc.errors.is_empty() && auto_step(&mut m, &cyc, &cyc.tasks(|_| None), true, None, false, now).is_empty());
 
     // Files: a step with a list waits only on its Needs and on unfinished steps that share its files, not on the stages before it.
@@ -627,9 +667,9 @@ Files: `ui.rs` if needed
     auto_step(&mut m, &done, &done_t, true, hot, false, now + s);
     check("\"Start now anyway\" releases it", ids(&auto_step(&mut m, &done, &done_t, true, hot, true, now + s)) == [3, 4]);
     let mut m = AutoMem::default();
-    m.hold(Held { id: 3, auto: false, mode: Some("auto".into()), model: None });
-    m.hold(Held { id: 3, auto: false, mode: None, model: None });
-    m.hold(Held { id: 5, auto: false, mode: None, model: None });
+    m.hold(Held { id: 3, auto: false, mode: Some("auto".into()), model: None, at: None });
+    m.hold(Held { id: 3, auto: false, mode: None, model: None, at: None });
+    m.hold(Held { id: 5, auto: false, mode: None, model: None, at: None });
     check("a start clicked while paused waits", auto_step(&mut m, &done, &done_t, false, hot, false, now).is_empty() && m.held.len() == 2);
     let a = auto_step(&mut m, &done, &done_t, false, None, false, now + h);
     check("...then starts with the mode it was clicked with", ids(&a) == [3, 5] && matches!(&a[0], A::Start(h) if h[0].mode.as_deref() == Some("auto")));
@@ -638,12 +678,12 @@ Files: `ui.rs` if needed
     auto_step(&mut m, &done, &done_t, true, hot, false, now);
     auto_step(&mut m, &done, &done_t, true, hot, false, now + s);
     check("(auto steps were held)", m.held.len() == 2);
-    m.hold(Held { id: 5, auto: false, mode: None, model: None });
+    m.hold(Held { id: 5, auto: false, mode: None, model: None, at: None });
     auto_step(&mut m, &done, &done_t, false, hot, false, now);
     check("toggle switched off while waiting: only the clicked start is kept", m.held.iter().map(|h| h.id).collect::<Vec<_>>() == [5]);
     let started_t = done.tasks(chats(&[(3, C::Busy)]));
     let mut m = AutoMem::default();
-    m.hold(Held { id: 3, auto: false, mode: None, model: None });
+    m.hold(Held { id: 3, auto: false, mode: None, model: None, at: None });
     check("a waiting start is dropped once the task runs anyway", auto_step(&mut m, &done, &started_t, false, hot, false, now).is_empty() && m.held.is_empty());
 
     // Auto-continue.
@@ -681,6 +721,47 @@ Files: `ui.rs` if needed
     let mut m = AutoMem::default();
     check("restart: a reattached limit-stopped chat waits for the reset showing now", auto_step(&mut m, &lim, &lim_t, true, hot, false, now).is_empty() && m.resume_at().get(&3) == Some(&(now + h)));
     check("...then continues in its live host", auto_step(&mut m, &lim, &lim_t, true, None, false, now + 2.0 * h) == [A::Continue(3)]);
+
+    // The limit queue: a 5-hour pause queues what is ready for the reset, and the queue survives a restart.
+    let at = now + h;
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &done, &done_t, true, None, false, now);
+    check("limit queue: a pause that is already on at the first look queues nothing", { let mut f = AutoMem::default(); auto_step(&mut f, &done, &done_t, true, hot, false, now); auto_step(&mut f, &done, &done_t, true, hot, false, now + 1e3); f.held.is_empty() });
+    auto_step(&mut m, &done, &done_t, true, hot, false, now + 1e3);
+    check("limit queue: a 5-hour pause queues the ready steps for the reset", m.held.iter().map(|x| (x.id, x.at, x.auto)).collect::<Vec<_>>() == [(3, Some(at), true), (4, Some(at), true)]);
+    check("...they wait for the reset, though no pause shows (a restart, stale meters)", auto_step(&mut m, &done, &done_t, true, None, false, now + h - 1.0).is_empty() && m.held.len() == 2);
+    let (sh, sr) = m.saved_queue();
+    let mut m2 = AutoMem::default();
+    m2.restore_queue(sh, sr);
+    check("...a restart keeps the queue: nothing early, both on time", auto_step(&mut m2, &done, &done_t, true, None, false, now + h - 1.0).is_empty() && ids(&auto_step(&mut m2, &done, &done_t, true, None, false, now + h)) == [3, 4]);
+    check("...then they start", ids(&auto_step(&mut m, &done, &done_t, true, None, false, at)) == [3, 4] && m.held.is_empty());
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &done, &done_t, true, None, false, now);
+    auto_step(&mut m, &done, &done_t, true, hot, false, now + 1e3);
+    check("limit queue: \"Start now anyway\" releases it", ids(&auto_step(&mut m, &done, &done_t, true, hot, true, now + 2e3)) == [3, 4]);
+    let wk = Some(Pause { pct: 95.0, weekly: true, until: Some(now + 50.0 * h) });
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &done, &done_t, true, None, false, now);
+    auto_step(&mut m, &done, &done_t, true, wk, false, now + 1e3);
+    check("limit queue: the weekly limit queues nothing", m.held.is_empty());
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &done, &done_t, false, None, false, now);
+    auto_step(&mut m, &done, &done_t, false, hot, false, now + 1e3);
+    check("limit queue: auto-advance off queues nothing", m.held.is_empty());
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &mixed, &mixed_t, true, None, false, now);
+    auto_step(&mut m, &mixed, &mixed_t, true, hot, false, now + 1e3);
+    check("limit queue: a stage with a failed task queues nothing", m.held.is_empty());
+    let mut m = AutoMem::default();
+    m.hold(Held { id: 3, auto: false, mode: Some("auto".into()), model: None, at: queue_time(hot) });
+    check("limit queue: a start clicked during the pause waits for the reset too", auto_step(&mut m, &done, &done_t, false, None, false, now + h - 1.0).is_empty() && ids(&auto_step(&mut m, &done, &done_t, false, None, false, now + h)) == [3]);
+    let mut m = AutoMem::default();
+    auto_step(&mut m, &lim, &lim_t, false, hot, false, now);
+    let (sh, sr) = m.saved_queue();
+    let mut m2 = AutoMem::default();
+    m2.restore_queue(sh, sr);
+    check("limit queue: a restart keeps the continue time of a limit-stopped chat", m2.resume_at().get(&3) == Some(&(now + h)) && auto_step(&mut m2, &lim, &lim_t, false, None, false, now + 2.0 * h) == [A::Continue(3)]);
+    check("...but not one that was already sent", { let mut m = AutoMem::default(); auto_step(&mut m, &lim, &lim_t, false, hot, false, now); auto_step(&mut m, &lim, &lim_t, false, None, false, now + 2.0 * h); m.saved_queue().1.is_empty() });
 
     // The gate: a step's check when its chat finishes.
     {
@@ -801,6 +882,13 @@ Files: `ui.rs` if needed
         gate_look(&mut m, &gb_done, &one(C::Finished), true, now + h);
         check("gate: a passed, done step isn't checked again after a follow-up", gate_look(&mut m, &gb_done, &one(C::Finished), true, now + h + g).is_empty());
         check("gate: a fresh start drops the gate", { m.gate_reset(1); m.gates.is_empty() });
+        // a worktree step with no check still goes through the gate (it passes at once; the merge follows)
+        let wb = parse("# Board: t\n\n# Stage 1: A\n## [~] 1. a\nWorktree: yes\nFiles: src/a.rs\n\n## [~] 2. b\nFiles: src/b.rs\n");
+        let two = |c: ChatState| std::collections::HashMap::from([(1u32, c), (2u32, c)]);
+        let mut m = AutoMem::default();
+        gate_look(&mut m, &wb, &two(C::Busy), true, now);
+        gate_look(&mut m, &wb, &two(C::Finished), true, now + 1e3);
+        check("gate: a worktree step with no check is gated with an empty command, a plain one isn't", wb.steps[0].worktree && gate_look(&mut m, &wb, &two(C::Finished), true, now + 1e3 + g) == vec![GateAct::Check { id: 1, command: String::new() }]);
     }
     println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
     ok

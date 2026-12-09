@@ -314,6 +314,25 @@ fn load_board_auto() -> HashMap<String, (Option<String>, Option<String>)> {
     let v = read_json(&board_auto_file()).unwrap_or(json!({}));
     v["boards"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), (vstr(x, "mode").map(String::from), vstr(x, "model").map(String::from)))).collect()
 }
+// ---------- board-auto.json "queue": starts held for the limit and the continue times of limit-stopped chats, so a restart keeps them ----------
+fn queue_to_json(held: &[crate::board::Held], resume: &[(u32, crate::board::Resume)]) -> Value {
+    json!({
+        "held": held.iter().map(|h| json!({ "id": h.id, "auto": h.auto, "mode": h.mode, "model": h.model, "at": h.at })).collect::<Vec<_>>(),
+        "resume": resume.iter().map(|(id, r)| json!({ "id": id, "session": r.session, "seen": r.seen, "at": r.at })).collect::<Vec<_>>(),
+    })
+}
+
+fn queue_from_json(v: &Value) -> (Vec<crate::board::Held>, Vec<(u32, crate::board::Resume)>) {
+    let held = v["held"].as_array().into_iter().flatten().filter_map(|h| Some(crate::board::Held {
+        id: h["id"].as_u64()? as u32, auto: h["auto"].as_bool().unwrap_or(false), mode: vstr(h, "mode").map(String::from), model: vstr(h, "model").map(String::from), at: h["at"].as_f64(),
+    })).collect();
+    let resume = v["resume"].as_array().into_iter().flatten().filter_map(|r| {
+        let at = r["at"].as_f64()?;
+        Some((r["id"].as_u64()? as u32, crate::board::Resume { session: vstr(r, "session")?.to_string(), seen: r["seen"].as_f64().unwrap_or(at), at: Some(at), sent: false }))
+    }).collect();
+    (held, resume)
+}
+
 // ---------- board-checks.json: each step's check state, so a restart keeps the attempts and the last output ----------
 fn check_to_json(c: &crate::board::StepCheck) -> Value {
     use crate::board::CheckPhase as P;
@@ -357,15 +376,40 @@ fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
         if file.exists() && !PASSIVE.load(Ordering::Relaxed) { let _ = fs::rename(&file, file.with_extension(format!("bad-{}.json", now_ms() as u64))); }
         json!({})
     });
-    v["projects"].as_object().into_iter().flatten().filter_map(|(path, steps)| {
+    let mut mem: HashMap<String, crate::board::AutoMem> = v["projects"].as_object().into_iter().flatten().filter_map(|(path, steps)| {
         let gates: HashMap<u32, crate::board::StepCheck> = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, check_from_json(c)?))).collect();
         (!gates.is_empty()).then(|| (path.clone(), crate::board::AutoMem::with_gates(gates)))
-    }).collect()
+    }).collect();
+    // The queue (starts held for the limit, continue times) lives in board-auto.json next to the toggles.
+    let auto = read_json(&board_auto_file()).unwrap_or(json!({}));
+    for (path, q) in auto["queue"].as_object().into_iter().flatten() {
+        let (held, resume) = queue_from_json(q);
+        if !held.is_empty() || !resume.is_empty() { mem.entry(path.clone()).or_default().restore_queue(held, resume); }
+    }
+    mem
+}
+
+/// Where step `step`'s chat runs: its git worktree for a `Worktree: yes` step (made if it isn't there yet), else the project folder.
+fn step_dir(project: &str, step: &crate::board::Step) -> Result<String, String> {
+    if !step.worktree { return Ok(project.to_string()); }
+    crate::worktree::create(std::path::Path::new(project), step.id).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Where step `id`'s check runs and its fixes go: the worktree of a `Worktree: yes` step that has one, else the project folder.
+fn step_run_dir(project: &str, id: u32) -> String {
+    let board = crate::board::parse(&fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+    let wt = crate::worktree::dir(std::path::Path::new(project), id);
+    if board.step(id).is_some_and(|s| s.worktree) && wt.is_dir() { wt.to_string_lossy().into_owned() } else { project.to_string() }
 }
 
 /// What a step's chat is told about finishing: with a check the dashboard marks the step done once it passes, else the chat marks it.
 fn done_clause(board: &crate::board::Board, id: u32) -> String {
     let rel = crate::board::REL_PATH;
+    if board.step(id).is_some_and(|s| s.worktree) {
+        let b = crate::worktree::branch_name(id);
+        let check = board.check_for(id).map(|c| format!("runs `{c}` here, then ")).unwrap_or_default();
+        return format!("This folder is a git worktree on branch {b}. When it's finished and verified, commit all of it on this branch (nothing may stay uncommitted) and stop: the dashboard {check}merges {b} into the main tree and marks the step done itself, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).");
+    }
     match board.check_for(id) {
         Some(cmd) => format!("When it's finished and verified, stop: the dashboard runs `{cmd}` itself and marks the step done when it passes, so don't change its heading in {rel} (the last paragraph is for a step you can't finish)."),
         None => format!("When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`."),
@@ -1292,7 +1336,7 @@ impl Backend {
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
         // A step's chat = the newest session the board started for it in that project.
-        let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && same_path(&s.cwd, path))
+        let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && (same_path(&s.cwd, path) || (st.worktree && same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(path), st.id).to_string_lossy()))))
             .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
             .map(|s| (st.id, (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id)))))).collect())).collect();
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
@@ -1380,12 +1424,15 @@ impl Backend {
         }
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k));
-        let mut gates_changed = false;
+        let (mut gates_changed, mut queue_changed) = (false, false);
         for (path, b) in boards {
             let Some(t) = tasks.get(path) else { continue };
             let m = mem.entry(path.clone()).or_default();
             m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
-            for act in crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now) {
+            let queue_before = m.saved_queue();
+            let acts = crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now);
+            queue_changed |= m.saved_queue() != queue_before;
+            for act in acts {
                 match act {
                     crate::board::AutoAct::Start(held) => {
                         let saved = on.get(path).cloned().unwrap_or_default();
@@ -1418,6 +1465,7 @@ impl Backend {
         }
         drop(mem);
         if gates_changed { self.board_checks_save(); }
+        if queue_changed { self.board_auto_save(); }
         (view, starts, continues, gate_work)
     }
 
@@ -1432,7 +1480,9 @@ impl Backend {
         if self.board_pause_now().is_none() { return false; }
         { let mut mem = self.board_mem.lock().unwrap();
           let m = mem.entry(project.to_string()).or_default();
-          for id in ids { m.hold(crate::board::Held { id: *id, auto: false, mode: mode.clone(), model: model.clone() }); } }
+          let at = crate::board::queue_time(self.board_pause_now());
+          for id in ids { m.hold(crate::board::Held { id: *id, auto: false, mode: mode.clone(), model: model.clone(), at }); } }
+        self.board_auto_save();
         self.poke();
         true
     }
@@ -1440,9 +1490,24 @@ impl Backend {
     /// The board's auto-advance toggle. `mode` / `model` = what the stages it starts by itself run with.
     pub fn board_auto_set(&self, project: &str, on: bool, mode: Option<String>, model: Option<String>) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let all = { let mut g = self.board_auto.lock().unwrap(); if on { g.insert(project.to_string(), (mode, model)); } else { g.remove(project); } g.clone() };
-        self.job(move |_| write_json(&board_auto_file(), &json!({ "boards": all.iter().map(|(k, v)| (k.clone(), json!({ "mode": v.0, "model": v.1 }))).collect::<serde_json::Map<String, Value>>() })));
+        { let mut g = self.board_auto.lock().unwrap(); if on { g.insert(project.to_string(), (mode, model)); } else { g.remove(project); } }
+        self.board_auto_save();
         self.poke();
+    }
+
+    /// Save `board-auto.json`: the toggles (`boards`) and the queue (`queue`: held starts and continue times per project) on the job worker.
+    /// Never call it with the `board_mem` lock held.
+    fn board_auto_save(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let all = self.board_auto.lock().unwrap().clone();
+        let queue: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter_map(|(k, m)| {
+            let (held, resume) = m.saved_queue();
+            (!held.is_empty() || !resume.is_empty()).then(|| (k.clone(), queue_to_json(&held, &resume)))
+        }).collect();
+        self.job(move |_| write_json(&board_auto_file(), &json!({
+            "boards": all.iter().map(|(k, v)| (k.clone(), json!({ "mode": v.0, "model": v.1 }))).collect::<serde_json::Map<String, Value>>(),
+            "queue": queue,
+        })));
     }
 
     /// "Start now anyway": ignore the limit pause until that limit resets (5 hours if the time isn't known).
@@ -1456,6 +1521,7 @@ impl Backend {
     /// Forget the starts that were waiting for the pause to end.
     pub fn board_unhold(&self, project: &str) {
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.held.clear(); }
+        self.board_auto_save();
         self.poke();
     }
 
@@ -1473,7 +1539,9 @@ impl Backend {
             GateWork::Check { project, id, command } => {
                 let me = self.me.clone();
                 std::thread::spawn(move || {
-                    let r = crate::gate::run(&project, &command, crate::gate::CHECK_TIMEOUT);
+                    // No check on a worktree step: nothing to run, it passes (the merge is what follows).
+                    let r = if command.trim().is_empty() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
+                        else { crate::gate::run(&step_run_dir(&project, id), &command, crate::gate::CHECK_TIMEOUT) };
                     if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r)); } }
                 });
             }
@@ -1511,10 +1579,31 @@ impl Backend {
             return;
         }
         match action {
-            A::Done => if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { self.toast(e, true); } },
+            A::Done => {
+                // A worktree step is done once its branch is in the main tree. A conflict (or a tree that can't take the merge) stops here:
+                // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
+                let blocked = if step.worktree {
+                    match crate::worktree::merge(std::path::Path::new(project), id) {
+                        Ok(crate::worktree::Merged::Conflict(files)) => Some(format!("merging {} into the main tree conflicts in {}; resolve it (in {} or in the main tree), then use \"Re-run check\"",
+                            crate::worktree::branch_name(id), files.join(", "), crate::worktree::dir(std::path::Path::new(project), id).display())),
+                        Err(e) => Some(format!("merging {} failed: {e}; fix that, then use \"Re-run check\"", crate::worktree::branch_name(id))),
+                        Ok(_) => None,
+                    }
+                } else { None };
+                match blocked {
+                    Some(why) => {
+                        if step.status == Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } }
+                        self.board_gate_pause(project, id, &why);
+                    }
+                    None => {
+                        if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { self.toast(e, true); } }
+                        if step.worktree { self.toast(format!("Step {id}: {} merged into the main tree", crate::worktree::branch_name(id)), false); }
+                    }
+                }
+            }
             A::Fix { prompt } => {
                 let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
-                match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(project), None, None, vec![], None, false)) {
+                match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(&step_run_dir(project, id)), None, None, vec![], None, false)) {
                     None => self.board_gate_pause(project, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
                     Some(Err(e)) => self.board_gate_pause(project, id, &format!("the fix could not be sent: {e}")),
                     // A step its chat had already marked [x] is open again until the check passes.
@@ -1545,7 +1634,8 @@ impl Backend {
         self.job(move |b| {
             let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default());
             let Some(step) = board.step(id) else { return };
-            let Some(command) = board.check_for(id).map(String::from) else { b.toast(format!("Step {id} has no check"), false); return };
+            // A worktree step with no check "re-runs" its merge.
+            let Some(command) = board.check_for(id).map(String::from).or_else(|| step.worktree.then(String::new)) else { b.toast(format!("Step {id} has no check"), false); return };
             {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
@@ -1939,7 +2029,7 @@ Title:")), 60)?;
             match session {
                 Some(sid) => {
                     let text = format!("Carry on with board step {id} ({}) from where you stopped. {} {}", step.title, done_clause(&board, id), crate::board::UNFINISHED);
-                    match b.chat_send_now(Some(&sid), &text, &[], Some(&project), None, None, vec![], None, false) {
+                    match b.chat_send_now(Some(&sid), &text, &[], Some(&step_run_dir(&project, id)), None, None, vec![], None, false) {
                         Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
                         Err(e) => b.toast(e, true),
                     }
@@ -1964,7 +2054,10 @@ Title:")), 60)?;
             step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, done_clause(board, id), crate::board::UNFINISHED,
             extra.map(|e| format!("\n\n{e}")).unwrap_or_default());
         let gate_retry = effort.is_some();
-        match self.chat_send_now_e(None, &text, &[], Some(project), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select) {
+        // A `Worktree: yes` step runs in its own worktree (made now, or reused); where that can't be done the step doesn't start.
+        let dir = match step_dir(project, step) { Ok(d) => d, Err(e) => { self.toast(format!("Step {id} can't start in a worktree: {e}"), true); return false; } };
+        let text = if step.worktree { format!("{text}\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { text };
+        match self.chat_send_now_e(None, &text, &[], Some(&dir), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select) {
             // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
             Ok(sid) => {
                 // Only the gate's own retry (it passes an effort) continues the gate; any other start begins the step afresh.
@@ -2530,6 +2623,18 @@ mod tests {
         assert_eq!((passed.phase, passed.result.map(|r| r.tail)), (P::Passed, Some(String::new())));
         for phase in [P::Running, P::Waiting] { assert!(matches!(check_from_json(&check_to_json(&StepCheck { phase, ..c.clone() })).unwrap().phase, P::Paused(_))); }
         assert_eq!(check_from_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn queue_json_round_trips_and_skips_what_cannot_resume() {
+        use crate::board::{Held, Resume};
+        use super::{json, queue_from_json, queue_to_json};
+        let held = vec![Held { id: 3, auto: true, mode: Some("auto".into()), model: None, at: Some(1.5e12) }, Held { id: 4, auto: false, mode: None, model: Some("opus".into()), at: None }];
+        let resume = vec![(7, Resume { session: "s7".into(), seen: 1.0e12, at: Some(1.5e12), sent: false })];
+        assert_eq!(queue_from_json(&queue_to_json(&held, &resume)), (held, resume));
+        // a continue time that is missing, or a session that isn't named, can't be used
+        let (h, r) = queue_from_json(&json!({ "held": [{ "auto": true }], "resume": [{ "id": 1, "session": "s", "at": null }, { "id": 2, "at": 5.0 }] }));
+        assert!(h.is_empty() && r.is_empty());
     }
 
     #[test]

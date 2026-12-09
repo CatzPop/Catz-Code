@@ -535,8 +535,36 @@ function addRow(placeholder, label, onadd) {
   go.onclick = run; inp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); run(); } };
   row.append(inp, go); return row;
 }
+const tokTxt = (t) => t ? num(t.out) + " out · " + num(t.in) + " in" + (t.cache ? " · " + num(t.cache) + " cache" : "") : "";
+function areaTok(ppath, area) { const bd = (state.boards || []).find(x => pkey(x.path) === pkey(ppath)); return bd && bd.areaTokens ? bd.areaTokens[area] : null; }
+function changesSheet() {
+  const h0 = head; if (!h0 || !h0.id) return;
+  openSheet("Changed files", (b) => {
+    const c = (head && head.id === h0.id ? head : h0).changes;
+    if (!c || !c.touched.length) { b.append(el("div", "info", "This chat hasn't changed any files yet.")); return; }
+    const out = new Set(c.outOfScope || []);
+    if (out.size) b.append(el("div", "pause", out.size + " file" + (out.size > 1 ? "s" : "") + " outside this step's Files: line (amber)."));
+    for (const f of c.touched) { const r = el("div", "srow"); const t = el("span", "tx", f); if (out.has(f)) { t.style.color = "#e0a030"; t.append(document.createTextNode("  · outside scope")); } r.append(t); b.append(r); }
+    if (c.more) b.append(el("div", "info", "… and " + c.more + " more"));
+  });
+}
+function alertsSheet() {
+  openSheet("Phone alerts", (b) => {
+    b.append(el("div", "info", "Get a push through ntfy when a chat needs you. Enter your own ntfy topic URL (ntfy.sh or self-hosted); the message leaves your network."));
+    const url = el("input", "tin"); url.placeholder = "https://ntfy.sh/your-topic"; url.maxLength = 300; url.autocapitalize = "off"; url.spellcheck = false; b.append(url);
+    const sw = (title, sub, key) => { const row = el("div", "sw"), tx = el("div", "tx"); tx.append(el("b", null, title), el("small", null, sub)); const tg = el("button", "tog"); tg.setAttribute("aria-label", title); row.append(tx, tg); row.style.marginTop = "10px"; b.append(row); return { tg, key }; };
+    const rows = [sw("Alerts on", "Off by default.", "enabled"), sw("Show names", "Put the project and chat title in the message.", "showNames"), sw("Boards that stop", "Also alert when a board pauses for you.", "boards")];
+    const cur = {};
+    const paint = () => rows.forEach(r => r.tg.classList.toggle("on", !!cur[r.key]));
+    const save = async (body, msg) => { try { const r = await post("/api/alerts", body); Object.assign(cur, r.alerts); paint(); if (msg) toast(msg, true); } catch (e) { toast(e.message); } };
+    rows.forEach(r => { r.tg.onclick = () => save({ [r.key]: !cur[r.key] }); });
+    const sv = el("button", "btn pri big", "Save URL"); sv.style.marginTop = "12px"; sv.onclick = () => save({ url: url.value.trim() }, "Saved"); b.append(sv);
+    api("/api/alerts").then(a => { Object.assign(cur, a); url.value = a.url || ""; paint(); }).catch(e => toast(e.message));
+  });
+}
 function menuSheet() {
   openSheet("Catz Code", (b) => {
+    b.append(actBtn("Phone alerts", "A push to your phone when a chat needs you (ntfy).", alertsSheet));
     const busy = state ? state.sessions.filter(s => s.level === "busy" && s.ours).length : 0;
     const pa = actBtn("Pause all working chats", busy ? busy + " working now. Each stops its current turn; type to one to carry on." : "Nothing is working right now.", async () => {
       if (!confirm("Stop the current turn of every working chat?")) return; const r = await act("/api/stopall", {}, null, refreshSheet); if (r) toast(r.stopped ? "Stopping " + r.stopped + " chat" + (r.stopped > 1 ? "s" : "") + "…" : "Nothing was working", true); });
@@ -574,6 +602,7 @@ function areaSheet(path, area) {
   const p = state.projects.find(x => pkey(x.path) === pkey(path)); if (!p) return;
   const back = () => projectSheet(path);
   openSheet(area ? areaLabel(area) : p.name + " · plan", (b) => {
+    const at = area ? areaTok(p.path, area) : null; if (at) b.append(el("div", "info", "Tokens spent here: " + tokTxt(at)));
     if (area) b.append(actBtn("+ New chat in this area", null, () => { closeSheet(); newArea = area; location.hash = "#new:" + encodeURIComponent(p.path); }));
     b.append(lbl("Plan"));
     const parts = partsOf(p.path, area);
@@ -631,6 +660,8 @@ function chatSheet() {
       const areas = [{ v: "", l: "No area" }].concat(areasOf(h.ppath).map(a => ({ v: a.path, l: "  ".repeat(a.depth) + a.name })));
       b.append(selects(areas, h.topic || "", v => act("/api/area", { id: h.id, project: h.ppath, area: v }, "Moved", () => { feedKey = ""; })));
     }
+    const ch = h.changes;
+    if (ch && ch.touched.length) b.append(actBtn("Changed files · " + (ch.touched.length + (ch.more || 0)), ch.outOfScope.length ? ch.outOfScope.length + " outside the step's files" : "Files this chat touched", changesSheet));
     b.append(lbl("Talking with"));
     const peers = peersOf(h.id);
     if (!peers.length) b.append(el("div", "info", "Not linked. Linked chats can send each other messages (never as you)."));
@@ -680,6 +711,7 @@ function usageTab(m) {
 }
 
 const WORD = { done: "Done", running: "Working", needsyou: "Needs you", failed: "Failed", check: "Check it", paused: "Limit hit", ready: "Ready", waiting: "Waiting" };
+const CHK = { running: "running", fixing: "failed, fixing", retrying: "failed, retrying", waiting: "waits for other chats", passed: "passed", paused: "needs you" };
 function boardTab(m) {
   const w = el("div", "wrapw"); m.append(w);
   const bs = state.boards || [];
@@ -728,7 +760,18 @@ function boardTab(m) {
       const wait = s.needs || [], c = el("div", "step" + (wait.length && s.status === "todo" ? " dim" : "")), top = el("div", "top"); top.append(el("span", "n", "#" + s.id), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.state), held ? "Waits for limit" : WORD[s.state] || s.state)); c.append(top);
       if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + (s.waits ? s.waits.split(", ").map(w => /^\d/.test(w) ? "#" + w : w).join(", ") : wait.map(n => "#" + n).join(", "))));
       top.style.cursor = "pointer"; top.onclick = () => { toolOpen[key] = !toolOpen[key]; renderTab(true); };
-      const row = el("div", "row");
+      if (s.tokens && (s.tokens.out || s.tokens.in)) c.append(el("div", "sub", "Tokens: " + tokTxt(s.tokens)));
+      const ck = s.check, row = el("div", "row");
+      if (ck) {
+        const res = ck.result, failed = res && !res.passed;
+        const att = [ck.model, ck.effort].filter(Boolean).join(" · ") + (ck.fixes ? " · fix round " + ck.fixes : "") + (ck.retries ? " · retried " + ck.retries + "×" : "");
+        const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : ck.phase === "running" ? "running" : failed || ck.phase === "paused" ? "failed" : ""), "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); c.append(cl);
+        if (ck.why) c.append(el("div", "sub", ck.why));
+        if (res && !res.passed) c.append(el("div", "sub", res.outcome === "timeout" ? "The check timed out." : res.outcome === "notstarted" ? "The check couldn't start." : "Exit code " + res.code + (res.files.length ? " · " + res.files.slice(0, 4).join(", ") : "")));
+        if (toolOpen[key] && res && res.tail) { const d = el("div", "cent failed"); d.classList.add("open"); d.append(el("pre", null, res.tail)); c.append(d); }
+        if (failed && !["running", "fixing"].includes(ck.phase) && s.session) { const fx = el("button", "btn pri sm", "Fix it"); fx.title = "Send the check's output to the step's chat"; fx.onclick = () => { fx.disabled = true; act("/api/board", Object.assign(bopt(), { op: "fix", step: s.id }), "Sent to the chat"); }; row.append(fx); }
+      }
+      if (s.hasCheck && s.status !== "done" && !b.bad && !(ck && ck.phase === "running")) { const rc = el("button", "btn sm", "Re-run check"); rc.onclick = () => { rc.disabled = true; act("/api/board", Object.assign(bopt(), { op: "recheck", step: s.id }), "Check started"); }; row.append(rc); }
       // A started step stays "ready" until its chat is up: keep its button off for that step until the state moves (or 20 s pass).
       if (s.state !== "ready") delete stepStarting[key]; else if (stepStarting[key] && Date.now() - stepStarting[key] >= 20000) delete stepStarting[key];
       if (s.state === "ready" && stepStarting[key]) { const go = el("button", "btn pri sm", "Starting…"); go.disabled = true; row.append(go); }
@@ -826,7 +869,7 @@ function setChatView(v) { chatView = v; barSig = ""; conSig = ""; feedKey = ""; 
 function renderBar(f) {
   const h = f.head, bar = $("bar");
   const con = state ? ((state.console || {})[h.id] || [])[0] : null;
-  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.project, h.model, h.ctx, h.branch, h.stopped, h.topic, chatView, con ? con.state : "", (f.pend || []).length]);
+  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.project, h.model, h.ctx, h.branch, h.stopped, h.topic, chatView, con ? con.state : "", (f.pend || []).length, h.changes ? [h.changes.touched.length, h.changes.outOfScope.length] : 0]);
   bar.className = "on lv-" + h.level; if (sig === barSig) return; barSig = sig;
   bar.replaceChildren();
   const st = el("div", "st"); st.append(el("span", "orb"));
@@ -842,6 +885,7 @@ function renderBar(f) {
   if (h.topic) ctl.append(el("span", "chip", areaLabel(h.topic)));
   if (h.branch) ctl.append(el("span", "chip", "⎇ " + h.branch));
   if (h.ctx != null) { const c = el("span", "chip", "Context " + Math.round(h.ctx) + "%"), mt = el("span", "meter"), i = el("i"); i.style.width = Math.min(100, h.ctx) + "%"; i.style.background = pctColor(h.ctx); mt.append(i); c.append(mt); ctl.append(c); }
+  if (h.changes && h.changes.touched.length) { const oos = h.changes.outOfScope.length, c = el("button", "chip", (h.changes.touched.length + (h.changes.more || 0)) + " files changed" + (oos ? " · " + oos + " outside" : "")); if (oos) c.style.color = "#e0a030"; c.onclick = changesSheet; ctl.append(c); }
   if (ctl.children.length) bar.append(ctl);
 }
 const CSTATE = { running: "Running", exited: "Done", failed: "Failed", killed: "Stopped" };

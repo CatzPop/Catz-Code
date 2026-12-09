@@ -255,7 +255,7 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         let r = match path { "/api/send" => post_send(b, &v), "/api/answer" => post_answer(b, &v), "/api/stop" => post_stop(b, &v),
             "/api/mode" => post_mode(b, &v), "/api/model" => post_model(b, &v), "/api/close" => post_close(b, &v), "/api/board" => post_board(b, &v), "/api/restart" => post_restart(),
             "/api/delete" => post_delete(b, &v), "/api/effort" => post_effort(b, &v), "/api/stopall" => post_stopall(b), "/api/area" => post_area(b, &v),
-            "/api/topic" => post_topic(b, &v), "/api/link" => post_link(b, &v), "/api/plan" => post_plan(b, &v), _ => Err((404, "not found".into())) };
+            "/api/topic" => post_topic(b, &v), "/api/link" => post_link(b, &v), "/api/plan" => post_plan(b, &v), "/api/alerts" => post_alerts(&v), _ => Err((404, "not found".into())) };
         return match r {
             Ok(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
             Err((code, e)) => respond(&mut s, if code == 404 { "404 Not Found" } else { "400 Bad Request" }, "application/json", json!({ "error": e }).to_string().as_bytes()),
@@ -284,6 +284,7 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
                 None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"not found"}"#),
             }
         }
+        "/api/alerts" => respond(&mut s, "200 OK", "application/json", alerts_json().to_string().as_bytes()),
         "/api/history" => respond(&mut s, "200 OK", "application/json", history_json(b).to_string().as_bytes()),
         "/api/console" => match q("id").and_then(|id| console_full_json(b, id)) {
             Some(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
@@ -319,13 +320,16 @@ fn state_json(b: &Backend) -> Value {
     for p in &snap.projects {
         let Some((key, bd)) = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&p.path)) else { continue };
         let tasks = snap.board_tasks.get(key);
+        let checks = snap.board_auto.checks.get(key);
+        let step_tokens = snap.tokens.by_step.get(key);
         let stages: Vec<Value> = bd.stages.iter().enumerate().map(|(i, st)| json!({ "title": st.title, "locked": bd.stage_locked(i), "done": bd.stage_done(i),
             "steps": st.steps.iter().filter_map(|id| bd.step(*id)).map(|s| { let t = tasks.and_then(|t| t.get(&s.id));
-                json!({ "id": s.id, "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
+                json!({ "check": checks.and_then(|c| c.get(&s.id)).map(check_json), "hasCheck": bd.check_for(s.id).is_some(), "tokens": step_tokens.and_then(|m| m.get(&s.id)).map(tokens_json), "id": s.id, "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
                     "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "needs": bd.open_needs(s.id), "waits": bd.waits_on(s.id, |y| bd.is_working(y)) }) }).collect::<Vec<_>>() })).collect();
         boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
             "auto": snap.board_auto.on.contains(key), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
-            "held": snap.board_auto.held.get(key).cloned().unwrap_or_default() }));
+            "held": snap.board_auto.held.get(key).cloned().unwrap_or_default(),
+            "areaTokens": snap.tokens.by_area.get(key).map(|m| m.iter().map(|(a, w)| (a.clone(), tokens_json(w))).collect::<serde_json::Map<String, Value>>()).unwrap_or_default() }));
     }
     let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
     let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect();
@@ -339,6 +343,42 @@ fn state_json(b: &Backend) -> Value {
     let console: serde_json::Map<String, Value> = snap.console.iter().map(|(id, v)| (id.clone(), Value::Array(v.iter().rev().take(1).map(|e| console_json(e, 160, 160)).collect()))).collect();
     json!({ "ready": snap.ready, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
         "links": links, "topics": topics, "plans": plans, "console": console, "efforts": efforts })
+}
+
+fn tokens_json(w: &crate::history::Tokens) -> Value { json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests }) }
+
+/// A step's check for the board card: phase word, attempt, and the last result (its output tail, cut short).
+fn check_json(c: &crate::board::StepCheck) -> Value {
+    use crate::board::CheckPhase as P;
+    let (phase, why) = match &c.phase { P::Running => ("running", None), P::Fixing => ("fixing", None), P::Retrying => ("retrying", None), P::Waiting => ("waiting", None), P::Passed => ("passed", None), P::Paused(w) => ("paused", Some(w.clone())) };
+    let result = c.result.as_ref().map(|r| {
+        let t = r.tail.trim_end(); let n = t.chars().count();
+        let tail: String = if n > 3000 { t.chars().skip(n - 3000).collect() } else { t.to_string() };
+        let outcome = match &r.outcome { crate::gate::Outcome::Exited(_) => "exited", crate::gate::Outcome::TimedOut => "timeout", crate::gate::Outcome::NotStarted(_) => "notstarted" };
+        json!({ "outcome": outcome, "code": r.code(), "passed": r.passed(), "tail": tail, "files": r.files.iter().take(12).collect::<Vec<_>>() })
+    });
+    json!({ "phase": phase, "why": why, "effort": c.attempt.effort, "model": c.attempt.model, "fixes": c.attempt.fixes, "retries": c.retries, "command": cut(&c.command, 300), "result": result })
+}
+
+/// Settings of the ntfy phone alerts (`notify.rs`) for the phone's own settings sheet.
+fn alerts_json() -> Value { let s = crate::notify::load(); json!({ "enabled": s.enabled, "url": s.url, "showNames": s.show_names, "boards": s.boards }) }
+
+/// {enabled?, url?, showNames?, boards?}: change the alert settings. Only http(s) URLs are kept.
+fn post_alerts(v: &Value) -> PostResult {
+    if passive() { return Err(no_tokens("Changing alerts")); }
+    let mut s = crate::notify::load();
+    if let Some(x) = v["enabled"].as_bool() { s.enabled = x; }
+    if let Some(x) = v["showNames"].as_bool() { s.show_names = x; }
+    if let Some(x) = v["boards"].as_bool() { s.boards = x; }
+    if let Some(u) = v.get("url") {
+        let u = u.as_str().ok_or_else(|| bad("The URL must be text"))?.trim();
+        if u.len() > 300 { return Err(bad("That URL is too long")); }
+        if !u.is_empty() && !(u.starts_with("https://") || u.starts_with("http://")) { return Err(bad("The URL must start with http:// or https://")); }
+        s.url = u.to_string();
+    }
+    if s.enabled && s.url.is_empty() { return Err(bad("Enter the ntfy topic URL first")); }
+    crate::notify::save(&s);
+    Ok(json!({ "ok": true, "alerts": alerts_json() }))
 }
 
 /// What a chat is waiting for, for the answer buttons on its row: its first pending request (None = it isn't one of our chats, or nothing pending).
@@ -424,13 +464,14 @@ fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "savedModel": sv.and_then(|s| s.saved_model.clone()), "effort": sv.and_then(|s| s.saved_effort.clone()),
         "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "tokens": sv.and_then(|s| s.tokens_total),
         "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step),
+        "changes": snap.changes.get(&id).map(|c| json!({ "touched": c.touched.iter().take(60).collect::<Vec<_>>(), "more": c.touched.len().saturating_sub(60), "outOfScope": c.out_of_scope.iter().take(60).collect::<Vec<_>>() })),
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()) });
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
     let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));
     // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
     let key = feed_key(&(format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64))
-        + &format!(".{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"))));
+        + &format!(".{}.{}.{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"), head["changes"]["touched"].as_array().map_or(0, |a| a.len()), head["changes"]["outOfScope"].as_array().map_or(0, |a| a.len()))));
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
     let items: Vec<Value> = sum.iter().flat_map(|s| s.feed.iter()).map(|f| json!({
         "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
@@ -557,7 +598,7 @@ fn text_of<'a>(v: &'a Value, key: &str, max: usize, what: &str) -> Result<&'a st
 fn post_board(b: &Backend, v: &Value) -> PostResult {
     use crate::board::{Status, TaskState};
     let op = vstr(v, "op").filter(|o| !o.is_empty()).unwrap_or("start");
-    if !["start", "stage", "run", "auto", "retry", "resolve", "set", "plan", "regroup", "anyway"].contains(&op) { return Err(bad("Unknown board action")); }
+    if !["start", "stage", "run", "auto", "retry", "resolve", "set", "plan", "regroup", "anyway", "fix", "recheck"].contains(&op) { return Err(bad("Unknown board action")); }
     if op == "anyway" { if passive() { return Err(no_tokens("Starting steps")); } b.board_start_anyway(); return ok(); }
     let snap = b.snapshot.read().unwrap().clone();
     let path = project_of(&snap, v)?;
@@ -612,6 +653,18 @@ fn post_board(b: &Backend, v: &Value) -> PostResult {
             if !matches!(state, Some(TaskState::Failed | TaskState::Check | TaskState::Paused)) { return Err(bad("That step has nothing to carry on with")); }
             if passive() { return Err(no_tokens("Starting steps")); }
             b.board_retry(&path, id, mode, model);
+        }
+        "recheck" => {
+            if step.status == Status::Done { return Err(bad("That step is already done")); }
+            if bd.check_for(id).is_none() { return Err(bad("That step has no check")); }
+            if passive() { return Err(no_tokens("Running a check")); }
+            b.board_check_rerun(&path, id);
+        }
+        "fix" => {
+            let failed = snap.board_auto.checks.get(&key).and_then(|c| c.get(&id)).and_then(|c| c.result.as_ref()).is_some_and(|r| !r.passed());
+            if !failed { return Err(bad("That step has no failed check to fix")); }
+            if passive() { return Err(no_tokens("Fixing")); }
+            b.board_check_fix(&path, id);
         }
         "resolve" => {
             if step.status == Status::Done { return Err(bad("That step is already done")); }
@@ -863,7 +916,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let (st, e) = post("/api/board", Some(&t), j, r#"{"project":"C:\\Windows","step":1}"#, None);
     check("board start for a non-project refused", st.contains("400"), format!("{st} · {}", e["error"]));
     // Routes added with the phone redesign: every one needs the key, refuses what isn't on the dashboard, and changes nothing in a no-tokens run.
-    for route in ["/api/delete", "/api/effort", "/api/stopall", "/api/area", "/api/topic", "/api/link", "/api/plan"] {
+    for route in ["/api/delete", "/api/effort", "/api/stopall", "/api/area", "/api/topic", "/api/link", "/api/plan", "/api/alerts"] {
         let (st, _) = post(route, None, j, "{}", None);
         check(&format!("{route} without key refused"), st.contains("403"), st);
     }
@@ -919,6 +972,17 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     check("history without key refused", st.contains("403"), st);
     let (st, _) = get("/api/search?q=hello");
     check("search without key refused", st.contains("403"), st);
+    let (st, _) = get("/api/alerts");
+    check("alerts without key refused", st.contains("403"), st);
+    let (st, body) = get(&format!("/api/alerts?t={t}"));
+    let av: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    check("alerts settings readable", st.contains("200") && av["enabled"].is_boolean() && av["url"].is_string() && av["showNames"].is_boolean(), st);
+    let (st, e) = post("/api/alerts", Some(&t), j, r#"{"enabled":true,"url":"https://ntfy.sh/selftest"}"#, None);
+    check("alerts change refused in a no-tokens run", st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
+    for op in ["fix", "recheck"] {
+        let (st, e) = post("/api/board", Some(&t), j, &json!({ "project": "C:\\Windows", "op": op, "step": 1 }).to_string(), None);
+        check(&format!("board {op} for a non-project refused"), st.contains("400"), format!("{st} · {}", e["error"]));
+    }
     let (st, _) = get("/api/prompts");
     check("prompts without key refused", st.contains("403"), st);
     let (st, body) = get(&format!("/api/search?t={t}&q=a"));
