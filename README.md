@@ -9,17 +9,31 @@ answer Claude from your phone.
 > **Unofficial.** Catz Code is a community project. It is not made by, affiliated with, or endorsed
 > by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic.
 
-![Catz Code overview (demo data)](docs/screenshot.png)
+![Catz Code home view (demo data)](docs/screenshot.png)
 
 ## Features
-- **All sessions in one place:** a tray app and window that group every Claude Code session by project,
-  show who needs you (permission prompts, questions) and who is still working.
-- **Plan limits:** live 5-hour, weekly and per-model weekly meters, with a heads-up when you're on pace to hit one.
+- **Home view:** every Claude Code session as a tree, project -> area -> chat, with lines showing which chats
+  need you (permission prompts, questions), which are working and which are done. Search, status filters and
+  J/K keys to move through it. Finished chats are filed into areas by title and first message.
+- **Inspector:** pick a chat to answer its question or approval right there, reply, or open it. Tabs for
+  **Activity** (last action, model, tokens, context, branch), **Console** (the shell commands it ran, with what
+  is running now pinned on top) and **Plan** (a plan per area, with a "plan next part" prompt).
 - **Chats:** start and continue chats from the app. It runs your own `claude` CLI (`claude -p`, stream-json),
-  with model, permission mode and extra folders per chat.
-- **Phone remote:** read chats, reply, start chats and approve tool use from your phone on the same Wi-Fi.
-- **Task boards:** a simple per-project board kept in `<project>/BOARD.md` for work that spans sessions.
+  with model, effort, permission mode and extra folders per chat. Each chat runs in its own small host
+  process, so restarting or updating Catz Code never stops a running chat.
+- **Linked chats:** let two chats talk to each other, with a message budget so they can't loop forever.
+- **Dev board:** a per-project task board kept in `<project>/BOARD.md`, drawn as a metro map. Steps are grouped
+  in stages; each step can list the steps it `Needs`, the `Files` it edits and its `Effort`. With
+  "Runs by itself" on, the board starts every step whose needs are done and whose files are free, each in its
+  own chat, side by side, and pauses when your 5-hour limit runs low.
+- **Plan limits and usage:** slim 5-hour, weekly and per-model meters in the top bar (click for the full ring
+  tiles), a heads-up when you're on pace to hit one, and a Usage view with token history (hourly chart,
+  totals up to the last 12 months) that outlives Claude Code's transcript cleanup.
+- **Phone remote:** projects, chats, answers and approvals, new chats, boards (run, retry, plan), areas,
+  links, console and usage history from your phone on the same Wi-Fi.
 - **Single small exe**, Rust + egui, no Electron, no background service.
+
+![Dev board drawn as a metro map (demo data)](docs/board.png)
 
 ## Requirements
 - Windows 10 or 11.
@@ -35,7 +49,8 @@ cargo build --release
 target\release\catz-code.exe
 ```
 Optional: copy the exe to `bin\Catz Code.exe` inside the repo. That copy updates itself whenever you build a newer
-release (tray menu: "Restart to update"), and rolls back if a new build crashes on start.
+release (tray menu: "Restart to update"), and rolls back if a new build crashes on start. Running chats keep
+going through the restart.
 
 ### Usage meters
 The limit meters read data that Claude Code hands to its status line. Add this to `~/.claude/settings.json`
@@ -57,8 +72,9 @@ Catz Code sends nothing anywhere itself; everything goes through your own `claud
 
 ## Development
 - `cargo check`, `cargo test`
-- Screenshot without touching a running copy: `catz-code.exe --shot out.png --view overview --demo many`
-- Self-checks that spend no tokens: `catz-code.exe --phone-selftest`, `catz-code.exe --update-selftest`
+- Screenshot without touching a running copy: `catz-code.exe --shot out.png --view home --demo home`
+- Self-checks that spend no tokens: `catz-code.exe --phone-selftest`, `--board-selftest`, `--update-selftest`,
+  `--host-selftest`
 - The app icon is `assets/cat.svg`; `python scripts/make_icon.py` renders the PNG and ICO files from it.
 
 ## License
