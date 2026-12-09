@@ -141,6 +141,8 @@ pub struct Ui {
     board_pick: HashMap<String, u32>,
     /// Dev board: a step waiting on "Delete" confirmation (project path, step id).
     board_del: Option<(String, u32)>,
+    /// Phone alerts (ntfy) settings shown in the ••• menu.
+    notify: crate::notify::Settings,
     /// Dev board: projects whose finished stages are listed instead of folded into one line.
     board_unfold: HashSet<String>,
     /// Dev board with no boards yet: which project "Plan it" writes to.
@@ -202,7 +204,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None }
+            board_pick: HashMap::new(), board_del: None, notify: crate::notify::load(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -400,6 +402,16 @@ impl Ui {
                 if let Some(e) = phone::last_error() { ui.label(RichText::new(e).size(12.5).color(BAD)); }
                 if ui.button("Phone: turn on").on_hover_text("Lets your phone on the same Wi-Fi see and answer chats").clicked() { if let Err(e) = phone::set_enabled(&self.b, true) { self.b.toast(e, true); } ui.close(); }
             }
+            ui.menu_button(if self.notify.enabled { "Phone alerts: on" } else { "Phone alerts: off" }, |ui| {
+                ui.set_min_width(280.0);
+                let before = self.notify.clone();
+                ui.checkbox(&mut self.notify.enabled, "Send alerts to my phone (ntfy)").on_hover_text("A push when a chat needs you");
+                ui.label(RichText::new("ntfy topic URL, e.g. https://ntfy.sh/my-secret-topic").size(12.0).color(DIM));
+                ui.add(egui::TextEdit::singleline(&mut self.notify.url).desired_width(260.0).hint_text("https://ntfy.sh/…"));
+                ui.checkbox(&mut self.notify.show_names, "Show project and chat names").on_hover_text("Off: the push only says \"A chat needs you\". Names leave this PC when on.");
+                ui.checkbox(&mut self.notify.boards, "Also alert on dev board problems");
+                if self.notify != before { crate::notify::save(&self.notify); }
+            });
             ui.separator();
             if ui.button("Restart Catz Code").on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
         });
@@ -985,6 +997,8 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 Act::Retry => self.b.board_retry(&p.path, id, mode.clone(), model.clone()),
                 Act::Resolve => self.b.board_resolve(&p.path, id, mode.clone(), model.clone()),
                 Act::Delete => self.board_del = Some((p.path.clone(), id)),
+                Act::Fix => self.b.board_check_fix(&p.path, id),
+                Act::Rerun => self.b.board_check_rerun(&p.path, id),
                 Act::Set(s) => self.b.board_set(&p.path, id, s),
             }
         }
@@ -1186,6 +1200,35 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                     });
                 });
             });
+            if let Some(g) = snap.board_auto.checks.get(&p.path).and_then(|m| m.get(&st.id)) {
+                use crate::board::CheckPhase as P;
+                ui.add_space(8.0);
+                let failed = g.result.as_ref().is_some_and(|r| !r.passed());
+                let (word, col) = match &g.phase { P::Running => ("Check running", BUSY), P::Passed => ("Check passed", OK), P::Fixing => ("Check failed, fix sent to the chat", YOU), P::Retrying => ("Check failed, started again one level up", YOU), P::Waiting => ("Check failed outside this step's files, waiting for other chats", YOU), P::Paused(_) => ("Check needs you", BAD) };
+                egui::Frame::new().fill(alpha(col, 0.07)).stroke(Stroke::new(1.0, alpha(col, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(word).font(semibold(12.5)).color(col));
+                        let att = format!("effort {} · fix {}/{}{}", g.attempt.effort.as_deref().unwrap_or("default"), g.attempt.fixes.min(crate::gate::MAX_FIX_ROUNDS), crate::gate::MAX_FIX_ROUNDS, if g.retries > 0 { format!(" · retried {}×", g.retries) } else { String::new() });
+                        ui.label(RichText::new(att).size(12.0).color(DIM));
+                        if !g.command.is_empty() { ui.label(RichText::new(format!("`{}`", g.command)).size(12.0).color(DIM2).monospace()); }
+                    });
+                    if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(BAD)); }
+                    if let Some(r) = &g.result {
+                        let what = match &r.outcome { crate::gate::Outcome::Exited(0) => "exit 0".to_string(), crate::gate::Outcome::Exited(c) => format!("exit {c}"), crate::gate::Outcome::TimedOut => "timed out".to_string(), crate::gate::Outcome::NotStarted(e) => format!("could not start: {e}") };
+                        ui.label(RichText::new(format!("Last run: {what}")).size(12.0).color(DIM));
+                        if !r.tail.trim().is_empty() {
+                            egui::ScrollArea::vertical().id_salt(("board_chk", &p.path, st.id)).max_height(130.0).show(ui, |ui| { ui.add(egui::Label::new(RichText::new(r.tail.trim_end()).size(11.5).monospace().color(DIM)).wrap()); });
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(writable && failed && !matches!(g.phase, P::Running), |ui| { if button(ui, "Fix it", Btn::Primary, true).on_hover_text("Send this check's output to the step's chat and ask it to fix it").clicked() { *hit = Some((st.id, Act::Fix)); } });
+                        ui.add_enabled_ui(writable && !matches!(g.phase, P::Running), |ui| { if button(ui, "Re-run check", Btn::Normal, true).on_hover_text("Run the check again now, with the fix rounds back").clicked() { *hit = Some((st.id, Act::Rerun)); } });
+                    });
+                });
+            }
             if self.board_del.as_ref().is_some_and(|d| d.0 == p.path && d.1 == st.id) {
                 ui.add_space(8.0);
                 egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1952,7 +1995,7 @@ fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
 /// `board-none` = no boards at all.
 /// What a button on a board step does.
 #[derive(Clone, Copy)]
-enum BoardAct { Open, Start, Retry, Resolve, Delete, Set(crate::board::Status) }
+enum BoardAct { Open, Start, Retry, Resolve, Delete, Fix, Rerun, Set(crate::board::Status) }
 
 fn demo_board(snap: &mut Snapshot, which: &str) {
     use crate::board::{parse, Task, TaskState as T};
@@ -1980,6 +2023,14 @@ fn demo_board(snap: &mut Snapshot, which: &str) {
         snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) });
         snap.board_auto.held.insert(p.clone(), vec![9]);
         snap.board_auto.resume_at.insert(p.clone(), [(5, until)].into());
+    }
+    snap.board_auto.checks.clear();
+    if which == "board" {
+        use crate::{board::{CheckPhase as P, StepCheck}, gate::{Attempt, CheckResult, Outcome}};
+        let mk = |phase, effort: &str, fixes, retries, result: Option<CheckResult>| StepCheck { phase, attempt: Attempt { effort: Some(effort.into()), model: None, fixes }, retries, command: "cargo test".into(), result, at: now_ms() };
+        let fail = CheckResult { outcome: Outcome::Exited(101), tail: "running 12 tests\ntest enemy::wave_speed ... FAILED\n\nfailures:\n    enemy::wave_speed\n\nthread 'enemy::wave_speed' panicked at src/enemy.rs:48:9:\nassertion `left == right` failed\n  left: 1.0\n right: 1.6".into(), files: vec!["src/enemy.rs".into()] };
+        let ok = CheckResult { outcome: Outcome::Exited(0), tail: "test result: ok. 12 passed".into(), files: vec![] };
+        snap.board_auto.checks.insert(p.clone(), HashMap::from([(4, mk(P::Running, "high", 0, 0, None)), (7, mk(P::Fixing, "medium", 1, 0, Some(fail.clone()))), (8, mk(P::Paused("the fix rounds are used up at the highest effort".into()), "xhigh", 2, 1, Some(fail))), (3, mk(P::Passed, "medium", 0, 0, Some(ok)))]));
     }
     snap.agents.insert(p.clone(), vec!["code-reviewer".into(), "game-designer".into()]);
     snap.boards.insert(p, Arc::new(b));
