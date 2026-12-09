@@ -36,6 +36,8 @@ pub struct Step {
     /// From a `Needs: 3, 5` line in the step's text (not part of `body`): the steps that must be done before this one may start.
     /// None = no line = every step of every stage before its own (the plain stage rule). `Needs: none` = Some(empty).
     pub needs: Option<Vec<u32>>,
+    /// From an `Effort: low|medium|high|xhigh` line (not part of `body`): the effort its chat starts with. None = no line or any other value (Claude Code's default).
+    pub effort: Option<String>,
     /// From a strict `Files: src/a.rs, assets/, src/phone.*` line (kept in `body`): the files and folders it edits, lower case with `/`.
     /// None = no line, or a line that isn't only paths (unknown: overlaps every file, and the step keeps the stage rule). `Files: none` = Some(empty).
     pub files: Option<Vec<String>>,
@@ -586,6 +588,18 @@ fn needs_line(line: &str) -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// `Effort: high` (also `**Effort:** high`). None = not an Effort line (nothing or several words after it); Some(None) = an Effort line with a value
+/// that isn't low|medium|high|xhigh.
+fn effort_line(line: &str) -> Option<Option<String>> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    let head = l.get(..7)?;
+    if !head.eq_ignore_ascii_case("effort:") { return None; }
+    let rest = l[7..].trim().trim_start_matches(['*', '_']).trim().trim_matches(['.', '*', '_', '`']).trim();
+    if rest.is_empty() || rest.split_whitespace().count() != 1 { return None; }
+    let v = rest.to_ascii_lowercase();
+    Some(["low", "medium", "high", "xhigh"].contains(&v.as_str()).then_some(v))
+}
+
 /// `Files: src/board.rs, assets/, src/phone.*` (also `**Files:**`, items in backticks, a `.` at the end, `Files: none`). None = not a Files line;
 /// Some(None) = a Files line that isn't only paths separated by commas (words, brackets, spaces inside an item: "`ui.rs` if needed",
 /// "Not `look.rs`"), so nothing on it can be trusted. Paths come out lower case with `/`, without `./` in front or `/` at the end.
@@ -705,6 +719,8 @@ pub fn parse(raw: &str) -> Board {
     let flush = |cur: &mut Option<(Step, Vec<&str>)>, b: &mut Board| if let Some((mut s, mut body)) = cur.take() {
         // `Needs: 3, 5` anywhere in the text: the steps that must be done first.
         if let Some((i, n)) = body.iter().enumerate().find_map(|(i, l)| needs_line(l).map(|n| (i, n))) { s.needs = Some(n); body.remove(i); }
+        // `Effort: high` anywhere in the text: the effort its chat starts with (left out of the prompt).
+        if let Some((i, e)) = body.iter().enumerate().find_map(|(i, l)| effort_line(l).map(|e| (i, e))) { s.effort = e; body.remove(i); }
         // `Agent: <name>` as the first written line of a step suggests the agent its chat runs as.
         if let Some(i) = body.iter().position(|l| !l.trim().is_empty()) { if let Some(a) = agent_line(body[i]) { s.agent = Some(a); body.remove(i); } }
         // `Area: <name>` as the last written line files the step's chat under that area.
@@ -732,7 +748,7 @@ pub fn parse(raw: &str) -> Board {
                 flush(&mut cur, &mut b);
                 if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {id} appears twice")); }
                 match stages.last_mut() { Some((s, _)) => s.steps.push(id), None => lead.push(id) }
-                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, files: None }, vec![]));
+                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, effort: None, files: None }, vec![]));
             }
             other => {
                 if let Some(Err(e)) = other { b.errors.push(e); }
@@ -866,6 +882,7 @@ pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project
 ## [ ] 3. <step>\n...\n\n\
 Optional: when one of the project's Claude Code agents (`.claude/agents/*.md` or `~/.claude/agents/*.md`) fits a step, put `Agent: <its name>` as the first line under that step's heading; the dashboard starts the step's chat as that agent. Use only agents that exist; leave the line out otherwise.\n\n\
 Every step has a `Files:` line (any line of its text, not the last): the files and folders it will edit, separated by commas, and nothing else on that line, e.g. `Files: src/board.rs, src/backend.rs, assets/icons/, src/phone.*` (paths from the project folder; a bare name like `ui.rs` means that name in any folder; a folder covers everything in it, `*` matches any characters, case doesn't matter; `Files: none` = it edits no files). The dashboard reads it to decide what may run together: a step with this line waits only for its `Needs:` steps and for unfinished steps whose files overlap its own (a started step holds its files until it is [x]; of two that overlap, the one earlier on the board goes first). Only paths go on that line: a line with words, brackets or notes in it (`ui.rs` if needed, not `look.rs`) can't be read and counts as touching every file, and a step without a readable line waits for every step of the stages before its own. Put notes about files on another line.\n\n\
+Every step also has an `Effort: low|medium|high|xhigh` line (any line of its text, not the last): the effort its chat starts with. low = docs/board/config edits, lookups; medium = clear-spec feature; high = multi-file change or debugging; xhigh = bug that survived a fix, or a design decision.\n\n\
 Optional: `Needs: 3, 5` (any line of the step's text, not the last) lists the steps whose finished result this one uses: they must be done before it starts. It is the only way to say that: sharing files is not a need (the `Files:` lines handle that), so a step with a readable `Files:` line and no `Needs:` line can start at once. Without it, a step with no readable `Files:` line waits for every step of the stages before its own; when it really needs only some of them, write the line (`Needs: none` = it can start at once). Ids must exist and not wait on each other.\n\n\
 Every step ends with `Area: <name>` as its last line (after any `Model:` line): the area of the project its chat is filed under. Use one of the project's existing areas; a new name creates one.\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
@@ -1043,6 +1060,16 @@ mod tests {
         assert_eq!(b.steps[1].needs, Some(vec![]));
         assert_eq!((b.steps[2].needs.clone(), b.steps[2].body.as_str()), (None, "Needs: the parser"));
         assert_eq!((b.steps[3].needs.clone(), b.steps[3].body.as_str()), (Some(vec![2]), "more"));
+    }
+
+    #[test]
+    fn effort_line_parses_and_leaves_the_prompt() {
+        let b = parse("## [ ] 1. A\nDo it.\nEffort: high\nArea: X\n## [ ] 2. B\n**Effort:** XHigh\n## [ ] 3. C\nEffort: huge\nmore\n## [ ] 4. D\nno line\n## [ ] 5. E\nEffort: as little as possible\n");
+        assert_eq!((b.steps[0].effort.as_deref(), b.steps[0].body.as_str()), (Some("high"), "Do it."));
+        assert_eq!((b.steps[1].effort.as_deref(), b.steps[1].body.as_str()), (Some("xhigh"), ""));
+        assert_eq!((b.steps[2].effort.clone(), b.steps[2].body.as_str()), (None, "more"));
+        assert_eq!(b.steps[3].effort, None);
+        assert_eq!((b.steps[4].effort.clone(), b.steps[4].body.as_str()), (None, "Effort: as little as possible"));
     }
 
     const NEEDY: &str = "# Stage 1: A\n## [ ] 1. a\n## [ ] 2. b\n# Stage 2: B\n## [ ] 3. c\nNeeds: 1\n## [ ] 4. d\n# Stage 3: C\n## [ ] 5. e\nNeeds: none\n";

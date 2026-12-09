@@ -1598,7 +1598,7 @@ Title:")), 60)?;
         let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. \
             When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`. {}",
             step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, crate::board::UNFINISHED);
-        match self.chat_send_now(None, &text, &[], Some(project), mode, model, vec![], self.step_agent(project, step), select) {
+        match self.chat_send_now_e(None, &text, &[], Some(project), mode, model, vec![], self.step_agent(project, step), step.effort.clone(), select) {
             // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
             Ok(sid) => {
                 // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
