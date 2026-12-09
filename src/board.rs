@@ -594,7 +594,8 @@ fn files_line(line: &str) -> Option<Option<Vec<String>>> {
     for item in rest.split(',') {
         let t = item.trim();
         let t = t.strip_prefix('`').and_then(|x| x.strip_suffix('`')).unwrap_or(t);
-        if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '\\' | '*' | '+')) { return Some(None); }
+        // A path has a `/`, `.` or `*` in it: a lone word ("TBD", "all", "docs") isn't trusted.
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '\\' | '*' | '+')) || !t.contains(['/', '\\', '.', '*']) { return Some(None); }
         let mut p = t.replace('\\', "/").to_ascii_lowercase();
         while let Some(x) = p.strip_prefix("./") { p = x.to_string(); }
         let p = p.trim_end_matches('/').to_string();
@@ -604,8 +605,8 @@ fn files_line(line: &str) -> Option<Option<Vec<String>>> {
     Some(Some(out))
 }
 
-/// `*` in a `Files:` path matches any run of characters, `/` included.
-fn glob(p: &[u8], s: &[u8]) -> bool {
+/// `*` in a `Files:` path matches any run of characters, `/` included. `prefix` = whether `p` matches some text that starts with `s`.
+fn glob(p: &[u8], s: &[u8], prefix: bool) -> bool {
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
         if pi < p.len() && p[pi] != b'*' && p[pi] == s[si] { pi += 1; si += 1; }
@@ -613,13 +614,19 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
         else if let Some(st) = star { pi = st + 1; mark += 1; si = mark; }
         else { return false; }
     }
+    if prefix { return true; }
     while pi < p.len() && p[pi] == b'*' { pi += 1; }
     pi == p.len()
 }
 
-/// Two `Files:` paths can name the same file: equal, one is a folder holding the other, or a pattern reaches it.
-/// Two patterns are compared by the text before their first `*` (may say yes when they don't really meet: safe side).
+/// Two `Files:` paths can name the same file: equal, one is a folder holding the other, or a pattern reaches it. A bare name (no `/`)
+/// is that name in any folder. Two patterns are compared by the text before their first `*` (may say yes when they don't really meet: safe side).
 fn paths_overlap(a: &str, b: &str) -> bool {
+    let anywhere = |x: &str, y: &str| !x.contains('/') && x.contains(['.', '*']) && overlap_at(&format!("*/{x}"), y);
+    overlap_at(a, b) || anywhere(a, b) || anywhere(b, a)
+}
+
+fn overlap_at(a: &str, b: &str) -> bool {
     let under = |x: &str, dir: &str| x == dir || x.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
     let lit = |p: &str| p[..p.find('*').unwrap_or(p.len())].to_string();
     match (a.contains('*'), b.contains('*')) {
@@ -627,9 +634,9 @@ fn paths_overlap(a: &str, b: &str) -> bool {
         (true, true) => { let (x, y) = (lit(a), lit(b)); x.starts_with(&y) || y.starts_with(&x) }
         (pa, _) => {
             let (p, l) = if pa { (a, b) } else { (b, a) };
-            // The pattern names the file, or a folder it is in, or reaches into the folder `l` names.
-            let (pre, dir) = (lit(p), format!("{l}/"));
-            glob(p.as_bytes(), l.as_bytes()) || l.match_indices('/').any(|(i, _)| glob(p.as_bytes(), &l.as_bytes()[..i])) || pre.starts_with(&dir) || dir.starts_with(&pre)
+            // The pattern names the file, or a folder it is in, or reaches into `l` when that is a folder (no `.` in its last part).
+            let folder = !l.rsplit('/').next().unwrap_or(l).contains('.');
+            glob(p.as_bytes(), l.as_bytes(), false) || l.match_indices('/').any(|(i, _)| glob(p.as_bytes(), &l.as_bytes()[..i], false)) || (folder && glob(p.as_bytes(), format!("{l}/").as_bytes(), true))
         }
     }
 }
@@ -852,7 +859,7 @@ pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project
 # Stage 2: <next stage title>\n\
 ## [ ] 3. <step>\n...\n\n\
 Optional: when one of the project's Claude Code agents (`.claude/agents/*.md` or `~/.claude/agents/*.md`) fits a step, put `Agent: <its name>` as the first line under that step's heading; the dashboard starts the step's chat as that agent. Use only agents that exist; leave the line out otherwise.\n\n\
-Every step has a `Files:` line (any line of its text, not the last): the files and folders it will edit, separated by commas, and nothing else on that line, e.g. `Files: src/board.rs, src/backend.rs, assets/icons/, src/phone.*` (a folder covers everything in it, `*` matches any characters, case doesn't matter; `Files: none` = it edits no files). The dashboard reads it to decide what may run together: a step with this line waits only for its `Needs:` steps and for unfinished steps whose files overlap its own (a started step holds its files until it is [x]; of two that overlap, the one earlier on the board goes first). Only paths go on that line: a line with words, brackets or notes in it (`ui.rs` if needed, not `look.rs`) can't be read and counts as touching every file, and a step without a readable line waits for every step of the stages before its own. Put notes about files on another line.\n\n\
+Every step has a `Files:` line (any line of its text, not the last): the files and folders it will edit, separated by commas, and nothing else on that line, e.g. `Files: src/board.rs, src/backend.rs, assets/icons/, src/phone.*` (paths from the project folder; a bare name like `ui.rs` means that name in any folder; a folder covers everything in it, `*` matches any characters, case doesn't matter; `Files: none` = it edits no files). The dashboard reads it to decide what may run together: a step with this line waits only for its `Needs:` steps and for unfinished steps whose files overlap its own (a started step holds its files until it is [x]; of two that overlap, the one earlier on the board goes first). Only paths go on that line: a line with words, brackets or notes in it (`ui.rs` if needed, not `look.rs`) can't be read and counts as touching every file, and a step without a readable line waits for every step of the stages before its own. Put notes about files on another line.\n\n\
 Optional: `Needs: 3, 5` (any line of the step's text, not the last) lists the steps whose finished result this one uses: they must be done before it starts. It is the only way to say that: sharing files is not a need (the `Files:` lines handle that), so a step with a readable `Files:` line and no `Needs:` line can start at once. Without it, a step with no readable `Files:` line waits for every step of the stages before its own; when it really needs only some of them, write the line (`Needs: none` = it can start at once). Ids must exist and not wait on each other.\n\n\
 Every step ends with `Area: <name>` as its last line (after any `Model:` line): the area of the project its chat is filed under. Use one of the project's existing areas; a new name creates one.\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
@@ -1178,7 +1185,7 @@ mod tests {
         assert_eq!(f("**Files:** none"), Some(Some(vec![])));
         assert_eq!(f("Files: src/a.rs,src/a.rs"), v(&["src/a.rs"]));
         // Prose the boards already have: unknown, never a guess at some of its words.
-        for bad in ["Files: `src/board.rs` (parse, `needs`), `src/backend.rs` (plan prompts).", "Files: Not `ui.rs`", "Files: `look.rs` if needed", "Files: a.rs and b.rs", "Files:", "Files: a.rs,, b.rs", "Files: C:/x.rs", "Files: ."] {
+        for bad in ["Files: `src/board.rs` (parse, `needs`), `src/backend.rs` (plan prompts).", "Files: Not `ui.rs`", "Files: `look.rs` if needed", "Files: a.rs and b.rs", "Files:", "Files: a.rs,, b.rs", "Files: C:/x.rs", "Files: .", "Files: TBD", "Files: all", "Files: docs, src/a.rs"] {
             assert_eq!(f(bad), Some(None), "{bad}");
         }
         assert_eq!(f("The files: a.rs"), None);
@@ -1193,7 +1200,8 @@ mod tests {
         for (a, b, want) in [("src/ui.rs", "src/ui.rs", true), ("src", "src/ui.rs", true), ("src/ui", "src/ui.rs", false), ("src/ui.rs", "src/ui.rs.bak", false),
             ("src/phone.*", "src/phone.rs", true), ("src/phone.*", "src/phone.html", true), ("src/phone.*", "src/home.rs", false), ("src/phone.*", "src", true),
             ("*.rs", "src", true), ("assets/*", "src", false), ("src/*/tests", "src/a/tests/x.rs", true), ("src/*", "src/a/b.rs", true),
-            ("src/h*", "src/p*", false), ("src/*", "src/a*", true)] {
+            ("src/h*", "src/p*", false), ("src/*", "src/a*", true), ("*.rs", "src/a.md", false), ("*.rs", "src/a.rs", true),
+            ("ui.rs", "src/ui.rs", true), ("ui.rs", "src/look.rs", false), ("phone.*", "src/phone.rs", true), ("phone.*", "src/home.rs", false), ("ui.rs", "src", true), ("ui.rs", "look.rs", false)] {
             assert_eq!(paths_overlap(a, b), want, "{a} {b}");
             assert_eq!(paths_overlap(b, a), want, "{b} {a}");
         }

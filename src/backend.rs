@@ -1549,11 +1549,14 @@ Title:")), 60)?;
             // Not the ones a chat is already on: the heading turns [~] a moment after its chat starts.
             let busy = |id: u32| b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
             // Two steps that share files never start in the same batch: the one earlier in the list goes, the other waits its turn on the board.
+            // A clicked batch ("Start stage", the phone's stage/run, which pick by stage) also skips steps whose files a started step holds;
+            // auto starts were already judged on the board, and a "Start anyway" held through a pause must still go.
             let mut started: Vec<u32> = vec![];
             for (id, mode, model) in list {
                 let Some(step) = board.step(id).filter(|s| s.status == crate::board::Status::Todo && !busy(s.id)) else { continue };
-                if let Some((y, f)) = board.holders_with(id, &|y| started.contains(&y), &|_| false).into_iter().next() {
-                    if loud { b.toast(format!("Step {id} waits: step {y} just started on {f}"), false); }
+                let active = |y: u32| started.contains(&y) || (loud && (busy(y) || board.step(y).is_some_and(|s| s.status == crate::board::Status::Working)));
+                if let Some((y, f)) = board.holders_with(id, &active, &|_| false).into_iter().next() {
+                    if loud { b.toast(format!("Step {id} waits on {y}: {f}"), false); }
                     continue;
                 }
                 b.board_start_now(&project, &board, step, mode, model, false);
