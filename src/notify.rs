@@ -1,1 +1,194 @@
-//! Notifications.
+//! Phone alerts through ntfy (https://ntfy.sh or a self-hosted server). Off by default.
+//! Settings live under the "notify" key of `phone.json`: { enabled, url, showNames, boards }.
+//! The default message is generic ("A chat needs you"); project/title leave the LAN only with `showNames`.
+//! Posts go through `curl.exe` (ships with Windows 10+, handles https) on a worker thread, at most one per `MIN_GAP`.
+use crate::backend::Level;
+use crate::util::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const MIN_GAP: Duration = Duration::from_secs(10);
+const SETTINGS_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings { pub enabled: bool, pub url: String, pub show_names: bool, pub boards: bool }
+
+impl Settings {
+    fn from_value(v: &Value) -> Settings {
+        let n = v.get("notify").cloned().unwrap_or(Value::Null);
+        Settings {
+            enabled: n.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            url: n.get("url").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            show_names: n.get("showNames").and_then(Value::as_bool).unwrap_or(false),
+            boards: n.get("boards").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+    /// Only http(s) URLs are ever posted to.
+    fn usable(&self) -> bool { self.enabled && (self.url.starts_with("https://") || self.url.starts_with("http://")) && self.url.len() > 8 }
+}
+
+fn file() -> std::path::PathBuf { data_dir().join("phone.json") }
+
+pub fn load() -> Settings { Settings::from_value(&read_json(&file()).unwrap_or(Value::Null)) }
+
+/// Save the settings, keeping every other key of phone.json (a file we can't parse is left alone).
+pub fn save(s: &Settings) {
+    let p = file();
+    let mut f = match read_json(&p) { Some(v) if v.is_object() => v, None if !p.exists() => json!({}), _ => return };
+    f["notify"] = json!({ "enabled": s.enabled, "url": s.url, "showNames": s.show_names, "boards": s.boards });
+    write_json(&p, &f);
+    *STATE.lock().unwrap() = None;
+}
+
+/// One thing worth a push.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Alert { pub project: String, pub title: String, pub board: bool }
+
+/// Pure rule: an alert for every chat whose level just became `You` (it was something else before).
+/// A chat seen for the first time never alerts (so a restart or enabling doesn't flood). Ids that vanished are forgotten.
+pub fn chat_alerts(prev: &mut HashMap<String, Level>, now: &[(String, String, String, Level)]) -> Vec<Alert> {
+    let mut out = vec![];
+    for (id, project, title, level) in now {
+        if *level == Level::You && prev.get(id).is_some_and(|p| *p != Level::You) {
+            out.push(Alert { project: project.clone(), title: title.clone(), board: false });
+        }
+        prev.insert(id.clone(), *level);
+    }
+    prev.retain(|id, _| now.iter().any(|(i, ..)| i == id));
+    out
+}
+
+/// Pure rule: an alert when a board goes from running to paused. `now` = (project, paused).
+pub fn board_alerts(prev: &mut HashMap<String, bool>, now: &[(String, bool)]) -> Vec<Alert> {
+    let mut out = vec![];
+    for (project, paused) in now {
+        if *paused && prev.get(project) == Some(&false) { out.push(Alert { project: project.clone(), title: String::new(), board: true }); }
+        prev.insert(project.clone(), *paused);
+    }
+    prev.retain(|p, _| now.iter().any(|(q, _)| q == p));
+    out
+}
+
+/// (title, body) for a batch of alerts; names only when `show_names`.
+pub fn message(alerts: &[Alert], show_names: bool) -> (String, String) {
+    let chats: Vec<&Alert> = alerts.iter().filter(|a| !a.board).collect();
+    let boards: Vec<&Alert> = alerts.iter().filter(|a| a.board).collect();
+    let mut parts: Vec<String> = vec![];
+    if !chats.is_empty() {
+        parts.push(if show_names {
+            chats.iter().map(|a| if a.title.is_empty() { format!("{} needs you", a.project) } else { format!("{}: {} needs you", a.project, a.title) }).collect::<Vec<_>>().join("\n")
+        } else if chats.len() == 1 { "A chat needs you".into() } else { format!("{} chats need you", chats.len()) });
+    }
+    if !boards.is_empty() {
+        parts.push(if show_names {
+            boards.iter().map(|a| format!("Board paused: {}", a.project)).collect::<Vec<_>>().join("\n")
+        } else if boards.len() == 1 { "A board is paused".into() } else { format!("{} boards are paused", boards.len()) });
+    }
+    ("Catz Code".into(), parts.join("\n"))
+}
+
+/// Whether a post may go out now (at most one per `MIN_GAP`).
+fn gap_ok(last: Option<Instant>, now: Instant) -> bool { last.is_none_or(|l| now.duration_since(l) >= MIN_GAP) }
+
+struct State { chats: HashMap<String, Level>, boards: HashMap<String, bool>, last_post: Option<Instant>, settings: Settings, loaded: Instant }
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut g = STATE.lock().unwrap();
+    let stale = g.as_ref().is_none_or(|s| s.loaded.elapsed() > SETTINGS_TTL);
+    if stale {
+        let settings = load();
+        match g.as_mut() { Some(s) => { s.settings = settings; s.loaded = Instant::now(); } None => *g = Some(State { chats: HashMap::new(), boards: HashMap::new(), last_post: None, settings, loaded: Instant::now() }) }
+    }
+    f(g.as_mut().unwrap())
+}
+
+/// Call on every snapshot: (chat id, project, title, level). Remembers levels; posts once when a chat turns "needs you".
+pub fn tick(chats: &[(String, String, String, Level)]) {
+    let (alerts, s) = with_state(|st| (chat_alerts(&mut st.chats, chats), st.settings.clone()));
+    send(alerts, &s);
+}
+
+/// Call on every snapshot: (project, board paused). Posts once when a board pauses (only if "boards" is on).
+pub fn tick_boards(boards: &[(String, bool)]) {
+    let (alerts, s) = with_state(|st| (board_alerts(&mut st.boards, boards), st.settings.clone()));
+    if s.boards { send(alerts, &s); }
+}
+
+fn send(alerts: Vec<Alert>, s: &Settings) {
+    if alerts.is_empty() || !s.usable() { return; }
+    let ok = with_state(|st| { let ok = gap_ok(st.last_post, Instant::now()); if ok { st.last_post = Some(Instant::now()); } ok });
+    if !ok { return; }
+    let (title, body) = message(&alerts, s.show_names);
+    let url = s.url.clone();
+    std::thread::spawn(move || { let _ = post(&url, &title, &body); });
+}
+
+/// POST `body` to the ntfy topic URL. The body goes over stdin, so nothing needs quoting.
+fn post(url: &str, title: &str, body: &str) -> Result<(), String> {
+    let mut c = Command::new("curl.exe");
+    c.args(["-sS", "--max-time", "15", "-X", "POST", "-H", &format!("Title: {title}"), "-H", "Priority: high", "-H", "Tags: bell", "--data-binary", "@-", url])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(CREATE_NO_WINDOW); }
+    let mut ch = c.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(body.as_bytes()); }
+    let st = ch.wait().map_err(|e| e.to_string())?;
+    if st.success() { Ok(()) } else { Err(format!("curl exited {st}")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(id: &str, l: Level) -> (String, String, String, Level) { (id.into(), "proj".into(), "chat".into(), l) }
+
+    #[test] fn alerts_only_on_transition_to_you() {
+        let mut p = HashMap::new();
+        assert!(chat_alerts(&mut p, &[row("a", Level::You)]).is_empty(), "first sight never alerts");
+        assert!(chat_alerts(&mut p, &[row("a", Level::Busy)]).is_empty());
+        assert_eq!(chat_alerts(&mut p, &[row("a", Level::You)]).len(), 1);
+        assert!(chat_alerts(&mut p, &[row("a", Level::You)]).is_empty(), "stays You: no repeat");
+        assert_eq!(chat_alerts(&mut p, &[row("a", Level::Ready)]).len(), 0);
+        assert_eq!(chat_alerts(&mut p, &[row("a", Level::You)]).len(), 1, "again after leaving You");
+    }
+    #[test] fn vanished_chats_are_forgotten() {
+        let mut p = HashMap::new();
+        chat_alerts(&mut p, &[row("a", Level::Busy)]);
+        chat_alerts(&mut p, &[]);
+        assert!(p.is_empty());
+        assert!(chat_alerts(&mut p, &[row("a", Level::You)]).is_empty(), "back as a new chat: first sight");
+    }
+    #[test] fn board_pause_edge() {
+        let mut p = HashMap::new();
+        assert!(board_alerts(&mut p, &[("x".into(), true)]).is_empty());
+        assert!(board_alerts(&mut p, &[("x".into(), false)]).is_empty());
+        assert_eq!(board_alerts(&mut p, &[("x".into(), true)]).len(), 1);
+        assert!(board_alerts(&mut p, &[("x".into(), true)]).is_empty());
+    }
+    #[test] fn message_is_generic_unless_names_on() {
+        let a = vec![Alert { project: "Secret".into(), title: "Plan".into(), board: false }];
+        let (_, b) = message(&a, false);
+        assert_eq!(b, "A chat needs you"); assert!(!b.contains("Secret"));
+        assert!(message(&a, true).1.contains("Secret: Plan"));
+        let two = vec![a[0].clone(), a[0].clone()];
+        assert_eq!(message(&two, false).1, "2 chats need you");
+        let bd = vec![Alert { project: "P".into(), title: String::new(), board: true }];
+        assert_eq!(message(&bd, false).1, "A board is paused");
+    }
+    #[test] fn rate_limit_gap() {
+        let t = Instant::now();
+        assert!(gap_ok(None, t));
+        assert!(!gap_ok(Some(t), t + Duration::from_secs(3)));
+        assert!(gap_ok(Some(t), t + MIN_GAP));
+    }
+    #[test] fn settings_default_off_and_url_check() {
+        let s = Settings::from_value(&json!({"token": "x"}));
+        assert!(!s.enabled && !s.usable());
+        let s = Settings::from_value(&json!({"notify": {"enabled": true, "url": " https://ntfy.sh/abc ", "showNames": true}}));
+        assert!(s.usable() && s.show_names && !s.boards && s.url == "https://ntfy.sh/abc");
+        assert!(!Settings { enabled: true, url: "ftp://x/y".into(), ..Default::default() }.usable());
+    }
+}
