@@ -888,7 +888,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 T::NeedsYou => (sess.map(|s| s.last_activity.clone().unwrap_or_else(|| s.label.clone())).unwrap_or_else(|| "Its chat is waiting for you".into()), YOU),
                 T::Check => ("Its chat ended without marking the step done".into(), YOU),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
-                T::Ready | T::Waiting if held.contains(&id) => ("Starts by itself when the pause ends".into(), YOU),
+                T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, YOU),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), DIM),
                 T::Waiting => (format!("Waits on {}", b.waits_on(id, |y| b.is_working(y))), DIM2),
                 _ => (String::new(), DIM),
@@ -904,6 +904,12 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 T::Waiting => vec![("Start anyway", Btn::Normal, Act::Start, "Start it now, before what it waits on is done")],
             };
             if sid.is_none() { acts.retain(|a| !matches!(a.2, Act::Open)); }
+            if held.contains(&id) && matches!(ts, T::Ready | T::Waiting) { acts.insert(0, ("Start now anyway", Btn::Primary, Act::Anyway, "Ignore the limit pause and start the queued steps now")); }
+            let (note, note_col) = match b.step(id).filter(|s| s.worktree) {
+                Some(st) => { let (m, files) = worktree_merge(st, auto.checks.get(&p.path).and_then(|c| c.get(&id)));
+                    let mut w = format!("Worktree board/{id} · {m}"); if !files.is_empty() { w += &format!(" in {}", files.join(", ")); }
+                    (if note.is_empty() { w } else { format!("{note} · {w}") }, if matches!(m, "merge conflict" | "merge failed") { BAD } else { note_col }) }
+                None => (note, note_col) };
             if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) { acts.push(("Resolve", Btn::Normal, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
             acts.push(if ts == T::Done { ("Mark not done", Btn::Ghost, Act::Set(Status::Todo), "Put this step back to do") } else { ("Mark done", Btn::Ghost, Act::Set(Status::Done), "Tick this step off yourself") });
             acts.push(("Delete", Btn::Ghost, Act::Delete, "Take this step off the board (removes it from BOARD.md)"));
@@ -1007,6 +1013,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 Act::Delete => self.board_del = Some((p.path.clone(), id)),
                 Act::Fix => self.b.board_check_fix(&p.path, id),
                 Act::Rerun => self.b.board_check_rerun(&p.path, id),
+                Act::Anyway => self.b.board_start_anyway(),
                 Act::Set(s) => self.b.board_set(&p.path, id, s),
             }
         }
@@ -2002,12 +2009,26 @@ fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
 
 /// `--shot --demo many` only: replaces the session list with ~20 fake sessions across the projects, in mixed
 /// states, to check how the list and overview hold up with lots of tasks running. Drawn only, never acted on.
+/// A worktree step's merge state for the board: ("not merged yet" | "merging" | "merged" | "merge conflict" | "merge failed", conflicting files).
+pub fn worktree_merge(st: &crate::board::Step, g: Option<&crate::board::StepCheck>) -> (&'static str, Vec<String>) {
+    use crate::board::CheckPhase as P;
+    match g.map(|g| &g.phase) {
+        Some(P::Paused(w)) if w.contains("merging") => match w.split_once("conflicts in ") {
+            Some((_, r)) => ("merge conflict", r.split(';').next().unwrap_or("").split(", ").map(str::to_string).filter(|f| !f.is_empty()).collect()),
+            None => ("merge failed", vec![]) },
+        // Only the board's own merge counts: a step ticked off by hand (or by its chat while the check still runs) may have its work on the branch only.
+        Some(P::Passed) if st.status == crate::board::Status::Done => ("merged", vec![]),
+        Some(P::Passed) => ("merging", vec![]),
+        _ => ("not merged yet", vec![]),
+    }
+}
+
 /// `--demo board`: sample boards for `--shot --view board` (never touches real files). The first project gets a staged
 /// board with every problem state; `board-plain` = one without stages (folds), `board-bad` = a file that doesn't parse,
 /// `board-none` = no boards at all.
 /// What a button on a board step does.
 #[derive(Clone, Copy)]
-enum BoardAct { Open, Start, Retry, Resolve, Delete, Fix, Rerun, Set(crate::board::Status) }
+enum BoardAct { Open, Start, Retry, Resolve, Delete, Fix, Rerun, Anyway, Set(crate::board::Status) }
 
 fn demo_board(snap: &mut Snapshot, which: &str) {
     use crate::board::{parse, Task, TaskState as T};
@@ -2321,3 +2342,27 @@ fn model_alias(m: &str) -> &'static str {
 }
 
 fn same_dir(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn worktree_merge_states() {
+        use crate::board::{parse, CheckPhase as P, StepCheck};
+        let mk = |phase| StepCheck { phase, attempt: crate::gate::Attempt::new(None, None), retries: 0, command: String::new(), result: None, at: 0.0 };
+        let b = parse("# Board: t\n\n## [x] 1. a\nWorktree: yes\n\n## [~] 2. b\nWorktree: yes\n");
+        let (done, open) = (b.step(1).unwrap(), b.step(2).unwrap());
+        assert!(done.worktree && open.worktree);
+        // The pause texts are the ones `Backend::board_gate_apply` writes.
+        let conflict = mk(P::Paused("merging board/2 into the main tree conflicts in src/a.rs, b.txt; resolve it (in D:/p/.worktrees/board-2 or in the main tree), then use \"Re-run check\"".into()));
+        assert_eq!(super::worktree_merge(open, Some(&conflict)), ("merge conflict", vec!["src/a.rs".to_string(), "b.txt".to_string()]));
+        let failed = mk(P::Paused("merging board/2 failed: the main tree has uncommitted changes (src/x.rs); commit or stash them first; fix that, then use \"Re-run check\"".into()));
+        assert_eq!(super::worktree_merge(open, Some(&failed)), ("merge failed", vec![]));
+        assert_eq!(super::worktree_merge(open, Some(&mk(P::Paused("the fix rounds are used up at the highest effort".into())))).0, "not merged yet");
+        assert_eq!(super::worktree_merge(open, Some(&mk(P::Passed))).0, "merging");
+        assert_eq!(super::worktree_merge(done, Some(&mk(P::Passed))).0, "merged");
+        // Ticked off by hand, or by its chat while the check still runs: the board hasn't merged the branch.
+        assert_eq!(super::worktree_merge(done, None).0, "not merged yet");
+        assert_eq!(super::worktree_merge(done, Some(&mk(P::Running))).0, "not merged yet");
+        assert_eq!(super::worktree_merge(open, None).0, "not merged yet");
+    }
+}
