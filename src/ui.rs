@@ -1024,6 +1024,9 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         egui::ScrollArea::horizontal().id_salt(("metro", &p.path)).auto_shrink([false, true]).show(ui, |ui| {
             let (rect, bg) = ui.allocate_exact_size(vec2(m.size.x.max(ui.available_width()), m.size.y.max(110.0)), Sense::click());
             bg_clicked = bg.clicked();
+            // Hold the middle button and drag to pan sideways.
+            let pan = ui.input(|i| if i.pointer.middle_down() && i.pointer.interact_pos().is_some_and(|q| ui.clip_rect().contains(q)) { i.pointer.delta().x } else { 0.0 });
+            if pan != 0.0 { ui.scroll_with_delta(vec2(pan, 0.0)); }
             let o = rect.min.to_vec2();
             let painter = ui.painter_at(rect);
             let mut moving = false;
