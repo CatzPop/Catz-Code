@@ -515,10 +515,14 @@ fn chat_meta_set_many(ids: &[String], update: Value) {
     write_json(&chat_meta_file(), &all);
 }
 
-/// Chats of `project` started for one of the `gone` steps (in the project or the step's worktree) stop counting as that step's chats.
-fn board_detach(b: &Backend, project: &str, gone: &[u32]) {
+/// Chats of `project` (in the project or their step's worktree) started for a step that's no longer on its board stop counting
+/// as that step's chats, so a later step with the same number starts clean. Also catches boards cleared before this existed.
+fn board_detach(b: &Backend, project: &str) {
+    let Ok(raw) = std::fs::read_to_string(crate::board::path_for(project)) else { return };
+    let board = crate::board::parse(&raw);
+    if !board.errors.is_empty() { return; }
     let ids: Vec<String> = b.snapshot.read().unwrap().sessions.iter()
-        .filter(|s| s.board_step.is_some_and(|id| gone.contains(&id) && (same_path(&s.cwd, project) || same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(project), id).to_string_lossy()))))
+        .filter(|s| !s.board_gone && s.board_step.is_some_and(|id| board.step(id).is_none() && (same_path(&s.cwd, project) || same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(project), id).to_string_lossy()))))
         .map(|s| s.session_id.clone()).collect();
     chat_meta_set_many(&ids, json!({ "boardGone": true }));
 }
@@ -1986,14 +1990,14 @@ Title:")), 60)?;
     pub fn board_delete(&self, project: &str, id: u32) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
-        self.job(move |b| { match crate::board::delete_step(&project, id) { Ok(()) => board_detach(b, &project, &[id]), Err(e) => b.toast(e, true) } b.poke(); });
+        self.job(move |b| { match crate::board::delete_step(&project, id) { Ok(()) => board_detach(b, &project), Err(e) => b.toast(e, true) } b.poke(); });
     }
 
     /// Take every step (or only the finished ones) off the board.
     pub fn board_clear(&self, project: &str, only_done: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
-        self.job(move |b| { match crate::board::clear_steps(&project, only_done) { Ok(gone) => board_detach(b, &project, &gone), Err(e) => b.toast(e, true) } b.poke(); });
+        self.job(move |b| { match crate::board::clear_steps(&project, only_done) { Ok(()) => board_detach(b, &project), Err(e) => b.toast(e, true) } b.poke(); });
     }
 
     /// Resolve a step that's stuck or half done: open a new chat that checks what's really finished, completes the rest,
@@ -2015,9 +2019,9 @@ Title:")), 60)?;
                 step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, crate::board::UNFINISHED);
             match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), select) {
                 Ok(sid) => {
-                    chat_meta_set(&sid, json!({ "boardStep": id }));
+                    chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
                     let remapped = b.phone_remap.lock().unwrap().get(&sid).cloned();
-                    if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id })); }
+                    if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
                     let stage = board.stage_of(id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
                     b.file_step_chat(&project, step, stage, &sid, remapped.as_deref());
                     if step.status == crate::board::Status::Todo { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } }
@@ -2126,9 +2130,9 @@ Title:")), 60)?;
                 // Only the gate's own retry (it passes an effort) continues the gate; any other start begins the step afresh.
                 if !gate_retry { if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_reset(id); } self.board_checks_save(); }
                 // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
-                chat_meta_set(&sid, json!({ "boardStep": id }));
+                chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
                 let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();
-                if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id })); }
+                if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
                 if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); }
                 // File it: the step's `Area:` line, else the stage title's best match, else General. A step without a line is flagged.
                 self.file_step_chat(project, step, stage, &sid, remapped.as_deref());

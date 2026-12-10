@@ -305,7 +305,7 @@ fn state_json(b: &Backend) -> Value {
         "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "live": s.live, "kind": s.kind,
         "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
         "canSend": can_send(s), "remote": if can_send(s) { None } else { s.remote_url.clone() },
-        "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step,
+        "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step.filter(|_| !s.board_gone),
         "topic": snap.chat_topics.get(&s.session_id), "lastAction": snap.last_action.get(&s.session_id),
         "ppath": crate::backend::project_key(&snap.projects, &s.cwd), "ours": s.is_our_chat, "stopped": snap.stopped_early.contains(&s.session_id),
         "ask": if s.level == Level::You { ask_json(b, &s.session_id) } else { Value::Null },
@@ -463,7 +463,7 @@ fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "ctx": sv.and_then(|s| s.context_pct), "branch": sv.and_then(|s| s.branch.clone()), "ours": chat.is_some() || sv.is_some_and(|s| s.is_our_chat),
         "savedModel": sv.and_then(|s| s.saved_model.clone()), "effort": sv.and_then(|s| s.saved_effort.clone()),
         "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "tokens": sv.and_then(|s| s.tokens_total),
-        "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step),
+        "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone)),
         "changes": snap.changes.get(&id).map(|c| json!({ "touched": c.touched.iter().take(60).collect::<Vec<_>>(), "more": c.touched.len().saturating_sub(60), "outOfScope": c.out_of_scope.iter().take(60).collect::<Vec<_>>() })),
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()) });
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
