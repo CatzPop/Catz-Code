@@ -1282,6 +1282,76 @@ pub fn delete_step(project: &str, id: u32) -> Result<(), String> {
     write_board(&p, &raw, &new)
 }
 
+/// The file text without every step (`only_done` false) or without the finished ones, and without the stages that are
+/// left with no step (heading and stage notes). The `# Board:` title and the notes above the first stage stay.
+pub fn without_steps(raw: &str, only_done: bool) -> Result<String, String> { without_steps_ids(raw, only_done).map(|x| x.0) }
+
+/// `without_steps`, plus the ids it removed.
+fn without_steps_ids(raw: &str, only_done: bool) -> Result<(String, Vec<u32>), String> {
+    let b = parse(raw);
+    if !b.errors.is_empty() { return Err(format!("Board file needs fixing first: {}", b.errors[0])); }
+    let gone: Vec<u32> = b.steps.iter().filter(|s| !only_done || s.status == Status::Done).map(|s| s.id).collect();
+    // One pass, not without_step per id: a board checked between removals fails on a kept `Needs:` naming a removed step.
+    let (mut out, mut skipping, mut fenced) = (String::with_capacity(raw.len()), false, false);
+    for line in raw.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        let was_fenced = fenced;
+        fenced = fence_after(bare, fenced);
+        // Like `parse`: a step heading counts even inside a fence, a stage heading doesn't.
+        match parse_heading(bare) {
+            Some(Ok((_, id, _))) => skipping = gone.contains(&id),
+            _ => if skipping && !(was_fenced || fenced) && parse_stage(bare).is_some() { skipping = false },
+        }
+        if skipping { continue; }
+        // A kept step's `Needs:` drops the removed (finished) steps, so the board still parses.
+        match needs_line(bare).filter(|n| n.iter().any(|id| gone.contains(id))) {
+            Some(n) => {
+                let left: Vec<String> = n.iter().filter(|id| !gone.contains(id)).map(|id| id.to_string()).collect();
+                out.push_str(&format!("Needs: {}", if left.is_empty() { "none".to_string() } else { left.join(", ") }));
+                out.push_str(&line[bare.len()..]);
+            }
+            None => out.push_str(line),
+        }
+    }
+    Ok((without_empty_stages(&out), gone))
+}
+
+/// Drop every `# Stage` heading that has no step under it, with its stage notes (up to the next stage heading).
+fn without_empty_stages(raw: &str) -> String {
+    let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+    let mut fenced = false;
+    // (line index, true = stage heading / false = step heading); stage headings only outside fences, like `parse`.
+    let mut marks: Vec<(usize, bool)> = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        let was_fenced = fenced;
+        fenced = fence_after(bare, fenced);
+        if matches!(parse_heading(bare), Some(Ok(_))) { marks.push((i, false)); }
+        else if !(was_fenced || fenced) && parse_stage(bare).is_some() { marks.push((i, true)); }
+    }
+    let mut drop = vec![false; lines.len()];
+    for (k, &(i, stage)) in marks.iter().enumerate() {
+        if !stage || marks.get(k + 1).is_some_and(|m| !m.1) { continue; }
+        let end = marks.get(k + 1).map_or(lines.len(), |m| m.0);
+        for d in &mut drop[i..end] { *d = true; }
+    }
+    let mut out: String = lines.iter().zip(&drop).filter(|(_, d)| !**d).map(|(l, _)| *l).collect();
+    // No blank lines piled up at the end.
+    let nl = if out.contains("\r\n") { "\r\n" } else { "\n" };
+    let keep = out.trim_end().len();
+    if keep < out.len() { out.truncate(keep); if !out.is_empty() { out.push_str(nl); } }
+    out
+}
+
+/// Read, clear steps, write. Runs on a backend job (file IO). Returns the ids it removed.
+pub fn clear_steps(project: &str, only_done: bool) -> Result<Vec<u32>, String> {
+    let p = path_for(project);
+    let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
+    let (new, gone) = without_steps_ids(&raw, only_done)?;
+    if new != raw { write_board(&p, &raw, &new)?; }
+    Ok(gone)
+}
+
 /// The format, as told to Claude when it plans a board or is asked about one.
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\
 # Board: <plan name>\n<short notes about the overall goal>\n\n\
@@ -1415,6 +1485,26 @@ mod tests {
         assert_eq!(parse(&without_step(raw, 3).unwrap()).steps.len(), 2);
         assert!(without_step(raw, 9).is_err());
         assert!(!without_step(raw, 1).unwrap().contains("fake"));
+    }
+
+    #[test]
+    fn without_steps_clears_all_or_done() {
+        let raw = "# Board: x\n\n# Stage 1: A\n## [x] 1. one\nbody 1\n\n## [ ] 2. two\nbody 2\n\n# Stage 2: B\n## [x] 3. three\nbody 3\n";
+        let d = parse(&without_steps(raw, true).unwrap());
+        assert_eq!(d.steps.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2]);
+        assert!(parse(&without_steps(raw, false).unwrap()).steps.is_empty());
+        // Chains of Needs: on finished steps, and a kept step needing a finished one.
+        let raw = "# Stage 1: A\n## [x] 1. one\n\n# Stage 2: B\n## [x] 2. two\nNeeds: 1\n\n# Stage 3: C\n## [ ] 3. three\nNeeds: 2\r\n## [ ] 4. four\nNeeds: 1, 3\n";
+        let d = parse(&without_steps(raw, true).unwrap());
+        assert!(d.errors.is_empty(), "{:?}", d.errors);
+        assert_eq!(d.steps.iter().map(|s| (s.id, s.needs.clone())).collect::<Vec<_>>(), vec![(3, Some(vec![])), (4, Some(vec![3]))]);
+        let d = parse(&without_steps(raw, false).unwrap());
+        assert!(d.errors.is_empty() && d.steps.is_empty());
+        // Stages left with no step go, with their notes; the title and board notes stay.
+        let raw = "# Board: x\nnotes\n\n# Stage 1: A\nstage A notes\n## [x] 1. one\n\n# Stage 2: B\nstage B notes\n```\n# Stage 9: fenced\n```\n## [ ] 2. two\n\n# Stage 3: C\n## [x] 3. three\n";
+        assert_eq!(without_steps(raw, true).unwrap(), "# Board: x\nnotes\n\n# Stage 2: B\nstage B notes\n```\n# Stage 9: fenced\n```\n## [ ] 2. two\n");
+        assert_eq!(without_steps(raw, false).unwrap(), "# Board: x\nnotes\n");
+        assert_eq!(without_steps("# Board: x\r\n\r\n# Stage 1: A\r\n# Stage 2: B\r\nnote\r\n", false).unwrap(), "# Board: x\r\n");
     }
 
     #[test]

@@ -51,6 +51,9 @@ pub struct SessionView {
     pub branch: Option<String>,
     /// Dev board step this chat was started for (chat-meta `boardStep`).
     pub board_step: Option<u32>,
+    /// Its step was cleared or deleted off the board (chat-meta `boardGone`): it no longer counts as that step's chat,
+    /// so a new step that reuses the number starts clean. `board_step` stays for its worktree.
+    pub board_gone: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,7 +120,7 @@ pub fn token_totals(sessions: &[SessionView], projects: &[Project], chat_topics:
     for s in sessions {
         let Some(w) = per_session.get(&s.session_id) else { continue };
         let Some(key) = project_key(projects, &s.cwd) else { continue };
-        if let Some(step) = s.board_step { add_tokens(t.by_step.entry(key.clone()).or_default().entry(step).or_default(), w); }
+        if let Some(step) = s.board_step.filter(|_| !s.board_gone) { add_tokens(t.by_step.entry(key.clone()).or_default().entry(step).or_default(), w); }
         if let Some(path) = chat_topics.get(&s.session_id) {
             let areas = t.by_area.entry(key).or_default();
             let mut prefix = String::new();
@@ -495,15 +498,29 @@ fn same_path(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['
 
 pub fn chat_meta(id: &str) -> Value { read_json(&chat_meta_file()).and_then(|v| v.get(id).cloned()).unwrap_or(json!({})) }
 fn chat_meta_all() -> Value { read_json(&chat_meta_file()).unwrap_or(json!({})) }
-fn chat_meta_set(id: &str, update: Value) {
+fn chat_meta_set(id: &str, update: Value) { chat_meta_set_many(&[id.to_string()], update) }
+
+/// The same update on several chats, one write.
+fn chat_meta_set_many(ids: &[String], update: Value) {
+    if ids.is_empty() { return; }
     // Read-modify-write from several threads: serialize so no update is lost.
     static LOCK: Mutex<()> = Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = chat_meta_all();
     if !all.is_object() { all = json!({}); }
-    let entry = all.as_object_mut().unwrap().entry(id.to_string()).or_insert(json!({}));
-    if let (Some(e), Some(u)) = (entry.as_object_mut(), update.as_object()) { for (k, v) in u { e.insert(k.clone(), v.clone()); } }
+    for id in ids {
+        let entry = all.as_object_mut().unwrap().entry(id.clone()).or_insert(json!({}));
+        if let (Some(e), Some(u)) = (entry.as_object_mut(), update.as_object()) { for (k, v) in u { e.insert(k.clone(), v.clone()); } }
+    }
     write_json(&chat_meta_file(), &all);
+}
+
+/// Chats of `project` started for one of the `gone` steps (in the project or the step's worktree) stop counting as that step's chats.
+fn board_detach(b: &Backend, project: &str, gone: &[u32]) {
+    let ids: Vec<String> = b.snapshot.read().unwrap().sessions.iter()
+        .filter(|s| s.board_step.is_some_and(|id| gone.contains(&id) && (same_path(&s.cwd, project) || same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(project), id).to_string_lossy()))))
+        .map(|s| s.session_id.clone()).collect();
+    chat_meta_set_many(&ids, json!({ "boardGone": true }));
 }
 
 // ---------- AI titles ----------
@@ -996,7 +1013,7 @@ impl Backend {
                 }
             };
             if touched.is_empty() { continue; }
-            let files = s.board_step.and_then(|id| snap.boards.iter().find(|(p, _)| same_path(p, &project)).and_then(|(_, b)| b.steps.iter().find(|st| st.id == id)).and_then(|st| st.files.clone()));
+            let files = s.board_step.filter(|_| !s.board_gone).and_then(|id| snap.boards.iter().find(|(p, _)| same_path(p, &project)).and_then(|(_, b)| b.steps.iter().find(|st| st.id == id)).and_then(|st| st.files.clone()));
             out.insert(s.session_id.clone(), chat_changes(touched, files.as_deref()));
         }
         { let mut c = self.changes_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }
@@ -1326,6 +1343,7 @@ impl Backend {
                 add_dirs: meta_dirs(m),
                 branch: crate::util::git_branch(&s.cwd),
                 board_step: m["boardStep"].as_u64().map(|x| x as u32),
+                board_gone: m["boardGone"].as_bool().unwrap_or(false),
             };
             let active = s.live && matches!(level, Level::You | Level::Busy | Level::Failed);
             if level == Level::Failed || (!s.live && sum.as_ref().is_some_and(|x| x.api_error.is_some())) { stopped_early.insert(s.session_id.clone()); }
@@ -1369,7 +1387,7 @@ impl Backend {
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
         // A step's chat = the newest session the board started for it in that project.
-        let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && (same_path(&s.cwd, path) || (st.worktree && same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(path), st.id).to_string_lossy()))))
+        let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && !s.board_gone && (same_path(&s.cwd, path) || (st.worktree && same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(path), st.id).to_string_lossy()))))
             .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
             .map(|s| (st.id, (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id)))))).collect())).collect();
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
@@ -1968,7 +1986,14 @@ Title:")), 60)?;
     pub fn board_delete(&self, project: &str, id: u32) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
-        self.job(move |b| { if let Err(e) = crate::board::delete_step(&project, id) { b.toast(e, true); } b.poke(); });
+        self.job(move |b| { match crate::board::delete_step(&project, id) { Ok(()) => board_detach(b, &project, &[id]), Err(e) => b.toast(e, true) } b.poke(); });
+    }
+
+    /// Take every step (or only the finished ones) off the board.
+    pub fn board_clear(&self, project: &str, only_done: bool) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| { match crate::board::clear_steps(&project, only_done) { Ok(gone) => board_detach(b, &project, &gone), Err(e) => b.toast(e, true) } b.poke(); });
     }
 
     /// Resolve a step that's stuck or half done: open a new chat that checks what's really finished, completes the rest,
@@ -2727,7 +2752,7 @@ mod tests {
     fn view(id: &str, cwd: &str, step: Option<u32>) -> super::SessionView {
         super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(),
             last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
-            saved_model: None, saved_effort: None, add_dirs: vec![], branch: None, board_step: step }
+            saved_model: None, saved_effort: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false }
     }
     fn tok(out: u64) -> crate::history::Tokens { crate::history::Tokens { input: 1, output: out, cache_read: 0, cache_write: 0, requests: 1 } }
 
@@ -2735,8 +2760,9 @@ mod tests {
     fn tokens_per_step_and_area() {
         use std::collections::HashMap;
         let ps = vec![super::Project { name: "P".into(), path: "D:/p".into() }];
-        let sessions = vec![view("a", r"D:\p", Some(7)), view("b", "D:/p", Some(7)), view("c", "D:/p", None), view("d", "E:/other", Some(7)), view("e", "D:/p", Some(8))];
-        let per: HashMap<String, crate::history::Tokens> = [("a", 10), ("b", 5), ("c", 100), ("d", 999)].iter().map(|(k, v)| (k.to_string(), tok(*v))).collect();
+        // "f" was cleared off the board: it no longer counts for step 7.
+        let sessions = vec![view("a", r"D:\p", Some(7)), view("b", "D:/p", Some(7)), view("c", "D:/p", None), view("d", "E:/other", Some(7)), view("e", "D:/p", Some(8)), super::SessionView { board_gone: true, ..view("f", "D:/p", Some(7)) }];
+        let per: HashMap<String, crate::history::Tokens> = [("a", 10), ("b", 5), ("c", 100), ("d", 999), ("f", 50)].iter().map(|(k, v)| (k.to_string(), tok(*v))).collect();
         let topics: HashMap<String, String> = [("a", "Dev/Board"), ("c", "Dev"), ("d", "Dev")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let t = super::token_totals(&sessions, &ps, &topics, &per);
         let steps = &t.by_step["D:/p"];

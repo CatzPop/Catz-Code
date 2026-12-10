@@ -398,6 +398,49 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) { autoscroll(ctx, raw); }
+}
+
+/// Browser-style autoscroll: click the middle button once, move the mouse away from where you clicked and whatever is under the
+/// pointer keeps scrolling (farther = faster, both directions); click again, any other button or Esc stops it.
+/// Done by feeding wheel events into the input, so every scroll area gets it.
+fn autoscroll(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    struct St { anchor: Option<egui::Pos2>, pos: egui::Pos2, last: Instant }
+    static ST: Mutex<Option<St>> = Mutex::new(None);
+    let mut g = ST.lock().unwrap();
+    let st = g.get_or_insert(St { anchor: None, pos: egui::Pos2::ZERO, last: Instant::now() });
+    let mut stop = false;
+    for e in &raw.events {
+        match e {
+            egui::Event::PointerMoved(p) => st.pos = *p,
+            egui::Event::PointerButton { pos, button, pressed: true, .. } => {
+                st.pos = *pos;
+                if *button == egui::PointerButton::Middle && st.anchor.is_none() { st.anchor = Some(*pos); st.last = Instant::now(); }
+                else { stop = true; }
+            }
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed: false, .. } => {
+                // Held and dragged away, then let go: stop (browser behaviour). A plain click-release keeps the toggle mode.
+                if let Some(a) = st.anchor { if (*pos - a).length() > 14.0 { stop = true; } }
+            }
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => stop = true,
+            _ => {}
+        }
+    }
+    if stop { st.anchor = None; }
+    let Some(a) = st.anchor else { return };
+    let now = Instant::now();
+    let dt = now.duration_since(st.last).as_secs_f32().min(0.1);
+    st.last = now;
+    let axis = |d: f32| { let m = (d.abs() - 14.0).max(0.0); d.signum() * (m * 9.0).min(5000.0) };
+    let v = egui::vec2(axis(st.pos.x - a.x), axis(st.pos.y - a.y));
+    if v != egui::Vec2::ZERO {
+        raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: -v * dt, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE });
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::AllScroll);
+    ctx.request_repaint();
 }
 
 /// Headless end-to-end check of the engine: state snapshot, then a real chat with a permission prompt.

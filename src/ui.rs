@@ -141,6 +141,7 @@ pub struct Ui {
     board_pick: HashMap<String, u32>,
     /// Dev board: a step waiting on "Delete" confirmation (project path, step id).
     board_del: Option<(String, u32)>,
+    board_clear: Option<(String, bool)>,
     /// Phone alerts (ntfy) settings shown in the ••• menu.
     notify: crate::notify::Settings,
     /// Dev board: projects whose finished stages are listed instead of folded into one line.
@@ -204,7 +205,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, notify: crate::notify::load(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -946,6 +947,10 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                     self.select(Sel::Board(String::new()));
                 }
                 if button(ui, "Open file", Btn::Ghost, true).on_hover_text(&file).clicked() { self.b.open_file(&file); }
+                if writable && (total > 0 || b.staged) {
+                    if button(ui, "Clear all", Btn::Ghost, true).on_hover_text("Remove every step and stage from BOARD.md; the title and notes at the top stay").clicked() { self.board_clear = Some((p.path.clone(), false)); }
+                    if done > 0 && button(ui, "Clear done", Btn::Ghost, true).on_hover_text("Remove the finished steps from BOARD.md, and stages left with no step; the rest stay").clicked() { self.board_clear = Some((p.path.clone(), true)); }
+                }
                 if writable && auto_on {
                     // Stuck while running by itself (a restart, a check paused): ready steps nobody started, checks that wait for you.
                     let stuck: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
@@ -965,6 +970,19 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                 }
             });
         });
+        if let Some((_, only_done)) = self.board_clear.clone().filter(|c| c.0 == p.path) {
+            ui.add_space(8.0);
+            egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (n, msg) = if only_done { (b.done(), "finished step") } else { (b.steps.len(), "step") };
+                    let running = if only_done { String::new() } else { " Running steps lose their place on the board; their chats keep going.".into() };
+                    let stages = if only_done { " and stages left empty" } else { " and every stage" };
+                    ui.label(RichText::new(format!("Remove {n} {msg}{}{stages} from BOARD.md?{running}", if n == 1 { "" } else { "s" })).font(semibold(12.5)).color(BAD));
+                    if button(ui, "Clear", Btn::Normal, true).clicked() { self.b.board_clear(&p.path, only_done); self.board_pick.remove(&p.path); self.board_clear = None; }
+                    if button(ui, "Cancel", Btn::Ghost, true).clicked() { self.board_clear = None; }
+                });
+            });
+        }
         if !writable {
             ui.add_space(8.0);
             egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
@@ -1053,9 +1071,6 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         egui::ScrollArea::horizontal().id_salt(("metro", &p.path)).auto_shrink([false, true]).show(ui, |ui| {
             let (rect, bg) = ui.allocate_exact_size(vec2(m.size.x.max(ui.available_width()), m.size.y.max(110.0)), Sense::click());
             bg_clicked = bg.clicked();
-            // Hold the middle button and drag to pan sideways.
-            let pan = ui.input(|i| if i.pointer.middle_down() && i.pointer.interact_pos().is_some_and(|q| ui.clip_rect().contains(q)) { i.pointer.delta().x } else { 0.0 });
-            if pan != 0.0 { ui.scroll_with_delta(vec2(pan, 0.0)); }
             let o = rect.min.to_vec2();
             let painter = ui.painter_at(rect);
             let mut moving = false;
@@ -1577,7 +1592,14 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
                         }
                     });
                 }
-                if let Some(e) = &c.error {
+                // A "You've hit your … limit" error stays on the chat until its next send; hide it once that limit has reset.
+                let stale_limit = |e: &str| {
+                    let low = e.to_lowercase();
+                    if !low.contains("hit your") || !low.contains("limit") { return false; }
+                    let l = if low.contains("week") { &snap.limits.seven_day } else if low.contains("fable") || low.contains("opus") { &snap.limits.fable } else { &snap.limits.five_hour };
+                    !l.as_ref().is_some_and(|l| !l.stale && l.pct >= 100.0)
+                };
+                if let Some(e) = c.error.as_ref().filter(|e| !stale_limit(e)) {
                     egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new(format!("⚠ {e}")).size(12.5).color(Color32::from_rgb(0xff, 0x9a, 0x9a)));
@@ -2120,6 +2142,7 @@ fn demo_sessions(snap: &mut Snapshot) {
         saved_model: None, saved_effort: None, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
         branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),
         board_step: None,
+        board_gone: false,
     }).collect();
 }
 
