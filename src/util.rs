@@ -227,6 +227,16 @@ pub fn norm_path(p: &str) -> String { p.replace('/', "\\").trim_end_matches('\\'
 
 pub fn is_dir(p: &str) -> bool { !p.is_empty() && Path::new(p).is_dir() }
 
+/// `git_branch`, read again only when the last look at `dir` is older than `ttl` (many chats share a few folders).
+pub fn git_branch_ttl(dir: &str, ttl: std::time::Duration) -> Option<String> {
+    use std::{collections::HashMap, sync::Mutex, time::Instant};
+    static CACHE: Mutex<Option<HashMap<String, (Instant, Option<String>)>>> = Mutex::new(None);
+    if let Some((at, b)) = CACHE.lock().unwrap().get_or_insert_default().get(dir) { if at.elapsed() < ttl { return b.clone(); } }
+    let b = git_branch(dir);
+    CACHE.lock().unwrap().get_or_insert_default().insert(dir.to_string(), (Instant::now(), b.clone()));
+    b
+}
+
 /// Current git branch of the repo that holds `dir`, read straight from .git/HEAD (no git process).
 /// Detached HEAD gives "detached @ <short sha>". None = not in a git repo.
 pub fn git_branch(dir: &str) -> Option<String> {

@@ -589,6 +589,7 @@ fn main() -> eframe::Result {
     }
     if std::env::args().any(|a| a == "--bench") {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        backend::PASSIVE.store(true, Ordering::SeqCst); // a second copy: no writes, no title calls
         let b = Backend::new(Arc::new(|| {}));
         std::thread::sleep(std::time::Duration::from_secs(4));
         b.bench();

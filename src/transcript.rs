@@ -160,6 +160,8 @@ pub struct Transcripts {
     prompts: HashMap<PathBuf, Prompts>,
     sub_tails: HashMap<PathBuf, (f64, Option<String>, Option<String>)>,
     stats: HashMap<PathBuf, StatsAcc>,
+    /// Last size + mtime seen per file, and when: closed chats' files don't change, so they're looked at less often.
+    stat_at: HashMap<PathBuf, (std::time::Instant, u64, f64)>,
 }
 
 fn is_noise(t: &str) -> bool {
@@ -178,16 +180,46 @@ impl Transcripts {
         None
     }
 
+    /// Size + mtime of `file`, read again only when the last look is older than `ttl` (zero = always).
+    fn stat(&mut self, file: &Path, ttl: std::time::Duration) -> Option<(u64, f64)> {
+        // A file written in the last 2 minutes (a chat that just ended) is always looked at.
+        if let Some((at, size, mt)) = self.stat_at.get(file) { if !ttl.is_zero() && at.elapsed() < ttl && *mt < now_ms() - 120_000.0 { return Some((*size, *mt)); } }
+        let md = fs::metadata(file).ok();
+        match md { Some(md) => { let v = (md.len(), mtime_ms(&md)); self.stat_at.insert(file.to_path_buf(), (std::time::Instant::now(), v.0, v.1)); Some(v) } None => { self.stat_at.remove(file); None } }
+    }
+
+    /// A session's transcript and its size + mtime (`ttl` as in `stat`); a path that went away is looked up again.
+    fn locate(&mut self, session_id: &str, ttl: std::time::Duration) -> Option<(PathBuf, u64, f64)> {
+        if let Some(p) = self.paths.get(session_id).cloned() {
+            if let Some((size, mt)) = self.stat(&p, ttl) { return Some((p, size, mt)); }
+            self.paths.remove(session_id);
+        }
+        let p = self.find(session_id)?;
+        let (size, mt) = self.stat(&p, std::time::Duration::ZERO)?;
+        Some((p, size, mt))
+    }
+
+    /// Mtime of a session's transcript, looked at again only after `ttl`.
+    pub fn mtime_ttl(&mut self, session_id: &str, ttl: std::time::Duration) -> Option<f64> { self.locate(session_id, ttl).map(|x| x.2) }
+
     /// Summary of a session; `max_items` feed entries with up to `text_limit` chars each. Cached by size+mtime.
-    pub fn summarize(&mut self, session_id: &str, max_items: usize, text_limit: usize) -> Option<Arc<Summary>> {
-        let file = self.find(session_id)?;
-        let md = fs::metadata(&file).ok()?;
-        let (size, mt) = (md.len(), mtime_ms(&md));
+    pub fn summarize(&mut self, session_id: &str, max_items: usize, text_limit: usize) -> Option<Arc<Summary>> { self.summarize_ttl(session_id, max_items, text_limit, std::time::Duration::ZERO) }
+
+    /// `summarize` that trusts the last size + mtime for `ttl` (for chats that aren't running).
+    pub fn summarize_ttl(&mut self, session_id: &str, max_items: usize, text_limit: usize, ttl: std::time::Duration) -> Option<Arc<Summary>> {
+        let (file, size, mt) = self.locate(session_id, ttl)?;
         let key = (session_id.to_string(), max_items * 100_000 + text_limit);
         if let Some((s, m, v)) = self.summaries.get(&key) { if *s == size && *m == mt { return Some(v.clone()); } }
         let v = Arc::new(summarize_file(&file, max_items, text_limit, mt));
         self.summaries.insert(key, (size, mt, v.clone()));
         Some(v)
+    }
+
+    /// (custom title, AI title) from `prompts`, without copying every prompt; trusts the last size for `ttl`.
+    pub fn titles(&mut self, file: &Path, ttl: std::time::Duration) -> (Option<String>, Option<String>) {
+        if let Some((size, _)) = self.stat(file, ttl) { if let Some(r) = self.prompts.get(file).filter(|r| r.offset == size) { return (r.custom_title.clone(), r.ai_title.clone()); } }
+        let r = self.prompts(file);
+        (r.custom_title, r.ai_title)
     }
 
     /// Every prompt you typed in a session; reads the whole file once, then only new bytes.

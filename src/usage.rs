@@ -208,6 +208,16 @@ pub fn plan_limits() -> Limits {
 #[allow(dead_code)]
 pub struct StatusLine { pub model: Option<String>, pub context_pct: Option<f64>, pub cost_usd: Option<f64> }
 
+/// `session_status_line`, read again only when the last read is older than `ttl` (zero = always).
+pub fn session_status_line_ttl(session_id: &str, ttl: std::time::Duration) -> Option<StatusLine> {
+    use std::{sync::Mutex, time::Instant};
+    static CACHE: Mutex<Option<HashMap<String, (Instant, Option<StatusLine>)>>> = Mutex::new(None);
+    if !ttl.is_zero() { if let Some((at, v)) = CACHE.lock().unwrap().get_or_insert_default().get(session_id) { if at.elapsed() < ttl { return v.clone(); } } }
+    let v = session_status_line(session_id);
+    CACHE.lock().unwrap().get_or_insert_default().insert(session_id.to_string(), (Instant::now(), v.clone()));
+    v
+}
+
 pub fn session_status_line(session_id: &str) -> Option<StatusLine> {
     let f = read_json(&status_dir().join(format!("{session_id}.json")))?;
     let d = &f["data"];

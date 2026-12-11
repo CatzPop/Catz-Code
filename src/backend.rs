@@ -1468,12 +1468,10 @@ impl Backend {
 
     /// `meta` = this session's chat-meta entry (the caller already has the whole file loaded).
     /// `quick` (the first snapshot): skip reading whole transcripts for titles; the next rebuild fills them in.
-    fn best_title(&self, id: &str, sum: Option<&Summary>, fallback: String, meta: &Value, quick: bool) -> String {
-        let mut tr = self.transcripts.lock().unwrap();
-        let up = sum.filter(|_| !quick).map(|s| tr.prompts(&s.file)).unwrap_or_default();
-        drop(tr);
-        let custom = sum.and_then(|s| s.custom_title.clone()).or(up.custom_title);
-        let ai = sum.and_then(|s| s.ai_title.clone()).or(up.ai_title);
+    fn best_title(&self, id: &str, sum: Option<&Summary>, fallback: String, meta: &Value, quick: bool, ttl: Duration) -> String {
+        let up = sum.filter(|_| !quick).map(|s| self.transcripts.lock().unwrap().titles(&s.file, ttl)).unwrap_or_default();
+        let custom = sum.and_then(|s| s.custom_title.clone()).or(up.0);
+        let ai = sum.and_then(|s| s.ai_title.clone()).or(up.1);
         let t = self.titles.lock().unwrap().entry(id);
         let hist: Vec<&str> = t["history"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
         let custom = custom.filter(|c| !hist.contains(&c.as_str()) && Some(c.as_str()) != vstr(&meta, "firstName") && Some(c.as_str()) != vstr(&meta, "name"));
@@ -1498,16 +1496,20 @@ impl Backend {
         // Work on a copy; a delete clicked meanwhile (`chat_delete`) is merged back at the end.
         let (mut kept, kept_at_start) = { let k = self.kept.lock().unwrap(); (KeptChats { kept: k.kept.clone(), deleted: k.deleted.clone() }, k.deleted.clone()) };
         let mut stopped_early: HashSet<String> = HashSet::new();
+        let mut looked: HashSet<String> = HashSet::new(); // summarized this pass, shown or not: their cached summaries stay
         for s in &sessions {
             let is_kept = kept.kept.contains(&s.session_id);
             // Old closed sessions are never shown unless kept: skip reading their transcripts (the first pass used to read all 30 days).
             if !is_kept && !s.live && s.chat.is_none() && s.started_at <= now - 2.0 * 86400e3 {
-                let mt = { let mut tr = self.transcripts.lock().unwrap(); tr.find(&s.session_id).and_then(|f| fs::metadata(f).ok()).map(|md| mtime_ms(&md)) };
+                let mt = self.transcripts.lock().unwrap().mtime_ttl(&s.session_id, Duration::from_secs(60));
                 if mt.is_some_and(|mt| mt <= now - 2.0 * 86400e3) { continue; }
             }
             let m = &all_meta[&s.session_id];
-            let sum = self.transcripts.lock().unwrap().summarize(&s.session_id, 8, 900);
-            let sl = session_status_line(&s.session_id);
+            // A chat that isn't running doesn't change: its files are looked at again only every 20 s.
+            let ttl = if s.live || s.chat.is_some() { Duration::ZERO } else { Duration::from_secs(20) };
+            let sum = self.transcripts.lock().unwrap().summarize_ttl(&s.session_id, 8, 900, ttl);
+            looked.insert(s.session_id.clone());
+            let sl = crate::usage::session_status_line_ttl(&s.session_id, ttl);
             let agents_running = if s.live { self.transcripts.lock().unwrap().subagents(&s.session_id, true, false).iter().filter(|a| a.state == "running").count() } else { 0 };
             let (mut level, mut label) = level_of(s, sum.as_deref());
             if level == Level::Ready { if let Some((kind, text)) = sum.as_ref().and_then(|x| x.api_error.as_ref()) { level = Level::Failed; label = stop_label(kind, text); if is_limit_stop(kind, text) { limit_stopped.insert(s.session_id.clone()); } } }
@@ -1524,7 +1526,7 @@ impl Backend {
             let v = SessionView {
                 session_id: s.session_id.clone(), bg_id: s.bg_id.clone(),
                 remote_url: s.bridge.as_ref().filter(|b| s.kind != "dashboard" && s.live && b.starts_with("session_") && b[8..].chars().all(|c| c.is_ascii_alphanumeric())).map(|b| format!("https://claude.ai/code/{b}")),
-                kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick), cwd: s.cwd.clone(), live: s.live, level, label,
+                kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick, ttl), cwd: s.cwd.clone(), live: s.live, level, label,
                 last_activity: sum.as_ref().and_then(|x| x.last_activity.clone()), last_ts, started_at: s.started_at,
                 tokens_today: usage.per_session_today.get(&s.session_id).copied(), tokens_total: usage.per_session_total.get(&s.session_id).copied(),
                 model: chat_model.or(sum.as_ref().and_then(|x| x.model.clone())).or(sl.as_ref().and_then(|x| x.model.clone())),
@@ -1532,7 +1534,7 @@ impl Backend {
                 saved_model: vstr(m, "model").map(Into::into),
                 saved_effort: vstr(m, "effort").filter(|e| !e.is_empty()).map(Into::into),
                 add_dirs: meta_dirs(m),
-                branch: crate::util::git_branch(&s.cwd),
+                branch: crate::util::git_branch_ttl(&s.cwd, Duration::from_secs(5)),
                 board_step: m["boardStep"].as_u64().map(|x| x as u32),
                 board_gone: m["boardGone"].as_bool().unwrap_or(false),
             };
@@ -1572,8 +1574,7 @@ impl Backend {
             }
             if !notices.is_empty() { self.notices.lock().unwrap().extend(notices); }
         }
-        let keep: HashSet<String> = out.iter().map(|s| s.session_id.clone()).collect();
-        self.transcripts.lock().unwrap().trim(&keep);
+        self.transcripts.lock().unwrap().trim(&looked);
         let f = self.fable.lock().unwrap().clone();
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
@@ -2804,6 +2805,11 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
         t("build_state", &|| self.build_state(false));
         t("plan_limits", &|| { plan_limits(); });
         t("load_projects", &|| { load_projects(); });
+        t("build_feed", &|| { self.build_feed(); });
+        t("links_tick", &|| self.links_tick());
+        t("areas_tick", &|| self.areas_tick());
+        t("console_tick", &|| self.console_tick());
+        t("changes_tick", &|| self.changes_tick());
     }
 
     /// `stop_chats` = false (tray "Restart"): leave the chat hosts running; the next start reattaches them.
