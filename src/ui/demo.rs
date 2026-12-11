@@ -1,0 +1,147 @@
+// `--shot --demo` data: fake feeds, sessions and boards for screenshots. Never used in a normal run.
+use super::*;
+
+/// `--shot --demo` only (never set in a normal run): the real feed for `id` plus a fake chat with pending
+/// requests and fake subagents, so the restyled cards can be screenshotted. Answering is impossible in shot mode
+/// (no input), and the passive shot backend owns no chats, so `chat_answer` on these ids would only toast an error.
+pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
+    let mut f = if real.session_id == id { real.clone() } else { FeedView { session_id: id.to_string(), ..Default::default() } };
+    let perm = Pending { request_id: "demo-perm".into(), tool: "Bash".into(), summary: "Bash: cargo build --release".into(),
+        input: json!({ "command": "cd C:/code/space-shooter && cargo build --release 2>&1 | tail -n 40", "description": "Build the release binary" }),
+        description: Some("Build the release binary".into()), suggestions: None };
+    let ask = Pending { request_id: "demo-ask".into(), tool: "AskUserQuestion".into(), summary: String::new(), description: None, suggestions: None,
+        input: json!({ "questions": [
+            { "header": "Layout", "question": "Where should the subagents panel go?", "multiSelect": false, "options": [
+                { "label": "Above the feed", "description": "Always visible, pushes the conversation down a little" },
+                { "label": "In a side drawer", "description": "Hidden until you open it" },
+                { "label": "Inline in the feed", "description": "Shown where each agent was started" } ] },
+            { "header": "Extras", "question": "Which extras do you want?", "multiSelect": true, "options": [
+                { "label": "Sound on finish", "description": "Short beep when a session is done" },
+                { "label": "Tray badge" },
+                { "label": "Desktop toast", "description": "A Windows notification with the session name and what it needs from you" } ] } ] }) };
+    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None,
+        pending: match which { "perm" => vec![perm], "ask" => vec![ask], _ => vec![perm, ask] } });
+    let now = now_ms();
+    let ag = |id: &str, d: &str, t: Option<&str>, st: &'static str, ago_s: f64, m: Option<&str>, act: Option<&str>| crate::transcript::Subagent {
+        id: id.into(), description: d.into(), agent_type: t.map(Into::into), background: false, state: st, mtime: now - ago_s * 1000.0,
+        model: m.map(Into::into), last_activity: act.map(Into::into) };
+    f.subagents = vec![
+        ag("a1", "Review ui.rs for layout bugs", Some("Explore"), "running", 5.0, Some("claude-opus-4-5"), Some("Reading src/ui.rs lines 900-1060")),
+        ag("a2", "Screenshot the restyled states", Some("general-purpose"), "running", 12.0, Some("claude-sonnet-4-5"), Some("Bash: cargo build --release")),
+        ag("a3", "Find every caller of chat_answer", Some("Explore"), "done", 420.0, Some("claude-haiku-4-5"), Some("Found 3 callers in ui.rs")),
+        ag("a4", "Check the tray icon refresh", None, "quiet", 900.0, None, None),
+    ];
+    f.version = u64::MAX;
+    f
+}
+
+/// `--demo board`: sample boards for `--shot --view board` (never touches real files). The first project gets a staged
+/// board with every problem state; `board-plain` = one without stages (folds), `board-bad` = a file that doesn't parse,
+/// `board-none` = no boards at all.
+pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
+    use crate::board::{parse, Task, TaskState as T};
+    snap.boards.clear();
+    snap.board_tasks.clear();
+    if which == "board-none" { return; }
+    let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
+    let raw = match which {
+        "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",
+        "board-bad" => "# Board: Space shooter\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [ ] 2. Player ship\nWASD movement, screen bounds.\n\n## [ ] 2. Shooting\nSpace fires bullets.\n\n## [?] 3. Enemies\nWaves.\n",
+        _ => "# Board: Space shooter\nA small top-down shooter in Rust + macroquad.\n\n# Stage 1: Setup\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [x] 2. Player ship with WASD movement inside the screen bounds\nWASD movement, screen bounds.\n\n# Stage 2: Gameplay\n## [x] 3. Shooting\nNeeds: 1\nSpace fires bullets; bullets despawn off screen.\n\n## [~] 4. Enemies in waves that speed up as the score climbs\nNeeds: 3\nSpawn enemies in waves that speed up. Done when wave 5 is clearly faster than wave 1.\n\n## [~] 5. Collisions between bullets, enemies and the player, with hit boxes that match the sprites\nNeeds: 3\nCircle hit boxes sized from the sprites.\n\n## [~] 6. Sound effects\nNeeds: 3\nShoot, hit and explode sounds.\n\n## [~] 7. Particle explosions\nNeeds: 3\nA burst of fading squares when an enemy dies.\n\n## [~] 8. Power-ups\nNeeds: 1\nRapid fire and a shield, dropped by every tenth enemy.\n\n## [ ] 9. Boss fight\nAgent: game-designer\nNeeds: 4, 5, 7\nA boss every five waves.\n\n# Stage 3: Finish\n## [ ] 10. Score and game over\nAgent: investigator\nNeeds: 2\nScore top-left, game-over screen with restart.\n\n## [ ] 11. Title screen\nNeeds: 9\nStart screen with the controls.\n",
+    };
+    // `board-long`: the real-life case of a long board planned one step per stage.
+    let long: String = std::iter::once("# Board: Space trader\nA long board, planned one step per stage.\n".to_string()).chain((1..=30).map(|i| format!("\n# Stage {i}: Part {i}\n## [{}] {i}. Step number {i} of the plan\nWhat a fresh chat needs for step {i}.\n", if i <= 22 { 'x' } else if i == 23 { '~' } else { ' ' }))).collect();
+    let raw = if which == "board-long" { long.as_str() } else { raw };
+    let b = parse(raw);
+    let mut tasks = b.tasks(|_| None);
+    if which == "board-long" { tasks.insert(23, Task { state: T::Running, session: Some("demo-23".into()) }); }
+    if which == "board" { for (id, state) in [(4, T::Running), (5, T::Paused), (6, T::NeedsYou), (7, T::Failed), (8, T::Check)] { tasks.insert(id, Task { state, session: Some(format!("demo-{id}")) }); } }
+    snap.board_tasks.insert(p.clone(), tasks);
+    snap.board_auto = Default::default();
+    if which == "board" {
+        let until = now_ms() + 47.0 * 60e3;
+        snap.board_auto.on.insert(p.clone());
+        snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) });
+        snap.board_auto.held.insert(p.clone(), vec![9]);
+        snap.board_auto.resume_at.insert(p.clone(), [(5, until)].into());
+    }
+    snap.board_auto.checks.clear();
+    if which == "board" {
+        use crate::{board::{CheckPhase as P, StepCheck}, gate::{Attempt, CheckResult, Outcome}};
+        let mk = |phase, effort: &str, fixes, retries, result: Option<CheckResult>| StepCheck { phase, attempt: Attempt { effort: Some(effort.into()), model: None, fixes }, retries, command: "cargo test".into(), result, at: now_ms() };
+        let fail = CheckResult { outcome: Outcome::Exited(101), tail: "running 12 tests\ntest enemy::wave_speed ... FAILED\n\nfailures:\n    enemy::wave_speed\n\nthread 'enemy::wave_speed' panicked at src/enemy.rs:48:9:\nassertion `left == right` failed\n  left: 1.0\n right: 1.6".into(), files: vec!["src/enemy.rs".into()] };
+        let ok = CheckResult { outcome: Outcome::Exited(0), tail: "test result: ok. 12 passed".into(), files: vec![] };
+        snap.board_auto.checks.insert(p.clone(), HashMap::from([(4, mk(P::Running, "high", 0, 0, None)), (7, mk(P::Fixing, "medium", 1, 0, Some(fail.clone()))), (8, mk(P::Paused("the fix rounds are used up at the highest effort".into()), "xhigh", 2, 1, Some(fail))), (3, mk(P::Passed, "medium", 0, 0, Some(ok)))]));
+    }
+    snap.agents.insert(p.clone(), vec!["code-reviewer".into(), "game-designer".into()]);
+    snap.boards.insert(p, Arc::new(b));
+    if let Some(p2) = snap.projects.get(1).map(|p| p.path.clone()) {
+        let b = parse("# Board: Bot v2\n\n## [x] 1. Slash commands\nRegister /ping and /help.\n\n## [ ] 2. Moderation tools\nWarn, mute and a log channel.\n");
+        snap.board_tasks.insert(p2.clone(), b.tasks(|_| None));
+        snap.boards.insert(p2, Arc::new(b));
+    }
+}
+
+/// `--shot --demo many` only: replaces the session list with ~20 fake sessions across the projects, in mixed
+/// states, to check how the list and overview hold up with lots of tasks running. Drawn only, never acted on.
+pub(super) fn demo_sessions(snap: &mut Snapshot) {
+    let now = now_ms();
+    // Fake projects and boards too, so a screenshot shows none of the user's real project names.
+    snap.projects = [("Space Shooter", r"C:\code\space-shooter"), ("Discord Bot", r"C:\code\discord-bot"), ("Website", r"C:\code\website"), ("Video Tools", r"C:\code\video-tools"), ("Smart Home", r"C:\code\smart-home")]
+        .iter().map(|(n, p)| crate::backend::Project { name: (*n).into(), path: (*p).into() }).collect();
+    demo_board(snap, "board");
+    let paths: Vec<String> = snap.projects.iter().map(|p| p.path.clone()).collect();
+    let items: [(&str, Level, bool, &str, f64); 21] = [
+        ("Fix the drone pathing bug", Level::You, true, "Needs permission: Bash cargo test --release", 30.0),
+        ("Owner-only view toggle", Level::Busy, true, "Editing src/ServerScriptService/Admin.lua", 4.0),
+        ("Shop UI polish", Level::Busy, true, "Running Bash: npm run build", 12.0),
+        ("Weekly VOD highlights", Level::Busy, true, "Reading clips/2026-11-17/index.json", 20.0),
+        ("Pick a save format", Level::You, true, "Asked you a question: JSON or binary saves?", 95.0),
+        ("Leaderboard datastore", Level::Busy, true, "ToolSearch: select:mcp__game_studio__run_script", 7.0),
+        ("Refactor the bot commands", Level::Busy, true, "Writing src/commands/music.ts", 3.0),
+        ("Boss fight balancing", Level::Failed, true, "You've hit your session limit · resets 6:50am (America/New_York)", 240.0),
+        ("Drone upgrade tree design", Level::Ready, true, "Done: the upgrade tree has 4 tiers and a prestige reset", 300.0),
+        ("Bot slash commands", Level::Ready, true, "Done: registered 6 commands and tested them", 900.0),
+        ("Map lighting pass", Level::Busy, true, "Generating material: wet asphalt", 15.0),
+        ("Audit the remote events", Level::Busy, true, "Grep: FireServer across 41 scripts", 9.0),
+        ("Thumbnail generator", Level::Ready, true, "Done: 12 thumbnails written to out/", 1800.0),
+        ("Nightly stats digest", Level::Busy, true, "Bash: node digest.js --since yesterday", 25.0),
+        ("Pet follow AI", Level::Done, false, "Finished 3h ago", 10800.0),
+        ("Old matchmaking spike", Level::Done, false, "Finished yesterday", 90000.0),
+        ("Trading system review", Level::Busy, true, "Reading TradeService.lua lines 200-420", 6.0),
+        ("Discord welcome card", Level::Ready, true, "Done: welcome card renders at 2x", 600.0),
+        ("Animation retargeting", Level::Busy, true, "generate_animation: idle → walk blend", 18.0),
+        ("Lobby music loop", Level::Done, false, "Finished 5h ago", 18000.0),
+        ("Clip auto-tagger", Level::Busy, true, "Running Bash: python tag.py --batch 40", 11.0),
+    ];
+    let models = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"];
+    snap.sessions = items.iter().enumerate().map(|(i, (name, level, live, act, ago_s))| SessionView {
+        session_id: format!("demo-{i}"), bg_id: None, remote_url: None,
+        kind: (if i % 5 == 3 { "interactive" } else if i % 7 == 2 { "background" } else { "dashboard" }).into(),
+        name: (*name).into(), cwd: paths[i % paths.len()].clone(), live: *live, level: *level,
+        label: match level { Level::You => "Needs you", Level::Busy => "Working", Level::Ready => "Done", Level::Done => "Closed", Level::Failed => "Limit hit · resets 6:50am" }.into(),
+        last_activity: Some((*act).into()), last_ts: now - ago_s * 1000.0, started_at: now - (ago_s + 600.0) * 1000.0,
+        tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), tokens_total: Some((i as u64 * 7919) % 90 * 3000 + 5_000), model: Some(models[i % models.len()].into()),
+        agents_running: if i % 6 == 1 { 2 } else { 0 }, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true,
+        saved_model: None, saved_effort: None, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
+        branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),
+        board_step: None,
+        board_gone: false,
+    }).collect();
+}
+
+/// `--demo max`: 10 projects (some with very long names) and 30 chats with long titles, for layout checks.
+pub(super) fn demo_max(snap: &mut Snapshot) {
+    demo_sessions(snap);
+    let extra = [("An Extremely Long Project Name That Keeps On Going Forever", r"C:\code\long-one"), ("Inventory", r"C:\code\inventory"), ("Weather Station Firmware And Dashboard", r"C:\code\weather"), ("Docs", r"C:\code\docs"), ("Mobile App (React Native, iOS + Android)", r"C:\code\mobile")];
+    snap.projects.extend(extra.iter().map(|(n, p)| crate::backend::Project { name: (*n).into(), path: (*p).into() }));
+    let paths: Vec<String> = snap.projects.iter().map(|p| p.path.clone()).collect();
+    let base = snap.sessions.clone();
+    for i in 0..30 - base.len().min(30) {
+        let mut s = base[i % base.len()].clone();
+        s.session_id = format!("demo-x{i}");
+        s.name = format!("A really long chat title number {i} that would never fit on any card or label");
+        snap.sessions.push(s);
+    }
+    for (i, s) in snap.sessions.iter_mut().enumerate() { s.cwd = paths[i % paths.len()].clone(); }
+}
