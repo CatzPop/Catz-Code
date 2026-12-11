@@ -539,6 +539,20 @@ fn areas_import_from_args(args: &[String]) -> Option<i32> {
     }
 }
 
+/// The window build has no console, so a panic or "memory allocation of N bytes failed" (both abort) said nothing.
+/// Point stderr at `crash.log` in the data folder (rolled to `crash.log.old` past 1 MB) so the next crash says where.
+fn log_stderr_to_file() {
+    use std::os::windows::io::IntoRawHandle;
+    let p = util::data_dir().join("crash.log");
+    if std::fs::metadata(&p).map(|m| m.len() > 1 << 20).unwrap_or(false) { let _ = std::fs::rename(&p, p.with_extension("log.old")); }
+    let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) else { return };
+    unsafe { windows_sys::Win32::System::Console::SetStdHandle(windows_sys::Win32::System::Console::STD_ERROR_HANDLE, f.into_raw_handle() as _); }
+    let secs = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    eprintln!("--- started pid {} at unix {}", std::process::id(), secs());
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| { eprintln!("--- panic at unix {}", secs()); default(info); }));
+}
+
 fn main() -> eframe::Result {
     update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
     if let Some(code) = areas_import_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --areas-import: no window, tray or mutex
@@ -596,6 +610,7 @@ fn main() -> eframe::Result {
     if shot_path.is_none() { if let Some(exe) = update::installed() { autostart::repair_legacy(&exe); } }
     // The one real dashboard: take back the chats whose hosts kept running while it was gone.
     if shot_path.is_none() { backend::REATTACH.store(true, Ordering::SeqCst); }
+    if shot_path.is_none() { log_stderr_to_file(); }
     let (rgba, w, h) = cat_icon(64, None);
     // --shot only: --size WxH renders at another window size (e.g. 1920x1080) to check the layout there.
     let dims = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.split_once('x'))
