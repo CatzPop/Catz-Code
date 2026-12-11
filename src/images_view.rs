@@ -30,23 +30,26 @@ pub enum Action {
     Open(String),
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum JobState { Queued, Running, Failed(String) }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Job { pub id: u64, pub prompt: String, pub state: JobState, pub started_ms: f64, /** 0..1 when known. */ pub progress: Option<f32>, pub note: String }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Item {
     pub id: u64, pub prompt: String, pub seed: u64, pub denoise: Option<f32>, pub size: (u32, u32), pub secs: f32,
+    /// File name of the picture it was made from (changed pictures only).
+    pub reference: Option<String>,
     /// Result file on the share (open / copy path act on it).
     pub path: String,
     /// Decoded once by whoever builds the data; the view only makes a texture of it.
     pub preview: Arc<egui::ColorImage>,
 }
 
-#[derive(Clone, Default)]
-pub struct Data { pub jobs: Vec<Job>, pub gallery: Vec<Item> }
+/// `ver` changes with every change of jobs or gallery (the backend uses it to know when to repaint).
+#[derive(Clone, Default, Debug)]
+pub struct Data { pub jobs: Vec<Job>, pub gallery: Vec<Item>, pub ver: u64 }
 
 struct Ref { pick: RefPick, tex: egui::TextureHandle }
 
@@ -282,6 +285,7 @@ impl ImgView {
             ui.add(egui::Label::new(RichText::new(&it.prompt).size(13.0).color(TEXT)).wrap());
             let mut meta = format!("{} × {} · seed {} · {:.0} s", it.size.0, it.size.1, it.seed, it.secs);
             if let Some(d) = it.denoise { meta.push_str(&format!(" · changed {:.0}%", d * 100.0)); }
+            if let Some(r) = &it.reference { meta.push_str(&format!(" · from {r}")); }
             ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(DIM)).wrap());
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -365,10 +369,10 @@ pub fn demo() -> Data {
         let (w, h) = size.wh();
         let (pw, ph) = (w as usize / 5, h as usize / 5);
         let (a, b) = colors[i % colors.len()];
-        Item { id: 100 + i as u64, prompt: p.to_string(), seed: 482_913 + i as u64 * 7919, denoise: (i % 3 == 2).then_some(0.55), size: (w, h), secs: 9.0 + i as f32,
+        Item { id: 100 + i as u64, prompt: p.to_string(), seed: 482_913 + i as u64 * 7919, denoise: (i % 3 == 2).then_some(0.55), reference: (i % 3 == 2).then(|| "gen_00043.png".to_string()), size: (w, h), secs: 9.0 + i as f32,
             path: format!("\\\\TRUENAS\\storage\\ComfyUI\\app\\gen_{:05}.png", 41 + i), preview: Arc::new(fake_picture(pw, ph, a, b, i as u32 + 1)) }
     }).collect();
-    Data { jobs, gallery }
+    Data { jobs, gallery, ver: 0 }
 }
 
 #[cfg(test)]

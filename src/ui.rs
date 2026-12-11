@@ -352,12 +352,11 @@ impl Ui {
             Sel::Board(p) => self.board_view(ui, snap, &p),
             Sel::Usage => self.usage_view(ui, snap),
             Sel::Images => {
-                if let Some(d) = self.demo.clone().filter(|d| d.starts_with("images")) { self.images.use_demo(ui.ctx(), d == "images-ref"); }
+                if let Some(d) = self.demo.clone().filter(|d| d.starts_with("images")) { self.images.use_demo(ui.ctx(), d == "images-ref"); } else { self.images.set_data(snap.images.clone()); }
                 for a in self.images.show(ui) {
                     match a {
                         crate::images_view::Action::Open(p) => self.b.open_file(&p),
-                        // Jobs are wired to the backend in the next board step.
-                        crate::images_view::Action::Run { .. } => self.b.toast("Picture jobs aren't connected yet", true),
+                        crate::images_view::Action::Run { prompt, size, denoise, reference } => self.b.image_run(prompt, size, denoise, reference),
                     }
                 }
             }
