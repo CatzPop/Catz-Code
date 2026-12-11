@@ -49,7 +49,7 @@ fn kind_label(k: &str) -> &str { match k { "dashboard" => "💬 chat", "backgrou
 pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { YOU } else { OK } }
 
 #[derive(Clone, PartialEq)]
-pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage }
+pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** Images: prompt, reference picture, results (`images_view.rs`). */ Images }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
@@ -153,6 +153,7 @@ pub struct Ui {
     home: crate::home::HomeView,
     /// Activity / Console / Plan picked in an open chat's bar: closes the chat and shows that inspector tab for it (applied after home draws, `home` is taken then).
     home_tab: Option<(String, crate::home_layout::Tab)>,
+    images: crate::images_view::ImgView,
 }
 
 /// (needs you, working): drives the tray badge/tooltip.
@@ -188,7 +189,7 @@ fn big_value(ui: &mut egui::Ui, value: &str, unit: &str, size: f32) {
 }
 
 /// Rounded input box with the web's focus ring (CSS input:focus / .inputbox:focus-within).
-fn input_frame(focused: bool, radius: u8, margin: Margin) -> egui::Frame {
+pub(crate) fn input_frame(focused: bool, radius: u8, margin: Margin) -> egui::Frame {
     let f = egui::Frame::new().fill(Color32::from_rgb(0x0b, 0x0c, 0x11)).corner_radius(CornerRadius::same(radius)).inner_margin(margin)
         .stroke(Stroke::new(1.0, if focused { alpha(ACCENT, 0.7) } else { LINE2 }));
     if focused { f.shadow(Shadow { offset: [0, 0], blur: 0, spread: 3, color: alpha(ACCENT, 0.14) }) } else { f }
@@ -205,7 +206,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None, images: Default::default() }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -270,9 +271,9 @@ impl Ui {
             self.shortcuts(ui, &snap);
             self.attention = attention(&snap);
             // A chat, new chat, Dev board or Usage opens in the home view's right panel (the inspector gives way); Esc / ✕ closes it.
-            let chat_w = matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Usage).then(|| {
+            let chat_w = matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Usage | Sel::Images).then(|| {
                 let full = ui.ctx().content_rect();
-                let wide = matches!(self.sel, Sel::Board(_) | Sel::Usage);
+                let wide = matches!(self.sel, Sel::Board(_) | Sel::Usage | Sel::Images);
                 (full.width() * if wide { 0.55 } else { 0.5 }).clamp(420.0, if wide { 900.0 } else { 820.0 }).min((full.width() - 320.0).max(300.0))
             });
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
@@ -329,6 +330,7 @@ impl Ui {
             Sel::New(_) => "New chat".to_string(),
             Sel::Board(p) => snap.projects.iter().find(|x| &x.path == p).map_or("Dev board".to_string(), |x| format!("Dev board · {}", x.name)),
             Sel::Usage => "Usage".to_string(),
+            Sel::Images => "Images".to_string(),
             _ => String::new(),
         };
         egui::Panel::top("game_bar").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(Margin { left: 16, right: 10, top: 6, bottom: 6 })).show(ui, |ui| {
@@ -349,6 +351,16 @@ impl Ui {
             Sel::New(p) => self.new_chat(ui, snap, &p),
             Sel::Board(p) => self.board_view(ui, snap, &p),
             Sel::Usage => self.usage_view(ui, snap),
+            Sel::Images => {
+                if let Some(d) = self.demo.clone().filter(|d| d.starts_with("images")) { self.images.use_demo(ui.ctx(), d == "images-ref"); }
+                for a in self.images.show(ui) {
+                    match a {
+                        crate::images_view::Action::Open(p) => self.b.open_file(&p),
+                        // Jobs are wired to the backend in the next board step.
+                        crate::images_view::Action::Run { .. } => self.b.toast("Picture jobs aren't connected yet", true),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -390,6 +402,7 @@ impl Ui {
                 for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); ui.close(); } }
             });
             ui.separator();
+            if ui.button(if self.sel == Sel::Images { "Images (close)" } else { "Images…" }).on_hover_text("Make or change pictures on your ComfyUI").clicked() { self.select(if self.sel == Sel::Images { Sel::None } else { Sel::Images }); ui.close(); }
             if ui.button("+ Add a project…").clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
             if ui.button(if self.prefs.sound { "Sound: on (turn off)" } else { "Sound: off (turn on)" }).on_hover_text("Sound when a session finishes or needs you").clicked() { self.prefs.sound = !self.prefs.sound; self.prefs.save(); ui.close(); }
             ui.separator();
@@ -2174,7 +2187,15 @@ fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) {
     let (px, py) = (16.0, 11.0);
     let font = egui::FontId::proportional(MSG_FONT);
     let wrap = (col * 0.85 - px * 2.0).max(80.0);
-    let w = (ui.painter().layout(text.to_string(), font.clone(), TEXT, wrap).size().x.ceil() + 1.0).min(wrap);
+    // A huge prompt laid out in full every frame freezes the feed (no scrolling): show the start, note the rest.
+    const SHOW_MAX: usize = 3000;
+    let cut;
+    let text = if text.len() > SHOW_MAX {
+        let mut e = SHOW_MAX; while !text.is_char_boundary(e) { e -= 1; }
+        cut = format!("{}\n\n… {} more characters not shown here (the whole prompt was sent)", &text[..e], text.chars().count() - text[..e].chars().count());
+        cut.as_str()
+    } else { text };
+    let w = if text.len() > 600 { wrap } else { (ui.painter().layout(text.to_string(), font.clone(), TEXT, wrap).size().x.ceil() + 1.0).min(wrap) };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space((col - w - px * 2.0).max(0.0));

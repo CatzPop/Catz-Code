@@ -13,6 +13,8 @@ mod backend;
 mod board;
 #[allow(dead_code)]
 mod board_metro;
+#[allow(dead_code)]
+mod comfy;
 mod chat;
 mod chathost;
 #[allow(dead_code)]
@@ -38,6 +40,7 @@ mod transcript;
 mod ui;
 mod update;
 mod history;
+mod images_view;
 mod usage;
 mod util;
 
@@ -238,6 +241,7 @@ impl Shot {
                 "new" => { let p = snap.projects.first().map(|p| p.path.clone()).unwrap_or_default(); ui.select(ui::Sel::New(p)); }
                 "board" => ui.select(ui::Sel::Board(String::new())), // the dev board: the first board with work left
                 "usage" => ui.select(ui::Sel::Usage),
+                "images" => ui.select(ui::Sel::Images),
                 v => {
                     // "first" = the busiest/most recent live session; anything else is a session id.
                     let id = if v == "first" { snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone()) } else { Some(v.to_string()) };
