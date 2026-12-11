@@ -325,8 +325,17 @@ impl Transcripts {
         acc.st.clone()
     }
 
-    pub fn trim(&mut self, keep: &HashSet<String>) {
+    /// `keep` = sessions whose summaries stay; `listed` = every session still listed (or open): the per-file caches
+    /// (paths, prompts, stats, stat times, subagent tails) of any other session are dropped so a long run stays small.
+    pub fn trim(&mut self, keep: &HashSet<String>, listed: &HashSet<String>) {
         self.summaries.retain(|k, _| keep.contains(&k.0));
+        self.paths.retain(|k, _| listed.contains(k));
+        let files: HashSet<&PathBuf> = self.paths.values().collect();
+        let sub_dirs: HashSet<PathBuf> = files.iter().map(|f| f.with_extension("").join("subagents")).collect();
+        self.prompts.retain(|f, _| files.contains(f));
+        self.stats.retain(|f, _| files.contains(f));
+        self.stat_at.retain(|f, _| files.contains(f));
+        self.sub_tails.retain(|jf, _| jf.parent().is_some_and(|p| sub_dirs.contains(p)));
     }
 }
 

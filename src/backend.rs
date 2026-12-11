@@ -680,8 +680,20 @@ fn is_mid_turn(c: &ChatRef) -> bool { let g = c.lock().unwrap(); g.busy || !g.pe
 fn meta_dirs(m: &Value) -> Vec<String> { m["addDirs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
 fn same_path(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }
 
-pub fn chat_meta(id: &str) -> Value { read_json(&chat_meta_file()).and_then(|v| v.get(id).cloned()).unwrap_or(json!({})) }
-fn chat_meta_all() -> Value { read_json(&chat_meta_file()).unwrap_or(json!({})) }
+pub fn chat_meta(id: &str) -> Value { chat_meta_all().get(id).cloned().unwrap_or(json!({})) }
+/// The whole chat-meta file (400 KB+), parsed again only when its size or mtime changed (every state pass reads it).
+fn chat_meta_all() -> Arc<Value> {
+    static CACHE: Mutex<Option<((u64, std::time::SystemTime), Arc<Value>)>> = Mutex::new(None);
+    let file = chat_meta_file();
+    let stamp = fs::metadata(&file).ok().and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some(st), Some((cs, v))) = (stamp, c.as_ref()) { if *cs == st { return v.clone(); } }
+    // The stamp was taken before reading, so a write meanwhile shows as a newer stamp next time. An unreadable file is never cached.
+    match read_json(&file) {
+        Some(v) => { let v = Arc::new(v); *c = stamp.map(|st| (st, v.clone())); v }
+        None => { *c = None; Arc::new(json!({})) }
+    }
+}
 fn chat_meta_set(id: &str, update: Value) { chat_meta_set_many(&[id.to_string()], update) }
 
 /// The same update on several chats, one write.
@@ -690,7 +702,7 @@ fn chat_meta_set_many(ids: &[String], update: Value) {
     // Read-modify-write from several threads: serialize so no update is lost.
     static LOCK: Mutex<()> = Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = chat_meta_all();
+    let mut all = (*chat_meta_all()).clone();
     if !all.is_object() { all = json!({}); }
     for id in ids {
         let entry = all.as_object_mut().unwrap().entry(id.clone()).or_insert(json!({}));
@@ -892,7 +904,15 @@ impl Backend {
             if let Some((_, stdout, _)) = run_timeout(c, None, 20) {
                 if let Ok(Value::Array(list)) = serde_json::from_slice::<Value>(&stdout) { *b.bg_list.lock().unwrap() = list; b.poke(); }
             }
-            std::thread::sleep(Duration::from_secs(if b.fast_poll() { 6 } else { 15 }));
+            // Nothing live (no session file, no running background job): only an unseen new session could change the answer,
+            // and that shows up in the session files at once, so look rarely. Wakes early as soon as something is live.
+            let idle = b.live_ids.lock().unwrap().is_empty();
+            let wait = if idle { 60 } else if b.fast_poll() { 6 } else { 15 };
+            for _ in 0..wait {
+                std::thread::sleep(Duration::from_secs(1));
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                if idle && !b.live_ids.lock().unwrap().is_empty() { break; }
+            }
         }); }
         // Saved gallery of pictures: read once, off the UI thread.
         { let me = self.me.clone(); std::thread::spawn(move || { if let Some(b) = me.upgrade() { b.images_load(); } }); }
@@ -1575,7 +1595,11 @@ impl Backend {
             }
             if !notices.is_empty() { self.notices.lock().unwrap().extend(notices); }
         }
-        self.transcripts.lock().unwrap().trim(&looked);
+        { // The open chat stays cached even when it isn't in the list.
+            let mut listed: HashSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
+            if let Some(id) = self.selected.lock().unwrap().clone() { listed.insert(id); }
+            self.transcripts.lock().unwrap().trim(&looked, &listed);
+        }
         let f = self.fable.lock().unwrap().clone();
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
