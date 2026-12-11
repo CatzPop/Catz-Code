@@ -916,12 +916,21 @@ impl Backend {
         }); }
         // Saved gallery of pictures: read once, off the UI thread.
         { let me = self.me.clone(); std::thread::spawn(move || { if let Some(b) = me.upgrade() { b.images_load(); } }); }
-        // Token usage: incremental scan of every transcript.
-        { let b = self.clone(); std::thread::spawn(move || { crate::util::background_priority(); loop {
-            if b.quitting.load(Ordering::Relaxed) { return; }
-            b.usage.lock().unwrap().scan();
-            std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 5 } else { 20 }));
-        } }); }
+        // Token usage: incremental scan of every transcript. The state is saved (at most once a minute; a `--shot` copy only
+        // reads it) so a start reads only what was appended since, not the whole week again.
+        { let b = self.clone(); std::thread::spawn(move || { crate::util::background_priority();
+            let path = crate::usage::file();
+            let passive = PASSIVE.load(Ordering::Relaxed);
+            let loaded = UsageScanner::load(&path);
+            *b.usage.lock().unwrap() = loaded;
+            let mut saved: Option<Instant> = None;
+            loop {
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                let bytes = { let mut u = b.usage.lock().unwrap(); u.scan(); if !passive && saved.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) { u.take_dirty_bytes() } else { None } };
+                if let Some(bytes) = bytes { let _ = write_atomic(&path, &bytes); saved = Some(Instant::now()); }
+                std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 5 } else { 20 }));
+            }
+        }); }
         // Token history: every transcript once (several GB, so its own thread and lock), then only what's appended.
         // Saved at most once a minute; a `--shot` copy only shows the saved file.
         { let b = self.clone(); std::thread::spawn(move || {
@@ -2824,6 +2833,7 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
     pub fn bench(&self) {
         let t = |name: &str, f: &dyn Fn()| { let s = Instant::now(); for _ in 0..5 { f(); } println!("{name}: {:?} avg", s.elapsed() / 5); };
         t("usage.scan", &|| self.usage.lock().unwrap().scan());
+        { let s = Instant::now(); let f = crate::usage::file(); let mut u = UsageScanner::load(&f); let l = s.elapsed(); u.scan(); println!("usage.load (saved {}) {:?} + scan {:?}", f.exists(), l, s.elapsed() - l); }
         t("usage.summary", &|| { self.usage.lock().unwrap().summary(); });
         t("collect_sessions", &|| { self.collect_sessions(); });
         t("recent_closed (uncached)", &|| { self.closed.lock().unwrap().0 = Instant::now() - Duration::from_secs(3600); self.recent_closed(); });

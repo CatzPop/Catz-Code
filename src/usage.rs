@@ -9,10 +9,29 @@ const WEEK: f64 = 7.0 * 24.0 * 3600e3;
 
 struct Ev { ts: f64, model: String, sid: String, inp: u64, out: u64, cr: u64, cc: u64 }
 #[derive(Default)]
-struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache writes over the whole file (not cut to a week) */ totals: HashMap<String, u64>, /** message ids counted from this file, freed if it is rewritten */ ids: Vec<String> }
+struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache writes over the whole file (not cut to a week) */ totals: HashMap<String, u64>, /** message ids (hashed) counted from this file, freed if it is rewritten */ ids: Vec<u64>,
+    /** hash of the file's first `fp_len` bytes: a saved state is only trusted for a file that still starts the same */ fp_len: u32, fp: u64 }
 
 #[derive(Default)]
-pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<String> }
+pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<u64>, dirty: bool }
+
+const MAGIC: &[u8; 4] = b"CTU1";
+/// How many leading bytes of a transcript identify it across restarts.
+const FP_BYTES: u64 = 512;
+
+fn fnv(s: &str) -> u64 { fnv_bytes(s.as_bytes()) }
+fn fnv_bytes(b: &[u8]) -> u64 { b.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)) }
+
+/// Hash of the first `n` bytes of a file (None if it has fewer or can't be read).
+fn fingerprint(p: &Path, n: u32) -> Option<u64> {
+    use std::io::Read;
+    let mut buf = vec![0u8; n as usize];
+    fs::File::open(p).ok()?.read_exact(&mut buf).ok()?;
+    Some(fnv_bytes(&buf))
+}
+
+/// `<data_dir>/usage-scan.bin`: what `UsageScanner` has read, so a start only reads what was appended since.
+pub fn file() -> PathBuf { data_dir().join("usage-scan.bin") }
 
 #[derive(Clone, Default, Debug)]
 pub struct Window { pub input: u64, pub output: u64, pub cache_read: u64, pub cache_write: u64, pub requests: u64 }
@@ -49,7 +68,7 @@ impl UsageScanner {
         for (file, size, mtime) in files {
             if mtime < cutoff && !self.files.contains_key(&file) { continue; }
             let rec = self.files.entry(file.clone()).or_default();
-            if size < rec.offset { for id in &rec.ids { self.seen.remove(id); } *rec = FileRec::default(); } // rewritten: count it again from the start
+            if size < rec.offset { for id in &rec.ids { self.seen.remove(id); } *rec = FileRec::default(); self.dirty = true; } // rewritten: count it again from the start
             if size == rec.offset { continue; }
             let seen = &mut self.seen;
             let start = rec.offset;
@@ -60,7 +79,7 @@ impl UsageScanner {
                 let m = &e["message"];
                 let u = &m["usage"];
                 if u.is_null() { continue; }
-                if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { if !seen.insert(id.to_string()) { continue; } rec.ids.push(id.to_string()); }
+                if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { let h = fnv(id); if !seen.insert(h) { continue; } rec.ids.push(h); }
                 let Some(ts) = vstr(&e, "timestamp").and_then(parse_iso) else { continue };
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 *rec.totals.entry(vstr(&e, "sessionId").unwrap_or("").to_string()).or_default() += n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens");
@@ -69,10 +88,71 @@ impl UsageScanner {
                     inp: n("input_tokens"), out: n("output_tokens"), cr: n("cache_read_input_tokens"), cc: n("cache_creation_input_tokens") });
             } true }) else { continue };
             rec.offset = new_off;
+            let want = new_off.min(FP_BYTES) as u32;
+            if rec.fp_len < want { if let Some(h) = fingerprint(&file, want) { rec.fp_len = want; rec.fp = h; } }
+            self.dirty = true;
         }
         for rec in self.files.values_mut() {
             if rec.events.first().is_some_and(|e| e.ts < cutoff) { rec.events.retain(|e| e.ts >= cutoff); }
         }
+    }
+
+    /// The saved state, if anything was read since the last call. Save it with `write_atomic` (not under the scanner's lock).
+    pub fn take_dirty_bytes(&mut self) -> Option<Vec<u8>> {
+        if !self.dirty { return None; }
+        self.dirty = false;
+        Some(self.encode())
+    }
+
+    /// Read the saved state; a file that can't be decoded is moved aside (never overwritten). Records of files that
+    /// are gone, shorter than the saved offset or no longer start the same are dropped (they get read again).
+    pub fn load(path: &Path) -> UsageScanner {
+        let Ok(b) = fs::read(path) else { return UsageScanner::default() };
+        let Some(mut s) = decode(&b) else {
+            let _ = fs::rename(path, path.with_extension(format!("bad-{}.bin", now_ms() as u64)));
+            return UsageScanner::default();
+        };
+        s.verify();
+        s
+    }
+
+    fn verify(&mut self) {
+        self.files.retain(|p, rec| {
+            let Ok(md) = fs::metadata(p) else { return false };
+            md.len() >= rec.offset && (rec.fp_len == 0 || fingerprint(p, rec.fp_len) == Some(rec.fp))
+        });
+        self.seen = self.files.values().flat_map(|r| r.ids.iter().copied()).collect();
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut strs: Vec<&str> = vec![];
+        let mut idx: HashMap<&str, u32> = HashMap::new();
+        for rec in self.files.values() {
+            for ev in &rec.events { for s in [ev.model.as_str(), ev.sid.as_str()] { if !idx.contains_key(s) { idx.insert(s, strs.len() as u32); strs.push(s); } } }
+            for sid in rec.totals.keys() { if !idx.contains_key(sid.as_str()) { idx.insert(sid.as_str(), strs.len() as u32); strs.push(sid.as_str()); } }
+        }
+        let mut o = Vec::with_capacity(1 << 20);
+        let put32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+        let put64 = |o: &mut Vec<u8>, v: u64| o.extend_from_slice(&v.to_le_bytes());
+        o.extend_from_slice(MAGIC);
+        put32(&mut o, strs.len() as u32);
+        for s in &strs { put32(&mut o, s.len() as u32); o.extend_from_slice(s.as_bytes()); }
+        put32(&mut o, self.files.len() as u32);
+        for (p, rec) in &self.files {
+            let k = p.to_string_lossy();
+            put32(&mut o, k.len() as u32); o.extend_from_slice(k.as_bytes());
+            put64(&mut o, rec.offset); put32(&mut o, rec.fp_len); put64(&mut o, rec.fp);
+            put32(&mut o, rec.totals.len() as u32);
+            for (sid, t) in &rec.totals { put32(&mut o, idx[sid.as_str()]); put64(&mut o, *t); }
+            put32(&mut o, rec.ids.len() as u32);
+            for id in &rec.ids { put64(&mut o, *id); }
+            put32(&mut o, rec.events.len() as u32);
+            for ev in &rec.events {
+                put64(&mut o, ev.ts.to_bits()); put32(&mut o, idx[ev.model.as_str()]); put32(&mut o, idx[ev.sid.as_str()]);
+                for v in [ev.inp, ev.out, ev.cr, ev.cc] { put64(&mut o, v); }
+            }
+        }
+        o
     }
 
     pub fn summary(&self) -> UsageSummary {
@@ -105,6 +185,35 @@ impl UsageScanner {
         s.by_model_5h = bm;
         s
     }
+}
+
+fn decode(b: &[u8]) -> Option<UsageScanner> {
+    struct R<'a> { b: &'a [u8], i: usize }
+    impl R<'_> {
+        fn take(&mut self, n: usize) -> Option<&[u8]> { let s = self.b.get(self.i..self.i.checked_add(n)?)?; self.i += n; Some(s) }
+        fn u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?)) }
+        fn u64(&mut self) -> Option<u64> { Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?)) }
+        fn str(&mut self) -> Option<String> { let n = self.u32()? as usize; String::from_utf8(self.take(n)?.to_vec()).ok() }
+    }
+    let mut r = R { b, i: 0 };
+    if r.take(4)? != MAGIC { return None; }
+    let mut strs = vec![];
+    for _ in 0..r.u32()? { strs.push(r.str()?); }
+    let s = |i: u32| strs.get(i as usize).cloned();
+    let mut out = UsageScanner::default();
+    for _ in 0..r.u32()? {
+        let path = PathBuf::from(r.str()?);
+        let mut rec = FileRec { offset: r.u64()?, fp_len: r.u32()?, fp: r.u64()?, ..Default::default() };
+        for _ in 0..r.u32()? { let sid = s(r.u32()?)?; rec.totals.insert(sid, r.u64()?); }
+        for _ in 0..r.u32()? { rec.ids.push(r.u64()?); }
+        for _ in 0..r.u32()? {
+            let ts = f64::from_bits(r.u64()?);
+            let (model, sid) = (s(r.u32()?)?, s(r.u32()?)?);
+            rec.events.push(Ev { ts, model, sid, inp: r.u64()?, out: r.u64()?, cr: r.u64()?, cc: r.u64()? });
+        }
+        out.files.insert(path, rec);
+    }
+    Some(out)
 }
 
 #[cfg(windows)]
@@ -232,6 +341,41 @@ pub fn session_status_line(session_id: &str) -> Option<StatusLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_state_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("catz-usage-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let (a, b, gone) = (dir.join("a.jsonl"), dir.join("b.jsonl"), dir.join("gone.jsonl"));
+        fs::write(&a, "{\"x\":1}\n{\"x\":2}\n").unwrap();
+        fs::write(&b, "other file\n").unwrap();
+        let mut s = UsageScanner::default();
+        let ev = |ts: f64, sid: &str| Ev { ts, model: "claude-x".into(), sid: sid.into(), inp: 1, out: 2, cr: 3, cc: 4 };
+        let mut ra = FileRec { offset: 16, events: vec![ev(now_ms(), "s1"), ev(now_ms(), "s2")], ids: vec![fnv("m1"), fnv("m2")], fp_len: 16, fp: fingerprint(&a, 16).unwrap(), ..Default::default() };
+        ra.totals.insert("s1".into(), 7); ra.totals.insert("s2".into(), 9);
+        s.files.insert(a.clone(), ra);
+        s.files.insert(b.clone(), FileRec { offset: 11, ids: vec![fnv("m3")], fp_len: 11, fp: 12345, ..Default::default() }); // wrong fingerprint: dropped
+        s.files.insert(gone, FileRec { offset: 5, ..Default::default() }); // missing file: dropped
+        s.dirty = true;
+        let bytes = s.take_dirty_bytes().unwrap();
+        assert!(s.take_dirty_bytes().is_none());
+        let mut l = decode(&bytes).unwrap();
+        l.verify();
+        assert_eq!(l.files.len(), 1);
+        assert!(l.seen.contains(&fnv("m1")) && l.seen.contains(&fnv("m2")) && !l.seen.contains(&fnv("m3")));
+        let (x, y) = (s.summary(), l.summary());
+        assert_eq!((x.last7d.output, x.last7d.requests), (y.last7d.output, y.last7d.requests));
+        assert_eq!(y.last7d.requests, 2);
+        assert_eq!(y.per_session_total.get("s2"), Some(&9));
+        // Shorter than the saved offset (rewritten): dropped.
+        fs::write(&a, "{}\n").unwrap();
+        let mut l2 = decode(&bytes).unwrap();
+        l2.verify();
+        assert!(l2.files.is_empty());
+        // Garbage / truncated files don't decode.
+        assert!(decode(&bytes[..bytes.len() - 3]).is_none() && decode(b"nope").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn projection_pace() {
         let h = 3600e3;
