@@ -897,15 +897,16 @@ impl Backend {
         // Saved gallery of pictures: read once, off the UI thread.
         { let me = self.me.clone(); std::thread::spawn(move || { if let Some(b) = me.upgrade() { b.images_load(); } }); }
         // Token usage: incremental scan of every transcript.
-        { let b = self.clone(); std::thread::spawn(move || loop {
+        { let b = self.clone(); std::thread::spawn(move || { crate::util::background_priority(); loop {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.usage.lock().unwrap().scan();
             std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 5 } else { 20 }));
-        }); }
+        } }); }
         // Token history: every transcript once (several GB, so its own thread and lock), then only what's appended.
         // Saved at most once a minute; a `--shot` copy only shows the saved file.
         { let b = self.clone(); std::thread::spawn(move || {
             use crate::history::{History, file, local_offset_ms};
+            crate::util::background_priority();
             let path = file();
             let mut h = History::load(&path);
             let passive = PASSIVE.load(Ordering::Relaxed);

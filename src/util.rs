@@ -139,6 +139,29 @@ pub fn read_from(file: &Path, offset: u64, size: u64) -> Option<(String, u64)> {
     Some((text, offset + last_nl as u64 + 1))
 }
 
+/// `read_from` in pieces of at most 16 MB of whole lines (a scan over GBs of transcripts never holds a whole file);
+/// `f` gets each piece and returns false to stop. Returns the offset after the last line handed over (None = nothing read).
+pub fn read_lines_from(file: &Path, offset: u64, size: u64, mut f: impl FnMut(&str) -> bool) -> Option<u64> {
+    const CHUNK: u64 = 16 << 20;
+    let mut off = offset;
+    while off < size {
+        let end = (off + CHUNK).min(size);
+        let (text, new_off) = match read_from(file, off, end) {
+            Some(x) => x,
+            None if end < size => match read_from(file, off, size) { Some(x) => x, None => break }, // one line longer than a piece
+            None => break,
+        };
+        off = new_off;
+        if !f(&text) { break; }
+    }
+    (off > offset).then_some(off)
+}
+
+/// Run the calling thread at background priority (CPU and disk), for the scans over every transcript.
+pub fn background_priority() {
+    #[cfg(windows)] unsafe { use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN}; SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN); }
+}
+
 /// Collapse whitespace and cut to `n` characters.
 pub fn clip(s: &str, n: usize) -> String {
     let mut out = String::with_capacity(s.len().min(n * 4));

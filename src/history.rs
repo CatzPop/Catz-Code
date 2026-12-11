@@ -100,12 +100,15 @@ impl History {
         for (path, size, _) in found {
             let key = path.to_string_lossy().into_owned();
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
-            let Some((text, new_off)) = read_from(&path, 0, size) else { continue };
-            for line in text.split('\n') {
-                let Some((id, sid, _, w)) = parse_line(line) else { continue };
-                if let Some(id) = &id { if !seen.insert(fnv(id)) { continue; } }
-                if let Some(sid) = sid.or_else(|| stem.clone()) { add_to(self.sessions.entry(sid).or_default(), &w); }
-            }
+            let sessions = &mut self.sessions;
+            let Some(new_off) = read_lines_from(&path, 0, size, |text| {
+                for line in text.split('\n') {
+                    let Some((id, sid, _, w)) = parse_line(line) else { continue };
+                    if let Some(id) = &id { if !seen.insert(fnv(id)) { continue; } }
+                    if let Some(sid) = sid.or_else(|| stem.clone()) { add_to(sessions.entry(sid).or_default(), &w); }
+                }
+                true
+            }) else { continue };
             self.files.insert(key, new_off);
         }
         self.backfill = false;
@@ -123,11 +126,13 @@ impl History {
             let off = self.files.get(&key).copied().filter(|&o| o <= size).unwrap_or(0);
             present.insert(key.clone());
             if size == off { continue; }
-            let Some((text, new_off)) = read_from(&path, off, size) else { continue };
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
-            for line in text.split('\n') {
-                if let Some((id, sid, ts, w)) = parse_line(line) { self.add(id.as_deref(), sid.as_deref().or(stem.as_deref()), ts, &w); }
-            }
+            let Some(new_off) = read_lines_from(&path, off, size, |text| {
+                for line in text.split('\n') {
+                    if let Some((id, sid, ts, w)) = parse_line(line) { self.add(id.as_deref(), sid.as_deref().or(stem.as_deref()), ts, &w); }
+                }
+                true
+            }) else { continue };
             self.files.insert(key, new_off);
             self.dirty = true;
         }

@@ -67,28 +67,35 @@ impl Index {
         let mut found = vec![];
         crate::usage::walk(root, &mut found);
         let mut changed = false;
-        for (path, size, _) in &found {
+        for (path, size, mtime) in &found {
             let off = self.files.get(path).copied().filter(|o| o <= size).unwrap_or(0);
             if *size == off { continue; }
-            let Some((text, new_off)) = read_from(path, off, *size) else { continue };
             let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            // A chat already holding `CAP` bytes takes no more text: skip what was appended (its time comes from the file).
+            if off > 0 { if let Some(c) = self.chats.get_mut(&id).filter(|c| c.text.len() >= CAP) { c.time = c.time.max(*mtime); self.files.insert(path.clone(), *size); continue; } }
             let dir = path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             if off == 0 { self.chats.remove(&id); }
             let chat = self.chats.entry(id).or_default();
             if chat.project.is_empty() { chat.project = dir; }
-            for line in text.split('\n') {
-                let Some((t, ts, cwd)) = parse_line(line) else { continue };
-                if let Some(c) = cwd { chat.project = project_name(&c); }
-                if ts > chat.time { chat.time = ts; }
-                if chat.text.len() < CAP {
-                    let lower = t.to_lowercase();
-                    let room = CAP - chat.text.len();
-                    let mut end = lower.len().min(room);
-                    while !lower.is_char_boundary(end) { end -= 1; }
-                    chat.text.push_str(&lower[..end]);
-                    chat.text.push('\n');
+            let read = read_lines_from(path, off, *size, |text| {
+                for line in text.split('\n') {
+                    let Some((t, ts, cwd)) = parse_line(line) else { continue };
+                    if let Some(c) = cwd { chat.project = project_name(&c); }
+                    if ts > chat.time { chat.time = ts; }
+                    if chat.text.len() < CAP {
+                        let lower = t.to_lowercase();
+                        let room = CAP - chat.text.len();
+                        let mut end = lower.len().min(room);
+                        while !lower.is_char_boundary(end) { end -= 1; }
+                        chat.text.push_str(&lower[..end]);
+                        chat.text.push('\n');
+                    }
                 }
-            }
+                chat.text.len() < CAP
+            });
+            let Some(new_off) = read else { continue };
+            // Full: the rest of the file is never read (see above).
+            let new_off = if chat.text.len() >= CAP { chat.time = chat.time.max(*mtime); *size } else { new_off };
             self.files.insert(path.clone(), new_off);
             changed = true;
             if tick(self) { return changed; }
@@ -154,6 +161,7 @@ fn publish(res: &Arc<Mutex<Results>>, idx: &Index, q: &str, ready: bool) {
 }
 
 fn worker(root: PathBuf, rx: Receiver<String>, res: Arc<Mutex<Results>>) {
+    background_priority();
     let mut idx = Index::default();
     let mut query = String::new();
     let mut ready = false;

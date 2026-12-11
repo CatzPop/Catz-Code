@@ -51,23 +51,24 @@ impl UsageScanner {
             let rec = self.files.entry(file.clone()).or_default();
             if size < rec.offset { for id in &rec.ids { self.seen.remove(id); } *rec = FileRec::default(); } // rewritten: count it again from the start
             if size == rec.offset { continue; }
-            let Some((text, new_off)) = read_from(&file, rec.offset, size) else { continue };
-            rec.offset = new_off;
-            for line in text.split('\n') {
+            let seen = &mut self.seen;
+            let start = rec.offset;
+            let Some(new_off) = read_lines_from(&file, start, size, |text| { for line in text.split('\n') {
                 if !line.contains("\"usage\"") || !line.contains("\"assistant\"") { continue; }
                 let Ok(e) = serde_json::from_str::<Value>(line) else { continue };
                 if vstr(&e, "type") != Some("assistant") { continue; }
                 let m = &e["message"];
                 let u = &m["usage"];
                 if u.is_null() { continue; }
-                if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { if !self.seen.insert(id.to_string()) { continue; } rec.ids.push(id.to_string()); }
+                if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { if !seen.insert(id.to_string()) { continue; } rec.ids.push(id.to_string()); }
                 let Some(ts) = vstr(&e, "timestamp").and_then(parse_iso) else { continue };
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 *rec.totals.entry(vstr(&e, "sessionId").unwrap_or("").to_string()).or_default() += n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens");
                 if ts < cutoff { continue; }
                 rec.events.push(Ev { ts, model: vstr(m, "model").unwrap_or("?").to_string(), sid: vstr(&e, "sessionId").unwrap_or("").to_string(),
                     inp: n("input_tokens"), out: n("output_tokens"), cr: n("cache_read_input_tokens"), cc: n("cache_creation_input_tokens") });
-            }
+            } true }) else { continue };
+            rec.offset = new_off;
         }
         for rec in self.files.values_mut() {
             if rec.events.first().is_some_and(|e| e.ts < cutoff) { rec.events.retain(|e| e.ts >= cutoff); }
