@@ -19,6 +19,7 @@ mod images;
 mod misc;
 mod state;
 mod store;
+mod terms;
 pub use state::*;
 pub use store::*;
 use chats::*;
@@ -334,6 +335,8 @@ pub struct Backend {
     kept: Mutex<KeptChats>,
     /// Picture jobs (ComfyUI) and the gallery; see the "Images" section.
     images: Mutex<ImgState>,
+    /// Terminals of the home view's Terminal tab; see `terms.rs`.
+    terms: Mutex<terms::Terms>,
     me: std::sync::Weak<Backend>,
 }
 
@@ -401,6 +404,7 @@ impl Backend {
             chat_diff: Mutex::new(None),
             kept: Mutex::new(KeptChats::load(&kept_file())),
             images: Mutex::new(ImgState { next_id: now_ms() as u64, ..Default::default() }),
+            terms: Mutex::new(Default::default()),
         });
         b.clone().spawn_threads(rx, jrx);
         b
@@ -491,7 +495,7 @@ impl Backend {
             // automation) already sees them running; only chats whose host is really gone read as ended.
             // The pings and replays can take seconds, so a first snapshot (without the board automation, which must not
             // act before it knows which chats are running) fills the window first.
-            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.build_state(true); (b.repaint)(); b.reattach_hosts(); }
+            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.build_state(true); (b.repaint)(); b.reattach_hosts(); b.clone().reattach_terms(); }
             let mut last_full = Instant::now() - Duration::from_secs(10);
             let mut last_feed_key = String::new();
             let mut last_links = Instant::now();
@@ -607,10 +611,10 @@ impl Backend {
     /// Sends that failed since the last call: (draft key, text) so the UI can restore the draft.
     pub fn take_failed_sends(&self) -> Vec<(String, String, Vec<crate::attach::Image>)> { std::mem::take(&mut *self.failed_sends.lock().unwrap()) }
 
-    /// `stop_chats` = false (tray "Restart"): leave the chat hosts running; the next start reattaches them.
+    /// `stop_chats` = false (tray "Restart"): leave the chat hosts and terminal hosts running; the next start reattaches them.
     pub fn shutdown(&self, stop_chats: bool) {
         self.quitting.store(true, Ordering::Relaxed);
-        if stop_chats { self.chats.stop_all(); }
+        if stop_chats { self.chats.stop_all(); if !PASSIVE.load(Ordering::Relaxed) { self.terms_stop_all(); } }
     }
 }
 

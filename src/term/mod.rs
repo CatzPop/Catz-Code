@@ -10,7 +10,7 @@
 //! - Writing: `send(bytes)`, `send_key(Key, Mods)`, `paste(text)`, `resize(cols, rows)`, `kill()`. None of them blocks.
 //! - `replay(bytes)` (a saved log) never answers terminal queries and never repaints; `feed(bytes)` (live output) does both.
 #![allow(dead_code)] // consumed by steps 79-81
-mod host;
+pub mod host;
 mod keys;
 mod pty;
 mod selftest;

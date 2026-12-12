@@ -75,8 +75,8 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
         SelectChat(_) | OpenChat(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) => {}
-        // Terminal tab: the backend side arrives with board step 81.
-        NewTerm { .. } | CloseTerm(_) => {}
+        NewTerm { project } => b.term_open(&project),
+        CloseTerm(id) => b.term_close(&id),
     }
 }
 
