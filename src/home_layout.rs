@@ -59,8 +59,8 @@ pub enum FibreKind { Need, Work, Done, Plan, Thread }
 pub enum Mode { #[default] Tree, Status }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tab { #[default] Activity, Console, Plan }
-impl Tab { pub const ALL: [Tab; 3] = [Tab::Activity, Tab::Console, Tab::Plan]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Console => "Console", Tab::Plan => "Plan" } } }
+pub enum Tab { #[default] Activity, Console, Plan, Terminal }
+impl Tab { pub const ALL: [Tab; 4] = [Tab::Activity, Tab::Console, Tab::Plan, Tab::Terminal]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskKind { Permission, Question }
@@ -267,6 +267,8 @@ pub struct HomeState {
     /// Activity tab: the changed-files diff being shown (chat, only the out-of-scope files) and its text once git has answered.
     pub diff: Option<(String, bool)>,
     pub diff_text: Option<String>,
+    /// Terminal tab: the project's terminals (step 81 fills `items` from the backend; the demo fills them with canned sessions) and the view state of each.
+    pub terms: crate::ui::terminal_view::TermsUi,
 }
 
 /// `path` None = a new area in `project`; Some = renaming that area. `text` is what the box holds.
@@ -338,6 +340,12 @@ pub enum HomeAction {
     PlanAddPart { project: String, area: String, title: String },
     PlanRemovePart { project: String, area: String, id: u32 },
     PlanNextPart { project: String, area: String },
+    /// Terminal tab: open a new terminal in a project's folder. Backend (step 81).
+    NewTerm { project: String },
+    /// Terminal tab: close (kill) a terminal. Backend (step 81).
+    CloseTerm(String),
+    /// Terminal tab: show this terminal. View-only.
+    SelectTerm(String),
 }
 
 impl HomeState {
@@ -349,6 +357,7 @@ impl HomeState {
             HomeAction::SelectArea { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); true }
             HomeAction::OpenPlan { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); self.tab = Tab::Plan; true }
             HomeAction::SetTab(t) => { self.tab = *t; true }
+            HomeAction::SelectTerm(id) => { self.terms.sel = Some(id.clone()); true }
             HomeAction::ShowDiff { chat, out_of_scope } => { self.diff = Some((chat.clone(), *out_of_scope)); self.diff_text = None; false }
             HomeAction::SetMode(m) => { self.mode = *m; true }
             HomeAction::SetCondensed(v) => { self.condensed = *v; true }

@@ -13,6 +13,8 @@ use std::sync::Arc;
 /// "Now" for the demo (ms), so ages are the same every run.
 pub const NOW: f64 = 1_800_000_000_000.0;
 
+/// The demo project the first chats belong to (`--demo term` opens its terminals).
+pub const DEMO_PROJECT: &str = r"C:\demo\beyond";
 const ACTIVE: [(&str, &str); 4] = [("Beyond", r"C:\demo\beyond"), ("Clipper", r"C:\demo\clipper"), ("Homelab", r"C:\demo\homelab"), ("Control Panel", r"C:\demo\control-panel")];
 const QUIET: [(&str, &str); 10] = [
     ("Chat Bot", r"C:\demo\chat-bot"), ("Recorder", r"C:\demo\recorder"), ("Town", r"C:\demo\town"), ("Hole", r"C:\demo\hole"), ("Social", r"C:\demo\social"),

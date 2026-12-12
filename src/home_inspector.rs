@@ -142,6 +142,14 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
             });
         });
     }
+    // The terminal fills the rest of the panel and scrolls itself (no panel scrollbar around it).
+    if st.tab == Tab::Terminal {
+        let project = match &sub { Subject::Chat { project, .. } | Subject::Area { project, .. } | Subject::Project(project) => Some(project.clone()), Subject::None => None };
+        if let Some(project) = project {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| { out.extend(crate::ui::terminal_view::show(ui, &mut st.terms, &project, &project_name(snap, &project))); });
+            return out;
+        }
+    }
     egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
     egui::ScrollArea::vertical().id_salt("home-inspector").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -157,6 +165,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
                 Tab::Activity => tab_activity(ui, snap, st, l, &sub, now_ms, &mut out),
                 Tab::Console => tab_console(ui, snap, &sub),
                 Tab::Plan => tab_plan(ui, snap, st, &sub, &mut out),
+                Tab::Terminal => {} // drawn above, full height
             }
         }
         if let Subject::Chat { id, .. } = &sub {

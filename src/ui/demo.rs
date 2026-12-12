@@ -187,3 +187,26 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
         chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), pending }),
         subagents: vec![] }
 }
+
+/// `--shot --demo term`: canned terminals for one project (colours, bold / dim / inverse / underline, 256 + truecolor, box drawing,
+/// a wide character, a cursor after the prompt) plus a second one whose shell has exited. Fed through `Session::fake`: no process.
+pub(super) fn demo_terms(project: &str) -> Vec<terminal_view::TermItem> {
+    let mut a = String::new();
+    a.push_str("\x1b[1;36mPS\x1b[0m \x1b[32mC:\\demo\\beyond\x1b[0m> cargo test movement\r\n");
+    a.push_str("\x1b[2m   Compiling\x1b[0m beyond v0.3.1\r\n\x1b[1;32m    Finished\x1b[0m test profile in 4.21s\r\n\r\nrunning 3 tests\r\n");
+    a.push_str("test movement::wall_jump ... \x1b[32mok\x1b[0m\r\ntest movement::coyote ... \x1b[32mok\x1b[0m\r\ntest movement::slide ... \x1b[1;31mFAILED\x1b[0m\r\n\r\n");
+    a.push_str("┌──────────────┬───────┐\r\n│ suite        │ time  │\r\n├──────────────┼───────┤\r\n│ movement     │ 0.4 s │\r\n└──────────────┴───────┘\r\n");
+    a.push_str("\x1b[7m inverse \x1b[0m \x1b[4munderline\x1b[0m \x1b[38;2;255;170;60mtruecolor\x1b[0m \x1b[38;5;141m256\x1b[0m 你好 → ✓\r\n");
+    for i in 0..16 { a.push_str(&format!("\x1b[48;5;{i}m  ")); }
+    a.push_str("\x1b[0m\r\n");
+    for i in (16..52).step_by(1) { a.push_str(&format!("\x1b[48;5;{}m ", i + 36 * (i % 6))); }
+    a.push_str("\x1b[0m\r\n\x1b[1;36mPS\x1b[0m \x1b[32mC:\\demo\\beyond\x1b[0m> ");
+    let b = "\x1b[1;36mPS\x1b[0m \x1b[32mC:\\demo\\beyond\x1b[0m> npm run dev\r\n\x1b[2m> beyond-web@0.1.0 dev\x1b[0m\r\n\r\n  \x1b[32m➜\x1b[0m  Local:   \x1b[36mhttp://localhost:5173/\x1b[0m\r\n";
+    let one = crate::term::Session::fake(a.as_bytes(), 80, 24);
+    let two = crate::term::Session::fake(b.as_bytes(), 80, 24);
+    two.finish(Some(0));
+    vec![
+        terminal_view::TermItem { id: "demo-term-1".into(), project: project.into(), title: "pwsh".into(), session: one },
+        terminal_view::TermItem { id: "demo-term-2".into(), project: project.into(), title: "pwsh · dev server".into(), session: two },
+    ]
+}

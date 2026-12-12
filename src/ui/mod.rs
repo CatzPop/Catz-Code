@@ -6,6 +6,7 @@ mod chat_view;
 mod composer;
 mod demo;
 mod panels;
+pub mod terminal_view;
 mod windows;
 pub use board_view::worktree_merge;
 use chat_view::*;
@@ -322,7 +323,8 @@ impl Ui {
             });
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
             let mut home = std::mem::take(&mut self.home);
-            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone() }); // the home view's demo mode never acts on the backend
+            if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
+            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
             // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).
             if let Sel::Session(id) = &self.sel { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| &s.session_id == id) { home.state().sel_chat = Some(id.clone()); } }
@@ -525,12 +527,13 @@ impl Ui {
         if esc_pressed && typing {
             if let Some(f) = ctx.memory(|m| m.focused()) { ctx.memory_mut(|m| m.surrender_focus(f)); }
         }
-        let esc = esc_pressed && !typing && !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        let ctrl_n = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
+        let term = terminal_view::focused(&ctx); // typing in a terminal: Esc, Ctrl+N and the single keys belong to the shell
+        let esc = esc_pressed && !typing && !popup && !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let ctrl_n = !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
         if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
-        if ui.ctx().text_edit_focused() { return; }
+        if ui.ctx().text_edit_focused() || term { return; }
         let (slash, j, k) = ui.input_mut(|i| {
             // Match the typed "/" rather than Key::Slash: on many layouts it's Shift+7.
             let slash = i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "/"));
