@@ -72,7 +72,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
     let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect();
     let modes: Vec<Value> = MODES.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
-    let models: Vec<Value> = MODELS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
+    let models: Vec<Value> = crate::models::list().into_iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let efforts: Vec<Value> = EFFORTS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     // Links, topic tree, plan parts and shell commands (read only): the same data the PC's new home view shows.
     let links: Vec<Value> = snap.links.iter().map(|l| json!({ "a": l.a, "b": l.b, "budget": l.budget, "max": l.max_budget, "queued": l.queued })).collect();

@@ -57,7 +57,7 @@ pub(super) fn post_send(b: &Backend, v: &Value) -> PostResult {
     let mode = vstr(v, "mode").filter(|m| !m.is_empty()).unwrap_or("auto");
     if !MODES.iter().any(|(m, _)| *m == mode) { return Err(bad("Unknown permission mode")); }
     let model = vstr(v, "model").unwrap_or("");
-    if !MODELS.iter().any(|(m, _)| *m == model) { return Err(bad("Unknown model")); }
+    if !crate::models::known(model) { return Err(bad("Unknown model")); }
     let model = Some(model.to_string()).filter(|m| !m.is_empty());
     let area = crate::topics::normalize(vstr(v, "area").unwrap_or(""));
     if !area.is_empty() && !snap.topics.exists(&proj.path, &area) { return Err(bad("That area doesn't exist")); }
@@ -105,7 +105,7 @@ pub(super) fn post_mode(b: &Backend, v: &Value) -> PostResult {
 pub(super) fn post_model(b: &Backend, v: &Value) -> PostResult {
     let id = our_chat(b, v)?;
     let model = vstr(v, "model").unwrap_or("");
-    if !MODELS.iter().any(|(m, _)| *m == model) { return Err(bad("Unknown model")); }
+    if !crate::models::known(model) { return Err(bad("Unknown model")); }
     if crate::backend::PASSIVE.load(Ordering::Relaxed) { return Err(bad("Changing settings is off in a no-tokens run")); }
     b.set_chat_model(&id, model);
     Ok(json!({ "ok": true }))
@@ -158,7 +158,7 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     let mode = vstr(v, "mode").filter(|m| !m.is_empty()).unwrap_or("auto");
     if !MODES.iter().any(|(m, _)| *m == mode) { return Err(bad("Unknown permission mode")); }
     let model = vstr(v, "model").unwrap_or("");
-    if !MODELS.iter().any(|(m, _)| *m == model) { return Err(bad("Unknown model")); }
+    if !crate::models::known(model) { return Err(bad("Unknown model")); }
     let (mode, model) = (Some(mode.to_string()), Some(model.to_string()).filter(|m| !m.is_empty()));
     if op == "plan" {
         let goal = text_of(v, "goal", 8 * 1024, "The goal")?;

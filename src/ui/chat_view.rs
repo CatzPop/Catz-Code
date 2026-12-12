@@ -74,13 +74,13 @@ impl Ui {
                     if s.is_our_chat || !s.live {
                         // Model: a running chat switches live from its next turn; otherwise it's used when the chat starts again.
                         let cur = chat.as_ref().and_then(|c| c.model.clone()).or(s.saved_model.clone()).unwrap_or_default();
-                        let cur_alias = model_alias(&cur);
-                        let ml = if cur_alias.is_empty() && !cur.is_empty() { pretty_model(&cur) } else { if cur_alias.is_empty() { default_model_label(&s.cwd) } else { MODELS.iter().find(|m| m.0 == cur_alias).map_or("Default model", |m| m.1).to_string() } };
+                        // The picked entry: a saved choice that's in the list as typed (custom names, opusplan), else the alias of the running model.
+                        let cur_alias = s.saved_model.clone().filter(|m| !m.is_empty() && crate::models::known(m)).unwrap_or_else(|| model_alias(&cur).to_string());
+                        let ml = if cur_alias.is_empty() && !cur.is_empty() { pretty_model(&cur) } else { if cur_alias.is_empty() { default_model_label(&s.cwd) } else { crate::models::label(&cur_alias) } };
                         let dflt = default_model_label(&s.cwd);
-                        let r = egui::ComboBox::from_id_salt("chat_model").selected_text(ml).show_ui(ui, |ui| {
-                            for (v, l) in MODELS { if ui.selectable_label(cur_alias == v, if v.is_empty() { dflt.as_str() } else { l }).clicked() && cur_alias != v { self.b.set_chat_model(id, v); } }
-                        });
-                        r.response.on_hover_text("Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.");
+                        let (r, pick) = model_combo(ui, "chat_model", ml, &cur_alias, &dflt, None);
+                        if let Some(v) = pick.filter(|v| *v != cur_alias) { self.b.set_chat_model(id, &v); }
+                        r.on_hover_text("Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.");
                         let cur_eff = s.saved_effort.clone().unwrap_or_default();
                         let el = EFFORTS.iter().find(|e| e.0 == cur_eff).map_or("Default effort", |e| e.1);
                         egui::ComboBox::from_id_salt("chat_effort").selected_text(el).show_ui(ui, |ui| {

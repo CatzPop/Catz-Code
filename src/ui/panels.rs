@@ -42,10 +42,8 @@ impl Ui {
                             });
                         }
                         let dflt = default_model_label(pr);
-                        let ml = if mo.is_empty() { dflt.as_str() } else { MODELS.iter().find(|m| m.0 == mo.as_str()).map_or("Default model", |m| m.1) };
-                        egui::ComboBox::from_id_salt("nc_model").selected_text(ml).show_ui(ui, |ui| {
-                            for (v, l) in MODELS { if ui.selectable_label(mo.as_str() == v, if v.is_empty() { dflt.as_str() } else { l }).clicked() { *mo = v.into(); } }
-                        });
+                        let ml = if mo.is_empty() { dflt.clone() } else { crate::models::label(mo) };
+                        if let (_, Some(v)) = model_combo(ui, "nc_model", ml, mo, &dflt, None) { *mo = v; }
                         let dl = MODES.iter().find(|m| m.0 == md.as_str()).map_or("Auto permissions", |m| m.1);
                         egui::ComboBox::from_id_salt("nc_mode").selected_text(dl).show_ui(ui, |ui| {
                             for (v, l) in MODES { if ui.selectable_label(md.as_str() == v, l).clicked() { *md = v.into(); } }

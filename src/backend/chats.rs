@@ -488,7 +488,7 @@ Title:")), 60)?;
         // On the job worker: the settings files are read for "Default", never on the UI thread or under the chat lock.
         self.job(move |b| {
             chat_meta_set(&id, json!({ "model": model }));
-            let label = crate::ui::MODELS.iter().find(|m| m.0 == model).map_or(model.as_str(), |m| m.1);
+            let label = crate::models::label(&model);
             // "Default" on a live process: asking for no model may not reset it, so switch to what the settings name (if any).
             let alive = b.chats.get(&id).is_some_and(|c| {
                 let cwd = c.lock().unwrap().cwd.clone();

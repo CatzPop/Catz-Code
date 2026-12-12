@@ -6,7 +6,7 @@
 // snapshot, folders only from the dashboard's project list, modes/models only from the UI's lists, small bodies.
 // Release builds use panic = "abort", so nothing here may panic on request data: no unwrap/indexing on input.
 use crate::backend::{Backend, Level, PhoneChat};
-use crate::ui::{EFFORTS, MODELS, MODES};
+use crate::ui::{EFFORTS, MODES};
 use crate::transcript::FeedKind;
 use crate::util::*;
 use serde_json::{json, Value};

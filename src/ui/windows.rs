@@ -53,10 +53,8 @@ impl Ui {
             ui.label(RichText::new("Default model").size(12.0).color(DIM));
             let rec = crate::scaffold::KINDS[ap.kind].1;
             let cur = ap.model.clone().unwrap_or_else(|| rec.to_string());
-            let cl = MODELS.iter().find(|m| m.0 == cur).map_or("Default model", |m| m.1);
-            egui::ComboBox::from_id_salt("ap_model").width(400.0).selected_text(format!("{cl}{}", if cur == rec { " (suggested)" } else { "" })).show_ui(ui, |ui| {
-                for (v, l) in MODELS { if ui.selectable_label(cur == v, l).clicked() { ap.model = Some(v.into()); } }
-            });
+            let cl = crate::models::label(&cur);
+            if let (_, Some(v)) = super::model_combo(ui, "ap_model", format!("{cl}{}", if cur == rec { " (suggested)" } else { "" }), &cur, "Default model", Some(400.0)) { ap.model = Some(v); }
             ui.add_space(8.0);
             // Enter only counts from this window's fields (a single-line field drops focus on Enter), not from the composer.
             let ours = [&rp, &rn, &rd].iter().any(|r| r.has_focus() || r.lost_focus());

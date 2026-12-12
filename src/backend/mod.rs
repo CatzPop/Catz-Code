@@ -349,6 +349,7 @@ pub static REATTACH: AtomicBool = AtomicBool::new(false);
 impl Backend {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         if !PASSIVE.load(Ordering::Relaxed) { import_web_titles(); }
+        crate::models::init(); // custom model names load on a worker thread
         let (tx, rx) = channel();
         let (jtx, jrx) = channel::<Job>();
         let b = Arc::new_cyclic(|me| Backend {
