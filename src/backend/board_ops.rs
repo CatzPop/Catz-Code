@@ -1,0 +1,514 @@
+use super::*;
+
+/// What the gate hands to the job worker after a look at a board.
+pub(super) enum GateWork {
+    /// Run this step's check, then decide.
+    Check { project: String, id: u32, command: String },
+    /// Carry out what `gate::decide` said.
+    Act { project: String, id: u32, action: crate::gate::Action },
+}
+
+/// Where step `step`'s chat runs: its git worktree for a `Worktree: yes` step (made if it isn't there yet), else the project folder.
+pub(super) fn step_dir(project: &str, step: &crate::board::Step) -> Result<String, String> {
+    if !step.worktree { return Ok(project.to_string()); }
+    crate::worktree::create(std::path::Path::new(project), step.id).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Where step `id`'s check runs and its fixes go: the worktree of a `Worktree: yes` step that has one, else the project folder.
+pub(super) fn step_run_dir(project: &str, id: u32) -> String {
+    let board = crate::board::parse(&fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+    let wt = crate::worktree::dir(std::path::Path::new(project), id);
+    if board.step(id).is_some_and(|s| s.worktree) && wt.is_dir() { wt.to_string_lossy().into_owned() } else { project.to_string() }
+}
+
+/// What a step's chat is told about finishing: with a check the dashboard marks the step done once it passes, else the chat marks it.
+pub(super) fn done_clause(board: &crate::board::Board, id: u32) -> String {
+    let rel = crate::board::REL_PATH;
+    if board.step(id).is_some_and(|s| s.worktree) {
+        let b = crate::worktree::branch_name(id);
+        let check = board.check_for(id).map(|c| format!("runs `{c}` here, then ")).unwrap_or_default();
+        return format!("This folder is a git worktree on branch {b}. When it's finished and verified, commit all of it on this branch (nothing may stay uncommitted) and stop: the dashboard {check}merges {b} into the main tree and marks the step done itself, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).");
+    }
+    match board.check_for(id) {
+        Some(cmd) => format!("When it's finished and verified, stop: the dashboard runs `{cmd}` itself and marks the step done when it passes, so don't change its heading in {rel} (the last paragraph is for a step you can't finish)."),
+        None => format!("When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`."),
+    }
+}
+
+/// What the plan limits mean for the boards. A limit that just reset (stale) holds nothing.
+pub(super) fn limits_pause(l: &crate::usage::Limits) -> Option<crate::board::Pause> {
+    let w = |x: &Option<crate::usage::Limit>| x.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
+    crate::board::pause(w(&l.five_hour), w(&l.seven_day))
+}
+/// Chats of `project` (in the project or their step's worktree) started for a step that's no longer on its board stop counting
+/// as that step's chats, so a later step with the same number starts clean. Also catches boards cleared before this existed.
+pub(super) fn board_detach(b: &Backend, project: &str) {
+    let Ok(raw) = std::fs::read_to_string(crate::board::path_for(project)) else { return };
+    let board = crate::board::parse(&raw);
+    if !board.errors.is_empty() { return; }
+    let ids: Vec<String> = b.snapshot.read().unwrap().sessions.iter()
+        .filter(|s| !s.board_gone && s.board_step.is_some_and(|id| board.step(id).is_none() && (same_path(&s.cwd, project) || same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(project), id).to_string_lossy()))))
+        .map(|s| s.session_id.clone()).collect();
+    chat_meta_set_many(&ids, json!({ "boardGone": true }));
+}
+
+
+impl Backend {
+    /// One look at every board (`board::auto_step`): what to show, which steps to start (with mode and model) and which to continue.
+    /// Called from the state thread; decides only, the caller hands the work to the job worker.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn board_auto_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, chats: &HashMap<String, HashMap<u32, (String, crate::board::ChatState)>>, sessions: &[SessionView], limits: &crate::usage::Limits, now: f64)
+        -> (BoardAuto, Vec<(String, Vec<(u32, Option<String>, Option<String>)>)>, Vec<(String, u32)>, Vec<GateWork>) {
+        let (mut starts, mut continues, mut gate_work) = (vec![], vec![], vec![]);
+        let pause = limits_pause(limits);
+        let over = now < self.board_override.load(Ordering::Relaxed) as f64;
+        let on = self.board_auto.lock().unwrap().clone();
+        let mut view = BoardAuto { on: on.keys().cloned().collect(), pause: pause.filter(|_| !over), ..Default::default() };
+        // A read-only copy (`--shot`) shows the toggle and the pause, and decides nothing.
+        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) {
+            view.checks = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty()).map(|(k, m)| (k.clone(), m.gates.clone())).collect();
+            return (view, starts, continues, gate_work);
+        }
+        let mut mem = self.board_mem.lock().unwrap();
+        mem.retain(|k, _| boards.contains_key(k));
+        let (mut gates_changed, mut queue_changed) = (false, false);
+        for (path, b) in boards {
+            let Some(t) = tasks.get(path) else { continue };
+            let m = mem.entry(path.clone()).or_default();
+            m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
+            let queue_before = m.saved_queue();
+            let acts = crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now);
+            queue_changed |= m.saved_queue() != queue_before;
+            for act in acts {
+                match act {
+                    crate::board::AutoAct::Start(held) => {
+                        let saved = on.get(path).cloned().unwrap_or_default();
+                        starts.push((path.clone(), held.into_iter().map(|h| if h.auto { (h.id, saved.0.clone(), saved.1.clone()) } else { (h.id, h.mode, h.model) }).collect()));
+                    }
+                    crate::board::AutoAct::Continue(id) => continues.push((path.clone(), id)),
+                }
+            }
+            // Chats that just finished: their check runs, or (stopped early) the step is retried one level up.
+            let states: HashMap<u32, crate::board::ChatState> = chats.get(path).map(|c| c.iter().map(|(id, x)| (*id, x.1)).collect()).unwrap_or_default();
+            let before = m.gates.clone();
+            for g in crate::board::gate_look(m, b, &states, on.contains_key(path), now) {
+                let id = match &g { crate::board::GateAct::Check { id, .. } => *id, crate::board::GateAct::Stopped(id) => *id };
+                let Some(step) = b.step(id) else { continue };
+                // The step's chat says what the first attempt ran with.
+                let sess = chats.get(path).and_then(|c| c.get(&id)).and_then(|c| sessions.iter().find(|s| s.session_id == c.0));
+                let (effort, model) = (sess.and_then(|s| s.saved_effort.clone()).or(step.effort.clone()), sess.and_then(|s| s.saved_model.clone()).filter(|x| !x.is_empty()));
+                let command = b.check_for(id).unwrap_or("").to_string();
+                let ctx = crate::board::GateCtx { effort: effort.as_deref(), model: model.as_deref(), files: step.files.as_deref(), command: &command };
+                match g {
+                    crate::board::GateAct::Check { .. } => { m.gate_begin(id, &ctx, now); gate_work.push(GateWork::Check { project: path.clone(), id, command: command.clone() }); }
+                    crate::board::GateAct::Stopped(_) => { let action = m.gate_decide(id, crate::gate::End::StoppedEarly, None, &ctx, now); gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
+                }
+            }
+            gates_changed |= m.gates != before;
+            if !m.gates.is_empty() { view.checks.insert(path.clone(), m.gates.clone()); }
+            if !m.held.is_empty() { view.held.insert(path.clone(), m.held.iter().map(|h| h.id).collect()); }
+            let r = m.resume_at();
+            if !r.is_empty() { view.resume_at.insert(path.clone(), r); }
+        }
+        drop(mem);
+        if gates_changed { self.board_checks_save(); }
+        if queue_changed { self.board_auto_save(); }
+        (view, starts, continues, gate_work)
+    }
+
+    /// The limit pause in effect right now, for a start the user just clicked.
+    pub(super) fn board_pause_now(&self) -> Option<crate::board::Pause> {
+        let snap = self.snapshot.read().unwrap().clone();
+        limits_pause(&snap.limits).filter(|_| now_ms() >= self.board_override.load(Ordering::Relaxed) as f64)
+    }
+
+    /// Paused on the limit: keep these starts for when it ends instead of starting them. False = not paused, go ahead.
+    pub(super) fn board_hold(&self, project: &str, ids: &[u32], mode: &Option<String>, model: &Option<String>) -> bool {
+        if self.board_pause_now().is_none() { return false; }
+        { let mut mem = self.board_mem.lock().unwrap();
+          let m = mem.entry(project.to_string()).or_default();
+          let at = crate::board::queue_time(self.board_pause_now());
+          for id in ids { m.hold(crate::board::Held { id: *id, auto: false, mode: mode.clone(), model: model.clone(), at }); } }
+        self.board_auto_save();
+        self.poke();
+        true
+    }
+
+    /// The board's auto-advance toggle. `mode` / `model` = what the stages it starts by itself run with.
+    pub fn board_auto_set(&self, project: &str, on: bool, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        { let mut g = self.board_auto.lock().unwrap(); if on { g.insert(project.to_string(), (mode, model)); } else { g.remove(project); } }
+        self.board_auto_save();
+        self.poke();
+    }
+
+    /// "Start now anyway": ignore the limit pause until that limit resets (5 hours if the time isn't known).
+    /// With no pause showing, the starts still queued for a reset go now (`board::override_until`).
+    pub fn board_start_anyway(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let pause = self.board_pause_now();
+        let until = { let mem = self.board_mem.lock().unwrap(); crate::board::override_until(pause, mem.values().flat_map(|m| m.held.iter()), now_ms()) };
+        let Some(until) = until else { return };
+        // Never shortens a pause that is already being ignored (a second click before the queue went).
+        self.board_override.fetch_max(until as u64, Ordering::Relaxed);
+        self.poke();
+    }
+
+    /// Forget the starts that were waiting for the pause to end.
+    pub fn board_unhold(&self, project: &str) {
+        if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.held.clear(); }
+        self.board_auto_save();
+        self.poke();
+    }
+
+    /// Start what the gate decided: a check runs on its own thread (the result comes back as a job), the rest is a job.
+    pub(super) fn board_gate_run(&self, w: GateWork) {
+        match w {
+            GateWork::Check { project, id, command } => {
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    // No check on a worktree step: nothing to run, it passes (the merge is what follows).
+                    let r = if command.trim().is_empty() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
+                        else { crate::gate::run(&step_run_dir(&project, id), &command, crate::gate::CHECK_TIMEOUT) };
+                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r)); } }
+                });
+            }
+            GateWork::Act { project, id, action } => self.job(move |b| b.board_gate_apply(&project, id, action)),
+        }
+    }
+
+    /// A step's check finished: decide, record it, carry it out. Runs on the job worker.
+    pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult) {
+        let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
+        let action = {
+            let mut mem = self.board_mem.lock().unwrap();
+            let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id)) else { return };
+            m.gate_decide(id, crate::gate::End::Finished, Some(result), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
+        };
+        self.board_checks_save();
+        self.board_gate_apply(project, id, action);
+    }
+
+    /// Stop the automation on a step for the user, and say so.
+    pub(super) fn board_gate_pause(&self, project: &str, id: u32, why: &str) {
+        if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_pause(id, why, now_ms()); }
+        self.board_checks_save();
+        self.toast(format!("Board step {id} needs you: {why}"), true);
+    }
+
+    /// Carry out what `gate::decide` said about step `id` (job worker).
+    pub(super) fn board_gate_apply(&self, project: &str, id: u32, action: crate::gate::Action) {
+        use crate::{board::Status, gate::Action as A};
+        let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+        let Some(step) = board.step(id) else { return };
+        // The plan limit holds every new start and every message the gate would send: the step waits for the user instead.
+        if matches!(action, A::Fix { .. } | A::Retry { .. }) && self.board_pause_now().is_some() {
+            self.board_gate_pause(project, id, "the plan limit is nearly used up; use \"Fix it\" or \"Re-run check\" when it has reset");
+            return;
+        }
+        match action {
+            A::Done => {
+                // A worktree step is done once its branch is in the main tree. A conflict (or a tree that can't take the merge) stops here:
+                // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
+                let blocked = if step.worktree {
+                    // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
+                    match crate::worktree::merge_finished(std::path::Path::new(project), id, step.status == Status::Done) {
+                        Ok(crate::worktree::Merged::Conflict(files)) => Some(format!("merging {} into the main tree conflicts in {}; resolve it (in {} or in the main tree), then use \"Re-run check\"",
+                            crate::worktree::branch_name(id), files.join(", "), crate::worktree::dir(std::path::Path::new(project), id).display())),
+                        Err(e) => Some(format!("merging {} failed: {e}; fix that, then use \"Re-run check\"", crate::worktree::branch_name(id))),
+                        Ok(_) => None,
+                    }
+                } else { None };
+                match blocked {
+                    Some(why) => {
+                        if step.status == Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } }
+                        self.board_gate_pause(project, id, &why);
+                    }
+                    None => {
+                        if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { self.toast(e, true); } }
+                        if step.worktree { self.toast(format!("Step {id}: {} merged into the main tree", crate::worktree::branch_name(id)), false); }
+                    }
+                }
+            }
+            A::Fix { prompt } => {
+                let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+                match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(&step_run_dir(project, id)), None, None, vec![], None, false)) {
+                    None => self.board_gate_pause(project, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
+                    Some(Err(e)) => self.board_gate_pause(project, id, &format!("the fix could not be sent: {e}")),
+                    // A step its chat had already marked [x] is open again until the check passes.
+                    Some(Ok(_)) => if step.status != Status::Working { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } },
+                }
+            }
+            A::Retry { effort, model } => {
+                let (mode, auto_model) = self.board_auto.lock().unwrap().get(project).cloned().unwrap_or_default();
+                let last = self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).map(|g| (g.command.clone(), g.result.clone()));
+                let extra = match last {
+                    Some((cmd, Some(r))) if !r.passed() => format!("An earlier attempt at this step did not pass its check `{cmd}`. Start from what is in the repo (git status, git diff) and don't redo finished work. Last check output:\n```\n{}\n```", r.tail),
+                    _ => "An earlier attempt at this step stopped early. Start from what is in the repo (git status, git diff) and don't redo finished work.".to_string(),
+                };
+                if !self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra)) { self.board_gate_pause(project, id, "the retry could not be started"); }
+            }
+            A::Pause { reason } => self.board_gate_pause(project, id, &reason),
+            A::WaitForSiblings => {}
+        }
+        self.poke();
+        (self.repaint)();
+    }
+
+    /// "Re-run check": run step `id`'s check again now, with its fix rounds back (the dev board's and the phone's button).
+    #[allow(dead_code)]
+    pub fn board_check_rerun(&self, project: &str, id: u32) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default());
+            let Some(step) = board.step(id) else { return };
+            // A worktree step with no check "re-runs" its merge.
+            let Some(command) = board.check_for(id).map(String::from).or_else(|| step.worktree.then(String::new)) else { b.toast(format!("Step {id} has no check"), false); return };
+            {
+                let mut mem = b.board_mem.lock().unwrap();
+                let m = mem.entry(project.clone()).or_default();
+                m.gate_begin(id, &crate::board::GateCtx { effort: step.effort.as_deref(), model: None, files: step.files.as_deref(), command: &command }, now_ms());
+                if let Some(g) = m.gates.get_mut(&id) { g.attempt.fixes = 0; }
+            }
+            b.board_checks_save();
+            b.poke();
+            b.board_gate_run(GateWork::Check { project, id, command });
+        });
+    }
+
+    /// "Fix it": send the last failed check's output to the step's chat now.
+    #[allow(dead_code)]
+    pub fn board_check_fix(&self, project: &str, id: u32) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let prompt = {
+                let mut mem = b.board_mem.lock().unwrap();
+                let Some(g) = mem.get_mut(&project).and_then(|m| m.gates.get_mut(&id)) else { return };
+                let Some(r) = g.result.as_ref().filter(|r| !r.passed()) else { return };
+                let p = crate::gate::fix_prompt(&g.command, r, (g.attempt.fixes + 1).min(crate::gate::MAX_FIX_ROUNDS));
+                g.attempt.fixes += 1;
+                g.phase = crate::board::CheckPhase::Fixing;
+                p
+            };
+            b.board_checks_save();
+            b.board_gate_apply(&project, id, crate::gate::Action::Fix { prompt });
+        });
+    }
+
+    /// Set a board step's status (the checkbox). One-line edit of the file on the job worker.
+    pub fn board_set(&self, project: &str, id: u32, status: crate::board::Status) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| { if let Err(e) = crate::board::set_status(&project, id, status) { b.toast(e, true); } b.poke(); });
+    }
+
+    /// Take step `id` off the board (its heading and body are removed from BOARD.md).
+    pub fn board_delete(&self, project: &str, id: u32) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| { match crate::board::delete_step(&project, id) { Ok(()) => board_detach(b, &project), Err(e) => b.toast(e, true) } b.poke(); });
+    }
+
+    /// Take every step (or only the finished ones) off the board.
+    pub fn board_clear(&self, project: &str, only_done: bool) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| { match crate::board::clear_steps(&project, only_done) { Ok(()) => board_detach(b, &project), Err(e) => b.toast(e, true) } b.poke(); });
+    }
+
+    /// Resolve a step that's stuck or half done: open a new chat that checks what's really finished, completes the rest,
+    /// and ticks the step off. Works even while another chat is still on the step (the new chat takes over the step's link).
+    pub fn board_resolve(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) { self.board_resolve_sel(project, id, mode, model, true) }
+    /// `select` = open the new chat on the PC (false for the phone: it must not move the PC window's selection).
+    pub fn board_resolve_sel(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>, select: bool) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
+            let board = crate::board::parse(&raw);
+            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            let rel = crate::board::REL_PATH;
+            let text = format!("Resolve board step {id}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
+                Your job is to get it resolved: look at the repo (git status, git log, the files this step names) and check what is really finished. \
+                If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. \
+                When the step is truly done, change its heading in {rel} to `## [x] {id}.`. {}",
+                step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, crate::board::UNFINISHED);
+            match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), select) {
+                Ok(sid) => {
+                    chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
+                    let remapped = b.phone_remap.lock().unwrap().get(&sid).cloned();
+                    if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
+                    let stage = board.stage_of(id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
+                    b.file_step_chat(&project, step, stage, &sid, remapped.as_deref());
+                    if step.status == crate::board::Status::Todo { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } }
+                }
+                Err(e) => b.toast(e, true),
+            }
+            (b.repaint)();
+        });
+    }
+
+    /// Start a new chat in `project` that works on board step `id`; marks the step in progress once the chat is running.
+    pub fn board_start(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) || self.board_hold(project, &[id], &mode, &model) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
+            let board = crate::board::parse(&raw);
+            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            // A second tap (PC, phone) while the first start was still on its way: the file already says [~] by now (jobs run in order).
+            let busy = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
+            if step.status != crate::board::Status::Todo || busy { b.toast(format!("Step {id} is already started"), false); return; }
+            b.board_start_now(&project, &board, step, mode, model, true);
+            (b.repaint)();
+        });
+    }
+
+    /// Start a chat for each of these steps at once (a whole stage: "Start stage"). Steps that aren't "to do" any more are skipped.
+    /// While the limit pause is on they wait for it to end instead (`board_hold`).
+    pub fn board_start_many(&self, project: &str, ids: Vec<u32>, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) || self.board_hold(project, &ids, &mode, &model) { return; }
+        self.board_start_job(project, ids.into_iter().map(|id| (id, mode.clone(), model.clone())).collect(), true);
+    }
+
+    /// Start a chat for each `(step, mode, model)`, pause or not. `loud` = say so when the board file can't be used.
+    pub(super) fn board_start_job(&self, project: &str, list: Vec<(u32, Option<String>, Option<String>)>, loud: bool) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
+            let board = crate::board::parse(&raw);
+            if let Some(e) = board.errors.first() { if loud { b.toast(format!("Board file needs fixing first: {e}"), true); } return; }
+            // Not the ones a chat is already on: the heading turns [~] a moment after its chat starts.
+            let busy = |id: u32| b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
+            // Two steps that share files never start in the same batch: the one earlier in the list goes, the other waits its turn on the board.
+            // A clicked batch ("Start stage", the phone's stage/run, which pick by stage) also skips steps whose files a started step holds;
+            // auto starts were already judged on the board, and a "Start anyway" held through a pause must still go.
+            let mut started: Vec<u32> = vec![];
+            for (id, mode, model) in list {
+                let Some(step) = board.step(id).filter(|s| s.status == crate::board::Status::Todo && !busy(s.id)) else { continue };
+                let active = |y: u32| started.contains(&y) || (loud && (busy(y) || board.step(y).is_some_and(|s| s.status == crate::board::Status::Working)));
+                if let Some((y, f)) = board.holders_with(id, &active, &|_| false).into_iter().next() {
+                    if loud { b.toast(format!("Step {id} waits on {y}: {f}"), false); }
+                    continue;
+                }
+                b.board_start_now(&project, &board, step, mode, model, false);
+                started.push(id);
+            }
+            (b.repaint)();
+        });
+    }
+
+    /// Carry on with a step whose chat stopped (failed, hit the limit, or finished without marking it done): same chat, so it keeps what it did.
+    /// A step whose chat the dashboard no longer lists gets a new one.
+    pub fn board_retry(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
+            let board = crate::board::parse(&raw);
+            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+            match session {
+                Some(sid) => {
+                    let text = format!("Carry on with board step {id} ({}) from where you stopped. {} {}", step.title, done_clause(&board, id), crate::board::UNFINISHED);
+                    match b.chat_send_now(Some(&sid), &text, &[], Some(&step_run_dir(&project, id)), None, None, vec![], None, false) {
+                        Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
+                        Err(e) => b.toast(e, true),
+                    }
+                }
+                None => b.board_start_now(&project, &board, step, mode, model, false),
+            }
+            (b.repaint)();
+        });
+    }
+
+    /// Start a new chat on one step and mark it in progress. Runs on the job worker; `select` opens the chat.
+    pub(super) fn board_start_now(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool) {
+        self.board_start_now_e(project, board, step, mode, model, select, None, None);
+    }
+
+    /// `board_start_now` with an effort that replaces the step's own (the gate's retry one level up) and a note for the chat. False = it didn't start.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn board_start_now_e(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool, effort: Option<String>, extra: Option<&str>) -> bool {
+        let stage = board.stage_of(step.id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
+        let (id, rel) = (step.id, crate::board::REL_PATH);
+        let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. {} {}{}",
+            step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, done_clause(board, id), crate::board::UNFINISHED,
+            extra.map(|e| format!("\n\n{e}")).unwrap_or_default());
+        let gate_retry = effort.is_some();
+        // A `Worktree: yes` step runs in its own worktree (made now, or reused); where that can't be done the step doesn't start.
+        let dir = match step_dir(project, step) { Ok(d) => d, Err(e) => { self.toast(format!("Step {id} can't start in a worktree: {e}"), true); return false; } };
+        let text = if step.worktree { format!("{text}\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { text };
+        match self.chat_send_now_e(None, &text, &[], Some(&dir), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select) {
+            // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
+            Ok(sid) => {
+                // Only the gate's own retry (it passes an effort) continues the gate; any other start begins the step afresh.
+                if !gate_retry { if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_reset(id); } self.board_checks_save(); }
+                // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
+                chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
+                let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();
+                if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
+                if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); }
+                // File it: the step's `Area:` line, else the stage title's best match, else General. A step without a line is flagged.
+                self.file_step_chat(project, step, stage, &sid, remapped.as_deref());
+                true
+            }
+            Err(e) => { self.toast(e, true); false }
+        }
+    }
+
+    /// The agent a step's new chat runs as: the one picked on the dev board, else the step's `Agent:` line.
+    /// A name that isn't one of the project's agents is dropped (the chat starts as plain Claude) rather than failing the start.
+    pub(super) fn step_agent(&self, project: &str, step: &crate::board::Step) -> Option<String> {
+        let picked = self.board_agent.lock().unwrap().get(&(project.to_string(), step.id)).cloned();
+        picked.or(step.agent.clone()).filter(|a| !a.is_empty() && crate::board::agents(project).contains(a))
+    }
+
+    /// The agent picked on the dev board for step `id` (None = the step's suggestion, "" = no agent).
+    pub fn board_agent(&self, project: &str, id: u32) -> Option<String> { self.board_agent.lock().unwrap().get(&(project.to_string(), id)).cloned() }
+
+    /// Pick the agent step `id` starts with; None goes back to the step's suggestion.
+    pub fn board_set_agent(&self, project: &str, id: u32, agent: Option<String>) {
+        let mut g = self.board_agent.lock().unwrap();
+        match agent { Some(a) => { g.insert((project.to_string(), id), a); } None => { g.remove(&(project.to_string(), id)); } }
+    }
+
+    /// Start a new chat that turns `goal` into board steps (it writes the file; it doesn't do the work).
+    pub fn board_plan(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>) { self.board_plan_sel(project, goal, mode, model, true) }
+    pub fn board_plan_sel(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>, select: bool) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let exists = crate::board::path_for(project).exists();
+        let text = format!("Plan this as steps on the project board, for work that will take several sessions. Don't start the work itself.\n\n{goal}\n\n---\n{}\n{}",
+            crate::board::FORMAT,
+            if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, numbered on from its highest step number. Every new step gets its `Files:` line. A new step that can run alongside a stage in which nothing has started yet (every step [ ]) goes into that stage; the rest go in new stages, as few as possible." } else { "Create BOARD.md." });
+        let project = project.to_string();
+        self.job(move |b| {
+            let agents = crate::board::agents(&project);
+            let text = if agents.is_empty() { format!("{text}\nThis project has no Claude Code agents: write no `Agent:` lines.") }
+                else { format!("{text}\nAgents a step can suggest with an `Agent:` line (only these): {}.", agents.join(", ")) };
+            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, select) { b.toast(e, true); }
+            (b.repaint)();
+        });
+    }
+
+    /// "Regroup": a chat that moves the board's not-started steps into as few stages as possible, so they run at the same time.
+    pub fn board_regroup(&self, project: &str, mode: Option<String>, model: Option<String>) { self.board_regroup_sel(project, mode, model, true) }
+    pub fn board_regroup_sel(&self, project: &str, mode: Option<String>, model: Option<String>, select: bool) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let text = format!("Regroup the open steps of this project's BOARD.md so that steps which can run at the same time share a stage. Don't start the work itself.
+
+Rules: only steps marked [ ] move. An open step never moves into a stage that holds a [x] or [~] step (the board would never start it there): it goes into the stages after the last started one. Steps marked [x] or [~], their stages and their order stay exactly as they are, and so do every step's number, title, text and status, except that each open step gets a correct `Files:` line and `Needs:` line. Read each open step (and enough of the code it points at) to know which files it will edit and which earlier step's result it needs. Write the files as its `Files:` line (only comma-separated paths; replace a `Files:` line that has words or notes in it, and keep those notes on another line) and the steps whose result it uses as its `Needs:` line (only those: sharing files is not a need). Then put every open step in the earliest stage it can run in: later only when it needs the finished result of another open step, or edits a file a step of that stage also edits. Rewrite the `# Stage <n>: <title>` headings of the open part to match (as few stages as possible, numbered on from the last started stage; a board without stage headings gets them for the open part only). Write BOARD.md in one edit after re-reading it. When two steps only collide on one shared file and are otherwise independent, say so in your report instead of splitting them. End with the new stages, and for each one-step stage what it waits on.
+
+---
+{}", crate::board::FORMAT);
+        let project = project.to_string();
+        self.job(move |b| {
+            if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, select) { b.toast(e, true); }
+            (b.repaint)();
+        });
+    }
+
+}

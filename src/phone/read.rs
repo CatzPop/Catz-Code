@@ -1,0 +1,187 @@
+// Phone view: GET JSON builders (state, feed, search, prompts, console, history, alerts).
+use super::*;
+
+/// The phone's own search handle; the index thread starts on the first search (read-only on the transcripts).
+pub(super) fn searcher() -> &'static crate::search::Search { static S: std::sync::OnceLock<crate::search::Search> = std::sync::OnceLock::new(); S.get_or_init(crate::search::Search::start) }
+
+/// Full-text hits for `text`, asked of the index thread and polled briefly for the answer.
+pub(super) fn search_json(text: &str) -> Value {
+    let text = text.trim().to_string();
+    if text.chars().count() < 2 { return json!({ "query": text, "ready": true, "hits": [] }); }
+    let s = searcher();
+    s.query(&text);
+    let until = Instant::now() + Duration::from_millis(1500);
+    let mut r = s.results();
+    while r.query != text && Instant::now() < until { std::thread::sleep(Duration::from_millis(40)); r = s.results(); }
+    let hits: Vec<Value> = if r.query == text { r.hits.iter().take(60).map(|h| json!({ "id": h.chat_id, "project": h.project, "snippet": h.snippet, "time": h.time })).collect() } else { vec![] };
+    json!({ "query": text, "ready": r.ready && r.query == text, "hits": hits })
+}
+
+/// Saved prompts for a chat's project (`id`) or a dashboard project folder (`project`); None when neither is known.
+pub(super) fn prompts_json(b: &Backend, id: Option<&str>, project: Option<&str>) -> Option<Value> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(crate::prompts::init);
+    let snap = b.snapshot.read().unwrap().clone();
+    let key = if let Some(id) = id {
+        let id = resolve(b, id)?;
+        let s = snap.sessions.iter().find(|s| s.session_id == id)?;
+        crate::backend::project_key(&snap.projects, &s.cwd)
+    } else {
+        let p = project?;
+        Some(snap.projects.iter().find(|x| norm_path(&x.path) == norm_path(p))?.path.clone())
+    };
+    let list: Vec<Value> = crate::prompts::get(key.as_deref().unwrap_or("")).iter().take(40).map(|p| json!({ "label": p.label, "text": p.text })).collect();
+    Some(json!({ "prompts": list }))
+}
+pub(super) fn level_str(l: Level) -> &'static str { match l { Level::You => "you", Level::Busy => "busy", Level::Ready => "done", Level::Done => "closed", Level::Failed => "failed" } }
+
+pub(super) fn state_json(b: &Backend) -> Value {
+    let snap = b.snapshot.read().unwrap().clone();
+    let project = |cwd: &str| snap.projects.iter().find(|p| norm_path(&p.path) == norm_path(cwd)).map(|p| p.name.clone()).unwrap_or_else(|| basename(cwd));
+    let sessions: Vec<Value> = snap.sessions.iter().map(|s| json!({
+        "id": s.session_id, "name": s.name, "project": project(&s.cwd), "level": level_str(s.level), "label": s.label,
+        "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "live": s.live, "kind": s.kind,
+        "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
+        "canSend": can_send(s), "remote": if can_send(s) { None } else { s.remote_url.clone() },
+        "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step.filter(|_| !s.board_gone),
+        "topic": snap.chat_topics.get(&s.session_id), "lastAction": snap.last_action.get(&s.session_id),
+        "ppath": crate::backend::project_key(&snap.projects, &s.cwd), "ours": s.is_our_chat, "stopped": snap.stopped_early.contains(&s.session_id),
+        "ask": if s.level == Level::You { ask_json(b, &s.session_id) } else { Value::Null },
+    })).collect();
+    let lim = |l: &Option<crate::usage::Limit>| l.as_ref().map(|l| json!({ "pct": l.pct, "resets": l.resets_at, "stale": l.stale }));
+    let win = |w: &crate::usage::Window| json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests });
+    let usage = json!({ "five": lim(&snap.limits.five_hour), "week": lim(&snap.limits.seven_day), "fable": lim(&snap.limits.fable),
+        "h5": win(&snap.usage.last5h), "today": win(&snap.usage.today), "d7": win(&snap.usage.last7d),
+        "models": snap.usage.by_model_5h.iter().take(6).map(|(m, n)| json!({ "m": pretty_model(m), "n": n })).collect::<Vec<_>>(), "hourly": snap.usage.hourly });
+    // Boards: only projects the dashboard lists. `state` is the same word the PC board shows.
+    let mut boards: Vec<Value> = Vec::new();
+    for p in &snap.projects {
+        let Some((key, bd)) = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&p.path)) else { continue };
+        let tasks = snap.board_tasks.get(key);
+        let checks = snap.board_auto.checks.get(key);
+        let step_tokens = snap.tokens.by_step.get(key);
+        let stages: Vec<Value> = bd.stages.iter().enumerate().map(|(i, st)| json!({ "title": st.title, "locked": bd.stage_locked(i), "done": bd.stage_done(i),
+            "steps": st.steps.iter().filter_map(|id| bd.step(*id)).map(|s| { let t = tasks.and_then(|t| t.get(&s.id));
+                json!({ "check": checks.and_then(|c| c.get(&s.id)).map(check_json), "hasCheck": bd.check_for(s.id).is_some(), "worktree": s.worktree.then(|| { let (m, f) = crate::ui::worktree_merge(s, checks.and_then(|c| c.get(&s.id))); json!({ "branch": crate::worktree::branch_name(s.id), "merge": m, "files": f }) }), "tokens": step_tokens.and_then(|m| m.get(&s.id)).map(tokens_json), "id": s.id, "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
+                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "needs": bd.open_needs(s.id), "waits": bd.waits_on(s.id, |y| bd.is_working(y)) }) }).collect::<Vec<_>>() })).collect();
+        boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
+            "auto": snap.board_auto.on.contains(key), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
+            "held": snap.board_auto.held.get(key).cloned().unwrap_or_default(), "queueAt": crate::board::queue_time(snap.board_auto.pause),
+            "areaTokens": snap.tokens.by_area.get(key).map(|m| m.iter().map(|(a, w)| (a.clone(), tokens_json(w))).collect::<serde_json::Map<String, Value>>()).unwrap_or_default() }));
+    }
+    let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
+    let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect();
+    let modes: Vec<Value> = MODES.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
+    let models: Vec<Value> = MODELS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
+    let efforts: Vec<Value> = EFFORTS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
+    // Links, topic tree, plan parts and shell commands (read only): the same data the PC's new home view shows.
+    let links: Vec<Value> = snap.links.iter().map(|l| json!({ "a": l.a, "b": l.b, "budget": l.budget, "max": l.max_budget, "queued": l.queued })).collect();
+    let topics = serde_json::to_value(&snap.topics.projects).unwrap_or(Value::Null);
+    let plans = serde_json::to_value(&snap.plans.projects).unwrap_or(Value::Null);
+    let console: serde_json::Map<String, Value> = snap.console.iter().map(|(id, v)| (id.clone(), Value::Array(v.iter().rev().take(1).map(|e| console_json(e, 160, 160)).collect()))).collect();
+    json!({ "ready": snap.ready, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
+        "links": links, "topics": topics, "plans": plans, "console": console, "efforts": efforts })
+}
+
+pub(super) fn tokens_json(w: &crate::history::Tokens) -> Value { json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests }) }
+
+/// A step's check for the board card: phase word, attempt, and the last result (its output tail, cut short).
+pub(super) fn check_json(c: &crate::board::StepCheck) -> Value {
+    use crate::board::CheckPhase as P;
+    let (phase, why) = match &c.phase { P::Running => ("running", None), P::Fixing => ("fixing", None), P::Retrying => ("retrying", None), P::Waiting => ("waiting", None), P::Passed => ("passed", None), P::Paused(w) => ("paused", Some(w.clone())) };
+    let result = c.result.as_ref().map(|r| {
+        let t = r.tail.trim_end(); let n = t.chars().count();
+        let tail: String = if n > 3000 { t.chars().skip(n - 3000).collect() } else { t.to_string() };
+        let outcome = match &r.outcome { crate::gate::Outcome::Exited(_) => "exited", crate::gate::Outcome::TimedOut => "timeout", crate::gate::Outcome::NotStarted(_) => "notstarted" };
+        json!({ "outcome": outcome, "code": r.code(), "passed": r.passed(), "tail": tail, "files": r.files.iter().take(12).collect::<Vec<_>>() })
+    });
+    json!({ "phase": phase, "why": why, "effort": c.attempt.effort, "model": c.attempt.model, "fixes": c.attempt.fixes, "retries": c.retries, "command": cut(&c.command, 300), "result": result })
+}
+
+/// Settings of the ntfy phone alerts (`notify.rs`) for the phone's own settings sheet.
+pub(super) fn alerts_json() -> Value { let s = crate::notify::load(); json!({ "enabled": s.enabled, "url": s.url, "showNames": s.show_names, "boards": s.boards }) }
+
+/// What a chat is waiting for, for the answer buttons on its row: its first pending request (None = it isn't one of our chats, or nothing pending).
+pub(super) fn ask_json(b: &Backend, id: &str) -> Value {
+    let Some(c) = b.chats.get(id) else { return Value::Null };
+    let g = c.lock().unwrap();
+    let Some(p) = g.pending.first() else { return Value::Null };
+    json!({ "request": p.request_id, "tool": p.tool, "question": p.tool == "AskUserQuestion", "summary": cut(&p.summary, 300), "description": p.description, "more": g.pending.len().saturating_sub(1) })
+}
+
+/// Saved token history for the Usage tab (24 hourly, 7 + 30 daily, 12 monthly bars).
+pub(super) fn history_json(b: &Backend) -> Value {
+    let snap = b.snapshot.read().unwrap().clone();
+    let h = &snap.history;
+    let bars = |v: &[crate::history::Bar]| v.iter().map(|x| json!({ "l": x.label, "t": x.tip, "out": x.w.output, "in": x.w.input, "cache": x.w.cache_read + x.w.cache_write, "req": x.w.requests })).collect::<Vec<_>>();
+    let hour: Vec<Value> = snap.usage.last_hour.iter().map(|w| json!({ "out": w.output, "in": w.input, "cache": w.cache_read + w.cache_write, "req": w.requests })).collect();
+    json!({ "loaded": h.loaded, "since": h.since, "hour": hour, "h24": bars(&h.hours24), "d7": bars(&h.days7), "d30": bars(&h.days30), "m12": bars(&h.months12) })
+}
+
+/// A chat's shell commands with their output tails (the Console tab), newest last.
+pub(super) fn console_full_json(b: &Backend, id: &str) -> Option<Value> {
+    let id = resolve(b, id)?;
+    let snap = b.snapshot.read().unwrap().clone();
+    let list: Vec<Value> = snap.console.get(&id).map(|v| v.iter().rev().take(30).rev().map(|e| console_json(e, 1500, 4000)).collect()).unwrap_or_default();
+    Some(json!({ "id": id, "entries": list }))
+}
+
+pub(super) fn console_json(e: &crate::console::Entry, cmd: usize, tail: usize) -> Value {
+    use crate::console::State;
+    let (state, code) = match e.state { State::Running => ("running", None), State::Exited(c) => ("exited", Some(c)), State::Failed(c) => ("failed", c), State::Killed => ("killed", None) };
+    let t = e.output_tail.trim_end();
+    // The END of the output is what matters (the error, the last line), so cut from the front.
+    let tail_cut: String = { let n = t.chars().count(); if n > tail { t.chars().skip(n - tail).collect() } else { t.to_string() } };
+    json!({ "command": cut(&e.command, cmd), "description": cut(&e.description, 200), "state": state, "code": code, "background": e.background, "live": e.live, "tail": tail_cut })
+}
+
+
+pub(super) fn pending_json(p: &crate::chat::Pending) -> Value {
+    let detail = vstr(&p.input, "command").map(String::from)
+        .or(vstr(&p.input, "content").map(|c| cut(c, 1500)))
+        .or(vstr(&p.input, "new_string").map(|c| cut(c, 1500)))
+        .unwrap_or_else(|| cut(&serde_json::to_string_pretty(&p.input).unwrap_or_default(), 1500));
+    let questions = if p.tool == "AskUserQuestion" { p.input["questions"].clone() } else { Value::Null };
+    json!({ "id": p.request_id, "tool": p.tool, "summary": cut(&p.summary, 1500), "detail": detail, "description": p.description,
+        "canAlways": p.suggestions.is_some(), "questions": questions })
+}
+
+pub(super) fn chat_name(b: &Backend, id: &str) -> Option<String> { b.chats.get(id).and_then(|c| c.lock().unwrap().name.clone()) }
+
+pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
+    let id = resolve(b, id)?;
+    let snap = b.snapshot.read().unwrap().clone();
+    let sv = snap.sessions.iter().find(|s| s.session_id == id);
+    let (sum, chat): (_, Option<PhoneChat>) = b.phone_feed(&id);
+    let level = match (&chat, sv) {
+        (Some(c), _) if !c.pending.is_empty() => Level::You,
+        (Some(c), _) if c.busy => Level::Busy,
+        (_, Some(sv)) => sv.level,
+        _ => Level::Busy, // a brand-new chat that isn't in the snapshot yet
+    };
+    let name = sv.map(|s| s.name.clone()).or_else(|| chat_name(b, &id)).unwrap_or_else(|| "New chat".into());
+    let send_ok = sv.is_none_or(can_send);
+    let head = json!({ "id": id, "name": name, "level": level_str(level), "label": sv.map(|s| s.label.clone()).unwrap_or_default(),
+        "live": sv.is_some_and(|s| s.live) || chat.as_ref().is_some_and(|c| c.alive),
+        "model": sv.and_then(|s| s.model.as_deref()).map(pretty_model), "agents": sv.map_or(0, |s| s.agents_running),
+        "project": sv.map(|s| basename(&s.cwd)), "canSend": send_ok, "remote": if send_ok { None } else { sv.and_then(|s| s.remote_url.clone()) },
+        "busy": chat.as_ref().is_some_and(|c| c.busy), "queued": chat.as_ref().map_or(0, |c| c.queued),
+        "ctx": sv.and_then(|s| s.context_pct), "branch": sv.and_then(|s| s.branch.clone()), "ours": chat.is_some() || sv.is_some_and(|s| s.is_our_chat),
+        "savedModel": sv.and_then(|s| s.saved_model.clone()), "effort": sv.and_then(|s| s.saved_effort.clone()),
+        "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "tokens": sv.and_then(|s| s.tokens_total),
+        "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone)),
+        "changes": snap.changes.get(&id).map(|c| json!({ "touched": c.touched.iter().take(60).collect::<Vec<_>>(), "more": c.touched.len().saturating_sub(60), "outOfScope": c.out_of_scope.iter().take(60).collect::<Vec<_>>() })),
+        "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()) });
+    let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
+    let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));
+    // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
+    let key = feed_key(&(format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64))
+        + &format!(".{}.{}.{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"), head["changes"]["touched"].as_array().map_or(0, |a| a.len()), head["changes"]["outOfScope"].as_array().map_or(0, |a| a.len()))));
+    if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
+    let items: Vec<Value> = sum.iter().flat_map(|s| s.feed.iter()).map(|f| json!({
+        "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
+        "t": f.text, "ts": f.ts, "done": f.done,
+    })).collect();
+    Some(json!({ "head": head, "key": key, "items": items, "pend": pend }))
+}

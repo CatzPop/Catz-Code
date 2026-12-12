@@ -1,0 +1,230 @@
+use super::*;
+
+
+impl Backend {
+    // ---------- Fable weekly limit ----------
+    pub(super) fn maybe_check_fable(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let seen = plan_limits().fable_seen_at.unwrap_or(0.0);
+        let last_try = self.fable.lock().unwrap().2;
+        if now_ms() - seen > 30.0 * 60e3 && now_ms() - last_try > 30.0 * 60e3 { self.check_fable(); }
+    }
+
+    /// Smallest possible Fable request (~800 tokens): its stream reports Fable's weekly window.
+    pub fn check_fable(&self) -> Option<String> {
+        {
+            let mut f = self.fable.lock().unwrap();
+            if f.0 { return None; }
+            *f = (true, None, now_ms());
+        }
+        self.poke();
+        let mut c = claude_cmd();
+        c.args(["-p", "--output-format", "stream-json", "--verbose", "--model", "fable", "--tools", "",
+            "--system-prompt", "Reply with: ok", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
+            "--no-session-persistence", "--effort", "low", "ok"]).current_dir(std::env::temp_dir());
+        let out = run_timeout(c, None, 90);
+        let mut err = None;
+        let mut got = false;
+        match out {
+            None => err = Some("Couldn't start claude".into()),
+            Some((_, stdout, stderr)) => { if stderr == b"timed out" { err = Some("Timed out".into()); } for line in String::from_utf8_lossy(&stdout).lines() {
+                let Ok(m) = serde_json::from_str::<Value>(line) else { continue };
+                if vstr(&m, "type") == Some("rate_limit_event") { let w = &m["rate_limit_info"]["unifiedWindows"]; if !w.is_null() { save_stream_limits(w); got = true; } }
+                if vstr(&m, "type") == Some("result") && m["is_error"].as_bool() == Some(true) { err = Some(clip(vstr(&m, "result").unwrap_or("error"), 200)); }
+            } }
+        }
+        if !got && err.is_none() { err = Some("No limit info came back".into()); }
+        { let mut f = self.fable.lock().unwrap(); f.0 = false; f.1 = err.clone(); }
+        self.poke();
+        err
+    }
+
+    /// Run a slow claude subcommand off the UI thread and report the result as a toast.
+    pub(super) fn run_bg(&self, args: Vec<String>, ok_msg: &'static str, after: Option<Box<dyn FnOnce(&Backend) + Send>>) {
+        let me = self.arc();
+        std::thread::spawn(move || {
+            let mut c = claude_cmd(); c.args(&args);
+            match run_timeout(c, None, 60) {
+                Some((true, _, _)) => { me.toast(ok_msg, false); if let Some(f) = after { f(&me); } }
+                Some((false, _, err)) => me.toast(clip(&String::from_utf8_lossy(&err), 300), true),
+                None => me.toast("Couldn't start claude", true),
+            }
+            me.poke();
+        });
+    }
+
+    /// Fetch a background session's terminal output; the UI shows a spinner until `logs` holds this id.
+    pub fn fetch_logs(&self, bg_id: &str) {
+        let generation = {
+            let mut req = self.logs_req.lock().unwrap();
+            req.0 += 1; req.1 = bg_id.to_string();
+            *self.logs.lock().unwrap() = None;
+            req.0
+        };
+        let (me, id) = (self.arc(), bg_id.to_string());
+        std::thread::spawn(move || {
+            let mut c = claude_cmd(); c.args(["logs", &id]);
+            let text = match run_timeout(c, None, 20) {
+                Some((ok, out, err)) => {
+                    let (out, err) = (String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned());
+                    if ok && !out.trim().is_empty() { out } else if out.trim().is_empty() && err.trim().is_empty() { "(no output)".into() } else { format!("{out}{err}") }
+                }
+                None => "Couldn't start claude".into(),
+            };
+            let req = me.logs_req.lock().unwrap();
+            if req.0 != generation { return; } // a newer request is running; its reply owns the slot
+            *me.logs.lock().unwrap() = Some((id, strip_ansi(&text)));
+            drop(req);
+            (me.repaint)();
+        });
+    }
+
+    pub fn stop_bg(&self, bg_id: &str) { self.run_bg(vec!["stop".into(), bg_id.into()], "Stopped", None); }
+
+    /// Stop a background session and continue it here as a dashboard chat.
+    pub fn take_over(&self, bg_id: &str, id: &str, cwd: &str, name: &str) {
+        let (id, cwd, name) = (id.to_string(), cwd.to_string(), name.to_string());
+        self.run_bg(vec!["stop".into(), bg_id.into()], "Moved here. Type below to continue.", Some(Box::new(move |b: &Backend| {
+            for _ in 0..20 { if !b.is_live_elsewhere(&id) { break; } std::thread::sleep(Duration::from_millis(250)); }
+            if let Err(e) = b.start_chat(&id, true, &cwd, Some(name), None, None, None) { b.toast(e, true); }
+        })));
+    }
+
+    pub fn open_terminal(&self, cwd: &str, args: &[String], title: &str) {
+        let title: String = title.replace([';', '"'], " ");
+        let args: Vec<String> = args.iter().map(|a| a.replace(';', ",")).collect();
+        let bin = claude_bin().to_string_lossy().into_owned();
+        let mut wt = std::process::Command::new("wt.exe");
+        wt.args(["-w", "claude-dash", "nt", "--title", if title.trim().is_empty() { "Claude" } else { &title }, "-d", cwd, &bin]).args(&args);
+        if wt.spawn().is_err() {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/c", "start", "\"Claude\"", "/D", cwd, &bin]).args(&args);
+            if let Err(e) = c.spawn() { self.toast(format!("Couldn't open a terminal: {e}"), true); }
+        }
+    }
+
+    pub fn resume_in_terminal(&self, id: &str, cwd: &str, name: &str) {
+        if self.is_live_elsewhere(id) || self.chats.get(id).is_some_and(|c| c.lock().unwrap().alive) { return self.toast("That session is still running in another window", true); }
+        if !is_dir(cwd) { return self.toast("Folder not found", true); }
+        self.open_terminal(cwd, &["--resume".into(), id.into()], name);
+        self.toast("Resuming in a terminal", false);
+    }
+
+    pub fn attach(&self, bg_id: &str, cwd: &str, name: &str) {
+        let cwd = if is_dir(cwd) { cwd.to_string() } else { home().to_string_lossy().into_owned() };
+        self.open_terminal(&cwd, &["attach".into(), bg_id.into()], name);
+        self.toast("Opening session in a terminal", false);
+    }
+
+    pub fn open_folder(&self, cwd: &str) {
+        if !is_dir(cwd) { return self.toast("Folder not found", true); }
+        let _ = std::process::Command::new("explorer.exe").arg(cwd).spawn();
+    }
+
+    /// Open a file in its default app (the board in your editor).
+    pub fn open_file(&self, path: &str) {
+        if !std::path::Path::new(path).is_file() { return self.toast("File not found", true); }
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+
+    pub fn open_url(&self, url: &str) {
+        if !url.starts_with("https://") { return; }
+        let mut c = std::process::Command::new("cmd.exe");
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(CREATE_NO_WINDOW); }
+        let _ = c.args(["/c", "start", "", url]).spawn();
+    }
+
+    /// Checks the folder now (so the UI can close its dialog), saves on the action worker.
+    pub fn add_project(&self, path: &str, name: &str, setup: Option<(usize, String, String)>) -> bool {
+        let path = path.trim().trim_matches('"').to_string();
+        if path.is_empty() { self.toast("Enter a folder path", true); return false; }
+        if setup.is_none() && !is_dir(&path) { self.toast("That folder does not exist", true); return false; }
+        if self.snapshot.read().unwrap().projects.iter().any(|p| norm_path(&p.path) == norm_path(&path)) { self.toast("Already added", true); return false; }
+        let name = if name.trim().is_empty() { basename(&path) } else { name.trim().into() };
+        self.job(move |b| {
+            let mut list = load_projects();
+            if list.iter().any(|p| norm_path(&p.path) == norm_path(&path)) { return b.toast("Already added", true); }
+            let mut msg = "Project added".to_string();
+            if let Some((kind, desc, model)) = setup {
+                let made = crate::scaffold::generate(&path, &name, kind, &desc, &model);
+                if !is_dir(&path) { return b.toast("Could not create that folder", true); }
+                msg = format!("Project added, {} file(s) created", made.len());
+            }
+            list.push(Project { name, path });
+            save_projects(&list);
+            b.toast(&msg, false);
+            b.poke();
+        });
+        true
+    }
+
+    /// Changes only the display name; an empty name goes back to the folder name.
+    pub fn rename_project(&self, path: &str, name: &str) {
+        let path = path.to_string();
+        let name = if name.trim().is_empty() { basename(&path) } else { name.trim().into() };
+        self.job(move |b| {
+            let mut list = load_projects();
+            let Some(p) = list.iter_mut().find(|p| norm_path(&p.path) == norm_path(&path)) else { return b.toast("Project not found", true) };
+            p.name = name;
+            save_projects(&list);
+            b.poke();
+        });
+    }
+
+    /// Moves a project up (-1) or down (+1) in the saved order, or to the very top/bottom (-2 / +2).
+    pub fn move_project(&self, path: &str, dir: i32) {
+        let path = path.to_string();
+        self.job(move |b| {
+            let mut list = load_projects();
+            let Some(i) = list.iter().position(|p| norm_path(&p.path) == norm_path(&path)) else { return };
+            let j = match dir { -2 => 0, 2 => list.len() - 1, d => (i as i32 + d).clamp(0, list.len() as i32 - 1) as usize };
+            if j == i { return; }
+            let p = list.remove(i);
+            list.insert(j, p);
+            save_projects(&list);
+            b.poke();
+        });
+    }
+
+    /// Puts a project right before `before` in the saved order (None = last).
+    pub fn move_project_before(&self, path: &str, before: Option<&str>) {
+        let (path, before) = (path.to_string(), before.map(|s| s.to_string()));
+        self.job(move |b| {
+            let mut list = load_projects();
+            let Some(i) = list.iter().position(|p| norm_path(&p.path) == norm_path(&path)) else { return };
+            let p = list.remove(i);
+            let j = before.and_then(|bf| list.iter().position(|q| norm_path(&q.path) == norm_path(&bf))).unwrap_or(list.len());
+            list.insert(j, p);
+            save_projects(&list);
+            b.poke();
+        });
+    }
+
+    pub fn remove_project(&self, path: &str) {
+        let path = path.to_string();
+        self.job(move |b| {
+            let list: Vec<Project> = load_projects().into_iter().filter(|p| norm_path(&p.path) != norm_path(&path)).collect();
+            save_projects(&list);
+            b.poke();
+        });
+    }
+
+    /// Time each periodic job (run with --bench).
+    pub fn bench(&self) {
+        let t = |name: &str, f: &dyn Fn()| { let s = Instant::now(); for _ in 0..5 { f(); } println!("{name}: {:?} avg", s.elapsed() / 5); };
+        t("usage.scan", &|| self.usage.lock().unwrap().scan());
+        { let s = Instant::now(); let f = crate::usage::file(); let mut u = UsageScanner::load(&f); let l = s.elapsed(); u.scan(); println!("usage.load (saved {}) {:?} + scan {:?}", f.exists(), l, s.elapsed() - l); }
+        t("usage.summary", &|| { self.usage.lock().unwrap().summary(); });
+        t("collect_sessions", &|| { self.collect_sessions(); });
+        t("recent_closed (uncached)", &|| { self.closed.lock().unwrap().0 = Instant::now() - Duration::from_secs(3600); self.recent_closed(); });
+        t("build_state", &|| self.build_state(false));
+        t("plan_limits", &|| { plan_limits(); });
+        t("load_projects", &|| { load_projects(); });
+        t("build_feed", &|| { self.build_feed(); });
+        t("links_tick", &|| self.links_tick());
+        t("areas_tick", &|| self.areas_tick());
+        t("console_tick", &|| self.console_tick());
+        t("changes_tick", &|| self.changes_tick());
+    }
+
+}
