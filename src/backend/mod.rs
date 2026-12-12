@@ -765,6 +765,7 @@ mod tests {
         assert_eq!(p("waiting"), Some(W::On(String::new())));
         assert_eq!(p("waiting: none"), Some(W::None));
         assert_eq!(p("decision: done"), Some(W::None));
+        assert_eq!(p("reply: nothing merged yet, confirm the merge"), Some(W::Reply("nothing merged yet, confirm the merge".into())));
         assert_eq!(p("decision: Not applicable; the assistant asked no decision question"), Some(W::None));
         assert_eq!(p("I think it is finished"), None);
         assert_eq!(p(""), None);

@@ -58,13 +58,15 @@ Write the line on every turn, also after a short answer. Never mention or explai
 
 /// Takes the closing `<state>…</state>` line off a reply: (the text without it, what it says). A line still being typed
 /// (no closing tag yet) is cut off as well, so it never flashes in the live draft. Text that only mentions the tag is left alone.
+const WRAP: [char; 3] = ['`', '*', '_'];
 pub fn split_state(t: &str) -> (&str, Option<&str>) {
     let Some(i) = t.rfind("<state>") else { return (t, None) };
     let rest = &t[i + "<state>".len()..];
     let one_line = |x: &str| x.len() <= 200 && !x.contains('\n');
     match rest.find("</state>") {
-        Some(j) if rest[j + "</state>".len()..].trim().is_empty() && one_line(&rest[..j]) => (t[..i].trim_end(), Some(rest[..j].trim())),
-        None if one_line(rest) && t[..i].ends_with('\n') => (t[..i].trim_end(), None),
+        // Wrapped in backticks or bold by habit: still the line.
+        Some(j) if rest[j + "</state>".len()..].trim().trim_matches(WRAP).trim().is_empty() && one_line(&rest[..j]) => (t[..i].trim_end_matches(WRAP).trim_end(), Some(rest[..j].trim())),
+        None if one_line(rest) && t[..i].trim_end_matches(WRAP).ends_with('\n') => (t[..i].trim_end_matches(WRAP).trim_end(), None),
         _ => (t, None),
     }
 }
@@ -596,6 +598,9 @@ mod tests {
         assert_eq!(split_state("Ready.\n<state> reply: go-ahead to push </state>\n"), ("Ready.", Some("reply: go-ahead to push")));
         assert_eq!(split_state("<state>waiting: PR #50</state>"), ("", Some("waiting: PR #50")));
         assert_eq!(split_state("No line here."), ("No line here.", None));
+        assert_eq!(split_state("Pushed **it**.\n`<state>done</state>`"), ("Pushed **it**.", Some("done")));
+        assert_eq!(split_state("Pushed.\n\n**<state>waiting: CI run</state>**\n"), ("Pushed.", Some("waiting: CI run")));
+        assert_eq!(hide_state("Pushed.\n`<state>wai"), "Pushed.");
         // Text that only talks about the tag is left alone; only the closing line counts.
         assert_eq!(split_state("The <state>done</state> line goes last."), ("The <state>done</state> line goes last.", None));
         assert_eq!(split_state("Use <state> for it.\nMore text."), ("Use <state> for it.\nMore text.", None));
@@ -631,6 +636,12 @@ mod tests {
     fn state_note_live() {
         let note = std::env::temp_dir().join(format!("catz-state-note-{}.md", std::process::id()));
         fs::write(&note, STATE_NOTE).unwrap();
+        // One with a tool, on the default model: the line has to come at the end of the turn, not before the tool call.
+        let mut c = crate::util::claude_cmd();
+        c.args(["-p", "--tools", "Glob", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence", "--append-system-prompt-file"]).arg(&note).current_dir(std::env::temp_dir());
+        let out = crate::util::run_timeout(c, Some("Use the Glob tool to list *.md files in the current folder, then tell me how many there are in one sentence.".to_string()), 120).map(|(_, o, _)| String::from_utf8_lossy(&o).into_owned()).unwrap_or_default();
+        let (text, told) = split_state(out.trim());
+        println!("-- tool turn: told={told:?}\n   {}", text.replace('\n', " / "));
         for prompt in ["What is 17 * 3? One short sentence.", "I want a logo colour for my app. Offer me exactly two options and ask which one I want. Do nothing else.", "Pretend you just opened pull request #12 and can only continue after a maintainer merges it. Tell me that in one sentence."] {
             let mut c = crate::util::claude_cmd();
             c.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence", "--append-system-prompt-file"]).arg(&note).current_dir(std::env::temp_dir());
