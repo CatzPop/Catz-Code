@@ -61,6 +61,7 @@ fn cmd_opts(cmdline: &str, cwd: Option<&std::path::Path>, cols: u16, rows: u16) 
 
 pub fn run(args: &[String]) -> bool {
     if args.iter().any(|a| a == "spike") { return spike(args); }
+    if args.iter().any(|a| a == "exec") { return exec_only(); } // `--term-selftest exec`: just the command-runner cases (real shells, no tokens)
     let tmp = std::env::temp_dir().join(format!("catz-term-selftest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     if let Err(e) = std::fs::create_dir_all(&tmp) { println!("FAIL cannot create {}: {e}", tmp.display()); return false; }
@@ -145,6 +146,9 @@ pub fn run(args: &[String]) -> bool {
     let stray = new_console_windows(&before, &pids);
     check("no console window at the end", stray.is_empty(), format!("{stray:?}"));
 
+    exec_cases(&mut check, &tmp);
+    exec_through_host(&mut check);
+
     let _ = std::fs::remove_dir_all(&tmp);
     let host_ok = host::selftest();
     ok &= host_ok;
@@ -213,4 +217,182 @@ fn spike(args: &[String]) -> bool {
     let gone = wait_until(10, || !crate::util::pid_alive(pid));
     println!("--- killed pid {pid}: gone={gone}; raw bytes in {}", raw_path.display());
     gone
+}
+
+// ---- exec.rs: run one command in a real shell and know when it ended ----
+
+fn exec_only() -> bool {
+    let tmp = std::env::temp_dir().join(format!("catz-term-exec-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err(e) = std::fs::create_dir_all(&tmp) { println!("FAIL cannot create {}: {e}", tmp.display()); return false; }
+    let mut ok = true;
+    let mut check = |name: &str, cond: bool, detail: String| {
+        println!("{} {name}{}", if cond { "ok  " } else { "FAIL" }, if cond || detail.is_empty() { String::new() } else { format!(": {detail}") });
+        ok &= cond;
+    };
+    exec_cases(&mut check, &tmp);
+    exec_through_host(&mut check);
+    let _ = std::fs::remove_dir_all(&tmp);
+    println!("exec selftest: {}", if ok { "all ok" } else { "FAILED" });
+    ok
+}
+
+/// Every shell that is installed gets the same cases, so each wrapper is proven, not only the one chats use.
+fn exec_cases(check: &mut dyn FnMut(&str, bool, String), tmp: &std::path::Path) {
+    use exec::Shell;
+    let mut shells: Vec<(Shell, String, Vec<(String, String)>)> = Vec::new();
+    if let Some(b) = exec::git_bash() { shells.push((Shell::Bash, format!("\"{}\" --login -i", b.display()), vec![("CHERE_INVOKING".into(), "1".into())])); }
+    for exe in ["pwsh.exe", "powershell.exe"] {
+        let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|f| f.is_file()));
+        if let Some(f) = on_path { shells.push((Shell::PowerShell, format!("\"{}\" -NoLogo", f.display()), vec![])); break; }
+    }
+    shells.push((Shell::Cmd, format!("\"{}\"", std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into())), vec![]));
+    let picked = exec::pick_shell();
+    check("exec: pick_shell names a shell the runner knows", exec::Shell::from_cmdline(&picked.cmdline) == Some(picked.shell), format!("{picked:?}"));
+
+    for (shell, cmdline, env) in shells {
+        let tag = format!("exec {shell:?}");
+        let opts = PtyOpts { cmdline: cmdline.clone(), cwd: Some(tmp.to_path_buf()), cols: 100, rows: 30, env };
+        let session = match Session::spawn(opts, noop()) { Ok(s) => s, Err(e) => { check(&format!("{tag}: spawn"), false, format!("{cmdline}: {e}")); continue; } };
+        let x = exec::Exec::new(session.clone(), shell).with_fixed_nonce("czfix");
+        let secs = Duration::from_secs(25);
+        let t0 = Instant::now();
+        let mut run = |c: &str| x.run(c, secs);
+        let fin = |r: &Result<exec::Outcome, exec::ExecError>| match r { Ok(exec::Outcome::Finished { output, exit, cut }) => Some((output.clone(), *exit, *cut)), _ => None };
+        let show = |r: &Result<exec::Outcome, exec::ExecError>| format!("{r:?}");
+        let cmd_long = format!("echo {}", "x".repeat(250));
+        let (p_echo, p_fail, p_multi, p_marker, p_nonl, p_long, p_sleep, p_err): (&str, &str, &str, &str, &str, &str, &str, Option<&str>) = match shell {
+            Shell::Bash => ("echo hello", "echo before; (exit 3)", "for i in 1 2 3; do\n\techo line$i  # a comment\ndone", "echo '@@czdead00:9@@'; echo '@@czfix:x@@'; echo '@@czfix:'", "printf abc", "printf 'x%.0s' $(seq 1 250)", "sleep 30", Some("echo (")),
+            Shell::PowerShell => ("Write-Output hello", "Write-Output before; cmd /c \"exit 3\"", "foreach ($i in 1..3) {\n    \"line$i\"  # a comment\n}", "Write-Output '@@czdead00:9@@'; Write-Output '@@czfix:x@@'; Write-Output '@@czfix:'", "Write-Host -NoNewline abc", "Write-Host ('x' * 250)", "Start-Sleep 30", None),
+            Shell::Cmd => ("echo hello", "echo before& cmd /c exit 3", "", "echo @@czdead00:9@@& echo @@czfix:x@@& echo @@czfix:", "<nul set /p =abc& ver >nul", &cmd_long, "ping -n 30 127.0.0.1 >nul", None),
+        };
+
+        let r = run(p_echo);
+        check(&format!("{tag}: first command (shell ready, exit 0)"), fin(&r) == Some(("hello".into(), Some(0), false)), show(&r));
+        check(&format!("{tag}: the first command did not take long"), t0.elapsed() < Duration::from_secs(20), format!("{:?}", t0.elapsed()));
+
+        let r = run(p_fail);
+        check(&format!("{tag}: output then exit 3"), fin(&r) == Some(("before".into(), Some(3), false)), show(&r));
+        let r = run(p_echo);
+        check(&format!("{tag}: exit 0 again after a failure"), fin(&r) == Some(("hello".into(), Some(0), false)), show(&r));
+
+        if shell == Shell::Bash { let r = run("(exit 3)"); check(&format!("{tag}: exit 3, no output"), fin(&r) == Some((String::new(), Some(3), false)), show(&r)); }
+        if shell == Shell::PowerShell {
+            let r = run("Get-Item C:\\nonexistent-cz-xyz");
+            check(&format!("{tag}: a failing cmdlet is exit 1"), matches!(fin(&r), Some((ref o, Some(1), _)) if o.contains("nonexistent-cz-xyz")), show(&r));
+            let r = run("Write-Output ok");
+            check(&format!("{tag}: ... and the next one is 0 again (stale LASTEXITCODE)"), fin(&r) == Some(("ok".into(), Some(0), false)), show(&r));
+        }
+
+        if shell == Shell::Cmd {
+            let r = run("for %i in (1 2 3) do @echo %i");
+            check(&format!("{tag}: a for loop ends once, after its last iteration"), fin(&r) == Some(("1\n2\n3".into(), Some(0), false)), show(&r));
+            let r = run("echo a\necho b");
+            check(&format!("{tag}: multi-line is refused"), matches!(r, Err(exec::ExecError::Unsupported(_))), show(&r));
+        } else {
+            let r = run(p_multi);
+            check(&format!("{tag}: multi-line with a tab and a comment"), fin(&r) == Some(("line1\nline2\nline3".into(), Some(0), false)), show(&r));
+        }
+
+        let r = run(p_marker);
+        check(&format!("{tag}: output that looks like the marker (other nonce, no digits)"), fin(&r) == Some(("@@czdead00:9@@\n@@czfix:x@@\n@@czfix:".into(), Some(0), false)), show(&r));
+        let r = run(p_nonl);
+        check(&format!("{tag}: no trailing newline"), fin(&r) == Some(("abc".into(), Some(0), false)), show(&r));
+        let r = run(p_long);
+        check(&format!("{tag}: a 250 char line wraps at 100 columns and comes back as one line"), fin(&r) == Some(("x".repeat(250), Some(0), false)), show(&r));
+
+        if shell == Shell::Bash {
+            let r = run("seq 1 3000");
+            check(&format!("{tag}: 3000 lines"), matches!(fin(&r), Some((ref o, Some(0), false)) if o.lines().count() == 3000 && o.starts_with("1\n") && o.ends_with("\n3000")), format!("{} bytes", match &r { Ok(exec::Outcome::Finished { output, .. }) => output.len(), _ => 0 }));
+            let r = run("seq 1 20000");
+            check(&format!("{tag}: 20000 lines are cut from the front, the end is kept"), matches!(fin(&r), Some((ref o, Some(0), true)) if o.starts_with("[... earlier output not shown") && o.ends_with("\n20000") && o.len() < exec::MAX_OUTPUT_CHARS + 200), format!("{:?}", fin(&r).map(|(o, e, c)| (o.len(), e, c, o.chars().take(60).collect::<String>(), o.chars().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<String>()))));
+            let r = run("echo \"Hi there!\"");
+            check(&format!("{tag}: ! is not history expansion"), fin(&r) == Some(("Hi there!".into(), Some(0), false)), show(&r));
+            let r = run("cd /tmp");
+            let r2 = run("pwd");
+            check(&format!("{tag}: cd sticks to the next command"), fin(&r).is_some() && fin(&r2) == Some(("/tmp".into(), Some(0), false)), show(&r2));
+            let r = run("mkdir -p fx && echo x > fx/a.tmp && find fx -name '*.tmp' -exec echo found {} \\;");
+            check(&format!("{tag}: find ... -exec ... \\; (a trailing ;) keeps its terminator"), matches!(fin(&r), Some((ref o, Some(0), _)) if o.contains("found fx/a.tmp")), show(&r));
+            let _ = run("rm -rf fx");
+            let r = run("echo a & ");
+            check(&format!("{tag}: a trailing & is fine"), matches!(fin(&r), Some((ref o, Some(0), _)) if o.contains('a')), show(&r));
+        }
+        if let Some(bad) = p_err {
+            let t = Instant::now();
+            let r = run(bad);
+            check(&format!("{tag}: a syntax error ends by prompt-back, exit unknown"), matches!(fin(&r), Some((ref o, None, _)) if o.contains("syntax error")) && t.elapsed() < Duration::from_secs(10), format!("{} after {:?}\nscreen: {:?}", show(&r), t.elapsed(), session.text()));
+        }
+
+        // timeout leaves it running; run is Busy; interrupt stops it; the terminal is usable again
+        let r = x.run(p_sleep, Duration::from_millis(1500));
+        check(&format!("{tag}: timeout reports it is still running"), matches!(r, Ok(exec::Outcome::Running { .. })), show(&r));
+        check(&format!("{tag}: busy() is true while it runs"), x.busy(), String::new());
+        let r = x.run(p_echo, secs);
+        check(&format!("{tag}: run while busy is an error naming interrupt"), matches!(&r, Err(e @ exec::ExecError::Busy) if e.to_string().contains("interrupt")), show(&r));
+        let r = x.interrupt(Duration::from_secs(8));
+        check(&format!("{tag}: interrupt ends it"), matches!(r, Some(exec::Outcome::Finished { .. })), format!("{r:?}\nscreen: {:?}", session.text()));
+        check(&format!("{tag}: not busy after interrupt"), !x.busy(), String::new());
+        let r = run("echo after");
+        check(&format!("{tag}: the next command works after an interrupt"), fin(&r) == Some(("after".into(), Some(0), false)), show(&r));
+        check(&format!("{tag}: interrupt with nothing running reports nothing"), x.interrupt(Duration::from_secs(1)).is_none(), String::new());
+        let r = run("echo again");
+        check(&format!("{tag}: ... and leaves the terminal usable"), fin(&r) == Some(("again".into(), Some(0), false)), show(&r));
+
+        // two in a row, with the random nonce
+        let y = exec::Exec::new(session.clone(), shell);
+        let (a, b) = (y.run("echo one", secs), y.run("echo two", secs));
+        check(&format!("{tag}: two commands in a row (random nonces)"), fin(&a) == Some(("one".into(), Some(0), false)) && fin(&b) == Some(("two".into(), Some(0), false)), format!("{a:?} / {b:?}"));
+
+        // the shell exits
+        let r = y.run("exit 5", secs);
+        check(&format!("{tag}: a shell that exits ends the run"), matches!(r, Ok(exec::Outcome::SessionEnded { .. })), show(&r));
+        check(&format!("{tag}: ... and later runs say it is dead"), y.run("echo x", secs) == Err(exec::ExecError::Dead), String::new());
+        session.kill();
+    }
+}
+
+/// The production topology: the shell lives in a detached host (started with its own process group, which switches Ctrl+C off for everything
+/// below it unless `Pty::new` switches it back on), the session is a client of that host. Runs commands, a timeout and a Ctrl+C through it,
+/// for the shell chats use and for cmd (a native console program, unlike msys bash, only gets Ctrl+C when the console delivers it).
+fn exec_through_host(check: &mut dyn FnMut(&str, bool, String)) {
+    let root = std::env::temp_dir().join(format!("catz-term-exec-host-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (bin, dir) = (root.join("bin"), root.join("terms"));
+    let _ = std::fs::create_dir_all(&root);
+    let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => { check("exec via host: current exe", false, e.to_string()); return; } };
+    let picked = exec::pick_shell();
+    let mut specs = vec![picked.clone()];
+    if picked.shell != exec::Shell::Cmd { specs.push(exec::ShellSpec { shell: exec::Shell::Cmd, cmdline: format!("\"{}\"", std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into())), env: vec![] }); }
+    for (n, spec) in specs.into_iter().enumerate() {
+        let id = format!("exec{n}");
+        let tag = format!("exec via host ({:?})", spec.shell);
+        let mut a = host::HostArgs::new(&id, &dir, PtyOpts { cmdline: spec.cmdline.clone(), cwd: Some(root.clone()), cols: 100, rows: 30, env: spec.env.clone() });
+        a.grace = Duration::from_millis(300);
+        let info = match host::start(&exe, &bin, &a, Duration::from_secs(20)) { Ok(i) => i, Err(e) => { check(&format!("{tag}: start"), false, e); continue } };
+        match host::attach(&dir, &id, noop()) {
+            Err(e) => check(&format!("{tag}: attach"), false, e.to_string()),
+            Ok(session) => {
+                let x = exec::Exec::new(session.clone(), spec.shell);
+                let (hello, fail, sleep) = match spec.shell {
+                    exec::Shell::Bash => ("echo hello", "(exit 3)", "sleep 30"),
+                    exec::Shell::PowerShell => ("Write-Output hello", "cmd /c \"exit 3\"", "Start-Sleep 30"),
+                    exec::Shell::Cmd => ("echo hello", "cmd /c exit 3", "ping -n 30 127.0.0.1 >nul"),
+                };
+                let secs = Duration::from_secs(25);
+                let r = x.run(hello, secs);
+                check(&format!("{tag}: a command through the host's output stream"), matches!(&r, Ok(exec::Outcome::Finished { output, exit: Some(0), .. }) if output == "hello"), format!("{r:?}"));
+                let r = x.run(fail, secs);
+                check(&format!("{tag}: exit code 3"), matches!(&r, Ok(exec::Outcome::Finished { exit: Some(3), .. })), format!("{r:?}"));
+                let r = x.run(sleep, Duration::from_millis(1500));
+                check(&format!("{tag}: timeout leaves it running"), matches!(r, Ok(exec::Outcome::Running { .. })), format!("{r:?}"));
+                let r = x.interrupt(Duration::from_secs(8));
+                check(&format!("{tag}: Ctrl+C reaches what the shell runs"), matches!(r, Some(exec::Outcome::Finished { .. })), format!("{r:?}\nscreen: {:?}", session.text()));
+                let r = x.run("echo after", secs);
+                check(&format!("{tag}: usable after the interrupt"), matches!(&r, Ok(exec::Outcome::Finished { output, exit: Some(0), .. }) if output == "after"), format!("{r:?}"));
+            }
+        }
+        host::stop_host(&dir, &id, info.pid);
+        wait_until(10, || !crate::util::pid_alive(info.pid));
+    }
+    for _ in 0..20 { if std::fs::remove_dir_all(&root).is_ok() { break; } std::thread::sleep(Duration::from_millis(250)); } // a host's exe copy stays locked a moment
 }

@@ -9,7 +9,9 @@
 //!   `text()`, `modes()`, `set_scrollback(rows)` / `scrollback()` / `scrollback_len()`, `alive()`, `exit_code()`.
 //! - Writing: `send(bytes)`, `send_key(Key, Mods)`, `paste(text)`, `resize(cols, rows)`, `kill()`. None of them blocks.
 //! - `replay(bytes)` (a saved log) never answers terminal queries and never repaints; `feed(bytes)` (live output) does both.
+//! - `tap(f)` hands the raw live bytes to `f` (and the screen state to start from); `exec.rs` uses it to run one command and know when it ended.
 #![allow(dead_code)] // consumed by steps 79-81
+pub mod exec;
 pub mod host;
 mod keys;
 mod pty;
@@ -97,6 +99,22 @@ struct Inner {
     /// u64::MAX = none yet.
     exit: AtomicU64,
     repaint: Arc<dyn Fn() + Send + Sync>,
+    /// Raw-output listeners (see `Session::tap`).
+    taps: Mutex<Vec<(u64, TapFn)>>,
+    next_tap: AtomicU64,
+    /// When live output last arrived (`idle_for`).
+    last_feed: Mutex<std::time::Instant>,
+}
+
+pub type TapFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Keeps a `Session::tap` listener registered; dropping it removes the listener.
+pub struct Tap { inner: std::sync::Weak<Inner>, id: u64 }
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        if let Some(i) = self.inner.upgrade() { i.taps.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| *id != self.id); }
+    }
 }
 
 /// One terminal: the emulator state plus the link that feeds it. Cheap to clone (shared handle); all methods take `&self`.
@@ -110,7 +128,7 @@ impl Session {
     /// A live session with no link yet (see `set_link`). Starts alive.
     pub fn with_link_later(cols: u16, rows: u16, repaint: Arc<dyn Fn() + Send + Sync>) -> Session {
         let parser = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), SCROLLBACK, Cb::default());
-        Session { inner: Arc::new(Inner { parser: Mutex::new(parser), link: OnceLock::new(), generation: AtomicU64::new(1), alive: AtomicBool::new(true), exit: AtomicU64::new(u64::MAX), repaint }) }
+        Session { inner: Arc::new(Inner { parser: Mutex::new(parser), link: OnceLock::new(), generation: AtomicU64::new(1), alive: AtomicBool::new(true), exit: AtomicU64::new(u64::MAX), repaint, taps: Mutex::new(Vec::new()), next_tap: AtomicU64::new(1), last_feed: Mutex::new(std::time::Instant::now()) }) }
     }
 
     /// Set the link once (a second call is ignored).
@@ -145,22 +163,44 @@ impl Session {
 
     /// Live output: parse it, answer terminal queries (cursor position, device attributes), repaint.
     pub fn feed(&self, bytes: &[u8]) {
-        let replies = self.parse(bytes);
+        *self.inner.last_feed.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        let replies = self.parse(bytes, true);
         if !replies.is_empty() { if let Some(l) = self.inner.link.get() { l.write(&replies); } }
         (self.inner.repaint)();
     }
 
     /// Saved output (a host's log on reattach): parse it only. Queries in it were answered long ago, so replying now would type them into the shell.
-    pub fn replay(&self, bytes: &[u8]) { let _ = self.parse(bytes); }
+    pub fn replay(&self, bytes: &[u8]) { let _ = self.parse(bytes, false); }
 
-    fn parse(&self, bytes: &[u8]) -> Vec<u8> {
-        let replies = {
+    /// `live` = real output (taps hear it), not a saved log. The tap list is read under the parser lock, so a `tap` registered
+    /// under that lock sees every later chunk exactly once; the listeners run after the lock is released.
+    fn parse(&self, bytes: &[u8], live: bool) -> Vec<u8> {
+        let (replies, taps) = {
             let mut p = self.inner.parser.lock().unwrap_or_else(|e| e.into_inner());
             p.process(bytes);
-            std::mem::take(&mut p.callbacks_mut().replies)
+            let taps: Vec<TapFn> = if live { self.inner.taps.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, f)| f.clone()).collect() } else { Vec::new() };
+            (std::mem::take(&mut p.callbacks_mut().replies), taps)
         };
         self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        for t in taps { t(bytes); }
         replies
+    }
+
+    /// Listen to the raw live output (`feed`, never `replay`). `init(state, cols, rows)` runs first, under the parser lock: `state` is VT bytes that
+    /// rebuild the screen as it is right now (live view, cursor, modes), `cols`/`rows` its size; it returns the listener and a value for the caller.
+    /// A parser that replays `state` and then gets every chunk the listener gets stays identical to this screen, nothing missed or doubled.
+    /// The listener runs on the output thread: keep it short and never call back into this session from it. Dropping the `Tap` removes it.
+    pub fn tap<R>(&self, init: impl FnOnce(&[u8], u16, u16) -> (TapFn, R)) -> (Tap, R) {
+        let mut p = self.inner.parser.lock().unwrap_or_else(|e| e.into_inner());
+        let back = p.screen().scrollback();
+        if back != 0 { p.screen_mut().set_scrollback(0); } // a scrolled-back view must not leak into the snapshot
+        let state = p.screen().state_formatted().into_bytes();
+        if back != 0 { p.screen_mut().set_scrollback(back); }
+        let (rows, cols) = { let (r, c) = p.screen().size(); (r.get(), c.get()) };
+        let (f, out) = init(&state, cols, rows);
+        let id = self.inner.next_tap.fetch_add(1, Ordering::Relaxed);
+        self.inner.taps.lock().unwrap_or_else(|e| e.into_inner()).push((id, f));
+        (Tap { inner: Arc::downgrade(&self.inner), id }, out)
     }
 
     /// The shell ended (or the host connection did). `code` None = unknown.
@@ -172,6 +212,8 @@ impl Session {
     }
 
     pub fn alive(&self) -> bool { self.inner.alive.load(Ordering::SeqCst) }
+    /// How long since live output last arrived (since creation if none has).
+    pub fn idle_for(&self) -> std::time::Duration { self.inner.last_feed.lock().unwrap_or_else(|e| e.into_inner()).elapsed() }
     pub fn exit_code(&self) -> Option<u32> { let c = self.inner.exit.load(Ordering::SeqCst); (c != u64::MAX).then_some(c as u32) }
     pub fn pid(&self) -> u32 { self.inner.link.get().map_or(0, |l| l.pid()) }
     /// Bumps whenever the screen, title or alive state may have changed.

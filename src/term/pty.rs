@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON};
+use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, SetConsoleCtrlHandler, COORD, HPCON};
 use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
@@ -139,6 +139,9 @@ impl Pty {
             let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED;
             if env.is_some() { flags |= CREATE_UNICODE_ENVIRONMENT; }
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            // A process started with CREATE_NEW_PROCESS_GROUP (the terminal and chat hosts are) has Ctrl+C switched off, and every child inherits that:
+            // a Ctrl+C sent to the shell would do nothing to whatever it runs. Switch it back on for this process before the child is created.
+            SetConsoleCtrlHandler(None, 0);
             // bInheritHandles = FALSE: nothing of ours is inherited.
             // No CREATE_NO_WINDOW / DETACHED_PROCESS: they would detach the child from the pseudo console.
             let ok = CreateProcessW(std::ptr::null(), cmdline.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, flags, env.as_ref().map_or(std::ptr::null(), |e| e.as_ptr() as *const c_void), cwd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()), &si.StartupInfo, &mut pi);
