@@ -36,6 +36,7 @@ mod phone;
 mod plan;
 mod popup;
 mod scaffold;
+mod term;
 mod topics;
 mod transcript;
 mod ui;
@@ -572,6 +573,7 @@ fn main() -> eframe::Result {
     if let Some(code) = send_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --send: a chat messages its linked peer; no window, tray or mutex
     if let Some(code) = chathost::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --chat-host: no window, tray or mutex
     if let Some(code) = chathost::selftest_host_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // the host process of --host-selftest
+    if let Some(code) = term::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --term-selftest, --term-host: no window, tray or mutex
     if std::env::args().any(|a| a == "--host-selftest") {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
         std::process::exit(if chathost::selftest() { 0 } else { 1 });
