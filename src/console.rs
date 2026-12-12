@@ -22,6 +22,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Output kept per command for the views (the Commands log shows all of it): last lines / chars, and finished commands kept per chat.
+pub const KEEP_LINES: usize = 200;
+pub const KEEP_CHARS: usize = 16_000;
+pub const KEEP_FINISHED: usize = 40;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shell { Bash, PowerShell, Monitor }
 
@@ -229,7 +234,7 @@ pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
                     let (o, er) = (s(sr, "stdout").unwrap_or(""), s(sr, "stderr").unwrap_or(""));
                     if er.is_empty() { o.to_string() } else if o.is_empty() { er.to_string() } else { format!("{o}\n{er}") }
                 } else { text.clone() };
-                en.output_tail = tail_text(&body, tail_lines, 4000);
+                en.output_tail = tail_text(&body, tail_lines, KEEP_CHARS);
                 en.ts_end = ts.clone();
                 en.state = if sr["interrupted"].as_bool() == Some(true) { State::Killed }
                     else if is_err { State::Failed(text.strip_prefix("Exit code ").and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|d| d.parse().ok())) }
@@ -264,7 +269,7 @@ pub fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
 pub fn refresh_live(entries: &mut [Entry], tail_lines: usize) {
     for en in entries.iter_mut().filter(|e| e.background) {
         let Some(p) = &en.output_file else { continue };
-        if let Some(t) = read_file_tail(Path::new(p), 64 * 1024) { en.output_tail = tail_text(&t, tail_lines, 4000); en.live = true; }
+        if let Some(t) = read_file_tail(Path::new(p), 64 * 1024) { en.output_tail = tail_text(&t, tail_lines, KEEP_CHARS); en.live = true; }
     }
 }
 

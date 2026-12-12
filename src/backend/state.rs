@@ -224,15 +224,15 @@ impl Backend {
                 Some(e) => e,
                 None => {
                     let Some(text) = crate::console::read_file_tail(&path, 3 * 1024 * 1024) else { continue };
-                    let mut e = crate::console::parse_jsonl(&text, 12);
-                    crate::console::keep_recent(&mut e, 20);
+                    let mut e = crate::console::parse_jsonl(&text, crate::console::KEEP_LINES);
+                    crate::console::keep_recent(&mut e, crate::console::KEEP_FINISHED);
                     self.console_parsed.lock().unwrap().insert(id.clone(), (sig, e.clone()));
                     e
                 }
             };
             if entries.is_empty() { continue; }
             if !live { crate::console::settle_dead(&mut entries); }
-            crate::console::refresh_live(&mut entries, 12);
+            crate::console::refresh_live(&mut entries, crate::console::KEEP_LINES);
             out.insert(id.clone(), entries);
         }
         { let mut c = self.console_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }

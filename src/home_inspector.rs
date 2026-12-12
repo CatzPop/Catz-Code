@@ -1,15 +1,16 @@
-// Home view, right panel: the ask box, tabs Activity / Console / Plan, "Talking with" and the reply box
+// Home view, right panel: the ask box, tabs Activity / Commands / Console / Plan, "Talking with" and the reply box
 // (spec: mockups/redesign-7.html). Reads the Snapshot + `home_layout::Layout`, returns `HomeAction`s; never touches the backend,
 // never blocks. The rows it shows are built by pure functions (tested below); `show` only paints them.
 // Drafts live in `HomeState::drafts` under "reply:<chat>", "ask:<chat>" and "plan:<project>|<area>".
 #![allow(dead_code)]
 use crate::backend::{SessionView, Snapshot};
-use crate::console::{Entry, State};
+use crate::console::{Entry, Shell, State};
 use crate::home_layout::{age_label, derive_ask, status_of, tokens_label, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
 use crate::look::{self, Btn};
 use crate::plan::PartState;
 use crate::ui::{BAD, BUSY, DIM, DIM2, OK, PANEL2, PANEL3, TEXT, YOU};
 use eframe::egui::{self, Color32, RichText, Stroke};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub const GOLD: Color32 = Color32::from_rgb(0xe8, 0xc5, 0x6a);
@@ -77,6 +78,44 @@ pub fn console_rows(entries: &[Entry]) -> Vec<ConsoleRow> {
         let (state, tone) = state_text(e.state);
         ConsoleRow { running: e.is_running(), command: if e.command.trim().is_empty() { e.description.clone() } else { e.command.trim().to_string() }, state, tone, background: e.background, live: e.live, tail: tail_lines(&e.output_tail, TAIL_LINES) }
     }).collect()
+}
+
+// ---------- pure: commands tab (one terminal-style log)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogKind { Cmd, Out, Status(Tone), Gap }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogLine<'a> { pub kind: LogKind, pub text: Cow<'a, str> }
+
+/// How long a finished command took ("41s", "2m 05s"); None when unknown or under a second.
+pub fn took(e: &Entry) -> Option<String> {
+    let ms = crate::util::parse_iso(e.ts_end.as_deref()?)? - crate::util::parse_iso(e.ts_start.as_deref()?)?;
+    let s = (ms / 1000.0).round() as i64;
+    (s >= 1).then(|| if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) })
+}
+
+/// A chat's commands as one log in the order they ran (oldest first): prompt + command, the output kept for it, a status line, a blank line.
+pub fn command_log(entries: &[Entry]) -> Vec<LogLine<'_>> {
+    let mut v = Vec::new();
+    for (n, e) in entries.iter().enumerate() {
+        if n > 0 { v.push(LogLine { kind: LogKind::Gap, text: Cow::Borrowed("") }); }
+        let prompt = match e.shell { Shell::Bash => "$ ", Shell::PowerShell => "PS> ", Shell::Monitor => "monitor> " };
+        let cmd = if e.command.trim().is_empty() { e.description.trim() } else { e.command.trim() };
+        if cmd.is_empty() { v.push(LogLine { kind: LogKind::Cmd, text: Cow::Borrowed(prompt) }); }
+        for (i, ln) in cmd.lines().enumerate() { v.push(LogLine { kind: LogKind::Cmd, text: Cow::Owned(format!("{}{}", if i == 0 { prompt } else { "  " }, ln.trim_end())) }); }
+        for ln in e.output_tail.trim_end().lines() { v.push(LogLine { kind: LogKind::Out, text: Cow::Borrowed(ln.trim_end()) }); }
+        let mut s = match e.state {
+            State::Running if e.background => if e.live { "running in background, output is live".to_string() } else { "running in background".to_string() },
+            State::Running => "running, output shows when it finishes".to_string(),
+            State::Exited(c) => format!("exit {c}"),
+            State::Failed(Some(c)) => format!("failed, exit {c}"),
+            State::Failed(None) => "failed".to_string(),
+            State::Killed => "stopped".to_string(),
+        };
+        if !e.is_running() { if e.background { s.push_str(" · background"); } if let Some(t) = took(e) { s.push_str(" · "); s.push_str(&t); } }
+        v.push(LogLine { kind: LogKind::Status(state_text(e.state).1), text: Cow::Owned(format!("[{s}]")) });
+    }
+    v
 }
 
 // ---------- pure: "Talking with"
@@ -150,6 +189,16 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
             return out;
         }
     }
+    // A chat's command log also fills the rest of the panel and scrolls itself; the ask box stays above it.
+    if st.tab == Tab::Commands { if let Subject::Chat { id, .. } = &sub {
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ask_box(ui, s, asks, st, l, &mut out); }
+            ui.add_space(8.0);
+            tab_commands(ui, snap, id);
+        });
+        return out;
+    } }
     egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
     egui::ScrollArea::vertical().id_salt("home-inspector").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -163,6 +212,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
             ui.add_space(8.0);
             match st.tab {
                 Tab::Activity => tab_activity(ui, snap, st, l, &sub, now_ms, &mut out),
+                Tab::Commands => { ui.label(RichText::new("The command log shows one chat's shell commands in the order they ran. Pick a chat.").color(DIM)); } // a chat's log is drawn above, full height
                 Tab::Console => tab_console(ui, snap, &sub),
                 Tab::Plan => tab_plan(ui, snap, st, &sub, &mut out),
                 Tab::Terminal => {} // drawn above, full height
@@ -326,6 +376,24 @@ fn changed_files(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, st: &HomeState,
             }
         }
     }
+}
+
+/// The chat's commands as one terminal-style log: only the rows in view are laid out, and it stays at the bottom while new lines come in.
+fn tab_commands(ui: &mut egui::Ui, snap: &Snapshot, chat: &str) {
+    let lines = snap.console.get(chat).map(|e| command_log(e)).unwrap_or_default();
+    if lines.is_empty() { ui.label(RichText::new("No commands yet. Every shell command this chat runs shows up here with its output, in the order it ran.").size(12.0).color(DIM2)); return; }
+    egui::Frame::new().fill(PANEL3).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let font = egui::FontId::monospace(12.0);
+        let row_h = ui.painter().layout_no_wrap("M".to_string(), font.clone(), TEXT).size().y;
+        egui::ScrollArea::both().id_salt(("home-cmdlog", chat)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, row_h, lines.len(), |ui, range| {
+            for i in range {
+                let l = &lines[i];
+                let col = match l.kind { LogKind::Cmd => TEXT, LogKind::Out | LogKind::Gap => DIM, LogKind::Status(t) => tone_color(t) };
+                ui.push_id(i, |ui| ui.add(egui::Label::new(RichText::new(if l.text.is_empty() { " " } else { l.text.as_ref() }).font(font.clone()).color(col)).extend()));
+            }
+        });
+    });
 }
 
 fn tab_console(ui: &mut egui::Ui, snap: &Snapshot, sub: &Subject) {
@@ -540,6 +608,27 @@ mod tests {
         let r = console_rows(&[entry("make", State::Failed(Some(2)), "a\nb\nc\nd\ne\nf\ng\nh\n\n")]);
         assert_eq!(r[0].tail, vec!["c", "d", "e", "f", "g", "h"]);
         assert_eq!((r[0].state.as_str(), r[0].tone), ("failed 2", Tone::Bad));
+    }
+
+    #[test]
+    fn command_log_is_chronological_with_prompt_output_and_status() {
+        let mut bg = entry("npm run dev", State::Running, "ready on :3000\n");
+        bg.background = true; bg.live = true;
+        let mut ps = entry("Get-ChildItem\n  | Select Name", State::Failed(Some(2)), "a\r\nb\n\n");
+        ps.shell = Shell::PowerShell; ps.ts_start = Some("2026-12-12T10:00:00.000Z".into()); ps.ts_end = Some("2026-12-12T10:02:05.400Z".into());
+        let e = [entry("ls", State::Exited(0), ""), ps, bg, entry("sleep 9", State::Running, "")];
+        let texts: Vec<(LogKind, String)> = command_log(&e).into_iter().map(|l| (l.kind, l.text.into_owned())).collect();
+        let want: Vec<(LogKind, &str)> = vec![
+            (LogKind::Cmd, "$ ls"), (LogKind::Status(Tone::Ok), "[exit 0]"), (LogKind::Gap, ""),
+            (LogKind::Cmd, "PS> Get-ChildItem"), (LogKind::Cmd, "    | Select Name"), (LogKind::Out, "a"), (LogKind::Out, "b"), (LogKind::Status(Tone::Bad), "[failed, exit 2 · 2m 05s]"), (LogKind::Gap, ""),
+            (LogKind::Cmd, "$ npm run dev"), (LogKind::Out, "ready on :3000"), (LogKind::Status(Tone::Run), "[running in background, output is live]"), (LogKind::Gap, ""),
+            (LogKind::Cmd, "$ sleep 9"), (LogKind::Status(Tone::Run), "[running, output shows when it finishes]"),
+        ];
+        assert_eq!(texts, want.into_iter().map(|(k, t)| (k, t.to_string())).collect::<Vec<_>>());
+        assert!(command_log(&[]).is_empty());
+        let mut d = entry("", State::Killed, ""); d.background = true;
+        assert_eq!(command_log(&[d]).into_iter().map(|l| l.text.into_owned()).collect::<Vec<_>>(), vec!["$ ", "[stopped · background]"]);
+        assert_eq!(took(&entry("x", State::Exited(0), "")), None);
     }
 
     #[test]

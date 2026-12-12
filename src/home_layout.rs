@@ -59,8 +59,8 @@ pub enum FibreKind { Need, Work, Done, Plan, Thread }
 pub enum Mode { #[default] Tree, Status }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tab { #[default] Activity, Console, Plan, Terminal }
-impl Tab { pub const ALL: [Tab; 4] = [Tab::Activity, Tab::Console, Tab::Plan, Tab::Terminal]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
+pub enum Tab { #[default] Activity, Commands, Console, Plan, Terminal }
+impl Tab { pub const ALL: [Tab; 5] = [Tab::Activity, Tab::Commands, Tab::Console, Tab::Plan, Tab::Terminal]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Commands => "Commands", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskKind { Permission, Question }
