@@ -40,7 +40,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     let project = |cwd: &str| snap.projects.iter().find(|p| norm_path(&p.path) == norm_path(cwd)).map(|p| p.name.clone()).unwrap_or_else(|| basename(cwd));
     let sessions: Vec<Value> = snap.sessions.iter().map(|s| json!({
         "id": s.session_id, "name": s.name, "project": project(&s.cwd), "level": level_str(s.level), "label": s.label,
-        "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "live": s.live, "kind": s.kind,
+        "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "start": s.started_at, "live": s.live, "kind": s.kind,
         "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
         "canSend": can_send(s), "remote": if can_send(s) { None } else { s.remote_url.clone() },
         "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step.filter(|_| !s.board_gone),

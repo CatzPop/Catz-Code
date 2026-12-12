@@ -98,10 +98,12 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 
 .msg { margin:10px 0; display:flex; }
 .msg .bub { max-width:88%; padding:9px 13px; border-radius:16px; overflow-wrap:anywhere; }
-.msg.user { justify-content:flex-end; }
-.msg.user .bub { background:#2b3446; border-bottom-right-radius:5px; white-space:pre-wrap; }
+.msg.user { margin:22px 0 10px; }
+.msg.user .bub { max-width:100%; flex:1; background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:8px 12px; white-space:pre-wrap; font-family:ui-monospace, Consolas, monospace; font-size:13.5px; color:#fff; }
+.msg.user .bub::before { content:"YOU"; display:block; font-size:10.5px; color:var(--dim); margin-bottom:2px; }
 .msg.user.sending .bub { opacity:.55; }
-.msg.claude .bub { background:transparent; padding-left:2px; max-width:100%; }
+.msg.claude .bub { background:transparent; padding:0; max-width:100%; flex:1; min-width:0; }
+.msg.claude::before { content:"●"; font-family:ui-monospace, Consolas, monospace; color:var(--accent); margin-right:8px; line-height:1.45; }
 .bub p { margin:0 0 8px; } .bub p:last-child { margin-bottom:0; }
 .bub h3 { font-size:15px; margin:10px 0 4px; }
 .bub ul, .bub ol { margin:4px 0 8px; padding-left:22px; }
@@ -113,12 +115,17 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .bub pre { font-family:ui-monospace, Consolas, monospace; font-size:12.5px; background:var(--panel); border:1px solid var(--line); padding:10px; border-radius:10px; overflow-x:auto; white-space:pre; margin:0; }
 .bub .copy { position:absolute; right:6px; top:6px; border:1px solid var(--line); background:var(--panel2); color:var(--dim); font-size:11.5px; border-radius:8px; padding:2px 8px; opacity:.85; }
 .bub .tbl { overflow-x:auto; margin:6px 0; } .bub table { border-collapse:collapse; font-size:13.5px; } .bub th, .bub td { border:1px solid var(--line); padding:5px 9px; text-align:left; vertical-align:top; } .bub th { background:var(--panel2); }
-.tools { margin:6px 0 6px 6px; border-left:2px solid var(--line); padding-left:12px; }
-.tool { font-size:12.5px; color:var(--dim); font-family:ui-monospace, Consolas, monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:2px 0; cursor:pointer; }
-.tool.open { white-space:pre-wrap; overflow-wrap:anywhere; }
-.tool .ic { display:inline-block; width:16px; color:var(--ok); }
-.tool.run .ic { color:var(--busy); animation:pulse 1.2s infinite; }
-.toolmore { border:0; background:none; color:var(--faint); font-size:12.5px; padding:2px 0 4px; }
+.tools { margin:6px 0 6px 4px; }
+.tool { display:flex; gap:8px; font-size:12.5px; line-height:18px; color:var(--dim); font-family:ui-monospace, Consolas, monospace; white-space:nowrap; padding:0; cursor:pointer; }
+.tool .el { color:var(--faint); flex:none; } .tool .vb { flex:none; } .tool .dt { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.tool.run .dt { color:var(--text); } .tool.idle .vb { opacity:.5; }
+.tool.open { white-space:pre-wrap; } .tool.open .dt { overflow-wrap:anywhere; }
+.tool .ic { flex:none; width:14px; text-align:center; color:var(--ok); }
+.tool.run .ic { color:var(--accent); animation:blink 1s steps(1) infinite; }
+.toolmore { border:0; background:none; color:var(--faint); font-size:12.5px; font-family:ui-monospace, Consolas, monospace; padding:2px 0 4px; }
+.now { font-family:ui-monospace, Consolas, monospace; font-size:12.5px; color:var(--accent); margin:8px 0; }
+.now .cur { animation:blink 1s steps(1) infinite; } .now .sub2 { color:var(--faint); font-size:12px; }
+@keyframes blink { 50% { opacity:0; } }
 .time { text-align:center; font-size:11.5px; color:var(--faint); margin:16px 0 4px; }
 .jump { position:fixed; right:16px; bottom:calc(var(--foot, 0px) + 14px); display:none; border:0; border-radius:20px; padding:9px 14px; background:var(--busy); color:#08111f; font-weight:650; box-shadow:0 4px 18px rgba(0,0,0,.4); z-index:6; }
 
@@ -168,14 +175,15 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .fchip.on { background:var(--panel2); color:var(--text); border-color:#4a5468; }
 .mini { display:flex; gap:8px; margin:0 0 10px; } .mini small { display:block; font-size:11.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .act.one { padding:9px 13px; } .act.one small { display:inline; margin-left:8px; } .mini > div { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:8px 10px; font-size:12px; color:var(--dim); }
-.mini b { color:var(--text); font-size:14px; } .mini .bar { height:5px; border-radius:3px; background:#2a303c; margin-top:6px; overflow:hidden; } .mini .bar i { display:block; height:100%; }
+.mini b { color:var(--text); font-size:14px; } .mini .bar { position:relative; height:5px; border-radius:3px; background:#2a303c; margin-top:6px; } .mini .bar i { display:block; height:100%; border-radius:3px; }
+.bar .pace { position:absolute; top:-3px; bottom:-3px; width:2px; margin-left:-1px; background:#fff; border-radius:1px; }
 .pause { background:#2a2210; border:1px solid rgba(245,185,66,.45); color:var(--you); border-radius:12px; padding:9px 12px; font-size:13px; margin:10px 0 0; }
 
 /* usage + board */
 .tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:8px; }
 .tile { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:11px 13px; }
 .tile .k { font-size:12px; color:var(--faint); letter-spacing:.05em; text-transform:uppercase; font-weight:650; } .tile .v { font-size:22px; font-weight:650; margin:2px 0; } .tile .s { font-size:12.5px; color:var(--dim); }
-.tile .bar { height:7px; border-radius:4px; background:#2a303c; margin-top:8px; overflow:hidden; } .tile .bar i { display:block; height:100%; border-radius:4px; }
+.tile .bar { position:relative; height:7px; border-radius:4px; background:#2a303c; margin-top:8px; } .tile .bar i { display:block; height:100%; border-radius:4px; }
 .chart { display:flex; align-items:flex-end; gap:3px; height:90px; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:10px; } .chart i { flex:1; background:var(--busy); border-radius:2px 2px 0 0; min-height:2px; opacity:.85; }
 .chartx { display:flex; justify-content:space-between; font-size:11px; color:var(--faint); margin:3px 6px 0; }
 .bhead { display:flex; align-items:center; gap:8px; margin:18px 4px 6px; } .bhead .t { flex:1; min-width:0; font-weight:650; } .bhead .c { font-size:12.5px; color:var(--dim); }
@@ -298,6 +306,15 @@ function until(ts) {
 }
 function num(n) { n = n || 0; if (n >= 1e9) return (n / 1e9).toFixed(1) + "B"; if (n >= 1e6) return (n / 1e6).toFixed(1) + "M"; if (n >= 1e3) return (n / 1e3).toFixed(1) + "k"; return String(n); }
 const pctColor = (p) => p >= 90 ? "var(--bad)" : p >= 70 ? "var(--you)" : "var(--ok)";
+const FIVE_H = 5 * 3600e3, WEEK = 7 * 86400e3;
+// Share of the window gone by (0..1) = where even use would put the meter now; null when stale or no reset time.
+const evenPace = (l, win) => l && l.resets && !l.stale ? Math.min(1, Math.max(0, 1 - (l.resets - Date.now()) / win)) : null;
+// A usage bar with a white tick at the even pace (like the PC's meters).
+function limBar(l, win) {
+  const bar = el("div", "bar"), i = el("i"); i.style.width = Math.min(100, l.pct) + "%"; i.style.background = pctColor(l.pct); bar.append(i);
+  const e = evenPace(l, win); if (e != null) { const t = el("b", "pace"); t.style.left = (e * 100) + "%"; t.title = "Even pace: ~" + Math.round(e * 100) + "% by now"; bar.append(t); }
+  return bar;
+}
 async function api(path) {
   const r = await fetch(path + (path.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(T), { cache: "no-store" });
   if (!r.ok) throw new Error(r.status);
@@ -432,10 +449,10 @@ function card(s, sel, opt) {
 }
 function usageMini() {
   const u = state.usage || {}; const box = el("div", "mini");
-  const one = (name, l) => { const d = el("div"); if (!l) { d.append(el("b", null, name), document.createTextNode(" no data")); return d; }
+  const one = (name, l, win) => { const d = el("div"); if (!l) { d.append(el("b", null, name), document.createTextNode(" no data")); return d; }
     d.append(el("b", null, Math.round(l.pct) + "% "), document.createTextNode(name), el("small", null, l.stale ? "window reset" : l.resets ? "resets " + until(l.resets) : ""));
-    const bar = el("div", "bar"), i = el("i"); i.style.width = Math.min(100, l.pct) + "%"; i.style.background = pctColor(l.pct); bar.append(i); d.append(bar); d.onclick = () => { setTab("usage"); location.hash = "#usage"; }; return d; };
-  box.append(one("5-hour", u.five), one("weekly", u.week)); return box;
+    d.append(limBar(l, win)); d.onclick = () => { setTab("usage"); location.hash = "#usage"; }; return d; };
+  box.append(one("5-hour", u.five, FIVE_H), one("weekly", u.week, WEEK)); return box;
 }
 // Full-text search of chat contents (/api/search): debounced; the hits show under the name matches.
 let hits = null, hitsFor = "", searchTimer = null;
@@ -500,7 +517,7 @@ function chatsTab(top, body, r) {
     for (const s of active) { const a = order.includes(s.topic || "") ? (s.topic || "") : ""; (byArea[a] = byArea[a] || []).push(s); }
     for (const a of order) { const list = byArea[a]; if (!list) continue;
       if (a) m.append(el("div", "area", areaLabel(a)));
-      list.sort((x, y) => (y.level === "you") - (x.level === "you") || needs(y) - needs(x) || y.ts - x.ts).forEach(s => m.append(card(s, s.id === cur))); }
+      list.sort((x, y) => (y.start || 0) - (x.start || 0) || (x.id < y.id ? -1 : 1)).forEach(s => m.append(card(s, s.id === cur))); }
     if (rest.length) {
       if (active.length) m.append(el("div", "area", "Finished"));
       const id = "rest|" + g.key, show = expanded[id] || filtering ? rest : rest.slice(0, active.length ? 2 : 4);
@@ -681,12 +698,13 @@ function chatSheet() {
 const RANGES = [["hour", "Last hour"], ["h24", "24 hours"], ["d7", "7 days"], ["d30", "30 days"], ["m12", "12 months"]];
 function usageTab(m) {
   const u = state.usage || {}; const w = el("div", "wrapw"); m.append(w);
-  const lim = (name, l) => { const t = el("div", "tile"); t.append(el("div", "k", name));
+  const lim = (name, l, win) => { const t = el("div", "tile"); t.append(el("div", "k", name));
     if (!l) { t.append(el("div", "v", "–"), el("div", "s", "No reading yet")); return t; }
     t.append(el("div", "v", Math.round(l.pct) + "%"), el("div", "s", l.stale ? "Window reset" : l.resets ? "Resets " + until(l.resets) : ""));
-    const bar = el("div", "bar"), i = el("i"); i.style.width = Math.min(100, l.pct) + "%"; i.style.background = pctColor(l.pct); bar.append(i); t.append(bar); return t; };
+    t.append(limBar(l, win));
+    const e = evenPace(l, win); if (e != null) t.append(el("div", "s", "White tick: even pace, ~" + Math.round(e * 100) + "% by now")); return t; };
   w.append(el("div", "group", "Plan limits"));
-  const t1 = el("div", "tiles"); t1.append(lim("5-hour", u.five), lim("Weekly", u.week)); if (u.fable) t1.append(lim("Fable weekly", u.fable)); w.append(t1);
+  const t1 = el("div", "tiles"); t1.append(lim("5-hour", u.five, FIVE_H), lim("Weekly", u.week, WEEK)); if (u.fable) t1.append(lim("Fable weekly", u.fable, WEEK)); w.append(t1);
   w.append(el("div", "group", "Tokens"));
   const rk = RANGES.some(x => x[0] === prefs.range) ? prefs.range : "h24";
   const rg = el("div", "rng"); for (const [k, l] of RANGES) { const c = el("button", "fchip" + (rk === k ? " on" : ""), l); c.onclick = () => { prefs.range = k; savePrefs(); usageSel = -1; renderTab(true); }; rg.append(c); } w.append(rg);
@@ -909,6 +927,17 @@ function renderConsole(c, h) {
   wrap.querySelectorAll("pre").forEach(p => { p.scrollTop = p.scrollHeight; });
   window.scrollTo(0, keep);
 }
+// Tool line verb and colour, as on the PC (look.rs tool_style).
+function toolStyle(t) {
+  const n = (t.split(":")[0] || "").trim(), short = n.split("__").pop();
+  if (["Bash", "PowerShell", "BashOutput", "KillShell", "execute_luau"].includes(n)) return ["#43d18e", "Ran"];
+  if (["Read", "NotebookRead", "script_read"].includes(n)) return ["#5aa9ff", "Read"];
+  if (["Edit", "MultiEdit", "Write", "NotebookEdit", "multi_edit"].includes(n)) return ["#f3a35c", n === "Write" ? "Wrote" : "Edited"];
+  if (["Grep", "Glob", "script_grep", "script_search", "search_game_tree", "ToolSearch"].includes(n)) return ["#3dd6d0", n === "Glob" ? "Listed" : "Searched"];
+  if (["WebFetch", "WebSearch", "http_get"].includes(n)) return ["#c78bff", n === "WebSearch" ? "Searched web" : "Fetched"];
+  if (["Agent", "Task", "subagent"].includes(n)) return ["#ff7ab8", "Sent agent"];
+  return ["#f5b942", short.replace(/_/g, " ")];
+}
 function renderFeed(f) {
   const h = f.head, stick = nearBottom() || !feedKey;
   head = h;
@@ -921,7 +950,10 @@ function renderFeed(f) {
     const key = h.id + ":" + gi, open = toolOpen[key], hide = !open && gItems.length > 4 ? gItems.length - 3 : 0;
     const box = el("div", "tools");
     if (hide) { const more = el("button", "toolmore", "▸ " + hide + " earlier tool call" + (hide > 1 ? "s" : "")); more.onclick = () => { toolOpen[key] = true; feedKey = ""; tick(); }; box.append(more); }
-    gItems.slice(hide).forEach(it => { const t = el("div", "tool" + (it.done ? "" : " run")); t.append(el("span", "ic", it.done ? "✓" : "●"), document.createTextNode(it.t)); t.onclick = () => t.classList.toggle("open"); box.append(t); });
+    gItems.slice(hide).forEach(it => { const st = toolStyle(it.t), run = !it.done && h.busy;
+      const t = el("div", "tool" + (it.done ? "" : run ? " run" : " idle")), vb = el("span", "vb", st[1]); vb.style.color = st[0];
+      t.append(el("span", "el", "⎿"), vb, el("span", "dt", (it.t.split(": ").slice(1).join(": ") || "").replace(/\n/g, " ")), el("span", "ic", it.done ? "✓" : run ? "●" : ""));
+      t.title = it.t; t.onclick = () => t.classList.toggle("open"); box.append(t); });
     wrap.append(box); gItems = []; gi++;
   };
   for (const it of f.items) {
@@ -935,6 +967,10 @@ function renderFeed(f) {
     row.append(bub); wrap.append(row);
   }
   flushTools();
+  // Working line at the end, like the PC: ● Working… (3 steps) with a blinking block.
+  if (h.busy && f.items.length) { let n = 0; for (let i = f.items.length - 1; i >= 0 && f.items[i].k !== "user"; i--) if (f.items[i].k === "tool") n++;
+    const nw = el("div", "now"); nw.append(document.createTextNode("● Working…" + (n ? " (" + n + " step" + (n > 1 ? "s" : "") + ")" : "")), el("span", "cur", " █"));
+    if (f.items[f.items.length - 1].k === "user") { nw.append(el("div", "sub2", "  ⎿ thinking it through")); } wrap.append(nw); }
   if (sentEcho && sentEcho.id === h.id && Date.now() - sentEcho.at < 30000 && lastUser.trim() !== sentEcho.text.trim()) {
     const row = el("div", "msg user sending"), bub = el("div", "bub", sentEcho.text); row.append(bub); wrap.append(row);
   } else if (sentEcho && sentEcho.id === h.id) sentEcho = null;
