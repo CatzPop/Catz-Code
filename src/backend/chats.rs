@@ -77,7 +77,7 @@ pub(super) fn parse_turn_state(out: &str) -> Option<Wait> {
         let low = l.to_lowercase();
         let what = clip(l.split_once(':').map_or("", |(_, w)| w).trim().trim_matches(|c: char| "*`\"'<>. ".contains(c)), 60);
         // "waiting: none", "decision: not applicable": it found nothing to wait on.
-        let nothing = { let w = what.to_lowercase(); ["none", "nothing", "n/a", "not applicable"].iter().any(|n| w.starts_with(n)) };
+        let nothing = { let w = what.to_lowercase(); ["none", "nothing", "n/a", "not applicable", "done"].iter().any(|n| w.starts_with(n)) };
         let kind = ["done", "reply", "decision", "waiting"].into_iter().find(|k| low.starts_with(k))?;
         Some(match kind { _ if nothing => Wait::None, "reply" => Wait::Reply(what), "decision" => Wait::Decision(what), "waiting" => Wait::On(what), _ => Wait::None })
     })

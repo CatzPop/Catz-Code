@@ -468,7 +468,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     };
     s.bg_running = bg_open.len();
     s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
-        || feed.last().is_some_and(|f| f.kind == FeedKind::Claude && f.text.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?'));
+        || last_text.is_some_and(|t| t.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?')); // the whole reply: the feed's copy is cut short
     s.reply_end = last_text.filter(|_| s.api_error.is_none()).map(|t| reply_ends(t.trim(), 400, 1600));
     s.last_ts = last_ts.unwrap_or(mtime);
     let n = feed.len();
@@ -543,6 +543,14 @@ mod tests {
             let s = summarize_file(&p, 8, 900, 0.0);
             let _ = fs::remove_file(&p);
             assert_eq!(s.reply_end, want, "{tag}");
+        }
+        // A long reply that ends on a question still counts as asking (the feed keeps only its start).
+        for (tag, text, asks) in [("long-q", "x ".repeat(1500) + "Shall I push it?", true), ("long-done", "x ".repeat(1500) + "Pushed.", false), ("q-then-more", "Shall I push? ".to_string() + &"x ".repeat(1500), false)] {
+            let p = std::env::temp_dir().join(format!("catz-transcript-reply-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, say(&text)).unwrap();
+            let s = summarize_file(&p, 8, 900, 0.0);
+            let _ = fs::remove_file(&p);
+            assert_eq!(s.asks_you, asks, "{tag}");
         }
     }
 

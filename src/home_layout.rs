@@ -552,7 +552,7 @@ pub const DEL_W: f32 = 18.0;
 /// Where a chat's delete ✕ sits (bottom-right corner), when it can be deleted: any finished chat, or one stopped early unless it is
 /// still open in a terminal (that one counts as needing you, so a delete wouldn't stick).
 fn del_rect(s: &SessionView, st: Status, failed: bool, rect: Rect, condensed: bool) -> Option<Rect> {
-    let can = st == Status::Done || (failed && (s.is_our_chat || !s.live));
+    let can = st == Status::Done || (s.live && s.level == Level::Ready) || (failed && (s.is_our_chat || !s.live)); // Ready = its turn is over, also when it waits on something
     let dy = if condensed { (rect.height() - DEL_W) / 2.0 } else { 4.0 };
     can.then(|| Rect::from_min_size(pos2(rect.max.x - DEL_W - 6.0, rect.max.y - DEL_W - dy), vec2(DEL_W, DEL_W)))
 }
@@ -981,6 +981,7 @@ mod tests {
             let c = &l.chats[0];
             assert_eq!((c.wait.as_str(), c.waiting, c.status), (line, matches!(wait, Wait::On(_)), want), "{wait:?}");
             if c.waiting { assert_ne!(c.age, "now", "a waiting chat shows how long"); }
+            assert_eq!(c.del.is_some(), level == Level::Ready, "{wait:?}: deletable once its turn is over, also while it waits");
         }
         s.level = Level::You; s.wait = Wait::Decision("A or B".into());
         assert_eq!(derive_ask(&s).text, "A or B");
@@ -1231,7 +1232,7 @@ mod tests {
             for c in &l.chats {
                 let sv = s.sessions.iter().find(|x| x.session_id == c.id).unwrap();
                 assert_eq!(c.failed, sv.level == Level::Failed || s.stopped_early.contains(&c.id), "{}", c.id);
-                if c.status == Status::Work { assert!(c.del.is_none()); }
+                if c.status == Status::Work && !c.waiting { assert!(c.del.is_none()); }
                 if let Some(d) = c.del {
                     assert!(c.rect.contains(d.min) && c.rect.contains(d.max), "✕ inside its card");
                     assert_eq!(l.click(d.center()), Some(HomeAction::DeleteChat(c.id.clone())));

@@ -547,9 +547,10 @@ impl Backend {
             let mut wait = Wait::None;
             if level == Level::You {
                 let asks = s.chat.as_ref().and_then(|c| c.lock().unwrap().pending.first().map(|p| p.tool == "AskUserQuestion" || p.tool == "ExitPlanMode"));
-                wait = match asks { Some(true) => Wait::Decision(String::new()), Some(false) => Wait::Ok, None => Wait::Reply(String::new()) };
+                let prompt = { let low = s.status.to_lowercase(); low.contains("permission") || low.contains("approv") }; // a terminal session at a permission prompt
+                wait = match asks { Some(true) => Wait::Decision(String::new()), Some(false) => Wait::Ok, None if prompt => Wait::Ok, None => Wait::Reply(String::new()) };
             }
-            if level == Level::Ready && agents_running > 0 { level = Level::Busy; wait = Wait::On(format!("{agents_running} subagent{}", if agents_running > 1 { "s" } else { "" })); label = format!("{agents_running} subagent{} working", if agents_running > 1 { "s" } else { "" }); }
+            if level == Level::Ready && agents_running > 0 { level = Level::Busy; label =format!("{agents_running} subagent{} working", if agents_running > 1 { "s" } else { "" }); }
             if level == Level::Ready {
                 if let Some(x) = sum.as_ref() {
                     if !x.asks_you && x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3 { level = Level::Busy; wait = Wait::On(format!("{} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" })); }
@@ -616,7 +617,8 @@ impl Backend {
             let mut notices = vec![];
             for s in &out {
                 let prev = last.insert(s.session_id.clone(), s.level);
-                if !first && s.live && prev == Some(Level::Busy) && matches!(s.level, Level::Ready | Level::You | Level::Failed) {
+                // Also Ready -> You: the answer on how a turn ended can come after the chat already showed as finished.
+                if !first && s.live && ((prev == Some(Level::Busy) && matches!(s.level, Level::Ready | Level::You | Level::Failed)) || (prev == Some(Level::Ready) && s.level == Level::You)) {
                     notices.push(Notice { session_id: s.session_id.clone(), level: s.level });
                 }
             }
