@@ -324,7 +324,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let right = r.max.x - 10.0 - if has_btn { BTN_W + 8.0 } else { 0.0 };
         // status orb
         let orb = pos2(r.min.x + 20.0, r.center().y);
-        if cb.status == Status::Work { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(orb, 6.5 + pulse * 1.5, alpha(c, 0.10 + 0.08 * pulse)); }
+        if cb.status == Status::Work && !cb.waiting { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(orb, 6.5 + pulse * 1.5, alpha(c, 0.10 + 0.08 * pulse)); }
         p.circle_filled(orb, 3.6, c);
         let one = r.height() < 30.0;
         let ty = if one { r.center().y } else { r.min.y + 13.0 };
@@ -333,9 +333,9 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let tw = right - 34.0 - (r.min.x + 34.0) - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
         line(&p, r.min.x + 34.0, ty, &cb.title, semibold(12.0), TEXT, tw.max(20.0));
         let sub = card_sub(cb, status_mode);
-        let sub = if cb.failed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else { sub };
+        let sub = if cb.failed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else if cb.wait.is_empty() { sub } else if sub.is_empty() || cb.wait.contains(" · ") { cb.wait.clone() } else { format!("{} · {sub}", cb.wait) };
         let sub_right = right - if cb.del.is_some() || cb.close.is_some() { DEL_W + 6.0 } else { 0.0 };
-        if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed { alpha(c, 0.85) } else { alpha(DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
+        if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Chat(cb.id.clone())) { out.push(a); } }
         rsp.context_menu(|ui| {
             if !cb.cwd.is_empty() && ui.button("Open folder").clicked() { out.push(HomeAction::OpenFolder(cb.cwd.clone())); ui.close(); }
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
-        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false };
+        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false };
         assert_eq!(card_sub(&c, false), "ui · opus · 12,000 tokens");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · 12,000 tokens");
     }

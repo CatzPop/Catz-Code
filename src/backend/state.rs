@@ -520,6 +520,7 @@ impl Backend {
         let mut out = vec![];
         let mut want_titles = vec![];
         let mut limit_stopped: HashSet<String> = HashSet::new();
+        let mut board_levels: HashMap<String, Level> = HashMap::new(); // chats the boards see by another level than the one shown
         let all_meta = chat_meta_all();
         let quick = !self.snapshot.read().unwrap().ready; // first snapshot: get the window filled fast
         // Work on a copy; a delete clicked meanwhile (`chat_delete`) is merged back at the end.
@@ -542,20 +543,38 @@ impl Backend {
             let agents_running = if s.live { self.transcripts.lock().unwrap().subagents(&s.session_id, true, false).iter().filter(|a| a.state == "running").count() } else { 0 };
             let (mut level, mut label) = level_of(s, sum.as_deref());
             if level == Level::Ready { if let Some((kind, text)) = sum.as_ref().and_then(|x| x.api_error.as_ref()) { level = Level::Failed; label = stop_label(kind, text); if is_limit_stop(kind, text) { limit_stopped.insert(s.session_id.clone()); } } }
-            if level == Level::Ready && agents_running > 0 { level = Level::Busy; label = format!("{agents_running} subagent{} working", if agents_running > 1 { "s" } else { "" }); }
+            // What it waits on. A permission prompt or an open question comes from the chat itself; in-process waits (subagents, background tasks) keep it Busy.
+            let mut wait = Wait::None;
+            if level == Level::You {
+                let asks = s.chat.as_ref().and_then(|c| c.lock().unwrap().pending.first().map(|p| p.tool == "AskUserQuestion" || p.tool == "ExitPlanMode"));
+                wait = match asks { Some(true) => Wait::Decision(String::new()), Some(false) => Wait::Ok, None => Wait::Reply(String::new()) };
+            }
+            if level == Level::Ready && agents_running > 0 { level = Level::Busy; wait = Wait::On(format!("{agents_running} subagent{}", if agents_running > 1 { "s" } else { "" })); label = format!("{agents_running} subagent{} working", if agents_running > 1 { "s" } else { "" }); }
             if level == Level::Ready {
                 if let Some(x) = sum.as_ref() {
-                    if x.asks_you { level = Level::You; label = "Needs you".into(); }
-                    else if x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3 { level = Level::Busy; label = format!("Waiting on {} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" }); }
+                    if !x.asks_you && x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3 { level = Level::Busy; wait = Wait::On(format!("{} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" })); }
+                    else {
+                        // The turn is over: Haiku reads how the reply ended. The boards keep going by the old sign (a reply ending in "?"), so a wrong guess can't stall them.
+                        let old = if x.asks_you { Level::You } else { Level::Ready };
+                        match self.turn_state(&s.session_id, x) {
+                            (Some(Wait::None), _) => {}
+                            (Some(w), _) => { if !matches!(w, Wait::On(_)) { level = Level::You; } wait = w; }
+                            // Still asking, right after the turn ended: stay "Working" so the notice and the column come once, with the answer.
+                            (None, true) if now - x.mtime < 45_000.0 => { level = Level::Busy; label = "Working".into(); }
+                            (None, _) => if x.asks_you { level = Level::You; wait = Wait::Reply(String::new()); },
+                        }
+                        if level != old && level != Level::Busy { board_levels.insert(s.session_id.clone(), old); }
+                    }
                 }
             }
+            if let Some(l) = wait.label() { label = l; }
             let fallback = s.name.clone().or(sum.as_ref().and_then(|x| x.last_user_prompt.as_ref().map(|p| clip(p, 48)))).unwrap_or_else(|| s.session_id.chars().take(8).collect());
             let chat_model = s.chat.as_ref().and_then(|c| { let g = c.lock().unwrap(); if g.busy { g.model.clone() } else { None } });
             let last_ts = sum.as_ref().map(|x| x.last_ts).unwrap_or(0.0);
             let v = SessionView {
                 session_id: s.session_id.clone(), bg_id: s.bg_id.clone(),
                 remote_url: s.bridge.as_ref().filter(|b| s.kind != "dashboard" && s.live && b.starts_with("session_") && b[8..].chars().all(|c| c.is_ascii_alphanumeric())).map(|b| format!("https://claude.ai/code/{b}")),
-                kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick, ttl), cwd: s.cwd.clone(), live: s.live, level, label,
+                kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick, ttl), cwd: s.cwd.clone(), live: s.live, level, label, wait,
                 last_activity: sum.as_ref().and_then(|x| x.last_activity.clone()), last_ts, started_at: s.started_at,
                 tokens_today: usage.per_session_today.get(&s.session_id).copied(), tokens_total: usage.per_session_total.get(&s.session_id).copied(),
                 model: chat_model.or(sum.as_ref().and_then(|x| x.model.clone())).or(sl.as_ref().and_then(|x| x.model.clone())),
@@ -614,7 +633,7 @@ impl Backend {
         // A step's chat = the newest session the board started for it in that project.
         let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && !s.board_gone && (same_path(&s.cwd, path) || (st.worktree && same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(path), st.id).to_string_lossy()))))
             .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
-            .map(|s| (st.id, (s.session_id.clone(), board_chat_state(s.level, limit_stopped.contains(&s.session_id)))))).collect())).collect();
+            .map(|s| (st.id, (s.session_id.clone(), board_chat_state(board_levels.get(&s.session_id).copied().unwrap_or(s.level), limit_stopped.contains(&s.session_id)))))).collect())).collect();
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
         let limits = plan_limits();
         let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now);
@@ -649,7 +668,7 @@ impl Backend {
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); }
+            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.wait.hash(&mut h); }
             for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); }
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h);
             let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);

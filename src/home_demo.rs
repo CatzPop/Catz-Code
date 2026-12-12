@@ -2,7 +2,7 @@
 // (14 projects, 21 chats, one project with 11) built from invented names, so a screenshot shows no real project.
 // Never touches real files; nothing here is acted on.
 #![allow(dead_code)]
-use crate::backend::{Level, LinkView, Project, SessionView, Snapshot};
+use crate::backend::{Level, LinkView, Project, SessionView, Snapshot, Wait};
 use crate::console::{Entry, Shell, State};
 use crate::home_layout::{Ask, AskKind};
 use crate::plan::{PartState, PartUpdate, Plans};
@@ -54,11 +54,24 @@ fn projects() -> Vec<Project> { ACTIVE.iter().chain(QUIET.iter()).map(|(n, p)| P
 
 fn id_of(i: usize) -> String { format!("home-{i}") }
 
+/// The waits the demo shows: a decision, a permission prompt, a wait on your reply and waits on something else.
+fn demo_wait(name: &str, level: Level) -> Wait {
+    match (name, level) {
+        ("Cave noise", _) => Wait::Decision("cellular automata or 3D noise".into()),
+        ("ffmpeg queue", _) => Wait::Ok,
+        ("Biome map", _) => Wait::On("PR #12 to merge".into()),
+        ("Jellyfin compose", _) => Wait::On("1 background task".into()),
+        (_, Level::You) => Wait::Reply(String::new()),
+        _ => Wait::None,
+    }
+}
+
 fn session(i: usize, r: &Row, paths: &[Project]) -> SessionView {
     let (pi, name, level, live, act, ago, _) = *r;
     SessionView {
         session_id: id_of(i), bg_id: None, remote_url: None, kind: "dashboard".into(), name: name.into(), cwd: paths[pi].path.clone(), live, level,
         label: match level { Level::You => "Needs you", Level::Busy => "Working", Level::Ready => "Done", Level::Done => "Closed", Level::Failed => "Limit hit" }.into(),
+        wait: demo_wait(name, level),
         last_activity: Some(act.into()), last_ts: NOW - ago * 1000.0, started_at: NOW - (ago + 900.0) * 1000.0,
         tokens_today: Some(((i as u64 * 7919) % 190 * 1000 + 12_000, 20_000)), tokens_total: Some((i as u64 * 7919) % 190 * 3000 + 40_000), model: Some(["claude-opus-5-5", "claude-sonnet-5-5"][i % 2].into()),
         agents_running: 0, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true, saved_model: None, saved_effort: None, add_dirs: vec![], branch: Some("main".into()), board_step: None, board_gone: false,

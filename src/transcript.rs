@@ -37,6 +37,8 @@ pub struct Summary {
     pub bg_running: usize,
     /// The turn ended on a question for you (an open AskUserQuestion/plan approval, or a last reply ending in "?").
     pub asks_you: bool,
+    /// The reply the chat ends on (start and end of it when long); None when the last thing isn't Claude's text.
+    pub reply_end: Option<String>,
 }
 
 /// What Claude did in a session, counted over its whole transcript (subagent side-chains excluded).
@@ -367,6 +369,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     let mut ask_tools: HashSet<String> = HashSet::new();
     let mut s = Summary { file: file.to_path_buf(), mtime, ..Default::default() };
     let mut last_ts = None;
+    let mut last_text: Option<&str> = None;
     for e in &entries {
         let ts = vstr(e, "timestamp").and_then(parse_iso);
         if ts.is_some() { last_ts = ts; }
@@ -396,7 +399,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
             if let Some(c) = m["content"].as_str() {
                 if !is_noise(c) {
                     s.last_user_prompt = Some(clip(c, 300));
-                    s.api_error = None;
+                    s.api_error = None; last_text = None;
                     feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: None, done: false });
                 }
             } else if let Some(arr) = m["content"].as_array() {
@@ -410,7 +413,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                             let t = vstr(c, "text").unwrap_or("");
                             if !is_noise(t) {
                                 s.last_user_prompt = Some(clip(t, 300));
-                                s.api_error = None;
+                                s.api_error = None; last_text = None;
                                 let body = cut(t, if full { 6000 } else { 600 });
                                 let text = match tag.take() { Some(g) => format!("{g}
 
@@ -423,7 +426,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 }
                 if let Some(g) = tag {
                     s.last_user_prompt = Some(g.clone());
-                    s.api_error = None;
+                    s.api_error = None; last_text = None;
                     feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: None, done: false });
                 }
             }
@@ -441,6 +444,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 if ct == "text" {
                     let t = vstr(c, "text").unwrap_or("");
                     if !t.trim().is_empty() {
+                        last_text = Some(t);
                         feed.push(FeedItem { kind: FeedKind::Claude, text: if full { cut(t, text_limit) } else { clip(t, text_limit) }, ts, tool_id: None, done: false });
                     }
                 } else if ct == "tool_use" {
@@ -450,6 +454,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                     if name == "AskUserQuestion" || name == "ExitPlanMode" { ask_tools.insert(id.clone()); }
                     if c["input"]["run_in_background"].as_bool() == Some(true) || name == "Monitor" { bg_open.insert(id.clone()); }
                     tool_uses.push((id.clone(), d.clone()));
+                    last_text = None;
                     feed.push(FeedItem { kind: FeedKind::Tool, text: d, ts, tool_id: Some(id), done: false });
                 }
             }
@@ -464,6 +469,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     s.bg_running = bg_open.len();
     s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
         || feed.last().is_some_and(|f| f.kind == FeedKind::Claude && f.text.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?'));
+    s.reply_end = last_text.filter(|_| s.api_error.is_none()).map(|t| reply_ends(t.trim(), 400, 1600));
     s.last_ts = last_ts.unwrap_or(mtime);
     let n = feed.len();
     let pin = (pinned && n > max_items && max_items > 0).then(|| feed[0].clone());
@@ -474,6 +480,15 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         if let Some(c) = feed.iter().rev().find(|f| f.kind == FeedKind::Claude) { s.feed.push(c.clone()); }
     }
     s
+}
+
+/// A long reply cut to its first `head` and last `tail` characters (how a turn ended is in its last lines).
+fn reply_ends(t: &str, head: usize, tail: usize) -> String {
+    let n = t.chars().count();
+    if n <= head + tail { return t.to_string(); }
+    format!("{}
+[…]
+{}", t.chars().take(head).collect::<String>(), t.chars().skip(n - tail).collect::<String>())
 }
 
 /// The last few Claude replies (for title generation) from a summary.
@@ -507,6 +522,27 @@ mod tests {
             let s = summarize_file(&p, 8, 900, 0.0);
             let _ = fs::remove_file(&p);
             assert_eq!(s.bg_running, open, "{tag}");
+        }
+    }
+
+    #[test]
+    fn reply_end_is_the_closing_reply_only() {
+        let say = |t: &str| format!(r#"{{"type":"assistant","message":{{"id":"m{}","role":"assistant","model":"claude","content":[{{"type":"text","text":"{t}"}}]}}}}"#, t.len());
+        let tool = r#"{"type":"assistant","message":{"id":"mt","role":"assistant","model":"claude","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let user = r#"{"type":"user","message":{"role":"user","content":"next thing"}}"#;
+        let long = "a".repeat(500) + &"b".repeat(3000) + "the end";
+        let cases = [
+            ("reply", format!("{}\n", say("Pushed. Waiting for your go-ahead.")), Some("Pushed. Waiting for your go-ahead.".to_string())),
+            ("then-tool", format!("{}\n{tool}\n", say("Let me look.")), None),
+            ("then-user", format!("{}\n{user}\n", say("All done.")), None),
+            ("long", format!("{}\n", say(&long)), Some(format!("{}\n[…]\n{}the end", "a".repeat(400), "b".repeat(1593)))),
+        ];
+        for (tag, body, want) in cases {
+            let p = std::env::temp_dir().join(format!("catz-transcript-reply-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, body).unwrap();
+            let s = summarize_file(&p, 8, 900, 0.0);
+            let _ = fs::remove_file(&p);
+            assert_eq!(s.reply_end, want, "{tag}");
         }
     }
 

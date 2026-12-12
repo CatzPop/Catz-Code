@@ -28,6 +28,29 @@ use images::*;
 /// `Failed` = the turn stopped early (usage limit hit or another Claude Code error): idle, but not finished.
 pub enum Level { You, Ready, Busy, Done, Failed }
 
+/// Why a live chat that isn't working isn't simply done; the text says what for ("" = not known).
+/// `Ok` = a permission prompt, `Reply` = it can't go on until you do or say something, `Decision` = you have to choose,
+/// `On` = something that isn't you (background tasks, subagents, another chat, a pull request).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Wait { #[default] None, Ok, Reply(String), Decision(String), On(String) }
+
+impl Wait {
+    /// Badge text ("Needs a decision", "Waiting on PR #50"); None for `Wait::None`.
+    pub fn label(&self) -> Option<String> {
+        match self { Wait::None => None, Wait::Ok => Some("Needs your OK".into()), Wait::Reply(_) => Some("Needs your reply".into()), Wait::Decision(_) => Some("Needs a decision".into()),
+            Wait::On(w) => Some(if w.is_empty() { "Waiting".into() } else { format!("Waiting on {w}") }) }
+    }
+    /// One line for a card or the inspector: the label plus what for ("needs your reply · go-ahead to push").
+    pub fn line(&self) -> String {
+        match self {
+            Wait::None => String::new(), Wait::Ok => "needs your OK".into(),
+            Wait::Reply(w) => if w.is_empty() { "needs your reply".into() } else { format!("needs your reply · {w}") },
+            Wait::Decision(w) => if w.is_empty() { "needs a decision".into() } else { format!("needs a decision · {w}") },
+            Wait::On(w) => if w.is_empty() { "waiting".into() } else { format!("waiting on {w}") },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Project { pub name: String, pub path: String }
 
@@ -43,6 +66,8 @@ pub struct SessionView {
     pub live: bool,
     pub level: Level,
     pub label: String,
+    /// What it waits on, when it isn't working or done.
+    pub wait: Wait,
     pub last_activity: Option<String>,
     pub last_ts: f64,
     pub started_at: f64,
@@ -256,6 +281,7 @@ pub struct Backend {
     bg_list: Mutex<Vec<Value>>,
     closed: Mutex<(Instant, Vec<Value>)>,
     titles: Mutex<Titles>,
+    turn_states: Mutex<TurnStates>,
     fable: Mutex<(bool, Option<String>, f64)>, // running, error, last try
     /// Latest `claude logs` output: (bg id, text). None while a fetch is running.
     pub logs: Mutex<Option<(String, String)>>,
@@ -342,6 +368,7 @@ impl Backend {
             bg_list: Mutex::new(vec![]),
             closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
             titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
+            turn_states: Mutex::new(TurnStates::load()),
             fable: Mutex::new((false, None, 0.0)),
             logs: Mutex::new(None),
             logs_req: Mutex::new((0, String::new())),
@@ -728,6 +755,56 @@ mod tests {
     }
 
     #[test]
+    fn turn_state_answers_parse_and_survive_a_save() {
+        use super::{parse_turn_state as p, Wait as W};
+        assert_eq!(p("done"), Some(W::None));
+        assert_eq!(p("Done."), Some(W::None));
+        assert_eq!(p("reply: go-ahead to push the branch"), Some(W::Reply("go-ahead to push the branch".into())));
+        assert_eq!(p("**decision:** commit or stash `search.rs`."), Some(W::Decision("commit or stash `search.rs".into())));
+        assert_eq!(p("\nwaiting: <PR #50 to merge>\n"), Some(W::On("PR #50 to merge".into())));
+        assert_eq!(p("waiting"), Some(W::On(String::new())));
+        assert_eq!(p("waiting: none"), Some(W::None));
+        assert_eq!(p("decision: Not applicable; the assistant asked no decision question"), Some(W::None));
+        assert_eq!(p("I think it is finished"), None);
+        assert_eq!(p(""), None);
+        // Labels and card lines.
+        assert_eq!(W::On("PR #50".into()).label().as_deref(), Some("Waiting on PR #50"));
+        assert_eq!(W::Decision("A or B".into()).line(), "needs a decision · A or B");
+        assert_eq!(W::On("2 background tasks".into()).line(), "waiting on 2 background tasks");
+        assert_eq!((W::Ok.line(), W::None.line(), W::None.label()), ("needs your OK".into(), String::new(), None));
+        // The saved file gives the same answers back; the key (a u64) is kept exact.
+        let mut t = super::TurnStates::default();
+        for (id, w) in [("a", W::None), ("b", W::Reply("x".into())), ("c", W::Decision(String::new())), ("d", W::On("ci".into()))] { t.known.insert(id.into(), (u64::MAX - 7, w)); }
+        let path = std::env::temp_dir().join(format!("catz-turn-states-{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::to_string(&t.to_json()).unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(super::TurnStates::from_json(&v).known, t.known);
+        assert_eq!(v["d"], serde_json::json!({ "k": (u64::MAX - 7).to_string(), "s": "waiting", "w": "ci" }));
+        assert_ne!(super::reply_key("a"), super::reply_key("b"));
+    }
+
+    /// Spends tokens (a few Haiku calls): `cargo test turn_state_live -- --ignored --nocapture` prints what Haiku says about the newest real chats.
+    #[test]
+    #[ignore]
+    fn turn_state_live() {
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(crate::util::projects_dir()).into_iter().flatten().flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).collect();
+        files.sort(); files.reverse();
+        let n: usize = std::env::var("TURN_STATE_N").ok().and_then(|x| x.parse().ok()).unwrap_or(12);
+        let mut tr = crate::transcript::Transcripts::default();
+        for (_, f) in files.into_iter().take(n) {
+            let id = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let Some(sum) = tr.summarize_ttl(&id, 8, 900, std::time::Duration::ZERO) else { continue };
+            let Some(reply) = sum.reply_end.as_deref() else { println!("-- {id}: no closing reply (asks_you={})", sum.asks_you); continue };
+            let got = super::ask_turn_state(&super::turn_state_question(&sum, reply));
+            let end: String = reply.chars().rev().take(170).collect::<Vec<_>>().into_iter().rev().collect();
+            println!("-- {:?}  (old asks_you={})\n   …{}", got, sum.asks_you, end.replace('\n', " / "));
+        }
+    }
+
+    #[test]
     fn stop_labels() {
         assert_eq!(super::stop_label("rate_limit", "You've hit your 5-hour limit · resets 8:20am (America/New_York)"), "Limit hit · resets 8:20am");
         assert_eq!(super::stop_label("rate_limit", "You've hit your session limit"), "Limit hit");
@@ -735,7 +812,7 @@ mod tests {
         assert_eq!(super::stop_label("server_error", "Failed to refresh OAuth token"), "Stopped · error");
     }
     fn view(id: &str, cwd: &str, step: Option<u32>) -> super::SessionView {
-        super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(),
+        super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(), wait: super::Wait::None,
             last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
             saved_model: None, saved_effort: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false }
     }

@@ -6,7 +6,7 @@
 // An "area" is the first segment of a chat's topic path ("" = General); the rest of the path is the chat's "part".
 // A "planned" item is a `plan.rs` part in state Todo; it is drawn as a row in the area but folded away by default.
 #![allow(dead_code)]
-use crate::backend::{Level, SessionView, Snapshot};
+use crate::backend::{Level, SessionView, Snapshot, Wait};
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -71,6 +71,7 @@ pub struct Ask { pub kind: AskKind, pub text: String, pub code: Option<String>, 
 
 /// Fallback ask from a session's activity line ("Needs permission: Bash cargo test", "Asked you a question: ...").
 pub fn derive_ask(s: &SessionView) -> Ask {
+    if let Wait::Reply(t) | Wait::Decision(t) = &s.wait { if !t.is_empty() { return Ask { kind: AskKind::Question, text: t.clone(), code: None, request_id: None }; } }
     let act = s.last_activity.clone().unwrap_or_default();
     let low = act.to_lowercase();
     if let Some(i) = low.find("permission") {
@@ -83,7 +84,8 @@ pub fn derive_ask(s: &SessionView) -> Ask {
 }
 
 pub fn status_of(s: &SessionView) -> Status {
-    match (s.live, s.level) { (true, Level::You) | (true, Level::Failed) => Status::Need, (true, Level::Busy) => Status::Work, _ => Status::Done }
+    // A chat that waits on something else (a pull request, another chat) isn't done: it stays with the working ones, shown as waiting.
+    match (s.live, s.level) { (true, Level::You) | (true, Level::Failed) => Status::Need, (true, Level::Busy) => Status::Work, (true, Level::Ready) if matches!(s.wait, Wait::On(_)) => Status::Work, _ => Status::Done }
 }
 
 /// "now" while working, else "5m" / "3h" / "2d".
@@ -128,6 +130,10 @@ pub struct ChatBox {
     /// Topic path below the area ("" when the chat sits directly in it).
     pub part: String,
     pub status: Status,
+    /// What it waits on, for the card's second line ("waiting on PR #50", "needs a decision · A or B"); "" = nothing.
+    pub wait: String,
+    /// It waits on something that isn't you: no "working" pulse, and its age is shown.
+    pub waiting: bool,
     /// The last turn stopped early (out of tokens / limit hit or another API error), live or not: painted red.
     pub failed: bool,
     /// The ✕ that deletes the chat from the dashboard (finished or failed chats that aren't still running in a terminal).
@@ -532,10 +538,12 @@ struct Ctx<'a> { snap: &'a Snapshot, asks: &'a HashMap<String, Ask>, st: &'a Hom
 fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatBox {
     let s = it.s;
     let failed = s.level == Level::Failed || c.snap.stopped_early.contains(&s.session_id);
+    let waiting = matches!(s.wait, Wait::On(_));
     ChatBox {
+        wait: if s.live && !failed { s.wait.line() } else { String::new() }, waiting,
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
         status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st.condensed), close: close_rect(s, it.status, failed, rect, c.st.condensed), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
-        age: age_label(c.now_ms, s.last_ts, it.status == Status::Work), tokens: s.tokens_total.or(s.tokens_today.map(|(a, b)| a + b)), model: s.model.clone(),
+        age: age_label(c.now_ms, s.last_ts, it.status == Status::Work && !waiting), tokens: s.tokens_total.or(s.tokens_today.map(|(a, b)| a + b)), model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
     }
 }
@@ -955,6 +963,32 @@ mod tests {
     }
 
     #[test]
+    fn waits_pick_the_column_and_the_card_line() {
+        let snap = home_demo::demo_snapshot();
+        let mut s = snap.sessions.iter().find(|x| x.live && x.level == Level::Ready).unwrap().clone();
+        for (level, wait, want, line) in [
+            (Level::Ready, Wait::None, Status::Done, ""),
+            (Level::Ready, Wait::On("PR #50".into()), Status::Work, "waiting on PR #50"),
+            (Level::Busy, Wait::On("1 background task".into()), Status::Work, "waiting on 1 background task"),
+            (Level::You, Wait::Reply("go-ahead to push".into()), Status::Need, "needs your reply · go-ahead to push"),
+            (Level::You, Wait::Decision(String::new()), Status::Need, "needs a decision"),
+            (Level::You, Wait::Ok, Status::Need, "needs your OK"),
+        ] {
+            s.level = level; s.wait = wait.clone();
+            assert_eq!(status_of(&s), want, "{wait:?}");
+            let mut sn = snap.clone(); sn.sessions = vec![s.clone()];
+            let l = build(&sn, &HashMap::new(), &HomeState::default(), 900.0, home_demo::NOW);
+            let c = &l.chats[0];
+            assert_eq!((c.wait.as_str(), c.waiting, c.status), (line, matches!(wait, Wait::On(_)), want), "{wait:?}");
+            if c.waiting { assert_ne!(c.age, "now", "a waiting chat shows how long"); }
+        }
+        s.level = Level::You; s.wait = Wait::Decision("A or B".into());
+        assert_eq!(derive_ask(&s).text, "A or B");
+        s.live = false; s.level = Level::Done; s.wait = Wait::On("x".into());
+        assert_eq!(status_of(&s), Status::Done, "a closed chat waits on nothing");
+    }
+
+    #[test]
     fn needs_you_rows_get_inline_buttons() {
         let (s, a) = demo();
         let l = build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW);
@@ -977,6 +1011,7 @@ mod tests {
     fn ask_falls_back_to_the_activity_line() {
         let (s, _) = demo();
         let mut sv = s.sessions[0].clone();
+        sv.wait = Wait::None; // nothing known about what it waits on: the activity line is all there is
         sv.last_activity = Some("Needs permission: Bash cargo test --release".into());
         let a = derive_ask(&sv);
         assert_eq!((a.kind, a.code.as_deref()), (AskKind::Permission, Some("Bash cargo test --release")));

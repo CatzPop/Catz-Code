@@ -107,7 +107,7 @@ pub fn draft_key_plan(project: &str, area: &str) -> String { format!("plan:{proj
 /// (label, value) facts about one chat, in display order; empty values are left out.
 pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, String)> {
     let st = status_of(s);
-    let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)" } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" } }.to_string())];
+    let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)".to_string() } else if s.live && s.wait != crate::backend::Wait::None { s.wait.line() } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" }.to_string() })];
     if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
     if let Some(t) = s.tokens_total { v.push(("Tokens (session)", tokens_label(t))); }
@@ -233,7 +233,7 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
     ui.add_space(8.0);
     egui::Frame::new().fill(look::alpha(YOU, 0.08)).stroke(Stroke::new(1.0, look::alpha(YOU, 0.45))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else { "ASKS YOU" }).font(look::bold(10.5)).color(YOU));
+        ui.label(RichText::new(if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else if matches!(s.wait, crate::backend::Wait::Decision(_)) { "NEEDS A DECISION" } else { "ASKS YOU" }).font(look::bold(10.5)).color(YOU));
         ui.add_space(2.0);
         ui.label(RichText::new(&ask.text).size(13.5).color(TEXT));
         if let Some(code) = &ask.code { ui.add_space(3.0); ui.label(RichText::new(code).monospace().size(12.0).color(DIM)); }

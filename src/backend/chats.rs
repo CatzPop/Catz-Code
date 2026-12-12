@@ -12,8 +12,123 @@ impl Titles {
     pub(super) fn entry(&mut self, id: &str) -> Value { self.mine.get(id).cloned().unwrap_or(Value::Null) }
 }
 
+// ---------- what a finished turn waits on ----------
+pub(super) fn turn_states_file() -> PathBuf { data_dir().join("turn-states.json") }
+
+/// What each chat's last reply left open, as Haiku read it: id -> (hash of that reply, state). Asked once per reply, saved in `turn-states.json`.
+#[derive(Default)]
+pub(super) struct TurnStates { pub(super) known: HashMap<String, (u64, Wait)>, pub(super) failed: HashMap<String, u64>, pub(super) queue: Vec<(String, u64, String)>, pub(super) busy: bool }
+
+impl TurnStates {
+    pub(super) fn load() -> Self { Self::from_json(&read_json(&turn_states_file()).unwrap_or(json!({}))) }
+    pub(super) fn from_json(v: &Value) -> Self {
+        let known = v.as_object().into_iter().flatten().filter_map(|(id, e)| {
+            let w = vstr(e, "w").unwrap_or("").to_string();
+            let wait = match vstr(e, "s")? { "done" => Wait::None, "reply" => Wait::Reply(w), "decision" => Wait::Decision(w), "waiting" => Wait::On(w), _ => return None };
+            Some((id.clone(), (vstr(e, "k")?.parse().ok()?, wait)))
+        }).collect();
+        TurnStates { known, ..Default::default() }
+    }
+    pub(super) fn to_json(&self) -> Value {
+        Value::Object(self.known.iter().map(|(id, (k, w))| {
+            let (s, what) = match w { Wait::Reply(t) => ("reply", t.as_str()), Wait::Decision(t) => ("decision", t.as_str()), Wait::On(t) => ("waiting", t.as_str()), Wait::None | Wait::Ok => ("done", "") };
+            (id.clone(), json!({ "k": k.to_string(), "s": s, "w": what }))
+        }).collect())
+    }
+}
+
+pub(super) fn reply_key(reply: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    reply.hash(&mut h);
+    h.finish()
+}
+
+const TURN_STATE_PROMPT: &str = "You label how a coding assistant's turn ended. You get the user's last message and the end of the assistant's final reply. Answer with ONE line and nothing else, in one of these four forms:
+done
+reply: <what it needs from the user, at most 8 words>
+decision: <the choice the user has to make, at most 8 words>
+waiting: <the thing it waits on, at most 6 words>
+Check them in this order and take the first that fits:
+1. decision = it asks the user to pick between options, or to approve a plan or proposal it has not carried out.
+2. reply = part of the task is still open and only the user can unblock it: it asks for a go-ahead or an OK (to push, merge, deploy, show a window), asks the user to look at, click, run or test something themselves and report back, or asks for information. Use reply even when it also waits on other things.
+3. waiting = part of the task is still open and it waits on something that is not the user: another chat or session, a pull request, review or CI run by other people, a build, test or background command still running, a timer, a usage limit. Name that thing; never write none.
+4. done = everything else: the work is finished or the question answered. Notes about what was not tested or verified, things it left alone, what a later board step or another chat will do, optional offers (\"say so if you want X\", \"unless you want it fixed\") and suggestions all still count as done. A status report or an explanation is done.";
+
+pub(super) fn turn_state_question(sum: &Summary, reply: &str) -> String {
+    format!("User's last message:\n{}\n\nEnd of the assistant's final reply:\n{reply}\n\nLabel:", sum.last_user_prompt.as_deref().unwrap_or("(not known)"))
+}
+
+/// One Haiku call (blocks, up to 45 s): how the turn ended. None = no usable answer.
+pub(super) fn ask_turn_state(question: &str) -> Option<Wait> {
+    let mut c = claude_cmd();
+    c.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+        "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--system-prompt", TURN_STATE_PROMPT])
+        .current_dir(std::env::temp_dir());
+    let (ok, stdout, _) = run_timeout(c, Some(question.to_string()), 45)?;
+    if !ok { return None; }
+    parse_turn_state(&String::from_utf8_lossy(&stdout))
+}
+
+/// Haiku's one-line answer -> state. None = not an answer.
+pub(super) fn parse_turn_state(out: &str) -> Option<Wait> {
+    out.lines().find_map(|l| {
+        let l = l.trim().trim_start_matches(['*', '`', '"', '-', ' ']);
+        let low = l.to_lowercase();
+        let what = clip(l.split_once(':').map_or("", |(_, w)| w).trim().trim_matches(|c: char| "*`\"'<>. ".contains(c)), 60);
+        // "waiting: none", "decision: not applicable": it found nothing to wait on.
+        let nothing = { let w = what.to_lowercase(); ["none", "nothing", "n/a", "not applicable"].iter().any(|n| w.starts_with(n)) };
+        let kind = ["done", "reply", "decision", "waiting"].into_iter().find(|k| low.starts_with(k))?;
+        Some(match kind { _ if nothing => Wait::None, "reply" => Wait::Reply(what), "decision" => Wait::Decision(what), "waiting" => Wait::On(what), _ => Wait::None })
+    })
+}
 
 impl Backend {
+    /// What the chat's finished turn waits on: (answer, still asking). The answer is None until Haiku has read this reply
+    /// (and stays None when it can't be asked: no reply text, a no-tokens run, or the call failed).
+    pub(super) fn turn_state(&self, id: &str, sum: &Summary) -> (Option<Wait>, bool) {
+        let Some(reply) = sum.reply_end.as_deref() else { return (None, false) };
+        let key = reply_key(reply);
+        let mut t = self.turn_states.lock().unwrap();
+        if let Some((k, w)) = t.known.get(id) { if *k == key { return (Some(w.clone()), false); } }
+        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) || t.failed.get(id) == Some(&key) { return (None, false); }
+        if !t.queue.iter().any(|q| q.0 == id && q.1 == key) {
+            t.queue.retain(|q| q.0 != id); // an older reply of the same chat no longer matters
+            t.queue.push((id.to_string(), key, turn_state_question(sum, reply)));
+        }
+        drop(t);
+        self.pump_turn_states();
+        (None, true)
+    }
+
+    fn pump_turn_states(&self) {
+        let mut t = self.turn_states.lock().unwrap();
+        if t.busy || t.queue.is_empty() { return; }
+        let (id, key, text) = t.queue[0].clone();
+        t.busy = true;
+        drop(t);
+        let me = self.arc();
+        std::thread::spawn(move || {
+            let res = ask_turn_state(&text);
+            let live = me.live_ids.lock().unwrap().clone();
+            let mut t = me.turn_states.lock().unwrap();
+            match res {
+                Some(w) => {
+                    t.known.insert(id.clone(), (key, w));
+                    t.failed.remove(&id);
+                    if !live.is_empty() { t.known.retain(|k, _| live.contains(k)); } // closed chats don't show a wait
+                    write_json(&turn_states_file(), &t.to_json());
+                }
+                None => { t.failed.insert(id.clone(), key); }
+            }
+            t.queue.retain(|q| !(q.0 == id && q.1 == key));
+            t.busy = false;
+            drop(t);
+            me.pump_turn_states();
+            me.poke();
+        });
+    }
+
     // ---------- titles ----------
     pub(super) fn want_title(&self, id: &str, sum: &Summary) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
