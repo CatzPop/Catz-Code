@@ -713,6 +713,14 @@ mod tests {
     }
 
     #[test]
+    fn console_sig_sees_same_length_output_change() {
+        use crate::console::{Entry, Shell, State};
+        let m = |tail: &str| std::collections::HashMap::from([("c".to_string(), vec![Entry { tool_id: "t".into(), shell: Shell::Bash, command: "srv".into(), description: String::new(), background: true, task_id: None, output_file: None, state: State::Running, output_tail: tail.into(), live: true, ts_start: None, ts_end: None }])]);
+        assert_eq!(super::console_sig(&m("step 1")), super::console_sig(&m("step 1")));
+        assert_ne!(super::console_sig(&m("step 1")), super::console_sig(&m("step 2")), "a tail at its size cap changes without growing");
+    }
+
+    #[test]
     fn kept_chats_delete_and_return() {
         let mut k = super::KeptChats::default();
         k.kept.insert("a".into());

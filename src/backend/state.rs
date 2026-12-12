@@ -59,7 +59,7 @@ pub fn console_sig(m: &HashMap<String, Vec<crate::console::Entry>>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut ids: Vec<&String> = m.keys().collect(); ids.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for id in ids { id.hash(&mut h); for e in &m[id] { (&e.tool_id, format!("{:?}", e.state), e.output_tail.len(), e.live).hash(&mut h); } }
+    for id in ids { id.hash(&mut h); for e in &m[id] { let b = e.output_tail.as_bytes(); (&e.tool_id, format!("{:?}", e.state), b.len(), &b[b.len().saturating_sub(256)..], e.live).hash(&mut h); } } // the end too: a tail at its size cap keeps its length while it changes
     h.finish()
 }
 
