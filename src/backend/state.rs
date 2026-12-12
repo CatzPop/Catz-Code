@@ -559,6 +559,7 @@ impl Backend {
                         let old = if x.asks_you { Level::You } else { Level::Ready };
                         match self.turn_state(&s.session_id, x) {
                             (Some(Wait::None), _) => {}
+                            (Some(Wait::On(_)), _) if now - x.last_ts > 2.0 * 3600e3 => {} // a wait on something else goes stale: nobody reports when the other chat or the PR is through
                             (Some(w), _) => { if !matches!(w, Wait::On(_)) { level = Level::You; } wait = w; }
                             // Still asking, right after the turn ended: stay "Working" so the notice and the column come once, with the answer.
                             (None, true) if now - x.mtime < 45_000.0 => { level = Level::Busy; label = "Working".into(); }

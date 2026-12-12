@@ -365,7 +365,8 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     let mut tool_uses: Vec<(String, String)> = vec![];
     let mut results: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut bg_open: HashSet<String> = HashSet::new();
+    let mut bg_open: HashMap<String, f64> = HashMap::new(); // tool call id -> when it started
+    let mut bg_task: HashMap<String, String> = HashMap::new(); // task id (from the start message) -> tool call id
     let mut ask_tools: HashSet<String> = HashSet::new();
     let mut s = Summary { file: file.to_path_buf(), mtime, ..Default::default() };
     let mut last_ts = None;
@@ -391,6 +392,9 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
             if ty == "attachment" && vstr(&e["attachment"], "type") == Some("queued_command") { if let Some(c) = vstr(&e["attachment"], "prompt") { texts.push(c); } }
             for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")) {
                 for part in t.split("<tool-use-id>").skip(1) { if let Some(id) = part.split("</tool-use-id>").next() { bg_open.remove(id.trim()); } }
+                // A monitor's notices name only the task. Its events don't end it; a status, or the notice that it expired or ended, does.
+                let over = t.contains("<status>") || t.contains("Monitor expired") || t.contains("Monitor ended") || t.contains("Monitor stopped");
+                if over { for part in t.split("<task-id>").skip(1) { if let Some(tool) = part.split("</task-id>").next().and_then(|id| bg_task.get(id.trim())) { bg_open.remove(tool); } } }
             }
         }
         if m.is_null() { continue; }
@@ -408,7 +412,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 let mut tag = (imgs > 0).then(|| if imgs == 1 { "[image attached]".to_string() } else { format!("[{imgs} images attached]") });
                 for c in arr {
                     match vstr(c, "type") {
-                        Some("tool_result") => { if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); if c["is_error"].as_bool() == Some(true) { bg_open.remove(id); } } } // a denied/failed background call never started, so no notification will close it
+                        Some("tool_result") => { if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); if c["is_error"].as_bool() == Some(true) { bg_open.remove(id); } else if bg_open.contains_key(id) { if let Some(task) = bg_task_id(&c["content"]) { bg_task.insert(task, id.into()); } } } } // a denied/failed background call never started, so no notification will close it
                         Some("text") => {
                             let t = vstr(c, "text").unwrap_or("");
                             if !is_noise(t) {
@@ -452,7 +456,8 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                     let d = describe_tool(vstr(c, "name").unwrap_or("?"), &c["input"]);
                     let name = vstr(c, "name").unwrap_or("");
                     if name == "AskUserQuestion" || name == "ExitPlanMode" { ask_tools.insert(id.clone()); }
-                    if c["input"]["run_in_background"].as_bool() == Some(true) || name == "Monitor" { bg_open.insert(id.clone()); }
+                    if c["input"]["run_in_background"].as_bool() == Some(true) || name == "Monitor" { bg_open.insert(id.clone(), ts); }
+                    if name == "TaskStop" || name == "KillShell" { if let Some(tool) = vstr(&c["input"], "task_id").or(vstr(&c["input"], "shell_id")).and_then(|t| bg_task.get(t)) { bg_open.remove(tool); } }
                     tool_uses.push((id.clone(), d.clone()));
                     last_text = None;
                     feed.push(FeedItem { kind: FeedKind::Tool, text: d, ts, tool_id: Some(id), done: false });
@@ -466,7 +471,9 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     s.last_activity = if let Some(p) = &s.pending_tool { Some(format!("Running {p}")) } else {
         feed.last().map(|f| format!("{}{}", match f.kind { FeedKind::Tool => "Last: ", FeedKind::User => "You: ", FeedKind::Claude => "" }, clip(&f.text, 200)))
     };
-    s.bg_running = bg_open.len();
+    // A task whose end was never reported (its notice got lost, the session restarted) stops counting after 2 hours.
+    let now = now_ms();
+    s.bg_running = bg_open.values().filter(|&&at| at <= 0.0 || now - at < 2.0 * 3600e3).count();
     s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
         || last_text.is_some_and(|t| t.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?')); // the whole reply: the feed's copy is cut short
     s.reply_end = last_text.filter(|_| s.api_error.is_none()).map(|t| reply_ends(t.trim(), 400, 1600));
@@ -480,6 +487,14 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         if let Some(c) = feed.iter().rev().find(|f| f.kind == FeedKind::Claude) { s.feed.push(c.clone()); }
     }
     s
+}
+
+/// The task id in a background start message: "Command running in background with ID: b1. ..." / "Monitor started (task b1, ...".
+fn bg_task_id(content: &Value) -> Option<String> {
+    let text = match content { Value::String(t) => t.clone(), Value::Array(a) => a.iter().filter_map(|c| vstr(c, "text")).collect::<Vec<_>>().join(" "), _ => return None };
+    let rest = text.split_once("Command running in background with ID:").or(text.split_once("Monitor started (task")).map(|(_, r)| r.trim_start())?;
+    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    (!id.is_empty()).then_some(id)
 }
 
 /// A long reply cut to its first `head` and last `tail` characters (how a turn ended is in its last lines).
@@ -506,7 +521,8 @@ mod tests {
     /// Real transcripts from this PC (skipped if they've been deleted).
     #[test]
     fn background_task_closes_on_any_notification_shape() {
-        let start = r#"{"type":"assistant","timestamp":"2026-12-02T06:08:43.543Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bg1","name":"Bash","input":{"command":"x","run_in_background":true}}]}}"#;
+        let start = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bg1","name":"Bash","input":{"command":"x","run_in_background":true}}]}}"#;
+        let started = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg1","content":"Monitor started (task b1, expires in 30m unless the source ends first). You will be notified on each event."}]}}"#;
         let note = r#"<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>toolu_bg1</tool-use-id>\n<status>completed</status>\n</task-notification>"#;
         let ends = [
             ("none", String::new(), 1),
@@ -515,6 +531,12 @@ mod tests {
             ("attached", format!(r#"{{"type":"attachment","isSidechain":false,"attachment":{{"type":"queued_command","prompt":"{note}","commandMode":"task-notification"}}}}"#), 0),
             ("denied", r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg1","is_error":true,"content":"denied"}]}}"#.to_string(), 0),
             ("other-task", format!(r#"{{"type":"queue-operation","operation":"enqueue","content":"{}"}}"#, note.replace("toolu_bg1", "toolu_bg2")), 1),
+            // A monitor's notices carry only its task id: an event leaves it running, its expiry ends it. So does stopping the task.
+            ("monitor-event", format!(r#"{started}{nl}{{"type":"user","message":{{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<summary>Monitor event: x</summary>\n<event>line seen</event>\n</task-notification>"}}}}"#, nl = "\n"), 1),
+            ("monitor-expired", format!(r#"{started}{nl}{{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>b1</task-id>\n<summary>Monitor event: x</summary>\n<event>[Monitor expired after 30m with no events delivered.]</event>\n</task-notification>"}}"#, nl = "\n"), 0),
+            ("task-status", format!(r#"{started}{nl}{{"type":"user","message":{{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"}}}}"#, nl = "\n"), 0),
+            ("stopped", format!(r#"{started}{nl}{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"toolu_stop","name":"TaskStop","input":{{"task_id":"b1"}}}}]}}}}"#, nl = "\n"), 0),
+            ("other-monitor", format!(r#"{started}{nl}{{"type":"user","message":{{"role":"user","content":"<task-notification>\n<task-id>b2</task-id>\n<event>[Monitor expired after 30m]</event>\n</task-notification>"}}}}"#, nl = "\n"), 1),
         ];
         for (tag, end, open) in ends {
             let p = std::env::temp_dir().join(format!("catz-transcript-test-{}-{tag}.jsonl", std::process::id()));
@@ -523,6 +545,12 @@ mod tests {
             let _ = fs::remove_file(&p);
             assert_eq!(s.bg_running, open, "{tag}");
         }
+        // A task started long ago whose end was never reported no longer counts.
+        let p = std::env::temp_dir().join(format!("catz-transcript-test-{}-old.jsonl", std::process::id()));
+        fs::write(&p, start.replace(r#""type":"assistant","#, r#""type":"assistant","timestamp":"2026-12-02T06:08:43.543Z","#)).unwrap();
+        let s = summarize_file(&p, 8, 900, 0.0);
+        let _ = fs::remove_file(&p);
+        assert_eq!(s.bg_running, 0, "old");
     }
 
     #[test]
