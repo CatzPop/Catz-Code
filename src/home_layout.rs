@@ -45,10 +45,10 @@ pub const DONE_CAP: usize = 40;
 
 // ---------- small enums
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Status { Need, Work, Done, Planned }
+pub enum Status { Need, Work, /** not working and not done: it waits on something that isn't you (a background task, another chat, a pull request) */ Wait, Done, Planned }
 impl Status {
-    pub fn active(self) -> bool { matches!(self, Status::Need | Status::Work) }
-    fn rank(self) -> u8 { match self { Status::Need => 0, Status::Work => 1, Status::Done => 2, Status::Planned => 3 } }
+    pub fn active(self) -> bool { matches!(self, Status::Need | Status::Work | Status::Wait) }
+    fn rank(self) -> u8 { match self { Status::Need => 0, Status::Work => 1, Status::Wait => 2, Status::Done => 3, Status::Planned => 4 } }
 }
 
 /// Colour class of a fibre. `Thread` = the faint line tying one project's cards together in status mode.
@@ -84,8 +84,8 @@ pub fn derive_ask(s: &SessionView) -> Ask {
 }
 
 pub fn status_of(s: &SessionView) -> Status {
-    // A chat that waits on something else (a pull request, another chat) isn't done: it stays with the working ones, shown as waiting.
-    match (s.live, s.level) { (true, Level::You) | (true, Level::Failed) => Status::Need, (true, Level::Busy) => Status::Work, (true, Level::Ready) if matches!(s.wait, Wait::On(_)) => Status::Work, _ => Status::Done }
+    // A chat that waits on something else (a background task, a pull request, another chat) is neither working nor done.
+    match (s.live, s.level) { (true, Level::You) | (true, Level::Failed) => Status::Need, (true, Level::Busy | Level::Ready) if matches!(s.wait, Wait::On(_)) => Status::Wait, (true, Level::Busy) => Status::Work, _ => Status::Done }
 }
 
 /// "now" while working, else "5m" / "3h" / "2d".
@@ -115,7 +115,7 @@ fn icon_for(text: &str, need: bool) -> NowIcon {
 pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, pub status: Option<Status> }
 
 #[derive(Clone, Debug)]
-pub struct ProjectBox { pub path: String, pub name: String, pub rect: Rect, pub needs: usize, pub working: usize, pub finished: usize, pub planned: usize, pub selected: bool }
+pub struct ProjectBox { pub path: String, pub name: String, pub rect: Rect, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, pub selected: bool }
 
 #[derive(Clone, Debug)]
 pub struct AreaBox { pub project: String, pub path: String, pub label: String, pub rect: Rect, pub count: usize, pub status: Status, /** input + output tokens of the area (0 = none saved) */ pub tokens: u64 }
@@ -576,7 +576,7 @@ fn button_for(chat: &str, rect: Rect, ask: &Ask) -> ActionButton {
 }
 
 fn worst(a: Status, b: Status) -> Status { if a.rank() <= b.rank() { a } else { b } }
-fn fibre_kind(s: Status) -> FibreKind { match s { Status::Need => FibreKind::Need, Status::Work => FibreKind::Work, Status::Done => FibreKind::Done, Status::Planned => FibreKind::Plan } }
+fn fibre_kind(s: Status) -> FibreKind { match s { Status::Need => FibreKind::Need, Status::Work => FibreKind::Work, Status::Wait | Status::Done => FibreKind::Done, Status::Planned => FibreKind::Plan } }
 
 /// Todo plan parts of a project as (area first segment, part id, title), in plan order.
 fn planned_parts(snap: &Snapshot, project: &str) -> Vec<(String, u32, String)> {
@@ -623,8 +623,8 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         let y0 = y;
         let (mut first_cy, mut last_cy) = (None::<f32>, 0.0f32);
         let mut finished = 0usize;
-        let (mut needs, mut working) = (0usize, 0usize);
-        for it in items { match it.status { Status::Need => needs += 1, Status::Work => working += 1, _ => finished += 1 } }
+        let (mut needs, mut working, mut waiting) = (0usize, 0usize, 0usize);
+        for it in items { match it.status { Status::Need => needs += 1, Status::Work => working += 1, Status::Wait => waiting += 1, _ => finished += 1 } }
         let n_planned = parts.len();
         // one retract / drop-down bar per project, above all its chats
         let collapsed = !items.is_empty() && c.st.collapsed.contains(&format!("{key}|*"));
@@ -698,7 +698,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         let mut prect = Rect::from_center_size(pos2(X_P + W_P / 2.0, pcy), vec2(W_P, PROJ_H));
         if prect.min.y < y0 { prect = prect.translate(vec2(0.0, y0 - prect.min.y)); }
         y = y.max(prect.max.y);
-        l.projects.push(ProjectBox { path: key.clone(), name: name.clone(), rect: prect, needs, working, finished, planned: n_planned, selected });
+        l.projects.push(ProjectBox { path: key.clone(), name: name.clone(), rect: prect, needs, working, waiting, finished, planned: n_planned, selected });
         y += GAP;
     }
     // area -> chat fibres coloured by their chat; project -> area fibres by the area's status
@@ -732,13 +732,13 @@ fn recolor_tree_fibres(l: &mut Layout, xc: f32) {
 fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>, avail_w: f32) {
     let cw = ((avail_w - 2.0 * X_P - 2.0 * STATUS_GAP) / 3.0).clamp(220.0, 320.0);
     let col_x = |i: usize| X_P + i as f32 * (cw + STATUS_GAP);
-    let cols = [(Status::Need, "Needs you"), (Status::Work, "Working"), (Status::Done, "Done & planned")];
+    let cols = [(Status::Need, "Needs you"), (Status::Work, "Working & waiting"), (Status::Done, "Done & planned")];
     let (card_h, step) = if c.st.condensed { (STATUS_CARD_H_C, STATUS_STEP_C) } else { (STATUS_CARD_H, STATUS_STEP) };
     let mut ys = [46.0f32; 3];
     let mut counts = [0usize; 3];
     // per project, in order: its cards as (project index order, column, rect) for the threads
     let mut seq: HashMap<String, Vec<(usize, Rect)>> = HashMap::new();
-    let col_of = |s: Status| match s { Status::Need => 0, Status::Work => 1, _ => 2 };
+    let col_of = |s: Status| match s { Status::Need => 0, Status::Work | Status::Wait => 1, _ => 2 };
     let mut done_n = 0usize;
     for (key, name) in order {
         let empty: Vec<Item> = vec![];
@@ -783,7 +783,7 @@ mod tests {
     fn project_drop_positions() {
         let mut l = Layout::default();
         for (i, n) in ["a", "b", "c"].iter().enumerate() {
-            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), needs: 0, working: 0, finished: 0, planned: 0, selected: false });
+            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, selected: false });
         }
         assert_eq!(l.project_drop("a", 140.0).map(|x| x.0), Some(Some("c".into())));
         assert_eq!(l.project_drop("a", 500.0).map(|x| x.0), Some(None));
@@ -968,8 +968,8 @@ mod tests {
         let mut s = snap.sessions.iter().find(|x| x.live && x.level == Level::Ready).unwrap().clone();
         for (level, wait, want, line) in [
             (Level::Ready, Wait::None, Status::Done, ""),
-            (Level::Ready, Wait::On("PR #50".into()), Status::Work, "waiting on PR #50"),
-            (Level::Busy, Wait::On("1 background task".into()), Status::Work, "waiting on 1 background task"),
+            (Level::Ready, Wait::On("PR #50".into()), Status::Wait, "waiting on PR #50"),
+            (Level::Busy, Wait::On("1 background task".into()), Status::Wait, "waiting on 1 background task"),
             (Level::You, Wait::Reply("go-ahead to push".into()), Status::Need, "needs your reply · go-ahead to push"),
             (Level::You, Wait::Decision(String::new()), Status::Need, "needs a decision"),
             (Level::You, Wait::Ok, Status::Need, "needs your OK"),
@@ -1036,13 +1036,13 @@ mod tests {
         assert_eq!(l.headers.len(), 3);
         let n = |k: Status| s.sessions.iter().filter(|x| status_of(x) == k).count();
         assert_eq!(l.headers[0].count, Some(n(Status::Need)));
-        assert_eq!(l.headers[1].count, Some(n(Status::Work)));
+        assert_eq!(l.headers[1].count, Some(n(Status::Work) + n(Status::Wait)));
         assert!(l.headers[2].count.unwrap() >= n(Status::Done));
         assert!(l.nows.is_empty() && l.areas.is_empty() && l.projects.is_empty());
         // each chat sits in the column of its status; no overlap inside a column
         for c in &l.chats {
             let col = l.headers.iter().position(|h| (h.pos.x - c.rect.min.x).abs() < 0.01).expect("column");
-            assert_eq!(col, match c.status { Status::Need => 0, Status::Work => 1, _ => 2 });
+            assert_eq!(col, match c.status { Status::Need => 0, Status::Work | Status::Wait => 1, _ => 2 });
         }
         let rects: Vec<Rect> = l.chats.iter().map(|c| c.rect).chain(l.planned.iter().map(|p| p.rect)).collect();
         no_overlap(&rects);

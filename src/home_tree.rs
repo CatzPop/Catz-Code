@@ -19,7 +19,7 @@ const FIBRE_STEPS: usize = 28;
 // ---------- pure helpers (tested)
 pub fn status_color(s: Status, failed: bool) -> Color32 {
     if failed { return BAD; }
-    match s { Status::Need => YOU, Status::Work => BUSY, Status::Done => OK, Status::Planned => MAYBE }
+    match s { Status::Need => YOU, Status::Work => BUSY, Status::Wait => crate::look::CYAN, Status::Done => OK, Status::Planned => MAYBE }
 }
 pub fn fibre_color(k: FibreKind) -> Color32 {
     match k { FibreKind::Need => YOU, FibreKind::Work => BUSY, FibreKind::Done => OK, FibreKind::Plan => MAYBE, FibreKind::Thread => Color32::from_rgb(0x9a, 0xa3, 0xb8) }
@@ -91,6 +91,7 @@ pub fn summary_pieces(p: &ProjectBox) -> Vec<(String, Status)> {
     let mut v = vec![];
     if p.needs > 0 { v.push((format!("{} need you", p.needs), Status::Need)); }
     if p.working > 0 { v.push((format!("{} working", p.working), Status::Work)); }
+    if p.waiting > 0 { v.push((format!("{} waiting", p.waiting), Status::Wait)); }
     if p.finished > 0 { v.push((format!("{} done", p.finished), Status::Done)); }
     if p.planned > 0 { v.push((format!("{} planned", p.planned), Status::Planned)); }
     if v.is_empty() { v.push(("quiet".into(), Status::Done)); }
@@ -578,7 +579,7 @@ mod tests {
 
     #[test]
     fn summaries_and_subtitles() {
-        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, needs: 2, working: 0, finished: 4, planned: 1, selected: false };
+        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false };
         let v: Vec<String> = summary_pieces(&pb).into_iter().map(|x| x.0).collect();
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;

@@ -119,7 +119,7 @@ pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, S
 }
 
 fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => DIM2 } }
-fn status_color(s: Status, failed: bool) -> Color32 { if failed { return BAD; } match s { Status::Need => YOU, Status::Work => BUSY, Status::Done => OK, Status::Planned => DIM2 } }
+fn status_color(s: Status, failed: bool) -> Color32 { if failed { return BAD; } match s { Status::Need => YOU, Status::Work => BUSY, Status::Wait => look::CYAN, Status::Done => OK, Status::Planned => DIM2 } }
 
 // ---------- painting
 fn section(ui: &mut egui::Ui, text: &str) { ui.add_space(8.0); look::caps(ui, text, DIM2); ui.add_space(2.0); }
@@ -168,27 +168,27 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
     out
 }
 
-/// Counts for the start screen: (working, need you, done, stopped early titles). "Stopped early" = need-you chats that failed.
-pub fn start_counts(snap: &Snapshot, l: &Layout) -> (usize, usize, usize, Vec<String>) {
-    let (mut work, mut need, mut done) = (0, 0, 0);
+/// Counts for the start screen: (working, waiting on something, need you, done, stopped early titles). "Stopped early" = need-you chats that failed.
+pub fn start_counts(snap: &Snapshot, l: &Layout) -> (usize, usize, usize, usize, Vec<String>) {
+    let (mut work, mut wait, mut need, mut done) = (0, 0, 0, 0);
     let mut failed = Vec::new();
     for s in &snap.sessions {
-        match status_of(s) { Status::Work => work += 1, Status::Need => need += 1, Status::Done => done += 1, Status::Planned => {} }
+        match status_of(s) { Status::Work => work += 1, Status::Need => need += 1, Status::Done => done += 1, Status::Wait => wait += 1, Status::Planned => {} }
         if l.chat(&s.session_id).is_some_and(|c| c.failed) { failed.push(if s.name.is_empty() { "(untitled chat)".to_string() } else { s.name.clone() }); }
     }
-    (work, need, done, failed)
+    (work, wait, need, done, failed)
 }
 
 const SHORTCUTS: [(&str, &str); 6] = [("Ctrl+N", "new chat"), ("/", "search"), ("J / K", "next / previous chat"), ("Esc", "back"), ("Enter", "send"), ("Shift+Enter", "new line")];
 
 /// Nothing picked: tiles, chats that stopped early, shortcut help.
 fn start_screen(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, l: &Layout, now_ms: f64, out: &mut Vec<HomeAction>) {
-    let (work, need, done, failed) = start_counts(snap, l);
+    let (work, wait, need, done, failed) = start_counts(snap, l);
     ui.add_space(8.0);
     ui.label(RichText::new("Overview").font(look::bold(16.0)).color(TEXT));
     ui.label(RichText::new("Pick a chat, area or project to see what it is doing.").size(12.0).color(DIM));
     ui.add_space(8.0);
-    let tiles = [("Working", work.to_string(), BUSY), ("Need you", need.to_string(), YOU), ("Done", done.to_string(), OK), ("Tokens out today", tokens_label(snap.usage.today.output), TEXT)];
+    let tiles = [("Working", work.to_string(), BUSY), ("Waiting", wait.to_string(), look::CYAN), ("Need you", need.to_string(), YOU), ("Done", done.to_string(), OK), ("Tokens out today", tokens_label(snap.usage.today.output), TEXT)];
     ui.columns(tiles.len(), |cols| { for (c, (label, val, color)) in cols.iter_mut().zip(tiles) { card(c, |ui| { ui.label(RichText::new(val).font(look::bold(18.0)).color(color)); ui.label(RichText::new(label).size(11.0).color(DIM2)); }); } });
     search_box(ui, snap, st, now_ms == crate::home_demo::NOW, out);
     if !failed.is_empty() {
@@ -498,8 +498,9 @@ mod tests {
     #[test]
     fn start_counts_cover_every_chat() {
         let (snap, _, _, l) = demo();
-        let (w, n, d, f) = start_counts(&snap, &l);
-        assert_eq!(w + n + d, snap.sessions.len());
+        let (w, wt, n, d, f) = start_counts(&snap, &l);
+        assert_eq!(w + wt + n + d, snap.sessions.len());
+        assert!(wt > 0, "the demo has chats that wait on something");
         assert_eq!(f.len(), l.chats.iter().filter(|c| c.failed).count());
     }
 
