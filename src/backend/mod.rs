@@ -1,0 +1,805 @@
+// The engine: background threads gather sessions/usage/limits into a Snapshot the UI just draws.
+// Nothing here runs on the UI thread except quick actions (which hand slow work to threads).
+use crate::chat::{ChatRef, Chats, OnRemap, Pending, StartOpts};
+use crate::transcript::{last_replies, FeedItem, FeedKind, Subagent, Summary, Transcripts};
+use crate::usage::*;
+use crate::util::*;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+mod board_ops;
+mod chats;
+mod images;
+mod misc;
+mod state;
+mod store;
+pub use state::*;
+pub use store::*;
+use chats::*;
+use images::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// `Failed` = the turn stopped early (usage limit hit or another Claude Code error): idle, but not finished.
+pub enum Level { You, Ready, Busy, Done, Failed }
+
+#[derive(Clone, Debug)]
+pub struct Project { pub name: String, pub path: String }
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct SessionView {
+    pub session_id: String,
+    pub bg_id: Option<String>,
+    pub remote_url: Option<String>,
+    pub kind: String, // dashboard | background | interactive | closed
+    pub name: String,
+    pub cwd: String,
+    pub live: bool,
+    pub level: Level,
+    pub label: String,
+    pub last_activity: Option<String>,
+    pub last_ts: f64,
+    pub started_at: f64,
+    pub tokens_today: Option<(u64, u64)>,
+    /// Output + input + cache writes over the whole session.
+    pub tokens_total: Option<u64>,
+    pub model: Option<String>,
+    pub agents_running: usize,
+    pub context_pct: Option<f64>,
+    pub is_our_chat: bool,
+    /// Model picked for this chat in the dashboard (alias, "" = default); None = never picked.
+    pub saved_model: Option<String>,
+    pub saved_effort: Option<String>,
+    /// Extra folders the chat can use besides `cwd`.
+    pub add_dirs: Vec<String>,
+    /// Git branch checked out in `cwd` (None = not a git repo).
+    pub branch: Option<String>,
+    /// Dev board step this chat was started for (chat-meta `boardStep`).
+    pub board_step: Option<u32>,
+    /// Its step was cleared or deleted off the board (chat-meta `boardGone`): it no longer counts as that step's chat,
+    /// so a new step that reuses the number starts clean. `board_step` stays for its worktree.
+    pub board_gone: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub ready: bool,
+    pub sessions: Vec<SessionView>,
+    pub projects: Vec<Project>,
+    pub usage: UsageSummary,
+    /// Saved token history (hour/day/week/month/year bars), see `history.rs`.
+    pub history: Arc<crate::history::TokenHistory>,
+    pub limits: Limits,
+    pub fable_checking: bool,
+    pub fable_error: Option<String>,
+    /// Task boards (`<project>/BOARD.md`) by project path; projects without one are absent.
+    pub boards: HashMap<String, Arc<crate::board::Board>>,
+    /// What each board step is doing (its status + the chat started for it): project path -> step id.
+    pub board_tasks: HashMap<String, HashMap<u32, crate::board::Task>>,
+    pub board_auto: BoardAuto,
+    /// Claude Code agents (`board::agents`) a chat can run as, for each project with a board.
+    pub agents: HashMap<String, Vec<String>>,
+    /// Chat-to-chat links with the message budget left (`links.rs`).
+    pub links: Vec<LinkView>,
+    /// Shell commands each chat ran, by session id (`console.rs`; newest last, recent chats only).
+    pub console: Arc<HashMap<String, Vec<crate::console::Entry>>>,
+    /// Topic tree per project path (`topics.rs`), and each chat's topic path (only chats that have one; already resolved to an existing topic).
+    pub topics: Arc<crate::topics::Topics>,
+    pub chat_topics: HashMap<String, String>,
+    /// Parts of each area (`plan.rs`).
+    pub plans: Arc<crate::plan::Plans>,
+    /// One line on what each chat did last: its newest shell command, else its last activity.
+    pub last_action: HashMap<String, String>,
+    /// Chats whose last turn stopped early (usage limit / API error), live or closed: the home view paints them red.
+    pub stopped_early: HashSet<String>,
+    /// Files each chat touched and which of them lie outside its board step's `Files:` (`changes.rs`), by session id. Only recent chats with edits.
+    pub changes: Arc<HashMap<String, ChatChanges>>,
+    /// Saved token totals (`history.rs`) per board step and per area.
+    pub tokens: Arc<TokenTotals>,
+    /// Picture jobs and the gallery of results (`images_view.rs`, jobs run by `Backend::image_run`).
+    pub images: Arc<crate::images_view::Data>,
+}
+
+/// What one chat changed: every path it touched (project-relative, lower case, `/`) and the ones its step's `Files:` line doesn't cover.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatChanges { pub touched: Vec<String>, pub out_of_scope: Vec<String> }
+
+/// Tokens of the chats of each board step (project path -> step id) and of each area (project path -> area path; a chat counts in
+/// its area and in every parent area above it).
+#[derive(Clone, Debug, Default)]
+pub struct TokenTotals {
+    pub by_step: HashMap<String, HashMap<u32, crate::history::Tokens>>,
+    pub by_area: HashMap<String, HashMap<String, crate::history::Tokens>>,
+}
+
+impl TokenTotals {
+    /// Input + output tokens of a board step's chats (0 = none saved).
+    pub fn step_total(&self, project: &str, step: u32) -> u64 { self.by_step.get(project).and_then(|m| m.get(&step)).map_or(0, |w| w.input + w.output) }
+    /// Input + output tokens of an area and everything under it (area path compared without case).
+    pub fn area_total(&self, project: &str, area: &str) -> u64 { self.by_area.get(project).map_or(0, |m| m.iter().filter(|(k, _)| k.eq_ignore_ascii_case(area)).map(|(_, w)| w.input + w.output).sum()) }
+}
+
+fn add_tokens(to: &mut crate::history::Tokens, x: &crate::history::Tokens) { to.input += x.input; to.output += x.output; to.cache_read += x.cache_read; to.cache_write += x.cache_write; to.requests += x.requests; }
+
+/// Sum the saved per-chat totals per board step (chats with a `board_step`) and per area (`chat_topics`: chat -> resolved topic path).
+pub fn token_totals(sessions: &[SessionView], projects: &[Project], chat_topics: &HashMap<String, String>, per_session: &HashMap<String, crate::history::Tokens>) -> TokenTotals {
+    let mut t = TokenTotals::default();
+    for s in sessions {
+        let Some(w) = per_session.get(&s.session_id) else { continue };
+        let Some(key) = project_key(projects, &s.cwd) else { continue };
+        if let Some(step) = s.board_step.filter(|_| !s.board_gone) { add_tokens(t.by_step.entry(key.clone()).or_default().entry(step).or_default(), w); }
+        if let Some(path) = chat_topics.get(&s.session_id) {
+            let areas = t.by_area.entry(key).or_default();
+            let mut prefix = String::new();
+            for seg in path.split('/').filter(|s| !s.is_empty()) {
+                if !prefix.is_empty() { prefix.push('/'); }
+                prefix.push_str(seg);
+                add_tokens(areas.entry(prefix.clone()).or_default(), w);
+            }
+        }
+    }
+    t
+}
+
+/// The board step whose git worktree (`worktree::dir`) a chat runs in: its paths are relative to that folder, not to the project.
+pub fn chat_worktree(project: &str, cwd: &str, board_step: Option<u32>) -> Option<u32> {
+    board_step.filter(|id| same_path(cwd, &crate::worktree::dir(std::path::Path::new(project), *id).to_string_lossy()))
+}
+
+/// Whether a board step's git worktree `dir` may go now that a chat of the step was deleted from the dashboard: the board is done with
+/// the step (ticked off and its check passed, so its branch is merged) and no chat that is still listed lives in that folder
+/// (a retry or a fix shares it, and a closed chat can be picked back up there).
+pub fn worktree_done_with(step: Option<&crate::board::Step>, check: Option<&crate::board::StepCheck>, dir: &str, listed_cwds: &[&str]) -> bool {
+    let d = norm_path(dir);
+    step.is_some_and(|s| s.worktree && s.status == crate::board::Status::Done) && check.is_some_and(|c| c.phase == crate::board::CheckPhase::Passed)
+        && !listed_cwds.iter().any(|c| { let c = norm_path(c); c == d || c.starts_with(&format!("{d}\\")) })
+}
+
+/// A chat's touched paths with the ones outside its step's `Files:` (`files`: None = no step or an unreadable line: nothing is out of scope).
+pub fn chat_changes(touched: Vec<String>, files: Option<&[String]>) -> ChatChanges {
+    let out_of_scope = match files {
+        None => vec![],
+        Some([]) => crate::changes::out_of_scope(&touched, "Files: none"),
+        Some(f) => crate::changes::out_of_scope(&touched, &format!("Files: {}", f.join(", "))),
+    };
+    ChatChanges { touched, out_of_scope }
+}
+
+/// A chat link as the UI shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkView { pub a: String, pub b: String, pub budget: u32, pub max_budget: u32, pub queued: usize }
+
+/// The board automation, as the UI shows it (see `board::auto_step`).
+#[derive(Clone, Debug, Default)]
+pub struct BoardAuto {
+    /// Projects whose board has auto-advance on.
+    pub on: HashSet<String>,
+    /// A plan limit is at 90%+ and "Start now anyway" wasn't pressed: nothing new starts.
+    pub pause: Option<crate::board::Pause>,
+    /// Steps that start by themselves when the pause ends: project path -> step ids.
+    pub held: HashMap<String, Vec<u32>>,
+    /// Limit-stopped steps that continue by themselves, and about when (ms): project path -> step id.
+    pub resume_at: HashMap<String, HashMap<u32, f64>>,
+    /// Each step's check: where it stands, the attempt (effort / model / fix rounds) and the last result. Project path -> step id.
+    pub checks: HashMap<String, HashMap<u32, crate::board::StepCheck>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatView {
+    pub alive: bool,
+    pub busy: bool,
+    pub draft: String,
+    pub pending: Vec<Pending>,
+    pub error: Option<String>,
+    pub permission_mode: String,
+    pub queued: usize,
+    /// Model the running process uses (alias or full id), as last reported.
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FeedView {
+    pub session_id: String,
+    pub feed: Vec<FeedItem>,
+    pub chat: Option<ChatView>,
+    pub model: Option<String>,
+    pub subagents: Vec<Subagent>,
+    pub stats: crate::transcript::Stats,
+    pub version: u64,
+}
+
+/// A dashboard chat's live state, for the phone page.
+pub struct PhoneChat { pub alive: bool, pub busy: bool, pub pending: Vec<Pending>, pub queued: usize, pub mode: String, pub error: Option<String> }
+
+#[derive(Clone, Debug)]
+pub struct Toast { pub text: String, pub error: bool, pub at: Instant }
+
+/// Something the user may want to hear about (a session finished or needs them).
+#[derive(Clone, Debug)]
+pub struct Notice { pub session_id: String, pub level: Level }
+
+type Job = Box<dyn FnOnce(&Backend) + Send>;
+
+struct Sess {
+    session_id: String,
+    pid: u32,
+    cwd: String,
+    kind: String,
+    bg_id: Option<String>,
+    live: bool,
+    status: String,
+    name: Option<String>,
+    started_at: f64,
+    bridge: Option<String>,
+    chat: Option<ChatRef>,
+}
+
+pub struct Backend {
+    pub snapshot: RwLock<Arc<Snapshot>>,
+    pub feed: RwLock<Arc<FeedView>>,
+    pub toasts: Mutex<Vec<Toast>>,
+    pub notices: Mutex<Vec<Notice>>,
+    selected: Mutex<Option<String>>,
+    pub chats: Chats,
+    transcripts: Mutex<Transcripts>,
+    usage: Mutex<UsageScanner>,
+    usage_last: Mutex<crate::usage::UsageSummary>, // last summary; build_state shows it while a scan holds `usage`
+    history: Mutex<Arc<crate::history::TokenHistory>>,
+    /// Saved token totals per chat (`History::per_session`), refreshed with `history`.
+    history_sessions: Mutex<Arc<HashMap<String, crate::history::Tokens>>>,
+    bg_list: Mutex<Vec<Value>>,
+    closed: Mutex<(Instant, Vec<Value>)>,
+    titles: Mutex<Titles>,
+    fable: Mutex<(bool, Option<String>, f64)>, // running, error, last try
+    /// Latest `claude logs` output: (bg id, text). None while a fetch is running.
+    pub logs: Mutex<Option<(String, String)>>,
+    /// Generation and bg id of the newest `fetch_logs` request; older replies are dropped.
+    logs_req: Mutex<(u64, String)>,
+    /// Sends that failed on the worker: (draft key, original text), so the UI can put the text back.
+    pub failed_sends: Mutex<Vec<(String, String, Vec<crate::attach::Image>)>>,
+    /// Session ids the UI should select (a new chat started, or the open chat changed id).
+    select_queue: Mutex<Vec<String>>,
+    /// Slow user actions (sends, chat-meta and project writes) run here, one at a time and in order.
+    jobs: Mutex<Sender<Job>>,
+    poke: Mutex<Sender<()>>,
+    pub repaint: Arc<dyn Fn() + Send + Sync>,
+    last_levels: Mutex<HashMap<String, Level>>,
+    live_ids: Mutex<HashSet<String>>,
+    pub quitting: AtomicBool,
+    /// Set by the UI; when hidden in the tray we poll less often.
+    pub visible: AtomicBool,
+    /// When the phone page last asked for something (ms); while recent, poll at the visible rate even if hidden.
+    pub phone_seen: AtomicU64,
+    /// Old id -> new id for chats whose session id changed, so a phone still showing the old id follows along.
+    pub phone_remap: Mutex<HashMap<String, String>>,
+    state_sig: Mutex<u64>,
+    boards: Mutex<crate::board::Cache>,
+    /// Boards with auto-advance on: project path -> the (mode, model) their chats start with. Saved in `board-auto.json`.
+    board_auto: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
+    /// What the automation remembers per board. In memory only: a restart starts nothing unasked.
+    board_mem: Mutex<HashMap<String, crate::board::AutoMem>>,
+    /// "Start now anyway": the limit pause is ignored until this time (ms).
+    board_override: AtomicU64,
+    /// Agent picked on the dev board for a step, over the one its `Agent:` line suggests ("" = no agent). Memory only.
+    board_agent: Mutex<HashMap<(String, u32), String>>,
+    feed_key: Mutex<String>,
+    links: Mutex<crate::links::Links>,
+    /// (chat, peer) pairs whose chat was already told how to reach the peer. Memory only: after a restart it is told once more.
+    link_told: Mutex<HashSet<(String, String)>>,
+    topics: Mutex<Arc<crate::topics::Topics>>,
+    plans: Mutex<Arc<crate::plan::Plans>>,
+    /// Console entries per chat, refreshed by their own thread; (hash of what changed, entries).
+    console_out: Mutex<(u64, Arc<HashMap<String, Vec<crate::console::Entry>>>)>,
+    /// Parsed transcript tail per chat, reused while the file is unchanged: (len, mtime) -> entries.
+    console_parsed: Mutex<HashMap<String, ((u64, u64), Vec<crate::console::Entry>)>>,
+    /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
+    changes_out: Mutex<(u64, Arc<HashMap<String, ChatChanges>>)>,
+    /// Touched paths per chat, reused while its transcript is unchanged: (len, mtime, project) -> paths.
+    changes_parsed: Mutex<HashMap<String, ((u64, u64, String), Vec<String>)>>,
+    /// The `git diff` asked for with `request_diff`: (chat id, text; None while git runs).
+    pub chat_diff: Mutex<Option<(String, Option<String>)>>,
+    /// Chats kept until deleted (`kept-chats.json`).
+    kept: Mutex<KeptChats>,
+    /// Picture jobs (ComfyUI) and the gallery; see the "Images" section.
+    images: Mutex<ImgState>,
+    me: std::sync::Weak<Backend>,
+}
+
+/// Set by `--shot`: a read-only instance that must not spend tokens (no AI titles, no Fable checks).
+pub static PASSIVE: AtomicBool = AtomicBool::new(false);
+/// Set only by `--phone-selftest live`: lets `phone_send` through while PASSIVE.
+pub static PHONE_LIVE: AtomicBool = AtomicBool::new(false);
+/// Set by `main` for the one real dashboard (single instance, not `--shot`/selftests/`--bench`): on start it finds the
+/// chat hosts still running from before and reattaches them. Another copy must not: a new attach drops the old client.
+pub static REATTACH: AtomicBool = AtomicBool::new(false);
+
+
+impl Backend {
+    pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        if !PASSIVE.load(Ordering::Relaxed) { import_web_titles(); }
+        let (tx, rx) = channel();
+        let (jtx, jrx) = channel::<Job>();
+        let b = Arc::new_cyclic(|me| Backend {
+            feed_key: Mutex::new(String::new()),
+            me: me.clone(),
+            snapshot: RwLock::new(Arc::new(Snapshot::default())),
+            feed: RwLock::new(Arc::new(FeedView::default())),
+            toasts: Mutex::new(vec![]),
+            notices: Mutex::new(vec![]),
+            selected: Mutex::new(None),
+            chats: Chats::default(),
+            transcripts: Mutex::new(Transcripts::default()),
+            usage: Mutex::new(UsageScanner::default()),
+            usage_last: Mutex::new(Default::default()),
+            history: Mutex::new(Arc::new(Default::default())),
+            history_sessions: Mutex::new(Arc::new(HashMap::new())),
+            bg_list: Mutex::new(vec![]),
+            closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
+            titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
+            fable: Mutex::new((false, None, 0.0)),
+            logs: Mutex::new(None),
+            logs_req: Mutex::new((0, String::new())),
+            failed_sends: Mutex::new(vec![]),
+            select_queue: Mutex::new(vec![]),
+            jobs: Mutex::new(jtx),
+            poke: Mutex::new(tx),
+            repaint,
+            last_levels: Mutex::new(HashMap::new()),
+            live_ids: Mutex::new(HashSet::new()),
+            quitting: AtomicBool::new(false),
+            visible: AtomicBool::new(true),
+            phone_seen: AtomicU64::new(0),
+            phone_remap: Mutex::new(HashMap::new()),
+            state_sig: Mutex::new(0),
+            boards: Mutex::new(Default::default()),
+            board_auto: Mutex::new(load_board_auto()),
+            board_mem: Mutex::new(load_board_mem()),
+            board_override: AtomicU64::new(0),
+            board_agent: Mutex::new(HashMap::new()),
+            links: Mutex::new(crate::links::Links::load(&links_file())),
+            link_told: Mutex::new(HashSet::new()),
+            topics: Mutex::new(Arc::new(crate::topics::Topics::load(&topics_file()))),
+            plans: Mutex::new(Arc::new(crate::plan::Plans::load(&plans_file()))),
+            console_out: Mutex::new((0, Arc::new(HashMap::new()))),
+            console_parsed: Mutex::new(HashMap::new()),
+            changes_out: Mutex::new((0, Arc::new(HashMap::new()))),
+            changes_parsed: Mutex::new(HashMap::new()),
+            chat_diff: Mutex::new(None),
+            kept: Mutex::new(KeptChats::load(&kept_file())),
+            images: Mutex::new(ImgState { next_id: now_ms() as u64, ..Default::default() }),
+        });
+        b.clone().spawn_threads(rx, jrx);
+        b
+    }
+
+    fn spawn_threads(self: Arc<Self>, rx: Receiver<()>, jobs: Receiver<Job>) {
+        // Action worker: holds only a weak ref so it never keeps the backend alive.
+        { let me = self.me.clone(); std::thread::spawn(move || {
+            for job in jobs { let Some(b) = me.upgrade() else { return }; job(&b); }
+        }); }
+        // `claude agents --json --all`: the only source of "needs input"; slow, so its own thread.
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            let mut c = claude_cmd(); c.args(["agents", "--json", "--all"]);
+            if let Some((_, stdout, _)) = run_timeout(c, None, 20) {
+                if let Ok(Value::Array(list)) = serde_json::from_slice::<Value>(&stdout) { *b.bg_list.lock().unwrap() = list; b.poke(); }
+            }
+            // Nothing live (no session file, no running background job): only an unseen new session could change the answer,
+            // and that shows up in the session files at once, so look rarely. Wakes early as soon as something is live.
+            let idle = b.live_ids.lock().unwrap().is_empty();
+            let wait = if idle { 60 } else if b.fast_poll() { 6 } else { 15 };
+            for _ in 0..wait {
+                std::thread::sleep(Duration::from_secs(1));
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                if idle && !b.live_ids.lock().unwrap().is_empty() { break; }
+            }
+        }); }
+        // Saved gallery of pictures: read once, off the UI thread.
+        { let me = self.me.clone(); std::thread::spawn(move || { if let Some(b) = me.upgrade() { b.images_load(); } }); }
+        // Token usage: incremental scan of every transcript. The state is saved (at most once a minute; a `--shot` copy only
+        // reads it) so a start reads only what was appended since, not the whole week again.
+        { let b = self.clone(); std::thread::spawn(move || { crate::util::background_priority();
+            let path = crate::usage::file();
+            let passive = PASSIVE.load(Ordering::Relaxed);
+            let loaded = UsageScanner::load(&path);
+            *b.usage.lock().unwrap() = loaded;
+            let mut saved: Option<Instant> = None;
+            loop {
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                let bytes = { let mut u = b.usage.lock().unwrap(); u.scan(); if !passive && saved.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) { u.take_dirty_bytes() } else { None } };
+                if let Some(bytes) = bytes { let _ = write_atomic(&path, &bytes); saved = Some(Instant::now()); }
+                std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 5 } else { 20 }));
+            }
+        }); }
+        // Token history: every transcript once (several GB, so its own thread and lock), then only what's appended.
+        // Saved at most once a minute; a `--shot` copy only shows the saved file.
+        { let b = self.clone(); std::thread::spawn(move || {
+            use crate::history::{History, file, local_offset_ms};
+            crate::util::background_priority();
+            let path = file();
+            let mut h = History::load(&path);
+            let passive = PASSIVE.load(Ordering::Relaxed);
+            *b.history.lock().unwrap() = Arc::new(h.view(now_ms(), local_offset_ms(), passive));
+            *b.history_sessions.lock().unwrap() = Arc::new(h.per_session());
+            let mut saved: Option<Instant> = None;
+            loop {
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                if !passive {
+                    h.scan();
+                    if h.dirty() && saved.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) { h.save(&path); saved = Some(Instant::now()); }
+                }
+                *b.history.lock().unwrap() = Arc::new(h.view(now_ms(), local_offset_ms(), true));
+                *b.history_sessions.lock().unwrap() = Arc::new(h.per_session());
+                b.poke();
+                std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 30 } else { 120 }));
+            }
+        }); }
+        // Shell commands per chat (`console.rs`): parsed from the transcript tail, live output read from the task files.
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            b.console_tick();
+            std::thread::sleep(Duration::from_secs(if b.fast_poll() { 3 } else { 20 }));
+        }); }
+        // Files each recent chat touched (`changes.rs`): parsed from the transcripts, reused while a transcript is unchanged.
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            b.changes_tick();
+            std::thread::sleep(Duration::from_secs(if b.fast_poll() { 4 } else { 20 }));
+        }); }
+        // Fable weekly limit check (only when the shared reading is stale; the Node dashboard shares the file).
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            b.maybe_check_fable();
+            std::thread::sleep(Duration::from_secs(300));
+        }); }
+        // Main loop: rebuild the feed of the open session often, the full state every ~1.5s or when poked.
+        { let b = self.clone(); std::thread::spawn(move || {
+            // Chats whose host outlived the last dashboard come back first, so the first snapshot (and the board
+            // automation) already sees them running; only chats whose host is really gone read as ended.
+            // The pings and replays can take seconds, so a first snapshot (without the board automation, which must not
+            // act before it knows which chats are running) fills the window first.
+            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.build_state(true); (b.repaint)(); b.reattach_hosts(); }
+            let mut last_full = Instant::now() - Duration::from_secs(10);
+            let mut last_feed_key = String::new();
+            let mut last_links = Instant::now();
+            loop {
+                let poked = rx.recv_timeout(Duration::from_millis(250)).is_ok();
+                while rx.try_recv().is_ok() {}
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); b.links_tick(); b.areas_tick(); }
+                // A poke usually means you did something in the open chat: show it before the slower full rebuild.
+                if poked { let key = b.build_feed(); if key != last_feed_key { last_feed_key = key; (b.repaint)(); } }
+                let every = if b.fast_poll() { 1500 } else { 4000 };
+                if poked || last_full.elapsed() >= Duration::from_millis(every) {
+                    b.build_state(false);
+                    last_full = Instant::now();
+                }
+                let key = b.build_feed();
+                if key != last_feed_key { last_feed_key = key; (b.repaint)(); }
+            }
+        }); }
+    }
+
+    /// Window shown, or the phone page asked for something in the last minute.
+    pub fn fast_poll(&self) -> bool {
+        self.visible.load(Ordering::Relaxed) || now_ms() - (self.phone_seen.load(Ordering::Relaxed) as f64) < 60_000.0
+    }
+
+    /// Feed for the phone page: read straight from the transcript, without touching which chat the PC has open.
+    /// Same cache key as `build_feed`, so it's cheap. Returns (summary, chat busy, pending approvals).
+    pub fn phone_feed(&self, id: &str) -> (Option<Arc<Summary>>, Option<PhoneChat>) {
+        self.phone_seen.store(now_ms() as u64, Ordering::Relaxed);
+        let sum = self.transcripts.lock().unwrap().summarize(id, 80, 6000);
+        let chat = self.chats.get(id).map(|c| { let g = c.lock().unwrap();
+            PhoneChat { alive: g.alive, busy: g.busy, pending: g.pending.clone(), queued: g.queue.len(), mode: g.permission_mode.clone(), error: g.error.clone() } });
+        (sum, chat)
+    }
+
+    /// Phone send: same path as the composer, but run on the action worker (so it can't race a PC send)
+    /// and the result comes back to the caller instead of a PC toast. A phone-started chat doesn't open on the PC.
+    pub fn phone_send(&self, session_id: Option<&str>, text: &str, cwd: Option<&str>, mode: Option<String>, model: Option<String>) -> Result<String, String> {
+        // No-tokens runs (--phone-selftest, --shot) never start or reply to a chat, except `--phone-selftest live`.
+        if PASSIVE.load(Ordering::Relaxed) && !PHONE_LIVE.load(Ordering::Relaxed) { return Err("Sending is off in a no-tokens run".into()); }
+        let (tx, rx) = channel();
+        let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
+        self.job(move |b| { let r = b.chat_send_now(sid.as_deref(), &text, &[], cwd.as_deref(), mode, model, vec![], None, false); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); (b.repaint)(); });
+        rx.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| Err("The dashboard took too long to start the chat".into()))
+    }
+
+    /// Phone answer to a permission prompt or question; errors go back to the phone.
+    pub fn phone_answer(&self, id: &str, request_id: &str, allow: bool, always: bool, message: Option<&str>) -> Result<(), String> {
+        let r = match self.chats.get(id) { Some(c) => c.lock().unwrap().answer(request_id, allow, always, message), None => Err("That request is no longer waiting".into()) };
+        self.feed_key.lock().unwrap().clear();
+        self.poke();
+        r
+    }
+
+    /// Stop the current turn from the phone.
+    pub fn phone_interrupt(&self, id: &str) -> bool {
+        match self.chats.get(id) { Some(c) => { c.lock().unwrap().interrupt(); self.poke(); true } None => false }
+    }
+
+    fn topic_edit(&self, f: impl FnOnce(&mut crate::topics::Topics) -> Result<Option<crate::topics::Remap>, String> + Send + 'static, project: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |s| {
+            let r = { let mut g = s.topics.lock().unwrap(); let mut t = (**g).clone(); let r = f(&mut t); if r.is_ok() { *g = Arc::new(t); } r };
+            match r {
+                Ok(remap) => { s.save_topics(); if let Some(r) = remap { s.apply_topic_remap(&project, &r); } s.feed_key.lock().unwrap().clear(); s.poke(); (s.repaint)(); }
+                Err(e) => s.toast(e, true),
+            }
+        });
+    }
+
+    pub fn topic_add(&self, project: &str, path: &str) { let p = path.to_string(); let pr = project.to_string(); self.topic_edit(move |t| t.add(&pr, &p).map(|_| None), project); }
+    pub fn topic_rename(&self, project: &str, path: &str, new_name: &str) { let (p, n, pr) = (path.to_string(), new_name.to_string(), project.to_string()); self.topic_edit(move |t| t.rename(&pr, &p, &n).map(Some), project); }
+    pub fn topic_move(&self, project: &str, path: &str, new_parent: &str) { let (p, n, pr) = (path.to_string(), new_parent.to_string(), project.to_string()); self.topic_edit(move |t| t.move_to(&pr, &p, &n).map(Some), project); }
+    pub fn topic_delete(&self, project: &str, path: &str) { let (p, pr) = (path.to_string(), project.to_string()); self.topic_edit(move |t| t.delete(&pr, &p).map(Some), project); }
+
+    pub fn plan_add_part(&self, project: &str, area: &str, title: &str) { let (p, a, t) = (project.to_string(), area.to_string(), title.to_string()); self.plan_edit(move |pl| pl.add_part(&p, &a, &t).map(|_| ())); }
+    pub fn plan_update_part(&self, project: &str, area: &str, id: u32, u: crate::plan::PartUpdate) { let (p, a) = (project.to_string(), area.to_string()); self.plan_edit(move |pl| pl.update_part(&p, &a, id, u)); }
+    pub fn plan_remove_part(&self, project: &str, area: &str, id: u32) { let (p, a) = (project.to_string(), area.to_string()); self.plan_edit(move |pl| if pl.remove_part(&p, &a, id) { Ok(()) } else { Err("No such part".into()) }); }
+
+    fn arc(&self) -> Arc<Backend> { self.me.upgrade().expect("backend alive") }
+
+    pub fn poke(&self) { let _ = self.poke.lock().unwrap().send(()); }
+
+    pub fn select(&self, id: Option<String>) {
+        *self.selected.lock().unwrap() = id;
+        self.feed_key.lock().unwrap().clear(); // force a fresh FeedView (new version) for every selection
+        self.poke();
+    }
+
+    pub fn toast(&self, text: impl Into<String>, error: bool) {
+        self.toasts.lock().unwrap().push(Toast { text: text.into(), error, at: Instant::now() });
+        (self.repaint)();
+    }
+
+    /// Queue slow work for the action worker (in order, off the UI thread).
+    fn job(&self, f: impl FnOnce(&Backend) + Send + 'static) { let _ = self.jobs.lock().unwrap().send(Box::new(f)); }
+
+    /// Next session the UI should select, if any (new chats, and the open chat changing id).
+    pub fn take_select(&self) -> Option<String> {
+        let mut q = self.select_queue.lock().unwrap();
+        if q.is_empty() { None } else { Some(q.remove(0)) }
+    }
+
+    /// Sends that failed since the last call: (draft key, text) so the UI can restore the draft.
+    pub fn take_failed_sends(&self) -> Vec<(String, String, Vec<crate::attach::Image>)> { std::mem::take(&mut *self.failed_sends.lock().unwrap()) }
+
+    /// `stop_chats` = false (tray "Restart"): leave the chat hosts running; the next start reattaches them.
+    pub fn shutdown(&self, stop_chats: bool) {
+        self.quitting.store(true, Ordering::Relaxed);
+        if stop_chats { self.chats.stop_all(); }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn image_errors_in_words() {
+        assert!(super::image_error_text("ComfyUI error: [[\"execution_error\", {\"exception_message\": \"CUDA Out of memory\"}]]").contains("ran out of memory"));
+        assert!(super::image_error_text("can't reach ComfyUI at truenas:8188: timed out").ends_with("Is ComfyUI running?"));
+        assert!(super::image_error_text(&"x".repeat(900)).chars().count() < 450);
+    }
+
+    /// By hand against the real server (`cargo test images_live -- --ignored --nocapture`): a text-to-image job, then an edit of its result
+    /// read from the share, both through the code the Images panel's Run uses. Thumbnails written under ids 1 and 2 are removed again.
+    #[test]
+    #[ignore]
+    fn images_live() {
+        use crate::images_view::{RefPick, Size};
+        let req = super::ImgReq { id: 1, prompt: "a small orange cat sitting on a windowsill, soft light".into(), size: Size::Square, denoise: None, reference: None };
+        let made = super::image_job(&req, |n| println!("note: {n}"), || true).unwrap();
+        println!("gen: {}x{} seed {} {:.0}s {}", made.size.0, made.size.1, made.seed, made.secs, made.path);
+        assert_eq!(made.size, (1024, 1024));
+        let req = super::ImgReq { id: 2, prompt: "the same cat at night, moonlight".into(), size: Size::Square, denoise: Some(0.55),
+            reference: Some(RefPick { name: "made.png".into(), path: Some(made.path.clone()), image: None }) };
+        let edit = super::image_job(&req, |n| println!("note: {n}"), || true).unwrap();
+        println!("edit: {}x{} seed {} {:.0}s {} from {:?}", edit.size.0, edit.size.1, edit.seed, edit.secs, edit.path, edit.reference);
+        assert_eq!(edit.denoise, Some(0.55));
+        assert!(super::image_thumb_file(1).is_file() && super::image_thumb_file(2).is_file());
+        for id in [1, 2] { let _ = std::fs::remove_file(super::image_thumb_file(id)); }
+    }
+
+    #[test]
+    fn inbox_to_delivery() {
+        use crate::links::{Links, write_inbox_file, format_delivery, Who};
+        let d = std::env::temp_dir().join(format!("inbox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut l = Links::default();
+        l.add("a", "b", 0.0).unwrap();
+        write_inbox_file(&d, "a", "b", "hello b", 1.0).unwrap();
+        write_inbox_file(&d, "a", "zzz", "nobody linked", 2.0).unwrap();   // refused: no link
+        write_inbox_file(&d, "b", "a", "   ", 3.0).unwrap();                // refused: empty
+        std::fs::write(d.join("junk.json"), "not json").unwrap();            // unreadable: just removed
+        let (ok, refused) = super::drain_inbox(&mut l, &d, 5.0);
+        assert_eq!(ok, 1);
+        assert_eq!(refused.len(), 2);
+        assert!(crate::links::list_inbox(&d).is_empty(), "every file is consumed");
+        assert_eq!(l.find("a", "b").unwrap().budget, crate::links::DEFAULT_BUDGET - 1);
+        // target mid-turn: stays queued; unknown: dropped; idle: delivered with the label
+        let (r, gone) = l.take_ready(&|_| Some(true));
+        assert!(r.is_empty() && gone.is_empty() && l.queued_for("b") == 1);
+        let (r, _) = l.take_ready(&|_| Some(false));
+        assert_eq!(r.len(), 1);
+        let text = format_delivery(&r[0], &Who { name: "Chat A".into(), project: "Proj".into() });
+        assert!(text.contains("Chat A") && text.contains("NOT from the user") && text.contains("hello b"));
+        assert_eq!(l.queued_for("b"), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn topic_remap_reaches_chat_meta_and_plans() {
+        use crate::topics::{Remap, Topics};
+        use serde_json::json;
+        let mut t = Topics::default();
+        t.add("P", "UI/Home").unwrap();
+        let meta = json!({
+            "c1": { "topic": "UI/Home", "topicProject": "P" },
+            "c2": { "topic": "UI", "topicProject": "P" },
+            "c3": { "topic": "UI/Home", "topicProject": "OTHER" },
+            "c4": { "name": "no topic" },
+        });
+        let r = t.rename("P", "UI", "Front").unwrap();
+        let mut ch = super::remap_meta_topics(&meta, "P", &r); ch.sort();
+        assert_eq!(ch, vec![("c1".to_string(), "Front/Home".to_string()), ("c2".to_string(), "Front".to_string())]);
+        // delete: chats land in the parent
+        let r = t.delete("P", "Front/Home").unwrap();
+        let meta2 = json!({ "c1": { "topic": "Front/Home", "topicProject": "P" } });
+        assert_eq!(super::remap_meta_topics(&meta2, "P", &r), vec![("c1".to_string(), "Front".to_string())]);
+        // a plan area follows the same remap
+        let mut p = crate::plan::Plans::default();
+        p.add_part("P", "UI/Home", "x").unwrap();
+        p.remap("P", &Remap { from: "UI".into(), to: "Front".into() });
+        assert_eq!(p.parts("P", "Front/Home").len(), 1);
+    }
+
+    #[test]
+    fn project_keys_and_area_chat() {
+        use super::{project_key, last_action_line, Project};
+        let ps = vec![Project { name: "A".into(), path: "D:/a".into() }, Project { name: "AB".into(), path: "D:/a/b".into() }];
+        assert_eq!(project_key(&ps, r"D:\a").as_deref(), Some("D:/a"));
+        assert_eq!(project_key(&ps, "d:/A/b/src").as_deref(), Some("D:/a/b"));
+        assert_eq!(project_key(&ps, "D:/ab"), None);
+        assert_eq!(project_key(&ps, "E:/a"), None);
+        assert_eq!(last_action_line(None, Some("Last: x")).as_deref(), Some("Last: x"));
+        assert_eq!(last_action_line(None, Some("")), None);
+    }
+
+    #[test]
+    fn kept_chats_delete_and_return() {
+        let mut k = super::KeptChats::default();
+        k.kept.insert("a".into());
+        assert!(!k.hides("a", false, 0.0), "not deleted: shown");
+        k.kept.remove("a"); k.deleted.insert("a".into(), 10_000.0);
+        assert!(k.hides("a", false, 9_000.0) && k.hides("a", false, 11_000.0), "idle, no activity since: stays hidden");
+        assert!(!k.hides("a", false, 20_000.0) && !k.deleted.contains_key("a"), "new activity: back, mark dropped");
+        k.deleted.insert("b".into(), 10_000.0);
+        assert!(!k.hides("b", true, 0.0) && k.deleted.is_empty(), "working / needs you again: back");
+        let j: super::KeptChats = serde_json::from_str("{}").unwrap();
+        assert!(j.kept.is_empty() && j.deleted.is_empty());
+    }
+
+    #[test]
+    fn board_checks_roundtrip_and_restart() {
+        use super::{check_from_json, check_to_json};
+        use crate::board::{CheckPhase as P, StepCheck};
+        use crate::gate::{Attempt, CheckResult, Outcome};
+        let c = StepCheck { phase: P::Fixing, attempt: Attempt { effort: Some("high".into()), model: Some("opus".into()), fixes: 1 }, retries: 2, command: "cargo test".into(),
+            result: Some(CheckResult { outcome: Outcome::Exited(101), tail: "boom".into(), files: vec!["src/a.rs".into()] }), at: 5.0 };
+        assert_eq!(check_from_json(&check_to_json(&c)), Some(c.clone()));
+        let timed = StepCheck { result: Some(CheckResult { outcome: Outcome::TimedOut, tail: "x".into(), files: vec![] }), phase: P::Paused("why".into()), ..c.clone() };
+        assert_eq!(check_from_json(&check_to_json(&timed)), Some(timed));
+        // A passed check keeps no output; a check cut short by a restart waits for the user.
+        let passed = check_from_json(&check_to_json(&StepCheck { phase: P::Passed, ..c.clone() })).unwrap();
+        assert_eq!((passed.phase, passed.result.map(|r| r.tail)), (P::Passed, Some(String::new())));
+        for phase in [P::Running, P::Waiting] { assert!(matches!(check_from_json(&check_to_json(&StepCheck { phase, ..c.clone() })).unwrap().phase, P::Paused(_))); }
+        assert_eq!(check_from_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn queue_json_round_trips_and_skips_what_cannot_resume() {
+        use crate::board::{Held, Resume};
+        use super::{json, queue_from_json, queue_to_json};
+        let held = vec![Held { id: 3, auto: true, mode: Some("auto".into()), model: None, at: Some(1.5e12) }, Held { id: 4, auto: false, mode: None, model: Some("opus".into()), at: None }];
+        let resume = vec![(7, Resume { session: "s7".into(), seen: 1.0e12, at: Some(1.5e12), sent: false })];
+        assert_eq!(queue_from_json(&queue_to_json(&held, &resume)), (held, resume));
+        // a continue time that is missing, or a session that isn't named, can't be used
+        let (h, r) = queue_from_json(&json!({ "held": [{ "auto": true }], "resume": [{ "id": 1, "session": "s", "at": null }, { "id": 2, "at": 5.0 }] }));
+        assert!(h.is_empty() && r.is_empty());
+    }
+
+    #[test]
+    fn board_chat_states() {
+        use crate::board::ChatState as C;
+        use super::{board_chat_state, is_limit_stop, Level};
+        assert!(is_limit_stop("rate_limit", "") && is_limit_stop("invalid_request", "You've hit your session limit") && !is_limit_stop("server_error", "Overloaded"));
+        assert_eq!([Level::Busy, Level::You, Level::Ready, Level::Done, Level::Failed].map(|l| board_chat_state(l, false)), [C::Busy, C::NeedsYou, C::Finished, C::Finished, C::Failed]);
+        assert_eq!(board_chat_state(Level::Failed, true), C::LimitHit);
+        // Only a stopped turn counts as hitting the limit.
+        assert_eq!(board_chat_state(Level::Busy, true), C::Busy);
+    }
+
+    #[test]
+    fn stop_labels() {
+        assert_eq!(super::stop_label("rate_limit", "You've hit your 5-hour limit · resets 8:20am (America/New_York)"), "Limit hit · resets 8:20am");
+        assert_eq!(super::stop_label("rate_limit", "You've hit your session limit"), "Limit hit");
+        assert_eq!(super::stop_label("authentication_failed", "Please run /login · API Error: 403"), "Stopped · login needed");
+        assert_eq!(super::stop_label("server_error", "Failed to refresh OAuth token"), "Stopped · error");
+    }
+    fn view(id: &str, cwd: &str, step: Option<u32>) -> super::SessionView {
+        super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(),
+            last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
+            saved_model: None, saved_effort: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false }
+    }
+    fn tok(out: u64) -> crate::history::Tokens { crate::history::Tokens { input: 1, output: out, cache_read: 0, cache_write: 0, requests: 1 } }
+
+    #[test]
+    fn tokens_per_step_and_area() {
+        use std::collections::HashMap;
+        let ps = vec![super::Project { name: "P".into(), path: "D:/p".into() }];
+        // "f" was cleared off the board: it no longer counts for step 7.
+        let sessions = vec![view("a", r"D:\p", Some(7)), view("b", "D:/p", Some(7)), view("c", "D:/p", None), view("d", "E:/other", Some(7)), view("e", "D:/p", Some(8)), super::SessionView { board_gone: true, ..view("f", "D:/p", Some(7)) }];
+        let per: HashMap<String, crate::history::Tokens> = [("a", 10), ("b", 5), ("c", 100), ("d", 999), ("f", 50)].iter().map(|(k, v)| (k.to_string(), tok(*v))).collect();
+        let topics: HashMap<String, String> = [("a", "Dev/Board"), ("c", "Dev"), ("d", "Dev")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let t = super::token_totals(&sessions, &ps, &topics, &per);
+        let steps = &t.by_step["D:/p"];
+        assert_eq!(steps[&7].output, 15, "two chats of step 7 add up; a chat outside every project and a chat with no totals add nothing");
+        assert_eq!(steps[&7].requests, 2);
+        assert!(!steps.contains_key(&8), "no saved totals for e");
+        let areas = &t.by_area["D:/p"];
+        assert_eq!(areas["Dev/Board"].output, 10);
+        assert_eq!(areas["Dev"].output, 110, "a chat counts in its area and every parent above it");
+        assert!(!t.by_step.contains_key("E:/other") && !t.by_area.contains_key("E:/other"));
+    }
+
+    #[test]
+    fn changes_out_of_scope_follows_the_step_files() {
+        let touched = vec!["src/a.rs".to_string(), "src/b.rs".to_string(), "docs/x.md".to_string()];
+        assert!(super::chat_changes(touched.clone(), None).out_of_scope.is_empty(), "no step or unreadable line: nothing to judge");
+        let c = super::chat_changes(touched.clone(), Some(&["src/a.rs".to_string(), "docs/".to_string()]));
+        assert_eq!(c.out_of_scope, vec!["src/b.rs".to_string()]);
+        assert_eq!(c.touched, touched);
+        assert_eq!(super::chat_changes(touched.clone(), Some(&[])).out_of_scope, touched, "Files: none = everything is out of scope");
+    }
+
+    #[test]
+    fn worktree_chat_changes_are_relative_to_its_worktree() {
+        use serde_json::json;
+        let (project, cwd) =("D:\\Proj", "D:\\Proj\\.worktrees\\board-7");
+        let lines = vec![json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"Edit","input":{"file_path":"D:\\Proj\\.worktrees\\board-7\\src\\x.rs"}}]}})];
+        let root = |step| if super::chat_worktree(project, cwd, step).is_some() { cwd } else { project };
+        let c = super::chat_changes(crate::changes::touched(&lines, root(Some(7))), Some(&["src/x.rs".to_string()]));
+        assert_eq!(c.touched, vec!["src/x.rs".to_string()], "listed as the step names it, not under .worktrees/");
+        assert!(c.out_of_scope.is_empty(), "{:?}", c.out_of_scope);
+        assert_eq!(super::chat_worktree(project, "d:/proj/.worktrees/board-7/", Some(7)), Some(7), "slashes and case don't matter");
+        assert_eq!(super::chat_worktree(project, project, Some(7)), None, "a step's chat in the project folder");
+        assert_eq!(super::chat_worktree(project, cwd, None), None, "not a board chat");
+        assert_eq!(super::chat_worktree(project, cwd, Some(8)), None, "another step's folder");
+    }
+
+    #[test]
+    fn a_worktree_goes_only_when_the_board_is_done_with_it() {
+        use crate::board::{parse, CheckPhase as P, StepCheck};
+        let mk = |phase| StepCheck { phase, attempt: crate::gate::Attempt::new(None, None), retries: 0, command: String::new(), result: None, at: 0.0 };
+        let b = parse("# Board: t\n\n## [x] 1. a\nWorktree: yes\n\n## [~] 2. b\nWorktree: yes\n\n## [x] 3. c\n");
+        let (dir, ok) = ("D:\\Proj\\.worktrees\\board-1", super::worktree_done_with);
+        assert!(ok(b.step(1), Some(&mk(P::Passed)), dir, &[]), "done, merged, no chat left in it");
+        assert!(ok(b.step(1), Some(&mk(P::Passed)), dir, &["D:\\Proj", "D:\\Proj\\.worktrees\\board-12"]), "chats elsewhere don't hold it");
+        assert!(!ok(b.step(1), Some(&mk(P::Passed)), dir, &["d:/proj/.worktrees/board-1/"]), "another chat of the step (a retry, a fix) is still listed there");
+        assert!(!ok(b.step(1), Some(&mk(P::Passed)), dir, &["D:\\Proj\\.worktrees\\board-1\\src"]), "...or in a folder of it");
+        assert!(!ok(b.step(1), None, dir, &[]), "ticked off by hand: the board never merged it");
+        assert!(!ok(b.step(1), Some(&mk(P::Running)), dir, &[]), "its check is running again");
+        assert!(!ok(b.step(1), Some(&mk(P::Paused("merging board/1 failed".into()))), dir, &[]), "the merge didn't go through");
+        assert!(!ok(b.step(2), Some(&mk(P::Passed)), dir, &[]), "not ticked off yet");
+        assert!(!ok(b.step(3), Some(&mk(P::Passed)), dir, &[]), "not a worktree step");
+        assert!(!ok(None, Some(&mk(P::Passed)), dir, &[]), "the step is off the board");
+    }
+}
