@@ -75,7 +75,13 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// Home view: right panel (chat / inspector) width the user dragged out (None = automatic).
     pub home_w: Option<f32>,
     /// Text box heights the user dragged out (`look::size_grip`), by box kind.
-    pub box_h: crate::look::BoxHeights }
+    pub box_h: crate::look::BoxHeights,
+    /// Top bar plan meters: bar length the user dragged out (drag the meters' left edge).
+    pub meter_bar: f32,
+    /// Panel open when the app last ran ("s:<chat id>", "b:<project>", "usage", "images", "" = none); reopened on start.
+    pub last_sel: String,
+    /// Public mode: the home view shows demo data instead of the real projects and chats.
+    pub public: bool }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -88,13 +94,16 @@ impl Prefs {
             closed_boards: v["closedBoards"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
             home_w: v["homePanelW"].as_f64().map(|w| w as f32).filter(|w| w.is_finite() && *w > 0.0),
             box_h: v["boxHeights"].as_object().into_iter().flatten().filter_map(|(k, h)| h.as_f64().map(|h| (k.clone(), h as f32))).filter(|(_, h)| h.is_finite() && *h > 0.0).collect(),
+            meter_bar: v["meterBar"].as_f64().map(|w| w as f32).filter(|w| w.is_finite()).unwrap_or(crate::look::METER_BAR_DEFAULT).clamp(*crate::look::METER_BAR_RANGE.start(), *crate::look::METER_BAR_RANGE.end()),
+            last_sel: vstr(&v, "lastSel").unwrap_or("").into(),
+            public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "boxHeights": self.box_h }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.last_sel, "publicMode": self.public }));
     }
 }
 
@@ -127,6 +136,8 @@ pub struct Ui {
     add_project: Option<AddProject>,
     /// Rename dialog: (project path, name being edited).
     rename_project: Option<(String, String)>,
+    /// "Pause all" clicked: waiting on the confirm window.
+    confirm_pause_all: bool,
     shown_toasts: Vec<Toast>,
     focus_composer: bool,
     focus_search: bool,
@@ -141,6 +152,8 @@ pub struct Ui {
     starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
     sel_feed_version: u64, // feed version when the session was selected; older feeds are stale
     sel_at: Instant,
+    /// The last panel (`Prefs::last_sel`) has been reopened (or there was nothing to reopen).
+    sel_restored: bool,
     condensed: bool, set_condensed: Option<bool>, // chat density as the ••• menu shows it; a choice made there is applied after the home view is drawn
     text_focus_prev: bool, // a text field had focus at the end of the last frame (egui drops focus on Esc before we see it)
     popup_prev: bool, // a popup/menu was open at the end of the last frame
@@ -215,9 +228,9 @@ impl Ui {
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         Ui { b, md: CommonMarkCache::default(), sel: Sel::None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
-            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
+            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
-            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
+            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), sel_restored: false, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
             board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None, images: Default::default() }
     }
 
@@ -278,7 +291,27 @@ impl Ui {
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); s.history = Arc::new(crate::history::demo()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
+        // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
+        let public = self.prefs.public && self.demo.is_none();
+        if public {
+            if let Some((mut d, _)) = crate::home_demo::demo_by_name("home") { d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone(); snap = Arc::new(d); }
+            if matches!(self.sel, Sel::New(_) | Sel::Board(_) | Sel::Images) || matches!(&self.sel, Sel::Session(s) if !s.starts_with("home-")) { self.select(Sel::None); }
+        }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
+        // Reopen the panel that was open last time (a chat only once the snapshot knows it); then keep the pref in step with the selection.
+        if !self.sel_restored {
+            let passive = crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed);
+            let last = self.prefs.last_sel.clone();
+            if passive || self.demo.is_some() || self.sel != Sel::None || last.is_empty() { self.sel_restored = true; }
+            else if let Some(id) = last.strip_prefix("s:") { if snap.sessions.iter().any(|s| s.session_id == id) { self.select(Sel::Session(id.to_string())); self.sel_restored = true; } else if !snap.sessions.is_empty() { self.sel_restored = true; } }
+            else if let Some(p) = last.strip_prefix("b:") { self.select(Sel::Board(p.to_string())); self.sel_restored = true; }
+            else if last == "usage" { self.select(Sel::Usage); self.sel_restored = true; }
+            else if last == "images" { self.select(Sel::Images); self.sel_restored = true; }
+            else { self.sel_restored = true; }
+        } else {
+            let cur = match &self.sel { Sel::Session(id) => format!("s:{id}"), Sel::Board(p) => format!("b:{p}"), Sel::Usage => "usage".into(), Sel::Images => "images".into(), _ => String::new() };
+            if cur != self.prefs.last_sel && !matches!(self.sel, Sel::New(_)) { self.prefs.last_sel = cur; self.prefs.save(); }
+        }
         {
             self.shortcuts(ui, &snap);
             self.attention = attention(&snap);
@@ -290,7 +323,7 @@ impl Ui {
             });
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
             let mut home = std::mem::take(&mut self.home);
-            let (b, demo) = (self.b.clone(), self.demo.clone());
+            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone() }); // the home view's demo mode never acts on the backend
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
             // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).
             if let Sel::Session(id) = &self.sel { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| &s.session_id == id) { home.state().sel_chat = Some(id.clone()); } }
@@ -327,6 +360,7 @@ impl Ui {
             self.toasts(ui);
             self.add_project_window(ui);
             self.rename_project_window(ui);
+            self.confirm_pause_all_window(ui);
             self.logs_window(ui);
             let ctx = ui.ctx();
             self.text_focus_prev = ctx.text_edit_focused();
@@ -412,6 +446,7 @@ impl Ui {
                 if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); ui.close(); }
                 for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); ui.close(); } }
             });
+            if ui.button(if self.prefs.public { "◉ Public mode (turn off)" } else { "○ Public mode" }).on_hover_text("Shows a demo instead of your real projects and chats, for screen sharing").clicked() { self.prefs.public = !self.prefs.public; self.prefs.save(); ui.close(); }
             ui.separator();
             if ui.button(if self.sel == Sel::Images { "Images (close)" } else { "Images…" }).on_hover_text("Make or change pictures on your ComfyUI").clicked() { self.select(if self.sel == Sel::Images { Sel::None } else { Sel::Images }); ui.close(); }
             if ui.button("+ Add a project…").clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
@@ -444,7 +479,7 @@ impl Ui {
             crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let working = self.b.busy_chat_count();
-        if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, true).on_hover_text("Stop every chat that is working right now").clicked() { self.b.chat_interrupt_all(); }
+        if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, true).on_hover_text("Stop every chat that is working right now").clicked() { self.confirm_pause_all = true; }
         let on = self.sel == Sel::Usage;
         if button(ui, "Usage", if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { self.select(if on { Sel::None } else { Sel::Usage }); }
         let on = matches!(self.sel, Sel::Board(_));
@@ -456,15 +491,24 @@ impl Ui {
         ui.add_space(6.0);
         // Slim plan meters (one thin bar and a percentage each); a click drops the full meters down: rings, tokens left, reset times.
         let lim = &snap.limits;
-        let items: Vec<(&str, f64)> = [("5h", &lim.five_hour), ("Week", &lim.seven_day), ("Fable", &lim.fable)].into_iter().filter_map(|(n, l)| l.as_ref().map(|l| (n, l.pct))).collect();
+        let now = now_ms();
+        let items: Vec<(&str, f64, Option<f64>)> = [("5h", &lim.five_hour, FIVE_HOUR_MS), ("Week", &lim.seven_day, WEEK_MS), ("Fable", &lim.fable, WEEK_MS)].into_iter()
+            .filter_map(|(n, l, win)| l.as_ref().map(|l| (n, l.pct, crate::usage::even_pace(l, win, now)))).collect();
         let w = ui.available_width();
         if w < 110.0 { return; } // no room on a small window: Usage has the numbers
-        let fit = (((w - 30.0) / 115.0) as usize).min(items.len()); // each meter is about 110 wide
+        // Bar length left at the default = auto: the bars grow to fill the free width. A dragged width is kept as is.
+        let auto = self.prefs.meter_bar == crate::look::METER_BAR_DEFAULT;
+        let mut bar = self.prefs.meter_bar;
+        let fit = (((w - 30.0) / (bar + 95.0)) as usize).min(items.len()); // each meter is the bar plus about 95 for label and percentage
+        if auto && fit == items.len() && fit > 0 { bar = ((w - 40.0) / fit as f32 - 95.0).clamp(crate::look::METER_BAR_DEFAULT, 260.0); }
         let pid = egui::Id::new("home_meters_popup");
         if self.demo.as_deref() == Some("meters") { egui::Popup::open_id(ui.ctx(), pid); }
         let open = egui::Popup::is_id_open(ui.ctx(), pid);
-        let r = slim_meters(ui, &items[..fit], open);
-        let r = if open { r } else { r.on_hover_text("Plan usage. Click for tokens left and reset times") };
+        let shown = bar;
+        let (r, resized) = slim_meters(ui, &items[..fit], open, &mut bar);
+        if bar != shown { self.prefs.meter_bar = bar; } // dragged
+        if resized { self.prefs.save(); }
+        let r = if open { r } else { r.on_hover_text("Plan usage. Click for tokens left and reset times. Drag the left edge to resize the bars (double-click resets)") };
         let max_w = (ui.ctx().content_rect().width() - 40.0).max(200.0);
         egui::Popup::menu(&r).id(pid).align(egui::RectAlign::BOTTOM_END).gap(6.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_max_width(max_w);
@@ -484,7 +528,7 @@ impl Ui {
         }
         let esc = esc_pressed && !typing && !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let ctrl_n = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
-        if esc { if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else { self.select(Sel::None); } }
+        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
         if ui.ctx().text_edit_focused() { return; }
@@ -525,8 +569,11 @@ impl Ui {
             // Claude doesn't report the cap in tokens: estimate it from tokens counted so far (input + output + cache writes) and the reported percentage.
             let left = used_tokens.filter(|u| !l.stale && l.pct >= 3.0 && *u > 0).map(|u| { let total = u as f64 * 100.0 / l.pct; (total - u as f64).max(0.0) as u64 });
             let tip = match left { Some(t) => format!("{tip}\nRoughly {} tokens left (estimated from this window's usage and the percentage).", fmt_tokens(t)), None => tip };
+            // Share of the window gone by = where even use would put the meter now (white tick on the ring).
+            let even = crate::usage::even_pace(l, window, now);
+            let tip = match even { Some(e) => format!("{tip}\nWhite tick: even pace, ~{}% by now (you're at {}%).", (e * 100.0).round() as i64, l.pct.round() as i64), None => tip };
             meter_tile(ui, false, |ui| {
-                ring(ui, l.pct, 42.0);
+                ring(ui, l.pct, 42.0, even);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; ui.label(RichText::new(label).size(11.5).color(DIM)); extra(ui); });

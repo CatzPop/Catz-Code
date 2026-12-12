@@ -291,6 +291,7 @@ Title:")), 60)?;
     /// `chat_send_e` that also files a brand-new chat under `area` (of project `cwd`) once it has started: the area goes with
     /// this very send, so no other chat started at the same moment can take it.
     pub fn chat_send_area(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, draft_key: &str) {
+        if session_id.is_some_and(|i| self.demo_chat(i)) || cwd.is_some_and(|c| c.starts_with(r"C:\demo\")) { return; }
         let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
         self.job(move |b| match b.chat_send_now_e(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, true) {
             Ok(id) => {
@@ -364,6 +365,7 @@ Title:")), 60)?;
     }
 
     pub fn chat_answer(&self, id: &str, request_id: &str, allow: bool, always: bool, message: Option<&str>) {
+        if self.demo_chat(id) { return; }
         let r = match self.chats.get(id) { Some(c) => c.lock().unwrap().answer(request_id, allow, always, message), None => Err("That request is no longer waiting".into()) };
         if let Err(e) = r { self.toast(e, true); }
         // The main loop rebuilds the feed first when poked, so the card clears without waiting on build_state.
@@ -372,12 +374,14 @@ Title:")), 60)?;
     }
 
     pub fn chat_interrupt(&self, id: &str) {
+        if self.demo_chat(id) { return; }
         if let Some(c) = self.chats.get(id) { c.lock().unwrap().interrupt(); self.toast("Stopping…", false); }
     }
 
     /// `/now`: stop the current turn and send this message next (the interrupted turn's result releases it).
     /// Not busy: same as a normal send.
     pub fn chat_send_now_interrupting(&self, id: &str, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, draft_key: &str) {
+        if self.demo_chat(id) { return; }
         if let Some(c) = self.chats.get(id) {
             let mut g = c.lock().unwrap();
             if g.alive && g.busy { g.interrupt(); }
@@ -401,6 +405,7 @@ Title:")), 60)?;
     /// Remove a chat from the dashboard (home view ✕): stops it if it is ours, then hides it until it has new activity.
     /// The transcript stays on disk.
     pub fn chat_delete(&self, id: &str) {
+        if self.demo_chat(id) { return; }
         let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).unwrap_or_default();
         // The board step's git worktree this chat ran in, if it did: read before the chat is dropped from the list.
         let worktree = { let snap = self.snapshot.read().unwrap().clone(); snap.sessions.iter().find(|s| s.session_id == id).and_then(|s| { let p = project_key(&snap.projects, &s.cwd)?; chat_worktree(&p, &s.cwd, s.board_step).map(|n| (p, n)) }) };
@@ -445,6 +450,7 @@ Title:")), 60)?;
     }
 
     pub fn chat_close(&self, id: &str) {
+        if self.demo_chat(id) { return; }
         self.chat_close_quiet(id);
         self.toast("Closed. Type to it again any time to pick it back up.", false);
         self.poke();
@@ -465,6 +471,7 @@ Title:")), 60)?;
     }
 
     pub fn set_chat_mode(&self, id: &str, mode: &str) {
+        if self.demo_chat(id) { return; }
         let (jid, jmode) = (id.to_string(), mode.to_string());
         self.job(move |_| chat_meta_set(&jid, json!({ "permissionMode": jmode })));
         if let Some(c) = self.chats.get(id) {
@@ -476,6 +483,7 @@ Title:")), 60)?;
 
     /// Switch a chat's model ("" = default). A running chat switches from its next turn, without restarting.
     pub fn set_chat_model(&self, id: &str, model: &str) {
+        if self.demo_chat(id) { return; }
         let (id, model) = (id.to_string(), model.to_string());
         // On the job worker: the settings files are read for "Default", never on the UI thread or under the chat lock.
         self.job(move |b| {
@@ -496,6 +504,7 @@ Title:")), 60)?;
     /// Set a chat's effort level ("" = default). `--effort` is a launch flag, so an idle running chat is restarted
     /// (same session, the conversation carries on); a busy one gets it the next time it starts.
     pub fn set_chat_effort(&self, id: &str, effort: &str) {
+        if self.demo_chat(id) { return; }
         let (id, effort) = (id.to_string(), effort.to_string());
         self.job(move |b| {
             chat_meta_set(&id, json!({ "effort": effort }));
@@ -518,6 +527,7 @@ Title:")), 60)?;
     /// Set a chat's extra folders. Claude only takes these at launch, so an idle running chat is restarted
     /// (same session, the conversation carries on); a busy one gets them the next time it starts.
     pub fn set_chat_dirs(&self, id: &str, dirs: Vec<String>) {
+        if self.demo_chat(id) { return; }
         let id = id.to_string();
         self.job(move |b| {
             chat_meta_set(&id, json!({ "addDirs": dirs }));

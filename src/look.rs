@@ -281,38 +281,52 @@ pub fn seg_item(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, C
 }
 
 /// Slim plan meters for the top bar: "5h ▬ 7%" per limit, then a ▾. One click target (it drops the full meters down).
-pub fn slim_meters(ui: &mut egui::Ui, items: &[(&str, f64)], open: bool) -> Response {
-    const BAR: f32 = 46.0;
-    let gs: Vec<_> = items.iter().map(|(l, pct)| (ui.painter().layout_no_wrap(l.to_string(), FontId::proportional(11.5), DIM), ui.painter().layout_no_wrap(format!("{}%", (pct.round() as i64).clamp(0, 100)), semibold(11.5), TEXT))).collect();
+/// Default and limits of a meter's bar length (the user drags the left edge of the meters to change it).
+pub const METER_BAR_DEFAULT: f32 = 80.0;
+pub const METER_BAR_RANGE: std::ops::RangeInclusive<f32> = 30.0..=400.0;
+/// Returns the click response and whether the user just finished resizing (save the width then).
+/// Each item: label, percent used, and the even-pace share of the window gone by (a white tick on the bar).
+pub fn slim_meters(ui: &mut egui::Ui, items: &[(&str, f64, Option<f64>)], open: bool, bar: &mut f32) -> (Response, bool) {
+    let bw = (*bar).clamp(*METER_BAR_RANGE.start(), *METER_BAR_RANGE.end());
+    let gs: Vec<_> = items.iter().map(|(l, pct, _)| (ui.painter().layout_no_wrap(l.to_string(), FontId::proportional(11.5), DIM), ui.painter().layout_no_wrap(format!("{}%", (pct.round() as i64).clamp(0, 100)), semibold(11.5), TEXT))).collect();
     let none = items.is_empty().then(|| ui.painter().layout_no_wrap("Plan limits".to_string(), FontId::proportional(11.5), DIM));
     let arrow = ui.painter().layout_no_wrap("▾".to_string(), FontId::proportional(13.0), DIM);
-    let w = 8.0 + gs.iter().map(|(a, b)| a.size().x + 6.0 + BAR + 6.0 + b.size().x + 14.0).sum::<f32>() + none.as_ref().map_or(0.0, |g| g.size().x + 8.0) + arrow.size().x + 8.0;
+    let w = 8.0 + gs.iter().map(|(a, b)| a.size().x + 6.0 + bw + 6.0 + b.size().x + 14.0).sum::<f32>() + none.as_ref().map_or(0.0, |g| g.size().x + 8.0) + arrow.size().x + 8.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
-    if !ui.is_rect_visible(rect) { return resp; }
-    let hot = resp.hovered() || open;
+    if !ui.is_rect_visible(rect) { return (resp, false); }
+    // Grip on the left edge (added after the click area so it gets the drag): dragging left lengthens every bar, double-click = default.
+    let grip = ui.interact(Rect::from_min_size(rect.min, Vec2::new(8.0, rect.height())), ui.id().with("meter_grip"), Sense::click_and_drag());
+    let mut saved = false;
+    if grip.dragged() && !items.is_empty() { *bar = (bw - grip.drag_delta().x / items.len() as f32).clamp(*METER_BAR_RANGE.start(), *METER_BAR_RANGE.end()); }
+    if grip.double_clicked() { *bar = METER_BAR_DEFAULT; saved = true; }
+    if grip.drag_stopped() { saved = true; }
+    if grip.hovered() || grip.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
+    let hot = resp.hovered() || grip.hovered() || grip.dragged() || open;
     let p = ui.painter();
     if hot { p.rect(rect, 8.0, white(0.05), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); }
     let cy = rect.center().y;
     let mut x = rect.left() + 8.0;
-    for ((label, pct_g), (_, pct)) in gs.into_iter().zip(items) {
+    for ((label, pct_g), (_, pct, pace)) in gs.into_iter().zip(items) {
         let (lw, pw) = (label.size().x, pct_g.size().x);
         p.galley(Pos2::new(x, cy - label.size().y / 2.0), label, DIM);
         x += lw + 6.0;
-        p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new(BAR, 4.0)), 2.0, white(0.08));
+        p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new(bw, 4.0)), 2.0, white(0.08));
         let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
-        p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new((BAR * frac).max(3.0), 4.0)), 2.0, bar_color(*pct));
-        x += BAR + 6.0;
+        p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new((bw * frac).max(3.0), 4.0)), 2.0, bar_color(*pct));
+        if let Some(f) = pace { let tx = x + bw * f.clamp(0.0, 1.0) as f32; p.line_segment([Pos2::new(tx, cy - 5.0), Pos2::new(tx, cy + 5.0)], Stroke::new(1.5, Color32::WHITE)); }
+        x += bw + 6.0;
         p.galley(Pos2::new(x, cy - pct_g.size().y / 2.0), pct_g, TEXT);
         x += pw + 14.0;
     }
     if let Some(g) = none { p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, DIM); }
     p.galley_with_override_text_color(Pos2::new(rect.right() - 8.0 - arrow.size().x, cy - arrow.size().y / 2.0), arrow, if hot { TEXT } else { DIM });
-    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    resp
+    if resp.hovered() && !grip.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    (resp, saved)
 }
 
 /// Usage ring (CSS .ring): track + rounded arc in the bar colour, with a faint glow.
-pub fn ring(ui: &mut egui::Ui, pct: f64, size: f32) {
+/// `pace` (0..1, share of the window gone by) adds a white tick: where even use would be by now.
+pub fn ring(ui: &mut egui::Ui, pct: f64, size: f32, pace: Option<f64>) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let c = rect.center();
     let r = size * 0.38;
@@ -323,6 +337,11 @@ pub fn ring(ui: &mut egui::Ui, pct: f64, size: f32) {
         let col = bar_color(pct);
         arc(p, c, r, -FRAC_PI_2, TAU * frac, Stroke::new(7.0, alpha(col, 0.12)));
         arc(p, c, r, -FRAC_PI_2, TAU * frac, Stroke::new(4.5, col));
+    }
+    if let Some(f) = pace {
+        let a = -FRAC_PI_2 + TAU * f.clamp(0.0, 1.0) as f32;
+        let d = Vec2::new(a.cos(), a.sin());
+        p.line_segment([c + d * (r - 5.0), c + d * (r + 5.0)], Stroke::new(1.8, Color32::WHITE));
     }
 }
 

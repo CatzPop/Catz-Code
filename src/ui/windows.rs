@@ -95,6 +95,24 @@ impl Ui {
         if !open || done { self.rename_project = None; }
     }
 
+    pub(super) fn confirm_pause_all_window(&mut self, ui: &mut egui::Ui) {
+        if !self.confirm_pause_all { return; }
+        let n = self.b.busy_chat_count();
+        let mut open = true;
+        let mut yes = false;
+        let mut no = false;
+        egui::Window::new(RichText::new("Pause all chats?").font(semibold(15.0))).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+            ui.label(format!("This stops the current turn of {n} working chat{}. Type to one to carry on.", if n == 1 { "" } else { "s" }));
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Pause all", Btn::Primary, n > 0).clicked() { yes = true; }
+                if button(ui, "Cancel", Btn::Normal, true).clicked() { no = true; }
+            });
+        });
+        if yes { self.b.chat_interrupt_all(); }
+        if !open || yes || no { self.confirm_pause_all = false; }
+    }
+
     pub(super) fn logs_window(&mut self, ui: &mut egui::Ui) {
         let Some(bg) = self.logs.clone() else { return };
         let got = self.b.logs.lock().unwrap().clone().filter(|(id, _)| *id == bg).map(|(_, t)| t); // ignore a late reply for another run

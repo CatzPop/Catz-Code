@@ -582,6 +582,13 @@ impl Backend {
         self.poke();
     }
 
+    /// A public-mode demo chat (`home_demo` ids): nothing may act on it. Says so in a toast and returns true.
+    pub fn demo_chat(&self, id: &str) -> bool {
+        let d = id.starts_with("home-");
+        if d { self.toast("Public mode: this is a demo chat", false); }
+        d
+    }
+
     pub fn toast(&self, text: impl Into<String>, error: bool) {
         self.toasts.lock().unwrap().push(Toast { text: text.into(), error, at: Instant::now() });
         (self.repaint)();

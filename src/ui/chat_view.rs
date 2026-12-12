@@ -6,6 +6,7 @@ impl Ui {
     pub(super) fn detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, id: &str) {
         let mut feed = self.b.feed.read().unwrap().clone();
         if let Some(which) = self.demo.as_deref().filter(|d| *d != "many") { feed = Arc::new(demo_feed(&feed, id, which)); }
+        if id.starts_with("home-") { feed = Arc::new(public_feed(snap, id)); } // public mode: a made-up conversation
         let s = snap.sessions.iter().find(|s| s.session_id == id).cloned();
         // A feed built before this selection is stale (old pending cards). Wait for a newer version; fall back
         // after one backend cycle (poke → build_state → build_feed) in case it had nothing new to rebuild (its change key didn't move).
@@ -208,7 +209,7 @@ impl Ui {
                 for (i, m) in feed.feed.iter().enumerate() {
                     let (is_tool, is_user) = (matches!(m.kind, FeedKind::Tool), matches!(m.kind, FeedKind::User));
                     // Tool steps stay tight; text gets air around it, most of it around what the user said.
-                    if i > 0 { ui.add_space(if is_tool && prev_tool { 2.0 } else if is_user || prev_user { MSG_GAP } else { TEXT_GAP }); }
+                    if i > 0 { ui.add_space(if is_tool && prev_tool { 0.0 } else if is_user || prev_user { 22.0 } else { 10.0 }); }
                     (prev_tool, prev_user) = (is_tool, is_user);
                     let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user).hash(&mut h); h.finish() };
                     // Known height and well outside the viewport: reserve the space instead of laying it out (and parsing its Markdown) every frame.
@@ -219,9 +220,9 @@ impl Ui {
                         continue;
                     }
                     let out = ui.push_id(i, |ui| match m.kind {
-                        FeedKind::User => { user_bubble(ui, &m.text, &ago(m.ts), maxw); None }
+                        FeedKind::User => { term_user(ui, &m.text, maxw); None }
                         FeedKind::Claude => { self.claude_text(ui, &m.text, maxw); None }
-                        FeedKind::Tool => Some((timeline_step(ui, &m.text, m.done, working, maxw), tool_style(&m.text).0)),
+                        FeedKind::Tool => { term_tool(ui, &m.text, m.done, working, maxw); None }
                     });
                     let (node, top) = (out.inner, out.response.rect.min);
                     self.row_cache.insert(key, (out.response.rect.height(), node.map(|(p, c)| (p - top, c))));
@@ -230,17 +231,17 @@ impl Ui {
                 let draft = chat.as_ref().map(|c| c.draft.clone()).filter(|d| !d.is_empty());
                 let asking = chat.as_ref().is_some_and(|c| !c.pending.is_empty());
                 if let Some(d) = draft {
-                    ui.add_space(TEXT_GAP);
+                    ui.add_space(8.0);
                     self.claude_text(ui, &d, maxw);
                     nodes.push(None);
                 } else if working && !asking {
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
                     let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User);
                     let since = turn.map(|i| feed.feed[i].ts).filter(|t| *t > 0.0);
                     // Steps this turn; unknown (0, hidden) when the turn started before the loaded part of the feed.
                     let steps = turn.map_or(0, |i| feed.feed[i + 1..].iter().filter(|f| f.kind == FeedKind::Tool).count());
                     let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone());
-                    nodes.push(Some((now_card(ui, current.as_deref(), since, steps, maxw), BUSY)));
+                    term_now(ui, current.as_deref(), since, steps); nodes.push(None);
                 }
                 let mut shapes = vec![];
                 for w in nodes.windows(2) { if let [Some((a, ca)), Some((b, cb))] = w { shapes.push(rail_segment(*a, *ca, *b, *cb, 0.0)); } }
@@ -252,10 +253,14 @@ impl Ui {
 
     /// What Claude said: plain text on the page (no bubble, no avatar), in a reading column.
     pub(super) fn claude_text(&mut self, ui: &mut egui::Ui, text: &str, maxw: f32) {
-        ui.scope(|ui| {
-            ui.set_max_width(maxw.min(MSG_COL));
-            ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(MSG_FONT));
-            CommonMarkViewer::new().show(ui, &mut self.md, text);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new("●").family(egui::FontFamily::Monospace).size(MSG_FONT).color(TERM_ACC));
+            ui.vertical(|ui| {
+                ui.set_max_width((maxw.min(MSG_COL) - 24.0).max(120.0));
+                ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(MSG_FONT));
+                CommonMarkViewer::new().show(ui, &mut self.md, text);
+            });
         });
     }
 
@@ -410,7 +415,73 @@ impl Ui {
 pub(super) const MSG_COL: f32 = 740.0;
 pub(super) const MSG_FONT: f32 = 15.0;
 pub(super) const MSG_GAP: f32 = 32.0;
+const TERM_ACC: Color32 = Color32::from_rgb(0xd9, 0x77, 0x57);
 pub(super) const TEXT_GAP: f32 = 20.0;
+
+/// Terminal look: what the user said, as a `> text` line.
+fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
+    // A huge prompt laid out in full every frame freezes the feed: show the start, note the rest.
+    const SHOW_MAX: usize = 3000;
+    let cut;
+    let text = if text.len() > SHOW_MAX {
+        let mut e = SHOW_MAX; while !text.is_char_boundary(e) { e -= 1; }
+        cut = format!("{}
+
+… {} more characters not shown here (the whole prompt was sent)", &text[..e], text.chars().count() - text[..e].chars().count());
+        cut.as_str()
+    } else { text };
+    // Your lines sit in a tinted box with a "You" tag, so they never read like Claude's plain text.
+    let w = (maxw.min(MSG_COL) - 24.0).max(120.0);
+    egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+        ui.set_width(w - 24.0);
+        ui.label(RichText::new("YOU").family(egui::FontFamily::Monospace).size(10.5).color(DIM));
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(text).family(egui::FontFamily::Monospace).size(13.5).color(Color32::WHITE)).wrap().selectable(true));
+    });
+}
+
+/// Terminal look: one tool step as `  ⎿ Verb detail`, with ✓ when done and a blinking dot while it runs.
+fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, maxw: f32) {
+    let (col, verb) = tool_style(text);
+    let running = !done && working;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(maxw, 18.0), Sense::hover());
+    let p = ui.painter().clone();
+    let f = egui::FontId::monospace(12.5);
+    let mut x = rect.left() + 4.0;
+    let g = p.layout_no_wrap("⎿ ".into(), f.clone(), DIM2);
+    let y = rect.center().y;
+    p.galley(egui::Pos2::new(x, y - g.size().y / 2.0), g.clone(), DIM2); x += g.size().x;
+    let vc = if !done && !working { alpha(col, 0.5) } else { col };
+    let vg = p.layout_no_wrap(verb, f.clone(), vc);
+    let vw = vg.size().x;
+    p.galley(egui::Pos2::new(x, y - vg.size().y / 2.0), vg, vc); x += vw + 8.0;
+    let detail = text.split_once(": ").map_or("", |t| t.1).replace('\n', " ");
+    let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat { font_id: f, color: if running { TEXT } else { DIM }, ..Default::default() });
+    job.wrap = egui::text::TextWrapping { max_width: (rect.right() - 24.0 - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let dg = ui.fonts_mut(|fo| fo.layout_job(job));
+    p.galley(egui::Pos2::new(x, y - dg.size().y / 2.0), dg, DIM);
+    let r = egui::Pos2::new(rect.right() - 10.0, y);
+    if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", egui::FontId::proportional(12.0), OK); }
+    else if running { if (animate(ui, rect) * 2.0) as i64 % 2 == 0 { p.circle_filled(r, 3.0, TERM_ACC); } }
+    resp.on_hover_text(text);
+}
+
+/// Terminal look: the working line at the end of the feed, `● Verb… (12s · 3 steps)` with a blinking block.
+fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize) {
+    let t = animate(ui, ui.available_rect_before_wrap());
+    let v = VERBS[(now_ms() / 5000.0) as usize % VERBS.len()];
+    let mut meta = vec![];
+    if let Some(s) = since { meta.push(fmt_dur((now_ms() - s) / 1000.0)); }
+    if steps > 0 { meta.push(format!("{steps} step{}", if steps == 1 { "" } else { "s" })); }
+    let tail = if meta.is_empty() { String::new() } else { format!(" ({})", meta.join(" · ")) };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(RichText::new(format!("● {v}…{tail}")).family(egui::FontFamily::Monospace).size(12.5).color(TERM_ACC));
+        if (t * 2.0) as i64 % 2 == 0 { ui.label(RichText::new(" █").family(egui::FontFamily::Monospace).size(12.5).color(TERM_ACC)); }
+        else { ui.label(RichText::new("  ").family(egui::FontFamily::Monospace).size(12.5)); }
+    });
+    if current.is_none() { ui.label(RichText::new("  ⎿ thinking it through").family(egui::FontFamily::Monospace).size(12.0).color(DIM2)); }
+}
 
 /// What the user said: a quiet bubble on the right of the reading column, as wide as its text, the time under it.
 pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) {

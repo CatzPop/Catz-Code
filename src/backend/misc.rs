@@ -83,6 +83,7 @@ impl Backend {
 
     /// Stop a background session and continue it here as a dashboard chat.
     pub fn take_over(&self, bg_id: &str, id: &str, cwd: &str, name: &str) {
+        if self.demo_chat(id) { return; }
         let (id, cwd, name) = (id.to_string(), cwd.to_string(), name.to_string());
         self.run_bg(vec!["stop".into(), bg_id.into()], "Moved here. Type below to continue.", Some(Box::new(move |b: &Backend| {
             for _ in 0..20 { if !b.is_live_elsewhere(&id) { break; } std::thread::sleep(Duration::from_millis(250)); }

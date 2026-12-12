@@ -146,3 +146,44 @@ pub(super) fn demo_max(snap: &mut Snapshot) {
     }
     for (i, s) in snap.sessions.iter_mut().enumerate() { s.cwd = paths[i % paths.len()].clone(); }
 }
+
+/// Public mode: a made-up conversation for a demo chat (`home_demo` ids), built from its title and activity line. Drawn only.
+pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
+    use crate::transcript::{tool_cat, FeedItem, FeedKind, ToolCat};
+    let Some(s) = snap.sessions.iter().find(|s| s.session_id == id) else { return FeedView { session_id: id.to_string(), version: u64::MAX, ..Default::default() } };
+    let act = s.last_activity.clone().unwrap_or_default();
+    let now = now_ms();
+    let t0 = now - 20.0 * 60e3; // starts 20 min before "now"
+    let target = act.split_whitespace().last().filter(|w| w.contains('/') || w.contains('.')).unwrap_or("src/main.rs").to_string();
+    // The tool line for the activity ("Running cargo test" -> "Bash: cargo test").
+    let live_tool = if let Some(c) = act.strip_prefix("Running ") { Some(format!("Bash: {c}")) } else if act.starts_with("Editing ") { Some(format!("Edit: {target}")) } else if act.starts_with("Writing ") { Some(format!("Write: {target}")) } else if act.starts_with("Reading ") { Some(format!("Read: {target}")) } else { None };
+    let mut items: Vec<FeedItem> = vec![];
+    let mut push = |kind: FeedKind, text: String, i: usize, done: bool| { let tool_id = matches!(kind, FeedKind::Tool).then(|| format!("demo-t{i}")); items.push(FeedItem { kind, text, ts: t0 + i as f64 * 60e3, tool_id, done }); };
+    push(FeedKind::User, format!("Let's work on \"{}\". Look at how it works today, keep the change small, and tell me what you decide.", s.name), 0, true);
+    push(FeedKind::Claude, "On it. I'll read the code around it first so the change fits what is already there.".into(), 1, true);
+    push(FeedKind::Tool, format!("Read: {target}"), 2, true);
+    push(FeedKind::Tool, format!("Grep: {} in src/", s.name.split_whitespace().next().unwrap_or("todo").to_lowercase()), 3, true);
+    push(FeedKind::Claude, "Found it. The logic lives in one place and two callers use it, so I can change it without touching the rest. Plan: add the new case, update both callers, then run the tests.".into(), 4, true);
+    push(FeedKind::Tool, format!("Edit: {target}"), 5, true);
+    match s.level {
+        Level::Busy => { if let Some(t) = live_tool { push(FeedKind::Tool, t, 6, false); } }
+        Level::You => push(FeedKind::Claude, if s.name == "ffmpeg queue" { "The queue is ready. To encode with the GPU I need to run ffmpeg once as a test, can I?".to_string() } else { "I have two ways to do this and they lead to different code. I'd like your call before I go on.".to_string() }, 6, true),
+        Level::Ready | Level::Done => { push(FeedKind::Tool, "Bash: cargo test".into(), 6, true); push(FeedKind::Claude, format!("{}\n\nAll tests pass. I kept the change to the files above and left the rest alone.", act.trim_start_matches("Done: ").trim_start_matches("Finished ")), 7, true); }
+        Level::Failed => push(FeedKind::Claude, "You've hit your session limit · resets 6:50am".into(), 6, true),
+    }
+    let mut stats = crate::transcript::Stats::default();
+    for f in &items { match f.kind { FeedKind::User => stats.prompts += 1, FeedKind::Claude => stats.replies += 1, FeedKind::Tool => match tool_cat(&f.text) { ToolCat::Command => stats.commands += 1, ToolCat::Read => { stats.reads += 1; stats.files_read += 1 } ToolCat::Edit => { stats.edits += 1; stats.files_changed += 1 } ToolCat::Search => stats.searches += 1, _ => stats.other += 1 } } }
+    stats.first_ts = t0;
+    let pending = match s.name.as_str() {
+        "Cave noise" => vec![Pending { request_id: "req-cave".into(), tool: "AskUserQuestion".into(), summary: String::new(), description: None, suggestions: None,
+            input: json!({ "questions": [{ "header": "Caves", "question": "Cellular automata or 3D noise for the caves?", "multiSelect": false, "options": [
+                { "label": "Cellular automata", "description": "Organic tunnels, cheap to generate, easy to tune" },
+                { "label": "3D noise", "description": "Real overhangs and vertical shafts, costs more per chunk" } ] }] }) }],
+        "ffmpeg queue" => vec![Pending { request_id: "req-ffmpeg".into(), tool: "Bash".into(), summary: "Bash: ffmpeg -hwaccel cuda -i in.mkv -c:v hevc_nvenc out.mkv".into(), description: Some("Test the GPU encode".into()), suggestions: None,
+            input: json!({ "command": "ffmpeg -hwaccel cuda -i in.mkv -c:v hevc_nvenc out.mkv", "description": "Test the GPU encode" }) }],
+        _ => vec![],
+    };
+    FeedView { session_id: id.to_string(), feed: items, model: s.model.clone(), stats, version: u64::MAX,
+        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), pending }),
+        subagents: vec![] }
+}

@@ -488,7 +488,8 @@ fn split_topic(topic: &str) -> (String, String) {
     match t.split_once('/') { Some((a, r)) => (a.to_string(), r.to_string()), None => (t, String::new()) }
 }
 
-fn rank_key(i: &Item) -> (u8, i64) { (i.status.rank(), -(i.s.last_ts as i64)) }
+/// Stable order (newest start first, id breaks ties): never depends on status or activity, so chats stay put while they work.
+fn rank_key(i: &Item) -> (i64, String) { (-(i.s.started_at as i64), i.s.session_id.clone()) }
 
 /// Build the layout. `asks` = real pending requests by chat id (may be empty: the activity line is parsed instead).
 /// `avail_w` (the tree's width) sets the column gaps in tree mode and the column width in status mode.

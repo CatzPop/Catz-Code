@@ -111,6 +111,17 @@ fn show_window(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+/// After a restart the window can be the foreground one while no control inside it holds keyboard focus; Windows then dings on every
+/// key until the user clicks away and back. Give the window the keyboard focus when it is foreground and nothing in this thread has it.
+fn fix_keyboard_focus(hwnd: isize, shown: bool) {
+    #[cfg(windows)] unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        if hwnd == 0 || !shown { return; }
+        if GetForegroundWindow() as isize == hwnd && GetFocus().is_null() { SetFocus(hwnd as _); }
+    }
+}
+
 /// The app icon (assets/cat.png, drawn by scripts/make_icon.py) at `size` px; optional status badge bottom-right.
 fn cat_icon(size: u32, badge: Option<[u8; 3]>) -> (Vec<u8>, u32, u32) {
     let src = image::load_from_memory(include_bytes!("../assets/cat.png")).expect("embedded icon").to_rgba8();
@@ -209,7 +220,7 @@ struct App {
     quit: Arc<AtomicBool>,
     tray: Option<TrayIcon>, // None in --shot mode
     tray_state: (usize, usize),
-    #[allow(dead_code)] hwnd: isize, // kept for future Win32 calls on the main window
+    hwnd: isize,
     shown: bool,
     start_hidden: bool,
     just_hid: bool,
@@ -374,6 +385,7 @@ impl eframe::App for App {
             self.just_hid = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        fix_keyboard_focus(self.hwnd, self.shown);
         save_window_state(ctx);
         sync_zoom(ctx);
         let visible = ctx.input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested()) && self.shown;

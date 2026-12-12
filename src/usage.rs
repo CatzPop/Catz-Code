@@ -260,6 +260,11 @@ pub fn projection(l: &Limit, window_ms: f64, now: f64) -> Option<Pace> {
     Some(if hit < reset { Pace::Full(hit) } else { Pace::AtReset(l.pct + rate * (reset - now)) })
 }
 
+/// Share of the window gone by (0..1): where the meter would be now at an even pace. None when stale or no reset time.
+pub fn even_pace(l: &Limit, window_ms: f64, now: f64) -> Option<f64> {
+    l.resets_at.filter(|_| !l.stale).map(|r| (1.0 - (r - now) / window_ms).clamp(0.0, 1.0))
+}
+
 pub fn stream_limits_file() -> PathBuf { status_dir().join("_stream_limits.json") }
 
 /// Merge limit windows seen in a `claude -p` stream into the shared file (same format as the Node dashboard).
