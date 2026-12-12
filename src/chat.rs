@@ -348,8 +348,8 @@ impl Chats {
         for d in &o.add_dirs { args.push(format!("--add-dir={d}")); }
         if let Some(a) = &o.agent { args.extend(["--agent".into(), a.clone()]); }
         // How the project task board works, so "do step 3" means something in any chat (a file: claude.cmd would mangle newlines).
-        // Only when the project folder has a BOARD.md.
-        if std::path::Path::new(&o.cwd).join("BOARD.md").is_file() { if let Some(f) = crate::board::note_file() { args.extend(["--append-system-prompt-file".into(), f.to_string_lossy().into_owned()]); } }
+        // Only when the project folder has a BOARD.md. Every chat is told to end its turns with a state line (`transcript::STATE_NOTE`).
+        if let Some(f) = crate::board::note_file(std::path::Path::new(&o.cwd).join("BOARD.md").is_file()) { args.extend(["--append-system-prompt-file".into(), f.to_string_lossy().into_owned()]); }
         // The host runs `claude` (this exe with `--chat-host`); a fresh host id per start, so a restart never meets the old host's files.
         let dir = chathost::hosts_dir();
         let host_id = new_uuid();

@@ -553,9 +553,16 @@ impl Backend {
             if level == Level::Ready && agents_running > 0 { level = Level::Busy; label =format!("{agents_running} subagent{} working", if agents_running > 1 { "s" } else { "" }); }
             if level == Level::Ready {
                 if let Some(x) = sum.as_ref() {
-                    if !x.asks_you && x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3 { level = Level::Busy; wait = Wait::On(format!("{} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" })); }
+                    // What the chat itself said its turn ended on (its `<state>` line) beats every guess; the boards go by it too.
+                    let told = x.told.as_deref().and_then(parse_turn_state);
+                    if let Some(w @ (Wait::Reply(_) | Wait::Decision(_))) = told { level = Level::You; wait = w; }
+                    else if (told.is_some() || !x.asks_you) && x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3 { level = Level::Busy; wait = Wait::On(format!("{} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" })); }
+                    else if let Some(w) = told {
+                        // Done, or waiting on something else, in the chat's own words. A wait goes stale: nobody reports when the other chat or the PR is through.
+                        if !(matches!(w, Wait::On(_)) && now - x.last_ts > 2.0 * 3600e3) { wait = w; }
+                    }
                     else {
-                        // The turn is over: Haiku reads how the reply ended. The boards keep going by the old sign (a reply ending in "?"), so a wrong guess can't stall them.
+                        // A chat that doesn't say (a terminal session, or one started before chats were told to): Haiku reads how the reply ended. The boards keep going by the old sign (a reply ending in "?"), so a wrong guess can't stall them.
                         let old = if x.asks_you { Level::You } else { Level::Ready };
                         match self.turn_state(&s.session_id, x) {
                             (Some(Wait::None), _) => {}
@@ -715,7 +722,7 @@ impl Backend {
         let live = match &chat { Some(c) => c.lock().unwrap().alive, None => self.live_ids.lock().unwrap().contains(&id) };
         let subagents = self.transcripts.lock().unwrap().subagents(&id, live, true);
         let cv = chat.as_ref().map(|c| { let g = c.lock().unwrap(); ChatView {
-            alive: g.alive, busy: g.busy, draft: g.draft.clone(), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone() } });
+            alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone() } });
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));

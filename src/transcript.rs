@@ -39,6 +39,34 @@ pub struct Summary {
     pub asks_you: bool,
     /// The reply the chat ends on (start and end of it when long); None when the last thing isn't Claude's text.
     pub reply_end: Option<String>,
+    /// What the chat itself said its turn ended on: the inside of the closing reply's `<state>` line ("done", "reply: go-ahead to push").
+    pub told: Option<String>,
+}
+
+/// Told to every dashboard chat (`board::note_file`): end each turn with a state line. `split_state` takes it back out of the text.
+pub const STATE_NOTE: &str = "This chat runs in a dashboard that shows the user which of their chats need them. End the last message of every turn with one line of its own, as the very last line, in exactly one of these forms (the dashboard reads it and hides it from the user):
+<state>done</state>
+<state>reply: what you need from the user, at most 8 words</state>
+<state>decision: the choice the user has to make, at most 8 words</state>
+<state>waiting: what you are waiting on, at most 6 words</state>
+Pick by what has to happen next, not by what you did:
+- reply: you cannot go on, or the task cannot be completed, until the user does or says something: gives a go-ahead, checks or runs something only they can, gives information. If the user has to act, it is reply (or decision) even when other things are pending too.
+- decision: you ask the user to choose between options, or to approve a plan you have not carried out. When you offer options to pick from, it is decision, not reply.
+- waiting: the task is not finished and continues without the user: a background command you will be notified about, another chat, a pull request, a review or CI run by someone else. Name the thing.
+- done: everything else. The work is finished or the question answered. Notes about what was not tested, optional offers and suggestions are still done.
+Write the line on every turn, also after a short answer. Never mention or explain it, and never put it anywhere but the end.";
+
+/// Takes the closing `<state>…</state>` line off a reply: (the text without it, what it says). A line still being typed
+/// (no closing tag yet) is cut off as well, so it never flashes in the live draft. Text that only mentions the tag is left alone.
+pub fn split_state(t: &str) -> (&str, Option<&str>) {
+    let Some(i) = t.rfind("<state>") else { return (t, None) };
+    let rest = &t[i + "<state>".len()..];
+    let one_line = |x: &str| x.len() <= 200 && !x.contains('\n');
+    match rest.find("</state>") {
+        Some(j) if rest[j + "</state>".len()..].trim().is_empty() && one_line(&rest[..j]) => (t[..i].trim_end(), Some(rest[..j].trim())),
+        None if one_line(rest) && t[..i].ends_with('\n') => (t[..i].trim_end(), None),
+        _ => (t, None),
+    }
 }
 
 /// What Claude did in a session, counted over its whole transcript (subagent side-chains excluded).
@@ -449,7 +477,8 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                     let t = vstr(c, "text").unwrap_or("");
                     if !t.trim().is_empty() {
                         last_text = Some(t);
-                        feed.push(FeedItem { kind: FeedKind::Claude, text: if full { cut(t, text_limit) } else { clip(t, text_limit) }, ts, tool_id: None, done: false });
+                        let t = split_state(t).0; // its state line is for the dashboard, not the reader
+                        if !t.trim().is_empty() { feed.push(FeedItem { kind: FeedKind::Claude, text: if full { cut(t, text_limit) } else { clip(t, text_limit) }, ts, tool_id: None, done: false }); }
                     }
                 } else if ct == "tool_use" {
                     let id = vstr(c, "id").unwrap_or("").to_string();
@@ -474,6 +503,8 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     // A task whose end was never reported (its notice got lost, the session restarted) stops counting after 2 hours.
     let now = now_ms();
     s.bg_running = bg_open.values().filter(|&&at| at <= 0.0 || now - at < 2.0 * 3600e3).count();
+    let (last_text, told) = match last_text.map(split_state) { Some((t, told)) => (Some(t).filter(|t| !t.trim().is_empty()), told), None => (None, None) };
+    s.told = told.filter(|_| s.api_error.is_none()).map(str::to_string);
     s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
         || last_text.is_some_and(|t| t.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?')); // the whole reply: the feed's copy is cut short
     s.reply_end = last_text.filter(|_| s.api_error.is_none()).map(|t| reply_ends(t.trim(), 400, 1600));
@@ -487,6 +518,12 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         if let Some(c) = feed.iter().rev().find(|f| f.kind == FeedKind::Claude) { s.feed.push(c.clone()); }
     }
     s
+}
+
+/// A reply as it is being typed, without its state line: also when only the start of the tag has arrived.
+pub fn hide_state(t: &str) -> &str {
+    let c = split_state(t).0;
+    match c.rfind('\n') { Some(i) if !c[i + 1..].is_empty() && "<state>".starts_with(&c[i + 1..]) => c[..i].trim_end(), _ => c }
 }
 
 /// The task id in a background start message: "Command running in background with ID: b1. ..." / "Monitor started (task b1, ...".
@@ -551,6 +588,57 @@ mod tests {
         let s = summarize_file(&p, 8, 900, 0.0);
         let _ = fs::remove_file(&p);
         assert_eq!(s.bg_running, 0, "old");
+    }
+
+    #[test]
+    fn state_line_is_read_and_hidden() {
+        assert_eq!(split_state("All pushed.\n\n<state>done</state>"), ("All pushed.", Some("done")));
+        assert_eq!(split_state("Ready.\n<state> reply: go-ahead to push </state>\n"), ("Ready.", Some("reply: go-ahead to push")));
+        assert_eq!(split_state("<state>waiting: PR #50</state>"), ("", Some("waiting: PR #50")));
+        assert_eq!(split_state("No line here."), ("No line here.", None));
+        // Text that only talks about the tag is left alone; only the closing line counts.
+        assert_eq!(split_state("The <state>done</state> line goes last."), ("The <state>done</state> line goes last.", None));
+        assert_eq!(split_state("Use <state> for it.\nMore text."), ("Use <state> for it.\nMore text.", None));
+        assert_eq!(split_state("a\n<state>done</state>\nb\n<state>reply: x</state>"), ("a\n<state>done</state>\nb", Some("reply: x")));
+        // While it is being typed, nothing of it shows.
+        for part in ["Done.\n<", "Done.\n<sta", "Done.\n<state>", "Done.\n<state>rep", "Done.\n<state>reply: x</sta", "Done.\n<state>reply: x</state>"] { assert_eq!(hide_state(part), "Done.", "{part:?}"); }
+        assert_eq!(hide_state("a < b\nc <"), "a < b\nc <");
+        assert_eq!(hide_state("Done.\n<stage"), "Done.\n<stage");
+        // In a transcript: the feed and the reply text lose the line, `told` keeps what it said; a tool call or a new prompt after it clears it.
+        let say = |t: &str| format!(r#"{{"type":"assistant","message":{{"id":"m{}","role":"assistant","model":"claude","content":[{{"type":"text","text":"{t}"}}]}}}}"#, t.len());
+        let tool = r#"{"type":"assistant","message":{"id":"mt","role":"assistant","model":"claude","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let cases = [
+            ("told", say(r"Pushed the branch.\n\n<state>reply: OK to open the PR</state>"), Some("reply: OK to open the PR"), Some("Pushed the branch."), "Pushed the branch."),
+            ("only-line", say("<state>done</state>"), Some("done"), None, ""),
+            ("none", say("Pushed the branch."), None, Some("Pushed the branch."), "Pushed the branch."),
+            ("then-tool", format!("{}\n{tool}", say(r"Checking.\n<state>done</state>")), None, None, "Checking."),
+        ];
+        for (tag, body, told, reply, shown) in cases {
+            let p = std::env::temp_dir().join(format!("catz-transcript-state-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, body).unwrap();
+            let s = summarize_file(&p, 8, 900, 0.0);
+            let _ = fs::remove_file(&p);
+            assert_eq!((s.told.as_deref(), s.reply_end.as_deref()), (told, reply), "{tag}");
+            assert_eq!(s.feed.iter().filter(|f| f.kind == FeedKind::Claude).map(|f| f.text.as_str()).collect::<Vec<_>>().join("|"), shown, "{tag}");
+            assert!(!s.asks_you, "{tag}");
+        }
+        assert!(STATE_NOTE.contains("<state>done</state>") && crate::board::system_note().len() > 100);
+    }
+
+    /// Spends tokens (three small Haiku calls): `cargo test state_note_live -- --ignored --nocapture` shows whether a chat given the note ends on a state line.
+    #[test]
+    #[ignore]
+    fn state_note_live() {
+        let note = std::env::temp_dir().join(format!("catz-state-note-{}.md", std::process::id()));
+        fs::write(&note, STATE_NOTE).unwrap();
+        for prompt in ["What is 17 * 3? One short sentence.", "I want a logo colour for my app. Offer me exactly two options and ask which one I want. Do nothing else.", "Pretend you just opened pull request #12 and can only continue after a maintainer merges it. Tell me that in one sentence."] {
+            let mut c = crate::util::claude_cmd();
+            c.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence", "--append-system-prompt-file"]).arg(&note).current_dir(std::env::temp_dir());
+            let out = crate::util::run_timeout(c, Some(prompt.to_string()), 90).map(|(_, o, _)| String::from_utf8_lossy(&o).into_owned()).unwrap_or_default();
+            let (text, told) = split_state(out.trim());
+            println!("-- told={told:?}\n   {}", text.replace('\n', " / "));
+        }
+        let _ = fs::remove_file(&note);
     }
 
     #[test]
