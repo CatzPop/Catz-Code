@@ -82,7 +82,13 @@ pub fn console_rows(entries: &[Entry]) -> Vec<ConsoleRow> {
 
 // ---------- pure: commands tab (one terminal-style log)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogKind { Cmd, Out, Status(Tone), Gap }
+pub enum LogKind {
+    /// A command line; the number is how many bytes of it are the prompt.
+    Cmd(usize),
+    Out, Status(Tone), Gap,
+    /// The idle prompt after the last command (drawn with a cursor); not there while a foreground command runs.
+    Prompt,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine<'a> { pub kind: LogKind, pub text: Cow<'a, str> }
@@ -94,15 +100,20 @@ pub fn took(e: &Entry) -> Option<String> {
     (s >= 1).then(|| if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) })
 }
 
-/// A chat's commands as one log in the order they ran (oldest first): prompt + command, the output kept for it, a status line, a blank line.
-pub fn command_log(entries: &[Entry]) -> Vec<LogLine<'_>> {
+/// The prompt a shell shows in folder `dir`: `dir $ ` (Bash), `PS dir> ` (PowerShell).
+pub fn shell_prompt(shell: Shell, dir: &str) -> String {
+    match shell { Shell::Bash => format!("{dir} $ "), Shell::PowerShell => format!("PS {dir}> "), Shell::Monitor => "monitor> ".to_string() }
+}
+
+/// A chat's commands as one terminal session in the order they ran (oldest first): prompt + command, the output kept for it, a status line,
+/// a blank line; then the idle prompt. `dir` is the name the prompts show.
+pub fn command_log<'a>(entries: &'a [Entry], dir: &str) -> Vec<LogLine<'a>> {
     let mut v = Vec::new();
-    for (n, e) in entries.iter().enumerate() {
-        if n > 0 { v.push(LogLine { kind: LogKind::Gap, text: Cow::Borrowed("") }); }
-        let prompt = match e.shell { Shell::Bash => "$ ", Shell::PowerShell => "PS> ", Shell::Monitor => "monitor> " };
+    for e in entries {
+        let prompt = shell_prompt(e.shell, dir);
         let cmd = if e.command.trim().is_empty() { e.description.trim() } else { e.command.trim() };
-        if cmd.is_empty() { v.push(LogLine { kind: LogKind::Cmd, text: Cow::Borrowed(prompt) }); }
-        for (i, ln) in cmd.lines().enumerate() { v.push(LogLine { kind: LogKind::Cmd, text: Cow::Owned(format!("{}{}", if i == 0 { prompt } else { "  " }, ln.trim_end())) }); }
+        if cmd.is_empty() { v.push(LogLine { kind: LogKind::Cmd(prompt.len()), text: Cow::Owned(prompt.clone()) }); }
+        for (i, ln) in cmd.lines().enumerate() { let p = if i == 0 { prompt.as_str() } else { "> " }; v.push(LogLine { kind: LogKind::Cmd(p.len()), text: Cow::Owned(format!("{p}{}", ln.trim_end())) }); }
         for ln in e.output_tail.trim_end().lines() { v.push(LogLine { kind: LogKind::Out, text: Cow::Borrowed(ln.trim_end()) }); }
         let mut s = match e.state {
             State::Running if e.background => if e.live { "running in background, output is live".to_string() } else { "running in background".to_string() },
@@ -114,7 +125,9 @@ pub fn command_log(entries: &[Entry]) -> Vec<LogLine<'_>> {
         };
         if !e.is_running() { if e.background { s.push_str(" · background"); } if let Some(t) = took(e) { s.push_str(" · "); s.push_str(&t); } }
         v.push(LogLine { kind: LogKind::Status(state_text(e.state).1), text: Cow::Owned(format!("[{s}]")) });
+        v.push(LogLine { kind: LogKind::Gap, text: Cow::Borrowed("") });
     }
+    if entries.iter().any(|e| e.is_running() && !e.background) { v.pop(); } else { v.push(LogLine { kind: LogKind::Prompt, text: Cow::Owned(shell_prompt(entries.last().map_or(Shell::Bash, |e| e.shell), dir)) }); }
     v
 }
 
@@ -193,9 +206,9 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
     if st.tab == Tab::Commands { if let Subject::Chat { id, .. } = &sub {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ask_box(ui, s, asks, st, l, &mut out); }
-            ui.add_space(8.0);
-            tab_commands(ui, snap, id);
+            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
+            let (title, dir) = l.chat(id).map(|c| (if c.title.is_empty() { "(untitled chat)".to_string() } else { c.title.clone() }, c.project_name.clone())).unwrap_or_default();
+            tab_commands(ui, snap, id, &title, &dir);
         });
         return out;
     } }
@@ -378,19 +391,36 @@ fn changed_files(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, st: &HomeState,
     }
 }
 
-/// The chat's commands as one terminal-style log: only the rows in view are laid out, and it stays at the bottom while new lines come in.
-fn tab_commands(ui: &mut egui::Ui, snap: &Snapshot, chat: &str) {
-    let lines = snap.console.get(chat).map(|e| command_log(e)).unwrap_or_default();
-    if lines.is_empty() { ui.label(RichText::new("No commands yet. Every shell command this chat runs shows up here with its output, in the order it ran.").size(12.0).color(DIM2)); return; }
-    egui::Frame::new().fill(PANEL3).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let font = egui::FontId::monospace(12.0);
-        let row_h = ui.painter().layout_no_wrap("M".to_string(), font.clone(), TEXT).size().y;
-        egui::ScrollArea::both().id_salt(("home-cmdlog", chat)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, row_h, lines.len(), |ui, range| {
+/// The chat's commands drawn as a terminal session (the Terminal tab's font and colours): only the rows in view are laid out, and it
+/// stays at the bottom while new lines come in. Read-only: the cursor after the last prompt is decoration.
+fn tab_commands(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, title: &str, dir: &str) {
+    use crate::ui::terminal_view::{idx_rgb, BG, FG, FONT_SIZE, PAD};
+    let none = Vec::new();
+    let lines = command_log(snap.console.get(chat).unwrap_or(&none), dir);
+    egui::Frame::new().fill(BG).corner_radius(6).inner_margin(egui::Margin::same(PAD as i8)).show(ui, |ui| {
+        ui.label(RichText::new(format!("{title}  ·  commands this chat ran (read-only)")).size(11.0).color(DIM2));
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        let font = egui::FontId::monospace(FONT_SIZE);
+        let cell = ui.painter().layout_no_wrap("M".to_string(), font.clone(), FG).size();
+        ui.spacing_mut().interact_size.y = cell.y; // a horizontal row is at least this high: keep rows exactly one text line, as `show_rows` assumes
+        let (green, fmt) = (idx_rgb(2), |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() });
+        egui::ScrollArea::both().id_salt(("home-cmdlog", chat)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, cell.y, lines.len(), |ui, range| {
             for i in range {
                 let l = &lines[i];
-                let col = match l.kind { LogKind::Cmd => TEXT, LogKind::Out | LogKind::Gap => DIM, LogKind::Status(t) => tone_color(t) };
-                ui.push_id(i, |ui| ui.add(egui::Label::new(RichText::new(if l.text.is_empty() { " " } else { l.text.as_ref() }).font(font.clone()).color(col)).extend()));
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+                match l.kind {
+                    LogKind::Cmd(p) => { let p = p.min(l.text.len()); job.append(&l.text[..p], 0.0, fmt(green)); job.append(&l.text[p..], 0.0, fmt(Color32::WHITE)); }
+                    LogKind::Prompt => job.append(&l.text, 0.0, fmt(green)),
+                    LogKind::Out => job.append(&l.text, 0.0, fmt(FG)),
+                    LogKind::Gap => job.append(" ", 0.0, fmt(FG)),
+                    LogKind::Status(t) => job.append(&l.text, 0.0, fmt(match t { Tone::Run => idx_rgb(3), Tone::Bad => idx_rgb(1), Tone::Ok | Tone::Dim => DIM2 })),
+                }
+                ui.push_id(i, |ui| ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(job).extend());
+                    if l.kind == LogKind::Prompt { let (r, _) = ui.allocate_exact_size(egui::vec2(cell.x, cell.y), egui::Sense::hover()); ui.painter().rect_filled(r.shrink2(egui::vec2(0.0, 1.0)), 0.0, FG); }
+                }));
             }
         });
     });
@@ -617,17 +647,18 @@ mod tests {
         let mut ps = entry("Get-ChildItem\n  | Select Name", State::Failed(Some(2)), "a\r\nb\n\n");
         ps.shell = Shell::PowerShell; ps.ts_start = Some("2026-12-12T10:00:00.000Z".into()); ps.ts_end = Some("2026-12-12T10:02:05.400Z".into());
         let e = [entry("ls", State::Exited(0), ""), ps, bg, entry("sleep 9", State::Running, "")];
-        let texts: Vec<(LogKind, String)> = command_log(&e).into_iter().map(|l| (l.kind, l.text.into_owned())).collect();
+        let texts: Vec<(LogKind, String)> = command_log(&e, "app").into_iter().map(|l| (l.kind, l.text.into_owned())).collect();
         let want: Vec<(LogKind, &str)> = vec![
-            (LogKind::Cmd, "$ ls"), (LogKind::Status(Tone::Ok), "[exit 0]"), (LogKind::Gap, ""),
-            (LogKind::Cmd, "PS> Get-ChildItem"), (LogKind::Cmd, "    | Select Name"), (LogKind::Out, "a"), (LogKind::Out, "b"), (LogKind::Status(Tone::Bad), "[failed, exit 2 · 2m 05s]"), (LogKind::Gap, ""),
-            (LogKind::Cmd, "$ npm run dev"), (LogKind::Out, "ready on :3000"), (LogKind::Status(Tone::Run), "[running in background, output is live]"), (LogKind::Gap, ""),
-            (LogKind::Cmd, "$ sleep 9"), (LogKind::Status(Tone::Run), "[running, output shows when it finishes]"),
+            (LogKind::Cmd(6), "app $ ls"), (LogKind::Status(Tone::Ok), "[exit 0]"), (LogKind::Gap, ""),
+            (LogKind::Cmd(8), "PS app> Get-ChildItem"), (LogKind::Cmd(2), ">   | Select Name"), (LogKind::Out, "a"), (LogKind::Out, "b"), (LogKind::Status(Tone::Bad), "[failed, exit 2 · 2m 05s]"), (LogKind::Gap, ""),
+            (LogKind::Cmd(6), "app $ npm run dev"), (LogKind::Out, "ready on :3000"), (LogKind::Status(Tone::Run), "[running in background, output is live]"), (LogKind::Gap, ""),
+            (LogKind::Cmd(6), "app $ sleep 9"), (LogKind::Status(Tone::Run), "[running, output shows when it finishes]"),
         ];
-        assert_eq!(texts, want.into_iter().map(|(k, t)| (k, t.to_string())).collect::<Vec<_>>());
-        assert!(command_log(&[]).is_empty());
-        let mut d = entry("", State::Killed, ""); d.background = true;
-        assert_eq!(command_log(&[d]).into_iter().map(|l| l.text.into_owned()).collect::<Vec<_>>(), vec!["$ ", "[stopped · background]"]);
+        assert_eq!(texts, want.into_iter().map(|(k, t)| (k, t.to_string())).collect::<Vec<_>>(), "no idle prompt while a foreground command runs");
+        let idle = |v: &[Entry]| command_log(v, "app").into_iter().map(|l| (l.kind, l.text.into_owned())).collect::<Vec<_>>();
+        assert_eq!(idle(&[]), vec![(LogKind::Prompt, "app $ ".to_string())]);
+        let mut d = entry("", State::Killed, ""); d.background = true; d.shell = Shell::PowerShell;
+        assert_eq!(idle(&[d]), vec![(LogKind::Cmd(8), "PS app> ".to_string()), (LogKind::Status(Tone::Dim), "[stopped · background]".to_string()), (LogKind::Gap, String::new()), (LogKind::Prompt, "PS app> ".to_string())]);
         assert_eq!(took(&entry("x", State::Exited(0), "")), None);
     }
 
