@@ -4,13 +4,13 @@ use super::*;
 impl Ui {
     // ---------- session detail ----------
     pub(super) fn detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, id: &str) {
-        let mut feed = self.b.feed.read().unwrap().clone();
+        let mut feed = self.b.feed_for(id);
         if let Some(which) = self.demo.as_deref().filter(|d| *d != "many") { feed = Arc::new(demo_feed(&feed, id, which)); }
         if id.starts_with("home-") { feed = Arc::new(public_feed(snap, id)); } // public mode: a made-up conversation
         let s = snap.sessions.iter().find(|s| s.session_id == id).cloned();
         // A feed built before this selection is stale (old pending cards). Wait for a newer version; fall back
         // after one backend cycle (poke → build_state → build_feed) in case it had nothing new to rebuild (its change key didn't move).
-        let fresh = feed.version > self.sel_feed_version || self.sel_at.elapsed() > Duration::from_millis(400);
+        let fresh = feed.version > self.sel_feed_version[self.cur_pane] || self.sel_at[self.cur_pane].elapsed() > Duration::from_millis(400);
         let ready_feed = feed.session_id == id && fresh;
         if feed.session_id == id && !fresh { ui.ctx().request_repaint_after(Duration::from_millis(200)); }
         if ready_feed {
@@ -28,33 +28,49 @@ impl Ui {
         let level = if asking_you { Level::You } else if working { Level::Busy } else { s.as_ref().map_or(Level::Done, |s| s.level) };
         living_bg(ui, ui.max_rect(), level, working || asking_you);
 
-        // Header
-        egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 14, bottom: 10 })).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(s) = &s { orb_sized(ui, level, s.live || working, 24.0); }
-                ui.scope(|ui| {
-                    let room = if chat.as_ref().is_some_and(|c| c.alive) { 330.0 } else { 200.0 };
-                    ui.set_max_width((ui.available_width() - room).max(120.0));
-                    ui.add(egui::Label::new(RichText::new(&name).font(bold(19.0)).color(TEXT)).truncate());
-                });
-                if let Some(m) = feed.model.as_ref().filter(|_| ready_feed) { model_pill(ui, &pretty_model(m)).on_hover_text(format!("Model Claude is using right now: {m}")); }
-                if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()) { model_pill(ui, &format!("branch: {b}")).on_hover_text(format!("Git branch checked out in this chat's folder: {b}")); }
-                if let Some(s) = &s { badge(ui, &s.label, level_color(s.level), s.level != Level::Done); }
-                if chat.as_ref().is_some_and(|c| c.alive) {
-                    ui.add_space(4.0);
-                    if button(ui, "✕ Close chat", Btn::Normal, false).on_hover_text("Stop this chat's Claude process. Type to it again to pick it back up.").clicked() { self.b.chat_close(id); }
+        // Header: two compact rows shared with the inspector (`home_inspector::chat_head`), then the controls.
+        egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
+            let (mut chips, st) = (Vec::new(), if ready_feed { feed.stats.clone() } else { Default::default() });
+            if let Some(m) = feed.model.as_ref().filter(|_| ready_feed) { chips.push((pretty_model(m), ACCENT2)); }
+            if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()).filter(|_| ui.available_width() > 900.0) { chips.push((format!("branch: {b}"), ACCENT2)); }
+            if let Some(s) = &s { chips.push((s.label.clone(), level_color(s.level))); }
+            // Time, commands, files changed, tokens out today: the old stat tiles, as one short line.
+            let facts = s.as_ref().map(|s| {
+                let plus = if st.partial { "+" } else { "" };
+                let start = if s.started_at > 0.0 { s.started_at } else { st.first_ts };
+                let end = if working { now_ms() } else { s.last_ts.max(start) }; // stops ticking once Claude is done
+                let mut v = Vec::new();
+                if start > 0.0 { v.push(fmt_dur((end - start) / 1000.0)); }
+                if st.commands > 0 { v.push(format!("{}{plus} cmds", st.commands)); }
+                if st.files_changed > 0 { v.push(format!("{}{plus} files", st.files_changed)); }
+                if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", fmt_tokens(o))); }
+                crate::home_inspector::join_facts(&v)
+            }).unwrap_or_default();
+            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, place: "", chips, facts, ctl: Some(self.pane_moves) };
+            let out = crate::home_inspector::chat_head(ui, &head, None, |ui| {
+                // The permission mode, short; the full names are in its list.
+                if let Some(c) = &chat {
+                    let short = match c.permission_mode.as_str() { "auto" => "Auto", "manual" => "Ask first", "acceptEdits" => "Edits ok", "plan" => "Plan only", m => m };
+                    egui::ComboBox::from_id_salt("chat_mode").selected_text(short).show_ui(ui, |ui| {
+                        for (v, l) in MODES { if ui.selectable_label(c.permission_mode == v, l).clicked() { self.b.set_chat_mode(id, v); } }
+                    }).response.on_hover_text("Permissions for this chat");
                 }
             });
+            // Terminal opens the chat's project terminals in the other pane, beside this chat. Another inspector tab closes the panes
+            // (the inspector shows only while none is open) and shows that tab for this chat; "Chat" is this pane.
+            if let Some(Some(t)) = out.tab {
+                if t == crate::home_layout::Tab::Terminal {
+                    let cwd = s.as_ref().map(|s| s.cwd.to_lowercase()).unwrap_or_default();
+                    let project = snap.projects.iter().filter(|p| !p.path.is_empty() && cwd.starts_with(&p.path.to_lowercase())).max_by_key(|p| p.path.len()).map(|p| p.path.clone()).or(s.as_ref().map(|s| s.cwd.clone())).unwrap_or_default();
+                    let other = 1 - self.cur_pane;
+                    self.set_pane(other, Sel::Term(project));
+                } else { self.home_tab = Some((id.to_string(), t)); for i in 0..2 { self.set_pane(i, Sel::None); } }
+            }
+            if out.close { self.select(Sel::None); }
+            if out.mv != 0 { self.take_ctl(crate::home::Ctl { mv: out.mv, close: false }); }
             if let Some(s) = &s {
-                let mut place = format!("📁 {}", s.cwd);
-                if !s.add_dirs.is_empty() { place.push_str(&format!(" + {}", s.add_dirs.join(", "))); }
-                place.push_str(&format!("   ·   {}", kind_label(&s.kind)));
-                if let Some(c) = &chat { place.push_str(&format!("   ·   permissions: {}", c.permission_mode)); }
-                if s.started_at > 0.0 { place.push_str(&format!("   ·   started {}", ago(s.started_at))); }
-                ui.add(egui::Label::new(RichText::new(place).size(11.5).color(DIM)).truncate());
-                ui.add_space(9.0);
-                hud(ui, s, &feed, ready_feed, working);
-                ui.add_space(9.0);
+                egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 8 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     if let Some(bg) = &s.bg_id {
@@ -65,12 +81,6 @@ impl Ui {
                     }
                     if let Some(u) = &s.remote_url { if button(ui, "Open / reply on claude.ai ↗", Btn::Primary, false).on_hover_text("Reply to this terminal session from the browser").clicked() { self.b.open_url(u); } }
                     if !s.live && !s.is_our_chat && button(ui, "⌨ Resume in terminal", Btn::Normal, false).clicked() { self.b.resume_in_terminal(&s.session_id, &s.cwd, &s.name); }
-                    if let Some(c) = &chat {
-                        let ml = MODES.iter().find(|m| m.0 == c.permission_mode).map_or(c.permission_mode.as_str(), |m| m.1).to_string();
-                        egui::ComboBox::from_id_salt("chat_mode").selected_text(ml).show_ui(ui, |ui| {
-                            for (v, l) in MODES { if ui.selectable_label(c.permission_mode == v, l).clicked() { self.b.set_chat_mode(id, v); } }
-                        });
-                    }
                     if s.is_our_chat || !s.live {
                         // Model: a running chat switches live from its next turn; otherwise it's used when the chat starts again.
                         let cur = chat.as_ref().and_then(|c| c.model.clone()).or(s.saved_model.clone()).unwrap_or_default();
@@ -86,6 +96,13 @@ impl Ui {
                         egui::ComboBox::from_id_salt("chat_effort").selected_text(el).show_ui(ui, |ui| {
                             for (v, l) in EFFORTS { if ui.selectable_label(cur_eff == v, l).clicked() && cur_eff != v { self.b.set_chat_effort(id, v); } }
                         }).response.on_hover_text("How hard Claude thinks. An idle chat restarts to apply it (the conversation carries on); a busy one uses it from its next start.");
+                        // Where this chat runs: its own choice, else the "New chats run on" default of the API key menu.
+                        let pref = s.saved_billing.clone().unwrap_or_default();
+                        let run_label = match pref.as_str() { "credit" => "Run on: API credit", "plan" => "Run on: Plan", _ => if self.api_chat_credit { "Run on: default (API credit)" } else { "Run on: default (Plan)" } };
+                        egui::ComboBox::from_id_salt("chat_billing").selected_text(run_label).show_ui(ui, |ui| {
+                            for (v, l) in [("", "Default (the API key menu's \"New chats run on\")"), ("plan", "Plan"), ("credit", "API credit")] { if ui.selectable_label(pref == v, l).clicked() && pref != v { self.b.set_chat_billing(id, v); } }
+                        }).response.on_hover_text("Plan: your subscription. API credit: this chat uses the saved API key and bills your API credit, until the monthly cap. An idle chat restarts to apply it (the conversation carries on).");
+                        if s.credit { ui.label(RichText::new("API credit").size(12.0).color(crate::home_inspector::GOLD)).on_hover_text("This chat runs on your API key and bills API credit, not your plan"); }
                         let mut main = s.cwd.clone();
                         match folders_combo(ui, "chat_dirs", &mut main, &s.add_dirs, &snap.projects, false) {
                             DirAct::Add => self.pick_folders(ui.ctx(), Some(id.to_string())),
@@ -94,8 +111,10 @@ impl Ui {
                         }
                     }
                     if let Some(cur) = s.branch.clone().filter(|_| s.is_our_chat || !s.live) { self.git_buttons(ui, id, &s.cwd, &cur); }
-                    if button(ui, "📁 Folder", Btn::Ghost, false).clicked() { self.b.open_folder(&s.cwd); }
+                    if button(ui, "📁 Folder", Btn::Ghost, false).on_hover_text(&s.cwd).clicked() { self.b.open_folder(&s.cwd); }
                     if button(ui, "⧉ Copy id", Btn::Ghost, false).clicked() { ui.ctx().copy_text(s.session_id.clone()); self.b.toast("Session id copied", false); }
+                    if chat.as_ref().is_some_and(|c| c.alive) && button(ui, "Stop chat", Btn::Ghost, false).on_hover_text("Stop this chat's Claude process. Type to it again to pick it back up.").clicked() { self.b.chat_close(id); }
+                });
                 });
             }
         });
@@ -431,12 +450,18 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
         cut.as_str()
     } else { text };
     // Your lines sit in a tinted box with a "You" tag, so they never read like Claude's plain text.
+    const INDENT: f32 = 64.0;
     let w = (maxw.min(MSG_COL) - 24.0).max(120.0);
-    egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
-        ui.set_width(w - 24.0);
-        ui.label(RichText::new("YOU").family(egui::FontFamily::Monospace).size(10.5).color(DIM));
-        ui.add_space(2.0);
-        ui.add(egui::Label::new(RichText::new(text).family(egui::FontFamily::Monospace).size(13.5).color(Color32::WHITE)).wrap().selectable(true));
+    let shift = INDENT;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(shift);
+        egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+            ui.set_width((w - 24.0 - shift).max(100.0));
+            ui.label(RichText::new("YOU").family(egui::FontFamily::Monospace).size(10.5).color(DIM));
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(text).family(egui::FontFamily::Monospace).size(13.5).color(Color32::WHITE)).wrap().selectable(true));
+        });
     });
 }
 
@@ -514,46 +539,6 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) 
 pub(super) fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else if s < 86400 { format!("{}h {:02}m", s / 3600, s % 3600 / 60) } else { format!("{}d {}h", s / 86400, s % 86400 / 3600) }
-}
-
-/// The chat's mission HUD: big coloured stat tiles for what Claude has done, and a bar with the mix of it.
-pub(super) fn hud(ui: &mut egui::Ui, s: &SessionView, feed: &FeedView, ready: bool, working: bool) {
-    let st = if ready { feed.stats.clone() } else { Default::default() };
-    let plus = if st.partial { "+" } else { "" };
-    let n = |v: usize| format!("{v}{plus}");
-    let start = if s.started_at > 0.0 { s.started_at } else { st.first_ts };
-    let end = if working { now_ms() } else { s.last_ts.max(start) }; // stops ticking once Claude is done
-    let time = if start > 0.0 { fmt_dur((end - start) / 1000.0) } else { "—".into() };
-    let mut tiles: Vec<(&str, String, String, Color32, String)> = vec![
-        ("Time", time, if working { "so far" } else { "total" }.into(), YOU, "How long this session has been going".into()),
-        ("Commands", n(st.commands), String::new(), OK, "Shell commands Claude ran".into()),
-        ("Files changed", n(st.files_changed), format!("{} edits", st.edits), ACCENT2, "Different files Claude edited or wrote".into()),
-        ("Files read", n(st.files_read), format!("{} reads", st.reads), BUSY, "Different files Claude opened".into()),
-    ];
-    if let Some((o, i)) = s.tokens_today { tiles.push(("Tokens today", fmt_tokens(o), "out".into(), MAYBE, format!("{} out / {} in today", fmt_tokens(o), fmt_tokens(i)))); }
-    if let Some(c) = s.context_pct { tiles.push(("Context", format!("{}%", c.round()), "used".into(), bar_color(c), "How full Claude's memory of this chat is".into())); }
-    if !feed.subagents.is_empty() {
-        let run = feed.subagents.iter().filter(|a| a.state == "running").count();
-        tiles.push(("Agents", feed.subagents.len().to_string(), if run > 0 { format!("{run} running") } else { String::new() }, PINK, "Helper agents this session started".into()));
-    }
-    tiles.push(("Searches", n(st.searches + st.web), if st.web > 0 { format!("{} web", st.web) } else { String::new() }, CYAN, "Code and file searches, plus web lookups".into()));
-    let gap = 8.0;
-    let avail = ui.available_width();
-    // One row only (a second row would eat the feed in small windows): drop tiles from the end, least important last in the list.
-    let fit = (((avail + gap) / (100.0 + gap)).floor() as usize).max(1);
-    tiles.truncate(fit);
-    let per_row = tiles.len() as f32;
-    let w = ((avail - gap * (per_row - 1.0)) / per_row).floor();
-    let note = if st.partial { "\n(Long chat: counts cover its most recent part, hence the +.)" } else { "" };
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-        for (label, value, sub, col, tip) in &tiles {
-            stat_tile(ui, w, label, value, sub, *col).on_hover_text(format!("{tip}{note}"));
-        }
-    });
-    let parts = [(st.commands as f32, OK, "commands"), (st.reads as f32, BUSY, "reads"), (st.edits as f32, ACCENT2, "edits"),
-        (st.searches as f32, CYAN, "searches"), (st.web as f32, MAYBE, "web"), (st.agents as f32, PINK, "agents"), (st.other as f32, YOU, "other")];
-    if parts.iter().any(|p| p.0 > 0.0) { ui.add_space(6.0); mix_bar(ui, &parts); }
 }
 
 /// The live "what Claude is doing now" card at the end of the timeline, with orbiting sparks around the avatar.

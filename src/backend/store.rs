@@ -149,6 +149,8 @@ pub(super) fn save_projects(list: &[Project]) {
 }
 
 pub(super) fn meta_dirs(m: &Value) -> Vec<String> { m["addDirs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
+/// The chat runs its commands in a visible terminal (`terminal` MCP server): set when the chat is created, read at every start / reattach.
+pub(super) fn meta_terminal(m: &Value) -> bool { m["terminal"].as_bool() == Some(true) }
 pub(super) fn same_path(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }
 
 pub fn chat_meta(id: &str) -> Value { chat_meta_all().get(id).cloned().unwrap_or(json!({})) }

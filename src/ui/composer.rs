@@ -15,6 +15,9 @@ impl Ui {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
             !i.raw.hovered_files.is_empty(),
         ));
+        // Two panes: files dropped (and the drop highlight) go to the composer of the pane under the pointer.
+        let mine = ui.input(|i| i.pointer.hover_pos()).map_or(self.cur_pane == self.panes.last, |p| self.pane_rect.contains(p));
+        let (dropped, hovering) = if mine { (dropped, hovering) } else { (vec![], false) };
         for img in pasted {
             let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
             busy.fetch_add(1, SeqCst);
@@ -33,7 +36,7 @@ impl Ui {
         self.attachment_row(ui, key, hovering);
         let mut pick = false;
         // Typing "/" in a chat lists the dashboard's commands; clicking one fills it in.
-        if matches!(self.sel, Sel::Session(_)) {
+        if key != "new" {
             let typed = self.drafts.get(key).cloned().unwrap_or_default();
             if typed.starts_with('/') && !typed.contains(char::is_whitespace) {
                 let hits: Vec<_> = CHAT_COMMANDS.iter().filter(|(c, _)| c.starts_with(typed.as_str())).collect();
@@ -43,7 +46,7 @@ impl Ui {
                         ui.set_width(ui.available_width());
                         for (c, d) in hits {
                             let r = ui.horizontal(|ui| { ui.label(RichText::new(*c).font(semibold(13.0)).color(TEXT)); ui.label(RichText::new(*d).size(12.0).color(DIM)); }).response;
-                            if ui.interact(r.rect, egui::Id::new(("slash", *c)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { chosen = Some(*c); }
+                            if ui.interact(r.rect, egui::Id::new(("slash", key, *c)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { chosen = Some(*c); }
                         }
                     });
                     if let Some(c) = chosen { self.drafts.insert(key.to_string(), format!("{c} ")); self.focus_composer = true; }
@@ -62,7 +65,7 @@ impl Ui {
                 .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)));
             let r = ui.add(te);
             te_h = r.rect.height();
-            if self.focus_composer { r.request_focus(); self.focus_composer = false; }
+            if self.focus_composer && self.cur_pane == self.panes.last { r.request_focus(); self.focus_composer = false; }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) { send = true; }
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -79,7 +82,7 @@ impl Ui {
             });
         });
         crate::look::size_grip(ui, gk, frame.response.rect, te_h, true, 36.0, (ui.ctx().content_rect().height() * 0.6).max(80.0));
-        if stop { if let Sel::Session(id) = &self.sel { self.b.chat_interrupt(id); } }
+        if stop && key != "new" { self.b.chat_interrupt(key); }
         if pick {
             // Off the UI thread: the dialog is modal and decoding a big photo takes a moment.
             let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());

@@ -194,6 +194,86 @@ pub fn messages(model: &str, system: &str, user: &str, max_tokens: u32) -> Resul
     r
 }
 
+/// Route a small background job: try the key first, use `fallback` (the `claude -p` call) when there is no key, the cap is reached,
+/// the call fails or its text is not usable (`parse` gives None). Without a key nothing here changes behaviour.
+/// With the choice set to "Plan" the key is skipped: nothing is sent and nothing is added to the spend tally.
+pub fn route<T>(api: impl FnOnce() -> Result<String, ApiError>, parse: impl Fn(&str) -> Option<T>, fallback: impl FnOnce() -> Option<T>) -> Option<T> {
+    route_with(use_api(), api, parse, fallback)
+}
+fn route_with<T>(use_api: bool, api: impl FnOnce() -> Result<String, ApiError>, parse: impl Fn(&str) -> Option<T>, fallback: impl FnOnce() -> Option<T>) -> Option<T> {
+    if !use_api { return fallback(); }
+    match api() { Ok(text) => parse(&text).or_else(fallback), Err(_) => fallback() }
+}
+
+fn use_path() -> PathBuf { data_dir().join("api-use.json") }
+/// Background jobs (titles, turn-state) use the key: the saved choice, else yes when a key is saved. No key = false.
+pub fn use_api() -> bool {
+    if key_tail().is_none() { return false; }
+    read_json(&use_path()).and_then(|v| v.get("use").and_then(Value::as_str).map(|s| s != "plan")).unwrap_or(true)
+}
+pub fn set_use_api(on: bool) -> Result<(), String> {
+    write_atomic(&use_path(), json!({ "use": if on { "key" } else { "plan" } }).to_string().as_bytes()).map_err(|e| format!("Couldn't save the choice: {e}"))
+}
+
+// ---- chats on the API credit ----------------------------------------------------------------------------------------
+// A chat is a `claude -p` process; it bills the API (the promo credit) instead of the plan only when its environment carries the key
+// (`util::claude_cmd_for`). Which chats get it: the chat's own choice (chat-meta `billing`: "credit" / "plan"), else the global default here.
+// The process's environment is fixed at launch, so a change applies by restarting the idle chat (same session) or at its next start.
+
+fn chats_path() -> PathBuf { data_dir().join("api-chats.json") }
+pub fn has_key() -> bool { read_key_at(&key_path()).is_some() }
+/// The saved key for a chat host's environment, nothing else. Only `util::claude_cmd_for` calls this.
+pub fn chat_key() -> Option<String> { read_key_at(&key_path()) }
+/// Global default for chats that have no choice of their own: run on the API credit. Default no (the plan).
+pub fn chats_default_credit() -> bool { read_json(&chats_path()).and_then(|v| v.get("default").and_then(Value::as_str).map(|s| s == "credit")).unwrap_or(false) }
+pub fn set_chats_default_credit(on: bool) -> Result<(), String> {
+    write_atomic(&chats_path(), json!({ "default": if on { "credit" } else { "plan" } }).to_string().as_bytes()).map_err(|e| format!("Couldn't save the choice: {e}"))
+}
+
+/// Where a chat runs, once its wish, the saved key and the cap are weighed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Resolved { Plan, Credit, NoKey /* wanted the credit, no key saved */, CapReached /* wanted it, this month's cap is reached */ }
+impl Resolved { pub fn credit(self) -> bool { self == Resolved::Credit } }
+/// `pref`: the chat's own choice ("credit" / "plan"; anything else = follow `default_credit`). Never `Credit` without a key or past the cap.
+pub fn resolve_run_on(pref: Option<&str>, default_credit: bool, has_key: bool, capped: bool) -> Resolved {
+    let want = match pref { Some("credit") => true, Some("plan") => false, _ => default_credit };
+    if !want { Resolved::Plan } else if !has_key { Resolved::NoKey } else if capped { Resolved::CapReached } else { Resolved::Credit }
+}
+/// Does a running chat's process bill the wrong side for what is chosen now (`now` = `resolve_chat` of its own choice `pref`)? A credit process
+/// must leave the key as soon as the choice is Plan, the key is gone or the cap is reached; a plan process moves to credit only when the chat
+/// itself says "credit" (one that follows the global default changes when it next starts).
+pub fn billing_stale(running_credit: bool, pref: Option<&str>, now: Resolved) -> bool {
+    if running_credit { !now.credit() } else { now.credit() && pref == Some("credit") }
+}
+/// This month's tally has reached the cap: no further turn may start on the key.
+pub fn cap_reached() -> bool { capped(&read_ledger(&spend_path()), &month_key(now_secs_i())) }
+fn capped(l: &Ledger, month: &str) -> bool { l.spent(month) >= l.cap_usd }
+pub fn resolve_chat(pref: Option<&str>) -> Resolved { resolve_run_on(pref, chats_default_credit(), has_key(), cap_reached()) }
+
+/// Add one credit chat turn's cost to this month's tally.
+pub fn record_chat_cost(usd: f64) { record_cost_at(&spend_path(), &month_key(now_secs_i()), usd); }
+fn record_cost_at(sp: &Path, month: &str, usd: f64) {
+    if !usd.is_finite() || usd <= 0.0 { return; }
+    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut l = read_ledger(sp);
+    l.add(month, usd);
+    let _ = write_ledger(sp, &l);
+}
+/// What a `result` line adds to the tally. `total_cost_usd` is the SESSION's running total and a resumed process starts from the earlier
+/// total (plan turns included), so only the part not yet tallied counts. `tallied_to`: the total already added (0 for a new session);
+/// None = the first result of a resumed process: its turn is `first_est` (priced from the result's own token counts) and the rest
+/// of the total is earlier cost. Returns (to add, the new `tallied_to`); a replayed result adds nothing.
+pub fn turn_cost(tallied_to: Option<f64>, cum: f64, first_est: f64) -> (f64, f64) {
+    let base = tallied_to.unwrap_or_else(|| (cum - first_est).max(0.0));
+    ((cum - base).max(0.0), base.max(cum))
+}
+/// A `result` line's own turn priced from its token counts (the model: the dearest one in `modelUsage`, else `fallback_model`).
+pub fn result_estimate(m: &Value, fallback_model: &str) -> f64 {
+    let model = m.get("modelUsage").and_then(Value::as_object).and_then(|o| o.iter().max_by(|a, b| a.1.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0).total_cmp(&b.1.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0))).map(|(k, _)| k.clone())).unwrap_or_else(|| fallback_model.to_string());
+    let n = |k: &str| m.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
+    price_usd(&model, &Usage { input_tokens: n("input_tokens"), output_tokens: n("output_tokens"), cache_read_tokens: n("cache_read_input_tokens"), cache_write_tokens: n("cache_creation_input_tokens") })
+}
+
 /// The Test button: one tiny Haiku call. `Ok` = "ok", `Err` = the error type (never the key).
 pub fn test() -> Result<(), String> {
     messages(TEST_MODEL, "", "Reply with the single word: ok", 8).map(|_| ()).map_err(|e| e.kind)
@@ -303,6 +383,26 @@ mod tests {
     }
 
     #[test]
+    fn route_uses_the_key_and_falls_back_otherwise() {
+        let p = |t: &str| if t.is_empty() { None } else { Some(t.to_string()) };
+        let boom = || -> Option<String> { panic!("fallback must not run") };
+        assert_eq!(route_with(true, || Ok("api".into()), p, boom), Some("api".into()), "key works: fallback untouched");
+        for kind in ["no_key", "spend_cap", "network", "rate_limit_error"] {
+            assert_eq!(route_with(true, || Err(err(kind, "")), p, || Some("cli".into())), Some("cli".into()), "{kind} falls back");
+        }
+        assert_eq!(route_with(true, || Ok(String::new()), p, || Some("cli".into())), Some("cli".into()), "unusable text falls back");
+        assert_eq!(route_with(true, || Err(err("no_key", "")), p, || None), None);
+    }
+
+    #[test]
+    fn route_plan_choice_never_calls_api() {
+        let p = |t: &str| Some(t.to_string());
+        let api = || -> Result<String, ApiError> { panic!("api must not run on Plan") };
+        assert_eq!(route_with(false, api, p, || Some("cli".into())), Some("cli".into()));
+        assert_eq!(route_with(true, || Ok("api".into()), p, || Some("cli".into())), Some("api".into()));
+    }
+
+    #[test]
     fn error_display_never_contains_a_key() {
         let key = "sk-ant-test-0123456789abcd";
         // what `messages` does with a transport error that happened to echo the key
@@ -314,6 +414,83 @@ mod tests {
     fn claude_children_do_not_inherit_the_api_key() {
         let c = claude_cmd();
         assert!(c.get_envs().any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none()), "claude_cmd must remove ANTHROPIC_API_KEY from the child's env");
+    }
+
+    #[test]
+    fn only_the_credit_variant_puts_the_key_in_the_env() {
+        let env = |c: &std::process::Command| c.get_envs().find(|(k, _)| *k == "ANTHROPIC_API_KEY").map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(env(&crate::util::claude_cmd()), Some(None), "plan chats: the variable is removed");
+        assert_eq!(env(&crate::util::claude_cmd_with_key(None)), Some(None), "no key saved: removed, never an empty value");
+        assert_eq!(env(&crate::util::claude_cmd_with_key(Some("sk-ant-test"))), Some(Some("sk-ant-test".into())), "credit chats: the key, in this child's env only");
+        assert!(crate::util::claude_cmd_with_key(Some("sk-ant-test")).get_args().all(|a| !a.to_string_lossy().contains("sk-ant-test")), "never on the command line");
+    }
+
+    #[test]
+    fn run_on_resolution_per_mode() {
+        use Resolved::*;
+        // (chat's own choice, global default, key saved, cap reached) -> where it runs
+        let cases = [
+            (None, false, true, false, Plan), (Some(""), false, true, false, Plan), (Some("plan"), true, true, false, Plan),
+            (None, true, true, false, Credit), (Some("credit"), false, true, false, Credit), (Some("credit"), true, true, false, Credit),
+            (Some("credit"), false, false, false, NoKey), (None, true, false, false, NoKey),
+            (Some("credit"), false, true, true, CapReached), (None, true, true, true, CapReached),
+            (Some("plan"), true, true, true, Plan), (None, false, true, true, Plan), // the cap only matters to chats that want the credit
+        ];
+        for (pref, dflt, key, cap, want) in cases { assert_eq!(resolve_run_on(pref, dflt, key, cap), want, "{pref:?} default={dflt} key={key} cap={cap}"); }
+        assert!(Credit.credit() && !Plan.credit() && !NoKey.credit() && !CapReached.credit(), "only Credit gets the key");
+    }
+
+    #[test]
+    fn running_chat_leaves_the_key_at_the_cap_and_moves_to_it_only_on_request() {
+        use Resolved::*;
+        assert!(billing_stale(true, None, CapReached), "a credit chat past the cap restarts on the plan before its next message");
+        assert!(billing_stale(true, Some("credit"), CapReached) && billing_stale(true, None, NoKey) && billing_stale(true, Some("plan"), Plan) && billing_stale(true, None, Plan));
+        assert!(!billing_stale(true, Some("credit"), Credit) && !billing_stale(true, None, Credit));
+        assert!(billing_stale(false, Some("credit"), Credit), "asked for credit: restart onto the key");
+        assert!(!billing_stale(false, None, Credit), "following the global default: changes only at its next start");
+        assert!(!billing_stale(false, Some("credit"), CapReached) && !billing_stale(false, Some("credit"), NoKey) && !billing_stale(false, Some("plan"), Plan));
+    }
+
+    #[test]
+    fn credit_turn_tally_counts_each_turn_once() {
+        // a new session: the running total is all new cost
+        assert_eq!(turn_cost(Some(0.0), 0.5, 0.4), (0.5, 0.5));
+        assert_eq!(turn_cost(Some(0.5), 0.8, 0.3), (0.8 - 0.5, 0.8));
+        // a replay (dashboard restart) of results already counted adds nothing, and never moves the mark back
+        assert_eq!(turn_cost(Some(0.8), 0.5, 0.4), (0.0, 0.8));
+        assert_eq!(turn_cost(Some(0.8), 0.8, 0.0), (0.0, 0.8));
+        // a resumed process: the total carries the session's earlier (plan) cost, so only the first turn's own estimate counts
+        let (add, to) = turn_cost(None, 8.30, 0.30);
+        assert!((add - 0.30).abs() < 1e-9 && (to - 8.30).abs() < 1e-9, "{add} {to}");
+        assert_eq!(turn_cost(Some(8.30), 9.10, 0.0).0, 9.10 - 8.30);
+        // an estimate bigger than the total can't make a negative base
+        assert_eq!(turn_cost(None, 0.2, 0.5), (0.2, 0.2));
+    }
+
+    #[test]
+    fn result_line_is_priced_from_its_own_token_counts() {
+        // a real `result` of a fresh Haiku 5.5 process (2026-12-13): total_cost_usd 0.00142661
+        let m = json!({ "type": "result", "total_cost_usd": 0.00142661, "usage": { "input_tokens": 2, "output_tokens": 4, "cache_read_input_tokens": 51766, "cache_creation_input_tokens": 7254 },
+            "modelUsage": { "claude-haiku-5-5": { "costUSD": 0.00142661 } } });
+        assert!((result_estimate(&m, "") - 0.00142661).abs() < 1e-6, "{}", result_estimate(&m, ""));
+        assert!(result_estimate(&json!({}), "claude-haiku-5-5") == 0.0);
+    }
+
+    #[test]
+    fn credit_tally_lands_in_the_month_and_trips_the_cap() {
+        let dir = std::env::temp_dir().join(format!("catz-credit-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("api-spend.json");
+        let m = "2026-12";
+        record_cost_at(&p, m, 1.25); record_cost_at(&p, m, 0.75); record_cost_at(&p, m, -3.0); record_cost_at(&p, m, f64::NAN); record_cost_at(&p, "2027-01", 0.5);
+        let l = read_ledger(&p);
+        assert!((l.spent(m) - 2.0).abs() < 1e-9 && l.calls(m) == 2, "bad amounts are ignored: {l:?}");
+        assert!((l.spent("2027-01") - 0.5).abs() < 1e-9, "the next month starts its own tally");
+        assert!(!capped(&l, m), "$2 of the $5 default cap");
+        record_cost_at(&p, m, 3.0);
+        let l = read_ledger(&p);
+        assert!(capped(&l, m) && !capped(&l, "2027-01"), "exactly at the cap counts as reached; another month is free");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -333,7 +510,7 @@ mod tests {
         }
         let mut files = vec![];
         walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-        let allowed = ["anthropic.rs", "main.rs", "mod.rs", "misc.rs"]; // main: `mod`; ui/mod.rs: settings; backend/misc.rs: Test button
+        let allowed = ["anthropic.rs", "main.rs", "mod.rs", "misc.rs", "chats.rs", "chat.rs", "chathost.rs"]; // main: `mod`; ui/mod.rs: settings; backend/misc.rs: Test button; backend/chats.rs: titles, turn-state labels, which chats run on the credit; chat.rs: tallies a credit chat's turns; chathost.rs: a host started with --api-credit reads the key file itself for its claude child's env
         for f in files {
             let name = f.file_name().unwrap().to_string_lossy().into_owned();
             let src = std::fs::read_to_string(&f).unwrap();

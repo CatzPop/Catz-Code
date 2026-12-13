@@ -172,11 +172,11 @@ impl Backend {
             self.snapshot.read().unwrap().sessions.iter().filter(|s| !s.name.trim().is_empty()).map(|s| (s.session_id.clone(), s.name.clone())).collect()
         } else { HashMap::new() };
         v.into_iter().map(|(id, project, title, chat, session)| {
-            let title = match chat {
-                Some(c) => names.get(&c).cloned().unwrap_or(title),
+            let title = match &chat {
+                Some(c) => names.get(c).cloned().unwrap_or(title),
                 None => { let live = session.title(); if live.trim().is_empty() { title } else { live } }
             };
-            crate::ui::terminal_view::TermItem { id, project, title, session }
+            crate::ui::terminal_view::TermItem { id, project, title, session, chat }
         }).collect()
     }
 

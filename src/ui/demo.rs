@@ -19,7 +19,7 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
                 { "label": "Sound on finish", "description": "Short beep when a session is done" },
                 { "label": "Tray badge" },
                 { "label": "Desktop toast", "description": "A Windows notification with the session name and what it needs from you" } ] } ] }) };
-    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None,
+    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
         pending: match which { "perm" => vec![perm], "ask" => vec![ask], _ => vec![perm, ask] } });
     let now = now_ms();
     let ag = |id: &str, d: &str, t: Option<&str>, st: &'static str, ago_s: f64, m: Option<&str>, act: Option<&str>| crate::transcript::Subagent {
@@ -124,7 +124,7 @@ pub(super) fn demo_sessions(snap: &mut Snapshot) {
         last_activity: Some((*act).into()), last_ts: now - ago_s * 1000.0, started_at: now - (ago_s + 600.0) * 1000.0,
         tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), tokens_total: Some((i as u64 * 7919) % 90 * 3000 + 5_000), model: Some(models[i % models.len()].into()),
         agents_running: if i % 6 == 1 { 2 } else { 0 }, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true,
-        saved_model: None, saved_effort: None, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
+        saved_model: None, saved_effort: None, credit: i % 4 == 1, saved_billing: if i % 4 == 1 { Some("credit".into()) } else { None }, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
         branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),
         board_step: None,
         board_gone: false,
@@ -184,7 +184,7 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
         _ => vec![],
     };
     FeedView { session_id: id.to_string(), feed: items, model: s.model.clone(), stats, version: u64::MAX,
-        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), pending }),
+        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
         subagents: vec![] }
 }
 
@@ -206,7 +206,54 @@ pub(super) fn demo_terms(project: &str) -> Vec<terminal_view::TermItem> {
     let two = crate::term::Session::fake(b.as_bytes(), 80, 24);
     two.finish(Some(0));
     vec![
-        terminal_view::TermItem { id: "demo-term-1".into(), project: project.into(), title: "pwsh".into(), session: one },
-        terminal_view::TermItem { id: "demo-term-2".into(), project: project.into(), title: "pwsh · dev server".into(), session: two },
+        terminal_view::TermItem { id: "demo-term-1".into(), project: project.into(), title: "pwsh".into(), session: one, chat: None },
+        terminal_view::TermItem { id: "demo-term-2".into(), project: project.into(), title: "pwsh · dev server".into(), session: two, chat: None },
     ]
 }
+
+/// `--shot --demo chat-term` (with `HOME_SHOT_TAB=Commands HOME_SHOT_CHAT="Wall jump"`): `demo_terms` plus the terminal of the demo chat
+/// "Wall jump" (`home-3`), a command still running under the cursor.
+pub(super) fn demo_chat_terms(project: &str) -> Vec<terminal_view::TermItem> {
+    let mut s = String::new();
+    s.push_str("\x1b[1;36mPS\x1b[0m \x1b[32mC:\\demo\\beyond\x1b[0m> cargo test movement\r\n\x1b[2m   Compiling\x1b[0m beyond v0.3.1\r\n\x1b[1;32m    Finished\x1b[0m test profile in 4.21s\r\n\r\nrunning 3 tests\r\n");
+    s.push_str("test movement::wall_jump ... \x1b[32mok\x1b[0m\r\ntest movement::coyote ... \x1b[32mok\x1b[0m\r\ntest movement::slide ... ");
+    let mut v = demo_terms(project);
+    v.push(terminal_view::TermItem { id: "demo-term-chat".into(), project: project.into(), title: "Wall jump".into(), session: crate::term::Session::fake(s.as_bytes(), 80, 24), chat: Some("home-3".into()) });
+    v
+}
+
+/// `--demo git`: the home demo's data with one big repo (Beyond: 21 changed files from three chats and nobody, a commit to push),
+/// for `--shot --view git`. Never touches git.
+pub(super) fn demo_git(snap: &mut Snapshot) {
+    let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };
+    d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone();
+    let Some(path) = d.projects.first().map(|p| p.path.clone()) else { return };
+    let files: Vec<String> = ["src/world/erosion.rs", "src/world/mod.rs", "assets/noise.png", "examples/erosion.rs", "src/player/jump.rs", "src/player/mod.rs", "tests/movement.rs",
+        "src/ui/inventory.rs", "src/ui/hud.rs", "src/ui/mod.rs", "src/data/recipes.rs", "cargo.lock", "cargo.toml", "readme.md", "docs/"].iter().map(|s| s.to_string()).collect();
+    if let Some(g) = Arc::make_mut(&mut d.git).get_mut(&path) { g.files = files; g.branch = "master".into(); g.ahead = 1; g.behind = 0; }
+    let touch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let id = |d: &Snapshot, t: &str| d.sessions.iter().find(|s| s.name == t).map(|s| s.session_id.clone());
+    let mut set: Vec<(String, Vec<String>)> = vec![];
+    for (title, t) in [("Erosion pass", touch(&["src/world/erosion.rs", "src/world/mod.rs", "assets/noise.png", "examples/erosion.rs"])), ("Wall jump", touch(&["src/player/jump.rs", "src/player/mod.rs", "tests/movement.rs"])), ("Inventory UI", touch(&["src/ui/inventory.rs", "src/ui/hud.rs", "src/ui/mod.rs"]))] {
+        if let Some(id) = id(&d, title) { set.push((id, t)); }
+    }
+    let ch = Arc::make_mut(&mut d.changes);
+    for (id, t) in set { ch.insert(id, crate::backend::ChatChanges { touched: t, out_of_scope: vec![] }); }
+    *snap = d;
+}
+
+/// Marks and line counts for the demo's changed files (what the backend reads from git for a real repo).
+pub(crate) fn demo_git_info(files: &[String]) -> HashMap<String, crate::git::FileInfo> {
+    files.iter().enumerate().map(|(i, f)| {
+        let (mark, add, del) = match f.as_str() {
+            "examples/erosion.rs" | "docs/" => ('?', 0, 0),
+            "tests/movement.rs" => ('A', 64, 0),
+            "readme.md" => ('D', 0, 31),
+            _ => ('M', (i as u32 * 17) % 90 + 3, (i as u32 * 7) % 21),
+        };
+        (f.clone(), crate::git::FileInfo { mark, add, del })
+    }).collect()
+}
+
+/// The diff the Git pane shows for the picked file in `--demo git`.
+pub(crate) const DEMO_DIFF: &str = "diff --git a/src/world/erosion.rs b/src/world/erosion.rs\nindex 3f2a1c4..9b7d0e1 100644\n--- a/src/world/erosion.rs\n+++ b/src/world/erosion.rs\n@@ -41,9 +41,14 @@ pub fn erode(map: &mut HeightMap, drops: u32) {\n     for _ in 0..drops {\n         let mut drop = Drop::spawn(map);\n-        while drop.life > 0.0 {\n-            drop.step(map);\n-        }\n+        let mut steps = 0;\n+        while drop.life > 0.0 && steps < MAX_STEPS {\n+            drop.step(map);\n+            drop.life -= EVAPORATION;\n+            steps += 1;\n+        }\n+        map.deposit(drop.pos, drop.sediment);\n     }\n }\n \n@@ -88,6 +93,7 @@ impl Drop {\n         self.vel = self.vel * INERTIA + grad * (1.0 - INERTIA);\n         self.pos += self.vel.normalize_or_zero();\n+        self.sediment = self.sediment.min(self.capacity());\n     }\n }\n";

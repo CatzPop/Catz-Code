@@ -5,7 +5,9 @@ mod board_view;
 mod chat_view;
 mod composer;
 mod demo;
+mod git_view;
 mod panels;
+mod panes;
 pub mod terminal_view;
 mod windows;
 pub use board_view::worktree_merge;
@@ -60,8 +62,9 @@ fn level_color(l: Level) -> Color32 { match l { Level::You => YOU, Level::Ready 
 fn kind_label(k: &str) -> &str { match k { "dashboard" => "💬 chat", "background" => "⚙ background", "interactive" => "⌨ terminal", "closed" => "◌ closed", x => x } }
 pub fn bar_color(p: f64) -> Color32 { if p >= 90.0 { BAD } else if p >= 70.0 { YOU } else { OK } }
 
-#[derive(Clone, PartialEq)]
-pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** Images: prompt, reference picture, results (`images_view.rs`). */ Images }
+/// What a pane shows (`panes.rs`: where each opens, which pane has it).
+#[derive(Clone, PartialEq, Debug)]
+pub enum Sel { None, New(String), Session(String), /** Dev board: one project's path, or "" for the first board with work left. */ Board(String), /** Token usage history. */ Usage, /** Terminals of a project (its path). */ Term(String), /** Git pane: a project's path, or "" = the first repo that needs something. */ Git(String) }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter { All, You, Busy }
@@ -74,12 +77,16 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     pub closed_boards: HashSet<String>,
     /// Home view: right panel (chat / inspector) width the user dragged out (None = automatic).
     pub home_w: Option<f32>,
+    /// Home view sidebar: text size factor (`home_layout::SCALE_MIN..=SCALE_MAX`, saved as `sideScale`) and the width the user dragged out (`sideW`, None = automatic).
+    pub side_scale: f32,
+    pub side_w: Option<f32>,
     /// Text box heights the user dragged out (`look::size_grip`), by box kind.
     pub box_h: crate::look::BoxHeights,
     /// Top bar plan meters: bar length the user dragged out (drag the meters' left edge).
     pub meter_bar: f32,
-    /// Panel open when the app last ran ("s:<chat id>", "b:<project>", "usage", "images", "" = none); reopened on start.
-    pub last_sel: String,
+    /// The panes as the app last left them (views, column order, last opened); reopened on start. Saved as `panes`, plus the
+    /// last opened view as `lastSel` (what builds before panes read).
+    pub panes: panes::Panes,
     /// Public mode: the home view shows demo data instead of the real projects and chats.
     pub public: bool }
 
@@ -93,9 +100,11 @@ impl Prefs {
             model: vstr(&v, "model").unwrap_or("").into(), mode: vstr(&v, "mode").unwrap_or("auto").into(), new_project: vstr(&v, "newProject").unwrap_or("").into(),
             closed_boards: v["closedBoards"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(Into::into)).collect(),
             home_w: v["homePanelW"].as_f64().map(|w| w as f32).filter(|w| w.is_finite() && *w > 0.0),
+            side_scale: v["sideScale"].as_f64().map_or(crate::home_layout::SCALE_DEFAULT, |x| crate::home_layout::Dims::clamp_scale(x as f32)),
+            side_w: v["sideW"].as_f64().map(|w| w as f32).filter(|w| w.is_finite() && *w >= crate::home_layout::SIDE_W_MIN),
             box_h: v["boxHeights"].as_object().into_iter().flatten().filter_map(|(k, h)| h.as_f64().map(|h| (k.clone(), h as f32))).filter(|(_, h)| h.is_finite() && *h > 0.0).collect(),
             meter_bar: v["meterBar"].as_f64().map(|w| w as f32).filter(|w| w.is_finite()).unwrap_or(crate::look::METER_BAR_DEFAULT).clamp(*crate::look::METER_BAR_RANGE.start(), *crate::look::METER_BAR_RANGE.end()),
-            last_sel: vstr(&v, "lastSel").unwrap_or("").into(),
+            panes: panes::Panes::from_prefs(&v),
             public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
         }
     }
@@ -103,7 +112,7 @@ impl Prefs {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.last_sel, "publicMode": self.public }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": panes::code(&self.panes.views[self.panes.last]), "panes": self.panes.to_json(), "publicMode": self.public }));
     }
 }
 
@@ -112,7 +121,15 @@ pub struct Ui {
     md: CommonMarkCache,
     /// Feed item layout (height, timeline node offset + colour) by content hash: items outside the viewport become spacers.
     row_cache: HashMap<u64, (f32, Option<(Vec2, Color32)>)>,
-    pub sel: Sel,
+    /// The two panes: their views, the column order, the one opened last.
+    pub panes: panes::Panes,
+    /// The pane being drawn (outside drawing: the one opened last): `select(Sel::None)` closes it, its composer takes the focus.
+    cur_pane: usize,
+    /// The drawn pane's column: can it move left / right; its rect (files dropped on it go to its composer).
+    pane_moves: (bool, bool),
+    pane_rect: egui::Rect,
+    /// A pane header's ‹ › ✕ clicked this frame: (pane, what).
+    pane_act: Option<(usize, crate::home::Ctl)>,
     search: String,
     filter: Filter,
     pub prefs: Prefs,
@@ -150,10 +167,12 @@ pub struct Ui {
     new_area: String, // new-chat screen: area (topic path) the chat is filed under once it starts ("" = let the dashboard suggest one)
     new_pending: Option<String>, // area of the new-chat send in flight (the backend files the chat; this only restores the choice if the send fails)
     starting: bool, // new-chat screen: a send is in flight, waiting for take_select to switch to the new chat
-    sel_feed_version: u64, // feed version when the session was selected; older feeds are stale
-    sel_at: Instant,
-    /// The last panel (`Prefs::last_sel`) has been reopened (or there was nothing to reopen).
+    sel_feed_version: [u64; 2], // per pane: feed version when its chat was opened; older feeds are stale
+    sel_at: [Instant; 2],
+    /// The last panes (`Prefs::panes`) have been reopened (or there was nothing to reopen).
     sel_restored: bool,
+    /// Sidebar size factor as the home view has it (for the ••• menu's slider) and a change made there, applied after the home view is drawn.
+    side_scale_now: f32, set_side_scale: Option<f32>,
     condensed: bool, set_condensed: Option<bool>, // chat density as the ••• menu shows it; a choice made there is applied after the home view is drawn
     text_focus_prev: bool, // a text field had focus at the end of the last frame (egui drops focus on Esc before we see it)
     popup_prev: bool, // a popup/menu was open at the end of the last frame
@@ -174,6 +193,8 @@ pub struct Ui {
     api_key_input: String,
     api_spend: Option<(std::time::Instant, (f64, u64, f64, Option<f64>))>,
     api_cap_input: String,
+    /// The global "New chats run on" choice (API credit = true); read when the settings open and after a click.
+    api_chat_credit: bool,
     api_credit_input: String,
     /// Dev board: projects whose finished stages are listed instead of folded into one line.
     board_unfold: HashSet<String>,
@@ -184,9 +205,10 @@ pub struct Ui {
     /** What was open before the Dev board button opened the board; the button puts it back. */
     before_board: Sel,
     home: crate::home::HomeView,
+    /// Git pane: ticks, the picked file, the commit message.
+    git: git_view::GitUi,
     /// Activity / Console / Plan picked in an open chat's bar: closes the chat and shows that inspector tab for it (applied after home draws, `home` is taken then).
     home_tab: Option<(String, crate::home_layout::Tab)>,
-    images: crate::images_view::ImgView,
 }
 
 /// (needs you, working): drives the tray badge/tooltip.
@@ -229,31 +251,59 @@ pub(crate) fn input_frame(focused: bool, radius: u8, margin: Margin) -> egui::Fr
 }
 
 impl Ui {
+    /// `--shot --side-scale / --side-w`: the sidebar's size for this run (a shot never saves prefs).
+    pub fn set_side(&mut self, scale: Option<f32>, width: Option<f32>) {
+        if let Some(sc) = scale { self.home.scale = crate::home_layout::Dims::clamp_scale(sc); self.side_scale_now = self.home.scale; }
+        if let Some(w) = width { self.home.side_w = Some(w); }
+    }
     pub fn new(b: Arc<Backend>) -> Self {
         let prefs = Prefs::load();
-        let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w;
+        let prefs_scale = prefs.side_scale;
+        let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
-        Ui { b, md: CommonMarkCache::default(), sel: Sel::None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, md: CommonMarkCache::default(), panes: panes::Panes { views: [Sel::None, Sel::None], ..prefs.panes.clone() }, cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
-            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), sel_restored: false, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), before_board: Sel::None, usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None, images: Default::default() }
+            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: [0; 2], sel_at: [Instant::now(); 2], sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), before_board: Sel::None, usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), home_tab: None }
     }
 
+    /// Open a view where it already is, else in its first-time pane (`panes::home_of`); `Sel::None` closes the pane being drawn
+    /// (outside drawing: the one opened last).
     pub fn select(&mut self, s: Sel) {
-        let id = if let Sel::Session(id) = &s { Some(id.clone()) } else { None };
-        if s != self.sel {
-            // Whatever feed is there now predates this selection (A → None → A would show A's old cards).
-            self.sel_feed_version = self.b.feed.read().unwrap().version;
-            self.sel_at = Instant::now();
-        }
-        self.starting = false;
-        self.sel = s;
-        self.focus_composer = true;
-        self.b.select(id);
+        let i = if s == Sel::None { self.cur_pane } else { self.panes.find(&s).unwrap_or_else(|| panes::home_of(&s)) };
+        self.set_pane(i, s);
     }
+
+    /// Put a view in pane `i` (a copy of it in the other pane closes).
+    pub fn set_pane(&mut self, i: usize, s: Sel) {
+        if s != self.panes.views[i] {
+            // Whatever feed is there now predates this selection (A → None → A would show A's old cards).
+            self.sel_feed_version[i] = self.b.feed_version();
+            self.sel_at[i] = Instant::now();
+        }
+        if matches!(s, Sel::New(_)) || matches!(self.panes.views[i], Sel::New(_)) { self.starting = false; }
+        self.panes.set(i, s);
+        self.focus_composer = true;
+        self.sync_feeds();
+    }
+
+    /// A change to the panes made by `f` (`Panes::open_beside`), with what `set_pane` does for each pane that changed.
+    fn edit_panes(&mut self, f: impl FnOnce(&mut panes::Panes)) {
+        let before = self.panes.views.clone();
+        f(&mut self.panes);
+        for i in 0..2 { if self.panes.views[i] != before[i] { self.sel_feed_version[i] = self.b.feed_version(); self.sel_at[i] = Instant::now(); } }
+        self.focus_composer = true;
+        self.sync_feeds();
+    }
+
+    /// A chat row's "open beside": the chat in the second pane.
+    pub fn open_beside(&mut self, id: &str) { self.edit_panes(|p| p.open_beside(id)); }
+
+    /// The backend builds a feed for each chat a pane shows.
+    fn sync_feeds(&self) { self.b.select(self.panes.views.iter().filter_map(|v| if let Sel::Session(id) = v { Some(id.clone()) } else { None }).collect()); }
 
     /// Runs every repaint, even while the window is hidden (from App::logic): picks up what the backend handed back.
     pub fn poll(&mut self) {
@@ -268,12 +318,14 @@ impl Ui {
         }
         if let Some(id) = self.b.take_select() {
             if self.starting { self.new_dirs.clear(); }
-            self.select(Sel::Session(id));
+            // A chat whose id was remapped stays in its pane; anything else opens by the usual rules.
+            let remap = self.b.phone_remap.lock().unwrap().clone();
+            match (0..2).find(|&i| matches!(&self.panes.views[i], Sel::Session(old) if remap.get(old) == Some(&id))) { Some(i) => self.set_pane(i, Sel::Session(id)), None => self.select(Sel::Session(id)) }
         }
         while let Ok((target, picked)) = self.dir_rx.try_recv() {
             let add = |list: &mut Vec<String>, cwd: &str| for d in &picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } };
             match target {
-                None => { let cwd = match &self.sel { Sel::New(p) => p.clone(), _ => String::new() }; add(&mut self.new_dirs, &cwd); }
+                None => { let cwd = self.panes.views.iter().find_map(|v| if let Sel::New(p) = v { Some(p.clone()) } else { None }).unwrap_or_default(); add(&mut self.new_dirs, &cwd); }
                 Some(id) => {
                     let snap = self.b.snapshot.read().unwrap().clone();
                     let Some(sv) = snap.sessions.iter().find(|x| x.session_id == id) else { continue };
@@ -297,59 +349,70 @@ impl Ui {
         if self.demo.as_deref() == Some("max") { let mut s = (*snap).clone(); demo_max(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("git") { let mut s = (*snap).clone(); demo_git(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); s.history = Arc::new(crate::history::demo()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
         let public = self.prefs.public && self.demo.is_none();
         if public {
             if let Some((mut d, _)) = crate::home_demo::demo_by_name("home") { d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone(); snap = Arc::new(d); }
-            if matches!(self.sel, Sel::New(_) | Sel::Board(_) | Sel::Images) || matches!(&self.sel, Sel::Session(s) if !s.starts_with("home-")) { self.select(Sel::None); }
+            for i in 0..2 { let v = &self.panes.views[i]; if matches!(v, Sel::New(_) | Sel::Board(_) | Sel::Git(_) | Sel::Term(_)) || matches!(v, Sel::Session(s) if !s.starts_with("home-")) { self.set_pane(i, Sel::None); } }
         }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
-        // Reopen the panel that was open last time (a chat only once the snapshot knows it); then keep the pref in step with the selection.
+        // Reopen the panes that were open last time (a chat only once the snapshot knows it); then keep the pref in step with the panes.
         if !self.sel_restored {
             let passive = crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed);
-            let last = self.prefs.last_sel.clone();
-            if passive || self.demo.is_some() || self.sel != Sel::None || last.is_empty() { self.sel_restored = true; }
-            else if let Some(id) = last.strip_prefix("s:") { if snap.sessions.iter().any(|s| s.session_id == id) { self.select(Sel::Session(id.to_string())); self.sel_restored = true; } else if !snap.sessions.is_empty() { self.sel_restored = true; } }
-            else if let Some(p) = last.strip_prefix("b:") { self.select(Sel::Board(p.to_string())); self.sel_restored = true; }
-            else if last == "usage" { self.select(Sel::Usage); self.sel_restored = true; }
-            else if last == "images" { self.select(Sel::Images); self.sel_restored = true; }
-            else { self.sel_restored = true; }
-        } else {
-            let cur = match &self.sel { Sel::Session(id) => format!("s:{id}"), Sel::Board(p) => format!("b:{p}"), Sel::Usage => "usage".into(), Sel::Images => "images".into(), _ => String::new() };
-            if cur != self.prefs.last_sel && !matches!(self.sel, Sel::New(_)) { self.prefs.last_sel = cur; self.prefs.save(); }
-        }
+            let saved = self.prefs.panes.clone();
+            let chat_unknown = |v: &Sel| matches!(v, Sel::Session(id) if !snap.sessions.iter().any(|s| &s.session_id == id));
+            if passive || self.demo.is_some() || self.panes.views.iter().any(|v| *v != Sel::None) { self.sel_restored = true; }
+            else if !saved.views.iter().any(chat_unknown) || !snap.sessions.is_empty() {
+                // A chat that is gone stays closed; the rest opens where it was.
+                for i in 0..2 { if !chat_unknown(&saved.views[i]) && saved.views[i] != Sel::None { self.set_pane(i, saved.views[i].clone()); } }
+                self.panes.last = saved.last;
+                self.sel_restored = true;
+            }
+        } else if !self.panes.views.iter().any(|v| matches!(v, Sel::New(_))) && self.panes != self.prefs.panes { self.prefs.panes = self.panes.clone(); self.prefs.save(); }
         {
             self.shortcuts(ui, &snap);
             self.attention = attention(&snap);
-            // A chat, new chat, Dev board or Usage opens in the home view's right panel (the inspector gives way); Esc / ✕ closes it.
-            let chat_w = matches!(self.sel, Sel::Session(_) | Sel::New(_) | Sel::Board(_) | Sel::Usage | Sel::Images).then(|| {
-                let full = ui.ctx().content_rect();
-                let wide = matches!(self.sel, Sel::Board(_) | Sel::Usage | Sel::Images);
-                (full.width() * if wide { 0.55 } else { 0.5 }).clamp(420.0, if wide { 900.0 } else { 820.0 }).min((full.width() - 320.0).max(300.0))
-            });
+            // A chat, new chat, Dev board, Usage, terminal or Git opens in a pane (the inspector gives way); Esc / ✕ closes it.
+            let shown = self.panes.shown(ui.ctx().content_rect().width());
+            self.cur_pane = self.panes.last;
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
             let mut home = std::mem::take(&mut self.home);
             if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
             if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT
-            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
+            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" || d == "git" { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
             // The Terminal tab's sessions come from the backend (the demo's canned ones stay); a terminal just opened is shown.
             if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); st.tab = crate::home_layout::Tab::Terminal; } }
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
             // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).
-            if let Sel::Session(id) = &self.sel { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| &s.session_id == id) { home.state().sel_chat = Some(id.clone()); } }
+            // With two chats open, the one opened last.
+            let [a, b2] = &self.panes.views;
+            let open_chat = [if self.panes.last == 1 { b2 } else { a }, if self.panes.last == 1 { a } else { b2 }].into_iter().find_map(|v| if let Sel::Session(id) = v { Some(id.clone()) } else { None });
+            if let Some(id) = open_chat { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| s.session_id == id) { home.state().sel_chat = Some(id); } }
             { let st = home.state(); st.search = self.search.clone(); st.hide_done = self.prefs.hide_done; st.project = self.prefs.project.clone();
               st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
             self.condensed = home.state().condensed;
+            home.state().git_open = self.panes.views.iter().find_map(|v| if let Sel::Git(p) = v { Some(self.git_project(&snap, p)) } else { None });
             let home_snap = snap.clone();
-            let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), chat_w, &mut |ui, slot| match slot {
-                crate::home::Slot::Bar => self.home_bar(ui, &snap),
-                crate::home::Slot::Filters => self.home_filters(ui, &snap),
-                crate::home::Slot::Panel => self.game_panel(ui, &snap),
+            let cols = self.panes.cols;
+            let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), shown, cols, &mut |ui, slot| match slot {
+                crate::home::Slot::Bar => { self.home_bar(ui, &snap); vec![] }
+                crate::home::Slot::Filters => { self.home_filters(ui, &snap); vec![] }
+                crate::home::Slot::Pane(i, moves, terms) => self.pane(ui, &snap, i, moves, terms),
             });
+            self.cur_pane = self.panes.last;
+            if let Some((i, c)) = self.pane_act.take() {
+                if c.close { self.set_pane(i, Sel::None); }
+                if c.mv != 0 { self.panes.move_col(crate::home::Col::Pane(i), c.mv, shown); }
+            }
             // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
+            // The sidebar's size (slider in its footer or in the ••• menu) and dragged width: saved once nothing is being dragged.
+            if let Some(sc) = self.set_side_scale.take() { home.scale = crate::home_layout::Dims::clamp_scale(sc); }
+            self.side_scale_now = home.scale;
+            if (home.scale != self.prefs.side_scale || home.side_w != self.prefs.side_w) && !ui.input(|i| i.pointer.any_down()) { self.prefs.side_scale = home.scale; self.prefs.side_w = home.side_w; self.prefs.save(); }
             // Same for text box heights (`look::size_grip`).
             let bh = crate::look::box_heights(ui.ctx());
             if bh != self.prefs.box_h && !ui.input(|i| i.pointer.any_down()) { self.prefs.box_h = bh; self.prefs.save(); }
@@ -366,7 +429,10 @@ impl Ui {
                     self.select(Sel::New(p));
                 }
                 Some(crate::home::Exit::OpenChat(id)) => self.select(Sel::Session(id)),
+                Some(crate::home::Exit::OpenBeside(id)) => self.open_beside(&id),
+                Some(crate::home::Exit::MoveCol(c, d)) => self.panes.move_col(c, d, shown),
                 Some(crate::home::Exit::RenameProject(p, n)) => self.rename_project = Some((p, n)),
+                Some(crate::home::Exit::OpenGit(p)) => { match (0..2).find(|&i| matches!(&self.panes.views[i], Sel::Git(cur) if self.git_project(&snap, cur) == p)) { Some(i) => self.set_pane(i, Sel::None), None => self.select(Sel::Git(p)) } }
                 None => {}
             }
             self.toasts(ui);
@@ -380,47 +446,51 @@ impl Ui {
         }
     }
 
-    /// The home view's right-hand panel: a bar with a title and ✕, then the chat / new chat / Dev board / Usage view.
-    fn game_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let sel = self.sel.clone();
-        let title = match &sel {
-            Sel::Session(_) => String::new(), // its tabs (Chat / Activity / Console / Plan) say it
-            Sel::New(_) => "New chat".to_string(),
-            Sel::Board(p) => snap.projects.iter().find(|x| &x.path == p).map_or("Dev board".to_string(), |x| format!("Dev board · {}", x.name)),
-            Sel::Usage => "Usage".to_string(),
-            Sel::Images => "Images".to_string(),
-            _ => String::new(),
-        };
-        egui::Panel::top("game_bar").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(Margin { left: 16, right: 10, top: 6, bottom: 6 })).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).font(semibold(13.0)).color(DIM));
-                // A chat's bar also has the inspector's tabs: Activity / Console / Plan swap the panel to that tab for this chat ("Chat" there swaps back).
-                if let Sel::Session(id) = &sel {
-                    seg_item(ui, "Chat", true, None);
-                    for t in crate::home_layout::Tab::ALL { if seg_item(ui, t.label(), false, None).clicked() { self.home_tab = Some((id.clone(), t)); self.select(Sel::None); } }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, "✕", Btn::Ghost, false).on_hover_text("Close (Esc)").clicked() { self.select(Sel::None); }
-                });
-            });
-        });
-        match sel {
+    /// One pane of the home view. Each view's own first row carries the pane's title, ‹ › and ✕ (`pane_head`, or the chat
+    /// header's `home::pane_ctl`), so no pane spends two header rows. `moves`: can its column move left / right.
+    fn pane(&mut self, ui: &mut egui::Ui, snap: &Snapshot, i: usize, moves: (bool, bool), terms: &mut terminal_view::TermsUi) -> Vec<crate::home_layout::HomeAction> {
+        (self.cur_pane, self.pane_moves, self.pane_rect) = (i, moves, ui.max_rect());
+        let mut out = vec![];
+        match self.panes.views[i].clone() {
             Sel::Session(id) => self.detail(ui, snap, &id),
             Sel::New(p) => self.new_chat(ui, snap, &p),
             Sel::Board(p) => self.board_view(ui, snap, &p),
             Sel::Usage => self.usage_view(ui, snap),
-            Sel::Images => {
-                if let Some(d) = self.demo.clone().filter(|d| d.starts_with("images")) { self.images.use_demo(ui.ctx(), d == "images-ref"); } else { self.images.set_data(snap.images.clone()); }
-                for a in self.images.show(ui) {
-                    match a {
-                        crate::images_view::Action::Open(p) => self.b.open_file(&p),
-                        crate::images_view::Action::Run { prompt, size, denoise, reference } => self.b.image_run(prompt, size, denoise, reference),
-                    }
-                }
+            Sel::Term(p) => {
+                let name = snap.projects.iter().find(|x| x.path == p).map_or_else(|| basename(&p), |x| x.name.clone());
+                self.pane_head(ui, "Terminal", |_, ui| { ui.label(RichText::new(&name).size(12.0).color(DIM)); });
+                egui::Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| { out = terminal_view::show(ui, terms, &p, &name); });
             }
-            _ => {}
+            Sel::Git(p) => {
+                let title = { let p = self.git_project(snap, &p); snap.projects.iter().find(|x| x.path == p).map_or("Git".to_string(), |x| format!("Git · {}", x.name)) };
+                self.pane_head(ui, &title, |_, _| {});
+                self.git_view(ui, snap, &p);
+            }
+            Sel::None => {}
         }
+        out
     }
+
+    /// A pane's one header row: `title`, then what `extra` adds (it wraps when the pane is narrow), and ‹ › ✕ on the right.
+    fn pane_head(&mut self, ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        let moves = self.pane_moves;
+        let mut ctl = crate::home::Ctl::default();
+        egui::Panel::top("pane_head").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(Margin { left: 16, right: 10, top: 5, bottom: 5 })).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let w = (ui.available_width() - 96.0).max(60.0);
+                ui.allocate_ui_with_layout(Vec2::new(w, 26.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.add(egui::Label::new(RichText::new(title).font(semibold(14.0)).color(TEXT)).selectable(false));
+                    extra(self, ui);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| { ctl = crate::home::pane_ctl(ui, moves, true); });
+            });
+        });
+        self.take_ctl(ctl);
+    }
+
+    /// Hands a pane header's ‹ › ✕ click to `draw` (applied after the home view is drawn).
+    pub(super) fn take_ctl(&mut self, c: crate::home::Ctl) { if c.close || c.mv != 0 { self.pane_act = Some((self.cur_pane, c)); } }
 
     /// The home bar's left part: search box, All / Needs me / Working, and the project filter while one is set.
     fn home_filters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -460,7 +530,9 @@ impl Ui {
             });
             if ui.button(if self.prefs.public { "◉ Public mode (turn off)" } else { "○ Public mode" }).on_hover_text("Shows a demo instead of your real projects and chats, for screen sharing").clicked() { self.prefs.public = !self.prefs.public; self.prefs.save(); ui.close(); }
             ui.separator();
-            if ui.button(if self.sel == Sel::Images { "Images (close)" } else { "Images…" }).on_hover_text("Make or change pictures on your ComfyUI").clicked() { self.select(if self.sel == Sel::Images { Sel::None } else { Sel::Images }); ui.close(); }
+            ui.label(RichText::new("Sidebar size").size(12.0).color(DIM));
+            { let mut sc = self.side_scale_now; if crate::home::size_row(ui, &mut sc) { self.set_side_scale = Some(sc); } }
+            ui.separator();
             if ui.button("+ Add a project…").clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
             if ui.button(if self.prefs.sound { "Sound: on (turn off)" } else { "Sound: off (turn on)" }).on_hover_text("Sound when a session finishes or needs you").clicked() { self.prefs.sound = !self.prefs.sound; self.prefs.save(); ui.close(); }
             ui.separator();
@@ -484,46 +556,7 @@ impl Ui {
                 ui.checkbox(&mut self.notify.boards, "Also alert on dev board problems");
                 if self.notify != before { crate::notify::save(&self.notify); }
             });
-            ui.menu_button(match &self.api_key_tail { Some(t) => format!("Anthropic API key: …{t}"), None => "Anthropic API key (optional)".into() }, |ui| {
-                ui.set_min_width(280.0);
-                ui.label(RichText::new("Only used by this app's own small API calls. Chats keep using your plan.").size(12.0).color(DIM));
-                if let Some(t) = &self.api_key_tail { ui.label(RichText::new(format!("Saved key ends in …{t}")).size(12.5).color(OK)); }
-                let r = ui.add(egui::TextEdit::singleline(&mut self.api_key_input).password(true).desired_width(260.0).hint_text("sk-ant-… (paste a key)"));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.horizontal(|ui| {
-                    if (ui.add_enabled(!self.api_key_input.trim().is_empty(), egui::Button::new("Save")).clicked() || enter) && !self.api_key_input.trim().is_empty() {
-                        match crate::anthropic::save_key(&self.api_key_input) { Ok(()) => { self.api_key_tail = crate::anthropic::key_tail(); self.b.toast("API key saved", false); } Err(e) => self.b.toast(e, true) }
-                        self.api_key_input.clear();
-                    }
-                    if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::new("Remove")).clicked() { crate::anthropic::remove_key(); self.api_key_tail = None; self.b.toast("API key removed", false); }
-                    if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::new("Test")).on_hover_text("One tiny Haiku call (about $0.0001)").clicked() { self.b.api_key_test(); }
-                });
-                ui.separator();
-                if self.api_spend.as_ref().is_none_or(|(t, _)| t.elapsed().as_secs() >= 2) {
-                    let first = self.api_spend.is_none();
-                    let v = crate::anthropic::spend_summary();
-                    if first { self.api_cap_input = format!("{:.2}", v.2); self.api_credit_input = crate::anthropic::credit_start().map(|c| format!("{c:.2}")).unwrap_or_default(); }
-                    self.api_spend = Some((std::time::Instant::now(), v));
-                }
-                let (spent, calls, cap, credit) = self.api_spend.as_ref().map(|s| s.1).unwrap_or_default();
-                ui.label(RichText::new(format!("Spent this month ${spent:.2} of cap ${cap:.2} · {calls} call{}", if calls == 1 { "" } else { "s" })).size(12.5).color(if spent >= cap { ACCENT } else { DIM }));
-                ui.label(RichText::new("A local tally from token counts and list prices, UTC months. Calls are refused at the cap.").size(11.5).color(DIM));
-                ui.horizontal(|ui| {
-                    ui.label("Monthly cap $");
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.api_cap_input).desired_width(60.0));
-                    if r.lost_focus() { match self.api_cap_input.trim().trim_start_matches('$').parse::<f64>().map_err(|_| "The cap must be a dollar amount".to_string()).and_then(crate::anthropic::set_cap) { Ok(()) => self.api_spend = None, Err(e) => self.b.toast(e, true) } }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Credit at start $");
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.api_credit_input).desired_width(60.0).hint_text("optional"));
-                    if r.lost_focus() {
-                        let t = self.api_credit_input.trim().trim_start_matches('$');
-                        let v = if t.is_empty() { Ok(None) } else { t.parse::<f64>().map(Some).map_err(|_| "The credit must be a dollar amount".to_string()) };
-                        match v.and_then(crate::anthropic::set_credit_start) { Ok(()) => self.api_spend = Some((std::time::Instant::now() - std::time::Duration::from_secs(5), self.api_spend.as_ref().map(|s| s.1).unwrap_or_default())), Err(e) => self.b.toast(e, true) }
-                    }
-                });
-                if let Some(c) = credit { ui.label(RichText::new(format!("Credit left ≈ ${c:.2} (estimate: start figure minus this tally)")).size(12.0).color(DIM)); }
-            });
+            ui.menu_button(match &self.api_key_tail { Some(t) => format!("Anthropic API key: …{t} ({}{})", if crate::anthropic::use_api() { "jobs use key" } else { "jobs use plan" }, if self.api_chat_credit { " · chats on credit" } else { "" }), None => "Anthropic API key (optional)".into() }, |ui| self.api_key_menu(ui));
             ui.separator();
             if ui.button("Restart Catz Code").on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
         });
@@ -532,13 +565,17 @@ impl Ui {
         }
         let working = self.b.busy_chat_count();
         if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, true).on_hover_text("Stop every chat that is working right now").clicked() { self.confirm_pause_all = true; }
-        let on = self.sel == Sel::Usage;
-        if button(ui, "Usage", if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { self.select(if on { Sel::None } else { Sel::Usage }); }
-        let on = matches!(self.sel, Sel::Board(_));
+        // On = open and showing (in a narrow window a pane can be open but hidden: a click shows it).
+        let shown = self.panes.shown(ui.ctx().content_rect().width());
+        let on = self.panes.find(&Sel::Usage).filter(|i| shown[*i]);
+        if button(ui, "Usage", if on.is_some() { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { match on { Some(i) => self.set_pane(i, Sel::None), None => self.select(Sel::Usage) } }
+        let on = self.panes.find(&Sel::Board(String::new())).is_some_and(|i| shown[i]);
         let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b.steps.len() - b.done()).sum();
         let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
         if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
-            if on { let back = std::mem::replace(&mut self.before_board, Sel::None); self.select(back); } else { self.before_board = self.sel.clone(); let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); }
+            // Off: the pane shows again what the board replaced in it.
+            let i = self.panes.find(&Sel::Board(String::new())).unwrap_or_else(|| panes::home_of(&Sel::Board(String::new())));
+            if on { let back = std::mem::replace(&mut self.before_board, Sel::None); self.set_pane(i, if self.panes.has(&back) { Sel::None } else { back }); } else { self.before_board = self.panes.views[i].clone(); let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); }
         }
         ui.add_space(6.0);
         // Slim plan meters (one thin bar and a percentage each); a click drops the full meters down: rings, tokens left, reset times.
@@ -555,6 +592,11 @@ impl Ui {
         if auto && fit == items.len() && fit > 0 { bar = ((w - 40.0) / fit as f32 - 95.0).clamp(crate::look::METER_BAR_DEFAULT, 260.0); }
         let pid = egui::Id::new("home_meters_popup");
         if self.demo.as_deref() == Some("meters") { egui::Popup::open_id(ui.ctx(), pid); }
+        // `--demo apikey`: the API key menu's content drawn open (a nested menu can't be opened by hand in a shot); a made-up key tail, never the real one.
+        if self.demo.as_deref() == Some("apikey") {
+            self.api_key_tail = Some("demo".into());
+            egui::Area::new(egui::Id::new("demo_apikey")).fixed_pos(egui::pos2(60.0, 70.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| { egui::Frame::popup(ui.style()).show(ui, |ui| self.api_key_menu(ui)); });
+        }
         let open = egui::Popup::is_id_open(ui.ctx(), pid);
         let shown = bar;
         let (r, resized) = slim_meters(ui, &items[..fit], open, &mut bar);
@@ -596,8 +638,8 @@ impl Ui {
         if j != k {
             // Home view: walk the chats in the order the tree draws them (what is visible after search, filters and folds).
             let order = self.home.order.clone();
-            let panel = matches!(self.sel, Sel::Session(_));
-            let now = match &self.sel { Sel::Session(id) => Some(id.clone()), _ => self.home.selected().map(str::to_string) };
+            let panel = matches!(self.panes.views[0], Sel::Session(_));
+            let now = match &self.panes.views[0] { Sel::Session(id) => Some(id.clone()), _ => self.home.selected().map(str::to_string) };
             let cur = now.and_then(|id| order.iter().position(|x| *x == id));
             let next = match cur { Some(i) if j => (i + 1).min(order.len().saturating_sub(1)), Some(i) => i.saturating_sub(1), None if j => 0, None => order.len().saturating_sub(1) };
             if let Some(id) = order.get(next).cloned() {
@@ -611,6 +653,63 @@ impl Ui {
         if let Some(p) = &self.prefs.project { return p.clone(); }
         if snap.projects.iter().any(|p| p.path == self.prefs.new_project) { return self.prefs.new_project.clone(); }
         snap.projects.first().map(|p| p.path.clone()).unwrap_or_default()
+    }
+
+    /// The "Anthropic API key" settings menu: key, what jobs and new chats run on, spend and cap.
+    fn api_key_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(280.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Background jobs use:").size(12.5));
+            let on = crate::anthropic::use_api();
+            if ui.selectable_label(!on, "Plan (claude -p)").clicked() && on { if let Err(e) = crate::anthropic::set_use_api(false) { self.b.toast(e, true); } }
+            if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::selectable(on, "API key")).clicked() && !on { if let Err(e) = crate::anthropic::set_use_api(true) { self.b.toast(e, true); } }
+        });
+        ui.label(RichText::new("The small API calls of this app (chat titles, turn-state check).").size(12.0).color(DIM));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("New chats run on:").size(12.5));
+            let on = self.api_chat_credit;
+            if ui.selectable_label(!on, "Plan").clicked() && on { match crate::anthropic::set_chats_default_credit(false) { Ok(()) => self.api_chat_credit = false, Err(e) => self.b.toast(e, true) } }
+            if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::selectable(on, "API credit")).on_hover_text("Chats use the saved key and bill your Anthropic API credit instead of your plan, until this month's cap below. A chat's own \"Run on\" menu overrides this.").clicked() && !on {
+                match crate::anthropic::set_chats_default_credit(true) { Ok(()) => self.api_chat_credit = true, Err(e) => self.b.toast(e, true) }
+            }
+        });
+        ui.label(RichText::new("API credit chats show a ◆ marker. They cost real credit (a long chat can be several dollars) and don't load claude.ai connectors.").size(11.5).color(DIM));
+        if let Some(t) = &self.api_key_tail { ui.label(RichText::new(format!("Saved key ends in …{t}")).size(12.5).color(OK)); }
+        let r = ui.add(egui::TextEdit::singleline(&mut self.api_key_input).password(true).desired_width(260.0).hint_text("sk-ant-… (paste a key)"));
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            if (ui.add_enabled(!self.api_key_input.trim().is_empty(), egui::Button::new("Save")).clicked() || enter) && !self.api_key_input.trim().is_empty() {
+                match crate::anthropic::save_key(&self.api_key_input) { Ok(()) => { self.api_key_tail = crate::anthropic::key_tail(); self.b.toast("API key saved", false); } Err(e) => self.b.toast(e, true) }
+                self.api_key_input.clear();
+            }
+            if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::new("Remove")).clicked() { crate::anthropic::remove_key(); self.api_key_tail = None; self.b.toast("API key removed", false); }
+            if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::new("Test")).on_hover_text("One tiny Haiku call (about $0.0001)").clicked() { self.b.api_key_test(); }
+        });
+        ui.separator();
+        if self.api_spend.as_ref().is_none_or(|(t, _)| t.elapsed().as_secs() >= 2) {
+            let first = self.api_spend.is_none();
+            let v = crate::anthropic::spend_summary();
+            if first { self.api_cap_input = format!("{:.2}", v.2); self.api_credit_input = crate::anthropic::credit_start().map(|c| format!("{c:.2}")).unwrap_or_default(); }
+            self.api_spend = Some((std::time::Instant::now(), v));
+        }
+        let (spent, calls, cap, credit) = self.api_spend.as_ref().map(|s| s.1).unwrap_or_default();
+        ui.label(RichText::new(format!("Spent this month ${spent:.2} of cap ${cap:.2} · {calls} call{}", if calls == 1 { "" } else { "s" })).size(12.5).color(if spent >= cap { ACCENT } else { DIM }));
+        ui.label(RichText::new("A local tally from token counts and list prices, UTC months. Calls are refused at the cap.").size(11.5).color(DIM));
+        ui.horizontal(|ui| {
+            ui.label("Monthly cap $");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.api_cap_input).desired_width(60.0));
+            if r.lost_focus() { match self.api_cap_input.trim().trim_start_matches('$').parse::<f64>().map_err(|_| "The cap must be a dollar amount".to_string()).and_then(crate::anthropic::set_cap) { Ok(()) => self.api_spend = None, Err(e) => self.b.toast(e, true) } }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Credit at start $");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.api_credit_input).desired_width(60.0).hint_text("optional"));
+            if r.lost_focus() {
+                let t = self.api_credit_input.trim().trim_start_matches('$');
+                let v = if t.is_empty() { Ok(None) } else { t.parse::<f64>().map(Some).map_err(|_| "The credit must be a dollar amount".to_string()) };
+                match v.and_then(crate::anthropic::set_credit_start) { Ok(()) => self.api_spend = Some((std::time::Instant::now() - std::time::Duration::from_secs(5), self.api_spend.as_ref().map(|s| s.1).unwrap_or_default())), Err(e) => self.b.toast(e, true) }
+            }
+        });
+        if let Some(c) = credit { ui.label(RichText::new(format!("Credit left ≈ ${c:.2} (estimate: start figure minus this tally)")).size(12.0).color(DIM)); }
     }
 
     fn meters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {

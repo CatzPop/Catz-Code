@@ -15,6 +15,9 @@
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 use std::collections::HashMap;
 
+/// Room kept between a line (3 to 4.5 wide) and a name / chip band.
+const LINE_PAD: f32 = 3.0;
+
 /// Geometry in content-space points. Station centres sit on a grid: `x0 + col * col_w`, `y0 + row * row_h`.
 #[derive(Clone, Copy, Debug)]
 pub struct Geom {
@@ -29,9 +32,16 @@ pub struct Geom {
     pub hit_h: f32,
     /// Clear space between a ring and where a bend may start/end.
     pub margin: f32,
+    /// Name band above a station: `label_gap` above its centre up to `label_gap + label_h`; the action / "waits on" band below
+    /// mirrors it (`label_gap` .. `label_gap + below_h`). Two stacked rows (`row_h` apart) must not touch: `label_gap * 2 + label_h + below_h <= row_h`.
+    pub label_gap: f32,
+    pub label_h: f32,
+    pub below_h: f32,
+    /// Narrowest a name / chip band is cut to; clear of lines above that (see `Node::label_w`).
+    pub min_label: f32,
 }
 impl Default for Geom {
-    fn default() -> Self { Geom { col_w: 185.0, row_h: 64.0, x0: 90.0, y0: 44.0, ring: 14.0, hit_w: 150.0, hit_h: 60.0, margin: 24.0 } }
+    fn default() -> Self { Geom { col_w: 185.0, row_h: 56.0, x0: 90.0, y0: 34.0, ring: 14.0, hit_w: 172.0, hit_h: 54.0, margin: 36.0, label_gap: 11.0, label_h: 16.0, below_h: 16.0, min_label: 60.0 } }
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +52,10 @@ pub struct Node {
     pub center: Pos2,
     pub ring: Rect,
     pub hit: Rect,
+    /// Widest centred name that touches no line (<= `hit_w`; never under `min_label`).
+    pub label_w: f32,
+    /// Same for the action / "waits on" chips under the ring.
+    pub below_w: f32,
 }
 
 /// One need: the line from `from` (the needed step) to `to` (the step that needs it). `path` runs centre to centre.
@@ -75,6 +89,20 @@ impl Metro {
             for n in &self.nodes {
                 if n.id == e.from || n.id == e.to { continue; }
                 if e.path.windows(2).any(|w| seg_hits_rect(w[0], w[1], n.ring)) { out.push((e.from, e.to, n.id)); }
+            }
+        }
+        out
+    }
+    /// Rect of the name band of `n` at width `w`, and of the band under the ring.
+    pub fn label_rect(n: &Node, w: f32, g: &Geom) -> Rect { Rect::from_min_max(pos2(n.center.x - w / 2.0, n.center.y - g.label_gap - g.label_h), pos2(n.center.x + w / 2.0, n.center.y - g.label_gap)) }
+    pub fn below_rect(n: &Node, w: f32, g: &Geom) -> Rect { Rect::from_min_max(pos2(n.center.x - w / 2.0, n.center.y + g.label_gap), pos2(n.center.x + w / 2.0, n.center.y + g.label_gap + g.below_h)) }
+    /// `(station, from, to)` for every line that runs through the name band or the chip band of a station (at the widths the
+    /// painter uses). Empty = good.
+    pub fn labels_on_lines(&self, g: &Geom) -> Vec<(u32, u32, u32)> {
+        let mut out = vec![];
+        for n in &self.nodes {
+            for r in [Self::label_rect(n, n.label_w, g), Self::below_rect(n, n.below_w, g)] {
+                for e in &self.edges { if e.path.windows(2).any(|w| seg_hits_rect(w[0], w[1], r.expand(LINE_PAD))) { out.push((n.id, e.from, e.to)); } }
             }
         }
         out
@@ -248,7 +276,7 @@ pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro {
     let cy = |r: usize| g.y0 + r as f32 * g.row_h;
     let nodes: Vec<Node> = (0..n).map(|i| {
         let center = pos2(cx(col[i]), cy(rows[i]));
-        Node { id: ids[i], col: col[i], row: rows[i], center, ring: Rect::from_center_size(center, vec2(g.ring * 2.0, g.ring * 2.0)), hit: Rect::from_center_size(center, vec2(g.hit_w, g.hit_h)) }
+        Node { id: ids[i], col: col[i], row: rows[i], center, ring: Rect::from_center_size(center, vec2(g.ring * 2.0, g.ring * 2.0)), hit: Rect::from_center_size(center, vec2(g.hit_w, g.hit_h)), label_w: g.hit_w, below_w: g.hit_w }
     }).collect();
     let avail = (g.col_w - 2.0 * g.margin).max(1.0);
     let mut edges = vec![];
@@ -263,6 +291,14 @@ pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro {
             };
             edges.push(Edge { from: ids[nd], to: ids[s], path });
         }
+    }
+    // Names and chips shrink (the painter cuts the text) until no line touches their band.
+    let mut nodes = nodes;
+    let clear = |r: &dyn Fn(f32) -> Rect| { let mut w = g.hit_w; while w > g.min_label && edges.iter().any(|e| e.path.windows(2).any(|s| seg_hits_rect(s[0], s[1], r(w).expand(LINE_PAD)))) { w -= 4.0; } w.max(g.min_label) };
+    for nd in nodes.iter_mut() {
+        let c = nd.clone();
+        nd.label_w = clear(&|w| Metro::label_rect(&c, w, g));
+        nd.below_w = clear(&|w| Metro::below_rect(&c, w, g));
     }
     let size = vec2(2.0 * g.x0 + maxc as f32 * g.col_w, 2.0 * g.y0 + maxr as f32 * g.row_h);
     Metro { nodes, edges, size, bad }
@@ -422,6 +458,41 @@ mod tests {
         assert_eq!(reduce(&[(1, vec![2, 9]), (2, vec![1])]).len(), 2);
         let m = build(&reduce(&[(1, vec![]), (2, vec![1]), (3, vec![1, 2]), (4, vec![1, 2, 3])]), &Geom::default());
         assert_eq!(m.edges.len(), 3);
+    }
+
+    fn graphs() -> Vec<Vec<(u32, Vec<u32>)>> {
+        let mut many = vec![(1, vec![]), (2, vec![1])];
+        for i in 3..12 { many.push((i, vec![2])); }
+        many.push((12, vec![3, 9]));
+        let long: Vec<(u32, Vec<u32>)> = (1..=30).map(|i| (i, if i == 1 { vec![] } else { vec![i - 1] })).collect();
+        vec![mockup(), vec![(1, vec![]), (2, vec![]), (3, vec![1, 2]), (4, vec![1, 2]), (5, vec![1, 2]), (6, vec![3, 4, 5])], vec![(1, vec![]), (2, vec![1]), (3, vec![2]), (4, vec![1, 3]), (5, vec![1]), (6, vec![5, 4])], many, long]
+    }
+
+    #[test]
+    fn names_and_chips_sit_clear_of_lines_and_of_the_row_above_and_below() {
+        let g = Geom::default();
+        // two stacked rows: the name band of the lower one starts below the chip band of the upper one
+        assert!(2.0 * g.label_gap + g.label_h + g.below_h <= g.row_h, "bands of stacked rows overlap");
+        assert!(g.x0 >= g.hit_w / 2.0, "the leftmost name would be cut off");
+        for (k, steps) in graphs().iter().enumerate() {
+            let m = build(&reduce(steps), &g);
+            assert_eq!(m.labels_on_lines(&g), vec![], "graph {k}");
+            for n in &m.nodes { assert!(n.label_w >= g.min_label && n.label_w <= g.hit_w && n.below_w >= g.min_label && n.below_w <= g.hit_w, "graph {k} step {}", n.id); }
+        }
+        // a line that comes in at 45 degrees next to a station does shorten that station's name
+        let m = build(&mockup(), &g);
+        assert!(m.nodes.iter().any(|n| n.label_w < g.hit_w || n.below_w < g.hit_w));
+        // a lone chain has no diagonal: full width everywhere
+        let chain = build(&[(1, vec![]), (2, vec![1]), (3, vec![2])], &g);
+        assert!(chain.nodes.iter().all(|n| n.label_w == g.hit_w && n.below_w == g.hit_w));
+    }
+
+    #[test]
+    fn rows_are_56_apart_by_default() {
+        let m = build(&[(1, vec![]), (2, vec![]), (3, vec![])], &Geom::default());
+        let ys: Vec<f32> = m.nodes.iter().map(|n| n.center.y).collect();
+        assert_eq!(ys[1] - ys[0], 56.0);
+        assert_eq!(ys[2] - ys[1], 56.0);
     }
 
     #[test]

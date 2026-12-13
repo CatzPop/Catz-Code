@@ -311,6 +311,18 @@ pub fn claude_cmd() -> std::process::Command {
     let mut c = std::process::Command::new(claude_bin());
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(CREATE_NO_WINDOW); }
+    // An ANTHROPIC_API_KEY in this app's environment would make claude bill the API instead of the plan: never pass it on.
+    c.env_remove("ANTHROPIC_API_KEY");
+    c
+}
+
+/// `claude_cmd()` for a chat's process. Only a chat that runs on the API credit passes `Some(key)` (a chat host started with `--api-credit`
+/// reads it from the key file): it goes in this child's environment, never on a command line. `None` keeps `claude_cmd()`'s stripped
+/// environment, so the chat bills the plan. (The chat's own Bash inherits the key too; `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` would hide it
+/// but made Bash ask approval for commands that use a variable, so it is left off; the key file is readable by a chat's Bash anyway.)
+pub fn claude_cmd_with_key(key: Option<&str>) -> std::process::Command {
+    let mut c = claude_cmd();
+    if let Some(k) = key { c.env("ANTHROPIC_API_KEY", k); }
     c
 }
 

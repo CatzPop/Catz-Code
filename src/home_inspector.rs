@@ -102,7 +102,7 @@ pub fn took(e: &Entry) -> Option<String> {
 
 /// The prompt a shell shows in folder `dir`: `dir $ ` (Bash), `PS dir> ` (PowerShell).
 pub fn shell_prompt(shell: Shell, dir: &str) -> String {
-    match shell { Shell::Bash => format!("{dir} $ "), Shell::PowerShell => format!("PS {dir}> "), Shell::Monitor => "monitor> ".to_string() }
+    match shell { Shell::Bash => format!("{dir} $ "), Shell::PowerShell => format!("PS {dir}> "), Shell::Monitor => "monitor> ".to_string(), Shell::Terminal => format!("{dir} $ ") }
 }
 
 /// A chat's commands as one terminal session in the order they ran (oldest first): prompt + command, the output kept for it, a status line,
@@ -162,12 +162,78 @@ pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, S
     let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)".to_string() } else if s.live && s.wait != crate::backend::Wait::None { s.wait.line() } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" }.to_string() })];
     if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
+    if s.credit { v.push(("Runs on", "API credit (billed to your API key, not your plan)".to_string())); }
     if let Some(t) = s.tokens_total { v.push(("Tokens (session)", tokens_label(t))); }
     if let Some((i, o)) = s.tokens_today { v.push(("Tokens today", tokens_label(i + o))); }
     if let Some(c) = s.context_pct { v.push(("Context", format!("{c:.0}% used"))); }
     if let Some(b) = s.branch.as_deref().filter(|b| !b.is_empty()) { v.push(("Branch", b.to_string())); }
     if s.agents_running > 0 { v.push(("Agents", format!("{} running", s.agents_running))); }
+    if s.started_at > 0.0 { v.push(("Started", format!("{} ago", age_label(now_ms, s.started_at, false)))); }
+    if !s.cwd.is_empty() { v.push(("Folder", if s.add_dirs.is_empty() { s.cwd.clone() } else { format!("{} + {}", s.cwd, s.add_dirs.join(", ")) })); }
     v
+}
+
+/// The short facts on the right of the header's tab row: "20 cmds · 14k out · 5% ctx" (parts that are unknown are left out).
+pub fn head_line(s: &SessionView, cmds: usize) -> String {
+    let mut v = Vec::new();
+    if cmds > 0 { v.push(format!("{cmds} cmds")); }
+    if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", tokens_label(o))); }
+    if let Some(c) = s.context_pct { v.push(format!("{c:.0}% ctx")); }
+    join_facts(&v)
+}
+
+pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ") }
+
+// ---------- the compact chat header (also drawn by the chat panel, `ui/chat_view.rs`; spec: mockups/ui-compact.html design 3)
+/// Row 1: dot, title, place, chips, ✕. Row 2: the tabs on the left, `right` and the short facts on the right.
+/// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
+pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)> }
+/// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `mv`: the pane's move button (-1 left, +1 right).
+#[derive(Default)]
+pub struct HeadOut { pub tab: Option<Option<Tab>>, pub close: bool, pub mv: i32 }
+
+fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, TEXT).size().x }
+
+/// `active`: the selected tab; None = "Chat" (the chat panel itself).
+pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl FnOnce(&mut egui::Ui)) -> HeadOut {
+    let mut o = HeadOut::default();
+    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(egui::Margin { left: 16, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            ui.painter().circle_filled(r.center(), 5.0, h.dot);
+            let chips_w: f32 = h.chips.iter().map(|(t, _)| text_w(ui, t, look::semibold(11.0)) + 18.0 + ui.spacing().item_spacing.x).sum();
+            let room = (ui.available_width() - chips_w - if h.ctl.is_some() { 100.0 } else { 0.0 }).max(80.0);
+            let tw = text_w(ui, h.title, look::bold(15.0)) + 4.0;
+            ui.scope(|ui| { ui.set_max_width(room.min(tw)); ui.add(egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate()); });
+            let left = room - tw;
+            if !h.place.is_empty() && left > 110.0 { ui.scope(|ui| { ui.set_max_width(left - 8.0); ui.add(egui::Label::new(RichText::new(h.place).size(12.0).color(DIM)).truncate()); }); }
+            for (t, c) in &h.chips { look::badge(ui, t, *c, true); }
+            if let Some(m) = h.ctl { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { let c = crate::home::pane_ctl(ui, m, true); o.close = c.close; o.mv = c.mv; }); }
+        });
+        ui.horizontal(|ui| {
+            if look::seg_item(ui, "Chat", active.is_none(), None).on_hover_text("The chat itself").clicked() && active.is_some() { o.tab = Some(None); }
+            for t in Tab::ALL { if look::seg_item(ui, t.label(), active == Some(t), None).clicked() && active != Some(t) { o.tab = Some(Some(t)); } }
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                right(ui);
+                if !h.facts.is_empty() && ui.available_width() > text_w(ui, &h.facts, egui::FontId::proportional(12.0)) + 24.0 { ui.label(RichText::new(&h.facts).size(12.0).color(DIM)); }
+            });
+        });
+    });
+    o
+}
+
+/// The header of the inspector for one chat.
+fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState, s: &SessionView, out: &mut Vec<HomeAction>) {
+    let (c, proj, area) = l.chat(&s.session_id).map(|c| (Some(c.failed), c.project_name.clone(), c.area.clone())).unwrap_or((None, String::new(), String::new()));
+    let failed = c.unwrap_or(false);
+    let sc = status_color(status_of(s), failed);
+    let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
+    let mut chips = Vec::new();
+    if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { chips.push((crate::util::pretty_model(m), crate::ui::ACCENT2)); }
+    chips.push((if failed { "Stopped early".to_string() } else { s.label.clone() }, sc));
+    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None };
+    if let Some(t) = chat_head(ui, &head, Some(st.tab), |_| {}).tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
 }
 
 fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => DIM2 } }
@@ -185,11 +251,12 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
     let mut out = Vec::new();
     let sub = subject(st, l);
     // Tabs in a bar across the top, the same bar the chat panel has (`ui.rs` `game_panel`). A chat's tabs start with "Chat": opens it.
-    if sub != Subject::None {
+    if let Subject::Chat { id, .. } = &sub {
+        if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { head_for_chat(ui, snap, l, st, s, &mut out); }
+    } else if sub != Subject::None {
         egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(egui::Margin { left: 16, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                if let Subject::Chat { id, .. } = &sub { if look::seg_item(ui, "Chat", false, None).on_hover_text("Open this chat").clicked() { out.push(HomeAction::OpenChat(id.clone())); } }
                 for t in Tab::ALL { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } }
             });
         });
@@ -208,7 +275,8 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
             ui.set_width(ui.available_width());
             if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
             let (title, dir) = l.chat(id).map(|c| (if c.title.is_empty() { "(untitled chat)".to_string() } else { c.title.clone() }, c.project_name.clone())).unwrap_or_default();
-            tab_commands(ui, snap, id, &title, &dir);
+            // A chat that runs its commands in its own terminal shows that terminal (live, typing allowed); the others show the parsed log.
+            if !crate::ui::terminal_view::show_chat(ui, &mut st.terms, id, &title) { tab_commands(ui, snap, id, &title, &dir); }
         });
         return out;
     } }
@@ -219,7 +287,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st:
             Subject::None => start_screen(ui, snap, st, l, now_ms, &mut out),
             Subject::Project(p) => header_project(ui, snap, p),
             Subject::Area { project, area } => header_area(ui, snap, l, project, area),
-            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { header_chat(ui, s, l, now_ms); ask_box(ui, s, asks, st, l, &mut out); } }
+            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { ask_box(ui, s, asks, st, l, &mut out); } }
         }
         if sub != Subject::None {
             ui.add_space(8.0);
@@ -281,13 +349,6 @@ fn title_line(ui: &mut egui::Ui, title: &str, sub: &str, dot: Color32) {
     if !sub.is_empty() { ui.label(RichText::new(sub).size(12.0).color(DIM)); }
 }
 
-fn header_chat(ui: &mut egui::Ui, s: &SessionView, l: &Layout, now_ms: f64) {
-    let (proj, area) = l.chat(&s.session_id).map(|c| (c.project_name.clone(), c.area.clone())).unwrap_or_default();
-    let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
-    title_line(ui, if s.name.is_empty() { "(untitled chat)" } else { &s.name }, &place, status_color(status_of(s), l.chat(&s.session_id).is_some_and(|c| c.failed)));
-    let _ = now_ms;
-}
-
 fn header_area(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, project: &str, area: &str) {
     let name = project_name(snap, project);
     let n = l.chats.iter().filter(|c| c.project == project && c.area == area).count();
@@ -305,27 +366,30 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
     ui.add_space(8.0);
     egui::Frame::new().fill(look::alpha(YOU, 0.08)).stroke(Stroke::new(1.0, look::alpha(YOU, 0.45))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else if matches!(s.wait, crate::backend::Wait::Decision(_)) { "NEEDS A DECISION" } else { "ASKS YOU" }).font(look::bold(10.5)).color(YOU));
-        ui.add_space(2.0);
-        ui.label(RichText::new(&ask.text).size(13.5).color(TEXT));
+        let cap = if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else if matches!(s.wait, crate::backend::Wait::Decision(_)) { "NEEDS A DECISION" } else { "ASKS YOU" };
+        ui.horizontal_wrapped(|ui| { ui.label(RichText::new(cap).font(look::bold(10.5)).color(YOU)); ui.label(RichText::new(&ask.text).font(look::semibold(13.5)).color(TEXT)); });
         if let Some(code) = &ask.code { ui.add_space(3.0); ui.label(RichText::new(code).monospace().size(12.0).color(DIM)); }
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         match ask.kind {
             AskKind::Permission => { ui.horizontal(|ui| {
                 if look::button(ui, "Allow", Btn::Primary, true).clicked() { out.push(HomeAction::Allow { chat: id.clone(), request_id: ask.request_id.clone() }); }
                 if look::button(ui, "Deny", Btn::Normal, true).clicked() { out.push(HomeAction::Deny { chat: id.clone(), request_id: ask.request_id.clone() }); }
             }); }
             AskKind::Question => {
+                // The answer field, its button and the saved prompts share one (wrapping) row.
                 let key = format!("ask:{id}");
                 let project = l.chat(&id).map(|c| c.project.clone()).unwrap_or_default();
-                let save_row = prompt_chips(ui, st, &project, &key);
-                let text = st.drafts.entry(key.clone()).or_default();
+                let save_row = save_prompt_row(&project, &key);
                 let h = look::box_height(ui.ctx(), "ask").unwrap_or(0.0);
-                let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-ask", &id)).desired_rows(2).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, h)).hint_text("Your answer…"));
-                look::size_grip(ui, "ask", r.rect, r.rect.height(), false, 30.0, 900.0);
-                let empty = text.trim().is_empty();
                 let mut answer = None;
-                if ui.add_enabled(!empty, egui::Button::new("Answer")).clicked() { let t = std::mem::take(text); answer = Some(t.trim().to_string()); }
+                ui.horizontal_wrapped(|ui| {
+                    let w = (ui.available_width() * 0.55).clamp(180.0, 460.0);
+                    let text = st.drafts.entry(key.clone()).or_default();
+                    let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-ask", &id)).desired_rows(1).desired_width(w).min_size(egui::vec2(0.0, h)).hint_text("Your answer…"));
+                    look::size_grip(ui, "ask", r.rect, r.rect.height(), false, 30.0, 900.0);
+                    if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Answer")).clicked() { let t = std::mem::take(text); answer = Some(t.trim().to_string()); }
+                    saved_prompt_chips(ui, st, &project, &key);
+                });
                 save_row(ui, st);
                 if let Some(t) = answer { out.push(HomeAction::Answer { chat: id.clone(), request_id: ask.request_id.clone(), text: t }); }
             }
@@ -337,11 +401,17 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, st: &HomeState, l: &Layout, 
     match sub {
         Subject::Chat { id, .. } => {
             let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) else { return };
+            let failed = l.chat(id).is_some_and(|c| c.failed);
             if let Some(a) = snap.last_action.get(id).filter(|a| !a.is_empty()).or(s.last_activity.as_ref()) {
-                card(ui, |ui| { ui.label(RichText::new("LAST ACTION").font(look::bold(10.0)).color(DIM2)); ui.label(RichText::new(a).monospace().size(12.5).color(TEXT)); });
-                ui.add_space(6.0);
+                egui::Frame::new().fill(PANEL2).corner_radius(7).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| { look::caps(ui, "Last action", DIM2); ui.add(egui::Label::new(RichText::new(a).monospace().size(12.5).color(TEXT)).truncate()).on_hover_text(a); });
+                });
+                ui.add_space(8.0);
             }
-            for (k, v) in facts(s, l.chat(id).is_some_and(|c| c.failed), now_ms) { ui.horizontal(|ui| { ui.label(RichText::new(k).size(12.0).color(DIM2)); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(v).size(12.5).color(TEXT)); }); }); }
+            let mut f = facts(s, failed, now_ms);
+            if let Some(n) = snap.console.get(id).map(|e| e.len()).filter(|n| *n > 0) { f.insert(f.len().min(7), ("Commands", n.to_string())); }
+            fact_grid(ui, &f, status_color(status_of(s), failed));
             changed_files(ui, snap, id, st, out);
         }
         Subject::Area { project, area } => {
@@ -354,6 +424,32 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, st: &HomeState, l: &Layout, 
             if ui.link("New chat in this project").clicked() { out.push(HomeAction::NewChat { project: Some(p.clone()) }); }
         }
         Subject::None => {}
+    }
+}
+
+/// Facts as a wrapping grid: a small label over its value, as many cells per row as fit. The "Status" value takes `status`'s colour.
+fn fact_grid(ui: &mut egui::Ui, facts: &[(&str, String)], status: Color32) {
+    let (gap, avail) = (24.0, ui.available_width());
+    let cap = avail.min(340.0); // a long value (the status line) gets a cell of its own, cut with … and shown in full on hover
+    let (lf, vf) = (egui::FontId::proportional(11.0), egui::FontId::proportional(12.5));
+    let widths: Vec<f32> = facts.iter().map(|(k, v)| text_w(ui, k, lf.clone()).max(text_w(ui, v, vf.clone())).ceil().min(cap) + 2.0).collect();
+    let mut i = 0;
+    while i < facts.len() {
+        let (mut j, mut w) = (i, 0.0);
+        while j < facts.len() && (j == i || w + gap + widths[j] <= avail) { w += widths[j] + if j > i { gap } else { 0.0 }; j += 1; }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for k in i..j {
+                let (label, value) = &facts[k];
+                ui.allocate_ui_with_layout(egui::vec2(widths[k], 34.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(egui::Label::new(RichText::new(*label).size(11.0).color(DIM2)).truncate());
+                    ui.add(egui::Label::new(RichText::new(value).size(12.5).color(if *label == "Status" { status } else { TEXT })).truncate()).on_hover_text(value);
+                });
+            }
+        });
+        ui.add_space(4.0);
+        i = j;
     }
 }
 
@@ -481,38 +577,40 @@ fn tab_plan(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, sub: &Subjec
 }
 
 fn talking_with(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, out: &mut Vec<HomeAction>) {
-    section(ui, "TALKING WITH");
+    ui.add_space(8.0);
     let rows = talking_rows(snap, chat);
-    if rows.is_empty() { ui.label(RichText::new("Not linked. Drag from the dot on a chat's left edge onto another chat.").size(12.0).color(DIM2)); return; }
+    if rows.is_empty() { ui.horizontal(|ui| { look::caps(ui, "Talking with", DIM2); ui.label(RichText::new("Not linked. Drag from the dot on a chat's left edge onto another chat.").size(12.0).color(DIM2)); }); return; }
     for r in &rows {
         ui.push_id(("home-talk", &r.peer), |ui| ui.horizontal(|ui| {
-            ui.label(RichText::new("┄").color(GOLD));
+            look::caps(ui, "Talking with", DIM2);
             if ui.add(egui::Label::new(RichText::new(&r.title).size(13.0).color(TEXT)).sense(egui::Sense::click())).clicked() { out.push(HomeAction::SelectChat(r.peer.clone())); }
             let left = if r.budget == 0 { "limit reached".to_string() } else { format!("{}/{} left", r.budget, r.max_budget) };
-            ui.label(RichText::new(if r.queued > 0 { format!("{left} · {} queued", r.queued) } else { left }).size(11.0).color(if r.budget == 0 { BAD } else { DIM2 }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if look::tiny_button(ui, "Unlink").clicked() { out.push(HomeAction::RemoveLink { a: chat.to_string(), b: r.peer.clone() }); } });
+            ui.label(RichText::new(if r.queued > 0 { format!("{left} · {} queued", r.queued) } else { left }).size(11.0).color(if r.budget == 0 { BAD } else { DIM2 })).on_hover_text("When you write to either chat, the message budget resets.");
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { if look::tiny_button(ui, "Unlink").clicked() { out.push(HomeAction::RemoveLink { a: chat.to_string(), b: r.peer.clone() }); } });
         }));
     }
-    ui.label(RichText::new("When you write to either chat, the message budget resets.").size(11.0).color(DIM2));
 }
 
 fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, l: &Layout, chat: &str, out: &mut Vec<HomeAction>) {
-    section(ui, "REPLY");
+    ui.add_space(8.0);
     let key = format!("reply:{chat}");
     let project = l.chat(chat).map(|c| c.project.clone()).unwrap_or_default();
-    let save_row = prompt_chips(ui, st, &project, &key);
-    let text = st.drafts.entry(format!("reply:{chat}")).or_default();
+    let save_row = save_prompt_row(&project, &key);
     let h = look::box_height(ui.ctx(), "reply").unwrap_or(0.0);
-    let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-reply", chat)).desired_rows(3).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, h)).hint_text("Message this chat…"));
-    look::size_grip(ui, "reply", r.rect, r.rect.height(), false, 40.0, 900.0);
     let ctrl_enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-    let can = !text.trim().is_empty();
     let mut send = None;
+    // One row: label, the box, Send. The saved prompts are chips under it.
     ui.horizontal(|ui| {
-        let clicked = ui.add_enabled(can, egui::Button::new("Send")).clicked();
-        ui.label(RichText::new("Ctrl+Enter").size(11.0).color(DIM2));
+        look::caps(ui, "Reply", DIM2);
+        let w = (ui.available_width() - 160.0).max(120.0);
+        let text = st.drafts.entry(key.clone()).or_default();
+        let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-reply", chat)).desired_rows(1).desired_width(w).min_size(egui::vec2(0.0, h)).hint_text("Message this chat…"));
+        look::size_grip(ui, "reply", r.rect, r.rect.height(), false, 30.0, 900.0);
+        let can = !text.trim().is_empty();
+        let clicked = ui.add_enabled(can, egui::Button::new("Send")).on_hover_text("Ctrl+Enter").clicked();
         if can && (clicked || ctrl_enter) { let t = std::mem::take(text); send = Some(t.trim().to_string()); }
     });
+    ui.horizontal_wrapped(|ui| saved_prompt_chips(ui, st, &project, &key));
     save_row(ui, st);
     if let Some(t) = send { out.push(HomeAction::SendReply { chat: chat.to_string(), text: t }); }
 }
@@ -520,14 +618,20 @@ fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, l: &Layout, chat: &str, out:
 // ---------- saved prompts
 fn prompts_once() { static O: std::sync::Once = std::sync::Once::new(); O.call_once(crate::prompts::init); }
 
-/// A row of saved-prompt chips above the box `key`: a click fills the box with the prompt text. Returns the "Save as prompt" row,
-/// to draw below the box (it needs the box's current text; the label field lives in `drafts["psave:<key>"]`). No IO on this thread.
-fn prompt_chips(ui: &mut egui::Ui, st: &mut HomeState, project: &str, key: &str) -> impl FnOnce(&mut egui::Ui, &mut HomeState) + use<> {
+/// The saved-prompt chips of `project`, drawn into the current row: a click fills the box `key` with the prompt text.
+fn saved_prompt_chips(ui: &mut egui::Ui, st: &mut HomeState, project: &str, key: &str) {
     prompts_once();
-    let list = crate::prompts::get(project);
-    ui.horizontal_wrapped(|ui| {
-        for p in &list { if ui.add(egui::Button::new(RichText::new(&p.label).size(11.5).color(DIM)).fill(PANEL3).corner_radius(10)).on_hover_text(&p.text).clicked() { st.drafts.insert(key.to_string(), p.text.clone()); } }
-    });
+    for p in crate::prompts::get(project) { if ui.add(egui::Button::new(RichText::new(&p.label).size(11.5).color(DIM)).fill(PANEL3).corner_radius(10)).on_hover_text(&p.text).clicked() { st.drafts.insert(key.to_string(), p.text.clone()); } }
+}
+
+/// A row of saved-prompt chips above the box `key` (see `saved_prompt_chips`). Returns the "Save as prompt" row (`save_prompt_row`).
+fn prompt_chips(ui: &mut egui::Ui, st: &mut HomeState, project: &str, key: &str) -> impl FnOnce(&mut egui::Ui, &mut HomeState) + use<> {
+    ui.horizontal_wrapped(|ui| saved_prompt_chips(ui, st, project, key));
+    save_prompt_row(project, key)
+}
+
+/// The "Save as prompt" row, to draw below the box `key` (it needs the box's current text; the label field lives in `drafts["psave:<key>"]`). No IO on this thread.
+fn save_prompt_row(project: &str, key: &str) -> impl FnOnce(&mut egui::Ui, &mut HomeState) + use<> {
     let (project, key) = (project.to_string(), key.to_string());
     move |ui: &mut egui::Ui, st: &mut HomeState| {
         let sk = format!("psave:{key}");

@@ -591,6 +591,8 @@ impl Backend {
                 agents_running, context_pct: sl.and_then(|x| x.context_pct), is_our_chat: s.chat.is_some(),
                 saved_model: vstr(m, "model").map(Into::into),
                 saved_effort: vstr(m, "effort").filter(|e| !e.is_empty()).map(Into::into),
+                credit: s.chat.as_ref().map(|c| c.lock().unwrap().credit).unwrap_or_else(|| vstr(m, "billing") == Some("credit")),
+                saved_billing: vstr(m, "billing").filter(|b| !b.is_empty()).map(Into::into),
                 add_dirs: meta_dirs(m),
                 branch: crate::util::git_branch_ttl(&s.cwd, Duration::from_secs(5)),
                 board_step: m["boardStep"].as_u64().map(|x| x as u32),
@@ -635,7 +637,7 @@ impl Backend {
         }
         { // The open chat stays cached even when it isn't in the list.
             let mut listed: HashSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
-            if let Some(id) = self.selected.lock().unwrap().clone() { listed.insert(id); }
+            listed.extend(self.selected.lock().unwrap().iter().cloned());
             self.transcripts.lock().unwrap().trim(&looked, &listed);
         }
         let f = self.fable.lock().unwrap().clone();
@@ -675,13 +677,12 @@ impl Backend {
         let (git_sig, git) = { let c = self.git_out.lock().unwrap(); (c.0, c.1.clone()) };
         let uncommitted = super::gitops::uncommitted(&out, &projects, &changes, &git);
         let tokens = Arc::new(token_totals(&out, &projects, &chat_topics, &self.history_sessions.lock().unwrap()));
-        let images = self.images.lock().unwrap().out.clone();
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens, images };
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.wait.hash(&mut h); }
+            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.credit.hash(&mut h); s.saved_billing.hash(&mut h); s.wait.hash(&mut h); }
             for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); }
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h);
             let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);
@@ -696,7 +697,6 @@ impl Backend {
             let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h);
             console_sig(&snap.console).hash(&mut h);
             changes_sig.hash(&mut h); git_sig.hash(&mut h);
-            snap.images.ver.hash(&mut h);
             let mut st: Vec<(&String, u32, u64, u64)> = snap.tokens.by_step.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w.output, w.input))).collect(); st.sort(); st.hash(&mut h);
             let mut ar: Vec<(&String, &String, u64, u64)> = snap.tokens.by_area.iter().flat_map(|(k, m)| m.iter().map(move |(a, w)| (k, a, w.output, w.input))).collect(); ar.sort(); ar.hash(&mut h);
             h.finish()
@@ -717,29 +717,37 @@ impl Backend {
         for w in gate_work { self.board_gate_run(w); }
     }
 
-    /// Feed for the open session. Returns a change key so the UI only repaints when something moved.
+    /// Feeds of the chats open in the panes (rebuilt when their change key moved); feeds of chats no longer open are dropped.
+    /// Returns the keys joined, so the UI only repaints when something moved.
     pub(super) fn build_feed(&self) -> String {
-        let Some(id) = self.selected.lock().unwrap().clone() else { return String::new() };
+        let ids = self.selected.lock().unwrap().clone();
+        self.feeds.write().unwrap().retain(|k, _| ids.contains(k));
+        self.feed_key.lock().unwrap().retain(|k, _| ids.contains(k));
+        ids.iter().map(|id| self.build_feed_of(id)).collect::<Vec<_>>().join("\n")
+    }
+
+    fn build_feed_of(&self, id: &str) -> String {
+        let id = id.to_string();
         let sum = self.transcripts.lock().unwrap().summarize(&id, 400, 6000);
         let chat = self.chats.get(&id);
         let live = match &chat { Some(c) => c.lock().unwrap().alive, None => self.live_ids.lock().unwrap().contains(&id) };
         let subagents = self.transcripts.lock().unwrap().subagents(&id, live, true);
         let cv = chat.as_ref().map(|c| { let g = c.lock().unwrap(); ChatView {
-            alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone() } });
+            alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));
         let key = format!("{id}|{}|{}|{:?}|{}|{}",
             sum.as_ref().map_or(0.0, |s| s.mtime), sum.as_ref().map_or(0, |s| s.feed.len()),
-            cv.as_ref().map(|c| (c.alive, c.busy, c.draft.len(), c.pending.len(), c.error.clone(), c.queued)),
+            cv.as_ref().map(|c| (c.alive, c.busy, c.draft.len(), c.pending.len(), c.error.clone(), c.queued, c.credit)),
             subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default());
         let mut fk = self.feed_key.lock().unwrap();
-        if *fk == key { return key; }
-        let version = self.feed.read().unwrap().version + 1;
+        if fk.get(&id) == Some(&key) { return key; }
+        let version = self.feed_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let stats = self.transcripts.lock().unwrap().stats(&id);
-        let fv = FeedView { session_id: id, feed: sum.map(|s| s.feed.clone()).unwrap_or_default(), chat: cv, model, subagents, stats, version };
-        *self.feed.write().unwrap() = Arc::new(fv);
-        *fk = key.clone();
+        let fv = FeedView { session_id: id.clone(), feed: sum.map(|s| s.feed.clone()).unwrap_or_default(), chat: cv, model, subagents, stats, version };
+        self.feeds.write().unwrap().insert(id.clone(), Arc::new(fv));
+        fk.insert(id, key.clone());
         key
     }
 

@@ -195,6 +195,18 @@ pub fn switch(ui: &mut egui::Ui, on: bool, text: &str) -> Response {
     resp
 }
 
+/// A 26 px ghost button with a painted chevron, pointing left (`dir` < 0) or right: a column header's move button. Greyed when not `enabled`.
+pub fn chevron_button(ui: &mut egui::Ui, dir: i32, enabled: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hot = enabled && resp.hovered();
+    if hot { ui.painter().rect_filled(rect, 7.0, white(0.08)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let (c, s) = (rect.center(), if dir < 0 { -1.0 } else { 1.0 });
+    let col = if !enabled { alpha(DIM, 0.3) } else if hot { TEXT } else { DIM };
+    ui.painter().add(egui::Shape::line(vec![c + Vec2::new(-2.5 * s, -5.0), c + Vec2::new(2.5 * s, 0.0), c + Vec2::new(-2.5 * s, 5.0)], Stroke::new(1.8, col)));
+    resp
+}
+
 /// Tiny inline button (e.g. ↻ inside a header meter), the old compact size.
 pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> Response { button_pad(ui, text, Btn::Normal, true, Vec2::new(7.0, 1.0)) }
 
@@ -800,7 +812,7 @@ pub fn box_height(ctx: &egui::Context, key: &str) -> Option<f32> { box_heights(c
 pub fn size_grip(ui: &mut egui::Ui, key: &str, edge: Rect, cur: f32, top: bool, min: f32, max: f32) {
     let y = if top { edge.top() } else { edge.bottom() };
     let strip = Rect::from_min_max(Pos2::new(edge.left() + 12.0, y - 4.0), Pos2::new(edge.right() - 12.0, y + 4.0));
-    let r = ui.interact(strip, egui::Id::new(("size_grip", key)), Sense::click_and_drag()).on_hover_text("Drag to resize · double-click to reset");
+    let r = ui.interact(strip, egui::Id::new(("size_grip", key)), Sense::click_and_drag()).on_hover_ui_at_pointer(|ui| { ui.label("Drag to resize · double-click to reset"); });
     if r.hovered() || r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         ui.painter().line_segment([Pos2::new(strip.left(), y), Pos2::new(strip.right(), y)], Stroke::new(2.0, Color32::from_rgba_unmultiplied(120, 170, 255, 140)));
