@@ -217,10 +217,14 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl F
             if let Some(m) = h.ctl { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { o.ctl = crate::home::pane_ctl(ui, m, true, Some(h.float)); }); }
             o.ctl.drag = drag;
         });
-        ui.horizontal(|ui| {
+        // The tabs wrap in a narrow pane, and what sits on the right moves to its own line when it doesn't fit beside them.
+        ui.horizontal_wrapped(|ui| {
             if look::seg_item(ui, "Chat", active.is_none(), None).on_hover_text("The chat itself").clicked() && active.is_some() { o.tab = Some(None); }
             for t in Tab::ALL { if look::seg_item(ui, t.label(), active == Some(t), None).clicked() && active != Some(t) { o.tab = Some(Some(t)); } }
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // (a wrapping row reports the whole row as available: measure what is left of this line)
+            let mut rem = ui.max_rect().right() - ui.cursor().left();
+            if rem < 130.0 { ui.end_row(); rem = ui.max_rect().width(); }
+            ui.allocate_ui_with_layout(egui::vec2(rem, 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 right(ui);
                 if !h.facts.is_empty() && ui.available_width() > text_w(ui, &h.facts, egui::FontId::proportional(12.0)) + 24.0 { ui.label(RichText::new(&h.facts).size(12.0).color(DIM)); }
             });
@@ -511,10 +515,10 @@ fn changed_files(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, st: &HomeState,
 /// The chat's commands drawn as a terminal session (the Terminal tab's font and colours): only the rows in view are laid out, and it
 /// stays at the bottom while new lines come in. Read-only: the cursor after the last prompt is decoration.
 fn tab_commands(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, title: &str, dir: &str) {
-    use crate::ui::terminal_view::{idx_rgb, BG, FG, FONT_SIZE, PAD};
+    use crate::ui::terminal_view::{idx_rgb, FG, FONT_SIZE, PAD};
     let none = Vec::new();
     let lines = command_log(snap.console.get(chat).unwrap_or(&none), dir);
-    egui::Frame::new().fill(BG).corner_radius(6).inner_margin(egui::Margin::same(PAD as i8)).show(ui, |ui| {
+    egui::Frame::new().fill(crate::ui::WELL_FILL).corner_radius(6).inner_margin(egui::Margin::same(PAD as i8)).show(ui, |ui| {
         ui.label(RichText::new(format!("{title}  ·  commands this chat ran (read-only)")).size(11.0).color(DIM2));
         ui.add_space(6.0);
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);

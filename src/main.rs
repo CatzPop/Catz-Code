@@ -403,7 +403,7 @@ impl eframe::App for App {
         save_window_state(ctx);
         sync_zoom(ctx);
         let visible = ctx.input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested()) && self.shown;
-        self.b.visible.store(visible, Ordering::Relaxed);
+        self.b.visible.store(visible || !self.ui.panes.floats().is_empty(), Ordering::Relaxed); // a popped-out pane keeps the backend at its visible pace
         self.notify(ctx);
         self.show_popups(ctx);
         // ui() doesn't run while hidden, so anything the tray or backend hand-offs need happens here.

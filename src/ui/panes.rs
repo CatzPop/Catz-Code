@@ -121,7 +121,8 @@ impl Panes {
         if *s == Sel::None { return self.last; }
         if let Some(i) = self.find(s) { return i; }
         if is_chat(s) {
-            if is_chat(self.view(self.last)) { return self.last; }
+            // only a docked chat gives way: a popped-out one keeps what it shows
+            if !self.is_float(self.last) && is_chat(self.view(self.last)) { return self.last; }
             if let Some(i) = self.docked().into_iter().find(|&i| is_chat(&self.views[i])) { return i; }
         }
         self.alloc()
@@ -336,8 +337,13 @@ mod tests {
         assert_eq!((p.floats(), p.docked()), (vec![0], vec![1]));
         assert_eq!(row(&p), [Side, Slot(1)]);
         assert_eq!(p.find(&s("a")), Some(0)); // still open: clicking it again doesn't open a second copy
-        // a chat picked in the tree now goes to a new docked pane? No: the popped-out chat was not opened last, and no docked chat exists
+        // a chat picked in the tree never replaces the popped-out one: it gets a docked pane (also when the pop-out was opened last)
         assert_eq!(p.open_view(s("b")), 2);
+        let mut only = Panes::default(); only.open_view(s("x")); only.set_float(0, true);
+        assert_eq!(only.last, 0);
+        assert_eq!(only.open_view(s("y")), 1);
+        assert_eq!((only.views.clone(), only.docked(), only.floats()), (vec![s("x"), s("y")], vec![1], vec![0]));
+        assert_eq!(only.open_view(Sel::New("p".into())), 1); // new chat takes the docked chat's pane, not the window
         p.set_float(0, false);
         assert_eq!(row(&p), [Side, Slot(1), Slot(2), Slot(0)]);
         // closing a popped-out view
@@ -408,6 +414,20 @@ mod tests {
         // prefs from before panes: the one panel that was open
         assert_eq!(Panes::from_prefs(&serde_json::json!({ "lastSel": "b:D:\\p" })).views, [Sel::Board("D:\\p".into())]);
         assert_eq!(Panes::from_prefs(&serde_json::json!({})), Panes::default());
+    }
+
+    #[test]
+    fn nested_layouts_round_trip() {
+        for kind in [egui_tiles::ContainerKind::Tabs, egui_tiles::ContainerKind::Vertical, egui_tiles::ContainerKind::Grid] {
+            let mut p = Panes::default();
+            p.open_view(s("a")); p.open_view(Sel::Usage); p.open_view(Sel::Git(String::new()));
+            p.arrange(kind);
+            let q = Panes::from_prefs(&serde_json::json!({ "dock": p.to_json() }));
+            assert_eq!(q, p, "{kind:?}");
+            // closing one keeps the group; closing all but one folds it away
+            let mut r = q.clone(); r.set(1, Sel::None); r.set(2, Sel::None);
+            assert_eq!(row(&r), [Side, Slot(0)], "{kind:?}");
+        }
     }
 
     #[test]
