@@ -271,11 +271,6 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         p.galley(pos2(x, pos.y), g, DIM);
         if let Some(n) = h.count { p.text(pos2(x + w + 8.0, pos.y), Align2::LEFT_TOP, n.to_string(), FontId::proportional(10.5), alpha(DIM, 0.6)); }
     }
-    if layout.links_hidden > 0 {
-        let t = format!("{} link{} hidden (folded)", layout.links_hidden, if layout.links_hidden == 1 { "" } else { "s" });
-        if side { p.text(at(pos2(10.0 * k, layout.size.y - 22.0 * k)), Align2::LEFT_TOP, t, FontId::proportional(10.5 * k), alpha(DIM, 0.6)); }
-        else { p.text(at(pos2(layout.size.x - X_P, 12.0)), Align2::RIGHT_TOP, t, FontId::proportional(10.5), alpha(DIM, 0.6)); }
-    }
     let msg_at = if side { pos2(10.0 * k, 10.0 * k) } else { pos2(X_P, 46.0) };
     if layout.no_match { p.text(at(msg_at), Align2::LEFT_TOP, "No chats match the search or filters.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(DIM, 0.8)); }
     if layout.empty { p.text(at(msg_at), Align2::LEFT_TOP, "No chats yet. Start one from the + button.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(DIM, 0.8)); }
