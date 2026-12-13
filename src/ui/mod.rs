@@ -135,6 +135,8 @@ pub struct Ui {
     pane_moves: (bool, bool),
     pane_rect: egui::Rect,
     pane_float: bool,
+    /// The drawn pane is the only one beside the sidebar (new chat, narrow window): nothing to drag it onto.
+    pane_solo: bool,
     /// The drawn pane's header is being dragged this frame (the dock moves the pane).
     pane_drag: bool,
     /// A pane header's ‹ › ✕ / pop-out clicked this frame: (pane, what).
@@ -276,7 +278,7 @@ impl Ui {
         let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
-        Ui { b, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_drag: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_drag: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
@@ -417,7 +419,7 @@ impl Ui {
                 crate::home::Slot::Bar => { self.home_bar(ui, &snap); vec![] }
                 crate::home::Slot::Filters => { self.home_filters(ui, &snap); vec![] }
                 crate::home::Slot::Dock(cx) => { self.dock(ui, &snap, cx); vec![] }
-                crate::home::Slot::Pane(i, cx) => { self.pane_float = false; ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx)); self.pane_drag = false; vec![] }
+                crate::home::Slot::Pane(i, cx) => { (self.pane_float, self.pane_solo) = (false, true); ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx)); (self.pane_drag, self.pane_solo) = (false, false); vec![] }
             });
             self.cur_pane = self.panes.last;
             self.apply_pane_act(ui.ctx());
@@ -433,7 +435,7 @@ impl Ui {
             self.home = home;
             if let Some(c) = self.set_condensed.take() { self.home.state().condensed = c; }
             self.focus_search = false;
-            self.on_exit(&snap, exit);
+            self.on_exit(&snap, exit, ui.ctx());
             self.toasts(ui);
             self.add_project_window(ui);
             self.rename_project_window(ui);
@@ -462,8 +464,9 @@ impl Ui {
     }
 
     /// What the home view (or a popped-out pane) asked the app to do.
-    fn on_exit(&mut self, snap: &Snapshot, exit: Option<crate::home::Exit>) {
+    fn on_exit(&mut self, snap: &Snapshot, exit: Option<crate::home::Exit>, ctx: &egui::Context) {
         match exit {
+            Some(crate::home::Exit::TearTab(chat, tab)) => { self.tear = Some(Sel::Tab(chat, tab)); self.apply_pane_act(ctx); }
             Some(crate::home::Exit::NewChat(p)) => {
                 let p = p.unwrap_or_else(|| self.default_project(snap));
                 // Preset the new chat's area to the one selected in the tree (same project only).

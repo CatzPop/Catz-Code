@@ -47,7 +47,7 @@ impl Ui {
                 if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", fmt_tokens(o))); }
                 crate::home_inspector::join_facts(&v)
             }).unwrap_or_default();
-            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, place: "", chips, facts, ctl: Some(self.pane_moves), float: self.pane_float };
+            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, place: "", chips, facts, ctl: Some(self.pane_moves), float: self.pane_float, grab: !self.pane_float && !self.pane_solo };
             let out = crate::home_inspector::chat_head(ui, &head, active, |ui| {
                 // The permission mode, short; the full names are in its list.
                 if let Some(c) = &chat {

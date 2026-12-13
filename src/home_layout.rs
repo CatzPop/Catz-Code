@@ -367,6 +367,8 @@ pub enum HomeAction {
     OpenChat(String),
     /// A chat row's "open beside" button: open the chat in the second pane. The app does it (`home::Exit::OpenBeside`).
     OpenBeside(String),
+    /// A tab's label dragged out of the inspector's tab row: that tab of that chat becomes a pane the dock drags (`home::Exit::TearTab`).
+    TearTab { chat: String, tab: Tab },
     SelectProject(String),
     SelectArea { project: String, area: String },
     /// A planned row was clicked: select its area and show the Plan tab.
