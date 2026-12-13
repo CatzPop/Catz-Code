@@ -42,6 +42,9 @@ type Corner = (i64, u16);
 
 #[derive(Clone, Default)]
 struct ViewState {
+    /// The size this view last gave the session, and when: the same terminal drawn in a second pane of another size keeps this
+    /// one's size instead of resizing the shell back and forth every frame.
+    sized: Option<(u16, u16, std::time::Instant)>,
     anchor: Option<Corner>,
     sel: Option<(Corner, Corner)>,
     /// A press started in the grid and the button is still down.
@@ -229,6 +232,7 @@ fn grid(ui: &mut egui::Ui, item: &TermItem, vs: &mut ViewState) {
     ui.allocate_rect(area, Sense::hover());
     let inner = area.shrink(PAD);
     let (cols, rows) = (((inner.width() / cw).floor() as u16).max(2), ((inner.height() / rh).floor() as u16).max(1));
+    let (cols, rows) = match vs.sized { Some((c, r, at)) if (c, r) != (cols, rows) && at.elapsed() < std::time::Duration::from_millis(300) => { ctx.request_repaint_after(std::time::Duration::from_millis(320)); (c, r) } _ => { vs.sized = Some((cols, rows, std::time::Instant::now())); (cols, rows) } };
     s.resize(cols, rows); // no-op while the size is the same
     let origin = inner.min;
     let id = Id::new(("term-grid", &item.id));

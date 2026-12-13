@@ -145,6 +145,109 @@ impl Ui {
         self.home = home;
         self.cur_pane = self.panes.last;
         self.apply_pane_act(ctx);
-        self.on_exit(&snap, exit);
+        self.on_exit(&snap, exit, ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The tab gestures, run through a headless egui context (no window, no real pointer): a click on a tab's label is a click,
+    // a drag pulls the tab out, the dock takes over that drag and drops the pane where the pointer is released.
+    use super::panes::{Pane, Panes};
+    use super::Sel;
+    use crate::home_layout::Tab;
+    use eframe::egui::{self, pos2, Event, PointerButton, Pos2, RawInput, Rect, Sense};
+    use egui_tiles::{TileId, UiResponse};
+
+    struct Probe { clicked: u32, drag_started: u32, label: Rect }
+    impl egui_tiles::Behavior<Pane> for Probe {
+        fn pane_ui(&mut self, ui: &mut egui::Ui, _: TileId, pane: &mut Pane) -> UiResponse {
+            if *pane == Pane::Slot(0) {
+                let r = crate::look::seg_item_sense(ui, "Activity", false, None, Sense::click_and_drag());
+                self.label = r.rect;
+                if r.clicked() { self.clicked += 1; }
+                if r.drag_started() { self.drag_started += 1; }
+            }
+            ui.allocate_space(ui.available_size());
+            UiResponse::None
+        }
+        fn tab_title_for_pane(&mut self, _: &Pane) -> egui::WidgetText { "t".into() }
+        fn simplification_options(&self) -> egui_tiles::SimplificationOptions { super::panes::simplify() }
+    }
+
+    const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1200.0, 700.0));
+    fn frame(ctx: &egui::Context, p: &mut Panes, probe: &mut Probe, events: Vec<Event>) {
+        let input = RawInput { screen_rect: Some(SCREEN), events, ..Default::default() };
+        ctx.run_ui(input, |ui| { egui::CentralPanel::default().show(ui, |ui| p.tree.ui(probe, ui)); }).drop_without_applying_deltas();
+    }
+    fn button(pos: Pos2, pressed: bool) -> Event { Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() } }
+    fn setup() -> (egui::Context, Panes, Probe) {
+        let (ctx, mut p, mut probe) = (egui::Context::default(), Panes::default(), Probe { clicked: 0, drag_started: 0, label: Rect::NOTHING });
+        p.open_view(Sel::Session("a".into())); p.open_view(Sel::Usage);
+        for _ in 0..3 { frame(&ctx, &mut p, &mut probe, vec![]); } // lay out, so the label has its rect
+        assert!(probe.label.width() > 10.0 && SCREEN.contains_rect(probe.label));
+        (ctx, p, probe)
+    }
+    fn tile(p: &Panes, i: usize) -> TileId { p.tree.tiles.find_pane(&Pane::Slot(i)).unwrap() }
+
+    #[test]
+    fn a_click_on_a_tab_is_a_click_not_a_drag() {
+        let (ctx, mut p, mut probe) = setup();
+        let at = probe.label.center();
+        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(at)]);
+        frame(&ctx, &mut p, &mut probe, vec![button(at, true)]);
+        frame(&ctx, &mut p, &mut probe, vec![button(at, false)]);
+        frame(&ctx, &mut p, &mut probe, vec![]);
+        assert_eq!((probe.clicked, probe.drag_started), (1, 0));
+    }
+
+    /// Press on the label and pull: one drag start; the app then opens the tab as a pane and hands the drag to the dock.
+    fn tear(ctx: &egui::Context, p: &mut Panes, probe: &mut Probe) -> usize {
+        let at = probe.label.center();
+        frame(ctx, p, probe, vec![Event::PointerMoved(at)]);
+        frame(ctx, p, probe, vec![button(at, true)]);
+        for k in 1..=4 { frame(ctx, p, probe, vec![Event::PointerMoved(at + egui::vec2(12.0 * k as f32, 6.0 * k as f32))]); if probe.drag_started > 0 { break; } }
+        assert_eq!((probe.clicked, probe.drag_started), (0, 1));
+        let i = p.open_new(Sel::Tab("a".into(), Tab::Activity));
+        ctx.set_dragged_id(p.drag_id(i).unwrap());
+        i
+    }
+
+    #[test]
+    fn a_dragged_tab_becomes_a_pane_the_dock_drags_and_drops() {
+        let (ctx, mut p, mut probe) = setup();
+        let i = tear(&ctx, &mut p, &mut probe);
+        let before = p.tree.tiles.parent_of(tile(&p, i));
+        // the dock sees the new pane as the thing being dragged; the label doesn't start a second drag
+        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(pos2(600.0, 300.0))]);
+        assert_eq!(p.tree.dragged_id(&ctx), Some(tile(&p, i)));
+        // drop it on the bottom edge of the sidebar: a split there, so its parent is no longer the top row
+        let side = p.tree.tiles.rect(p.tree.tiles.find_pane(&Pane::Side).unwrap()).unwrap();
+        let drop = pos2(side.center().x, side.bottom() - 12.0);
+        for _ in 0..3 { frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(drop)]); }
+        frame(&ctx, &mut p, &mut probe, vec![button(drop, false)]);
+        for _ in 0..2 { frame(&ctx, &mut p, &mut probe, vec![]); }
+        p.sanitize();
+        assert_eq!(probe.drag_started, 1);
+        assert_eq!(p.tree.dragged_id(&ctx), None);
+        assert!(p.docked().contains(&i));
+        assert_ne!(p.tree.tiles.parent_of(tile(&p, i)), before, "the pane moved to where it was dropped");
+    }
+
+    #[test]
+    fn a_pane_released_outside_the_window_is_still_the_dragged_one() {
+        let (ctx, mut p, mut probe) = setup();
+        let i = tear(&ctx, &mut p, &mut probe);
+        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(pos2(900.0, 300.0))]);
+        // the pointer leaves the window with the button down, then the button is released out there
+        let out = pos2(1500.0, 300.0);
+        frame(&ctx, &mut p, &mut probe, vec![Event::PointerGone]);
+        assert_eq!(p.tree.dragged_id(&ctx), Some(tile(&p, i)), "leaving the window doesn't end the drag");
+        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(out)]);
+        assert!(ctx.input(|inp| inp.pointer.latest_pos().is_none_or(|q| !SCREEN.contains(q))));
+        frame(&ctx, &mut p, &mut probe, vec![button(out, false)]);
+        // what `Ui::dock` reads on the release frame to pop the pane out
+        assert!(ctx.input(|inp| inp.pointer.any_released()));
+        assert_eq!(p.tree.dragged_id(&ctx).and_then(|t| p.tree.tiles.get_pane(&t).copied()), Some(Pane::Slot(i)));
     }
 }

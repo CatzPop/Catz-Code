@@ -12,7 +12,9 @@ use std::sync::Arc;
 #[derive(Debug, PartialEq)]
 pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** open (or close) the Git pane of this project */ OpenGit(String),
     /// A chat row's "open beside" button: the chat goes to a pane of its own.
-    OpenBeside(String) }
+    OpenBeside(String),
+    /// A tab's label dragged out of the inspector: that tab of that chat becomes a pane, and the dock carries on the drag.
+    TearTab(String, crate::home_layout::Tab) }
 
 /// The sidebar's "A- [slider] A+" row: the size factor as a percentage from 100 to 180. True while it changes.
 pub fn size_row(ui: &mut egui::Ui, scale: &mut f32) -> bool {
@@ -171,7 +173,7 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
         ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
-        SelectChat(_) | OpenChat(_) | OpenBeside(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) | OpenGit(_) => {}
+        SelectChat(_) | OpenChat(_) | OpenBeside(_) | TearTab { .. } | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) | OpenGit(_) => {}
         NewTerm { project } => b.term_open(&project),
         CloseTerm(id) => b.term_close(&id),
     }
@@ -302,6 +304,7 @@ fn finish(v: &mut HomeView, b: &Backend, snap: &Snapshot, acts: Vec<HomeAction>,
         // With a pane open the inspector (and its Chat tab) is hidden: picking another chat opens it in the chat pane.
         if let (HomeAction::SelectChat(id), true) = (&a, panes_open) { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
         if let HomeAction::OpenBeside(id) = &a { exit = exit.or(Some(Exit::OpenBeside(id.clone()))); continue; }
+        if let HomeAction::TearTab { chat, tab } = &a { exit = exit.or(Some(Exit::TearTab(chat.clone(), *tab))); continue; }
         if let HomeAction::OpenGit(p) = &a { exit = exit.or(Some(Exit::OpenGit(p.clone()))); continue; }
         if let HomeAction::RenameProject { path, name } = &a { exit = exit.or(Some(Exit::RenameProject(path.clone(), name.clone()))); continue; }
         if let HomeAction::OpenChat(id) = &a { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }

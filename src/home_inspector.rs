@@ -187,7 +187,7 @@ pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_em
 // ---------- the compact chat header (also drawn by the chat panel, `ui/chat_view.rs`; spec: mockups/ui-compact.html design 3)
 /// Row 1: dot, title, place, chips, ✕. Row 2: the tabs on the left, `right` and the short facts on the right.
 /// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
-pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool }
+pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
 /// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `ctl`: the pane's own controls (move, close, pop out, drag).
 /// `tab_drag`: a tab's label was dragged out of the row this frame (Some(None) = "Chat", which is the pane itself).
 #[derive(Default)]
@@ -221,7 +221,7 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl F
         // The tabs wrap in a narrow pane, and what sits on the right moves to its own line when it doesn't fit beside them.
         ui.horizontal_wrapped(|ui| {
             // In a docked pane a tab's label is also a handle: a click shows the tab here, dragging it pulls it out as a pane of its own.
-            let grab = h.ctl.is_some() && !h.float;
+            let grab = h.grab;
             let sense = if grab { egui::Sense::click_and_drag() } else { egui::Sense::click() };
             let r = look::seg_item_sense(ui, "Chat", active.is_none(), None, sense).on_hover_text(if grab { "The chat itself. Drag to move this pane." } else { "The chat itself" });
             if r.clicked() && active.is_some() { o.tab = Some(None); }
@@ -254,8 +254,11 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     let mut chips = Vec::new();
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { chips.push((crate::util::pretty_model(m), crate::ui::ACCENT2)); }
     chips.push((if failed { "Stopped early".to_string() } else { s.label.clone() }, sc));
-    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false };
-    if let Some(t) = chat_head(ui, &head, Some(st.tab), |_| {}).tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
+    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false, grab: true };
+    let o = chat_head(ui, &head, Some(st.tab), |_| {});
+    if let Some(t) = o.tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
+    // A label dragged out: "Chat" opens the chat's pane, any other tab becomes a pane the dock drags.
+    match o.tab_drag { Some(Some(tab)) => out.push(HomeAction::TearTab { chat: s.session_id.clone(), tab }), Some(None) if ui.input(|i| i.pointer.any_released()) => out.push(HomeAction::OpenChat(s.session_id.clone())), _ => {} }
 }
 
 fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => DIM2 } }
