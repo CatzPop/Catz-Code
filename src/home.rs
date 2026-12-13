@@ -1,6 +1,6 @@
 // Home view (spec: mockups/redesign-7.html): the tree (`home_tree`) in the middle, the inspector (`home_inspector`) on the right.
 // This file only composes them and turns `HomeAction`s into backend commands. Switched on by the ui-pref `uiMode: "home"`.
-use crate::backend::{Backend, Level, Snapshot};
+use crate::backend::{Backend, Snapshot};
 use crate::home_layout::{self as hl, Ask, AskKind, HomeAction, HomeState, Mode, Status};
 use crate::look::{self, Btn};
 use crate::ui::{BG, TEXT};
@@ -241,10 +241,8 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     if n == 0 {
         let panel = egui::Panel::right("home_inspector").resizable(false).exact_size(w).show_separator_line(false)
         .frame(egui::Frame::new().inner_margin(Margin::same(0))).show(ui, |ui| {
-            // The same ground as every pane (`Ui::pane`): the pane fill and the star field, in the selected chat's colours.
+            // The same ground as every pane (`Ui::pane`): black.
             ui.painter().rect_filled(ui.max_rect(), 0.0, crate::ui::PANE_FILL);
-            let (lv, live) = v.st.sel_chat.as_ref().filter(|_| v.st.sel_project.is_none()).and_then(|id| snap.sessions.iter().find(|s| &s.session_id == id)).map_or((Level::Done, false), |s| (s.level, s.live && matches!(s.level, Level::Busy | Level::You)));
-            look::living_bg(ui, ui.max_rect(), lv, live);
             // The layout is built here (not in the centre) because the inspector needs it too and the centre's width is known: window minus this panel.
             let avail = (full.width() - w - 2.0).max(300.0);
             l = hl::build_dims(&snap, &asks, &v.st, avail, now, &dims);

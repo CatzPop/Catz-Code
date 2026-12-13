@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 
 // ---------- palette ----------
 pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x12);
-/// The ground of every pane and the fill of every pane header (one look for all views).
-pub const PANE_FILL: Color32 = Color32::from_rgba_premultiplied(7, 8, 11, 190);
+/// The ground of every pane and tab: plain black (user, 2026-12-13: no star field or colour wash behind any tab).
+pub const PANE_FILL: Color32 = Color32::BLACK;
 pub const HEAD_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 90);
 /// The darker well a terminal or a command log sits in: see-through, so the pane's ground shows in it too.
 pub const WELL_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 120);
@@ -215,6 +215,12 @@ pub struct Ui {
     git: git_view::GitUi,
     /// A view a pane asked to open while it was drawn (applied after the panes are drawn).
     pane_open: Option<Sel>,
+    /// A view whose tab label was dragged out of a chat's tab row this frame: it becomes a pane and the dock carries on the drag.
+    tear: Option<Sel>,
+    /// The tab each chat pane shows in place of its feed (slot -> tab; no entry = the chat itself). Memory only.
+    chat_tab: HashMap<usize, crate::home_layout::Tab>,
+    /// The pane being dragged was outside the window on the last frame (dropping it there pops it out).
+    drag_outside: bool,
     /// Since when the dock differs from the saved one (ui-prefs is written once it has been still for a moment).
     panes_dirty: Option<Instant>,
 }
@@ -275,7 +281,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, panes_dirty: None }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, tear: None, chat_tab: HashMap::new(), drag_outside: false, panes_dirty: None }
     }
 
     /// Open a view where it already is; a chat in the chat pane; anything else in a new pane (`Panes::target`). `Sel::None` closes
@@ -299,10 +305,13 @@ impl Ui {
         let before = self.panes.views.clone();
         f(&mut self.panes);
         // Whatever feed is there now predates this selection (A → None → A would show A's old cards).
-        for i in 0..self.panes.views.len() { if before.get(i) != Some(&self.panes.views[i]) { self.sel_mark.insert(i, (self.b.feed_version(), Instant::now())); } }
+        for i in 0..self.panes.views.len() { if before.get(i) != Some(&self.panes.views[i]) { self.sel_mark.insert(i, (self.b.feed_version(), Instant::now())); if !matches!(self.panes.views[i], Sel::Session(_)) { self.chat_tab.remove(&i); } } }
         self.focus_composer = true;
         self.sync_feeds();
     }
+
+    /// `--shot --tab <name>`: the first open chat pane shows that tab in place of its feed (what a click on the tab does).
+    pub fn show_chat_tab(&mut self, t: crate::home_layout::Tab) { if let Some(i) = self.panes.open().into_iter().find(|&i| matches!(self.panes.views[i], Sel::Session(_))) { self.chat_tab.insert(i, t); } }
 
     /// A chat row's "open beside": the chat in a pane of its own.
     pub fn open_beside(&mut self, id: &str) { self.edit_panes(|p| p.open_beside(id)); }
@@ -411,7 +420,7 @@ impl Ui {
                 crate::home::Slot::Pane(i, cx) => { self.pane_float = false; ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx)); self.pane_drag = false; vec![] }
             });
             self.cur_pane = self.panes.last;
-            self.apply_pane_act();
+            self.apply_pane_act(ui.ctx());
             // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
             // The sidebar's size (slider in its footer or in the ••• menu) and dragged width: saved once nothing is being dragged.
@@ -437,8 +446,14 @@ impl Ui {
     }
 
     /// What a pane header's ‹ › ✕ / pop-out asked for this frame (applied after the panes are drawn).
-    fn apply_pane_act(&mut self) {
+    fn apply_pane_act(&mut self, ctx: &egui::Context) {
         if let Some(v) = self.pane_open.take() { self.select(v); }
+        // A tab pulled out of a chat's tab row: it gets a pane of its own, and the dock is told that pane is the thing being dragged,
+        // so it follows the pointer and lands where it is dropped (the button is still down).
+        if let Some(v) = self.tear.take() {
+            let i = match self.panes.find(&v) { Some(i) => i, None => { let mut at = 0; self.edit_panes(|p| at = p.open_new(v)); at } };
+            if let Some(id) = self.panes.drag_id(i) { ctx.set_dragged_id(id); }
+        }
         let Some((p, c)) = self.pane_act.take() else { return };
         if c.mv != 0 { self.panes.move_pane(p, c.mv); }
         let panes::Pane::Slot(i) = p else { return };
@@ -470,16 +485,10 @@ impl Ui {
     fn pane(&mut self, ui: &mut egui::Ui, snap: &Snapshot, i: usize, moves: (bool, bool), cx: &mut crate::home::DockCx) {
         (self.cur_pane, self.pane_moves, self.pane_rect) = (i, moves, ui.max_rect());
         let view = self.panes.views.get(i).cloned().unwrap_or(Sel::None);
-        // Every pane has the same ground: the pane fill, its hairline, and the star field (a chat tints and animates its own by its state).
+        // Every pane has the same ground: black, with a hairline around it.
         ui.painter().rect(ui.max_rect(), 0.0, PANE_FILL, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)), egui::StrokeKind::Inside);
-        match &view {
-            Sel::Session(_) => {} // `detail` knows the chat's live state
-            // a chat's tab has its chat's colours
-            Sel::Tab(id, _) => { let (lv, live) = cx.snap.sessions.iter().find(|s| &s.session_id == id).map_or((Level::Done, false), |s| (s.level, s.live && matches!(s.level, Level::Busy | Level::You))); living_bg(ui, ui.max_rect(), lv, live); }
-            _ => living_bg(ui, ui.max_rect(), Level::Done, false),
-        }
         match view {
-            Sel::Session(id) => self.detail(ui, snap, &id),
+            Sel::Session(id) => self.detail(ui, snap, &id, cx),
             Sel::New(p) => self.new_chat(ui, snap, &p),
             Sel::Board(p) => self.board_view(ui, snap, &p),
             Sel::Usage => self.usage_view(ui, snap),
