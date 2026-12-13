@@ -169,12 +169,20 @@ pub struct Ui {
     board_clear: Option<(String, bool)>,
     /// Phone alerts (ntfy) settings shown in the ••• menu.
     notify: crate::notify::Settings,
+    /// API key settings: only the last 4 characters of the saved key and the text being typed; the key itself is never held here after saving.
+    api_key_tail: Option<String>,
+    api_key_input: String,
+    api_spend: Option<(std::time::Instant, (f64, u64, f64, Option<f64>))>,
+    api_cap_input: String,
+    api_credit_input: String,
     /// Dev board: projects whose finished stages are listed instead of folded into one line.
     board_unfold: HashSet<String>,
     /// Dev board with no boards yet: which project "Plan it" writes to.
     board_plan_proj: String,
     /// Dev board: the board tab last shown, reopened by the sidebar button ("" = first with work left).
     board_plan_proj_last: String,
+    /** What was open before the Dev board button opened the board; the button puts it back. */
+    before_board: Sel,
     home: crate::home::HomeView,
     /// Activity / Console / Plan picked in an open chat's bar: closes the chat and shows that inspector tab for it (applied after home draws, `home` is taken then).
     home_tab: Option<(String, crate::home_layout::Tab)>,
@@ -231,7 +239,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_feed_version: 0, sel_at: Instant::now(), sel_restored: false, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None, images: Default::default() }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), before_board: Sel::None, usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, home_tab: None, images: Default::default() }
     }
 
     pub fn select(&mut self, s: Sel) {
@@ -324,9 +332,10 @@ impl Ui {
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
             let mut home = std::mem::take(&mut self.home);
             if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
-            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
+            if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT
+            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
             // The Terminal tab's sessions come from the backend (the demo's canned ones stay); a terminal just opened is shown.
-            if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); } }
+            if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); st.tab = crate::home_layout::Tab::Terminal; } }
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
             // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).
             if let Sel::Session(id) = &self.sel { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| &s.session_id == id) { home.state().sel_chat = Some(id.clone()); } }
@@ -475,6 +484,46 @@ impl Ui {
                 ui.checkbox(&mut self.notify.boards, "Also alert on dev board problems");
                 if self.notify != before { crate::notify::save(&self.notify); }
             });
+            ui.menu_button(match &self.api_key_tail { Some(t) => format!("Anthropic API key: …{t}"), None => "Anthropic API key (optional)".into() }, |ui| {
+                ui.set_min_width(280.0);
+                ui.label(RichText::new("Only used by this app's own small API calls. Chats keep using your plan.").size(12.0).color(DIM));
+                if let Some(t) = &self.api_key_tail { ui.label(RichText::new(format!("Saved key ends in …{t}")).size(12.5).color(OK)); }
+                let r = ui.add(egui::TextEdit::singleline(&mut self.api_key_input).password(true).desired_width(260.0).hint_text("sk-ant-… (paste a key)"));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if (ui.add_enabled(!self.api_key_input.trim().is_empty(), egui::Button::new("Save")).clicked() || enter) && !self.api_key_input.trim().is_empty() {
+                        match crate::anthropic::save_key(&self.api_key_input) { Ok(()) => { self.api_key_tail = crate::anthropic::key_tail(); self.b.toast("API key saved", false); } Err(e) => self.b.toast(e, true) }
+                        self.api_key_input.clear();
+                    }
+                    if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::new("Remove")).clicked() { crate::anthropic::remove_key(); self.api_key_tail = None; self.b.toast("API key removed", false); }
+                    if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::new("Test")).on_hover_text("One tiny Haiku call (about $0.0001)").clicked() { self.b.api_key_test(); }
+                });
+                ui.separator();
+                if self.api_spend.as_ref().is_none_or(|(t, _)| t.elapsed().as_secs() >= 2) {
+                    let first = self.api_spend.is_none();
+                    let v = crate::anthropic::spend_summary();
+                    if first { self.api_cap_input = format!("{:.2}", v.2); self.api_credit_input = crate::anthropic::credit_start().map(|c| format!("{c:.2}")).unwrap_or_default(); }
+                    self.api_spend = Some((std::time::Instant::now(), v));
+                }
+                let (spent, calls, cap, credit) = self.api_spend.as_ref().map(|s| s.1).unwrap_or_default();
+                ui.label(RichText::new(format!("Spent this month ${spent:.2} of cap ${cap:.2} · {calls} call{}", if calls == 1 { "" } else { "s" })).size(12.5).color(if spent >= cap { ACCENT } else { DIM }));
+                ui.label(RichText::new("A local tally from token counts and list prices, UTC months. Calls are refused at the cap.").size(11.5).color(DIM));
+                ui.horizontal(|ui| {
+                    ui.label("Monthly cap $");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.api_cap_input).desired_width(60.0));
+                    if r.lost_focus() { match self.api_cap_input.trim().trim_start_matches('$').parse::<f64>().map_err(|_| "The cap must be a dollar amount".to_string()).and_then(crate::anthropic::set_cap) { Ok(()) => self.api_spend = None, Err(e) => self.b.toast(e, true) } }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Credit at start $");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.api_credit_input).desired_width(60.0).hint_text("optional"));
+                    if r.lost_focus() {
+                        let t = self.api_credit_input.trim().trim_start_matches('$');
+                        let v = if t.is_empty() { Ok(None) } else { t.parse::<f64>().map(Some).map_err(|_| "The credit must be a dollar amount".to_string()) };
+                        match v.and_then(crate::anthropic::set_credit_start) { Ok(()) => self.api_spend = Some((std::time::Instant::now() - std::time::Duration::from_secs(5), self.api_spend.as_ref().map(|s| s.1).unwrap_or_default())), Err(e) => self.b.toast(e, true) }
+                    }
+                });
+                if let Some(c) = credit { ui.label(RichText::new(format!("Credit left ≈ ${c:.2} (estimate: start figure minus this tally)")).size(12.0).color(DIM)); }
+            });
             ui.separator();
             if ui.button("Restart Catz Code").on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
         });
@@ -489,7 +538,7 @@ impl Ui {
         let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b.steps.len() - b.done()).sum();
         let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
         if button(ui, &label, if on { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
-            if on { self.select(Sel::None); } else { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); }
+            if on { let back = std::mem::replace(&mut self.before_board, Sel::None); self.select(back); } else { self.before_board = self.sel.clone(); let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); }
         }
         ui.add_space(6.0);
         // Slim plan meters (one thin bar and a percentage each); a click drops the full meters down: rings, tokens left, reset times.
