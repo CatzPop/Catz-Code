@@ -35,6 +35,8 @@ pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x12);
 /// The ground of every pane and the fill of every pane header (one look for all views).
 pub const PANE_FILL: Color32 = Color32::from_rgba_premultiplied(7, 8, 11, 190);
 pub const HEAD_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 90);
+/// The darker well a terminal or a command log sits in: see-through, so the pane's ground shows in it too.
+pub const WELL_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 120);
 pub const PANEL: Color32 = Color32::from_rgb(0x14, 0x17, 0x1f);
 pub const PANEL2: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2a);
 pub const PANEL3: Color32 = Color32::from_rgb(0x22, 0x27, 0x35);
@@ -213,6 +215,8 @@ pub struct Ui {
     git: git_view::GitUi,
     /// A view a pane asked to open while it was drawn (applied after the panes are drawn).
     pane_open: Option<Sel>,
+    /// Since when the dock differs from the saved one (ui-prefs is written once it has been still for a moment).
+    panes_dirty: Option<Instant>,
 }
 
 /// (needs you, working): drives the tray badge/tooltip.
@@ -271,13 +275,16 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, panes_dirty: None }
     }
 
     /// Open a view where it already is; a chat in the chat pane; anything else in a new pane (`Panes::target`). `Sel::None` closes
     /// the pane being drawn (outside drawing: the one opened last).
     pub fn select(&mut self, s: Sel) {
-        let i = if s == Sel::None { self.cur_pane } else { self.panes.target(&s) };
+        let i = if s != Sel::None { self.panes.target(&s) }
+            // Esc in the main window never closes a popped-out window: the docked pane opened last goes (a pop-out closes its own view).
+            else if self.panes.is_float(self.cur_pane) && !self.pane_float { match self.panes.docked().last() { Some(d) => *d, None => return } }
+            else { self.cur_pane };
         self.set_pane(i, s);
     }
 
@@ -368,7 +375,11 @@ impl Ui {
                 self.edit_panes(|p| { *p = saved; for i in p.open() { if chat_unknown(&p.views[i]) { p.set(i, Sel::None); } } });
                 self.sel_restored = true;
             }
-        } else if !self.panes.views.iter().any(|v| matches!(v, Sel::New(_))) && self.panes != self.prefs.panes && !ui.input(|i| i.pointer.any_down()) { self.prefs.panes = self.panes.clone(); self.prefs.save(); }
+        } else if !self.panes.views.iter().any(|v| matches!(v, Sel::New(_))) && self.panes != self.prefs.panes && !ui.input(|i| i.pointer.any_down()) {
+            // Saved once the dock has been still for a moment (resizing the window moves tile shares every frame).
+            let since = *self.panes_dirty.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(700) { self.prefs.panes = self.panes.clone(); self.prefs.save(); self.panes_dirty = None; } else { ui.ctx().request_repaint_after(Duration::from_millis(250)); }
+        } else { self.panes_dirty = None; }
         {
             self.shortcuts(ui, &snap);
             self.attention = attention(&snap);
@@ -397,7 +408,7 @@ impl Ui {
                 crate::home::Slot::Bar => { self.home_bar(ui, &snap); vec![] }
                 crate::home::Slot::Filters => { self.home_filters(ui, &snap); vec![] }
                 crate::home::Slot::Dock(cx) => { self.dock(ui, &snap, cx); vec![] }
-                crate::home::Slot::Pane(i, cx) => { self.pane_float = false; self.pane(ui, &snap, i, (false, false), cx); self.pane_drag = false; vec![] }
+                crate::home::Slot::Pane(i, cx) => { self.pane_float = false; ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx)); self.pane_drag = false; vec![] }
             });
             self.cur_pane = self.panes.last;
             self.apply_pane_act();
@@ -461,7 +472,12 @@ impl Ui {
         let view = self.panes.views.get(i).cloned().unwrap_or(Sel::None);
         // Every pane has the same ground: the pane fill, its hairline, and the star field (a chat tints and animates its own by its state).
         ui.painter().rect(ui.max_rect(), 0.0, PANE_FILL, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)), egui::StrokeKind::Inside);
-        if !matches!(view, Sel::Session(_)) { living_bg(ui, ui.max_rect(), Level::Done, false); }
+        match &view {
+            Sel::Session(_) => {} // `detail` knows the chat's live state
+            // a chat's tab has its chat's colours
+            Sel::Tab(id, _) => { let (lv, live) = cx.snap.sessions.iter().find(|s| &s.session_id == id).map_or((Level::Done, false), |s| (s.level, s.live && matches!(s.level, Level::Busy | Level::You))); living_bg(ui, ui.max_rect(), lv, live); }
+            _ => living_bg(ui, ui.max_rect(), Level::Done, false),
+        }
         match view {
             Sel::Session(id) => self.detail(ui, snap, &id),
             Sel::New(p) => self.new_chat(ui, snap, &p),

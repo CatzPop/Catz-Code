@@ -304,7 +304,7 @@ fn grid(ui: &mut egui::Ui, item: &TermItem, vs: &mut ViewState) {
     if let Some(text) = snap.selection.filter(|t| !t.is_empty()) { ctx.copy_text(text); }
 
     let p = ui.painter().with_clip_rect(area);
-    p.rect_filled(area, 8.0, BG);
+    p.rect_filled(area, 8.0, crate::ui::WELL_FILL);
     let at = |c: u16, r: u16| Pos2::new(origin.x + c as f32 * cw, origin.y + r as f32 * rh);
     let cell = |r: u16, c: u16| snap.cells[r as usize * cols as usize + c as usize].as_ref();
     for r in 0..rows {
