@@ -10,10 +10,59 @@ use std::sync::Arc;
 
 /// What the home view wants the classic UI to do (the home view itself has no new-chat form).
 #[derive(Debug, PartialEq)]
-pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String) }
+pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** open (or close) the Git pane of this project */ OpenGit(String),
+    /// A chat row's "open beside" button: the chat goes to the second pane.
+    OpenBeside(String),
+    /// The sidebar header's move button: the tree column one place left (-1) or right (+1).
+    MoveCol(Col, i32) }
 
-/// What the app draws inside the home view: its part of the top bar, or the right panel (chat, new chat, Dev board, Usage).
-pub enum Slot { Bar, Filters, Panel }
+/// One of the three columns under the top bar: the sidebar tree or pane A (0) / B (1). Their order is the user's (`ui/panes.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Col { Tree, Pane(usize) }
+fn c_id(c: Col) -> &'static str { match c { Col::Tree => "home_col_tree", Col::Pane(0) => "home_col_a", Col::Pane(_) => "home_col_b" } }
+
+/// The sidebar's "A- [slider] A+" row: the size factor as a percentage from 100 to 180. True while it changes.
+pub fn size_row(ui: &mut egui::Ui, scale: &mut f32) -> bool {
+    let mut pct = (hl::Dims::clamp_scale(*scale) * 100.0).round();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("A").size(10.5).color(crate::ui::DIM));
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(40.0, 220.0);
+        let r = ui.add(egui::Slider::new(&mut pct, hl::SCALE_MIN * 100.0..=hl::SCALE_MAX * 100.0).step_by(5.0).show_value(false)).on_hover_text("Size of the sidebar's text and rows");
+        ui.label(RichText::new("A").size(16.0).color(crate::ui::DIM));
+        ui.label(RichText::new(format!("{}%", pct as i32)).size(10.5).color(crate::ui::DIM));
+        if r.changed() { *scale = pct / 100.0; changed = true; }
+    });
+    changed
+}
+
+/// The sidebar column's body: the tree in a scroll area, and (tree mode) the size row under it.
+fn tree_body(ui: &mut egui::Ui, l: &hl::Layout, st: &mut HomeState, scale: &mut f32, acts: &mut Vec<HomeAction>, side: bool) {
+    let foot = if side { 32.0 } else { 0.0 };
+    let sa = if side { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+    sa.id_salt("home-tree").auto_shrink([false, false]).max_height((ui.available_height() - foot).max(40.0)).show(ui, |ui| { acts.extend(crate::home_tree::show(ui, l, st)); });
+    if side { egui::Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| { size_row(ui, scale); }); }
+}
+
+/// What the app draws inside the home view: its part of the top bar, or a pane (chat, new chat, Dev board, Usage, terminal, Git)
+/// with whether its column can move left / right, and the terminals (a terminal pane draws them).
+pub enum Slot<'a> { Bar, Filters, Pane(usize, (bool, bool), &'a mut crate::ui::terminal_view::TermsUi) }
+
+/// What a column header's buttons asked for: `mv` -1 / +1 = move the column left / right, `close` = ✕.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub struct Ctl { pub mv: i32, pub close: bool }
+
+/// A column header's ‹ › (and ✕ for a pane) at the right end of its row; call inside a right-to-left layout.
+/// `moves`: can the column move left / right (a button that can't is greyed, never hidden).
+pub fn pane_ctl(ui: &mut egui::Ui, moves: (bool, bool), close: bool) -> Ctl {
+    let mut o = Ctl::default();
+    ui.spacing_mut().item_spacing.x = 2.0;
+    if close && look::button(ui, "✕", Btn::Ghost, true).on_hover_text("Close (Esc)").clicked() { o.close = true; }
+    if look::chevron_button(ui, 1, moves.1).on_hover_text("Move this column one place right").clicked() { o.mv = 1; }
+    if look::chevron_button(ui, -1, moves.0).on_hover_text("Move this column one place left").clicked() { o.mv = -1; }
+    o
+}
 
 #[derive(Default)]
 pub struct HomeView {
@@ -24,6 +73,9 @@ pub struct HomeView {
     pub user_w: Option<f32>,
     /// Chat ids in the tree's drawing order (last frame): what J/K walk.
     pub order: Vec<String>,
+    /// Sidebar size factor (`hl::SCALE_MIN..=SCALE_MAX`; the app sets it from ui-prefs `sideScale`, the sidebar's slider changes it) and the width the user dragged out (None = automatic).
+    pub scale: f32,
+    pub side_w: Option<f32>,
 }
 impl HomeView {
     pub fn state(&mut self) -> &mut HomeState { &mut self.st }
@@ -74,21 +126,20 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
         ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
-        SelectChat(_) | OpenChat(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) | GitPop(_) => {}
+        SelectChat(_) | OpenChat(_) | OpenBeside(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) | OpenGit(_) => {}
         NewTerm { project } => b.term_open(&project),
         CloseTerm(id) => b.term_close(&id),
-        Git { project, op } => b.git_run(&project, op),
     }
 }
 
 /// Draw the whole window. `demo` is `--demo`: names starting with "home" swap in `home_demo` data and never touch the backend.
-pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backend, demo: Option<&str>, chat_w: Option<f32>, app: &mut dyn FnMut(&mut egui::Ui, Slot)) -> Option<Exit> {
+/// `shown`: the panes drawn this frame (none = the inspector takes the right side); `cols`: the columns left to right.
+pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backend, demo: Option<&str>, shown: [bool; 2], cols: [Col; 3], app: &mut dyn FnMut(&mut egui::Ui, Slot) -> Vec<HomeAction>) -> Option<Exit> {
     let now = crate::util::now_ms();
     let demo_home = demo.filter(|d| d.starts_with("home"));
     let (snap, asks): (Arc<Snapshot>, HashMap<String, Ask>) = match demo_home {
         Some(name) => {
             if v.demo.as_ref().is_none_or(|d| d.0 != name) { v.demo = crate::home_demo::demo_by_name(name).map(|(s, a)| (name.to_string(), Arc::new(s), a));
-                if let (Ok(t), Some((_, s, _))) = (std::env::var("HOME_SHOT_GIT"), &v.demo) { if let Some(p) = s.projects.iter().find(|p| p.name == t) { v.st.git_pop = Some(hl::GitPop { project: p.path.clone(), msg: String::new(), anchor: egui::Rect::NOTHING }); } } // shots of the git popover
                 if let Ok(t) = std::env::var("HOME_SHOT_TAB") { if let Some(t) = hl::Tab::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t)) { v.st.tab = t; } } // shots of a non-default tab
                 if let (Ok(t), Some((_, s, _))) = (std::env::var("HOME_SHOT_CHAT"), &v.demo) { if let Some(c) = s.sessions.iter().find(|c| c.name == t) { v.st.sel_chat = Some(c.session_id.clone()); } }
             }
@@ -130,50 +181,91 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         });
     });
 
-    // Right panel width (chat and inspector share it): dragged by the user, else automatic: the tree keeps what it needs, the panel gets the rest.
+    // Right side: the inspector when no pane is open, else the three columns (tree, pane A, pane B) in the user's order.
+    // Tree mode: the sidebar is `dims.width` wide (automatic = `SIDE_W` times the size factor, or what the user dragged) and the panes share the rest of the window.
+    // Status mode (three columns of chats): the panes' width is dragged by the user, else automatic: the columns keep what they need, the panes get the rest.
+    let side = v.st.mode == Mode::Tree;
+    let n = shown.iter().filter(|x| **x).count();
     let max_w = (full.width() - 320.0).max(300.0);
-    let w = v.user_w.unwrap_or_else(|| (full.width() - hl::tree_min_width(v.st.mode) - 30.0).max(0.0)).clamp(if chat_w.is_some() { 420.0_f32 } else { 340.0_f32 }.min(max_w), max_w);
+    let dims = hl::Dims::new(v.scale, v.side_w, full.width() * 0.5);
+    let w = if side { (full.width() - dims.width).max(300.0) } else { v.user_w.unwrap_or_else(|| (full.width() - hl::tree_min_width(v.st.mode) - 30.0).max(0.0)).clamp(if n > 0 { 420.0 * n as f32 } else { 340.0_f32 }.min(max_w), max_w) };
     let mut l = hl::Layout::default();
-    let panel_left: Option<egui::Rect>;
-    // A chat panel (drawn by the app before this) takes the right side; the inspector gives way to it.
-    if chat_w.is_some() {
-        // After the bar, so the bar spans the whole window; the inspector gives way to this panel.
-        let panel = egui::Panel::right("home_chat").resizable(false).exact_size(w).show_separator_line(false)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(14, 16, 22)).stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18))).inner_margin(Margin::same(0)))
-            .show(ui, |ui| app(ui, Slot::Panel));
-        panel_left = Some(panel.response.rect);
-        l = hl::build(&snap, &asks, &v.st, (full.width() - w - 2.0).max(300.0), now);
-    }
-    else {
+    // The edge between the tree and the rest that the user drags (status mode).
+    let mut drag_edge: Option<(f32, f32, bool)> = None; // (x, top, tree is left of it)
+    let mut tree_rect = egui::Rect::NOTHING;
+    let tree_frame = egui::Frame::new().inner_margin(if side { Margin::symmetric(0, 6) } else { Margin::symmetric(14, 10) });
+    if n == 0 {
         let panel = egui::Panel::right("home_inspector").resizable(false).exact_size(w).show_separator_line(false)
         .frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9, 11, 15, 190)).inner_margin(Margin::same(0))).show(ui, |ui| {
             // The layout is built here (not in the centre) because the inspector needs it too and the centre's width is known: window minus this panel.
             let avail = (full.width() - w - 2.0).max(300.0);
-            l = hl::build(&snap, &asks, &v.st, avail, now);
+            l = hl::build_dims(&snap, &asks, &v.st, avail, now, &dims);
             acts.extend(crate::home_inspector::show(ui, &snap, &asks, &mut v.st, &l, now));
         });
-        panel_left = Some(panel.response.rect);
+        drag_edge = Some((panel.response.rect.left(), panel.response.rect.top(), true));
+        v.order = l.chat_order();
+        tree_rect = egui::CentralPanel::default().frame(tree_frame).show(ui, |ui| { tree_body(ui, &l, &mut v.st, &mut v.scale, &mut acts, side); }).response.rect;
+    } else {
+        l = hl::build_dims(&snap, &asks, &v.st, (full.width() - w - 2.0).max(300.0), now, &dims);
+        v.order = l.chat_order();
+        let drawn: Vec<Col> = cols.iter().copied().filter(|c| match c { Col::Tree => true, Col::Pane(i) => shown[*i] }).collect();
+        let can = |c: Col, dir: i32| drawn.iter().position(|x| *x == c).is_some_and(|p| { let q = p as i32 + dir; q >= 0 && (q as usize) < drawn.len() });
+        let pane_frame = egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9, 11, 15, 190)).stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18))).inner_margin(Margin::same(0));
+        let tree_w = (full.width() - w).max(0.0);
+        for (k, c) in drawn.iter().copied().enumerate() {
+            let moves = (can(c, -1), can(c, 1));
+            let frame = if c == Col::Tree { tree_frame } else { pane_frame };
+            let mut add = |ui: &mut egui::Ui| match c {
+                Col::Tree => {
+                    // The sidebar's header row: its move buttons (the panes carry theirs in their own first row).
+                    let mut ctl = Ctl::default();
+                    egui::Frame::new().inner_margin(Margin { left: if side { 12 } else { 0 }, right: if side { 6 } else { 0 }, top: 0, bottom: 2 }).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ctl = pane_ctl(ui, moves, false); });
+                        });
+                    });
+                    if ctl.mv != 0 { exit = Some(Exit::MoveCol(Col::Tree, ctl.mv)); }
+                    tree_body(ui, &l, &mut v.st, &mut v.scale, &mut acts, side);
+                }
+                Col::Pane(i) => acts.extend(app(ui, Slot::Pane(i, moves, &mut v.st.terms))),
+            };
+            // Each column is a panel from the left; the last one takes what is left. An id per column keeps two panes' widgets apart.
+            let r = if k + 1 == drawn.len() { egui::CentralPanel::default().frame(frame).show(ui, |ui| { ui.push_id(c_id(c), |ui| add(ui)); }).response.rect }
+                else { egui::Panel::left(c_id(c)).resizable(false).exact_size(if c == Col::Tree { tree_w } else { w / n as f32 }).show_separator_line(false).frame(frame).show(ui, |ui| { ui.push_id(c_id(c), |ui| add(ui)); }).response.rect };
+            if c == Col::Tree { tree_rect = r; }
+        }
+        // Status mode: the tree's inner edge drags (only when the tree is the first or the last column).
+        if drawn.first() == Some(&Col::Tree) { drag_edge = Some((tree_rect.right(), tree_rect.top(), true)); } else if drawn.last() == Some(&Col::Tree) { drag_edge = Some((tree_rect.left(), tree_rect.top(), false)); } else if side { drag_edge = Some((tree_rect.right(), tree_rect.top(), true)); }
     }
-    // Drag strip on the panel's left edge; double-click returns to automatic.
-    if let Some(r) = panel_left {
-        let strip = egui::Rect::from_min_max(egui::pos2(r.left() - 3.0, r.top()), egui::pos2(r.left() + 4.0, r.bottom()));
+    // Tree mode: the sidebar's edge that faces the panes drags its width (200 px .. half the window); a double-click fits the widest row at the current size.
+    // Not covered by a selftest (needs the pointer).
+    if side { if let Some((x, top, tree_left)) = drag_edge {
+        let strip = if tree_left { egui::Rect::from_min_max(egui::pos2(x - 1.0, top), egui::pos2(x + 5.0, full.bottom())) } else { egui::Rect::from_min_max(egui::pos2(x - 5.0, top), egui::pos2(x + 1.0, full.bottom())) };
+        let h = ui.interact(strip, egui::Id::new("home_side_resize"), egui::Sense::click_and_drag());
+        if h.hovered() || h.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x - 1.0, strip.top()), egui::pos2(x + 1.0, full.bottom())), 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, 120)); }
+        if h.dragged() { if let Some(p) = h.interact_pointer_pos() { let nw = if tree_left { p.x - tree_rect.left() } else { tree_rect.right() - p.x }; v.side_w = Some(hl::Dims::new(v.scale, Some(nw), full.width() * 0.5).width); } }
+        if h.double_clicked() {
+            let measure = |t: &str, size: f32, bold: bool| ui.painter().layout_no_wrap(t.to_owned(), if bold { look::semibold(size) } else { egui::FontId::proportional(size) }, Color32::WHITE).size().x;
+            v.side_w = Some(hl::Dims::new(v.scale, Some(hl::fit_width(&l, &measure)), full.width() * 0.5).width);
+        }
+    } }
+    // Drag strip on that edge; double-click returns to automatic. (Not in tree mode: see above.)
+    if let Some((x, top, tree_left)) = drag_edge.filter(|_| !side) {
+        let strip = egui::Rect::from_min_max(egui::pos2(x - 3.0, top), egui::pos2(x + 4.0, full.bottom()));
         let h = ui.interact(strip, egui::Id::new("home_chat_resize"), egui::Sense::click_and_drag());
-        if h.hovered() || h.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() - 1.0, r.top()), egui::pos2(r.left() + 1.0, r.bottom())), 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, 120)); }
-        if h.dragged() { if let Some(p) = h.interact_pointer_pos() { v.user_w = Some((full.right() - p.x).clamp(340.0_f32.min(max_w), max_w)); } }
+        if h.hovered() || h.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x - 1.0, strip.top()), egui::pos2(x + 1.0, full.bottom())), 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, 120)); }
+        if h.dragged() { if let Some(p) = h.interact_pointer_pos() { v.user_w = Some((if tree_left { full.right() - p.x } else { p.x - full.left() }).clamp(340.0_f32.min(max_w), max_w)); } }
         if h.double_clicked() { v.user_w = None; }
     }
-    v.order = l.chat_order();
-    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin::symmetric(14, 10))).show(ui, |ui| {
-        egui::ScrollArea::both().id_salt("home-tree").auto_shrink([false, false]).show(ui, |ui| { acts.extend(crate::home_tree::show(ui, &l, &mut v.st)); });
-    });
 
     area_dialog(ui.ctx(), &mut v.st, &mut acts);
-    let git_busy = if demo_home.is_some() { None } else { v.st.git_pop.as_ref().and_then(|g| b.git_busy(&g.project)) };
-    git_popover(ui.ctx(), &snap, &mut v.st, git_busy, now, &mut acts);
     for a in acts {
         if let HomeAction::NewChat { project } = &a { exit = exit.or(Some(Exit::NewChat(project.clone()))); continue; }
-        // With a chat panel open the inspector (and its Chat tab) is hidden: picking another chat swaps the panel to it.
-        if let (HomeAction::SelectChat(id), Some(_)) = (&a, chat_w) { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
+        // With a pane open the inspector (and its Chat tab) is hidden: picking another chat opens it in the chat pane.
+        if let (HomeAction::SelectChat(id), true) = (&a, n > 0) { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
+        if let HomeAction::OpenBeside(id) = &a { exit = exit.or(Some(Exit::OpenBeside(id.clone()))); continue; }
+        if let HomeAction::OpenGit(p) = &a { exit = exit.or(Some(Exit::OpenGit(p.clone()))); continue; }
         if let HomeAction::RenameProject { path, name } = &a { exit = exit.or(Some(Exit::RenameProject(path.clone(), name.clone()))); continue; }
         if let HomeAction::OpenChat(id) = &a { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
         if v.st.apply(&a) { continue; }
@@ -209,69 +301,4 @@ fn area_dialog(ctx: &egui::Context, st: &mut HomeState, acts: &mut Vec<HomeActio
         }
     }
     st.area_edit = Some(ed);
-}
-
-/// The git popover next to a project's git line (mockups/git-designs.html #2): the counts in words, the changed files, a commit box and
-/// the buttons that fit the repo's state. Esc or a click elsewhere closes it. `busy` = the git action running on this repo right now.
-fn git_popover(ctx: &egui::Context, snap: &Snapshot, st: &mut HomeState, busy: Option<&'static str>, now: f64, acts: &mut Vec<HomeAction>) {
-    use crate::backend::GitOp;
-    use crate::home_tree::{GIT_CHANGED, GIT_PULL, GIT_PUSH};
-    use crate::ui::{BAD, DIM, OK};
-    let Some(mut gp) = st.git_pop.take() else { return };
-    let Some(g) = snap.git.get(&gp.project) else { return }; // not a repo (any more): closed
-    if !gp.anchor.is_finite() { st.git_pop = Some(gp); return; } // the tree hasn't drawn the line yet
-    let name = snap.projects.iter().find(|p| p.path == gp.project).map(|p| p.name.clone()).unwrap_or_default();
-    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let idle = busy.is_none();
-    let project = gp.project.clone();
-    let mut act = |op: GitOp| acts.push(HomeAction::Git { project: project.clone(), op });
-    let area = egui::Area::new(egui::Id::new("home_git_pop")).order(egui::Order::Foreground).fixed_pos(egui::pos2(gp.anchor.max.x + 10.0, gp.anchor.min.y - 46.0)).show(ctx, |ui| {
-        egui::Frame::new().fill(Color32::from_rgb(0x22, 0x27, 0x35)).stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34))).corner_radius(11.0).inner_margin(Margin::symmetric(13, 11))
-            .shadow(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(120) }).show(ui, |ui| {
-            ui.set_width(256.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&name).size(14.0).strong().color(TEXT));
-                ui.label(RichText::new(&g.branch).monospace().size(11.0).color(DIM));
-            });
-            let row = |ui: &mut egui::Ui, k: &str, v: String, c: Color32| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(k).size(12.0).color(DIM));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(v).size(12.0).strong().color(c)); });
-                });
-            };
-            let commits = |n: u32| format!("{n} commit{}", if n == 1 { "" } else { "s" });
-            ui.add_space(3.0);
-            row(ui, "Changed files", g.changed().to_string(), if g.changed() > 0 { GIT_CHANGED } else { TEXT });
-            if g.upstream {
-                row(ui, "To push", if g.ahead > 0 { commits(g.ahead) } else { "nothing".into() }, if g.ahead > 0 { GIT_PUSH } else { TEXT });
-                row(ui, "Behind", if g.behind > 0 { commits(g.behind) } else { "no".into() }, if g.diverged() { BAD } else if g.behind > 0 { GIT_PULL } else { OK });
-                row(ui, "Fetched", crate::git::ago(now, g.fetched), TEXT);
-            } else { row(ui, "Remote", "none (nothing to push to)".into(), DIM); }
-            if g.conflicts > 0 { row(ui, "Conflicts", g.conflicts.to_string(), BAD); }
-            if g.changed() > 0 {
-                ui.add_space(4.0);
-                for f in g.files.iter().take(6) { ui.add(egui::Label::new(RichText::new(f).monospace().size(10.5).color(DIM)).truncate()); }
-                if g.changed() > 6 { ui.label(RichText::new(format!("+ {} more", g.changed() - 6)).size(10.5).color(DIM)); }
-                ui.add_space(4.0);
-                let r = ui.add_enabled(idle, egui::TextEdit::singleline(&mut gp.msg).desired_width(f32::INFINITY).hint_text("Commit message"));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let ok = idle && !gp.msg.trim().is_empty();
-                let clicked = ui.add_enabled_ui(ok, |ui| look::button(ui, &format!("Commit all {}", g.changed()), Btn::Primary, true).on_hover_text("Commits every changed file in this repo, also other chats' work")).inner.clicked();
-                if ok && (clicked || enter) { act(GitOp::Commit(gp.msg.trim().to_string())); gp.msg.clear(); }
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if let Some(b) = busy { ui.spinner(); ui.label(RichText::new(b).size(12.0).color(DIM)); return; }
-                if g.diverged() {
-                    let clean = g.changed() == 0;
-                    if ui.add_enabled_ui(clean, |ui| look::button(ui, "Merge", Btn::Primary, true).on_hover_text("Merge the remote's commits into yours (undone if they conflict)").on_disabled_hover_text("Commit your changes first")).inner.clicked() { act(GitOp::Merge); }
-                } else if g.behind > 0 {
-                    if look::button(ui, &format!("Pull {}", g.behind), Btn::Primary, true).clicked() { act(GitOp::Pull); }
-                } else if g.ahead > 0 && look::button(ui, &format!("Push {}", g.ahead), if g.changed() > 0 { Btn::Normal } else { Btn::Primary }, true).clicked() { act(GitOp::Push); }
-                if g.upstream && look::button(ui, "Fetch", Btn::Ghost, true).on_hover_text("Ask the remote what's new (changes nothing here)").clicked() { act(GitOp::Fetch); }
-            });
-        });
-    });
-    if let Some(p) = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) { if !area.response.rect.contains(p) && !gp.anchor.contains(p) { close = true; } }
-    if !close { st.git_pop = Some(gp); }
 }

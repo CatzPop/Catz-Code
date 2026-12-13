@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 mod board_ops;
 mod chats;
 mod gitops;
-mod images;
 mod misc;
 mod state;
 mod store;
@@ -25,7 +24,6 @@ pub use state::*;
 pub use store::*;
 pub use gitops::GitOp;
 use chats::*;
-use images::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 /// `Failed` = the turn stopped early (usage limit hit or another Claude Code error): idle, but not finished.
@@ -84,6 +82,10 @@ pub struct SessionView {
     /// Model picked for this chat in the dashboard (alias, "" = default); None = never picked.
     pub saved_model: Option<String>,
     pub saved_effort: Option<String>,
+    /// Where this chat runs: its process has the API key in its environment (bills the API credit, not the plan). Closed chats: their own choice is "API credit".
+    pub credit: bool,
+    /// The chat's own "Run on" choice (chat-meta `billing`: "credit" / "plan"); None = follows the global default.
+    pub saved_billing: Option<String>,
     /// Extra folders the chat can use besides `cwd`.
     pub add_dirs: Vec<String>,
     /// Git branch checked out in `cwd` (None = not a git repo).
@@ -134,8 +136,6 @@ pub struct Snapshot {
     pub uncommitted: HashMap<String, usize>,
     /// Saved token totals (`history.rs`) per board step and per area.
     pub tokens: Arc<TokenTotals>,
-    /// Picture jobs and the gallery of results (`images_view.rs`, jobs run by `Backend::image_run`).
-    pub images: Arc<crate::images_view::Data>,
 }
 
 /// What one chat changed: every path it touched (project-relative, lower case, `/`) and the ones its step's `Files:` line doesn't cover.
@@ -233,6 +233,8 @@ pub struct ChatView {
     pub queued: usize,
     /// Model the running process uses (alias or full id), as last reported.
     pub model: Option<String>,
+    /// The process runs on the API credit.
+    pub credit: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -274,10 +276,14 @@ struct Sess {
 
 pub struct Backend {
     pub snapshot: RwLock<Arc<Snapshot>>,
-    pub feed: RwLock<Arc<FeedView>>,
+    /// The open chats' feeds (one per pane showing a chat), by session id: `feed_for`.
+    pub feeds: RwLock<HashMap<String, Arc<FeedView>>>,
+    /// Feed versions count up across all chats (a selection remembers the version it saw).
+    feed_version: AtomicU64,
     pub toasts: Mutex<Vec<Toast>>,
     pub notices: Mutex<Vec<Notice>>,
-    selected: Mutex<Option<String>>,
+    /// The chats open in the panes (at most two), each gets a `FeedView`.
+    selected: Mutex<Vec<String>>,
     pub chats: Chats,
     transcripts: Mutex<Transcripts>,
     usage: Mutex<UsageScanner>,
@@ -321,7 +327,8 @@ pub struct Backend {
     board_override: AtomicU64,
     /// Agent picked on the dev board for a step, over the one its `Agent:` line suggests ("" = no agent). Memory only.
     board_agent: Mutex<HashMap<(String, u32), String>>,
-    feed_key: Mutex<String>,
+    /// Change key of each open chat's feed; clearing it forces fresh `FeedView`s.
+    feed_key: Mutex<HashMap<String, String>>,
     links: Mutex<crate::links::Links>,
     /// (chat, peer) pairs whose chat was already told how to reach the peer. Memory only: after a restart it is told once more.
     link_told: Mutex<HashSet<(String, String)>>,
@@ -346,8 +353,6 @@ pub struct Backend {
     pub chat_diff: Mutex<Option<(String, Option<String>)>>,
     /// Chats kept until deleted (`kept-chats.json`).
     kept: Mutex<KeptChats>,
-    /// Picture jobs (ComfyUI) and the gallery; see the "Images" section.
-    images: Mutex<ImgState>,
     /// Terminals of the home view's Terminal tab; see `terms.rs`.
     terms: Mutex<terms::Terms>,
     me: std::sync::Weak<Backend>,
@@ -369,13 +374,14 @@ impl Backend {
         let (tx, rx) = channel();
         let (jtx, jrx) = channel::<Job>();
         let b = Arc::new_cyclic(|me| Backend {
-            feed_key: Mutex::new(String::new()),
+            feed_key: Mutex::new(HashMap::new()),
             me: me.clone(),
             snapshot: RwLock::new(Arc::new(Snapshot::default())),
-            feed: RwLock::new(Arc::new(FeedView::default())),
+            feeds: RwLock::new(HashMap::new()),
+            feed_version: AtomicU64::new(0),
             toasts: Mutex::new(vec![]),
             notices: Mutex::new(vec![]),
-            selected: Mutex::new(None),
+            selected: Mutex::new(vec![]),
             chats: Chats::default(),
             transcripts: Mutex::new(Transcripts::default()),
             usage: Mutex::new(UsageScanner::default()),
@@ -417,7 +423,6 @@ impl Backend {
             git_out: Mutex::new((0, Arc::new(HashMap::new()))), git_repos: Mutex::new(HashMap::new()), git_tried: Mutex::new(HashMap::new()), git_busy: Mutex::new(HashMap::new()),
             chat_diff: Mutex::new(None),
             kept: Mutex::new(KeptChats::load(&kept_file())),
-            images: Mutex::new(ImgState { next_id: now_ms() as u64, ..Default::default() }),
             terms: Mutex::new(Default::default()),
         });
         b.clone().spawn_threads(rx, jrx);
@@ -447,7 +452,6 @@ impl Backend {
             }
         }); }
         // Saved gallery of pictures: read once, off the UI thread.
-        { let me = self.me.clone(); std::thread::spawn(move || { if let Some(b) = me.upgrade() { b.images_load(); } }); }
         // Token usage: incremental scan of every transcript. The state is saved (at most once a minute; a `--shot` copy only
         // reads it) so a start reads only what was appended since, not the whole week again.
         { let b = self.clone(); std::thread::spawn(move || { crate::util::background_priority();
@@ -601,11 +605,16 @@ impl Backend {
 
     pub fn poke(&self) { let _ = self.poke.lock().unwrap().send(()); }
 
-    pub fn select(&self, id: Option<String>) {
-        *self.selected.lock().unwrap() = id;
+    /// The chats the panes show (at most two; order doesn't matter). Each gets its own `FeedView` (`feed_for`).
+    pub fn select(&self, ids: Vec<String>) {
+        *self.selected.lock().unwrap() = ids;
         self.feed_key.lock().unwrap().clear(); // force a fresh FeedView (new version) for every selection
         self.poke();
     }
+    /// The open chat's feed (an empty one until `build_feed` made it).
+    pub fn feed_for(&self, id: &str) -> Arc<FeedView> { self.feeds.read().unwrap().get(id).cloned().unwrap_or_default() }
+    /// The newest feed version handed out so far (a selection made now ignores feeds up to this one).
+    pub fn feed_version(&self) -> u64 { self.feed_version.load(Ordering::SeqCst) }
 
     /// A public-mode demo chat (`home_demo` ids): nothing may act on it. Says so in a toast and returns true.
     pub fn demo_chat(&self, id: &str) -> bool {
@@ -641,32 +650,6 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn image_errors_in_words() {
-        assert!(super::image_error_text("ComfyUI error: [[\"execution_error\", {\"exception_message\": \"CUDA Out of memory\"}]]").contains("ran out of memory"));
-        assert!(super::image_error_text("can't reach ComfyUI at truenas:8188: timed out").ends_with("Is ComfyUI running?"));
-        assert!(super::image_error_text(&"x".repeat(900)).chars().count() < 450);
-    }
-
-    /// By hand against the real server (`cargo test images_live -- --ignored --nocapture`): a text-to-image job, then an edit of its result
-    /// read from the share, both through the code the Images panel's Run uses. Thumbnails written under ids 1 and 2 are removed again.
-    #[test]
-    #[ignore]
-    fn images_live() {
-        use crate::images_view::{RefPick, Size};
-        let req = super::ImgReq { id: 1, prompt: "a small orange cat sitting on a windowsill, soft light".into(), size: Size::Square, denoise: None, reference: None };
-        let made = super::image_job(&req, |n| println!("note: {n}"), || true).unwrap();
-        println!("gen: {}x{} seed {} {:.0}s {}", made.size.0, made.size.1, made.seed, made.secs, made.path);
-        assert_eq!(made.size, (1024, 1024));
-        let req = super::ImgReq { id: 2, prompt: "the same cat at night, moonlight".into(), size: Size::Square, denoise: Some(0.55),
-            reference: Some(RefPick { name: "made.png".into(), path: Some(made.path.clone()), image: None }) };
-        let edit = super::image_job(&req, |n| println!("note: {n}"), || true).unwrap();
-        println!("edit: {}x{} seed {} {:.0}s {} from {:?}", edit.size.0, edit.size.1, edit.seed, edit.secs, edit.path, edit.reference);
-        assert_eq!(edit.denoise, Some(0.55));
-        assert!(super::image_thumb_file(1).is_file() && super::image_thumb_file(2).is_file());
-        for id in [1, 2] { let _ = std::fs::remove_file(super::image_thumb_file(id)); }
-    }
-
     #[test]
     fn inbox_to_delivery() {
         use crate::links::{Links, write_inbox_file, format_delivery, Who};
@@ -856,7 +839,7 @@ mod tests {
     fn view(id: &str, cwd: &str, step: Option<u32>) -> super::SessionView {
         super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(), wait: super::Wait::None,
             last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
-            saved_model: None, saved_effort: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false }
+            saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false }
     }
     fn tok(out: u64) -> crate::history::Tokens { crate::history::Tokens { input: 1, output: out, cache_read: 0, cache_write: 0, requests: 1 } }
 

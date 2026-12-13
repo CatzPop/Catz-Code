@@ -17,6 +17,9 @@
 //! * LIVE vs LAST POLLED: transcript / `.out` carry NO output for a running background task. Live tail = read the `output_file` tail
 //!   ([`read_file_tail`], [`refresh_live`]). If the file is gone (temp cleanup) the only text is what a `Read` of it returned, which the
 //!   transcript holds as an ordinary tool_result and which is not linked back here. Foreground commands only show output when they finish.
+//! * Visible terminal (`--term-mcp`, server `terminal`): tool_use `mcp__terminal__run` (input `command`, `description`, `timeout_ms`); its result is
+//!   plain text: the output, then a last line `Exit code N` with `is_error:true` for a non-zero exit. A `[Still running after N ms.` note means the
+//!   command is still going (kept Running until the next prompt). `mcp__terminal__interrupt` is not a command.
 //! * Not verified (guess): the exact tool_result text of `Monitor` (treated as background, closed by its notification).
 use serde_json::Value;
 use std::collections::HashMap;
@@ -28,7 +31,8 @@ pub const KEEP_CHARS: usize = 16_000;
 pub const KEEP_FINISHED: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shell { Bash, PowerShell, Monitor }
+pub enum Shell { Bash, PowerShell, Monitor, /// The `terminal` MCP server's `run` tool (a chat that runs its commands in a visible terminal).
+    Terminal }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -162,6 +166,22 @@ pub fn settle_dead(entries: &mut [Entry]) {
     for en in entries.iter_mut().filter(|e| e.is_running()) { en.state = State::Killed; }
 }
 
+/// The tool name of the visible-terminal server's `run` (server `terminal`, see `termmcp.rs`).
+pub const TERMINAL_RUN: &str = "mcp__terminal__run";
+
+/// A `terminal` `run` result: text only, the exit code is the last line `Exit code N` of an error result.
+fn terminal_result(en: &mut Entry, text: &str, is_err: bool, tail_lines: usize, ts: &Option<String>) {
+    let (body, code) = match text.trim_end().rsplit_once('\n') {
+        Some((b, last)) if is_err && last.starts_with("Exit code ") => (b, last["Exit code ".len()..].trim().parse::<i32>().ok()),
+        None if is_err && text.trim().starts_with("Exit code ") => ("", text.trim()["Exit code ".len()..].trim().parse::<i32>().ok()),
+        _ => (text, None),
+    };
+    en.output_tail = tail_text(body, tail_lines, KEEP_CHARS);
+    if !is_err && text.contains("[Still running after ") { return; } // timed out, the command keeps running
+    en.ts_end = ts.clone();
+    en.state = if is_err { State::Failed(code) } else { State::Exited(0) };
+}
+
 /// Build the console entries (oldest first) from transcript / `.out` lines in file order. `tail_lines`: lines of output kept per entry.
 pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
     let mut out: Vec<Entry> = vec![];
@@ -198,7 +218,7 @@ pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
                 let id = s(c, "id").unwrap_or("").to_string();
                 let name = s(c, "name").unwrap_or("");
                 if name == "TaskStop" { if let Some(t) = s(&c["input"], "task_id") { stops.insert(id, t.to_string()); } continue; }
-                let shell = match name { "Bash" => Shell::Bash, "PowerShell" => Shell::PowerShell, "Monitor" => Shell::Monitor, _ => continue };
+                let shell = match name { "Bash" => Shell::Bash, "PowerShell" => Shell::PowerShell, "Monitor" => Shell::Monitor, TERMINAL_RUN => Shell::Terminal, _ => continue };
                 if id.is_empty() || by_tool.contains_key(&id) { continue; }
                 let inp = &c["input"];
                 by_tool.insert(id.clone(), out.len());
@@ -230,6 +250,7 @@ pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
                 }
                 if out[i].background && out[i].is_running() && sr["backgroundTaskId"].is_string() { continue; }
                 let en = &mut out[i];
+                if en.shell == Shell::Terminal { terminal_result(en, &text, is_err, tail_lines, &ts); continue; }
                 let body = if sr.is_object() && (sr["stdout"].is_string() || sr["stderr"].is_string()) {
                     let (o, er) = (s(sr, "stdout").unwrap_or(""), s(sr, "stderr").unwrap_or(""));
                     if er.is_empty() { o.to_string() } else if o.is_empty() { er.to_string() } else { format!("{o}\n{er}") }
@@ -332,6 +353,31 @@ mod tests {
         let e = parse_jsonl(&t, 5);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].output_tail, "x\ny\nwarn");
+    }
+
+    #[test]
+    fn terminal_run_results() {
+        let l = vec![
+            tu("a", TERMINAL_RUN, json!({"command":"echo hi","description":"say hi"})), tr("a", "hi", false, Value::Null),
+            tu("b", TERMINAL_RUN, json!({"command":"false"})), tr("b", "boom\nsecond line\nExit code 3", true, json!([{"type":"text","text":"x"}])),
+            tu("c", TERMINAL_RUN, json!({"command":"sleep 999"})), tr("c", "partial\n[Still running after 1000 ms. The output above is what came so far.]", false, Value::Null),
+            tu("i", "mcp__terminal__interrupt", json!({})), tr("i", "Sent Ctrl+C.", false, Value::Null),
+            tu("d", TERMINAL_RUN, json!({"command":"x"})), tr("d", "Exit code 7", true, Value::Null),
+            tu("e", TERMINAL_RUN, json!({"command":"y"})), tr("e", "A command is still running in the terminal.", true, Value::Null),
+        ];
+        let e = parse_entries(&l, 50);
+        assert_eq!(e.len(), 5, "interrupt is not a command");
+        assert!(e.iter().all(|x| x.shell == Shell::Terminal));
+        assert_eq!((e[0].command.as_str(), e[0].description.as_str(), e[0].state, e[0].output_tail.as_str()), ("echo hi", "say hi", State::Exited(0), "hi"));
+        assert_eq!((e[1].state, e[1].output_tail.as_str()), (State::Failed(Some(3)), "boom\nsecond line"));
+        assert_eq!(e[2].state, State::Running);
+        assert!(e[2].output_tail.contains("partial"));
+        assert_eq!((e[3].state, e[3].output_tail.as_str()), (State::Failed(Some(7)), ""));
+        assert_eq!(e[4].state, State::Failed(None));
+        // A new prompt closes the timed-out command like any open foreground call.
+        let mut l2 = l[4..6].to_vec();
+        l2.push(json!({"type":"user","timestamp":"t3","message":{"role":"user","content":"next"}}));
+        assert_eq!(parse_entries(&l2, 50)[0].state, State::Killed);
     }
 
     #[test]

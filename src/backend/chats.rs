@@ -61,13 +61,28 @@ pub(super) fn turn_state_question(sum: &Summary, reply: &str) -> String {
 
 /// One Haiku call (blocks, up to 45 s): how the turn ended. None = no usable answer.
 pub(super) fn ask_turn_state(question: &str) -> Option<Wait> {
-    let mut c = claude_cmd();
-    c.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-        "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--system-prompt", TURN_STATE_PROMPT])
-        .current_dir(std::env::temp_dir());
-    let (ok, stdout, _) = run_timeout(c, Some(question.to_string()), 45)?;
-    if !ok { return None; }
-    parse_turn_state(&String::from_utf8_lossy(&stdout))
+    crate::anthropic::route(
+        || crate::anthropic::messages(crate::anthropic::TEST_MODEL, TURN_STATE_PROMPT, question, 40).map(|r| r.0),
+        parse_turn_state,
+        || {
+            let mut c = claude_cmd();
+            c.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+                "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--system-prompt", TURN_STATE_PROMPT])
+                .current_dir(std::env::temp_dir());
+            let (ok, stdout, _) = run_timeout(c, Some(question.to_string()), 45)?;
+            if !ok { return None; }
+            parse_turn_state(&String::from_utf8_lossy(&stdout))
+        })
+}
+
+const TITLE_PROMPT: &str = "You name chat conversations. Given a conversation, reply with ONLY a short title (2-6 words, no quotes, no trailing period) describing what it is currently about. Prefer the most recent topic if it changed.";
+
+/// Haiku's answer -> a clean title. None = not a title.
+pub(super) fn parse_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).last()?.to_string();
+    let t = clip(&line, 60);
+    let t = t.trim_matches(|c: char| "\"'#*. ".contains(c)).to_string();
+    if t.is_empty() || t.to_lowercase().starts_with("error") || t.to_lowercase().starts_with("api error") { None } else { Some(t) }
 }
 
 /// Haiku's one-line answer -> state. None = not an answer.
@@ -164,23 +179,21 @@ impl Backend {
         drop(t);
         let me = self.arc();
         std::thread::spawn(move || {
-            let res = (|| -> Option<String> {
-                let mut c = claude_cmd();
-                c.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-                    "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--system-prompt",
-                    "You name chat conversations. Given a conversation, reply with ONLY a short title (2-6 words, no quotes, no trailing period) describing what it is currently about. Prefer the most recent topic if it changed."])
-                    .current_dir(std::env::temp_dir());
-                let (ok, stdout, _) = run_timeout(c, Some(format!("Conversation:
-{convo}
-
-Title:")), 60)?;
-                if !ok { return None; }
-                let text = String::from_utf8_lossy(&stdout).into_owned();
-                let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).last()?.to_string();
-                let t = clip(&line, 60);
-                let t = t.trim_matches(|c: char| "\"'#*. ".contains(c)).to_string();
-                if t.is_empty() || t.to_lowercase().starts_with("error") || t.to_lowercase().starts_with("api error") { None } else { Some(t) }
-            })();
+            let res = {
+                let prompt = format!("Conversation:\n{convo}\n\nTitle:");
+                crate::anthropic::route(
+                    || crate::anthropic::messages(crate::anthropic::TEST_MODEL, TITLE_PROMPT, &prompt, 30).map(|r| r.0),
+                    parse_title,
+                    || {
+                        let mut c = claude_cmd();
+                        c.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+                            "--disable-slash-commands", "--no-session-persistence", "--effort", "low", "--system-prompt", TITLE_PROMPT])
+                            .current_dir(std::env::temp_dir());
+                        let (ok, stdout, _) = run_timeout(c, Some(prompt.clone()), 60)?;
+                        if !ok { return None; }
+                        parse_title(&String::from_utf8_lossy(&stdout))
+                    })
+            };
             let mut tl = me.titles.lock().unwrap();
             let prev = tl.mine.get(&id).cloned().unwrap_or(json!({}));
             if !tl.mine.is_object() { tl.mine = json!({}); }
@@ -224,8 +237,72 @@ Title:")), 60)?;
         chat_meta_set(id, json!({ "permissionMode": mode, "name": name, "cwd": cwd, "model": model.clone().unwrap_or_default(), "addDirs": add_dirs }));
         // Set once when a board step starts the chat (`chat_send_now`); every resume runs as the same agent.
         let agent = vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from);
+        let terminal = meta_terminal(&meta); // set once at creation (`chat_send_now_t`), kept for every resume
+        // Plan or API credit: the chat's own choice, else the global default; never the key without a saved key or past this month's cap.
+        let run = crate::anthropic::resolve_chat(vstr(&meta, "billing"));
+        match run {
+            crate::anthropic::Resolved::NoKey => self.toast("No API key is saved, so this chat runs on your plan", true),
+            crate::anthropic::Resolved::CapReached => self.toast("This month's API credit cap is reached, so this chat runs on your plan. Raise the cap in the API key menu to use credit again.", true),
+            _ => {}
+        }
         let (on_change, on_remap) = self.chat_hooks();
-        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, on_remap: Some(on_remap) }, on_change)
+        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), on_remap: Some(on_remap) }, on_change)
+    }
+
+    /// Does this live chat's process bill the wrong side for what is chosen now? A credit chat leaves the key as soon as the choice is Plan,
+    /// the key is gone or the month's cap is reached; a plan chat moves to credit only when the chat itself says "API credit"
+    /// (one that follows the global default changes when it next starts).
+    pub(super) fn billing_stale(&self, id: &str, c: &ChatRef) -> bool {
+        let credit = c.lock().unwrap().credit;
+        let pref = vstr(&chat_meta(id), "billing").map(String::from);
+        crate::anthropic::billing_stale(credit, pref.as_deref(), crate::anthropic::resolve_chat(pref.as_deref()))
+    }
+
+    /// Restart a chat on the billing chosen now (same session, the conversation carries on). Messages queued behind a cap-held turn are
+    /// handed to the new process in order. Not for a chat that is mid-turn.
+    pub(super) fn switch_billing(&self, id: &str, c: &ChatRef) -> Result<ChatRef, String> {
+        let queued: Vec<Value> = c.lock().unwrap().queue.drain(..).collect();
+        match self.restart_chat(id, c) {
+            Ok(n) => {
+                { let mut g = n.lock().unwrap(); let mut left = queued.len(); for q in queued { if let Err(e) = g.send(q) { g.error = Some(format!("{e}\n{left} queued message{} not sent.", if left == 1 { " was" } else { "s were" })); break; } left -= 1; } }
+                Ok(n)
+            }
+            Err(e) => { c.lock().unwrap().queue.extend(queued); Err(e) }
+        }
+    }
+
+    /// The chat can be restarted now: nothing running or waiting on you (a queue only waits when the cap is holding it).
+    pub(super) fn idle_for_restart(c: &ChatRef) -> bool { let g = c.lock().unwrap(); !g.busy && g.pending.is_empty() && (g.queue.is_empty() || g.cap_hit) }
+
+    /// Set where a chat runs: "credit", "plan", or "" to follow the global default. The key is only in a process's environment at launch,
+    /// so an idle running chat is restarted (same session); a busy one changes at its next message after this turn.
+    pub fn set_chat_billing(&self, id: &str, pref: &str) {
+        if self.demo_chat(id) { return; }
+        let (id, pref) = (id.to_string(), pref.to_string());
+        self.job(move |b| {
+            chat_meta_set(&id, json!({ "billing": pref }));
+            let label = match pref.as_str() { "credit" => "API credit", "plan" => "plan", _ => "the default" };
+            if pref == "credit" {
+                match crate::anthropic::resolve_chat(Some("credit")) {
+                    crate::anthropic::Resolved::NoKey => b.toast("No API key is saved, so this chat stays on your plan", true),
+                    crate::anthropic::Resolved::CapReached => b.toast("This month's API credit cap is reached, so this chat stays on your plan. Raise the cap in the API key menu.", true),
+                    _ => {}
+                }
+            }
+            let c = b.chats.get(&id).filter(|c| c.lock().unwrap().alive);
+            match c {
+                None => b.toast(format!("Run on {label} saved: used when this chat starts again"), false),
+                Some(c) if !b.billing_stale(&id, &c) => b.toast(format!("Run on {label} saved"), false),
+                Some(c) if !Self::idle_for_restart(&c) => b.toast(format!("Run on {label} saved: Claude is mid-turn, so it applies with your next message after this turn"), false),
+                Some(c) => match b.switch_billing(&id, &c) {
+                    Ok(_) => b.toast(format!("Run on {label}: Claude restarted for this chat; the conversation carries on."), false),
+                    Err(e) => b.toast(e, true),
+                },
+            }
+            b.feed_key.lock().unwrap().clear();
+            b.poke();
+            (b.repaint)();
+        });
     }
 
     /// What a chat calls when it changes / when its session id is remapped.
@@ -252,7 +329,7 @@ Title:")), 60)?;
             let model = vstr(&meta, "model").map(String::from).or(hc.model.clone()).filter(|m| !m.is_empty());
             let add_dirs: Vec<String> = meta_dirs(&meta).into_iter().filter(|d| !same_path(d, &cwd)).collect();
             let (on_change, on_remap) = self.chat_hooks();
-            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), on_remap: Some(on_remap) };
+            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, on_remap: Some(on_remap) };
             self.chats.reattach(&dir, &h, hc, opts, on_change);
         }
     }
@@ -261,7 +338,7 @@ Title:")), 60)?;
     pub(super) fn on_remap(&self, old: &str, new: &str) {
         { let mut m = self.phone_remap.lock().unwrap(); if m.len() > 500 { m.clear(); } m.insert(old.to_string(), new.to_string()); }
         { let mut q = self.select_queue.lock().unwrap(); for x in q.iter_mut() { if x == old { *x = new.to_string(); } } }
-        let was_selected = { let mut sel = self.selected.lock().unwrap(); if sel.as_deref() == Some(old) { *sel = Some(new.to_string()); true } else { false } };
+        let was_selected = { let mut sel = self.selected.lock().unwrap(); let hit = sel.iter().any(|x| x == old); for x in sel.iter_mut() { if x == old { *x = new.to_string(); } } hit };
         if was_selected { self.select_queue.lock().unwrap().push(new.to_string()); }
         self.links.lock().unwrap().rename_chat(old, new);
         { let mut t = self.link_told.lock().unwrap(); *t = t.drain().map(|(a, b)| (if a == old { new.to_string() } else { a }, if b == old { new.to_string() } else { b })).collect(); }
@@ -291,9 +368,15 @@ Title:")), 60)?;
     /// `chat_send_e` that also files a brand-new chat under `area` (of project `cwd`) once it has started: the area goes with
     /// this very send, so no other chat started at the same moment can take it.
     pub fn chat_send_area(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, draft_key: &str) {
+        self.chat_send_area_t(session_id, text, images, cwd, mode, model, add_dirs, effort, area, false, draft_key)
+    }
+
+    /// `chat_send_area` with the new-chat panel's "Run commands in a visible terminal" switch (`terminal`, only for a brand-new chat).
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_send_area_t(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, terminal: bool, draft_key: &str) {
         if session_id.is_some_and(|i| self.demo_chat(i)) || cwd.is_some_and(|c| c.starts_with(r"C:\demo\")) { return; }
         let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
-        self.job(move |b| match b.chat_send_now_e(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, true) {
+        self.job(move |b| match b.chat_send_now_t(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true) {
             Ok(id) => {
                 if sid.is_none() && !area.is_empty() { if let Some(p) = cwd.as_deref() { b.chat_set_topic(&id, p, &area); } }
                 b.user_spoke(&id); (b.repaint)() // a new chat's id is already in select_queue
@@ -312,6 +395,12 @@ Title:")), 60)?;
 
     /// `effort`: `--effort` level for a brand-new chat (None / empty = Claude Code's default); existing chats keep their saved one.
     pub(super) fn chat_send_now_e(&self, session_id: Option<&str>, text: &str, images: &[crate::attach::Image], cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, agent: Option<String>, effort: Option<String>, select: bool) -> Result<String, String> {
+        self.chat_send_now_t(session_id, text, images, cwd, mode, model, add_dirs, agent, effort, false, select)
+    }
+
+    /// `terminal`: a brand-new chat runs its commands in a visible terminal (saved in chat-meta, so every resume and reattach keeps it).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chat_send_now_t(&self, session_id: Option<&str>, text: &str, images: &[crate::attach::Image], cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, agent: Option<String>, effort: Option<String>, terminal: bool, select: bool) -> Result<String, String> {
         let text = text.trim();
         if text.is_empty() && images.is_empty() { return Err("Type a message first".into()); }
         let existing = session_id.and_then(|id| self.chats.get(id));
@@ -319,7 +408,8 @@ Title:")), 60)?;
             (Some(id), Some(c)) if c.lock().unwrap().alive => {
                 // Folders changed while Claude was mid-turn: they only apply at launch, so restart before this message.
                 let stale = { let g = c.lock().unwrap(); g.add_dirs != meta_dirs(&chat_meta(id)).into_iter().filter(|d| is_dir(d) && !same_path(d, &g.cwd)).collect::<Vec<_>>() };
-                if stale && !is_mid_turn(&c) { self.restart_chat(id, &c)? } else { c }
+                // Billing changed (or the cap was reached) since this process started: restart it before this message, queued ones go along.
+                if (stale && !is_mid_turn(&c)) || (self.billing_stale(id, &c) && Self::idle_for_restart(&c)) { self.switch_billing(id, &c)? } else { c }
             }
             (Some(id), prev) => {
                 if self.is_live_elsewhere(id) { return Err("That session is still open in another window. Reply there or use the claude.ai link.".into()); }
@@ -338,6 +428,7 @@ Title:")), 60)?;
                 // `start_chat` reads the agent from chat-meta, so resumes keep it too.
                 if let Some(a) = agent.filter(|a| !a.is_empty()) { chat_meta_set(&id, json!({ "agent": a })); }
                 if let Some(e) = effort.filter(|e| !e.is_empty()) { chat_meta_set(&id, json!({ "effort": e })); }
+                if terminal { chat_meta_set(&id, json!({ "terminal": true })); }
                 self.start_chat(&id, false, cwd, None, mode, model, Some(add_dirs))?
             }
         };

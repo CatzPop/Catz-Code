@@ -52,6 +52,10 @@ pub struct Chat {
     /// The host's own id (`hosts/<host_id>.json`), fixed for its life; not the session id, which can be remapped.
     host_id: String,
     host_pid: u32,
+    /// The process was started with the API key in its environment (bills the API credit, not the plan); fixed for its life.
+    pub credit: bool,
+    /// A credit chat's last result put this month's tally at the cap: queued messages wait (never sent on the key) until the chat restarts on the plan.
+    pub cap_hit: bool,
 }
 
 pub type ChatRef = Arc<Mutex<Chat>>;
@@ -69,6 +73,11 @@ pub struct StartOpts {
     pub add_dirs: Vec<String>,
     /// Claude Code agent the chat runs as (`--agent`), passed again on every resume.
     pub agent: Option<String>,
+    /// Run the chat's commands in a visible terminal (`terminal` MCP server) instead of Claude's `Bash` / `PowerShell`; chat-meta `terminal`.
+    pub terminal: bool,
+    /// Run on the API credit: the host gets `--api-credit` and puts the saved key in `claude`'s environment (`chathost::run_from_args`).
+    /// The caller has weighed key and cap (`anthropic::resolve_chat`).
+    pub credit: bool,
     pub on_remap: Option<OnRemap>,
 }
 
@@ -81,6 +90,8 @@ pub struct HostChat {
     #[serde(default)] pub started_at: f64,
     #[serde(default)] pub permission_mode: Option<String>,
     #[serde(default)] pub model: Option<String>,
+    /// The host's `claude` runs with the API key in its environment (bills the API credit, not the plan). Older files: false.
+    #[serde(default)] pub credit: bool,
 }
 
 pub fn chat_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.chat.json")) }
@@ -98,9 +109,27 @@ fn write_host_chat(dir: &Path, id: &str, hc: &HostChat) {
     let tmp = dir.join(format!("{id}.chat.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec(hc).unwrap_or_default()).is_ok() { let _ = std::fs::rename(&tmp, chat_path(dir, id)); }
 }
+/// `<id>.cost` of a credit chat's host: how much of the session's running `total_cost_usd` is already in the monthly tally (`{"talliedTo":N}`;
+/// `{}` = a resumed process whose first result isn't in yet). Per host, so a replay after a dashboard restart never adds a turn twice
+/// and a turn that ended while no dashboard was attached is added on reattach.
+pub fn cost_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.cost")) }
+fn read_tallied(dir: &Path, id: &str) -> Option<f64> { serde_json::from_slice::<Value>(&std::fs::read(cost_path(dir, id)).ok()?).ok()?.get("talliedTo")?.as_f64() }
+fn write_tallied(dir: &Path, id: &str, v: Option<f64>) {
+    let tmp = dir.join(format!("{id}.cost.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json!({ "talliedTo": v }).to_string()).is_ok() { let _ = std::fs::rename(&tmp, cost_path(dir, id)); }
+}
+/// A credit chat's `result` line: add what is new to this month's tally. True = the month's cap is now reached.
+fn tally_result(dir: &Path, id: &str, m: &Value) -> bool {
+    if let Some(cum) = m["total_cost_usd"].as_f64().filter(|c| c.is_finite()) {
+        let (add, to) = crate::anthropic::turn_cost(read_tallied(dir, id), cum, crate::anthropic::result_estimate(m, ""));
+        crate::anthropic::record_chat_cost(add);
+        write_tallied(dir, id, Some(to));
+    }
+    crate::anthropic::cap_reached()
+}
 /// Every file the dashboard or the host keeps for host `id` (the host removes `<id>.json` itself when it ends).
 fn remove_host_files(dir: &Path, id: &str) {
-    for p in [chathost::info_path(dir, id), chathost::log_path(dir, id), chathost::err_path(dir, id), chathost::exit_path(dir, id), chat_path(dir, id), answered_path(dir, id)] { let _ = std::fs::remove_file(p); }
+    for p in [chathost::info_path(dir, id), chathost::log_path(dir, id), chathost::err_path(dir, id), chathost::exit_path(dir, id), chat_path(dir, id), answered_path(dir, id), cost_path(dir, id)] { let _ = std::fs::remove_file(p); }
 }
 
 /// Which chat a host runs: the saved `<id>.chat.json`, else the session id and folder from the init line in its log.
@@ -110,7 +139,8 @@ pub fn host_chat(dir: &Path, id: &str) -> Option<HostChat> {
     String::from_utf8_lossy(&log).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|m| vstr(m, "type") == Some("system") && vstr(m, "subtype") == Some("init"))
         .and_then(|m| Some(HostChat { session_id: vstr(&m, "session_id")?.into(), cwd: vstr(&m, "cwd").unwrap_or("").into(), started_at: 0.0,
-            permission_mode: vstr(&m, "permissionMode").map(Into::into), model: vstr(&m, "model").map(Into::into) }))
+            permission_mode: vstr(&m, "permissionMode").map(Into::into), model: vstr(&m, "model").map(Into::into),
+            credit: cost_path(dir, id).exists() })) // a credit host's `<id>.cost` is written before it starts, so a lost `.chat.json` doesn't turn it into an untallied plan chat
 }
 
 /// What a dashboard start does with a host it finds.
@@ -168,7 +198,7 @@ fn scan_hosts_with(dir: &Path, alive: &dyn Fn(&HostInfo) -> bool, ping: &dyn Fn(
     let now = std::time::SystemTime::now();
     for n in &names {
         let Some((id, ext)) = n.split_once('.') else { continue };
-        if !matches!(ext, "out" | "err" | "exit" | "chat.json" | "answered") || chathost::info_path(dir, id).exists() { continue; }
+        if !matches!(ext, "out" | "err" | "exit" | "chat.json" | "answered" | "cost") || chathost::info_path(dir, id).exists() { continue; }
         let old = std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > ORPHAN_AGE);
         if old { let _ = std::fs::remove_file(dir.join(n)); }
     }
@@ -195,7 +225,7 @@ impl Chat {
     fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
         out: Option<Sender<ClientMsg>>, host_id: String, host_pid: u32) -> Chat {
         Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
-            error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid }
+            error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false }
     }
 
     /// Queue one stdin line for the host. false = this chat has ended.
@@ -327,7 +357,12 @@ impl Chat {
                 self.pending.clear();
                 self.tool_ids.clear();
                 if m["is_error"].as_bool() == Some(true) { if let Some(r) = vstr(m, "result") { self.error = Some(clip(r, 400)); } }
-                if !replay { if let Some(next) = self.queue.pop_front() { if let Err(e) = self.send(next) { self.error = Some(e); } } }
+                if !replay && self.credit && self.cap_hit {
+                    // Past the monthly cap nothing more starts on the key: queued messages wait, and the next send restarts this chat on the plan.
+                    let q = self.queue.len();
+                    let note = format!("This month's API credit cap is reached. {}Your next message continues this chat on the plan.", if q > 0 { format!("{q} queued message{} wait{}. ", if q > 1 { "s" } else { "" }, if q > 1 { "" } else { "s" }) } else { String::new() });
+                    self.error = Some(match self.error.take() { Some(e) => format!("{e}\n{note}"), None => note });
+                } else if !replay { if let Some(next) = self.queue.pop_front() { if let Err(e) = self.send(next) { self.error = Some(e); } } }
             }
             _ => {}
         }
@@ -335,32 +370,65 @@ impl Chat {
     }
 }
 
+/// `claude` arguments of a chat. `note`: the board's system-prompt file (how the project task board works, so "do step 3" means something in any
+/// chat; a file because claude.cmd would mangle newlines; only when the project has a BOARD.md; every chat is also told to end its turns with a
+/// state line, `transcript::STATE_NOTE`). `mcp_cfg`: the `terminal` server's config of a chat that runs its commands in a visible terminal;
+/// then Claude's own `Bash` and `PowerShell` are off. Variadic flags (`--disallowedTools`, `--mcp-config`) are followed by another flag or
+/// nothing, and carry no commas: a `claude.cmd` shim would split them.
+pub fn claude_args(o: &StartOpts, note: Option<&Path>, mcp_cfg: Option<&Path>) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", o.permission_mode.as_str()].map(String::from).into();
+    if o.resume { args.extend(["--resume".into(), o.session_id.clone()]); } else { args.extend(["--session-id".into(), o.session_id.clone()]); }
+    if let Some(n) = &o.name { args.extend(["-n".into(), n.clone()]); }
+    if let Some(m) = &o.model { args.extend(["--model".into(), m.clone()]); }
+    if let Some(e) = &o.effort { args.extend(["--effort".into(), e.clone()]); }
+    for d in &o.add_dirs { args.push(format!("--add-dir={d}")); }
+    if let Some(a) = &o.agent { args.extend(["--agent".into(), a.clone()]); }
+    if let Some(f) = note { args.extend(["--append-system-prompt-file".into(), f.to_string_lossy().into_owned()]); }
+    if let Some(c) = mcp_cfg { args.extend(["--disallowedTools".into(), "Bash".into(), "PowerShell".into(), format!("--mcp-config={}", c.to_string_lossy())]); }
+    args
+}
+
+/// The MCP config of the `terminal` server: this exe as `--term-mcp` for chat `chat_id` (its folder and title decide the terminal).
+pub fn terminal_config(exe: &Path, chat_id: &str, cwd: &str, title: &str) -> Value {
+    json!({ "mcpServers": { "terminal": { "type": "stdio", "command": exe.to_string_lossy(), "args": ["--term-mcp", "--chat", chat_id, "--cwd", cwd, "--title", title] } } })
+}
+
+/// Write that config to `<data>/mcp/<chat id>.json` (a file, not a string: quotes in a command line get mangled) and return its path.
+fn write_terminal_config(exe: &Path, chat_id: &str, cwd: &str, title: &str) -> std::io::Result<PathBuf> {
+    let dir = data_dir().join("mcp");
+    std::fs::create_dir_all(&dir)?;
+    let p = dir.join(format!("{chat_id}.json"));
+    write_atomic(&p, &serde_json::to_vec_pretty(&terminal_config(exe, chat_id, cwd, title)).unwrap_or_default())?;
+    Ok(p)
+}
+
 impl Chats {
     pub fn get(&self, id: &str) -> Option<ChatRef> { self.map.lock().unwrap().get(id).cloned() }
 
     pub fn start(&self, o: StartOpts, on_change: Arc<dyn Fn() + Send + Sync>) -> Result<ChatRef, String> {
-        let mut args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", o.permission_mode.as_str()].map(String::from).into();
-        if o.resume { args.extend(["--resume".into(), o.session_id.clone()]); } else { args.extend(["--session-id".into(), o.session_id.clone()]); }
-        if let Some(n) = &o.name { args.extend(["-n".into(), n.clone()]); }
-        if let Some(m) = &o.model { args.extend(["--model".into(), m.clone()]); }
-        if let Some(e) = &o.effort { args.extend(["--effort".into(), e.clone()]); }
-        for d in &o.add_dirs { args.push(format!("--add-dir={d}")); }
-        if let Some(a) = &o.agent { args.extend(["--agent".into(), a.clone()]); }
-        // How the project task board works, so "do step 3" means something in any chat (a file: claude.cmd would mangle newlines).
-        // Only when the project folder has a BOARD.md. Every chat is told to end its turns with a state line (`transcript::STATE_NOTE`).
-        if let Some(f) = crate::board::note_file(std::path::Path::new(&o.cwd).join("BOARD.md").is_file()) { args.extend(["--append-system-prompt-file".into(), f.to_string_lossy().into_owned()]); }
+        // Chat that runs its commands in a visible terminal: the MCP config names this build's host copy of the exe (it survives rebuilds
+        // while this chat's host runs from it, see `chathost::host_exe_copy`).
+        let mcp_cfg = if o.terminal {
+            let exe = std::env::current_exe().map_err(|e| format!("Couldn't start Claude: {e}"))?;
+            let exe = chathost::host_exe_copy(&chathost::hosts_dir().join("bin"), &exe).unwrap_or(exe);
+            Some(write_terminal_config(&exe, &o.session_id, &o.cwd, o.name.as_deref().unwrap_or("")).map_err(|e| format!("Couldn't set up the terminal: {e}"))?)
+        } else { None };
+        let args = claude_args(&o, crate::board::note_file(std::path::Path::new(&o.cwd).join("BOARD.md").is_file()).as_deref(), mcp_cfg.as_deref());
         // The host runs `claude` (this exe with `--chat-host`); a fresh host id per start, so a restart never meets the old host's files.
         let dir = chathost::hosts_dir();
         let host_id = new_uuid();
         let exe = std::env::current_exe().map_err(|e| format!("Couldn't start Claude: {e}"))?;
-        let host_pid = chathost::spawn_detached(&exe, &host_id, &o.cwd, &args).map_err(|e| format!("Couldn't start Claude: {e}"))?;
+        // A credit chat's tally baseline is written before its host starts: a new session has cost nothing yet, a resumed one carries earlier cost.
+        if o.credit { write_tallied(&dir, &host_id, if o.resume { None } else { Some(0.0) }); }
+        let host_pid = chathost::spawn_detached(&exe, &host_id, &o.cwd, &args, o.credit).map_err(|e| format!("Couldn't start Claude: {e}"))?;
         chathost::wait_ready(&dir, &host_id, host_pid, Duration::from_secs(20))?;
         // Which chat this host runs, for a dashboard that restarts while it lives.
-        let hc = HostChat { session_id: o.session_id.clone(), cwd: o.cwd.clone(), started_at: now_ms(), permission_mode: Some(o.permission_mode.clone()), model: o.model.clone() };
+        let hc = HostChat { session_id: o.session_id.clone(), cwd: o.cwd.clone(), started_at: now_ms(), permission_mode: Some(o.permission_mode.clone()), model: o.model.clone(), credit: o.credit };
         write_host_chat(&dir, &host_id, &hc);
         let (tx, rx) = channel::<ClientMsg>();
-        let chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, hc.started_at, Some(tx), host_id, host_pid);
+        let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, hc.started_at, Some(tx), host_id, host_pid);
+        chat.credit = o.credit;
         Ok(self.attach(chat, rx, dir, hc, 0, o.on_remap, on_change).0)
     }
 
@@ -374,6 +442,7 @@ impl Chats {
         let started = if hc.started_at > 0.0 { hc.started_at } else { now_ms() };
         let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, started, Some(tx), h.host_id.clone(), h.info.pid);
         chat.answered = answered;
+        chat.credit = hc.credit;
         let (c, caught_up) = self.attach(chat, rx, dir.to_path_buf(), hc, replay_to, o.on_remap, on_change);
         let t = Instant::now();
         while !caught_up.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(20)); }
@@ -385,7 +454,7 @@ impl Chats {
     #[allow(clippy::too_many_arguments)]
     fn attach(&self, chat: Chat, rx: std::sync::mpsc::Receiver<ClientMsg>, dir: PathBuf, mut hc: HostChat, replay_to: u64, on_remap: Option<OnRemap>,
         on_change: Arc<dyn Fn() + Send + Sync>) -> (ChatRef, Arc<AtomicBool>) {
-        let (sid, host_id, host_pid) = (chat.session_id.clone(), chat.host_id.clone(), chat.host_pid);
+        let (sid, host_id, host_pid, credit) = (chat.session_id.clone(), chat.host_id.clone(), chat.host_pid, chat.credit);
         let chat = Arc::new(Mutex::new(chat));
         self.map.lock().unwrap().insert(sid, chat.clone());
         let caught_up = Arc::new(AtomicBool::new(replay_to == 0));
@@ -399,6 +468,9 @@ impl Chats {
                 let replay = off < replay_to;
                 let seen = off + line.len() as u64 + 1; // end of this line (exact unless the line wasn't valid UTF-8)
                 if let Ok(m) = serde_json::from_str::<Value>(line) {
+                    // A credit chat's finished turn goes into the monthly tally first (file IO, so not under the chat lock); the cap it may have reached
+                    // is in place before `on_message` decides whether a queued message may start.
+                    if credit && vstr(&m, "type") == Some("result") { let hit = tally_result(&dir, &host_id, &m); chat.lock().unwrap().cap_hit = hit; }
                     let new_id = chat.lock().unwrap().on_message(&m, replay);
                     if let Some(nid) = new_id {
                         // Never hold a chat lock while taking the map lock (stop_all locks map -> chat).
@@ -496,7 +568,7 @@ mod tests {
         let p = chathost::PROTOCOL;
         // live: pid 100, answers. Its chat file says which session it runs.
         put(&dir, "live.json", &serde_json::to_string(&info(100, p)).unwrap());
-        write_host_chat(&dir, "live", &HostChat { session_id: "s-live".into(), cwd: "C:\\p".into(), started_at: 5.0, permission_mode: Some("auto".into()), model: None });
+        write_host_chat(&dir, "live", &HostChat { session_id: "s-live".into(), cwd: "C:\\p".into(), started_at: 5.0, permission_mode: Some("auto".into()), model: None, credit: false });
         put(&dir, "live.out", "");
         // dead: pid 200 is gone -> every file of it goes.
         put(&dir, "dead.json", &serde_json::to_string(&info(200, p)).unwrap());
@@ -588,7 +660,7 @@ mod tests {
         let chats = Chats::default();
         let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ch = changes.clone();
-        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, on_remap: None };
+        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, on_remap: None };
         let c = chats.reattach(&dir, &found[0], hc, opts, Arc::new(move || { ch.fetch_add(1, Ordering::SeqCst); }));
         { let g = c.lock().unwrap();
           assert!(g.alive && g.busy, "replayed turn start");
@@ -608,6 +680,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, on_remap: None } }
+
+    #[test]
+    fn terminal_chat_args_turn_shell_tools_off_and_load_the_server() {
+        let plain = claude_args(&opts(false), None, None);
+        assert!(!plain.iter().any(|a| a.contains("mcp") || a == "--disallowedTools"), "off by default: {plain:?}");
+        let cfg = Path::new(r"C:\d\mcp\sid.json");
+        let a = claude_args(&opts(true), Some(Path::new(r"C:\n.md")), Some(cfg));
+        let i = a.iter().position(|x| x == "--disallowedTools").expect("tools disallowed");
+        assert_eq!(&a[i + 1..i + 3], ["Bash", "PowerShell"]); // separate words, no comma a claude.cmd shim could split
+        assert_eq!(a[i + 3], r"--mcp-config=C:\d\mcp\sid.json");
+        assert!(a[i + 3].starts_with("--"), "a variadic flag must be followed by a flag, never a value");
+        assert_eq!(a.iter().filter(|x| *x == "--disallowedTools").count(), 1);
+        // The rest is the same as for a chat without it (resume too).
+        let mut o = opts(true); o.resume = true;
+        let r = claude_args(&o, None, Some(cfg));
+        assert!(r.windows(2).any(|w| w == ["--resume", "sid"]) && r.contains(&"--disallowedTools".to_string()));
+        assert_eq!(&claude_args(&opts(true), None, None), &plain, "without a config file nothing is added");
+    }
+
+    #[test]
+    fn terminal_config_runs_this_exe_as_the_terminal_server() {
+        let c = terminal_config(Path::new(r"C:\h\bin\catz-host-1.exe"), "sid", r"D:\proj", "My chat");
+        let s = &c["mcpServers"]["terminal"];
+        assert_eq!((s["type"].as_str(), s["command"].as_str()), (Some("stdio"), Some(r"C:\h\bin\catz-host-1.exe")));
+        assert_eq!(s["args"], json!(["--term-mcp", "--chat", "sid", "--cwd", r"D:\proj", "--title", "My chat"]));
+        assert_eq!(c.as_object().unwrap().len(), 1);
+        // What the ask box shows for the permission prompt of its `run`: the command.
+        assert_eq!(describe_tool("mcp__terminal__run", &json!({ "command": "cargo test", "description": "x" })), "run: cargo test");
+    }
+
     #[test]
     fn live_results_keep_untagged_prompts() {
         let mut c = blank();
@@ -619,5 +722,41 @@ mod tests {
         assert_eq!(c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>(), ["a"]);
         c.on_message(&json!({ "type": "result" }), false);
         assert!(c.pending.is_empty() && !c.busy);
+    }
+
+    /// A credit chat past the monthly cap never starts a queued message on the key; a plan chat (or a credit chat under the cap) still does.
+    #[test]
+    fn credit_chat_at_the_cap_holds_its_queue() {
+        let (tx, rx) = channel::<ClientMsg>();
+        let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
+        let queued = |c: &mut Chat| { c.busy = true; c.queue.push_back(json!("next")); };
+        // credit, cap reached: held, and the chat says why
+        c.credit = true; c.cap_hit = true; queued(&mut c);
+        c.on_message(&json!({ "type": "result", "is_error": false }), false);
+        assert!(!c.busy && c.queue.len() == 1 && rx.try_recv().is_err(), "nothing was sent");
+        assert!(c.error.as_deref().is_some_and(|e| e.contains("cap") && e.contains("1 queued message waits") && e.contains("plan")), "{:?}", c.error);
+        // a replayed result (dashboard restart) changes nothing
+        c.error = None; c.busy = true;
+        c.on_message(&json!({ "type": "result", "is_error": false }), true);
+        assert_eq!(c.queue.len(), 1); assert!(c.error.is_none());
+        // credit, under the cap: the queue goes on as usual
+        let (tx2, _rx2) = channel::<ClientMsg>();
+        let mut c2 = Chat::new("s2".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx2), "h".into(), 0);
+        c2.credit = true; queued(&mut c2);
+        c2.on_message(&json!({ "type": "result", "is_error": false }), false);
+        assert!(c2.queue.is_empty() && c2.busy, "the queued message started");
+        // plan chat: the cap flag is irrelevant
+        let (tx3, _rx3) = channel::<ClientMsg>();
+        let mut c3 = Chat::new("s3".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx3), "h".into(), 0);
+        c3.cap_hit = true; queued(&mut c3);
+        c3.on_message(&json!({ "type": "result", "is_error": false }), false);
+        assert!(c3.queue.is_empty() && c3.busy);
+    }
+
+    #[test]
+    fn host_chat_file_keeps_the_billing_and_old_files_mean_plan() {
+        let hc = HostChat { session_id: "s".into(), credit: true, ..Default::default() };
+        assert!(serde_json::from_slice::<HostChat>(&serde_json::to_vec(&hc).unwrap()).unwrap().credit);
+        assert!(!serde_json::from_str::<HostChat>(r#"{"session_id":"s","cwd":"C:/p"}"#).unwrap().credit, "a file from before this feature is a plan chat");
     }
 }

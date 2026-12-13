@@ -23,7 +23,9 @@ const ANSI: [(u8, u8, u8); 16] = [
 // ---------- state the home view keeps
 /// One terminal of a project. `session` is the shared handle (cheap to clone); step 81 builds these from the backend's sessions.
 #[derive(Clone)]
-pub struct TermItem { pub id: String, pub project: String, pub title: String, pub session: Session }
+pub struct TermItem { pub id: String, pub project: String, pub title: String, pub session: Session,
+    /// The chat that runs its commands in this terminal (its Commands tab shows it live); None for a terminal the user opened.
+    pub chat: Option<String> }
 
 /// What the Terminal tab needs between frames. `items` is replaced by whoever owns the sessions; the view state is kept per id.
 #[derive(Clone, Default)]
@@ -166,8 +168,10 @@ pub fn show(ui: &mut egui::Ui, t: &mut TermsUi, project: &str, project_name: &st
             let it = &t.items[n];
             let mut label = if it.title.is_empty() { "terminal".to_string() } else { it.title.clone() };
             if label.chars().count() > 22 { label = label.chars().take(21).collect::<String>() + "…"; }
+            if it.chat.is_some() { label.push_str(" · chat"); }
             if !it.session.alive() { label.push_str(" (exited)"); }
-            if look::seg_item(ui, &label, Some(n) == sel, None).on_hover_text(&it.title).clicked() { out.push(HomeAction::SelectTerm(it.id.clone())); }
+            let tip = if it.chat.is_some() { format!("{}\nThis chat runs its commands here; it is also on the chat's Commands tab.", it.title) } else { it.title.clone() };
+            if look::seg_item(ui, &label, Some(n) == sel, None).on_hover_text(tip).clicked() { out.push(HomeAction::SelectTerm(it.id.clone())); }
             if look::button(ui, "✕", Btn::Ghost, true).on_hover_text("Close this terminal").clicked() { out.push(HomeAction::CloseTerm(it.id.clone())); }
             ui.add_space(4.0);
         }
@@ -183,6 +187,18 @@ pub fn show(ui: &mut egui::Ui, t: &mut TermsUi, project: &str, project_name: &st
     let item = &items[n];
     grid(ui, item, views.entry(item.id.clone()).or_default());
     out
+}
+
+/// The Commands tab of a chat that runs its commands in its own terminal: that terminal's grid (typing and Ctrl+C work like in the Terminal
+/// tab) under a one-line caption, filling the rest of `ui`. False (nothing drawn) when the chat has no terminal.
+pub fn show_chat(ui: &mut egui::Ui, t: &mut TermsUi, chat: &str, title: &str) -> bool {
+    let Some(n) = t.items.iter().position(|i| i.chat.as_deref() == Some(chat)) else { return false };
+    ui.label(egui::RichText::new(format!("{title}  ·  this chat's terminal, live (click it to type or press Ctrl+C)")).size(11.0).color(DIM2));
+    ui.add_space(4.0);
+    let TermsUi { items, views, .. } = t;
+    let item = &items[n];
+    grid(ui, item, views.entry(item.id.clone()).or_default());
+    true
 }
 
 /// A small button laid over the grid (right edge at `right`, top at `top`). Returns its rect + response; paint it after the grid with `paint_chip`.

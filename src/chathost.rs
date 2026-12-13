@@ -126,7 +126,9 @@ pub fn host_alive(info: &HostInfo) -> bool { crate::util::pid_alive(info.pid) &&
 /// Start a host for `exe` fully detached (no console, own process group, not in the dashboard's job).
 /// It also breaks away from any job the dashboard runs in (a terminal or IDE), so it never dies with that job;
 /// a job that forbids breakaway makes that spawn fail, so then it starts without the flag.
-pub fn spawn_detached(exe: &Path, id: &str, cwd: &str, claude_args: &[String]) -> std::io::Result<u32> {
+/// `credit`: the chat runs on the API credit; the host then puts the saved key in `claude`'s environment (read from the key file by the
+/// host itself, never passed on a command line). An older host build ignores the flag and starts the chat on the plan.
+pub fn spawn_detached(exe: &Path, id: &str, cwd: &str, claude_args: &[String], credit: bool) -> std::io::Result<u32> {
     use std::os::windows::process::CommandExt;
     // Run from a per-build copy, so a running host never locks the installed exe (the self-update has to replace it).
     let copy = host_exe_copy(&hosts_dir().join("bin"), exe);
@@ -136,7 +138,7 @@ pub fn spawn_detached(exe: &Path, id: &str, cwd: &str, claude_args: &[String]) -
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let build = |flags: u32| {
         let mut c = Command::new(exe);
-        c.args(["--chat-host", id, "--cwd", cwd, "--"]).args(claude_args)
+        c.args(["--chat-host", id, "--cwd", cwd]).args(credit.then_some("--api-credit")).arg("--").args(claude_args)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .creation_flags(flags | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | crate::util::CREATE_NO_WINDOW);
         c
@@ -332,16 +334,27 @@ fn client_session(s: TcpStream, last: &mut Option<u64>, q: &mut Queue, out: &std
     ended
 }
 
-/// `--chat-host <id> --cwd <dir> -- <claude args>`. None = the flag isn't there; Some(code) = run as a host, then exit with code.
+/// `--api-credit` before the `--` that starts claude's own arguments.
+pub fn host_credit_flag(args: &[String]) -> bool { args.iter().take_while(|a| *a != "--").any(|a| a == "--api-credit") }
+
+/// `--chat-host <id> --cwd <dir> [--api-credit] -- <claude args>`. None = the flag isn't there; Some(code) = run as a host, then exit with code.
 pub fn run_from_args(args: &[String]) -> Option<i32> {
     let i = args.iter().position(|a| a == "--chat-host")?;
     let id = args.get(i + 1)?.clone();
     let cwd = args.iter().position(|a| a == "--cwd").and_then(|j| args.get(j + 1)).cloned().unwrap_or_default();
-    let rest: Vec<&String> = args.iter().skip_while(|a| *a != "--").skip(1).collect();
-    let mut cmd = crate::util::claude_cmd();
-    cmd.args(rest);
-    if !cwd.is_empty() { cmd.current_dir(&cwd); }
+    let key = if host_credit_flag(args) { crate::anthropic::chat_key() } else { None };
+    // Never a silent plan chat under a credit label: the key was removed since the dashboard chose it, so this host doesn't start.
+    if host_credit_flag(args) && key.is_none() { let _ = std::fs::write(err_path(&hosts_dir(), &id), "No API key is saved, so this chat can't run on the API credit. Choose Plan, or save a key again."); return Some(1); }
+    let cmd = host_claude_cmd(args, &cwd, key.as_deref());
     Some(run_host(HostOpts { dir: hosts_dir(), id, cmd, grace: EXIT_GRACE }))
+}
+
+/// The `claude` command a host runs: `key` (only given to a host started with `--api-credit`) goes in its environment, nowhere else.
+fn host_claude_cmd(args: &[String], cwd: &str, key: Option<&str>) -> Command {
+    let mut cmd = crate::util::claude_cmd_with_key(key);
+    cmd.args(args.iter().skip_while(|a| *a != "--").skip(1));
+    if !cwd.is_empty() { cmd.current_dir(cwd); }
+    cmd
 }
 
 pub struct HostOpts { pub dir: PathBuf, pub id: String, pub cmd: Command, pub grace: Duration }
@@ -629,6 +642,27 @@ impl NoWindow for Command { fn creation_flags_no_window(&mut self) -> &mut Self 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credit_flag_is_read_only_before_the_claude_arguments() {
+        use super::host_credit_flag;
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(host_credit_flag(&v(&["--chat-host", "id", "--cwd", "C:\\p", "--api-credit", "--", "-p"])));
+        assert!(!host_credit_flag(&v(&["--chat-host", "id", "--cwd", "C:\\p", "--", "-p"])));
+        assert!(!host_credit_flag(&v(&["--chat-host", "id", "--", "--api-credit"])), "after `--` it is claude's own argument");
+    }
+
+    #[test]
+    fn only_a_credit_host_gets_the_key_and_never_on_the_command_line() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let env = |c: &std::process::Command| c.get_envs().find(|(k, _)| *k == "ANTHROPIC_API_KEY").map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        let plan = super::host_claude_cmd(&v(&["--chat-host", "id", "--cwd", "C:/p", "--", "-p", "--model", "haiku"]), "", None);
+        assert_eq!(env(&plan), Some(None), "a plan host strips the variable");
+        assert_eq!(plan.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["-p", "--model", "haiku"], "only claude's own arguments are passed on");
+        let credit = super::host_claude_cmd(&v(&["--chat-host", "id", "--cwd", "C:/p", "--api-credit", "--", "-p"]), "", Some("sk-ant-test"));
+        assert_eq!(env(&credit), Some(Some("sk-ant-test".into())));
+        assert!(credit.get_args().all(|a| !a.to_string_lossy().contains("sk-ant")), "the key is never an argument");
+    }
+
     #[test]
     fn idle_limit() {
         use super::*;

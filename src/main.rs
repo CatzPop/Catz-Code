@@ -1,6 +1,7 @@
 // Catz Code: a native control panel for all your Claude Code sessions.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anthropic;
 mod attach;
 mod changes;
 mod gate;
@@ -15,7 +16,6 @@ mod board;
 #[allow(dead_code)]
 mod board_metro;
 #[allow(dead_code)]
-mod comfy;
 mod chat;
 mod chathost;
 #[allow(dead_code)]
@@ -44,7 +44,6 @@ mod transcript;
 mod ui;
 mod update;
 mod history;
-mod images_view;
 mod usage;
 mod util;
 
@@ -251,17 +250,24 @@ impl Shot {
         let t = self.started.elapsed().as_secs_f32();
         if t > 1.0 { if let Some([w, h]) = self.resize.take() { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h))); } }
         if !snap.ready && t < 20.0 { return; }
-        if ui.sel == ui::Sel::None && self.view != "overview" && t > 0.5 {
-            match self.view.as_str() {
-                "new" => { let p = snap.projects.first().map(|p| p.path.clone()).unwrap_or_default(); ui.select(ui::Sel::New(p)); }
-                "board" => ui.select(ui::Sel::Board(String::new())), // the dev board: the first board with work left
-                "usage" => ui.select(ui::Sel::Usage),
-                "images" => ui.select(ui::Sel::Images),
-                v => {
-                    // "first" = the busiest/most recent live session; anything else is a session id.
-                    let id = if v == "first" { snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone()) } else { Some(v.to_string()) };
-                    if let Some(id) = id { ui.select(ui::Sel::Session(id)); }
-                }
+        if ui.panes.views == [ui::Sel::None, ui::Sel::None] && self.view != "overview" && t > 0.5 {
+            // Two panes: `a+b` opens a, then b (a chat as b opens beside, in the second pane).
+            // "first" = the busiest/most recent live session, "second" = the most recent other one; anything else is a session id.
+            let first = snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone());
+            let second = snap.sessions.iter().filter(|s| Some(&s.session_id) != first.as_ref()).max_by(|a, b| (a.live, a.last_ts).partial_cmp(&(b.live, b.last_ts)).unwrap()).map(|s| s.session_id.clone());
+            let project = snap.projects.first().map(|p| p.path.clone()).unwrap_or_default();
+            for (k, v) in self.view.split('+').enumerate() {
+                let s = match v {
+                    "new" => ui::Sel::New(project.clone()),
+                    "board" => ui::Sel::Board(String::new()), // the dev board: the first board with work left
+                    "usage" => ui::Sel::Usage,
+                    "git" => ui::Sel::Git(String::new()), // the Git pane: the first repo that needs something
+                    "term" => ui::Sel::Term(project.clone()), // the first project's terminals
+                    "first" => match &first { Some(id) => ui::Sel::Session(id.clone()), None => continue },
+                    "second" => match &second { Some(id) => ui::Sel::Session(id.clone()), None => continue },
+                    id => ui::Sel::Session(id.to_string()),
+                };
+                match s { ui::Sel::Session(id) if k > 0 => ui.open_beside(&id), s => ui.select(s) }
             }
             self.started = std::time::Instant::now() - std::time::Duration::from_secs(2); // give the feed a moment
             if ui.demo.is_some() { // toasts only live in memory and expire after 4-7 s; the shot is taken ~2.5 s from now
@@ -287,7 +293,7 @@ impl App {
         let notices: Vec<_> = self.b.notices.lock().unwrap().drain(..).collect();
         if notices.is_empty() { return; }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false)) && self.shown;
-        let viewing = |id: &str| matches!(&self.ui.sel, ui::Sel::Session(s) if s == id);
+        let viewing = |id: &str| self.ui.panes.views.iter().any(|v| matches!(v, ui::Sel::Session(s) if s == id));
         let relevant: Vec<_> = notices.iter().filter(|n| !(focused && viewing(&n.session_id))).collect();
         if relevant.is_empty() { return; }
         // Sound only (the user asked for no popup cards or toasts for these, 2026-11-19).
@@ -497,7 +503,7 @@ fn selftest() {
         std::thread::sleep(Duration::from_millis(100));
     };
     println!("chat started: {id}");
-    b.select(Some(id.clone()));
+    b.select(vec![id.clone()]);
     let t1 = Instant::now();
     let mut answered = false;
     loop {
@@ -509,7 +515,7 @@ fn selftest() {
         if t1.elapsed() > Duration::from_secs(120) { println!("timed out (busy={busy}, err={err:?})"); break; }
     }
     std::thread::sleep(Duration::from_millis(800));
-    let f = b.feed.read().unwrap().clone();
+    let f = b.feed_for(&id);
     println!("feed for open chat ({} items, model {:?}):", f.feed.len(), f.model);
     for m in &f.feed { println!("  {:?}: {}{}", m.kind, util::clip(&m.text, 100), if m.done { " ✓" } else { "" }); }
     b.chat_close(&id);
@@ -659,6 +665,9 @@ fn main() -> eframe::Result {
             let mut ui_state = ui::Ui::new(b.clone());
             // --demo [perm|ask] (only with --shot): fake pending cards, subagents and toasts, drawn by the UI only.
             ui_state.demo = args.iter().position(|a| a == "--demo").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned().unwrap_or_else(|| "all".into()));
+            // --side-scale <percent> / --side-w <px> (only with --shot): the sidebar's size for the picture (100..180 / 200 and up), whatever ui-prefs say.
+            let num = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
+            ui_state.set_side(num("--side-scale").map(|p| p / 100.0), num("--side-w"));
             let mut view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| "overview".into());
             // --view home|home-<view> still work: every view is the home view now, "home-" is just dropped.
             if view == "home" { view = "overview".into(); } else if let Some(v) = view.strip_prefix("home-") { view = v.to_string(); }

@@ -2,6 +2,18 @@ use super::*;
 
 
 impl Backend {
+    // ---------- Anthropic API key (settings) ----------
+    /// The settings' Test button: one tiny Haiku call on a worker thread; the toast says ok or the API's error type (never the key).
+    pub fn api_key_test(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return self.toast("API calls are off in a no-tokens run", true); }
+        self.toast("Testing the API key…", false);
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            let r = crate::anthropic::test();
+            if let Some(b) = me.upgrade() { match r { Ok(()) => b.toast("API key works (ok)", false), Err(kind) => b.toast(format!("API key test failed: {kind}"), true) } }
+        });
+    }
+
     // ---------- Fable weekly limit ----------
     pub(super) fn maybe_check_fable(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
@@ -107,14 +119,22 @@ impl Backend {
     pub fn resume_in_terminal(&self, id: &str, cwd: &str, name: &str) {
         if self.is_live_elsewhere(id) || self.chats.get(id).is_some_and(|c| c.lock().unwrap().alive) { return self.toast("That session is still running in another window", true); }
         if !is_dir(cwd) { return self.toast("Folder not found", true); }
+        if self.open_in_app(cwd, &["--resume", id], name) { return; }
         self.open_terminal(cwd, &["--resume".into(), id.into()], name);
         self.toast("Resuming in a terminal", false);
     }
 
     pub fn attach(&self, bg_id: &str, cwd: &str, name: &str) {
         let cwd = if is_dir(cwd) { cwd.to_string() } else { home().to_string_lossy().into_owned() };
+        if self.open_in_app(&cwd, &["attach", bg_id], name) { return; }
         self.open_terminal(&cwd, &["attach".into(), bg_id.into()], name);
         self.toast("Opening session in a terminal", false);
+    }
+
+    /// Run `claude <args>` in a Terminal-tab session of the project holding `cwd`. False = couldn't start one (fall back to wt.exe).
+    fn open_in_app(&self, cwd: &str, args: &[&str], name: &str) -> bool {
+        let cmd = super::terms::claude_cmdline(&claude_bin().to_string_lossy(), args);
+        self.term_open_cmd(&self.project_of(cwd), cwd, Some(cmd), Some(name.to_string()))
     }
 
     pub fn open_folder(&self, cwd: &str) {

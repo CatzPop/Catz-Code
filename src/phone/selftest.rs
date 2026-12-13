@@ -41,6 +41,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let n = v["sessions"].as_array().map_or(0, |a| a.len());
     check("state", st.contains("200") && v["ready"] == true, format!("{st} · {n} sessions"));
+    check("state never carries the API key", crate::anthropic::stored_key_absent_from(&body), String::new());
     check("state has links/topics/plans/console", v["links"].is_array() && v["topics"].is_object() && v["plans"].is_object() && v["console"].is_object(), String::new());
     let (st, _) = get(&format!("/api/feed?t={t}&id=..%2F..%2Fsecret"));
     check("bad id refused", st.contains("404"), st);

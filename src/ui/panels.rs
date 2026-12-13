@@ -10,9 +10,11 @@ impl Ui {
         let mut mode = self.prefs.mode.clone();
         let mut effort = self.new_effort.clone();
         let mut area = self.new_area.clone();
+        let mut terminal = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("nc_terminal"))).unwrap_or(false); // the "visible terminal" switch: off by default, per new chat
         let pname = snap.projects.iter().find(|p| p.path == project).map(|p| p.name.clone()).unwrap_or_else(|| if project.is_empty() { "a project".into() } else { basename(&project) });
         let mut sent = false;
         let mut dir_act = DirAct::None;
+        self.pane_head(ui, "New chat", |_, ui| { ui.add(egui::Label::new(RichText::new(&project).family(egui::FontFamily::Monospace).size(11.5).color(DIM2)).truncate()); });
         egui::Panel::bottom("nc_composer").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 22, right: 22, top: 8, bottom: 16 })).show(ui, |ui| {
             let w = ui.available_width().min(860.0);
             let pad = ((ui.available_width() - w) / 2.0).max(0.0);
@@ -31,6 +33,7 @@ impl Ui {
                     let projects = &snap.projects;
                     let (pr, mo, md, da, ef, area) = (&mut project, &mut model, &mut mode, &mut dir_act, &mut effort, &mut area);
                     let nd = self.new_dirs.clone();
+                    let (term_id, tm) = (egui::Id::new("nc_terminal"), &mut terminal);
                     sent = !self.starting && self.composer(ui, &key, false, false, |ui| {
                         *da = folders_combo(ui, "nc_proj", pr, &nd, projects, true);
                         let names: Vec<&str> = snap.topics.roots(pr).iter().map(|n| n.name.as_str()).collect();
@@ -52,7 +55,9 @@ impl Ui {
                         egui::ComboBox::from_id_salt("nc_effort").selected_text(el).show_ui(ui, |ui| {
                             for (v, l) in EFFORTS { if ui.selectable_label(ef.as_str() == v, l).clicked() { *ef = v.into(); } }
                         });
+                        ui.checkbox(tm, "Run commands in a visible terminal").on_hover_text("Claude's Bash and PowerShell are turned off; its commands run in a terminal you can watch and step into. Kept for this chat when it is resumed.");
                     });
+                    ui.ctx().data_mut(|d| d.insert_temp(term_id, terminal));
                 });
             });
         });
@@ -75,7 +80,8 @@ impl Ui {
             let area = std::mem::take(&mut self.new_area);
             self.new_pending = Some(area.clone());
             let effort = Some(std::mem::take(&mut self.new_effort)).filter(|e| !e.is_empty());
-            self.b.chat_send_area(None, &text, images, Some(&project), Some(self.prefs.mode.clone()), model, self.new_dirs.clone(), effort, area, &key);
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("nc_terminal"), false));
+            self.b.chat_send_area_t(None, &text, images, Some(&project), Some(self.prefs.mode.clone()), model, self.new_dirs.clone(), effort, area, terminal, &key);
         }
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin::symmetric(22, 0))).show(ui, |ui| {
             ui.add_space(((ui.available_height() - 250.0) / 2.0).max(24.0));
@@ -114,7 +120,8 @@ impl Ui {
                 }
             });
         });
-        if let Sel::New(p) = &self.sel { if *p != project { self.prefs.new_project = project.clone(); self.prefs.save(); self.sel = Sel::New(project); } }
+        let i = self.cur_pane;
+        if let Sel::New(p) = &self.panes.views[i] { if *p != project { self.prefs.new_project = project.clone(); self.prefs.save(); self.panes.views[i] = Sel::New(project); } }
     }
 
     // ---------- token usage ----------
@@ -131,30 +138,23 @@ impl Ui {
             Bar { label: if m == 0 { "now".into() } else { format!("-{m}m") }, tip: if m == 0 { "Last 5 minutes".into() } else { format!("{m}–{} min ago", m + 5) }, w: w.clone() }
         }).collect();
         let ranges: [(&str, &str, &[Bar]); 5] = [("Last hour", "per 5 minutes", &hour), ("Last 24 hours", "per hour", &h.hours24), ("Last 7 days", "per day", &h.days7), ("Last 30 days", "per day", &h.days30), ("Last 12 months", "per month", &h.months12)];
+        // The pane's header row: title, Output / All tokens, how far back the counts go.
+        self.pane_head(ui, "Token usage", |me, ui| {
+            if chip(ui, "Output", !all, None).on_hover_text("Tokens Claude wrote").clicked() { me.usage_all = false; }
+            if chip(ui, "All tokens", all, None).on_hover_text("Input + output + cache write + cache read").clicked() { me.usage_all = true; }
+            if !h.loaded { ui.add(egui::Spinner::new().size(12.0)); }
+            let off = crate::history::local_offset_ms();
+            let note = match h.since {
+                _ if !h.loaded => "Reading your transcripts for the first time…".to_string(),
+                Some(t) => format!("Counted since {}. Claude Code deletes transcripts after about 30 days; Catz Code keeps these totals.", crate::history::fmt_day(t, off)),
+                None => "No usage counted yet.".to_string(),
+            };
+            ui.add(egui::Label::new(RichText::new(&note).size(12.0).color(DIM)).truncate()).on_hover_text(&note);
+        });
         egui::ScrollArea::vertical().id_salt("usage").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(Margin::symmetric(22, 18)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Token usage").font(bold(21.0)).color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if chip(ui, "All tokens", all, None).on_hover_text("Input + output + cache write + cache read").clicked() { self.usage_all = true; }
-                        if chip(ui, "Output", !all, None).on_hover_text("Tokens Claude wrote").clicked() { self.usage_all = false; }
-                    });
-                });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if !h.loaded { ui.add(egui::Spinner::new().size(12.0)); }
-                    let off = crate::history::local_offset_ms();
-                    let note = match h.since {
-                        _ if !h.loaded => "Reading your transcripts for the first time…".to_string(),
-                        Some(t) => format!("Counted since {}. Claude Code deletes transcripts after about 30 days; Catz Code keeps these totals.", crate::history::fmt_day(t, off)),
-                        None => "No usage counted yet.".to_string(),
-                    };
-                    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(DIM)).wrap()); // wraps in the home view's narrower side panel
-                });
-                ui.add_space(14.0);
+            egui::Frame::new().inner_margin(Margin::symmetric(22, 14)).show(ui, |ui| {
                 let gap = 10.0;
-                let tw = ((ui.available_width() - gap * 4.0) / 5.0).max(112.0);
+                let tw = ((ui.available_width() - gap * 4.0 - 2.0) / 5.0).floor().max(112.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
                     for (i, (label, _, bars)) in ranges.iter().enumerate() {
@@ -163,23 +163,31 @@ impl Ui {
                         if range_tile(ui, tw, label, &fmt_tokens(val(&w)), unit, &note, self.usage_range == i).clicked() { self.usage_range = i; }
                     }
                 });
-                ui.add_space(18.0);
-                let (label, per, bars) = ranges[self.usage_range.min(4)];
-                caps(ui, &format!("{label} · {} {per}", if all { "all tokens" } else { "output tokens" }), DIM);
-                ui.add_space(6.0);
-                let data: Vec<(String, String, u64)> = bars.iter().map(|b| (b.label.clone(), format!("{}\n{}{unit} · {} requests", b.tip, fmt_tokens(val(&b.w)), b.w.requests), val(&b.w))).collect();
-                bar_chart(ui, egui::Id::unique(("usage-chart", self.usage_range)), &data, 230.0, fmt_tokens);
-                ui.add_space(16.0);
-                let w = total(bars);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    let sw = 150.0;
-                    stat_tile(ui, sw, "Output", &fmt_tokens(w.output), "written", ACCENT2).on_hover_text("Tokens Claude wrote");
-                    stat_tile(ui, sw, "Input", &fmt_tokens(w.input), "new", BUSY).on_hover_text("New, uncached input tokens");
-                    stat_tile(ui, sw, "Cache write", &fmt_tokens(w.cache_write), "", PINK).on_hover_text("Input written to the prompt cache");
-                    stat_tile(ui, sw, "Cache read", &fmt_tokens(w.cache_read), "", CYAN).on_hover_text("Earlier context read back from the prompt cache each turn");
-                    stat_tile(ui, sw, "Requests", &w.requests.to_string(), "", DIM).on_hover_text("Model responses");
-                });
+                ui.add_space(14.0);
+                let sel = self.usage_range.min(4);
+                let mk = |bars: &[Bar]| -> Vec<(String, String, u64)> { bars.iter().map(|b| (b.label.clone(), format!("{}\n{}{unit} · {} requests", b.tip, fmt_tokens(val(&b.w)), b.w.requests), val(&b.w))).collect() };
+                // The height the user dragged the chart to (saved in ui-prefs); tall enough = a second chart, the next longer range.
+                let saved = crate::look::box_height(ui.ctx(), "usage").unwrap_or(0.0);
+                let two = saved >= 330.0 && sel < 4;
+                let one_h = if two { ((saved - 40.0) / 2.0).max(140.0) } else { saved.max(190.0) - 40.0 };
+                let top = ui.cursor().top();
+                let n = if two { 2 } else { 1 };
+                for k in 0..n {
+                    let (label, per, bars) = ranges[sel + k];
+                    let w = total(bars);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                        caps(ui, &format!("{label} · {} {per}", if all { "all tokens" } else { "output tokens" }), DIM);
+                        for (name, v, col) in [("Output", fmt_tokens(w.output), ACCENT2), ("Input", fmt_tokens(w.input), BUSY), ("Cache write", fmt_tokens(w.cache_write), PINK), ("Cache read", fmt_tokens(w.cache_read), CYAN), ("Requests", w.requests.to_string(), DIM)] {
+                            ui.label(RichText::new(format!("{name} {v}")).size(11.5).color(col));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    bar_chart(ui, egui::Id::unique(("usage-chart", sel + k)), &mk(bars), one_h, fmt_tokens);
+                    ui.add_space(10.0);
+                }
+                let edge = egui::Rect::from_min_max(egui::Pos2::new(ui.min_rect().left(), top), egui::Pos2::new(ui.min_rect().right(), ui.cursor().top() - 6.0));
+                crate::look::size_grip(ui, "usage", edge, edge.height(), false, 190.0, 900.0);
             });
         });
     }

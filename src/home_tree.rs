@@ -22,10 +22,10 @@ pub fn status_color(s: Status, failed: bool) -> Color32 {
     match s { Status::Need => YOU, Status::Work => BUSY, Status::Wait => crate::look::CYAN, Status::Done => OK, Status::Planned => MAYBE }
 }
 pub fn fibre_color(k: FibreKind) -> Color32 {
-    match k { FibreKind::Need => YOU, FibreKind::Work => BUSY, FibreKind::Done => OK, FibreKind::Plan => MAYBE, FibreKind::Thread => Color32::from_rgb(0x9a, 0xa3, 0xb8) }
+    match k { FibreKind::Need => YOU, FibreKind::Work => BUSY, FibreKind::Done => OK, FibreKind::Plan => MAYBE, FibreKind::Thread => Color32::from_rgb(0x9a, 0xa3, 0xb8), FibreKind::Fail => BAD }
 }
 /// Resting opacity of a fibre's core line.
-fn fibre_core_alpha(k: FibreKind) -> f32 { match k { FibreKind::Need => 0.55, FibreKind::Work => 0.5, FibreKind::Plan => 0.32, FibreKind::Done => 0.26, FibreKind::Thread => 0.14 } }
+fn fibre_core_alpha(k: FibreKind) -> f32 { match k { FibreKind::Need => 0.7, FibreKind::Work => 0.62, FibreKind::Plan => 0.32, FibreKind::Done => 0.38, FibreKind::Fail => 0.5, FibreKind::Thread => 0.14 } }
 /// Fibres with moving light: only the active ones.
 pub fn has_light(k: FibreKind) -> bool { matches!(k, FibreKind::Need | FibreKind::Work) }
 
@@ -123,60 +123,63 @@ pub const GIT_CHANGED: Color32 = YOU;
 pub const GIT_PUSH: Color32 = BUSY;
 pub const GIT_PULL: Color32 = MAYBE;
 /// A tinted count badge (sign + number, several in one for "diverged") whose right edge is at `right`. Returns its width.
-pub fn git_badge(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>)], col: Color32) -> f32 {
-    let font = semibold(10.0);
+/// `k` = the sidebar's size factor (1.0 = the base size).
+pub fn git_badge(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>)], col: Color32, k: f32) -> f32 {
+    let font = semibold(10.0 * k);
     let gs: Vec<Option<Arc<Galley>>> = parts.iter().map(|(_, n)| n.map(|n| p.layout_no_wrap(n.to_string(), font.clone(), col))).collect();
-    let w: f32 = 10.0 + gs.iter().map(|g| 8.0 + g.as_ref().map_or(0.0, |g| g.size().x + 2.0)).sum::<f32>() + 5.0 * (parts.len() as f32 - 1.0).max(0.0);
-    let r = Rect::from_min_size(pos2(right - w, cy - 7.5), vec2(w, 15.0));
-    p.rect_filled(r, 5.0, alpha(col, 0.14));
-    let mut x = r.min.x + 5.0;
-    let s = Stroke::new(1.3, col);
+    let w: f32 = (10.0 + 8.0 * parts.len() as f32 + 2.0 * gs.iter().flatten().count() as f32 + 5.0 * (parts.len() as f32 - 1.0).max(0.0)) * k + gs.iter().flatten().map(|g| g.size().x).sum::<f32>();
+    let r = Rect::from_min_size(pos2(right - w, cy - 7.5 * k), vec2(w, 15.0 * k));
+    p.rect_filled(r, 5.0 * k, alpha(col, 0.14));
+    let mut x = r.min.x + 5.0 * k;
+    let s = Stroke::new(1.3 * k.sqrt(), col);
     for ((m, _), g) in parts.iter().zip(gs) {
-        let c = pos2(x + 4.0, cy);
+        let c = pos2(x + 4.0 * k, cy);
+        let v = |dx: f32, dy: f32| pos2(c.x + dx * k, c.y + dy * k);
         match m {
-            Mark::Dot => { p.circle_filled(c, 2.6, col); }
-            Mark::Up => { p.line_segment([pos2(c.x, c.y + 3.5), pos2(c.x, c.y - 3.5)], s); poly(p, vec![pos2(c.x - 2.6, c.y - 0.9), pos2(c.x, c.y - 3.5), pos2(c.x + 2.6, c.y - 0.9)], s); }
-            Mark::Down => { p.line_segment([pos2(c.x, c.y - 3.5), pos2(c.x, c.y + 3.5)], s); poly(p, vec![pos2(c.x - 2.6, c.y + 0.9), pos2(c.x, c.y + 3.5), pos2(c.x + 2.6, c.y + 0.9)], s); }
-            Mark::Check => { poly(p, vec![pos2(c.x - 3.0, c.y), pos2(c.x - 0.8, c.y + 2.4), pos2(c.x + 3.2, c.y - 2.6)], s); }
+            Mark::Dot => { p.circle_filled(c, 2.6 * k, col); }
+            Mark::Up => { p.line_segment([v(0.0, 3.5), v(0.0, -3.5)], s); poly(p, vec![v(-2.6, -0.9), v(0.0, -3.5), v(2.6, -0.9)], s); }
+            Mark::Down => { p.line_segment([v(0.0, -3.5), v(0.0, 3.5)], s); poly(p, vec![v(-2.6, 0.9), v(0.0, 3.5), v(2.6, 0.9)], s); }
+            Mark::Check => { poly(p, vec![v(-3.0, 0.0), v(-0.8, 2.4), v(3.2, -2.6)], s); }
         }
-        x += 8.0;
-        if let Some(g) = g { let gw = g.size().x; p.galley(pos2(x + 2.0, cy - g.size().y / 2.0), g, col); x += gw + 2.0; }
-        x += 5.0;
+        x += 8.0 * k;
+        if let Some(g) = g { let gw = g.size().x; p.galley(pos2(x + 2.0 * k, cy - g.size().y / 2.0), g, col); x += gw + 2.0 * k; }
+        x += 5.0 * k;
     }
     w
 }
 /// The badges of a git line, painted right to left from `right`: changed, to push, to pull (one red badge when diverged), or a check. Returns the x left of them.
-pub fn git_badges(p: &Painter, right: f32, cy: f32, g: &GitLine) -> f32 {
+pub fn git_badges(p: &Painter, right: f32, cy: f32, g: &GitLine, k: f32) -> f32 {
     let mut x = right;
-    if g.ahead > 0 && g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead)), (Mark::Down, Some(g.behind))], BAD) + 4.0; }
+    if g.ahead > 0 && g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead)), (Mark::Down, Some(g.behind))], BAD, k) + 4.0 * k; }
     else {
-        if g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Down, Some(g.behind))], GIT_PULL) + 4.0; }
-        if g.ahead > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead))], GIT_PUSH) + 4.0; }
+        if g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Down, Some(g.behind))], GIT_PULL, k) + 4.0 * k; }
+        if g.ahead > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead))], GIT_PUSH, k) + 4.0 * k; }
     }
-    if g.changed > 0 { x -= git_badge(p, x, cy, &[(Mark::Dot, Some(g.changed as u32))], GIT_CHANGED) + 4.0; }
-    if g.changed == 0 && g.ahead == 0 && g.behind == 0 { x -= git_badge(p, x, cy, &[(Mark::Check, None)], OK) + 4.0; }
+    if g.changed > 0 { x -= git_badge(p, x, cy, &[(Mark::Dot, Some(g.changed as u32))], GIT_CHANGED, k) + 4.0 * k; }
+    if g.changed == 0 && g.ahead == 0 && g.behind == 0 { x -= git_badge(p, x, cy, &[(Mark::Check, None)], OK, k) + 4.0 * k; }
     x
 }
 
-fn draw_fibre(p: &Painter, f: &Fibre, phase: f32, time: f32, animate: &mut bool) {
+fn draw_fibre(p: &Painter, f: &Fibre, phase: f32, time: f32, animate: &mut bool, k: f32) {
     let col = fibre_color(f.kind);
     let pts = flatten(f, FIBRE_STEPS);
-    if f.kind != FibreKind::Thread { poly(p, pts.clone(), Stroke::new(4.5, alpha(col, 0.05))); }
-    poly(p, pts.clone(), Stroke::new(if f.kind == FibreKind::Thread { 1.0 } else { 1.4 }, alpha(col, fibre_core_alpha(f.kind))));
+    if f.kind != FibreKind::Thread { poly(p, pts.clone(), Stroke::new(4.5 * k, alpha(col, 0.05))); }
+    poly(p, pts.clone(), Stroke::new((if f.kind == FibreKind::Thread { 1.0 } else { 1.4 }) * k.sqrt(), alpha(col, fibre_core_alpha(f.kind))));
     if has_light(f.kind) {
         *animate = true;
         let t = light_t(time, if f.kind == FibreKind::Need { 0.22 } else { 0.32 }, phase);
         // short bright trail ending at the light
         let trail: Vec<Pos2> = (0..=6).map(|i| f.at((t - 0.07 * (6 - i) as f32 / 6.0).max(0.0))).collect();
-        for (i, w) in trail.windows(2).enumerate() { p.line_segment([w[0], w[1]], Stroke::new(1.8, alpha(col, 0.15 + 0.7 * (i as f32 + 1.0) / 6.0))); }
+        for (i, w) in trail.windows(2).enumerate() { p.line_segment([w[0], w[1]], Stroke::new(1.8 * k.sqrt(), alpha(col, 0.15 + 0.7 * (i as f32 + 1.0) / 6.0))); }
         let head = f.at(t);
-        p.circle_filled(head, 5.0, alpha(col, 0.12));
-        p.circle_filled(head, 2.1, alpha(Color32::WHITE, 0.9));
+        p.circle_filled(head, 5.0 * k, alpha(col, 0.12));
+        p.circle_filled(head, 2.1 * k, alpha(Color32::WHITE, 0.9));
     }
 }
 
-fn draw_dashed(p: &Painter, pts: &[Pos2], col: Color32, width: f32, offset: f32) {
-    for (a, b) in dash_segments(pts, 6.0, 4.0, offset) { p.line_segment([a, b], Stroke::new(width, col)); }
+fn draw_dashed(p: &Painter, pts: &[Pos2], col: Color32, width: f32, offset: f32) { draw_dashed_k(p, pts, col, width, offset, 1.0) }
+fn draw_dashed_k(p: &Painter, pts: &[Pos2], col: Color32, width: f32, offset: f32, k: f32) {
+    for (a, b) in dash_segments(pts, 6.0 * k, 4.0 * k, offset) { p.line_segment([a, b], Stroke::new(width, col)); }
 }
 
 fn draw_now_icon(p: &Painter, c: Pos2, icon: NowIcon, col: Color32) {
@@ -209,9 +212,39 @@ fn project_menu(ui: &mut Ui, out: &mut Vec<HomeAction>, path: &str, name: &str, 
 /// Is `area` a real topic of `project` (so it can be renamed / deleted)?
 pub fn is_topic(l: &Layout, project: &str, area: &str) -> bool { !area.is_empty() && l.area_names.get(project).is_some_and(|v| v.iter().any(|n| n.eq_ignore_ascii_case(area))) }
 
+/// Short text on the right of a sidebar chat row: what it waits on ("" = nothing), its colour.
+pub fn row_wait(c: &ChatBox) -> (String, Color32) {
+    if c.failed { return ("stopped early".into(), BAD); }
+    let first = c.wait.split(" · ").next().unwrap_or("").to_string();
+    match c.status {
+        Status::Need => (if first.is_empty() { "needs you".into() } else { first }, YOU),
+        Status::Wait => (first, crate::look::CYAN),
+        _ => (first, alpha(DIM, 0.9)),
+    }
+}
+
+/// Hover text of a sidebar chat row: all the facts the 19 px row has no room for.
+pub fn row_tip(c: &ChatBox) -> String {
+    let mut v = vec![c.title.clone()];
+    if !c.wait.is_empty() { v.push(c.wait.clone()); }
+    let sub = card_sub(c, false);
+    if !sub.is_empty() { v.push(sub); }
+    if c.age != "now" { v.push(format!("last active {} ago", c.age)); }
+    v.join("\n")
+}
+
+/// One text line whose RIGHT end is at `right`. Returns its width.
+fn rline(p: &Painter, right: f32, cy: f32, text: &str, font: FontId, color: Color32, w: f32) -> f32 {
+    let g = fit(p, text, font, color, w, 1);
+    let sz = g.size();
+    p.galley(pos2(right - sz.x, cy - sz.y / 2.0), g, color);
+    sz.x
+}
+
 // ---------- the painter
 /// Paint the layout inside `ui` (allocates `layout.size`; put it in a scroll area) and return what the user did.
 /// `st` is only touched for the link drag (`drag_begin/move/end/cancel`); selection etc. is for the caller to `apply`.
+/// Tree mode paints the sidebar outline (project rows, area captions, 19 px chat rows, vines, chips); status mode paints cards in columns.
 pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
     let mut out: Vec<HomeAction> = vec![];
     let (resp, p) = ui.allocate_painter(layout.size, Sense::hover());
@@ -222,11 +255,13 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     let time = ui.input(|i| i.time) as f32;
     let idb = ui.scope_id().with("home_tree");
     let status_mode = layout.mode == Mode::Status;
+    let side = !status_mode;
+    let k = layout.k();
     let mut animate = false;
 
     if let Some(id) = st.scroll_to.take() { if let Some(c) = layout.chat(&id) { ui.scroll_to_rect(rr(c.rect).expand2(vec2(0.0, 24.0)), None); } }
 
-    // headers
+    // headers (status mode: the three columns)
     for h in &layout.headers {
         let pos = at(h.pos);
         let mut x = pos.x;
@@ -236,12 +271,19 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         p.galley(pos2(x, pos.y), g, DIM);
         if let Some(n) = h.count { p.text(pos2(x + w + 8.0, pos.y), Align2::LEFT_TOP, n.to_string(), FontId::proportional(10.5), alpha(DIM, 0.6)); }
     }
-    if layout.links_hidden > 0 { p.text(at(pos2(layout.size.x - X_P, 12.0)), Align2::RIGHT_TOP, format!("{} link{} hidden (folded)", layout.links_hidden, if layout.links_hidden == 1 { "" } else { "s" }), FontId::proportional(10.5), alpha(DIM, 0.6)); }
-    if layout.no_match { p.text(at(pos2(X_P, TOP + 8.0)), Align2::LEFT_TOP, "No chats match the search or filters.", FontId::proportional(13.0), alpha(DIM, 0.8)); }
-    if layout.empty { p.text(at(pos2(X_P, TOP + 8.0)), Align2::LEFT_TOP, "No chats yet. Start one from the + button.", FontId::proportional(13.0), alpha(DIM, 0.8)); }
+    if layout.links_hidden > 0 {
+        let t = format!("{} link{} hidden (folded)", layout.links_hidden, if layout.links_hidden == 1 { "" } else { "s" });
+        if side { p.text(at(pos2(10.0 * k, layout.size.y - 22.0 * k)), Align2::LEFT_TOP, t, FontId::proportional(10.5 * k), alpha(DIM, 0.6)); }
+        else { p.text(at(pos2(layout.size.x - X_P, 12.0)), Align2::RIGHT_TOP, t, FontId::proportional(10.5), alpha(DIM, 0.6)); }
+    }
+    let msg_at = if side { pos2(10.0 * k, 10.0 * k) } else { pos2(X_P, 46.0) };
+    if layout.no_match { p.text(at(msg_at), Align2::LEFT_TOP, "No chats match the search or filters.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(DIM, 0.8)); }
+    if layout.empty { p.text(at(msg_at), Align2::LEFT_TOP, "No chats yet. Start one from the + button.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(DIM, 0.8)); }
 
-    // fibres
-    for f in &layout.fibres { if rr(fibre_bounds(f)).intersects(clip) { let g = Fibre { from: at(f.from), c1: at(f.c1), c2: at(f.c2), to: at(f.to), kind: f.kind }; draw_fibre(&p, &g, fibre_phase(f), time, &mut animate); } }
+    // fibres: the quiet ones first, so a trunk shared by several vines shows the busiest colour
+    let mut fibres: Vec<&Fibre> = layout.fibres.iter().filter(|f| rr(fibre_bounds(f)).intersects(clip)).collect();
+    fibres.sort_by_key(|f| match f.kind { FibreKind::Thread | FibreKind::Plan | FibreKind::Done => 0, FibreKind::Fail => 1, FibreKind::Work => 2, FibreKind::Need => 3 });
+    for f in fibres { let g = Fibre { from: at(f.from), c1: at(f.c1), c2: at(f.c2), to: at(f.to), kind: f.kind }; draw_fibre(&p, &g, fibre_phase(f), time, &mut animate, k); }
 
     // drop target highlight during a drag
     let preview = st.drag_preview(layout);
@@ -252,47 +294,44 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     for pb in &layout.projects {
         let r = rr(pb.rect);
         if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("project", &pb.path)), if status_mode || pb.path.is_empty() { Sense::click() } else { Sense::click_and_drag() }).on_hover_cursor(CursorIcon::PointingHand);
-        let hot = pb.needs > 0;
-        let top = if hot { YOU } else if pb.working > 0 { BUSY } else { DONE };
-        p.rect_filled(r, 12.0, if pb.selected { white(0.08) } else if rsp.hovered() { white(0.055) } else { white(0.035) });
-        p.rect_stroke(r, 12.0, Stroke::new(1.0, if pb.selected { alpha(top, 0.7) } else { alpha(top, 0.28) }), StrokeKind::Inside);
+        let rsp = ui.interact(r, idb.with(("project", &pb.path)), if pb.path.is_empty() { Sense::click() } else { Sense::click_and_drag() }).on_hover_cursor(CursorIcon::PointingHand);
+        let hot = rsp.hovered() || rsp.contains_pointer();
+        let cy = r.center().y;
+        let top = if pb.needs > 0 { YOU } else if pb.working > 0 { BUSY } else if pb.waiting > 0 { crate::look::CYAN } else { DONE };
+        if pb.selected || hot { p.rect_filled(r, 6.0 * k, white(if pb.selected { 0.08 } else { 0.045 })); }
+        if pb.selected { p.rect_stroke(r, 6.0 * k, Stroke::new(1.0, alpha(top, 0.5)), StrokeKind::Inside); }
+        if pb.needs > 0 { p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 7.0 * k, alpha(top, 0.14)); }
+        p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 4.0 * k, top);
+        // the git badges (right end), then the counts after the name
+        let zone_left = pb.git_rect().map_or(r.max.x - 6.0 * k, |g| rr(g).min.x);
+        let counts: Vec<(String, Color32)> = [(pb.needs, YOU), (pb.working, BUSY), (pb.waiting, crate::look::CYAN), (pb.finished, alpha(DIM, 0.8)), (pb.planned, MAYBE)].into_iter().filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c)).collect();
+        let counts_w: f32 = counts.iter().map(|(t, _)| (t.len() as f32 * 6.3 + 7.0) * k).sum();
         let name = if pb.name.is_empty() { "Other" } else { &pb.name };
-        line(&p, r.min.x + 14.0, r.min.y + 20.0, name, semibold(13.5), TEXT, r.width() - 26.0);
-        let mut x = r.min.x + 14.0;
-        let cy = r.min.y + 40.0;
-        for (i, (t, s)) in summary_pieces(pb).iter().enumerate() {
-            if i > 0 { x += line(&p, x, cy, " · ", FontId::proportional(10.5), alpha(DIM, 0.6), 20.0); }
-            let lim = r.max.x - if pb.path.is_empty() { 10.0 } else { 68.0 };
-            if x > lim - 10.0 { break; }
-            x += line(&p, x, cy, t, FontId::proportional(10.5), status_color(*s, false), lim - x);
-        }
-        if !pb.path.is_empty() {
-            let ar = rr(add_area_rect(pb.rect));
-            let arsp = ui.interact(ar, idb.with(("addarea", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Add an area to this project");
-            let hot = arsp.hovered();
-            p.rect_filled(ar, 7.0, alpha(OK, if hot { 0.16 } else { 0.06 }));
-            p.rect_stroke(ar, 7.0, Stroke::new(1.0, alpha(OK, if hot { 0.55 } else { 0.28 })), StrokeKind::Inside);
-            p.text(ar.center(), Align2::CENTER_CENTER, "+ Area", semibold(10.0), alpha(OK, if hot { 1.0 } else { 0.85 }));
-            if arsp.clicked() { if let Some(a) = layout.action_for(&Hit::AddArea(pb.path.clone())) { out.push(a); } }
-        }
+        let nx = r.min.x + 22.0 * k;
+        let nw = line(&p, nx, cy, name, semibold(12.5 * k), TEXT, (zone_left - nx - counts_w - 12.0 * k).max(36.0 * k));
+        let mut x = nx + nw + 8.0 * k;
+        for (t, c) in &counts { x += line(&p, x, cy, t, semibold(10.5 * k), *c, 40.0 * k) + 7.0 * k; }
         if let Some(g) = &pb.git {
-            let gr = rr(git_rect(pb.rect));
-            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Git: files changed, commits to push, commits to pull");
-            let open = st.git_pop.as_ref().is_some_and(|x| x.project == pb.path);
-            p.line_segment([pos2(r.min.x + 12.0, gr.min.y + 1.0), pos2(r.max.x - 12.0, gr.min.y + 1.0)], Stroke::new(1.0, white(0.07)));
-            if grsp.hovered() || open { p.rect_filled(Rect::from_min_max(pos2(gr.min.x + 5.0, gr.min.y + 4.0), pos2(gr.max.x - 5.0, gr.max.y - 3.0)), 6.0, white(if open { 0.08 } else { 0.05 })); }
-            let cy = gr.center().y + 1.0;
-            let x = git_badges(&p, r.max.x - 10.0, cy, g);
-            // branch sign (a line that turns right) + name
-            let bc = alpha(DIM, 0.7);
-            poly(&p, vec![pos2(r.min.x + 15.0, cy - 5.0), pos2(r.min.x + 15.0, cy + 1.0), pos2(r.min.x + 17.5, cy + 3.0), pos2(r.min.x + 22.0, cy + 3.0)], Stroke::new(1.2, bc));
-            let bx = r.min.x + 27.0;
-            let name_w = line(&p, bx, cy, &g.branch, FontId::monospace(10.0), alpha(DIM, 0.9), (x - bx - 4.0).max(16.0));
-            if !g.upstream && x - bx - name_w > 62.0 { p.text(pos2(x - 2.0, cy), Align2::RIGHT_CENTER, "no remote", FontId::proportional(9.5), alpha(DIM, 0.6)); }
+            let gr = rr(pb.git_rect().unwrap_or(pb.rect));
+            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Git: files changed, commits to push, commits to pull. Click to open the Git pane");
+            let open = st.git_open.as_deref() == Some(pb.path.as_str());
+            if grsp.hovered() || open { p.rect_filled(gr.shrink2(vec2(1.0, 2.0)), 6.0 * k, white(if open { 0.10 } else { 0.06 })); }
+            git_badges(&p, r.max.x - 6.0 * k, cy, g, k);
             if grsp.clicked() { if let Some(a) = layout.action_for(&Hit::Git(pb.path.clone())) { out.push(a); } }
-            if open { if let Some(gp) = &mut st.git_pop { gp.anchor = gr; } }
         }
+        // "+ chat" and "+ Area" show while the pointer is on the row
+        if hot && !pb.path.is_empty() {
+            for (rect, label, tip, hit) in [(pb.new_chat_rect(), "+ chat", "Start a new chat in this project", Hit::New(pb.path.clone())), (pb.add_area_rect(), "+ Area", "Add an area to this project", Hit::AddArea(pb.path.clone()))] {
+                let br = rr(rect);
+                let bsp = ui.interact(br, idb.with(("pill", &pb.path, label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+                let hv = bsp.hovered();
+                p.rect_filled(br, 8.0 * k, if hv { Color32::from_rgb(0x1d, 0x3a, 0x30) } else { Color32::from_rgb(0x17, 0x28, 0x24) });
+                p.rect_stroke(br, 8.0 * k, Stroke::new(1.0, alpha(OK, if hv { 0.7 } else { 0.4 })), StrokeKind::Inside);
+                p.text(br.center(), Align2::CENTER_CENTER, label, semibold(10.0 * k), alpha(OK, if hv { 1.0 } else { 0.9 }));
+                if bsp.clicked() { if let Some(a) = layout.action_for(&hit) { out.push(a); } }
+            }
+        }
+        let rsp = if hot { rsp.on_hover_text(format!("{}\n{}", summary_pieces(pb).iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" · "), pb.path)) } else { rsp };
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Project(pb.path.clone())) { out.push(a); } }
         if rsp.dragged() { ui.set_cursor_icon(CursorIcon::Grabbing); proj_drag = Some(pb.path.clone()); }
         if rsp.drag_stopped() { proj_drop = ui.input(|i| i.pointer.latest_pos()).map(|q| (pb.path.clone(), q.y - off.y)); }
@@ -301,24 +340,20 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
 
     if let Some(from) = &proj_drag {
         if let Some((_, ly)) = ui.input(|i| i.pointer.latest_pos()).and_then(|q| layout.project_drop(from, q.y - off.y)) {
-            p.line_segment([at(pos2(X_P, ly)), at(pos2(X_P + W_P, ly))], Stroke::new(2.5, GOLD));
+            p.line_segment([at(pos2(SIDE_X * k, ly)), at(pos2(layout.size.x - SIDE_X * k, ly))], Stroke::new(2.5, GOLD));
         }
     }
     if let Some((from, y)) = proj_drop { if let Some((before, _)) = layout.project_drop(&from, y) { out.push(HomeAction::MoveProjectBefore { path: from, before }); } }
 
-    // areas
+    // area captions
     for ab in &layout.areas {
         let r = rr(ab.rect);
         if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("area", &ab.project, &ab.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        let c = status_color(ab.status, false);
-        p.rect_filled(r, 9.0, if rsp.hovered() { white(0.07) } else { white(0.04) });
-        p.rect_stroke(r, 9.0, Stroke::new(1.0, alpha(c, 0.3)), StrokeKind::Inside);
-        p.circle_filled(pos2(r.min.x + 10.0, r.center().y), 3.0, c);
-        let cnt = ab.count.to_string();
-        p.text(pos2(r.max.x - 9.0, r.center().y), Align2::RIGHT_CENTER, &cnt, FontId::proportional(10.5), alpha(DIM, 0.7));
-        let tok = if ab.tokens > 0 { p.text(pos2(r.max.x - 9.0 - p.layout_no_wrap(cnt.clone(), FontId::proportional(10.5), DIM).size().x - 8.0, r.center().y), Align2::RIGHT_CENTER, crate::util::fmt_tokens(ab.tokens), FontId::proportional(10.0), alpha(DIM, 0.6)).width() + 8.0 } else { 0.0 };
-        line(&p, r.min.x + 20.0, r.center().y, &ab.label, semibold(11.5), TEXT, r.width() - 46.0 - tok);
+        let tip = format!("{} · {} chat{}{}", ab.label, ab.count, if ab.count == 1 { "" } else { "s" }, if ab.tokens > 0 { format!(" · {} tokens", crate::util::fmt_tokens(ab.tokens)) } else { String::new() });
+        let rsp = ui.interact(r, idb.with(("area", &ab.project, &ab.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+        if rsp.hovered() { p.rect_filled(r, 5.0 * k, white(0.05)); }
+        let tw = line(&p, r.min.x + 2.0 * k, r.center().y, &ab.label.to_uppercase(), semibold(9.5 * k), alpha(DIM, 0.95), r.width() - 30.0 * k);
+        p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, ab.count.to_string(), FontId::proportional(9.5 * k), alpha(DIM, 0.6));
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Area { project: ab.project.clone(), area: ab.path.clone() }) { out.push(a); } }
         // General ("" path) and areas that only exist through a chat's stored path have no topic to rename or delete.
         if ab.path.is_empty() && !ab.project.is_empty() {
@@ -347,26 +382,9 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let route = Fibre { from: at(lk.route.from), c1: at(lk.route.c1), c2: at(lk.route.c2), to: at(lk.route.to), kind: lk.route.kind };
         if !fibre_bounds(&route).intersects(clip) { continue; }
         let pts = flatten(&route, FIBRE_STEPS);
-        poly(&p, pts.clone(), Stroke::new(5.0, alpha(GOLD, 0.06)));
-        draw_dashed(&p, &pts, alpha(GOLD, 0.8), 1.5, 0.0);
-        link_pips.push((Rect::from_center_size(route.at(0.5), vec2(26.0, 18.0)), lk));
-    }
-
-    // retract / drop-down line above each project's chats
-    for bar in &layout.bars {
-        let r = rr(bar.rect);
-        if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("bar", &bar.key)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if bar.collapsed { "Drop down this project's chats" } else { "Retract this project's chats" });
-        let hot = rsp.hovered();
-        if bar.collapsed {
-            p.rect_filled(r, 9.0, if hot { white(0.07) } else { white(0.035) });
-            p.rect_stroke(r, 9.0, Stroke::new(1.0, white(if hot { 0.22 } else { 0.12 })), StrokeKind::Inside);
-            p.text(r.center(), Align2::CENTER_CENTER, format!("▾  {} chat{} · drop down", bar.count, if bar.count == 1 { "" } else { "s" }), FontId::proportional(10.5), alpha(DIM, if hot { 1.0 } else { 0.85 }));
-        } else {
-            let line_r = Rect::from_center_size(r.center(), vec2(r.width(), if hot { 3.5 } else { 2.5 }));
-            p.rect_filled(line_r, 2.0, Color32::from_white_alpha(if hot { 70 } else { 26 }));
-        }
-        if rsp.clicked() { out.push(HomeAction::ToggleArea(bar.key.clone())); }
+        poly(&p, pts.clone(), Stroke::new(5.0 * k, alpha(GOLD, 0.06)));
+        draw_dashed_k(&p, &pts, alpha(GOLD, 0.8), 1.5 * k.sqrt(), 0.0, k);
+        link_pips.push((Rect::from_center_size(route.at(0.5), if side { vec2(16.0, 13.0) * k } else { vec2(26.0, 18.0) }), lk));
     }
 
     // chats
@@ -375,32 +393,63 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if !r.intersects(clip) { continue; }
         let rsp = ui.interact(r, idb.with(("chat", &cb.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let c = status_color(cb.status, cb.failed);
-        let fill = if cb.failed { alpha(c, 0.07) } else { match cb.status { Status::Need => alpha(c, 0.07), Status::Work => alpha(c, 0.05), _ => alpha(c, 0.03) } };
-        if cb.selected { crate::look::radial_glow(&p, r.center(), vec2(r.width() * 0.7, r.height() * 1.4), c, 0.10); }
-        p.rect_filled(r, 10.0, if rsp.hovered() { fill.gamma_multiply(1.5) } else { fill });
         let is_target = drop_target.as_deref() == Some(cb.id.as_str());
-        let edge = if is_target { GOLD } else if cb.selected { alpha(c, 0.85) } else { alpha(c, if cb.status.active() || cb.failed { 0.4 } else { 0.25 }) };
-        p.rect_stroke(r, 10.0, Stroke::new(if is_target { 2.0 } else { 1.0 }, edge), StrokeKind::Inside);
-        let has_btn = layout.buttons.iter().any(|b| b.chat == cb.id && rr(b.rect).intersects(r));
-        let right = r.max.x - 10.0 - if has_btn { BTN_W + 8.0 } else { 0.0 };
-        // status orb
-        let orb = pos2(r.min.x + 20.0, r.center().y);
-        if cb.status == Status::Work && !cb.waiting { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(orb, 6.5 + pulse * 1.5, alpha(c, 0.10 + 0.08 * pulse)); }
-        p.circle_filled(orb, 3.6, c);
-        let one = r.height() < 30.0;
-        let ty = if one { r.center().y } else { r.min.y + 13.0 };
-        let age_w = line(&p, right - 30.0, ty, &cb.age, FontId::proportional(10.0), alpha(DIM, 0.75), 30.0);
-        let _ = age_w;
-        // files this chat changed that aren't committed yet, left of its age
-        let chg_w = if cb.changed > 0 { git_badge(&p, right - 36.0, ty, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED) + 6.0 } else { 0.0 };
-        let tw = right - 34.0 - (r.min.x + 34.0) - chg_w - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
-        line(&p, r.min.x + 34.0, ty, &cb.title, semibold(12.0), TEXT, tw.max(20.0));
-        let sub = card_sub(cb, status_mode);
-        let sub = if cb.failed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else if cb.wait.is_empty() { sub } else if sub.is_empty() || cb.wait.contains(" · ") { cb.wait.clone() } else { format!("{} · {sub}", cb.wait) };
-        let sub_right = right - if cb.del.is_some() || cb.close.is_some() { DEL_W + 6.0 } else { 0.0 };
-        if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
+        if side {
+            // a 19 px row: [dot] name ........ what it waits on · ◆ · ±N; the ✕ takes the right end while the pointer is on the row
+            let hot = rsp.hovered() || rsp.contains_pointer();
+            let fill = if cb.selected { white(0.09) } else if hot { white(0.05) } else if cb.failed { alpha(BAD, 0.07) } else if cb.status == Status::Need { alpha(YOU, 0.09) } else { Color32::TRANSPARENT };
+            p.rect_filled(r, 5.0 * k, fill);
+            if is_target { p.rect_stroke(r, 5.0 * k, Stroke::new(1.5, GOLD), StrokeKind::Inside); }
+            else if cb.selected { p.rect_stroke(r, 5.0 * k, Stroke::new(1.0, alpha(c, 0.45)), StrokeKind::Inside); }
+            let cy = r.center().y;
+            let mut right = r.max.x - (5.0 + if hot { SIDE_DEL + 3.0 + if cb.del.is_some() || cb.close.is_some() { SIDE_DEL + 3.0 } else { 0.0 } } else { 0.0 }) * k; // the ✕ and "open beside" while hovered
+            if cb.changed > 0 { right -= git_badge(&p, right, cy, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED, k) + 5.0 * k; }
+            if cb.credit {
+                // API credit chat: a gold diamond (hover says what it is)
+                let c0 = pos2(right - 5.0 * k, cy);
+                p.add(eframe::egui::Shape::convex_polygon(vec![c0 + vec2(0.0, -4.0 * k), c0 + vec2(4.0 * k, 0.0), c0 + vec2(0.0, 4.0 * k), c0 + vec2(-4.0 * k, 0.0)], GOLD, Stroke::NONE));
+                ui.interact(Rect::from_center_size(c0, vec2(12.0, 12.0) * k), idb.with(("credit", &cb.id)), Sense::hover()).on_hover_text("Runs on API credit (billed to your API key, not your plan)");
+                right -= 14.0 * k;
+            }
+            let nx = r.min.x + 19.0 * k;
+            let (wait, wc) = row_wait(cb);
+            if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, FontId::proportional(10.0 * k), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 6.0 * k; }
+            line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot { alpha(TEXT, 0.62) } else { TEXT }, (right - nx).max(20.0 * k));
+        } else {
+            let fill = if cb.failed { alpha(c, 0.07) } else { match cb.status { Status::Need => alpha(c, 0.07), Status::Work => alpha(c, 0.05), _ => alpha(c, 0.03) } };
+            if cb.selected { crate::look::radial_glow(&p, r.center(), vec2(r.width() * 0.7, r.height() * 1.4), c, 0.10); }
+            p.rect_filled(r, 10.0, if rsp.hovered() { fill.gamma_multiply(1.5) } else { fill });
+            let edge = if is_target { GOLD } else if cb.selected { alpha(c, 0.85) } else { alpha(c, if cb.status.active() || cb.failed { 0.4 } else { 0.25 }) };
+            p.rect_stroke(r, 10.0, Stroke::new(if is_target { 2.0 } else { 1.0 }, edge), StrokeKind::Inside);
+            let has_btn = layout.buttons.iter().any(|b| b.chat == cb.id && rr(b.rect).intersects(r));
+            let right = r.max.x - 10.0 - if has_btn { BTN_W + 8.0 } else { 0.0 };
+            // status orb
+            let orb = pos2(r.min.x + 20.0, r.center().y);
+            if cb.status == Status::Work && !cb.waiting { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(orb, 6.5 + pulse * 1.5, alpha(c, 0.10 + 0.08 * pulse)); }
+            p.circle_filled(orb, 3.6, c);
+            let one = r.height() < 30.0;
+            let ty = if one { r.center().y } else { r.min.y + 13.0 };
+            line(&p, right - 30.0, ty, &cb.age, FontId::proportional(10.0), alpha(DIM, 0.75), 30.0);
+            // files this chat changed that aren't committed yet, left of its age
+            let chg_w = if cb.changed > 0 { git_badge(&p, right - 36.0, ty, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED, k) + 6.0 } else { 0.0 };
+            // API credit chat: a gold diamond left of the badges (hover says what it is)
+            let cr_w = if cb.credit { 14.0 } else { 0.0 };
+            if cb.credit {
+                let c0 = pos2(right - 36.0 - chg_w - 7.0, ty);
+                p.add(eframe::egui::Shape::convex_polygon(vec![c0 + vec2(0.0, -4.5), c0 + vec2(4.5, 0.0), c0 + vec2(0.0, 4.5), c0 + vec2(-4.5, 0.0)], GOLD, Stroke::NONE));
+                ui.interact(Rect::from_center_size(c0, vec2(14.0, 14.0)), idb.with(("credit", &cb.id)), Sense::hover()).on_hover_text("Runs on API credit (billed to your API key, not your plan)");
+            }
+            let tw = right - 34.0 - (r.min.x + 34.0) - chg_w - cr_w - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
+            line(&p, r.min.x + 34.0, ty, &cb.title, semibold(12.0), TEXT, tw.max(20.0));
+            let sub = card_sub(cb, status_mode);
+            let sub = if cb.failed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else if cb.wait.is_empty() { sub } else if sub.is_empty() || cb.wait.contains(" · ") { cb.wait.clone() } else { format!("{} · {sub}", cb.wait) };
+            let sub_right = right - if cb.del.is_some() || cb.close.is_some() { DEL_W + 6.0 } else { 0.0 };
+            if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
+        }
+        let rsp = if side { rsp.on_hover_text(row_tip(cb)) } else { rsp };
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Chat(cb.id.clone())) { out.push(a); } }
         rsp.context_menu(|ui| {
+            if ui.button("Open beside").on_hover_text("Open this chat in the second pane, next to what is open").clicked() { out.push(HomeAction::OpenBeside(cb.id.clone())); ui.close(); }
             if !cb.cwd.is_empty() && ui.button("Open folder").clicked() { out.push(HomeAction::OpenFolder(cb.cwd.clone())); ui.close(); }
             if let Some(u) = &cb.remote { if ui.button("Open in claude.ai").clicked() { out.push(HomeAction::OpenUrl(u.clone())); ui.close(); } }
             if !cb.project.is_empty() {
@@ -418,7 +467,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         });
     }
 
-    // planned rows
+    // planned cards (status mode)
     for pl in &layout.planned {
         let r = rr(pl.rect);
         if !r.intersects(clip) { continue; }
@@ -458,85 +507,71 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Now(nb.chat.clone())) { out.push(a); } }
     }
 
-    // folds
-    for fb in &layout.folds {
-        let r = rr(fb.rect);
-        if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("fold", &fb.project)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        p.rect_filled(r, 9.0, if rsp.hovered() { white(0.06) } else { white(0.02) });
-        p.rect_stroke(r, 9.0, Stroke::new(1.0, white(if rsp.hovered() { 0.16 } else { 0.08 })), StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, &fb.label, FontId::proportional(10.5), alpha(DIM, if rsp.hovered() { 1.0 } else { 0.85 }));
-        if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Fold(fb.project.clone())) { out.push(a); } }
-    }
-
-    // "+ New chat" per project
-    for nb in &layout.news {
-        let r = rr(nb.rect);
-        if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("new", &nb.project)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Start a new chat in this project");
-        let hot = rsp.hovered();
-        p.rect_filled(r, 9.0, alpha(OK, if hot { 0.16 } else { 0.06 }));
-        p.rect_stroke(r, 9.0, Stroke::new(1.0, alpha(OK, if hot { 0.55 } else { 0.28 })), StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, "+ New chat", semibold(10.5), alpha(OK, if hot { 1.0 } else { 0.85 }));
-        if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::New(nb.project.clone())) { out.push(a); } }
-    }
-
-    // quiet projects
-    if let Some(h) = layout.quiet_head { p.text(at(h), Align2::LEFT_TOP, "QUIET PROJECTS", semibold(10.5), alpha(DIM, 0.75)); }
+    // projects with no chats: small chips at the bottom
     for q in &layout.quiet {
         let r = rr(q.rect);
         if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("quiet", &q.project)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        p.rect_filled(r, 12.0, if rsp.hovered() { white(0.07) } else { white(0.035) });
-        p.rect_stroke(r, 12.0, Stroke::new(1.0, white(0.1)), StrokeKind::Inside);
+        let rsp = ui.interact(r, idb.with(("quiet", &q.project)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("No chats here yet. Click to start a chat in this project; right-click for more.");
+        p.rect_filled(r, 6.0 * k, if rsp.hovered() { white(0.07) } else { white(0.03) });
+        p.rect_stroke(r, 6.0 * k, Stroke::new(1.0, white(if rsp.hovered() { 0.18 } else { 0.1 })), StrokeKind::Inside);
         let name = if q.name.is_empty() { "Other" } else { &q.name };
-        line(&p, r.min.x + 11.0, r.center().y, name, FontId::proportional(11.0), alpha(TEXT, 0.8), r.width() - 20.0);
+        line(&p, r.min.x + 9.0 * k, r.center().y, name, FontId::proportional(11.0 * k), alpha(TEXT, if rsp.hovered() { 0.9 } else { 0.7 }), r.width() - 16.0 * k);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Quiet(q.project.clone())) { out.push(a); } }
         if !q.project.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &q.project, &q.name, true)); }
     }
     if layout.more_done > 0 { p.text(pos2(resp.rect.max.x - X_P, resp.rect.max.y - 22.0), Align2::RIGHT_BOTTOM, format!("+ {} more planned", layout.more_done), FontId::proportional(10.5), alpha(DIM, 0.7)); }
 
-    // delete ✕ on finished chat cards, after the cards so it sits on top
+    // delete ✕ and close ✕ on chats, after the cards so they sit on top (sidebar rows show them while the pointer is on the row)
+    let pointer = ui.input(|i| i.pointer.hover_pos());
     for cb in &layout.chats {
-        let Some(d) = cb.del else { continue };
+        let (Some(d), del) = (cb.del.or(cb.close), cb.del.is_some()) else { continue };
         let d = rr(d);
         if !d.intersects(clip) { continue; }
-        let rsp = ui.interact(d, idb.with(("del", &cb.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Delete this chat from the dashboard (stops it if it is still open here; the transcript stays on disk)");
+        if side && !pointer.is_some_and(|q| rr(cb.rect).contains(q)) { continue; }
+        let tip = if del { "Delete this chat from the dashboard (stops it if it is still open here; the transcript stays on disk)" } else { "Close this chat (stops its Claude process; type to it again to pick it back up)" };
+        let rsp = ui.interact(d, idb.with((if del { "del" } else { "close" }, &cb.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
         let hot = rsp.hovered();
-        if hot { p.rect_filled(d, 6.0, alpha(BAD, 0.18)); }
-        p.text(d.center(), Align2::CENTER_CENTER, "×", semibold(13.0), if hot { BAD } else { alpha(DIM, 0.55) });
-        if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Delete(cb.id.clone())) { out.push(a); } }
+        if hot { p.rect_filled(d, 6.0 * k, alpha(BAD, 0.18)); }
+        p.text(d.center(), Align2::CENTER_CENTER, if del { "×" } else { "✕" }, semibold((if del { 13.0 } else { 11.0 }) * k), if hot { BAD } else { alpha(DIM, if side { 0.8 } else { 0.55 }) });
+        if rsp.clicked() { if let Some(a) = layout.action_for(&if del { Hit::Delete(cb.id.clone()) } else { Hit::Close(cb.id.clone()) }) { out.push(a); } }
     }
 
-    // close ✕ on live dashboard chats (stops the process; the chat stays listed)
-    for cb in &layout.chats {
-        let Some(d) = cb.close else { continue };
-        let d = rr(d);
-        if !d.intersects(clip) { continue; }
-        let rsp = ui.interact(d, idb.with(("close", &cb.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close this chat (stops its Claude process; type to it again to pick it back up)");
-        let hot = rsp.hovered();
-        if hot { p.rect_filled(d, 6.0, alpha(BAD, 0.18)); }
-        p.text(d.center(), Align2::CENTER_CENTER, "✕", semibold(11.0), if hot { BAD } else { alpha(DIM, 0.55) });
-        if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Close(cb.id.clone())) { out.push(a); } }
+    // "open beside" on sidebar rows, left of the ✕ while the pointer is on the row (also in the row's right-click menu): the chat opens in the second pane
+    if side {
+        for cb in &layout.chats {
+            let r = rr(cb.rect);
+            if !r.intersects(clip) || !pointer.is_some_and(|q| r.contains(q)) { continue; }
+            let x = r.max.x - (SIDE_DEL + 3.0 + if cb.del.is_some() || cb.close.is_some() { SIDE_DEL + 3.0 } else { 0.0 }) * k;
+            let d = Rect::from_min_size(pos2(x, r.center().y - SIDE_DEL * k / 2.0), vec2(SIDE_DEL * k, SIDE_DEL * k));
+            let rsp = ui.interact(d, idb.with(("beside", &cb.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Open beside: this chat in the second pane");
+            let hot = rsp.hovered();
+            if hot { p.rect_filled(d, 5.0 * k, white(0.12)); }
+            // a two-pane glyph, the right pane lit
+            let g = Rect::from_center_size(d.center(), vec2(11.0, 9.0) * k);
+            let col = if hot { TEXT } else { alpha(DIM, 0.85) };
+            p.rect_filled(Rect::from_min_max(pos2(g.center().x, g.min.y), g.max), 1.5 * k, alpha(col, 0.55));
+            p.rect_stroke(g, 1.5 * k, Stroke::new(1.0, col), StrokeKind::Inside);
+            if rsp.clicked() { out.push(HomeAction::OpenBeside(cb.id.clone())); }
+        }
     }
 
     // link pips (remove) after cards so they sit on top
     for (pip, lk) in &link_pips {
         let rsp = ui.interact(*pip, idb.with(("link", &lk.a, &lk.b)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let hot = rsp.hovered();
-        p.rect_filled(*pip, 9.0, Color32::from_rgb(0x1a, 0x16, 0x0c));
-        p.rect_stroke(*pip, 9.0, Stroke::new(1.0, alpha(GOLD, if hot { 1.0 } else { 0.7 })), StrokeKind::Inside);
+        p.rect_filled(*pip, 9.0 * k, Color32::from_rgb(0x1a, 0x16, 0x0c));
+        p.rect_stroke(*pip, 9.0 * k, Stroke::new(1.0, alpha(GOLD, if hot { 1.0 } else { 0.7 })), StrokeKind::Inside);
         let label = if hot { "×".to_string() } else { format!("{}", lk.budget) };
-        p.text(pip.center(), Align2::CENTER_CENTER, label, semibold(10.5), GOLD);
+        p.text(pip.center(), Align2::CENTER_CENTER, label, semibold((if pip.width() < 20.0 * k { 9.5 } else { 10.5 }) * k), GOLD);
         let rsp = rsp.on_hover_text(format!("Chats talking with each other · {} of {} messages left. Click to remove the link.", lk.budget, lk.max_budget));
         if rsp.clicked() { out.push(HomeAction::RemoveLink { a: lk.a.clone(), b: lk.b.clone() }); }
     }
 
-    // link dots + drag
+    // link dots + drag (in the sidebar the dot is the chat's status dot)
     for cb in &layout.chats {
         let c_ = at(cb.dot);
         if !rr(cb.rect).intersects(clip) { continue; }
-        let drect = Rect::from_center_size(c_, vec2(DOT_R * 2.0, DOT_R * 2.0));
+        let drect = Rect::from_center_size(c_, vec2(DOT_R * 2.0, DOT_R * 2.0) * k);
         let dr = ui.interact(drect, idb.with(("dot", &cb.id)), Sense::click_and_drag());
         let dr = dr.on_hover_cursor(CursorIcon::Grab).on_hover_text("Drag to another chat to let them talk");
         if dr.drag_started() { st.drag_begin(layout, cb.dot); }
@@ -547,10 +582,18 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         }
         let is_src = st.drag.as_ref().is_some_and(|d| d.from == cb.id);
         let hot = dr.hovered() || is_src || drop_target.as_deref() == Some(cb.id.as_str());
-        let r = if hot { 5.5 } else { 3.6 };
-        if hot { p.circle_filled(c_, 9.0, alpha(GOLD, 0.16)); }
-        p.circle_filled(c_, r, if cb.linked || hot { GOLD } else { Color32::from_rgb(0x1a, 0x1d, 0x26) });
-        if !(cb.linked || hot) { p.circle_stroke(c_, r, Stroke::new(1.2, white(0.4))); }
+        if side {
+            let col = status_color(cb.status, cb.failed);
+            if cb.status == Status::Work && !cb.waiting { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(c_, (5.5 + pulse * 1.5) * k, alpha(col, 0.10 + 0.08 * pulse)); }
+            if hot { p.circle_filled(c_, 8.0 * k, alpha(GOLD, 0.16)); }
+            p.circle_filled(c_, (if hot { 4.4 } else { 3.6 }) * k, col);
+            if cb.linked || hot { p.circle_stroke(c_, 5.6 * k, Stroke::new(1.3 * k.sqrt(), GOLD)); }
+        } else {
+            let r = if hot { 5.5 } else { 3.6 };
+            if hot { p.circle_filled(c_, 9.0, alpha(GOLD, 0.16)); }
+            p.circle_filled(c_, r, if cb.linked || hot { GOLD } else { Color32::from_rgb(0x1a, 0x1d, 0x26) });
+            if !(cb.linked || hot) { p.circle_stroke(c_, r, Stroke::new(1.2, white(0.4))); }
+        }
     }
 
     // buttons last: they sit on top of the cards they belong to
@@ -566,11 +609,11 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
 
     // drag line (gold, dashed) from the source dot to the pointer / snapped target
     if let Some((from, to, snapped)) = st.drag_preview(layout) {
-        let route = link_route(at(from), at(to), 0);
+        let route = if side { side_route_k(at(from), at(to), 0, k) } else { link_route(at(from), at(to), 0) };
         let pts = flatten(&route, FIBRE_STEPS);
-        poly(&p, pts.clone(), Stroke::new(6.0, alpha(GOLD, 0.08)));
-        draw_dashed(&p, &pts, GOLD, 1.8, (time * 20.0) % 10.0);
-        p.circle_filled(at(to), if snapped.is_some() { 5.0 } else { 3.5 }, GOLD);
+        poly(&p, pts.clone(), Stroke::new(6.0 * k, alpha(GOLD, 0.08)));
+        draw_dashed_k(&p, &pts, GOLD, 1.8 * k.sqrt(), (time * 20.0) % (10.0 * k), k);
+        p.circle_filled(at(to), (if snapped.is_some() { 5.0 } else { 3.5 }) * k, GOLD);
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         animate = true;
     }
@@ -635,18 +678,18 @@ mod tests {
     #[test]
     fn only_active_fibres_glow() {
         assert!(has_light(FibreKind::Need) && has_light(FibreKind::Work));
-        assert!(!has_light(FibreKind::Done) && !has_light(FibreKind::Thread) && !has_light(FibreKind::Plan));
+        assert!(!has_light(FibreKind::Done) && !has_light(FibreKind::Thread) && !has_light(FibreKind::Plan) && !has_light(FibreKind::Fail));
         assert_ne!(status_color(Status::Need, false), status_color(Status::Need, true));
     }
 
     #[test]
     fn summaries_and_subtitles() {
-        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false, git: None };
+        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false, git: None, scale: 1.0 };
         let v: Vec<String> = summary_pieces(&pb).into_iter().map(|x| x.0).collect();
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
-        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false, changed: 0 };
+        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false };
         assert_eq!(card_sub(&c, false), "ui · opus · 12,000 tokens");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · 12,000 tokens");
     }
