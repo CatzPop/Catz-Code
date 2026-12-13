@@ -8,18 +8,11 @@ use eframe::egui::{self, Color32, Margin, RichText};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// What the home view wants the classic UI to do (the home view itself has no new-chat form).
+/// What the home view wants the app to do (it has no new-chat form or panes of its own).
 #[derive(Debug, PartialEq)]
 pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** open (or close) the Git pane of this project */ OpenGit(String),
-    /// A chat row's "open beside" button: the chat goes to the second pane.
-    OpenBeside(String),
-    /// The sidebar header's move button: the tree column one place left (-1) or right (+1).
-    MoveCol(Col, i32) }
-
-/// One of the three columns under the top bar: the sidebar tree or pane A (0) / B (1). Their order is the user's (`ui/panes.rs`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Col { Tree, Pane(usize) }
-fn c_id(c: Col) -> &'static str { match c { Col::Tree => "home_col_tree", Col::Pane(0) => "home_col_a", Col::Pane(_) => "home_col_b" } }
+    /// A chat row's "open beside" button: the chat goes to a pane of its own.
+    OpenBeside(String) }
 
 /// The sidebar's "A- [slider] A+" row: the size factor as a percentage from 100 to 180. True while it changes.
 pub fn size_row(ui: &mut egui::Ui, scale: &mut f32) -> bool {
@@ -45,22 +38,74 @@ fn tree_body(ui: &mut egui::Ui, l: &hl::Layout, st: &mut HomeState, scale: &mut 
     if side { egui::Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| { size_row(ui, scale); }); }
 }
 
-/// What the app draws inside the home view: its part of the top bar, or a pane (chat, new chat, Dev board, Usage, terminal, Git)
-/// with whether its column can move left / right, and the terminals (a terminal pane draws them).
-pub enum Slot<'a> { Bar, Filters, Pane(usize, (bool, bool), &'a mut crate::ui::terminal_view::TermsUi) }
+/// What the app draws inside the home view: its part of the top bar, the whole dock (sidebar + every docked pane, `ui/dock.rs`),
+/// or one pane alone beside the sidebar (new chat, narrow window).
+pub enum Slot<'a, 'b> { Bar, Filters, Dock(&'a mut DockCx<'b>), Pane(usize, &'a mut DockCx<'b>) }
 
-/// What a column header's buttons asked for: `mv` -1 / +1 = move the column left / right, `close` = ✕.
+/// What a pane (docked or in its own window) and the sidebar need from the home view while they are drawn.
+pub struct DockCx<'a> {
+    pub snap: &'a Arc<Snapshot>, pub asks: &'a HashMap<String, Ask>, pub l: &'a hl::Layout, pub st: &'a mut HomeState, pub scale: &'a mut f32, pub acts: &'a mut Vec<HomeAction>, pub now: f64,
+    /// Tree mode (the sidebar keeps `side_w` pixels) or status mode (it takes its share of the row).
+    pub side: bool, pub side_w: f32,
+    /// Set by the dock when the user dragged the sidebar's edge: its new width.
+    pub side_w_out: Option<f32>,
+}
+impl DockCx<'_> {
+    /// The sidebar as a pane: its header row ("Projects", grip to drag it, ‹ ›) and the tree. `dock`: it sits in the dock (can be dragged).
+    pub fn side_pane(&mut self, ui: &mut egui::Ui, moves: (bool, bool), dock: bool) -> Ctl {
+        let side = self.side;
+        let mut ctl = Ctl::default();
+        egui::Frame::new().inner_margin(if side { Margin::symmetric(0, 6) } else { Margin::symmetric(14, 10) }).show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin { left: if side { 8 } else { 0 }, right: if side { 6 } else { 0 }, top: 0, bottom: 2 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut drag = dock && drag_grip(ui);
+                    drag |= ui.add(egui::Label::new(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM)).selectable(false).sense(if dock { egui::Sense::drag() } else { egui::Sense::hover() })).dragged();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ctl = pane_ctl(ui, moves, false, None); });
+                    ctl.drag = drag;
+                });
+            });
+            tree_body(ui, self.l, self.st, self.scale, self.acts, side);
+        });
+        ctl
+    }
+}
+
+/// What a pane header's controls asked for: `mv` -1 / +1 = move the pane one place, `close` = ✕, `pop` = pop out into its own
+/// window (or dock again), `drag` = the header is being dragged (the dock moves the pane).
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
-pub struct Ctl { pub mv: i32, pub close: bool }
+pub struct Ctl { pub mv: i32, pub close: bool, pub pop: bool, pub drag: bool }
 
-/// A column header's ‹ › (and ✕ for a pane) at the right end of its row; call inside a right-to-left layout.
-/// `moves`: can the column move left / right (a button that can't is greyed, never hidden).
-pub fn pane_ctl(ui: &mut egui::Ui, moves: (bool, bool), close: bool) -> Ctl {
+/// The six dots at the start of a pane header: drag them (or the title) to move the pane. True while dragged.
+pub fn drag_grip(ui: &mut egui::Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 22.0), egui::Sense::drag());
+    let resp = resp.on_hover_text("Drag to move this pane: drop it on an edge to split, on a pane to make tabs");
+    let hot = resp.hovered() || resp.dragged();
+    if hot { ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }); }
+    let col = if hot { TEXT } else { look::alpha(crate::ui::DIM, 0.6) };
+    for (ix, iy) in [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)] { ui.painter().circle_filled(rect.center() + egui::vec2(-2.5 + 5.0 * ix as f32, -5.0 + 5.0 * iy as f32), 1.3, col); }
+    resp.dragged()
+}
+
+/// A pane header's ‹ › (and ✕ for a view) at the right end of its row; call inside a right-to-left layout.
+/// `moves`: can the pane move left / right (a button that can't is greyed, never hidden). `pop`: Some(false) = docked (button pops
+/// it out), Some(true) = in its own window (button docks it), None = no such button (the sidebar).
+pub fn pane_ctl(ui: &mut egui::Ui, moves: (bool, bool), close: bool, pop: Option<bool>) -> Ctl {
     let mut o = Ctl::default();
     ui.spacing_mut().item_spacing.x = 2.0;
     if close && look::button(ui, "✕", Btn::Ghost, true).on_hover_text("Close (Esc)").clicked() { o.close = true; }
-    if look::chevron_button(ui, 1, moves.1).on_hover_text("Move this column one place right").clicked() { o.mv = 1; }
-    if look::chevron_button(ui, -1, moves.0).on_hover_text("Move this column one place left").clicked() { o.mv = -1; }
+    match pop {
+        Some(true) => { if look::popout_button(ui, true).on_hover_text("Dock this window back into Catz Code").clicked() { o.pop = true; } }
+        Some(false) => {
+            if look::popout_button(ui, false).on_hover_text("Pop out into its own window").clicked() { o.pop = true; }
+            if look::chevron_button(ui, 1, moves.1).on_hover_text("Move this pane one place right").clicked() { o.mv = 1; }
+            if look::chevron_button(ui, -1, moves.0).on_hover_text("Move this pane one place left").clicked() { o.mv = -1; }
+        }
+        None => {
+            if look::chevron_button(ui, 1, moves.1).on_hover_text("Move the sidebar one place right").clicked() { o.mv = 1; }
+            if look::chevron_button(ui, -1, moves.0).on_hover_text("Move the sidebar one place left").clicked() { o.mv = -1; }
+        }
+    }
     o
 }
 
@@ -83,7 +128,7 @@ impl HomeView {
 }
 
 /// Needs-you details: the chat's real pending request when it has one, else what the activity line says.
-fn real_asks(b: &Backend, snap: &Snapshot) -> HashMap<String, Ask> {
+pub(crate) fn real_asks(b: &Backend, snap: &Snapshot) -> HashMap<String, Ask> {
     let mut out = HashMap::new();
     for s in snap.sessions.iter().filter(|s| hl::status_of(s) == Status::Need) {
         let mut ask = hl::derive_ask(s);
@@ -133,8 +178,8 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
 }
 
 /// Draw the whole window. `demo` is `--demo`: names starting with "home" swap in `home_demo` data and never touch the backend.
-/// `shown`: the panes drawn this frame (none = the inspector takes the right side); `cols`: the columns left to right.
-pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backend, demo: Option<&str>, shown: [bool; 2], cols: [Col; 3], app: &mut dyn FnMut(&mut egui::Ui, Slot) -> Vec<HomeAction>) -> Option<Exit> {
+/// `docked`: how many views sit in the dock (none = the inspector takes the right side); `solo`: one of them drawn alone beside the sidebar.
+pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backend, demo: Option<&str>, docked: usize, solo: Option<usize>, app: &mut dyn FnMut(&mut egui::Ui, Slot) -> Vec<HomeAction>) -> Option<Exit> {
     let now = crate::util::now_ms();
     let demo_home = demo.filter(|d| d.starts_with("home"));
     let (snap, asks): (Arc<Snapshot>, HashMap<String, Ask>) = match demo_home {
@@ -162,7 +207,6 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     if demo_home.is_none() { if let Some((id, t)) = b.chat_diff.lock().unwrap().clone() { if v.st.diff.as_ref().is_some_and(|(c, _)| *c == id) { v.st.diff_text = t; } } }
     let full = ui.ctx().content_rect();
     ui.painter().rect_filled(full, 0.0, BG);
-    let mut exit = None;
     let mut acts: Vec<HomeAction> = vec![];
 
     egui::Panel::top("home_bar").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(14, 16, 22, 178)).inner_margin(Margin::symmetric(18, 8))).show(ui, |ui| {
@@ -181,16 +225,16 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         });
     });
 
-    // Right side: the inspector when no pane is open, else the three columns (tree, pane A, pane B) in the user's order.
+    // Right side: the inspector when no pane is open; one pane alone (`solo`); else the dock: sidebar and panes as tiles the user arranges.
     // Tree mode: the sidebar is `dims.width` wide (automatic = `SIDE_W` times the size factor, or what the user dragged) and the panes share the rest of the window.
     // Status mode (three columns of chats): the panes' width is dragged by the user, else automatic: the columns keep what they need, the panes get the rest.
     let side = v.st.mode == Mode::Tree;
-    let n = shown.iter().filter(|x| **x).count();
+    let n = docked;
     let max_w = (full.width() - 320.0).max(300.0);
     let dims = hl::Dims::new(v.scale, v.side_w, full.width() * 0.5);
-    let w = if side { (full.width() - dims.width).max(300.0) } else { v.user_w.unwrap_or_else(|| (full.width() - hl::tree_min_width(v.st.mode) - 30.0).max(0.0)).clamp(if n > 0 { 420.0 * n as f32 } else { 340.0_f32 }.min(max_w), max_w) };
+    let w = if side { (full.width() - dims.width).max(300.0) } else { v.user_w.unwrap_or_else(|| (full.width() - hl::tree_min_width(v.st.mode) - 30.0).max(0.0)).clamp(if n > 0 { 420.0_f32 } else { 340.0_f32 }.min(max_w), max_w) };
     let mut l = hl::Layout::default();
-    // The edge between the tree and the rest that the user drags (status mode).
+    // The edge between the tree and the rest that the user drags (not in the dock: its tiles have their own edges).
     let mut drag_edge: Option<(f32, f32, bool)> = None; // (x, top, tree is left of it)
     let mut tree_rect = egui::Rect::NOTHING;
     let tree_frame = egui::Frame::new().inner_margin(if side { Margin::symmetric(0, 6) } else { Margin::symmetric(14, 10) });
@@ -208,35 +252,20 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     } else {
         l = hl::build_dims(&snap, &asks, &v.st, (full.width() - w - 2.0).max(300.0), now, &dims);
         v.order = l.chat_order();
-        let drawn: Vec<Col> = cols.iter().copied().filter(|c| match c { Col::Tree => true, Col::Pane(i) => shown[*i] }).collect();
-        let can = |c: Col, dir: i32| drawn.iter().position(|x| *x == c).is_some_and(|p| { let q = p as i32 + dir; q >= 0 && (q as usize) < drawn.len() });
-        let pane_frame = egui::Frame::new().fill(Color32::from_rgba_unmultiplied(9, 11, 15, 190)).stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18))).inner_margin(Margin::same(0));
-        let tree_w = (full.width() - w).max(0.0);
-        for (k, c) in drawn.iter().copied().enumerate() {
-            let moves = (can(c, -1), can(c, 1));
-            let frame = if c == Col::Tree { tree_frame } else { pane_frame };
-            let mut add = |ui: &mut egui::Ui| match c {
-                Col::Tree => {
-                    // The sidebar's header row: its move buttons (the panes carry theirs in their own first row).
-                    let mut ctl = Ctl::default();
-                    egui::Frame::new().inner_margin(Margin { left: if side { 12 } else { 0 }, right: if side { 6 } else { 0 }, top: 0, bottom: 2 }).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ctl = pane_ctl(ui, moves, false); });
-                        });
-                    });
-                    if ctl.mv != 0 { exit = Some(Exit::MoveCol(Col::Tree, ctl.mv)); }
-                    tree_body(ui, &l, &mut v.st, &mut v.scale, &mut acts, side);
-                }
-                Col::Pane(i) => acts.extend(app(ui, Slot::Pane(i, moves, &mut v.st.terms))),
-            };
-            // Each column is a panel from the left; the last one takes what is left. An id per column keeps two panes' widgets apart.
-            let r = if k + 1 == drawn.len() { egui::CentralPanel::default().frame(frame).show(ui, |ui| { ui.push_id(c_id(c), |ui| add(ui)); }).response.rect }
-                else { egui::Panel::left(c_id(c)).resizable(false).exact_size(if c == Col::Tree { tree_w } else { w / n as f32 }).show_separator_line(false).frame(frame).show(ui, |ui| { ui.push_id(c_id(c), |ui| add(ui)); }).response.rect };
-            if c == Col::Tree { tree_rect = r; }
+        let mut side_w_out = None;
+        {
+            let mut cx = DockCx { snap: &snap, asks: &asks, l: &l, st: &mut v.st, scale: &mut v.scale, acts: &mut acts, now, side, side_w: if side { dims.width } else { (full.width() - w).max(0.0) }, side_w_out: None };
+            if let Some(i) = solo {
+                tree_rect = egui::Panel::left("home_col_tree").resizable(false).exact_size(cx.side_w).show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| { ui.push_id("home_col_tree", |ui| { cx.side_pane(ui, (false, false), false); }); }).response.rect;
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| { app(ui, Slot::Pane(i, &mut cx)); });
+                drag_edge = Some((tree_rect.right(), tree_rect.top(), true));
+            } else {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| { app(ui, Slot::Dock(&mut cx)); });
+                side_w_out = cx.side_w_out;
+            }
         }
-        // Status mode: the tree's inner edge drags (only when the tree is the first or the last column).
-        if drawn.first() == Some(&Col::Tree) { drag_edge = Some((tree_rect.right(), tree_rect.top(), true)); } else if drawn.last() == Some(&Col::Tree) { drag_edge = Some((tree_rect.left(), tree_rect.top(), false)); } else if side { drag_edge = Some((tree_rect.right(), tree_rect.top(), true)); }
+        // The sidebar's edge was dragged inside the dock.
+        if let Some(nw) = side_w_out { if side { v.side_w = Some(hl::Dims::new(v.scale, Some(nw), full.width() * 0.5).width); } else { v.user_w = Some((full.width() - nw).clamp(340.0_f32.min(max_w), max_w)); } }
     }
     // Tree mode: the sidebar's edge that faces the panes drags its width (200 px .. half the window); a double-click fits the widest row at the current size.
     // Not covered by a selftest (needs the pointer).
@@ -260,18 +289,37 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     }
 
     area_dialog(ui.ctx(), &mut v.st, &mut acts);
+    finish(v, b, &snap, acts, n > 0, demo_home.is_none())
+}
+
+/// Apply what was done this frame: state-only actions on `HomeState`, the rest on the backend (`live`), some handed to the app.
+fn finish(v: &mut HomeView, b: &Backend, snap: &Snapshot, acts: Vec<HomeAction>, panes_open: bool, live: bool) -> Option<Exit> {
+    let mut exit = None;
     for a in acts {
         if let HomeAction::NewChat { project } = &a { exit = exit.or(Some(Exit::NewChat(project.clone()))); continue; }
         // With a pane open the inspector (and its Chat tab) is hidden: picking another chat opens it in the chat pane.
-        if let (HomeAction::SelectChat(id), true) = (&a, n > 0) { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
+        if let (HomeAction::SelectChat(id), true) = (&a, panes_open) { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
         if let HomeAction::OpenBeside(id) = &a { exit = exit.or(Some(Exit::OpenBeside(id.clone()))); continue; }
         if let HomeAction::OpenGit(p) = &a { exit = exit.or(Some(Exit::OpenGit(p.clone()))); continue; }
         if let HomeAction::RenameProject { path, name } = &a { exit = exit.or(Some(Exit::RenameProject(path.clone(), name.clone()))); continue; }
         if let HomeAction::OpenChat(id) = &a { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
         if v.st.apply(&a) { continue; }
-        if demo_home.is_none() { run(b, &snap, a); }
+        if live { run(b, snap, a); }
     }
     exit
+}
+
+/// The views popped out into their own windows: `app` draws them (one native window each) with the same context a docked pane gets.
+/// Called every frame from `App::logic`, so the windows live on while the main window is hidden in the tray.
+pub fn floats(ctx: &egui::Context, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backend, app: &mut dyn FnMut(&egui::Context, &mut DockCx)) -> Option<Exit> {
+    let now = crate::util::now_ms();
+    let asks = real_asks(b, snap);
+    let dims = hl::Dims::new(v.scale, v.side_w, 600.0);
+    let l = hl::build_dims(snap, &asks, &v.st, 600.0, now, &dims);
+    let mut acts: Vec<HomeAction> = vec![];
+    let side = v.st.mode == Mode::Tree;
+    { let mut cx = DockCx { snap, asks: &asks, l: &l, st: &mut v.st, scale: &mut v.scale, acts: &mut acts, now, side, side_w: dims.width, side_w_out: None }; app(ctx, &mut cx); }
+    finish(v, b, snap, acts, true, true)
 }
 
 /// The add / rename area box (a small centred window). Enter or OK sends `TopicAdd` / `TopicRename`; Esc or Cancel closes it.

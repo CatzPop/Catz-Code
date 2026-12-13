@@ -121,7 +121,7 @@ impl Ui {
             });
         });
         let i = self.cur_pane;
-        if let Sel::New(p) = &self.panes.views[i] { if *p != project { self.prefs.new_project = project.clone(); self.prefs.save(); self.panes.views[i] = Sel::New(project); } }
+        if let Some(Sel::New(p)) = self.panes.views.get(i) { if *p != project { self.prefs.new_project = project.clone(); self.prefs.save(); self.panes.views[i] = Sel::New(project); } }
     }
 
     // ---------- token usage ----------
