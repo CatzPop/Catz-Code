@@ -115,6 +115,77 @@ pub fn commit_all(dir: &str, msg: &str) -> Result<String, String> {
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
 
+/// Pathspec for a path from `Status.files` (repo-root-relative, lower case, `dir/` = a whole untracked folder): from the repo's top,
+/// ignoring case (the stored paths are lower case), no wildcards.
+pub fn spec(p: &str) -> String { format!(":(top,icase,literal){p}") }
+
+/// Commit exactly these paths (from `Status.files`) with this message; every other change, staged or not, stays as it was.
+/// New files are added first. Ok = the new commit's short line.
+pub fn commit_paths(dir: &str, msg: &str, paths: &[String]) -> Result<String, String> {
+    if paths.is_empty() { return Err("No files picked".into()); }
+    let specs: Vec<String> = paths.iter().map(|p| spec(p)).collect();
+    let mut a = git(dir, false); a.args(["add", "-A", "--"]).args(&specs);
+    run(a, 60)?;
+    let mut c = git(dir, false); c.args(["commit", "-m", msg, "--only", "--"]).args(&specs);
+    run(c, 120)?;
+    let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
+    Ok(run(l, 10).unwrap_or_default().trim().to_string())
+}
+
+/// What git says about one changed file: `mark` M / A / D (against HEAD) or `?` (untracked), and its added / removed line counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileInfo { pub mark: char, pub add: u32, pub del: u32 }
+
+/// `FileInfo` of each of `files` (a path from `Status.files`; keys are the same strings). A file git doesn't list against HEAD is `?`.
+pub fn details(dir: &str, files: &[String]) -> std::collections::HashMap<String, FileInfo> {
+    let mut by: std::collections::HashMap<String, FileInfo> = std::collections::HashMap::new();
+    let low = |p: &str| p.replace('\\', "/").to_lowercase();
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "diff", "HEAD", "--name-status", "-z", "--no-renames"]);
+    if let Ok(o) = run(c, 30) {
+        let mut it = o.split('\0');
+        while let (Some(k), Some(p)) = (it.next(), it.next()) { if let Some(m) = k.chars().next() { by.insert(low(p), FileInfo { mark: if m == 'T' { 'M' } else { m }, ..Default::default() }); } }
+    }
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "diff", "HEAD", "--numstat", "-z", "--no-renames"]);
+    if let Ok(o) = run(c, 30) {
+        for rec in o.split('\0') {
+            let mut f = rec.splitn(3, '\t');
+            let (Some(a), Some(d), Some(p)) = (f.next(), f.next(), f.next()) else { continue };
+            if let Some(e) = by.get_mut(&low(p)) { e.add = a.parse().unwrap_or(0); e.del = d.parse().unwrap_or(0); }
+        }
+    }
+    files.iter().map(|f| (f.clone(), by.get(f).cloned().unwrap_or(FileInfo { mark: '?', ..Default::default() }))).collect()
+}
+
+const DIFF_LINES: usize = 600;
+fn capped(text: &str) -> String {
+    let n = text.lines().count();
+    if n <= DIFF_LINES { return text.to_string(); }
+    format!("{}\n… {} more lines", text.lines().take(DIFF_LINES).collect::<Vec<_>>().join("\n"), n - DIFF_LINES)
+}
+
+/// The diff of one changed file (a path from `Status.files`) against HEAD; an untracked file is shown as all added, a folder as a list.
+/// Reads only (`--no-optional-locks`). Long diffs are cut at `DIFF_LINES` lines.
+pub fn file_diff(dir: &str, path: &str) -> String {
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "diff", "HEAD", "--no-color", "--"]).arg(spec(path));
+    match run(c, 30) { Ok(t) if !t.trim().is_empty() => return capped(&t), Err(e) if !e.is_empty() && !e.contains("unknown revision") && !e.contains("bad revision") => return format!("git: {e}"), _ => {} }
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--"]).arg(spec(path));
+    let Ok(o) = run(c, 30) else { return "No changes.".into() };
+    let found: Vec<&str> = o.split('\0').filter(|s| !s.is_empty()).collect();
+    match found.as_slice() {
+        [] => "No changes.".into(),
+        [one] if !path.ends_with('/') => match std::fs::read(Path::new(dir).join(one)) {
+            Ok(b) if b.contains(&0) => format!("new file: {one}\nBinary file, {} bytes", b.len()),
+            Ok(b) => { let t = String::from_utf8_lossy(&b[..b.len().min(200_000)]).into_owned(); capped(&format!("new file: {one}\n{}", t.lines().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n"))) }
+            Err(e) => format!("new file: {one}\n{e}"),
+        },
+        many => capped(&format!("new folder, {} files:\n{}", many.len(), many.iter().map(|f| format!("+ {f}")).collect::<Vec<_>>().join("\n"))),
+    }
+}
+
 /// Push the current branch to the branch it tracks. Never forces.
 pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.arg("push"); run(c, 180).map(|_| ()) }
 
@@ -167,6 +238,51 @@ mod tests {
         let s = Status { files: vec!["app/src/a.rs".into(), "app/new/".into(), "other/b.rs".into()], prefix: "app/".into(), ..Default::default() };
         assert!(s.dirty("src/a.rs") && s.dirty("new/x/y.rs"));
         assert!(!s.dirty("src/b.rs") && !s.dirty("b.rs"));
+    }
+
+    /// Committing a ticked subset: only the ticked paths go (modified, untracked, deleted, mixed case, in a sub-folder project); the rest stays as it was.
+    #[test]
+    fn commit_only_the_ticked_files() {
+        let base = std::env::temp_dir().join(format!("catz-git-subset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("repo/App/Src")).unwrap();
+        let repo_dir = base.join("repo").to_string_lossy().into_owned();
+        let app = base.join("repo/App").to_string_lossy().into_owned();
+        let g = |args: &[&str]| { let mut c = git(&repo_dir, true); c.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args); run(c, 60).unwrap_or_else(|e| panic!("git {args:?}: {e}")) };
+        if run({ let mut c = git(&repo_dir, true); c.arg("--version"); c }, 10).is_err() { return; } // no git on this machine
+        g(&["init", "-b", "main"]);
+        let w = |p: &str, t: &str| std::fs::write(base.join("repo").join(p), t).unwrap();
+        for f in ["App/Src/Keep.rs", "App/Src/Edit.rs", "App/Src/Other.rs", "App/gone.txt", "staged.txt"] { w(f, "one\n"); }
+        g(&["add", "-A"]); g(&["commit", "-m", "base"]);
+        // changes: edit two, delete one, add an untracked file and folder; someone else staged staged.txt
+        w("App/Src/Edit.rs", "two\nthree\n"); w("App/Src/Other.rs", "other\n"); w("staged.txt", "staged\n"); g(&["add", "staged.txt"]);
+        std::fs::remove_file(base.join("repo/App/gone.txt")).unwrap();
+        w("App/New.rs", "new\n"); std::fs::create_dir_all(base.join("repo/App/Docs")).unwrap(); w("App/Docs/a.md", "a\n");
+        let repo = locate(&app).unwrap();
+        assert_eq!(repo.prefix, "app/");
+        let s = status(&app, &repo).unwrap();
+        for f in ["app/src/edit.rs", "app/src/other.rs", "app/gone.txt", "app/new.rs", "app/docs/", "staged.txt"] { assert!(s.files.iter().any(|x| x == f), "{f} in {:?}", s.files); }
+        // details: marks and counts, keyed by the status path
+        let d = details(&app, &s.files);
+        assert_eq!((d["app/src/edit.rs"].mark, d["app/src/edit.rs"].add, d["app/src/edit.rs"].del), ('M', 2, 1));
+        assert_eq!(d["app/gone.txt"].mark, 'D');
+        assert_eq!(d["app/new.rs"].mark, '?');
+        // diffs: tracked, untracked file, untracked folder
+        assert!(file_diff(&app, "app/src/edit.rs").contains("+three"));
+        assert!(file_diff(&app, "app/new.rs").contains("+new"));
+        assert!(file_diff(&app, "app/docs/").contains("a.md"));
+        // commit: the edited file (lower case path for a mixed-case file), the deletion and the untracked file
+        let picked: Vec<String> = ["app/src/edit.rs", "app/gone.txt", "app/new.rs"].iter().map(|s| s.to_string()).collect();
+        assert!(commit_paths(&app, "subset", &picked).unwrap().ends_with("subset"));
+        let s = status(&app, &repo).unwrap();
+        let mut left = s.files.clone(); left.sort();
+        assert_eq!(left, ["app/docs/", "app/src/other.rs", "staged.txt"], "{left:?}");
+        let shown = g(&["show", "--name-only", "--format=", "HEAD"]);
+        let mut in_commit: Vec<&str> = shown.lines().collect(); in_commit.sort();
+        assert_eq!(in_commit, ["App/New.rs", "App/Src/Edit.rs", "App/gone.txt"]);
+        assert!(g(&["diff", "--cached", "--name-only"]).contains("staged.txt"), "someone else's staged file stays staged");
+        assert!(commit_paths(&app, "x", &[]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Real git in a temp folder with a local bare remote: ahead, behind, diverged, commit, push, pull, merge and its undo.

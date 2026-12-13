@@ -75,6 +75,36 @@ pub fn out_of_scope(touched: &[String], files_line: &str) -> Vec<String> {
     }).cloned().collect()
 }
 
+/// One block of the Git pane's file list: the files of one chat (`chat` = its index in the list given to `group_files`), or `None` = not from a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group { pub chat: Option<usize>, /** indexes into the `files` given to `group_files` */ pub files: Vec<usize> }
+
+/// Sort a repo's changed files (`git::Status.files`: repo-root-relative, lower case, an untracked folder as `dir/`) by the chat that touched them.
+/// `prefix` = the project's folder inside the repo (`git::Status.prefix`); `chats` = each chat's touched paths (`touched`: project-relative).
+/// A file two chats touched goes to the first of them in `chats` order, so every file is in exactly one group. Chats without a changed file
+/// get no group; the files nobody touched come last under `chat: None`.
+pub fn group_files(files: &[String], prefix: &str, chats: &[&[String]]) -> Vec<Group> {
+    let mut owner: Vec<Option<usize>> = vec![None; files.len()];
+    for (ci, touched) in chats.iter().enumerate() {
+        for t in touched.iter().filter(|t| !t.starts_with('/') && !t.contains(':')) {
+            let full = format!("{prefix}{}", t.to_ascii_lowercase());
+            for (fi, f) in files.iter().enumerate() {
+                if owner[fi].is_some() { continue; }
+                // the same file; a touched folder holds the file; or an untracked folder entry holds the touched file
+                if *f == full || f.strip_prefix(full.as_str()).is_some_and(|r| r.starts_with('/')) || (f.ends_with('/') && full.starts_with(f.as_str())) { owner[fi] = Some(ci); }
+            }
+        }
+    }
+    let mut out: Vec<Group> = vec![];
+    for ci in 0..chats.len() {
+        let fs: Vec<usize> = (0..files.len()).filter(|i| owner[*i] == Some(ci)).collect();
+        if !fs.is_empty() { out.push(Group { chat: Some(ci), files: fs }); }
+    }
+    let rest: Vec<usize> = (0..files.len()).filter(|i| owner[*i].is_none()).collect();
+    if !rest.is_empty() { out.push(Group { chat: None, files: rest }); }
+    out
+}
+
 /// `git diff` text for `paths` in `root` against the commit `base` (`HEAD` = what isn't committed yet), plus a line per untracked file among them.
 /// Empty paths = empty text. Runs git and waits: call from a backend thread. A git failure comes back as text, not a panic.
 pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
@@ -127,6 +157,27 @@ mod tests {
         assert_eq!(out_of_scope(&t, "Files: none").len(), 3);
         assert!(out_of_scope(&t, "Files: `ui.rs` if needed").is_empty());
         assert!(out_of_scope(&t, "").is_empty());
+    }
+
+    #[test]
+    fn groups_files_by_the_chat_that_touched_them() {
+        let files: Vec<String> = ["app/src/a.rs", "app/src/b.rs", "app/docs/", "app/c.md", "cargo.lock", "other/x.rs"].iter().map(|s| s.to_string()).collect();
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        let (one, two, three) = (s(&["src/a.rs", "docs/readme.md", "/tmp/out.txt"]), s(&["src/a.rs", "src/b.rs"]), s(&["nothing.rs"]));
+        let g = group_files(&files, "app/", &[&one, &two, &three]);
+        assert_eq!(g, vec![
+            Group { chat: Some(0), files: vec![0, 2] },  // a.rs, and the untracked docs/ folder that holds docs/readme.md
+            Group { chat: Some(1), files: vec![1] },     // b.rs; a.rs went to the first chat
+            Group { chat: None, files: vec![3, 4, 5] },
+        ]);
+        // each file is in exactly one group
+        let mut all: Vec<usize> = g.iter().flat_map(|x| x.files.clone()).collect(); all.sort();
+        assert_eq!(all, (0..files.len()).collect::<Vec<_>>());
+        // a touched folder owns the files below it; no chats = one "not from a chat" group; no files = no groups
+        let dir = s(&["src"]);
+        assert_eq!(group_files(&files, "app/", &[&dir])[0], Group { chat: Some(0), files: vec![0, 1] });
+        assert_eq!(group_files(&files, "app/", &[]), vec![Group { chat: None, files: (0..6).collect() }]);
+        assert!(group_files(&[], "", &[&one]).is_empty());
     }
 
     #[test]

@@ -1,13 +1,33 @@
 //! Git line of the home tree (`git.rs`, mockups/git-designs.html #2): every project's branch / changed files / commits to push and pull,
-//! refreshed by its own thread into `Snapshot.git`, plus the popover's actions (fetch, commit, push, pull, merge), each on its own thread
+//! refreshed by its own thread into `Snapshot.git`, plus the Git pane's actions (fetch, commit, push, pull, merge), each on its own thread
 //! with a toast for the result. "Behind" is only known after a fetch: a repo with a remote is fetched quietly when its last fetch
 //! (by anyone: FETCH_HEAD's time) is older than `FETCH_EVERY_MS`; never under PASSIVE. No lock here is held while git runs.
 use super::*;
 use crate::git;
 
-/// What the popover's buttons ask for.
+/// What the Git pane's buttons ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change with this message */ Commit(String) }
+pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change with this message */ Commit(String), /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>) }
+
+/// What the Git pane shows beyond `git::Status`: per changed file its mark and line counts. `sig` = the status it was made for.
+#[derive(Clone, Debug)]
+pub struct GitDetail { pub sig: u64, pub at: Instant, pub info: HashMap<String, git::FileInfo> }
+/// The diff of one file; `text` is None until the first read finishes (an older text stays while a newer one is read).
+#[derive(Clone, Debug)]
+pub struct GitDiff { pub sig: u64, pub at: Instant, pub text: Option<Arc<String>> }
+struct Slot<T> { value: Option<T>, busy: bool }
+static DETAILS: std::sync::LazyLock<Mutex<HashMap<String, Slot<Arc<GitDetail>>>>> = std::sync::LazyLock::new(Default::default);
+static DIFFS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<GitDiff>>>> = std::sync::LazyLock::new(Default::default);
+/// How long what the pane shows may be before it is read again (a file edited again changes no status, only its diff).
+const DETAIL_MAX_AGE: Duration = Duration::from_secs(4);
+
+/// What changes in a `Status` that makes the pane's file details stale.
+pub fn status_sig(s: &git::Status) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&s.files, s.ahead, s.behind, &s.branch).hash(&mut h);
+    h.finish()
+}
 
 const FETCH_EVERY_MS: u64 = 5 * 60_000;
 
@@ -65,13 +85,60 @@ impl Backend {
         self.git_publish(move |m| { match s { Some(s) => { m.insert(p, s); } None => { m.remove(&p); } } });
     }
 
-    /// What is running on this project's repo right now ("Pushing…"), for the popover.
+    /// What is running on this project's repo right now ("Pushing…"), for the Git pane.
     pub fn git_busy(&self, project: &str) -> Option<&'static str> { self.git_busy.lock().unwrap().get(project).copied() }
 
-    /// Run one of the popover's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
+    /// The Git pane's per-file marks and line counts for a project (the last read; None until the first one is done). Starts a new read
+    /// on a thread when the changed files differ from the last read or it is older than `DETAIL_MAX_AGE`. Call every frame the pane is open.
+    pub fn git_detail(&self, project: &str, st: &git::Status) -> Option<Arc<GitDetail>> {
+        let sig = status_sig(st);
+        let (have, start) = {
+            let mut m = DETAILS.lock().unwrap();
+            let slot = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false });
+            let stale = slot.value.as_ref().is_none_or(|d| d.sig != sig || d.at.elapsed() > DETAIL_MAX_AGE);
+            let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
+            if start { slot.busy = true; }
+            (slot.value.clone(), start)
+        };
+        if start {
+            let (me, p, files) = (self.arc(), project.to_string(), st.files.clone());
+            std::thread::spawn(move || {
+                let info = git::details(&p, &files);
+                { let mut m = DETAILS.lock().unwrap(); m.insert(p, Slot { value: Some(Arc::new(GitDetail { sig, at: Instant::now(), info })), busy: false }); }
+                (me.repaint)();
+            });
+        }
+        have
+    }
+
+    /// The diff text of one changed file (`path` from `Status.files`), read on a thread like `git_detail`. Shows the older text while a newer one is read.
+    pub fn git_file_diff(&self, project: &str, path: &str, st: &git::Status) -> Option<Arc<String>> {
+        let sig = status_sig(st);
+        let key = (project.to_string(), path.to_string());
+        let (have, start) = {
+            let mut m = DIFFS.lock().unwrap();
+            if m.len() > 12 && !m.contains_key(&key) { m.retain(|(p, _), _| p == project); if m.len() > 12 { m.clear(); } }
+            let slot = m.entry(key.clone()).or_insert(Slot { value: None, busy: false });
+            let stale = slot.value.as_ref().is_none_or(|d| d.sig != sig || d.at.elapsed() > DETAIL_MAX_AGE);
+            let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
+            if start { slot.busy = true; }
+            (slot.value.as_ref().and_then(|d| d.text.clone()), start)
+        };
+        if start {
+            let me = self.arc();
+            std::thread::spawn(move || {
+                let text = git::file_diff(&key.0, &key.1);
+                DIFFS.lock().unwrap().insert(key, Slot { value: Some(GitDiff { sig, at: Instant::now(), text: Some(Arc::new(text)) }), busy: false });
+                (me.repaint)();
+            });
+        }
+        have
+    }
+
+    /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) => "Committing…" };
+        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) => "Committing…" };
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
         (self.repaint)();
         let (me, p) = (self.arc(), project.to_string());
@@ -82,6 +149,7 @@ impl Backend {
                 GitOp::Pull => git::pull(&p).map(|_| "Pulled".into()),
                 GitOp::Merge => git::merge(&p).map(|_| "Merged".into()),
                 GitOp::Commit(msg) => git::commit_all(&p, msg).map(|l| format!("Committed {l}")),
+                GitOp::CommitPaths(msg, paths) => git::commit_paths(&p, msg, paths).map(|l| format!("Committed {l}")),
             };
             me.git_busy.lock().unwrap().remove(&p);
             me.git_refresh(&p);
