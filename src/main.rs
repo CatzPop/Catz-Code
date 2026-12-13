@@ -270,6 +270,8 @@ impl Shot {
                 };
                 match s { ui::Sel::Session(id) if k > 0 => ui.open_beside(&id), s => ui.select(s) }
             }
+            // `--tab activity|commands|console|plan|terminal`: the first chat pane with that tab clicked.
+            if let Some(t) = std::env::args().skip_while(|a| a != "--tab").nth(1).and_then(|t| ui::panes::tab_parse(&t)) { ui.show_chat_tab(t); }
             // `--dock tabs|rows|grid`: the opened views as one tab group / stacked / in a grid (layouts a drag would build).
             let args: Vec<String> = std::env::args().collect();
             match args.iter().position(|a| a == "--dock").and_then(|i| args.get(i + 1)).map(String::as_str) { Some("tabs") => ui.panes.arrange(egui_tiles::ContainerKind::Tabs), Some("rows") => ui.panes.arrange(egui_tiles::ContainerKind::Vertical), Some("grid") => ui.panes.arrange(egui_tiles::ContainerKind::Grid), _ => {} }

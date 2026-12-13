@@ -286,11 +286,13 @@ pub fn chip(ui: &mut egui::Ui, text: &str, on: bool, count: Option<usize>) -> Re
 }
 
 /// One item of a segmented control (CSS .seg button). `count` = (n, color, dark text?).
-pub fn seg_item(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, Color32, bool)>) -> Response {
+pub fn seg_item(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, Color32, bool)>) -> Response { seg_item_sense(ui, text, on, count, Sense::click()) }
+/// `seg_item` with its sense given: `Sense::click_and_drag()` for a tab that can also be dragged out of its row.
+pub fn seg_item_sense(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, Color32, bool)>, sense: Sense) -> Response {
     let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), TEXT);
     let cg = count.filter(|c| c.0 > 0).map(|(n, col, dark)| (ui.painter().layout_no_wrap(n.to_string(), bold(11.0), if dark { Color32::from_rgb(0x2a, 0x1d, 0x00) } else { col }), col, dark));
     let cw = cg.as_ref().map_or(0.0, |c| c.0.size().x.max(7.0) + 10.0 + 5.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 24.0 + cw, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 24.0 + cw, 30.0), sense);
     let p = ui.painter();
     if on {
         p.rect_filled(rect.translate(Vec2::new(0.0, 2.0)), 8.0, Color32::from_rgba_unmultiplied(0, 0, 0, 70));

@@ -189,8 +189,9 @@ pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_em
 /// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
 pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool }
 /// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `ctl`: the pane's own controls (move, close, pop out, drag).
+/// `tab_drag`: a tab's label was dragged out of the row this frame (Some(None) = "Chat", which is the pane itself).
 #[derive(Default)]
-pub struct HeadOut { pub tab: Option<Option<Tab>>, pub ctl: crate::home::Ctl }
+pub struct HeadOut { pub tab: Option<Option<Tab>>, pub ctl: crate::home::Ctl, pub tab_drag: Option<Option<Tab>> }
 
 fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, TEXT).size().x }
 
@@ -219,8 +220,19 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl F
         });
         // The tabs wrap in a narrow pane, and what sits on the right moves to its own line when it doesn't fit beside them.
         ui.horizontal_wrapped(|ui| {
-            if look::seg_item(ui, "Chat", active.is_none(), None).on_hover_text("The chat itself").clicked() && active.is_some() { o.tab = Some(None); }
-            for t in Tab::ALL { if look::seg_item(ui, t.label(), active == Some(t), None).clicked() && active != Some(t) { o.tab = Some(Some(t)); } }
+            // In a docked pane a tab's label is also a handle: a click shows the tab here, dragging it pulls it out as a pane of its own.
+            let grab = h.ctl.is_some() && !h.float;
+            let sense = if grab { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+            let r = look::seg_item_sense(ui, "Chat", active.is_none(), None, sense).on_hover_text(if grab { "The chat itself. Drag to move this pane." } else { "The chat itself" });
+            if r.clicked() && active.is_some() { o.tab = Some(None); }
+            if grab && r.dragged() { o.tab_drag = Some(None); }
+            for t in Tab::ALL {
+                let r = look::seg_item_sense(ui, t.label(), active == Some(t), None, sense);
+                let r = if grab { r.on_hover_text("Click to show it here. Drag it out to dock it somewhere else, or out of the window to pop it out.") } else { r };
+                if r.clicked() && active != Some(t) { o.tab = Some(Some(t)); }
+                if grab && r.drag_started() { o.tab_drag = Some(Some(t)); }
+                if grab && r.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
+            }
             // (a wrapping row reports the whole row as available: measure what is left of this line)
             let mut rem = ui.max_rect().right() - ui.cursor().left();
             if rem < 130.0 { ui.end_row(); rem = ui.max_rect().width(); }

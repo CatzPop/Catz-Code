@@ -101,6 +101,15 @@ impl Ui {
         if let (Some(want), Some(r)) = (pinned, side_tile.and_then(|s| tree.tiles.rect(s))) {
             if (r.width() - want).abs() > 1.5 && ui.input(|i| i.pointer.any_down()) && tree.dragged_id(ui.ctx()).is_none() { bh.cx.side_w_out = Some(r.width()); }
         }
+        // A pane dropped outside the window pops out into a window of its own.
+        let ctx = ui.ctx().clone();
+        match tree.dragged_id(&ctx).and_then(|t| tree.tiles.get_pane(&t).copied()) {
+            Some(Pane::Slot(i)) => {
+                let outside = ctx.input(|inp| inp.pointer.latest_pos().is_none_or(|p| !ctx.content_rect().contains(p)));
+                if ctx.input(|inp| inp.pointer.any_released()) { if outside || self.drag_outside { self.pane_act = Some((Pane::Slot(i), crate::home::Ctl { pop: true, ..Default::default() })); } self.drag_outside = false; } else { self.drag_outside = outside; }
+            }
+            _ => self.drag_outside = false,
+        }
         self.panes.tree = tree;
         // Dragging can only move tiles; still, never trust the tree to match the slots.
         self.panes.sanitize();
@@ -135,7 +144,7 @@ impl Ui {
         });
         self.home = home;
         self.cur_pane = self.panes.last;
-        self.apply_pane_act();
+        self.apply_pane_act(ctx);
         self.on_exit(&snap, exit);
     }
 }

@@ -3,7 +3,9 @@ use super::*;
 
 impl Ui {
     // ---------- session detail ----------
-    pub(super) fn detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, id: &str) {
+    pub(super) fn detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, id: &str, cx: &mut crate::home::DockCx) {
+        // The tab shown in this pane: None = the chat itself, else one of its inspector tabs, drawn here in place of the feed.
+        let active = self.chat_tab.get(&self.cur_pane).copied();
         let mut feed = self.b.feed_for(id);
         if let Some(which) = self.demo.as_deref().filter(|d| *d != "many") { feed = Arc::new(demo_feed(&feed, id, which)); }
         if id.starts_with("home-") { feed = Arc::new(public_feed(snap, id)); } // public mode: a made-up conversation
@@ -26,7 +28,6 @@ impl Ui {
         // Waiting on you (a permission card or question) wins over working: the chat is still mid-turn then.
         let asking_you = chat.as_ref().is_some_and(|c| c.pending.iter().any(|p| !self.answered.contains(&p.request_id))) || s.as_ref().is_some_and(|s| s.level == Level::You);
         let level = if asking_you { Level::You } else if working { Level::Busy } else { s.as_ref().map_or(Level::Done, |s| s.level) };
-        living_bg(ui, ui.max_rect(), level, working || asking_you);
 
         // Header: two compact rows shared with the inspector (`home_inspector::chat_head`), then the controls.
         egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
@@ -47,7 +48,7 @@ impl Ui {
                 crate::home_inspector::join_facts(&v)
             }).unwrap_or_default();
             let head = crate::home_inspector::Head { dot: level_color(level), title: &name, place: "", chips, facts, ctl: Some(self.pane_moves), float: self.pane_float };
-            let out = crate::home_inspector::chat_head(ui, &head, None, |ui| {
+            let out = crate::home_inspector::chat_head(ui, &head, active, |ui| {
                 // The permission mode, short; the full names are in its list.
                 if let Some(c) = &chat {
                     let short = match c.permission_mode.as_str() { "auto" => "Auto", "manual" => "Ask first", "acceptEdits" => "Edits ok", "plan" => "Plan only", m => m };
@@ -56,16 +57,24 @@ impl Ui {
                     }).response.on_hover_text("Permissions for this chat");
                 }
             });
-            // A tab opens as a pane of its own beside this chat (drag it anywhere, or pop it out): Terminal = the project's terminals,
-            // the others = that inspector tab for this chat. "Chat" is this pane.
-            if let Some(Some(t)) = out.tab {
-                if t == crate::home_layout::Tab::Terminal {
-                    let cwd = s.as_ref().map(|s| s.cwd.to_lowercase()).unwrap_or_default();
-                    let project = snap.projects.iter().filter(|p| !p.path.is_empty() && cwd.starts_with(&p.path.to_lowercase())).max_by_key(|p| p.path.len()).map(|p| p.path.clone()).or(s.as_ref().map(|s| s.cwd.clone())).unwrap_or_default();
-                    self.pane_open = Some(Sel::Term(project));
-                } else { self.pane_open = Some(Sel::Tab(id.to_string(), t)); }
+            // A click on a tab shows it here, in place of the feed ("Chat" brings the feed back); a copy of that tab pulled out
+            // earlier comes back with it. Dragging a tab's label pulls it out as a pane of its own (applied after the frame, where the
+            // dock takes over the drag); dragging "Chat" moves this pane.
+            let slot = self.cur_pane;
+            match out.tab {
+                Some(None) => { self.chat_tab.remove(&slot); }
+                Some(Some(t)) => { self.chat_tab.insert(slot, t); if let Some(j) = self.panes.find(&Sel::Tab(id.to_string(), t)) { self.set_pane(j, Sel::None); } }
+                None => {}
             }
-            self.take_ctl(out.ctl);
+            let mut ctl = out.ctl;
+            match out.tab_drag {
+                Some(None) => ctl.drag = true,
+                Some(Some(t)) => { self.tear = Some(Sel::Tab(id.to_string(), t)); if active == Some(t) { self.chat_tab.remove(&slot); } }
+                None => {}
+            }
+            self.take_ctl(ctl);
+            // The chat's own controls (model, folders, stop) belong to the Chat tab.
+            if active.is_some() { return; }
             if let Some(s) = &s {
                 egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -116,6 +125,12 @@ impl Ui {
                 });
             }
         });
+
+        if let Some(t) = active {
+            let out = crate::home_inspector::show_tab(ui, cx.snap, cx.asks, cx.st, cx.l, id, t, cx.now);
+            cx.acts.extend(out);
+            return;
+        }
 
         // Can you type here? Our chats, closed sessions, and finished background runs, yes. Live terminals, no.
         let can_type = match &s {

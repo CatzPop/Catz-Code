@@ -134,6 +134,10 @@ impl Panes {
         self.set(i, s);
         i
     }
+    /// A view in a new pane of its own (a tab pulled out of a chat). Returns its slot.
+    pub fn open_new(&mut self, s: Sel) -> usize { let i = self.alloc(); self.set(i, s); i }
+    /// The id the dock tracks a docked slot's drag by (`egui_tiles` asks egui which id is being dragged).
+    pub fn drag_id(&self, i: usize) -> Option<egui::Id> { self.tile_of(Pane::Slot(i)).map(|t| t.egui_id(self.tree.id())) }
     /// A chat row's "open beside": the chat in a pane of its own (it stays where it is when already open).
     pub fn open_beside(&mut self, id: &str) {
         let s = Sel::Session(id.to_string());
@@ -293,6 +297,11 @@ mod tests {
         assert_eq!(p.open_view(Sel::Tab("b".into(), Tab::Activity)), 3); // another chat's Activity is another pane
         assert_eq!(p.open_view(Sel::Tab("a".into(), Tab::Activity)), 1); // the same one is found again
         assert_eq!(p.open_view(s("c")), 0); // a tab pane is not "the chat pane"
+        // a tab pulled out of the tab row: a new pane the dock can drag
+        let t = p.open_new(Sel::Tab("c".into(), Tab::Terminal));
+        assert!(p.drag_id(t).is_some() && p.docked().contains(&t));
+        p.set_float(t, true);
+        assert!(p.drag_id(t).is_none());
         assert_eq!(parse(&code(&Sel::Tab("a:b".into(), Tab::Plan))), Sel::Tab("a:b".into(), Tab::Plan));
         assert_eq!(parse("i:nope:x"), Sel::None);
     }
