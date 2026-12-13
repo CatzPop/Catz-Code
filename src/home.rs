@@ -74,9 +74,10 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
         ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
-        SelectChat(_) | OpenChat(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) => {}
+        SelectChat(_) | OpenChat(_) | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) | GitPop(_) => {}
         NewTerm { project } => b.term_open(&project),
         CloseTerm(id) => b.term_close(&id),
+        Git { project, op } => b.git_run(&project, op),
     }
 }
 
@@ -87,6 +88,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     let (snap, asks): (Arc<Snapshot>, HashMap<String, Ask>) = match demo_home {
         Some(name) => {
             if v.demo.as_ref().is_none_or(|d| d.0 != name) { v.demo = crate::home_demo::demo_by_name(name).map(|(s, a)| (name.to_string(), Arc::new(s), a));
+                if let (Ok(t), Some((_, s, _))) = (std::env::var("HOME_SHOT_GIT"), &v.demo) { if let Some(p) = s.projects.iter().find(|p| p.name == t) { v.st.git_pop = Some(hl::GitPop { project: p.path.clone(), msg: String::new(), anchor: egui::Rect::NOTHING }); } } // shots of the git popover
                 if let Ok(t) = std::env::var("HOME_SHOT_TAB") { if let Some(t) = hl::Tab::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t)) { v.st.tab = t; } } // shots of a non-default tab
                 if let (Ok(t), Some((_, s, _))) = (std::env::var("HOME_SHOT_CHAT"), &v.demo) { if let Some(c) = s.sessions.iter().find(|c| c.name == t) { v.st.sel_chat = Some(c.session_id.clone()); } }
             }
@@ -166,6 +168,8 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     });
 
     area_dialog(ui.ctx(), &mut v.st, &mut acts);
+    let git_busy = if demo_home.is_some() { None } else { v.st.git_pop.as_ref().and_then(|g| b.git_busy(&g.project)) };
+    git_popover(ui.ctx(), &snap, &mut v.st, git_busy, now, &mut acts);
     for a in acts {
         if let HomeAction::NewChat { project } = &a { exit = exit.or(Some(Exit::NewChat(project.clone()))); continue; }
         // With a chat panel open the inspector (and its Chat tab) is hidden: picking another chat swaps the panel to it.
@@ -205,4 +209,69 @@ fn area_dialog(ctx: &egui::Context, st: &mut HomeState, acts: &mut Vec<HomeActio
         }
     }
     st.area_edit = Some(ed);
+}
+
+/// The git popover next to a project's git line (mockups/git-designs.html #2): the counts in words, the changed files, a commit box and
+/// the buttons that fit the repo's state. Esc or a click elsewhere closes it. `busy` = the git action running on this repo right now.
+fn git_popover(ctx: &egui::Context, snap: &Snapshot, st: &mut HomeState, busy: Option<&'static str>, now: f64, acts: &mut Vec<HomeAction>) {
+    use crate::backend::GitOp;
+    use crate::home_tree::{GIT_CHANGED, GIT_PULL, GIT_PUSH};
+    use crate::ui::{BAD, DIM, OK};
+    let Some(mut gp) = st.git_pop.take() else { return };
+    let Some(g) = snap.git.get(&gp.project) else { return }; // not a repo (any more): closed
+    if !gp.anchor.is_finite() { st.git_pop = Some(gp); return; } // the tree hasn't drawn the line yet
+    let name = snap.projects.iter().find(|p| p.path == gp.project).map(|p| p.name.clone()).unwrap_or_default();
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let idle = busy.is_none();
+    let project = gp.project.clone();
+    let mut act = |op: GitOp| acts.push(HomeAction::Git { project: project.clone(), op });
+    let area = egui::Area::new(egui::Id::new("home_git_pop")).order(egui::Order::Foreground).fixed_pos(egui::pos2(gp.anchor.max.x + 10.0, gp.anchor.min.y - 46.0)).show(ctx, |ui| {
+        egui::Frame::new().fill(Color32::from_rgb(0x22, 0x27, 0x35)).stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34))).corner_radius(11.0).inner_margin(Margin::symmetric(13, 11))
+            .shadow(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(120) }).show(ui, |ui| {
+            ui.set_width(256.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&name).size(14.0).strong().color(TEXT));
+                ui.label(RichText::new(&g.branch).monospace().size(11.0).color(DIM));
+            });
+            let row = |ui: &mut egui::Ui, k: &str, v: String, c: Color32| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).size(12.0).color(DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(v).size(12.0).strong().color(c)); });
+                });
+            };
+            let commits = |n: u32| format!("{n} commit{}", if n == 1 { "" } else { "s" });
+            ui.add_space(3.0);
+            row(ui, "Changed files", g.changed().to_string(), if g.changed() > 0 { GIT_CHANGED } else { TEXT });
+            if g.upstream {
+                row(ui, "To push", if g.ahead > 0 { commits(g.ahead) } else { "nothing".into() }, if g.ahead > 0 { GIT_PUSH } else { TEXT });
+                row(ui, "Behind", if g.behind > 0 { commits(g.behind) } else { "no".into() }, if g.diverged() { BAD } else if g.behind > 0 { GIT_PULL } else { OK });
+                row(ui, "Fetched", crate::git::ago(now, g.fetched), TEXT);
+            } else { row(ui, "Remote", "none (nothing to push to)".into(), DIM); }
+            if g.conflicts > 0 { row(ui, "Conflicts", g.conflicts.to_string(), BAD); }
+            if g.changed() > 0 {
+                ui.add_space(4.0);
+                for f in g.files.iter().take(6) { ui.add(egui::Label::new(RichText::new(f).monospace().size(10.5).color(DIM)).truncate()); }
+                if g.changed() > 6 { ui.label(RichText::new(format!("+ {} more", g.changed() - 6)).size(10.5).color(DIM)); }
+                ui.add_space(4.0);
+                let r = ui.add_enabled(idle, egui::TextEdit::singleline(&mut gp.msg).desired_width(f32::INFINITY).hint_text("Commit message"));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let ok = idle && !gp.msg.trim().is_empty();
+                let clicked = ui.add_enabled_ui(ok, |ui| look::button(ui, &format!("Commit all {}", g.changed()), Btn::Primary, true).on_hover_text("Commits every changed file in this repo, also other chats' work")).inner.clicked();
+                if ok && (clicked || enter) { act(GitOp::Commit(gp.msg.trim().to_string())); gp.msg.clear(); }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if let Some(b) = busy { ui.spinner(); ui.label(RichText::new(b).size(12.0).color(DIM)); return; }
+                if g.diverged() {
+                    let clean = g.changed() == 0;
+                    if ui.add_enabled_ui(clean, |ui| look::button(ui, "Merge", Btn::Primary, true).on_hover_text("Merge the remote's commits into yours (undone if they conflict)").on_disabled_hover_text("Commit your changes first")).inner.clicked() { act(GitOp::Merge); }
+                } else if g.behind > 0 {
+                    if look::button(ui, &format!("Pull {}", g.behind), Btn::Primary, true).clicked() { act(GitOp::Pull); }
+                } else if g.ahead > 0 && look::button(ui, &format!("Push {}", g.ahead), if g.changed() > 0 { Btn::Normal } else { Btn::Primary }, true).clicked() { act(GitOp::Push); }
+                if g.upstream && look::button(ui, "Fetch", Btn::Ghost, true).on_hover_text("Ask the remote what's new (changes nothing here)").clicked() { act(GitOp::Fetch); }
+            });
+        });
+    });
+    if let Some(p) = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) { if !area.response.rect.contains(p) && !gp.anchor.contains(p) { close = true; } }
+    if !close { st.git_pop = Some(gp); }
 }

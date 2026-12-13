@@ -22,6 +22,8 @@ pub const W_N: f32 = 250.0;
 pub const ROW_H: f32 = 45.0;
 pub const CHAT_H: f32 = 39.0;
 pub const PROJ_H: f32 = 58.0;
+/// Extra height of a project box whose folder is in a git repo: its git line (branch, changed files, commits to push / pull).
+pub const GIT_H: f32 = 22.0;
 pub const AREA_H: f32 = 30.0;
 pub const FOLD_H: f32 = 28.0;
 /// Width of the "+ New chat" box under a project's chats (shares the row with the planned fold).
@@ -114,8 +116,12 @@ fn icon_for(text: &str, need: bool) -> NowIcon {
 #[derive(Clone, Debug)]
 pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, pub status: Option<Status> }
 
+/// The git line of a project box (`git.rs`): what the repo needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitLine { pub branch: String, pub changed: usize, pub ahead: u32, pub behind: u32, /** false = the branch tracks no remote */ pub upstream: bool }
+
 #[derive(Clone, Debug)]
-pub struct ProjectBox { pub path: String, pub name: String, pub rect: Rect, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, pub selected: bool }
+pub struct ProjectBox { pub path: String, pub name: String, pub rect: Rect, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, pub selected: bool, /** None = not in a git repo (the box is `PROJ_H` high, else `GIT_H` more) */ pub git: Option<GitLine> }
 
 #[derive(Clone, Debug)]
 pub struct AreaBox { pub project: String, pub path: String, pub label: String, pub rect: Rect, pub count: usize, pub status: Status, /** input + output tokens of the area (0 = none saved) */ pub tokens: u64 }
@@ -151,6 +157,8 @@ pub struct ChatBox {
     pub model: Option<String>,
     pub selected: bool,
     pub linked: bool,
+    /// Files this chat touched that are still uncommitted (0 = none: no badge).
+    pub changed: usize,
 }
 
 /// The "Happening now" card next to an active chat.
@@ -269,7 +277,13 @@ pub struct HomeState {
     pub diff_text: Option<String>,
     /// Terminal tab: the project's terminals (step 81 fills `items` from the backend; the demo fills them with canned sessions) and the view state of each.
     pub terms: crate::ui::terminal_view::TermsUi,
+    /// The git popover of a project (opened from its git line; drawn by home.rs).
+    pub git_pop: Option<GitPop>,
 }
+
+/// `anchor` = the git line on screen (set by the tree each frame it draws it); `msg` = the commit message being typed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GitPop { pub project: String, pub msg: String, pub anchor: Rect }
 
 /// `path` None = a new area in `project`; Some = renaming that area. `text` is what the box holds.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -346,6 +360,10 @@ pub enum HomeAction {
     CloseTerm(String),
     /// Terminal tab: show this terminal. View-only.
     SelectTerm(String),
+    /// Open / close a project's git popover. View-only.
+    GitPop(String),
+    /// A button of the git popover (fetch, commit, push, pull, merge). Backend.
+    Git { project: String, op: crate::backend::GitOp },
 }
 
 impl HomeState {
@@ -358,6 +376,7 @@ impl HomeState {
             HomeAction::OpenPlan { project, area } => { self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); self.tab = Tab::Plan; true }
             HomeAction::SetTab(t) => { self.tab = *t; true }
             HomeAction::SelectTerm(id) => { self.terms.sel = Some(id.clone()); true }
+            HomeAction::GitPop(p) => { self.git_pop = if self.git_pop.as_ref().is_some_and(|g| g.project == *p) { None } else { Some(GitPop { project: p.clone(), msg: String::new(), anchor: Rect::NOTHING }) }; true }
             HomeAction::ShowDiff { chat, out_of_scope } => { self.diff = Some((chat.clone(), *out_of_scope)); self.diff_text = None; false }
             HomeAction::SetMode(m) => { self.mode = *m; true }
             HomeAction::SetCondensed(v) => { self.condensed = *v; true }
@@ -399,7 +418,9 @@ impl HomeState {
 
 // ---------- hit-testing
 /// The small "+ Area" button in a project box's bottom-right corner.
-pub fn add_area_rect(r: Rect) -> Rect { Rect::from_min_size(pos2(r.max.x - 60.0, r.max.y - 24.0), vec2(52.0, 18.0)) }
+pub fn add_area_rect(r: Rect) -> Rect { Rect::from_min_size(pos2(r.max.x - 60.0, r.min.y + PROJ_H - 24.0), vec2(52.0, 18.0)) }
+/// The git line: the strip below the `PROJ_H` part of a project box that has one.
+pub fn git_rect(r: Rect) -> Rect { Rect::from_min_max(pos2(r.min.x, r.min.y + PROJ_H - 2.0), r.max) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
@@ -409,6 +430,8 @@ pub enum Hit {
     Fold(String),
     New(String),
     AddArea(String),
+    /// A project box's git line.
+    Git(String),
     Delete(String),
     Close(String),
     Chat(String),
@@ -441,6 +464,7 @@ impl Layout {
         if let Some(n) = self.nows.iter().find(|n| n.rect.contains(p)) { return Hit::Now(n.chat.clone()); }
         if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
         if let Some(x) = self.projects.iter().find(|x| !x.path.is_empty() && add_area_rect(x.rect).contains(p)) { return Hit::AddArea(x.path.clone()); }
+        if let Some(x) = self.projects.iter().find(|x| x.git.is_some() && git_rect(x.rect).contains(p)) { return Hit::Git(x.path.clone()); }
         if let Some(a) = self.areas.iter().find(|a| a.rect.contains(p)) { return Hit::Area { project: a.project.clone(), area: a.path.clone() }; }
         if let Some(x) = self.projects.iter().find(|x| x.rect.contains(p)) { return Hit::Project(x.path.clone()); }
         if let Some(q) = self.quiet.iter().find(|q| q.rect.contains(p)) { return Hit::Quiet(q.project.clone()); }
@@ -469,6 +493,7 @@ impl Layout {
             Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
             Hit::New(p) => HomeAction::NewChat { project: Some(p.clone()) },
             Hit::AddArea(p) => HomeAction::EditArea { project: p.clone(), path: None },
+            Hit::Git(p) => HomeAction::GitPop(p.clone()),
             Hit::Delete(id) => HomeAction::DeleteChat(id.clone()),
             Hit::Close(id) => HomeAction::CloseChat(id.clone()),
             Hit::Chat(id) | Hit::Now(id) => HomeAction::SelectChat(id.clone()),
@@ -554,7 +579,7 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
         status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st.condensed), close: close_rect(s, it.status, failed, rect, c.st.condensed), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work && !waiting), tokens: s.tokens_total.or(s.tokens_today.map(|(a, b)| a + b)), model: s.model.clone(),
-        selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()),
+        selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()), changed: c.snap.uncommitted.get(&s.session_id).copied().unwrap_or(0),
     }
 }
 
@@ -705,10 +730,11 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             y += FOLD_H + 6.0;
         } else { fold_cy = y; }
         let pcy = match first_cy { Some(f) => (f + last_cy) / 2.0, None => fold_cy };
-        let mut prect = Rect::from_center_size(pos2(X_P + W_P / 2.0, pcy), vec2(W_P, PROJ_H));
+        let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
+        let mut prect = Rect::from_center_size(pos2(X_P + W_P / 2.0, pcy), vec2(W_P, PROJ_H + if git.is_some() { GIT_H } else { 0.0 }));
         if prect.min.y < y0 { prect = prect.translate(vec2(0.0, y0 - prect.min.y)); }
         y = y.max(prect.max.y);
-        l.projects.push(ProjectBox { path: key.clone(), name: name.clone(), rect: prect, needs, working, waiting, finished, planned: n_planned, selected });
+        l.projects.push(ProjectBox { path: key.clone(), name: name.clone(), rect: prect, needs, working, waiting, finished, planned: n_planned, selected, git });
         y += GAP;
     }
     // area -> chat fibres coloured by their chat; project -> area fibres by the area's status
@@ -793,7 +819,7 @@ mod tests {
     fn project_drop_positions() {
         let mut l = Layout::default();
         for (i, n) in ["a", "b", "c"].iter().enumerate() {
-            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, selected: false });
+            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, selected: false, git: None });
         }
         assert_eq!(l.project_drop("a", 140.0).map(|x| x.0), Some(Some("c".into())));
         assert_eq!(l.project_drop("a", 500.0).map(|x| x.0), Some(None));

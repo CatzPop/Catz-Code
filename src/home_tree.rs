@@ -115,6 +115,49 @@ fn line(p: &Painter, x: f32, cy: f32, text: &str, font: FontId, color: Color32, 
 }
 fn poly(p: &Painter, pts: Vec<Pos2>, stroke: Stroke) { p.add(Shape::line(pts, stroke)); }
 
+/// The small drawn signs of a git badge: changed files, commits to push, commits to pull, in sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark { Dot, Up, Down, Check }
+/// Colour of the three git counts (the same in the tree and the popover).
+pub const GIT_CHANGED: Color32 = YOU;
+pub const GIT_PUSH: Color32 = BUSY;
+pub const GIT_PULL: Color32 = MAYBE;
+/// A tinted count badge (sign + number, several in one for "diverged") whose right edge is at `right`. Returns its width.
+pub fn git_badge(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>)], col: Color32) -> f32 {
+    let font = semibold(10.0);
+    let gs: Vec<Option<Arc<Galley>>> = parts.iter().map(|(_, n)| n.map(|n| p.layout_no_wrap(n.to_string(), font.clone(), col))).collect();
+    let w: f32 = 10.0 + gs.iter().map(|g| 8.0 + g.as_ref().map_or(0.0, |g| g.size().x + 2.0)).sum::<f32>() + 5.0 * (parts.len() as f32 - 1.0).max(0.0);
+    let r = Rect::from_min_size(pos2(right - w, cy - 7.5), vec2(w, 15.0));
+    p.rect_filled(r, 5.0, alpha(col, 0.14));
+    let mut x = r.min.x + 5.0;
+    let s = Stroke::new(1.3, col);
+    for ((m, _), g) in parts.iter().zip(gs) {
+        let c = pos2(x + 4.0, cy);
+        match m {
+            Mark::Dot => { p.circle_filled(c, 2.6, col); }
+            Mark::Up => { p.line_segment([pos2(c.x, c.y + 3.5), pos2(c.x, c.y - 3.5)], s); poly(p, vec![pos2(c.x - 2.6, c.y - 0.9), pos2(c.x, c.y - 3.5), pos2(c.x + 2.6, c.y - 0.9)], s); }
+            Mark::Down => { p.line_segment([pos2(c.x, c.y - 3.5), pos2(c.x, c.y + 3.5)], s); poly(p, vec![pos2(c.x - 2.6, c.y + 0.9), pos2(c.x, c.y + 3.5), pos2(c.x + 2.6, c.y + 0.9)], s); }
+            Mark::Check => { poly(p, vec![pos2(c.x - 3.0, c.y), pos2(c.x - 0.8, c.y + 2.4), pos2(c.x + 3.2, c.y - 2.6)], s); }
+        }
+        x += 8.0;
+        if let Some(g) = g { let gw = g.size().x; p.galley(pos2(x + 2.0, cy - g.size().y / 2.0), g, col); x += gw + 2.0; }
+        x += 5.0;
+    }
+    w
+}
+/// The badges of a git line, painted right to left from `right`: changed, to push, to pull (one red badge when diverged), or a check. Returns the x left of them.
+pub fn git_badges(p: &Painter, right: f32, cy: f32, g: &GitLine) -> f32 {
+    let mut x = right;
+    if g.ahead > 0 && g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead)), (Mark::Down, Some(g.behind))], BAD) + 4.0; }
+    else {
+        if g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Down, Some(g.behind))], GIT_PULL) + 4.0; }
+        if g.ahead > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead))], GIT_PUSH) + 4.0; }
+    }
+    if g.changed > 0 { x -= git_badge(p, x, cy, &[(Mark::Dot, Some(g.changed as u32))], GIT_CHANGED) + 4.0; }
+    if g.changed == 0 && g.ahead == 0 && g.behind == 0 { x -= git_badge(p, x, cy, &[(Mark::Check, None)], OK) + 4.0; }
+    x
+}
+
 fn draw_fibre(p: &Painter, f: &Fibre, phase: f32, time: f32, animate: &mut bool) {
     let col = fibre_color(f.kind);
     let pts = flatten(f, FIBRE_STEPS);
@@ -233,6 +276,23 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             p.text(ar.center(), Align2::CENTER_CENTER, "+ Area", semibold(10.0), alpha(OK, if hot { 1.0 } else { 0.85 }));
             if arsp.clicked() { if let Some(a) = layout.action_for(&Hit::AddArea(pb.path.clone())) { out.push(a); } }
         }
+        if let Some(g) = &pb.git {
+            let gr = rr(git_rect(pb.rect));
+            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Git: files changed, commits to push, commits to pull");
+            let open = st.git_pop.as_ref().is_some_and(|x| x.project == pb.path);
+            p.line_segment([pos2(r.min.x + 12.0, gr.min.y + 1.0), pos2(r.max.x - 12.0, gr.min.y + 1.0)], Stroke::new(1.0, white(0.07)));
+            if grsp.hovered() || open { p.rect_filled(Rect::from_min_max(pos2(gr.min.x + 5.0, gr.min.y + 4.0), pos2(gr.max.x - 5.0, gr.max.y - 3.0)), 6.0, white(if open { 0.08 } else { 0.05 })); }
+            let cy = gr.center().y + 1.0;
+            let x = git_badges(&p, r.max.x - 10.0, cy, g);
+            // branch sign (a line that turns right) + name
+            let bc = alpha(DIM, 0.7);
+            poly(&p, vec![pos2(r.min.x + 15.0, cy - 5.0), pos2(r.min.x + 15.0, cy + 1.0), pos2(r.min.x + 17.5, cy + 3.0), pos2(r.min.x + 22.0, cy + 3.0)], Stroke::new(1.2, bc));
+            let bx = r.min.x + 27.0;
+            let name_w = line(&p, bx, cy, &g.branch, FontId::monospace(10.0), alpha(DIM, 0.9), (x - bx - 4.0).max(16.0));
+            if !g.upstream && x - bx - name_w > 62.0 { p.text(pos2(x - 2.0, cy), Align2::RIGHT_CENTER, "no remote", FontId::proportional(9.5), alpha(DIM, 0.6)); }
+            if grsp.clicked() { if let Some(a) = layout.action_for(&Hit::Git(pb.path.clone())) { out.push(a); } }
+            if open { if let Some(gp) = &mut st.git_pop { gp.anchor = gr; } }
+        }
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Project(pb.path.clone())) { out.push(a); } }
         if rsp.dragged() { ui.set_cursor_icon(CursorIcon::Grabbing); proj_drag = Some(pb.path.clone()); }
         if rsp.drag_stopped() { proj_drop = ui.input(|i| i.pointer.latest_pos()).map(|q| (pb.path.clone(), q.y - off.y)); }
@@ -331,7 +391,9 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let ty = if one { r.center().y } else { r.min.y + 13.0 };
         let age_w = line(&p, right - 30.0, ty, &cb.age, FontId::proportional(10.0), alpha(DIM, 0.75), 30.0);
         let _ = age_w;
-        let tw = right - 34.0 - (r.min.x + 34.0) - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
+        // files this chat changed that aren't committed yet, left of its age
+        let chg_w = if cb.changed > 0 { git_badge(&p, right - 36.0, ty, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED) + 6.0 } else { 0.0 };
+        let tw = right - 34.0 - (r.min.x + 34.0) - chg_w - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
         line(&p, r.min.x + 34.0, ty, &cb.title, semibold(12.0), TEXT, tw.max(20.0));
         let sub = card_sub(cb, status_mode);
         let sub = if cb.failed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else if cb.wait.is_empty() { sub } else if sub.is_empty() || cb.wait.contains(" · ") { cb.wait.clone() } else { format!("{} · {sub}", cb.wait) };
@@ -579,12 +641,12 @@ mod tests {
 
     #[test]
     fn summaries_and_subtitles() {
-        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false };
+        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false, git: None };
         let v: Vec<String> = summary_pieces(&pb).into_iter().map(|x| x.0).collect();
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
-        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false };
+        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false, changed: 0 };
         assert_eq!(card_sub(&c, false), "ui · opus · 12,000 tokens");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · 12,000 tokens");
     }

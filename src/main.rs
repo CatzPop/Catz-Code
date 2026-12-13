@@ -4,6 +4,7 @@
 mod attach;
 mod changes;
 mod gate;
+mod git;
 mod notify;
 mod prompts;
 mod search;

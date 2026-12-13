@@ -117,6 +117,12 @@ pub fn demo_snapshot() -> Snapshot {
 
     let mut changes = HashMap::new();
     changes.insert(by_title("Erosion pass"), crate::backend::ChatChanges { touched: vec!["src/world/erosion.rs".into(), "src/world/mod.rs".into(), "assets/noise.png".into()], out_of_scope: vec!["assets/noise.png".into()] });
+    // git lines: behind, to push, diverged, changed + to push, in sync, changed only, no remote; "Lights" is not a repo
+    let gs = |branch: &str, files: usize, ahead: u32, behind: u32, upstream: bool| crate::git::Status { branch: branch.into(), upstream, ahead, behind, files: (0..files).map(|i| format!("src/{}.rs", ["world/erosion", "world/mod", "ui/hud", "ui/inventory", "player/jump", "audio/mixer", "data/recipes", "main", "lib", "util"][i % 10])).collect(), conflicts: 0, fetched: (crate::util::now_ms() - 240_000.0) as u64, prefix: String::new() };
+    let mut git = HashMap::new();
+    for (i, s) in [gs("main", 6, 0, 3, true), gs("feat/clips", 0, 4, 0, true), gs("main", 2, 1, 2, true), gs("master", 17, 2, 0, true), gs("main", 0, 0, 0, true), gs("main", 1, 0, 0, true), gs("main", 0, 0, 0, true), gs("main", 9, 0, 0, false), gs("main", 0, 0, 0, true)].into_iter().enumerate() { git.insert(projects[i].path.clone(), s); }
+    for i in [10, 11, 12, 13] { git.insert(projects[i].path.clone(), gs("main", 0, 0, if i == 12 { 1 } else { 0 }, true)); }
+    let uncommitted: HashMap<String, usize> = [("Erosion pass", 3), ("Inventory UI", 2), ("Spawn tables", 1), ("Library grid", 4), ("Redesign mockups", 6), ("Capture output", 5)].iter().map(|(t, n)| (by_title(t), *n)).collect();
     let mut tokens = crate::backend::TokenTotals::default();
     let w = |n: u64| crate::history::Tokens { input: n / 10, output: n - n / 10, cache_read: 0, cache_write: 0, requests: 3 };
     for (i, r) in CHATS.iter().enumerate() { if let Some(path) = chat_topics.get(&id_of(i)) { let m = tokens.by_area.entry(projects[r.0].path.clone()).or_default(); let t = m.entry(path.clone()).or_default(); t.input += 1_200 * (i as u64 + 1); t.output += 9_000 * (i as u64 + 1); } }
@@ -125,7 +131,7 @@ pub fn demo_snapshot() -> Snapshot {
     Snapshot {
         ready: true, sessions, projects,
         links: vec![link("Inventory UI", "Recipe format", 8), link("Cave noise", "Erosion pass", 5), link("Library grid", "Jellyfin compose", 8)],
-        console: Arc::new(console), topics: Arc::new(topics), chat_topics, plans: Arc::new(plans), last_action, changes: Arc::new(changes), tokens: Arc::new(tokens),
+        console: Arc::new(console), topics: Arc::new(topics), chat_topics, plans: Arc::new(plans), last_action, changes: Arc::new(changes), git: Arc::new(git), uncommitted, tokens: Arc::new(tokens),
         ..Default::default()
     }
 }

@@ -672,9 +672,11 @@ impl Backend {
         }).collect();
         let last_action: HashMap<String, String> = out.iter().filter_map(|s| last_action_line(console.get(&s.session_id).map(|v| v.as_slice()), s.last_activity.as_deref()).map(|l| (s.session_id.clone(), l))).collect();
         let (changes_sig, changes) = { let c = self.changes_out.lock().unwrap(); (c.0, c.1.clone()) };
+        let (git_sig, git) = { let c = self.git_out.lock().unwrap(); (c.0, c.1.clone()) };
+        let uncommitted = super::gitops::uncommitted(&out, &projects, &changes, &git);
         let tokens = Arc::new(token_totals(&out, &projects, &chat_topics, &self.history_sessions.lock().unwrap()));
         let images = self.images.lock().unwrap().out.clone();
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early, changes, tokens, images };
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens, images };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
@@ -693,7 +695,7 @@ impl Backend {
             format!("{:?}{:?}", snap.topics, snap.plans).hash(&mut h);
             let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h);
             console_sig(&snap.console).hash(&mut h);
-            changes_sig.hash(&mut h);
+            changes_sig.hash(&mut h); git_sig.hash(&mut h);
             snap.images.ver.hash(&mut h);
             let mut st: Vec<(&String, u32, u64, u64)> = snap.tokens.by_step.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w.output, w.input))).collect(); st.sort(); st.hash(&mut h);
             let mut ar: Vec<(&String, &String, u64, u64)> = snap.tokens.by_area.iter().flat_map(|(k, m)| m.iter().map(move |(a, w)| (k, a, w.output, w.input))).collect(); ar.sort(); ar.hash(&mut h);

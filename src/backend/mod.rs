@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 mod board_ops;
 mod chats;
+mod gitops;
 mod images;
 mod misc;
 mod state;
@@ -22,6 +23,7 @@ mod store;
 mod terms;
 pub use state::*;
 pub use store::*;
+pub use gitops::GitOp;
 use chats::*;
 use images::*;
 
@@ -126,6 +128,10 @@ pub struct Snapshot {
     pub stopped_early: HashSet<String>,
     /// Files each chat touched and which of them lie outside its board step's `Files:` (`changes.rs`), by session id. Only recent chats with edits.
     pub changes: Arc<HashMap<String, ChatChanges>>,
+    /// Git state of each project that is in a repo, by project path (`git.rs`): branch, changed files, commits to push / pull.
+    pub git: Arc<HashMap<String, crate::git::Status>>,
+    /// How many of the files a chat touched are still uncommitted, by session id (chats with none are absent).
+    pub uncommitted: HashMap<String, usize>,
     /// Saved token totals (`history.rs`) per board step and per area.
     pub tokens: Arc<TokenTotals>,
     /// Picture jobs and the gallery of results (`images_view.rs`, jobs run by `Backend::image_run`).
@@ -329,6 +335,13 @@ pub struct Backend {
     changes_out: Mutex<(u64, Arc<HashMap<String, ChatChanges>>)>,
     /// Touched paths per chat, reused while its transcript is unchanged: (len, mtime, project) -> paths.
     changes_parsed: Mutex<HashMap<String, ((u64, u64, String), Vec<String>)>>,
+    /// Git state per project, refreshed by its own thread (`gitops.rs`); (hash of what changed, states).
+    git_out: Mutex<(u64, Arc<HashMap<String, crate::git::Status>>)>,
+    /// The repo each project folder is in (None = not a repo, asked again after a minute).
+    git_repos: Mutex<HashMap<String, (Instant, Option<crate::git::Repo>)>>,
+    /// When a background fetch of a project was last tried, and the git action running on a project right now.
+    git_tried: Mutex<HashMap<String, Instant>>,
+    git_busy: Mutex<HashMap<String, &'static str>>,
     /// The `git diff` asked for with `request_diff`: (chat id, text; None while git runs).
     pub chat_diff: Mutex<Option<(String, Option<String>)>>,
     /// Chats kept until deleted (`kept-chats.json`).
@@ -401,6 +414,7 @@ impl Backend {
             console_parsed: Mutex::new(HashMap::new()),
             changes_out: Mutex::new((0, Arc::new(HashMap::new()))),
             changes_parsed: Mutex::new(HashMap::new()),
+            git_out: Mutex::new((0, Arc::new(HashMap::new()))), git_repos: Mutex::new(HashMap::new()), git_tried: Mutex::new(HashMap::new()), git_busy: Mutex::new(HashMap::new()),
             chat_diff: Mutex::new(None),
             kept: Mutex::new(KeptChats::load(&kept_file())),
             images: Mutex::new(ImgState { next_id: now_ms() as u64, ..Default::default() }),
@@ -483,6 +497,12 @@ impl Backend {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.changes_tick();
             std::thread::sleep(Duration::from_secs(if b.fast_poll() { 4 } else { 20 }));
+        }); }
+        // Git state of every project (`gitops.rs`): status often, a quiet fetch when a remote hasn't been looked at for a while.
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            b.git_tick();
+            std::thread::sleep(Duration::from_secs(if b.fast_poll() { 10 } else { 30 }));
         }); }
         // Fable weekly limit check (only when the shared reading is stale; the Node dashboard shares the file).
         { let b = self.clone(); std::thread::spawn(move || loop {
