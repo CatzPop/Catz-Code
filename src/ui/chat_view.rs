@@ -10,7 +10,7 @@ impl Ui {
         let s = snap.sessions.iter().find(|s| s.session_id == id).cloned();
         // A feed built before this selection is stale (old pending cards). Wait for a newer version; fall back
         // after one backend cycle (poke → build_state → build_feed) in case it had nothing new to rebuild (its change key didn't move).
-        let fresh = feed.version > self.sel_feed_version[self.cur_pane] || self.sel_at[self.cur_pane].elapsed() > Duration::from_millis(400);
+        let fresh = self.sel_mark.get(&self.cur_pane).is_none_or(|(v, at)| feed.version > *v || at.elapsed() > Duration::from_millis(400));
         let ready_feed = feed.session_id == id && fresh;
         if feed.session_id == id && !fresh { ui.ctx().request_repaint_after(Duration::from_millis(200)); }
         if ready_feed {
@@ -46,7 +46,7 @@ impl Ui {
                 if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", fmt_tokens(o))); }
                 crate::home_inspector::join_facts(&v)
             }).unwrap_or_default();
-            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, place: "", chips, facts, ctl: Some(self.pane_moves) };
+            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, place: "", chips, facts, ctl: Some(self.pane_moves), float: self.pane_float };
             let out = crate::home_inspector::chat_head(ui, &head, None, |ui| {
                 // The permission mode, short; the full names are in its list.
                 if let Some(c) = &chat {
@@ -56,18 +56,16 @@ impl Ui {
                     }).response.on_hover_text("Permissions for this chat");
                 }
             });
-            // Terminal opens the chat's project terminals in the other pane, beside this chat. Another inspector tab closes the panes
-            // (the inspector shows only while none is open) and shows that tab for this chat; "Chat" is this pane.
+            // A tab opens as a pane of its own beside this chat (drag it anywhere, or pop it out): Terminal = the project's terminals,
+            // the others = that inspector tab for this chat. "Chat" is this pane.
             if let Some(Some(t)) = out.tab {
                 if t == crate::home_layout::Tab::Terminal {
                     let cwd = s.as_ref().map(|s| s.cwd.to_lowercase()).unwrap_or_default();
                     let project = snap.projects.iter().filter(|p| !p.path.is_empty() && cwd.starts_with(&p.path.to_lowercase())).max_by_key(|p| p.path.len()).map(|p| p.path.clone()).or(s.as_ref().map(|s| s.cwd.clone())).unwrap_or_default();
-                    let other = 1 - self.cur_pane;
-                    self.set_pane(other, Sel::Term(project));
-                } else { self.home_tab = Some((id.to_string(), t)); for i in 0..2 { self.set_pane(i, Sel::None); } }
+                    self.pane_open = Some(Sel::Term(project));
+                } else { self.pane_open = Some(Sel::Tab(id.to_string(), t)); }
             }
-            if out.close { self.select(Sel::None); }
-            if out.mv != 0 { self.take_ctl(crate::home::Ctl { mv: out.mv, close: false }); }
+            self.take_ctl(out.ctl);
             if let Some(s) = &s {
                 egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());

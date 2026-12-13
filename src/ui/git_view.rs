@@ -118,7 +118,7 @@ impl Ui {
         });
 
         // Commit box at the bottom: the message and "Commit N files to <branch>".
-        egui::Panel::bottom("git_commit").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 70)).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 })).show(ui, |ui| {
+        egui::Panel::bottom("git_commit").show_separator_line(false).frame(egui::Frame::new().fill(HEAD_FILL).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let n = ticked_all.len();
                 let label = format!("Commit {n} file{} to {}", if n == 1 { "" } else { "s" }, st.branch);

@@ -187,10 +187,10 @@ pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_em
 // ---------- the compact chat header (also drawn by the chat panel, `ui/chat_view.rs`; spec: mockups/ui-compact.html design 3)
 /// Row 1: dot, title, place, chips, ✕. Row 2: the tabs on the left, `right` and the short facts on the right.
 /// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
-pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)> }
-/// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `mv`: the pane's move button (-1 left, +1 right).
+pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool }
+/// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `ctl`: the pane's own controls (move, close, pop out, drag).
 #[derive(Default)]
-pub struct HeadOut { pub tab: Option<Option<Tab>>, pub close: bool, pub mv: i32 }
+pub struct HeadOut { pub tab: Option<Option<Tab>>, pub ctl: crate::home::Ctl }
 
 fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, TEXT).size().x }
 
@@ -200,16 +200,22 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl F
     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(egui::Margin { left: 16, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
+            // In the dock: the grip (and the title) drag the pane to another place.
+            let grip = h.ctl.is_some() && !h.float;
+            let mut drag = grip && { ui.spacing_mut().item_spacing.x = 5.0; crate::home::drag_grip(ui) };
             let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 5.0, h.dot);
             let chips_w: f32 = h.chips.iter().map(|(t, _)| text_w(ui, t, look::semibold(11.0)) + 18.0 + ui.spacing().item_spacing.x).sum();
-            let room = (ui.available_width() - chips_w - if h.ctl.is_some() { 100.0 } else { 0.0 }).max(80.0);
+            let room = (ui.available_width() - chips_w - if h.ctl.is_some() { 126.0 } else { 0.0 }).max(80.0);
             let tw = text_w(ui, h.title, look::bold(15.0)) + 4.0;
-            ui.scope(|ui| { ui.set_max_width(room.min(tw)); ui.add(egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate()); });
+            ui.scope(|ui| { ui.set_max_width(room.min(tw)); let t = egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate(); drag |= if grip { ui.add(t.selectable(false).sense(egui::Sense::drag())).dragged() } else { ui.add(t); false }; });
             let left = room - tw;
             if !h.place.is_empty() && left > 110.0 { ui.scope(|ui| { ui.set_max_width(left - 8.0); ui.add(egui::Label::new(RichText::new(h.place).size(12.0).color(DIM)).truncate()); }); }
-            for (t, c) in &h.chips { look::badge(ui, t, *c, true); }
-            if let Some(m) = h.ctl { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { let c = crate::home::pane_ctl(ui, m, true); o.close = c.close; o.mv = c.mv; }); }
+            // In a narrow pane the chips that don't fit are left out (they never run under the pane's buttons).
+            let keep = if h.ctl.is_some() { 126.0 } else { 0.0 };
+            for (t, c) in &h.chips { if ui.available_width() - keep >= text_w(ui, t, look::semibold(11.0)) + 18.0 { look::badge(ui, t, *c, true); } }
+            if let Some(m) = h.ctl { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { o.ctl = crate::home::pane_ctl(ui, m, true, Some(h.float)); }); }
+            o.ctl.drag = drag;
         });
         ui.horizontal(|ui| {
             if look::seg_item(ui, "Chat", active.is_none(), None).on_hover_text("The chat itself").clicked() && active.is_some() { o.tab = Some(None); }
@@ -232,7 +238,7 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     let mut chips = Vec::new();
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { chips.push((crate::util::pretty_model(m), crate::ui::ACCENT2)); }
     chips.push((if failed { "Stopped early".to_string() } else { s.label.clone() }, sc));
-    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None };
+    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false };
     if let Some(t) = chat_head(ui, &head, Some(st.tab), |_| {}).tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
 }
 
@@ -247,11 +253,26 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// Draw the panel; returns what the user did this frame (state-only actions are NOT applied here, the caller runs `HomeState::apply`).
-pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mut HomeState, l: &Layout, now_ms: f64) -> Vec<HomeAction> {
+pub fn show(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mut HomeState, l: &Layout, now_ms: f64) -> Vec<HomeAction> { body(ui, snap, asks, st, l, now_ms, true) }
+
+/// One tab of one chat as a pane of its own (docked or popped out, `Sel::Tab`): the tab's body with that chat as the subject and
+/// no tab row (the pane has its own header). The inspector's own selection and tab are left as they are.
+pub fn show_tab(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mut HomeState, l: &Layout, chat: &str, tab: Tab, now_ms: f64) -> Vec<HomeAction> {
+    if l.chat(chat).is_none() {
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| { ui.label(RichText::new(if snap.sessions.iter().any(|s| s.session_id == chat) { "This chat is hidden by the search or a filter." } else { "This chat is gone." }).color(DIM)); });
+        return vec![];
+    }
+    let saved = (st.sel_chat.replace(chat.to_string()), st.sel_project.take(), st.sel_area.take(), std::mem::replace(&mut st.tab, tab));
+    let out = body(ui, snap, asks, st, l, now_ms, false);
+    (st.sel_chat, st.sel_project, st.sel_area, st.tab) = saved;
+    out
+}
+
+fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mut HomeState, l: &Layout, now_ms: f64, head: bool) -> Vec<HomeAction> {
     let mut out = Vec::new();
     let sub = subject(st, l);
     // Tabs in a bar across the top, the same bar the chat panel has (`ui.rs` `game_panel`). A chat's tabs start with "Chat": opens it.
-    if let Subject::Chat { id, .. } = &sub {
+    if !head {} else if let Subject::Chat { id, .. } = &sub {
         if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { head_for_chat(ui, snap, l, st, s, &mut out); }
     } else if sub != Subject::None {
         egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(egui::Margin { left: 16, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {

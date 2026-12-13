@@ -250,7 +250,7 @@ impl Shot {
         let t = self.started.elapsed().as_secs_f32();
         if t > 1.0 { if let Some([w, h]) = self.resize.take() { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h))); } }
         if !snap.ready && t < 20.0 { return; }
-        if ui.panes.views == [ui::Sel::None, ui::Sel::None] && self.view != "overview" && t > 0.5 {
+        if ui.panes.open().is_empty() && self.view != "overview" && t > 0.5 {
             // Two panes: `a+b` opens a, then b (a chat as b opens beside, in the second pane).
             // "first" = the busiest/most recent live session, "second" = the most recent other one; anything else is a session id.
             let first = snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone());
@@ -264,11 +264,15 @@ impl Shot {
                     "git" => ui::Sel::Git(String::new()), // the Git pane: the first repo that needs something
                     "term" => ui::Sel::Term(project.clone()), // the first project's terminals
                     "first" => match &first { Some(id) => ui::Sel::Session(id.clone()), None => continue },
+                    "activity" | "commands" | "console" | "plan" => match (&first, ui::panes::tab_parse(v)) { (Some(id), Some(t)) => ui::Sel::Tab(id.clone(), t), _ => continue }, // that tab of the first chat, as a pane
                     "second" => match &second { Some(id) => ui::Sel::Session(id.clone()), None => continue },
                     id => ui::Sel::Session(id.to_string()),
                 };
                 match s { ui::Sel::Session(id) if k > 0 => ui.open_beside(&id), s => ui.select(s) }
             }
+            // `--dock tabs|rows|grid`: the opened views as one tab group / stacked / in a grid (layouts a drag would build).
+            let args: Vec<String> = std::env::args().collect();
+            match args.iter().position(|a| a == "--dock").and_then(|i| args.get(i + 1)).map(String::as_str) { Some("tabs") => ui.panes.arrange(egui_tiles::ContainerKind::Tabs), Some("rows") => ui.panes.arrange(egui_tiles::ContainerKind::Vertical), Some("grid") => ui.panes.arrange(egui_tiles::ContainerKind::Grid), _ => {} }
             self.started = std::time::Instant::now() - std::time::Duration::from_secs(2); // give the feed a moment
             if ui.demo.is_some() { // toasts only live in memory and expire after 4-7 s; the shot is taken ~2.5 s from now
                 b.toast("Session id copied", false);
@@ -404,6 +408,7 @@ impl eframe::App for App {
         self.show_popups(ctx);
         // ui() doesn't run while hidden, so anything the tray or backend hand-offs need happens here.
         self.ui.poll();
+        self.ui.floats(ctx); // popped-out panes: their own windows, also while the main window is hidden
         self.update_tray();
         // Header "Restart" button: the same path as the tray's Restart (hosts keep running). Not in a --shot copy.
         if RESTART_CLICKED.swap(false, Ordering::SeqCst) && self.tray.is_some() {

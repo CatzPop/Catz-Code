@@ -207,6 +207,23 @@ pub fn chevron_button(ui: &mut egui::Ui, dir: i32, enabled: bool) -> Response {
     resp
 }
 
+/// A pane header's pop-out button (a window with an arrow leaving it); `docked_out`: the pane is in its own window, the arrow points back in.
+pub fn popout_button(ui: &mut egui::Ui, docked_out: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hot = resp.hovered();
+    if hot { ui.painter().rect_filled(rect, 7.0, white(0.08)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let (c, st) = (rect.center(), Stroke::new(1.5, if hot { TEXT } else { DIM }));
+    let p = ui.painter();
+    // the window: an open square (its top right corner left out for the arrow)
+    p.add(egui::Shape::line(vec![c + Vec2::new(0.0, -5.0), c + Vec2::new(-5.5, -5.0), c + Vec2::new(-5.5, 5.5), c + Vec2::new(5.0, 5.5), c + Vec2::new(5.0, 0.0)], st));
+    let (from, to) = if docked_out { (c + Vec2::new(6.0, -6.0), c + Vec2::new(0.5, -0.5)) } else { (c + Vec2::new(0.5, -0.5), c + Vec2::new(6.0, -6.0)) };
+    p.line_segment([from, to], st);
+    let d = if docked_out { 1.0 } else { -1.0 };
+    p.add(egui::Shape::line(vec![to + Vec2::new(4.0 * d, 0.0), to, to + Vec2::new(0.0, -4.0 * d)], st));
+    resp
+}
+
 /// Tiny inline button (e.g. ↻ inside a header meter), the old compact size.
 pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> Response { button_pad(ui, text, Btn::Normal, true, Vec2::new(7.0, 1.0)) }
 
@@ -523,8 +540,8 @@ pub fn living_bg(ui: &egui::Ui, rect: Rect, level: Level, live: bool) {
     let t = if moving { animate(ui, rect) } else if live { ui.input(|i| i.time) as f32 } else { 0.0 };
     let k = match level { Level::Done => 0.55, Level::Ready => 0.85, _ => 1.0 };
     let p = ui.painter().with_clip_rect(rect);
-    // Orb layout follows a smoothed size, so dragging a panel edge glides them instead of speeding them up.
-    let (w, h) = (ui.ctx().animate_value_with_time(egui::Id::new("living_bg_w"), rect.width(), 0.6), ui.ctx().animate_value_with_time(egui::Id::new("living_bg_h"), rect.height(), 0.6));
+    // Orb layout follows a smoothed size, so dragging a panel edge glides them instead of speeding them up (one per pane: several are drawn at once).
+    let (w, h) = (ui.ctx().animate_value_with_time(ui.id().with("living_bg_w"), rect.width(), 0.6), ui.ctx().animate_value_with_time(ui.id().with("living_bg_h"), rect.height(), 0.6));
     // Wash of colour from the top.
     let mut m = Mesh::default();
     let band = Rect::from_min_size(rect.min, Vec2::new(w, h * 0.55));
