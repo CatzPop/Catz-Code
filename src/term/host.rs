@@ -7,7 +7,16 @@
 //!   client -> host  ATTACH (empty) | INPUT (bytes for the shell) | RESIZE (cols u16, rows u16) | KILL | PING
 //!   host -> client  HELLO (protocol u32, shell pid u32, cols u16, rows u16), DATA* (the log, then live output), REPLAYED (the log
 //!                   ended, live output follows), EXIT (has-code u8, code u32; also right after REPLAYED for a shell that already ended), PONG
-//! One attached client at a time: a new ATTACH drops the old client (its connection is closed). KILL needs no ATTACH.
+//! Protocol 2 (board step 86) lets more than one client in. ATTACH is the exclusive one: a new ATTACH drops the old exclusive client (its
+//! connection is closed), and it answers the terminal's queries (cursor position, device attributes). ATTACH_SHARED (6) adds a client without
+//! dropping anyone, and no ATTACH drops it: the dashboard uses it for a chat's terminal while the chat's MCP server (`termmcp.rs`) holds the
+//! exclusive attach. Every client gets all output, may send INPUT, RESIZE and KILL; KILL needs no ATTACH. Two more host -> client frames:
+//!   RESIZED (cols u16, rows u16): another client resized the terminal, apply it to your emulator without sending it back (it comes in order
+//!                   with DATA, so the output after it is for the new size);
+//!   ANSWER (u8): sent to shared clients after each change of who is attached: 1 = no exclusive client is attached and you are the oldest
+//!                   shared one, so answer the queries yourself, 0 = another client does (a shared client starts quiet until told).
+//! A client of protocol 1 (an older build) can't tell a protocol 2 host's frames apart, so the HELLO refuses it; this build still talks to
+//! protocol 1 hosts (plain ATTACH only), so terminals left running by the previous build keep working.
 //! Files under the terms folder: `<id>.json` (`TermInfo`, written when ready, removed after the exit grace), `<id>.out` (the log),
 //! `<id>.exit` (`TermExit`, kept: a client that was away still learns the code and the last screen), `<id>.err` (why it couldn't start).
 //! The log is capped (`LOG_CAP`): when the next output would pass it, the log is replaced by a snapshot of the host's own emulator
@@ -24,7 +33,9 @@ use std::time::{Duration, Instant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Wire protocol version (own, not `chathost::PROTOCOL`). Changes only when the wire format does.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
+/// Oldest host protocol this build still attaches to (with plain ATTACH).
+pub const MIN_PROTOCOL: u32 = 1;
 /// How long the host lingers after the shell ends so an attached client can read the tail and the exit.
 pub const EXIT_GRACE: Duration = Duration::from_secs(3);
 /// Largest the output log gets (see the module doc).
@@ -37,11 +48,14 @@ const C_INPUT: u8 = 2;
 const C_RESIZE: u8 = 3;
 const C_KILL: u8 = 4;
 const C_PING: u8 = 5;
+const C_ATTACH_SHARED: u8 = 6;
 const H_HELLO: u8 = 1;
 const H_DATA: u8 = 2;
 const H_REPLAYED: u8 = 3;
 const H_EXIT: u8 = 4;
 const H_PONG: u8 = 5;
+const H_RESIZED: u8 = 6;
+const H_ANSWER: u8 = 7;
 const MAX_FRAME: usize = 1 << 20;
 const DATA_CHUNK: usize = 64 * 1024;
 
@@ -89,6 +103,30 @@ pub fn read_exit(dir: &Path, id: &str) -> Option<TermExit> { serde_json::from_sl
 /// Delete every file of terminal `id` (after its host is gone and the terminal is closed for good).
 pub fn remove_files(dir: &Path, id: &str) { for p in [info_path(dir, id), log_path(dir, id), err_path(dir, id), exit_path(dir, id)] { let _ = std::fs::remove_file(p); } }
 
+/// `<id>.meta`: whose terminal this is. Written before the host starts (by the dashboard for a terminal it opens, by `--term-mcp` for a chat's)
+/// and removed when the terminal is closed; a terminal without one is not ours and is left alone.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct TermMeta {
+    pub project: String,
+    pub cwd: String,
+    pub title: String,
+    /// The chat that runs its commands here (`--term-mcp --chat <id>`); None = opened from the Terminal tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
+    /// The shell's command line, so whoever attaches later knows which shell it talks to (`exec::Shell::from_cmdline`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shell: String,
+}
+pub fn meta_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.meta")) }
+pub fn read_meta(dir: &Path, id: &str) -> Option<TermMeta> { serde_json::from_slice(&std::fs::read(meta_path(dir, id)).ok()?).ok() }
+pub fn write_meta(dir: &Path, id: &str, m: &TermMeta) { let _ = crate::util::write_atomic(&meta_path(dir, id), &serde_json::to_vec(m).unwrap_or_default()); }
+
+/// The terminal id of chat `chat`'s own terminal (one per chat; only the characters a host id may have).
+pub fn chat_term_id(chat: &str) -> String {
+    let s: String = chat.chars().take(80).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    format!("chat-{s}")
+}
+
 fn write_json_atomic(path: &Path, v: &impl Serialize) {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec(v).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, path).is_err() { let _ = std::fs::remove_file(&tmp); }
@@ -96,7 +134,10 @@ fn write_json_atomic(path: &Path, v: &impl Serialize) {
 
 /// Is the process `info.pid` really the host that wrote `info` (same start time, not a stranger that got its pid)?
 pub fn host_alive(info: &TermInfo) -> bool { info.started != 0 && crate::util::pid_alive(info.pid) && crate::chathost::process_started(info.pid) == Some(info.started) }
-pub fn protocol_compatible(info: &TermInfo) -> bool { info.protocol == PROTOCOL }
+/// Can this build attach to the host that wrote `info` (plain ATTACH)?
+pub fn protocol_compatible(info: &TermInfo) -> bool { (MIN_PROTOCOL..=PROTOCOL).contains(&info.protocol) }
+/// Does that host take a second, shared client (`attach_shared`)?
+pub fn supports_shared(info: &TermInfo) -> bool { info.protocol >= 2 }
 
 // ---- starting a host ----
 
@@ -232,10 +273,17 @@ impl Drop for HostLink {
 /// code (a newer attach, from another window or copy, does that to the older one): attach again if `host_alive`.
 /// A host that already ended (its `<id>.out` / `<id>.exit` are still there) gives a finished session showing its last screen.
 /// Err = no such terminal, or a host of another protocol (leave it running, never kill it).
-pub fn attach(dir: &Path, id: &str, repaint: Arc<dyn Fn() + Send + Sync>) -> io::Result<Session> {
+pub fn attach(dir: &Path, id: &str, repaint: Arc<dyn Fn() + Send + Sync>) -> io::Result<Session> { attach_as(dir, id, repaint, false) }
+
+/// Like `attach`, but as one more client (host protocol 2 and up; see the module doc): it drops nobody and nobody drops it, it gets the same
+/// output, input and resizes work, and it answers terminal queries only while no exclusive client is attached. A resize by another client is
+/// applied to the session by itself. Err = the host is older than that: use `attach`.
+pub fn attach_shared(dir: &Path, id: &str, repaint: Arc<dyn Fn() + Send + Sync>) -> io::Result<Session> { attach_as(dir, id, repaint, true) }
+
+fn attach_as(dir: &Path, id: &str, repaint: Arc<dyn Fn() + Send + Sync>, shared: bool) -> io::Result<Session> {
     if let Some(info) = read_info(dir, id).filter(host_alive) {
-        if !protocol_compatible(&info) { return Err(io::Error::new(io::ErrorKind::Unsupported, "this terminal runs on a host of another version")); }
-        match attach_live(dir, id, &info, repaint.clone()) {
+        if !protocol_compatible(&info) || (shared && !supports_shared(&info)) { return Err(io::Error::new(io::ErrorKind::Unsupported, "this terminal runs on a host of another version")); }
+        match attach_live(dir, id, &info, repaint.clone(), shared) {
             Ok(s) => return Ok(s),
             Err(e) if host_alive(&info) => return Err(e),
             Err(_) => {} // it ended while we connected: show its last screen
@@ -255,13 +303,30 @@ fn dead_session(dir: &Path, id: &str, repaint: Arc<dyn Fn() + Send + Sync>) -> i
     Ok(s)
 }
 
-fn attach_live(dir: &Path, id: &str, info: &TermInfo, repaint: Arc<dyn Fn() + Send + Sync>) -> io::Result<Session> {
+/// Live output for a client that must not answer terminal queries (another client does): parsed, tapped and repainted like `Session::feed`.
+fn feed_quiet(s: &Session, bytes: &[u8]) {
+    *s.inner.last_feed.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    let _ = s.parse(bytes, true); // the replies it collects are dropped
+    (s.inner.repaint)();
+}
+
+/// Another client resized the terminal: resize the emulator only (the host and the others know already).
+fn resize_local(s: &Session, cols: u16, rows: u16) {
+    let (cols, rows) = (cols.max(1), rows.max(1));
+    if s.size() == (cols, rows) { return; }
+    s.inner.parser.lock().unwrap_or_else(|e| e.into_inner()).set_size(nz(rows), nz(cols));
+    s.inner.generation.fetch_add(1, Ordering::Relaxed);
+    (s.inner.repaint)();
+}
+
+fn attach_live(dir: &Path, id: &str, info: &TermInfo, repaint: Arc<dyn Fn() + Send + Sync>, shared: bool) -> io::Result<Session> {
     let mut s = connect(info, Duration::from_secs(1))?;
-    s.write_all(&frame(C_ATTACH, &[]))?;
+    s.write_all(&frame(if shared { C_ATTACH_SHARED } else { C_ATTACH }, &[]))?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     let (t, p) = read_frame(&mut s, MAX_FRAME)?;
     if t != H_HELLO || p.len() < 12 { return Err(io::Error::new(io::ErrorKind::InvalidData, "bad hello from the terminal host")); }
-    if u32::from_le_bytes([p[0], p[1], p[2], p[3]]) != PROTOCOL { return Err(io::Error::new(io::ErrorKind::Unsupported, "this terminal runs on a host of another version")); }
+    let hello_protocol = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+    if !(MIN_PROTOCOL..=PROTOCOL).contains(&hello_protocol) || (shared && hello_protocol < 2) { return Err(io::Error::new(io::ErrorKind::Unsupported, "this terminal runs on a host of another version")); }
     let shell_pid = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
     let (cols, rows) = (u16::from_le_bytes([p[8], p[9]]), u16::from_le_bytes([p[10], p[11]]));
 
@@ -284,11 +349,17 @@ fn attach_live(dir: &Path, id: &str, info: &TermInfo, repaint: Arc<dyn Fn() + Se
     if let Some(code) = ended { session.finish(code); }
     let weak = Arc::downgrade(&session.inner);
     let (dir, id) = (dir.to_path_buf(), id.to_string());
+    let answers = AtomicBool::new(!shared); // a shared client is quiet until the host says no exclusive client is there
     std::thread::Builder::new().name("term-host-read".into()).spawn(move || {
         let mut exited = ended.is_some();
         loop {
             match read_frame(&mut s, MAX_FRAME) {
-                Ok((H_DATA, d)) => match weak.upgrade() { Some(i) => Session { inner: i }.feed(&d), None => break },
+                Ok((H_DATA, d)) => match weak.upgrade() {
+                    Some(i) => { let me = Session { inner: i }; if answers.load(Ordering::Relaxed) { me.feed(&d) } else { feed_quiet(&me, &d) } }
+                    None => break,
+                },
+                Ok((H_RESIZED, d)) if d.len() >= 4 => { if let Some(i) = weak.upgrade() { resize_local(&Session { inner: i }, u16::from_le_bytes([d[0], d[1]]), u16::from_le_bytes([d[2], d[3]])); } }
+                Ok((H_ANSWER, d)) => answers.store(d.first() == Some(&1), Ordering::Relaxed),
                 Ok((H_EXIT, d)) => { exited = true; if let Some(i) = weak.upgrade() { Session { inner: i }.finish(parse_exit(&d)); } }
                 Ok(_) => {}
                 Err(_) => {
@@ -333,6 +404,9 @@ impl Log {
     }
 }
 
+/// One attached connection. `shared` = it came in with ATTACH_SHARED.
+struct Client { gen_: u64, tx: mpsc::Sender<Out>, shared: bool }
+
 struct Shared {
     log: Log,
     cap: u64,
@@ -340,7 +414,7 @@ struct Shared {
     parser: vt100::Parser<TitleCb>,
     size: (u16, u16),
     gen_: u64,
-    slot: Option<(u64, mpsc::Sender<Out>)>,
+    clients: Vec<Client>,
     exit: Option<Option<u32>>,
 }
 
@@ -348,7 +422,19 @@ fn nz(v: u16) -> std::num::NonZeroU16 { std::num::NonZeroU16::new(v.max(1)).unwr
 
 impl Shared {
     fn new(file: std::fs::File, cols: u16, rows: u16, cap: u64) -> Shared {
-        Shared { log: Log { file, len: 0 }, cap, parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, TitleCb::default()), size: (cols, rows), gen_: 0, slot: None, exit: None }
+        Shared { log: Log { file, len: 0 }, cap, parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, TitleCb::default()), size: (cols, rows), gen_: 0, clients: Vec::new(), exit: None }
+    }
+
+    /// Queue `f` (one whole frame) for every client but `except`.
+    fn send_all(&self, f: &[u8], except: Option<u64>) {
+        for c in self.clients.iter().filter(|c| Some(c.gen_) != except) { let _ = c.tx.send(Out::Bytes(f.to_vec())); }
+    }
+
+    /// Tell the shared clients whether they must answer terminal queries: only when no exclusive client is attached to do it, and then only
+    /// the oldest shared client (two answers to one query would type garbage into the shell).
+    fn tell_answerer(&self) {
+        let answerer = if self.clients.iter().any(|c| !c.shared) { None } else { self.clients.iter().filter(|c| c.shared).map(|c| c.gen_).min() };
+        for c in self.clients.iter().filter(|c| c.shared) { let _ = c.tx.send(Out::Bytes(frame(H_ANSWER, &[(Some(c.gen_) == answerer) as u8]))); }
     }
 
     /// Escape codes that rebuild the current screen, cursor, input modes and title in a fresh emulator.
@@ -363,7 +449,7 @@ impl Shared {
     fn output(&mut self, b: &[u8]) {
         self.parser.process(b);
         if self.log.len + b.len() as u64 > self.cap { let snap = self.snapshot(); self.log.reset_to(&snap); } else { self.log.append(b); }
-        if let Some((_, tx)) = &self.slot { let _ = tx.send(Out::Bytes(frame(H_DATA, b))); }
+        if !self.clients.is_empty() { self.send_all(&frame(H_DATA, b), None); }
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -382,7 +468,8 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn is_current(&self, gen_: Option<u64>) -> bool { gen_.is_some() && self.shared.lock().unwrap_or_else(|e| e.into_inner()).slot.as_ref().map(|(g, _)| *g) == gen_ }
+    /// Is `gen_` a client that is still attached (not dropped by a newer exclusive attach)?
+    fn is_current(&self, gen_: Option<u64>) -> bool { gen_.is_some_and(|g| self.shared.lock().unwrap_or_else(|e| e.into_inner()).clients.iter().any(|c| c.gen_ == g)) }
 }
 
 /// Run one host to completion (the shell ends, then `grace` passes, then the host exits). See `run` for the exit codes.
@@ -413,7 +500,7 @@ pub fn run_host(a: HostArgs) -> i32 {
                 write_json_atomic(&exit_path(&dir2, &id2), &TermExit { code: Some(code), cols, rows });
                 { let mut s = c2.shared.lock().unwrap_or_else(|e| e.into_inner());
                   s.exit = Some(Some(code));
-                  if let Some((_, tx)) = &s.slot { let _ = tx.send(Out::Bytes(frame(H_EXIT, &exit_payload(Some(code))))); } }
+                  s.send_all(&frame(H_EXIT, &exit_payload(Some(code))), None); }
                 let _ = done_tx.send(code);
             },
         );
@@ -427,7 +514,7 @@ pub fn run_host(a: HostArgs) -> i32 {
         std::thread::spawn(move || {
             while !ctx.stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_secs(30));
-                let attached = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).slot.is_some();
+                let attached = !ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).clients.is_empty();
                 let mut last = ctx.last_client.lock().unwrap_or_else(|e| e.into_inner());
                 if attached { *last = Instant::now(); }
                 if !attached && last.elapsed() >= IDLE_LIMIT { drop(last); ctx.pty.kill(); return; }
@@ -477,13 +564,17 @@ fn serve_conn(ctx: Arc<Ctx>, mut stream: TcpStream) {
             C_RESIZE if p.len() >= 4 => {
                 let (cols, rows) = (u16::from_le_bytes([p[0], p[1]]).max(1), u16::from_le_bytes([p[2], p[3]]).max(1));
                 if ctx.is_current(my_gen) {
-                    ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).resize(cols, rows);
+                    { let mut s = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                      s.resize(cols, rows);
+                      s.send_all(&frame(H_RESIZED, &size_payload(cols, rows)), my_gen); } // the others' emulators follow, in order with the output
                     ctx.pty.resize(cols, rows);
                 }
             }
-            C_ATTACH => {
+            C_ATTACH | C_ATTACH_SHARED if my_gen.is_none() => {
+                let shared_kind = t == C_ATTACH_SHARED;
                 let mut s = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((_, old)) = s.slot.take() { let _ = old.send(Out::Close); } // a new attach drops the old client
+                // An exclusive attach drops the old exclusive client; a shared one drops nobody.
+                if !shared_kind { s.clients.retain(|c| { if !c.shared { let _ = c.tx.send(Out::Close); } c.shared }); }
                 s.gen_ += 1;
                 my_gen = Some(s.gen_);
                 // Hello, the log, "replayed", the exit if it already happened - all queued before the slot opens, so live output follows in order.
@@ -495,15 +586,21 @@ fn serve_conn(ctx: Arc<Ctx>, mut stream: TcpStream) {
                 for c in s.log.read_all().chunks(DATA_CHUNK) { let _ = tx.send(Out::Bytes(frame(H_DATA, c))); }
                 let _ = tx.send(Out::Bytes(frame(H_REPLAYED, &[])));
                 if let Some(code) = s.exit { let _ = tx.send(Out::Bytes(frame(H_EXIT, &exit_payload(code)))); }
-                s.slot = Some((s.gen_, tx.clone()));
+                let g = s.gen_;
+                s.clients.push(Client { gen_: g, tx: tx.clone(), shared: shared_kind });
+                s.tell_answerer(); // queued after the replay, before any live output (all under this lock)
                 *ctx.last_client.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             }
             _ => {}
         }
     }
-    // Gone: free the slot only if it is still ours (a newer attach may have replaced it).
+    // Gone: free our place if we still have one (a newer exclusive attach may have dropped it).
     let mut s = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-    if let (Some(g), Some((sg, _))) = (my_gen, &s.slot) { if g == *sg { s.slot = None; *ctx.last_client.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now(); } }
+    if let Some(g) = my_gen {
+        let n = s.clients.len();
+        s.clients.retain(|c| c.gen_ != g);
+        if s.clients.len() != n { s.tell_answerer(); *ctx.last_client.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now(); }
+    }
     let _ = tx.send(Out::Close);
 }
 
@@ -574,6 +671,58 @@ mod tests {
         fresh.process(&log);
         assert_eq!(fresh.screen().contents(), s.parser.screen().contents());
         assert!(fresh.screen().contents().contains("after"));
+    }
+
+    fn info_with(protocol: u32) -> TermInfo { TermInfo { port: 1, token: "t".into(), pid: 1, shell_pid: 2, version: "v".into(), protocol, started: 1 } }
+
+    #[test]
+    fn protocol_one_hosts_still_attach_but_never_shared() {
+        assert!(protocol_compatible(&info_with(1)) && protocol_compatible(&info_with(2)));
+        assert!(!protocol_compatible(&info_with(0)) && !protocol_compatible(&info_with(3)));
+        assert!(!supports_shared(&info_with(1)) && supports_shared(&info_with(2)));
+    }
+
+    #[test]
+    fn chat_terminal_ids_are_valid_host_ids() {
+        assert_eq!(chat_term_id("5f1c0a52-e9c4-4b5a-9d51"), "chat-5f1c0a52-e9c4-4b5a-9d51");
+        for chat in ["a b/../c:d", "..\\evil", "ünï", &"x".repeat(300)] {
+            let id = chat_term_id(chat);
+            assert!(id.starts_with("chat-") && id.len() <= 85 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "{id}");
+            assert!(HostArgs::parse(&["x".into(), "--term-host".into(), id, "--cmd".into(), "cmd".into()]).is_ok());
+        }
+    }
+
+    #[test]
+    fn meta_files_of_older_builds_still_read() {
+        let m: TermMeta = serde_json::from_str(r#"{"project":"D:\\p","cwd":"D:\\p","title":"Terminal 1"}"#).unwrap();
+        assert!(m.chat.is_none() && m.shell.is_empty());
+        let j = serde_json::to_string(&m).unwrap();
+        assert!(!j.contains("chat") && !j.contains("shell"), "{j}"); // an older build reading a plain terminal's meta sees what it always saw
+        let owned = TermMeta { chat: Some("c1".into()), shell: "bash".into(), ..m };
+        assert_eq!(serde_json::from_str::<TermMeta>(&serde_json::to_string(&owned).unwrap()).unwrap(), owned);
+    }
+
+    #[test]
+    fn output_resize_and_answerer_reach_the_right_clients() {
+        let mut s = Shared::new(temp_file("clients"), 40, 6, 1 << 20);
+        let (t1, r1) = mpsc::channel::<Out>();
+        let (t2, r2) = mpsc::channel::<Out>();
+        s.clients.push(Client { gen_: 1, tx: t1, shared: false });
+        s.clients.push(Client { gen_: 2, tx: t2, shared: true });
+        let got = |r: &mpsc::Receiver<Out>| -> Vec<Vec<u8>> { r.try_iter().filter_map(|o| match o { Out::Bytes(b) => Some(b), Out::Close => None }).collect() };
+        s.output(b"hi");
+        assert_eq!((got(&r1), got(&r2)), (vec![frame(H_DATA, b"hi")], vec![frame(H_DATA, b"hi")])); // both clients get all output
+        s.send_all(&frame(H_RESIZED, &size_payload(90, 20)), Some(1)); // a resize by client 1 goes to the others only
+        assert_eq!((got(&r1), got(&r2)), (vec![], vec![frame(H_RESIZED, &size_payload(90, 20))]));
+        s.tell_answerer(); // an exclusive client is there: the shared one stays quiet; the exclusive one is told nothing
+        assert_eq!((got(&r1), got(&r2)), (vec![], vec![frame(H_ANSWER, &[0])]));
+        s.clients.remove(0);
+        s.tell_answerer(); // it left: the shared client answers now
+        assert_eq!(got(&r2), vec![frame(H_ANSWER, &[1])]);
+        let (t3, r3) = mpsc::channel::<Out>();
+        s.clients.push(Client { gen_: 3, tx: t3, shared: true });
+        s.tell_answerer(); // two shared clients: only the older one answers
+        assert_eq!((got(&r2), got(&r3)), (vec![frame(H_ANSWER, &[1])], vec![frame(H_ANSWER, &[0])]));
     }
 
     #[test]
@@ -695,6 +844,41 @@ fn selftest_run(root: &Path, hosts: &mut Vec<(PathBuf, String, u32)>) -> Result<
     c.send(b"echo third-client\r");
     step("newer client works", wait_until(10, || has_line(&c, "third-client")), || format!("{:?}", c.text()))?;
 
+    // 4b. shared clients (protocol 2): one more client, dropped by nobody; input and resizes work from either, and the exclusive client answers queries
+    step("host speaks protocol 2", info.protocol == 2 && supports_shared(&info), || format!("{info:?}"))?;
+    let sh = attach_shared(&dir, "a", noop.clone()).map_err(|e| format!("shared attach: {e}"))?;
+    step("shared attach: the exclusive client stays, the screen and size are the same", c.alive() && sh.alive() && sh.size() == (100, 30) && has_line(&sh, "third-client"), || format!("{} {} {:?} {:?}", c.alive(), sh.alive(), sh.size(), sh.text()))?;
+    sh.send(b"echo from-shared\r");
+    step("shared: input reaches the shell, both clients see the output", wait_until(10, || has_line(&sh, "from-shared") && has_line(&c, "from-shared")), || format!("{:?} / {:?}", sh.text(), c.text()))?;
+    c.send(b"echo from-exclusive\r");
+    step("exclusive: both clients see its output", wait_until(10, || has_line(&sh, "from-exclusive") && has_line(&c, "from-exclusive")), || format!("{:?} / {:?}", sh.text(), c.text()))?;
+    sh.resize(110, 28);
+    step("a shared client's resize reaches the other client", wait_until(10, || c.size() == (110, 28)), || format!("{:?}", c.size()))?;
+    sh.send(b"mode con\r");
+    step("a shared client's resize reaches the shell", wait_until(10, || last_num(&sh.text(), "Columns:") == Some(110)), || format!("{:?}", sh.text()))?;
+    c.resize(100, 30);
+    step("the exclusive client's resize reaches the shared one", wait_until(10, || sh.size() == (100, 30)), || format!("{:?}", sh.size()))?;
+    let c2 = attach(&dir, "a", noop.clone()).map_err(|e| format!("fourth attach: {e}"))?;
+    step("a newer exclusive attach drops the old exclusive client, not the shared one", wait_until(5, || !c.alive()) && sh.alive() && c2.alive() && c2.size() == (100, 30), || format!("old {} shared {} new {} {:?}", c.alive(), sh.alive(), c2.alive(), c2.size()))?;
+    drop(c);
+    drop(sh);
+    // who answers terminal queries: told to a raw shared connection (frames: HELLO, log, REPLAYED, ANSWER ...)
+    let answer_now = |s: &mut TcpStream| -> Result<u8, String> {
+        s.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+        loop { match read_frame(s, MAX_FRAME) { Ok((H_ANSWER, p)) => return Ok(p.first().copied().unwrap_or(9)), Ok(_) => {} Err(e) => return Err(format!("no ANSWER frame: {e}")) } }
+    };
+    let mut raw = connect(&info, Duration::from_secs(1)).map_err(|e| format!("raw connect: {e}"))?;
+    raw.write_all(&frame(C_ATTACH_SHARED, &[])).map_err(|e| e.to_string())?;
+    let first = answer_now(&mut raw)?;
+    step("a shared client is told to stay quiet while an exclusive client is attached", first == 0, || format!("answer {first}"))?;
+    drop(c2);
+    let second = answer_now(&mut raw)?;
+    step("... and to answer queries once the exclusive client has gone", second == 1, || format!("answer {second}"))?;
+    let c = attach(&dir, "a", noop.clone()).map_err(|e| format!("fifth attach: {e}"))?;
+    let third = answer_now(&mut raw)?;
+    step("... and to stop again when an exclusive client returns", third == 0 && c.alive() && has_line(&c, "from-exclusive"), || format!("answer {third}"))?;
+    drop(raw);
+
     // 5. a wrong token and an oversized frame are dropped, the host does not care
     let raw = |token: &str, bytes: &[u8]| -> bool {
         let Ok(mut s) = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], info.port)), Duration::from_secs(1)) else { return false };
@@ -715,7 +899,7 @@ fn selftest_run(root: &Path, hosts: &mut Vec<(PathBuf, String, u32)>) -> Result<
     step("kill: host exits by itself", wait_until(10, || !crate::util::pid_alive(info.pid)), || format!("pid {} alive", info.pid))?;
     step("kill: info removed, exit and log kept", !info_path(&dir, "a").exists() && read_exit(&dir, "a").is_some_and(|e| e.code.is_some() && (e.cols, e.rows) == (100, 30)) && log_path(&dir, "a").is_file(), || format!("{:?}", read_exit(&dir, "a")))?;
     let d = attach(&dir, "a", noop.clone()).map_err(|e| format!("attach to an ended terminal: {e}"))?;
-    step("ended terminal: attach shows its last screen, finished", !d.alive() && d.size() == (100, 30) && has_line(&d, "third-client") && d.exit_code() == c.exit_code(), || format!("alive {} {:?} {:?} {:?}", d.alive(), d.size(), d.exit_code(), d.text()))?;
+    step("ended terminal: attach shows its last screen, finished", !d.alive() && d.size() == (100, 30) && has_line(&d, "from-exclusive") && d.exit_code() == c.exit_code(), || format!("alive {} {:?} {:?} {:?}", d.alive(), d.size(), d.exit_code(), d.text()))?;
     drop(d);
 
     // 7. a shell that ends on its own takes the host with it
