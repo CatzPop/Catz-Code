@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "glow"] }
 egui_commonmark = { version = "0.26", features = ["better_syntax_highlighting"] }
+# Claude's replies drawn one selectable label per paragraph (src/ui/md.rs); already in the tree via egui_commonmark.
+pulldown-cmark = { version = "0.13", default-features = false }
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 base64 = "0.23"
