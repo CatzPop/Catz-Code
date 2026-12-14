@@ -96,7 +96,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// plus the last opened view as `lastSel` (what older builds read; their `panes` key is still read here).
     pub panes: panes::Panes,
     /// Public mode: the home view shows demo data instead of the real projects and chats.
-    pub public: bool }
+    pub public: bool,
+    /// Sidebar: projects sorted by the newest chat started there (`sortRecent`), and the projects with no chats folded away (`quietFolded`).
+    pub sort_recent: bool, pub quiet_folded: bool }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -114,13 +116,14 @@ impl Prefs {
             meter_bar: v["meterBar"].as_f64().map(|w| w as f32).filter(|w| w.is_finite()).unwrap_or(crate::look::METER_BAR_DEFAULT).clamp(*crate::look::METER_BAR_RANGE.start(), *crate::look::METER_BAR_RANGE.end()),
             panes: panes::Panes::from_prefs(&v),
             public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
+            sort_recent: v["sortRecent"].as_bool().unwrap_or(true), quiet_folded: v["quietFolded"].as_bool().unwrap_or(false),
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "sortRecent": self.sort_recent, "quietFolded": self.quiet_folded }));
     }
 }
 
@@ -283,7 +286,7 @@ impl Ui {
     pub fn new(b: Arc<Backend>) -> Self {
         let prefs = Prefs::load();
         let prefs_scale = prefs.side_scale;
-        let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w;
+        let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w; home.state().quiet_folded = prefs.quiet_folded;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
@@ -431,6 +434,7 @@ impl Ui {
             if docked == 0 && ui.ctx().input(|i| i.viewport().focused == Some(true)) { if let Some(s) = home.selected().and_then(|id| snap.sessions.iter().find(|s| s.session_id == id)) { self.seen.mark(s); } }
             self.seen.tick();
             if demo.is_none() { home.state().unseen = self.seen.unseen(&snap.sessions); } // the home demo marks its own
+            home.state().sort_recent = self.prefs.sort_recent;
             let home_snap = snap.clone();
             let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), docked, solo, &mut |ui, slot| match slot {
                 crate::home::Slot::Bar => { self.home_bar(ui, &snap); vec![] }
@@ -442,6 +446,7 @@ impl Ui {
             self.apply_pane_act(ui.ctx());
             // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
+            if demo.is_none() && home.state().quiet_folded != self.prefs.quiet_folded { self.prefs.quiet_folded = home.state().quiet_folded; self.prefs.save(); } // "No chats" caption clicked
             // The sidebar's size (slider in its footer or in the Settings window) and dragged width: saved once nothing is being dragged.
             if let Some(sc) = self.set_side_scale.take() { home.scale = crate::home_layout::Dims::clamp_scale(sc); }
             self.side_scale_now = home.scale;
@@ -593,6 +598,7 @@ impl Ui {
             ui.spacing_mut().item_spacing.y = 1.0;
             menu_caption(ui, "VIEW");
             if menu_row(ui, MenuIcon::Eye, "Hide closed chats", MenuEnd::Switch(self.prefs.hide_done)).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
+            if menu_row(ui, MenuIcon::Rows, "Sort projects by recent use", MenuEnd::Switch(self.prefs.sort_recent)).on_hover_text("On: the project where a chat was started last comes first. Off: your own order (drag a project, or right-click > Move)").clicked() { self.prefs.sort_recent = !self.prefs.sort_recent; self.prefs.save(); }
             if menu_row(ui, MenuIcon::Rows, "Condense chats", MenuEnd::Switch(self.condensed)).on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); }
             let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
             let sr = menu_row(ui, MenuIcon::Folder, "Show", MenuEnd::Value(cur.as_deref().unwrap_or("All projects")));

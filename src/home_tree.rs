@@ -204,14 +204,17 @@ fn draw_now_icon(p: &Painter, c: Pos2, icon: NowIcon, col: Color32) {
 }
 
 /// Right-click menu of a project box / quiet chip (same entries as the classic list's project header).
-fn project_menu(ui: &mut Ui, out: &mut Vec<HomeAction>, path: &str, name: &str, _movable: bool) {
+fn project_menu(ui: &mut Ui, out: &mut Vec<HomeAction>, path: &str, name: &str, movable: bool) {
     if ui.button("Open folder").clicked() { out.push(HomeAction::OpenFolder(path.to_string())); ui.close(); }
     if ui.button("New chat here").clicked() { out.push(HomeAction::NewChat { project: Some(path.to_string()) }); ui.close(); }
     if ui.button("Add area…").clicked() { out.push(HomeAction::EditArea { project: path.to_string(), path: None }); ui.close(); }
     if ui.button("Rename…").clicked() { out.push(HomeAction::RenameProject { path: path.to_string(), name: name.to_string() }); ui.close(); }
-    ui.separator();
-    for (label, dir) in [("Move to top", -2), ("Move up", -1), ("Move down", 1), ("Move to bottom", 2)] {
-        if ui.button(label).clicked() { out.push(HomeAction::MoveProject { path: path.to_string(), dir }); ui.close(); }
+    // sorted by recent use (••• menu): the user's own order isn't shown, so it can't be moved
+    if movable {
+        ui.separator();
+        for (label, dir) in [("Move to top", -2), ("Move up", -1), ("Move down", 1), ("Move to bottom", 2)] {
+            if ui.button(label).clicked() { out.push(HomeAction::MoveProject { path: path.to_string(), dir }); ui.close(); }
+        }
     }
     ui.separator();
     if ui.button("Remove from dashboard").clicked() { out.push(HomeAction::RemoveProject(path.to_string())); ui.close(); }
@@ -297,7 +300,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     for pb in &layout.projects {
         let r = rr(pb.rect);
         if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("project", &pb.path)), if pb.path.is_empty() { Sense::click() } else { Sense::click_and_drag() }).on_hover_cursor(CursorIcon::PointingHand);
+        let rsp = ui.interact(r, idb.with(("project", &pb.path)), if pb.path.is_empty() || st.sort_recent { Sense::click() } else { Sense::click_and_drag() }).on_hover_cursor(CursorIcon::PointingHand);
         let hot = rsp.hovered() || rsp.contains_pointer();
         let cy = r.center().y;
         let top = if pb.needs > 0 { YOU } else if pb.working > 0 { BUSY } else if pb.waiting > 0 { crate::look::CYAN } else { DONE };
@@ -342,7 +345,20 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Project(pb.path.clone())) { out.push(a); } }
         if rsp.dragged() { ui.set_cursor_icon(CursorIcon::Grabbing); proj_drag = Some(pb.path.clone()); }
         if rsp.drag_stopped() { proj_drop = ui.input(|i| i.pointer.latest_pos()).map(|q| (pb.path.clone(), q.y - off.y)); }
-        if !pb.path.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &pb.path, &pb.name, true)); }
+        if !pb.path.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &pb.path, &pb.name, !st.sort_recent)); }
+    }
+
+    // "No chats · N" caption above the projects without chats: a click folds them away
+    if let Some(qb) = &layout.quiet_bar {
+        let r = rr(qb.rect);
+        if r.intersects(clip) {
+            let rsp = ui.interact(r, idb.with("quiet_bar"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if qb.folded { "Show the projects that have no chats" } else { "Hide the projects that have no chats" });
+            if rsp.hovered() { p.rect_filled(r, 5.0 * k, white(0.05)); }
+            let tw = line(&p, r.min.x + 2.0 * k, r.center().y, "NO CHATS", semibold(9.5 * k), alpha(DIM, 0.95), r.width() - 30.0 * k);
+            let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, qb.count.to_string(), FontId::proportional(9.5 * k), alpha(DIM, 0.6)).width();
+            chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !qb.folded, alpha(DIM, if qb.folded || rsp.hovered() { 0.9 } else { 0.5 }), k);
+            if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::QuietBar) { out.push(a); } }
+        }
     }
 
     if let Some(from) = &proj_drag {
