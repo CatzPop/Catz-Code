@@ -76,7 +76,7 @@ fn session(i: usize, r: &Row, paths: &[Project]) -> SessionView {
         wait: demo_wait(name, level),
         last_activity: Some(act.into()), last_ts: NOW - ago * 1000.0, started_at: NOW - (ago + 900.0) * 1000.0,
         tokens_today: Some(((i as u64 * 7919) % 190 * 1000 + 12_000, 20_000)), tokens_total: Some((i as u64 * 7919) % 190 * 3000 + 40_000), model: Some(["claude-opus-5-5", "claude-sonnet-5-5"][i % 2].into()),
-        agents_running: 0, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true, saved_model: None, saved_effort: None, credit: i % 4 == 1 && live, saved_billing: if i % 4 == 1 { Some("credit".into()) } else { None }, add_dirs: vec![], branch: Some("main".into()), board_step: None, board_gone: false,
+        agents_running: 0, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true, saved_model: None, saved_effort: None, credit: i % 4 == 1 && live, saved_billing: if i % 4 == 1 { Some("credit".into()) } else { None }, add_dirs: vec![], branch: Some("main".into()), board_step: None, board_gone: false, recap: None,
     }
 }
 

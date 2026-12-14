@@ -526,6 +526,12 @@ impl Ui {
                     });
                 });
             });
+            // What its chat's last turn did (the same note as the chat's Activity tab).
+            if let Some(r) = snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).and_then(|t| t.session.as_ref()).and_then(|sid| snap.sessions.iter().find(|s| s.session_id == *sid)).and_then(|s| s.recap.as_deref()) {
+                ui.add_space(6.0);
+                ui.label(RichText::new("ITS CHAT'S LAST TURN").size(10.5).color(DIM2));
+                ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap());
+            }
             if let Some(g) = snap.board_auto.checks.get(&p.path).and_then(|m| m.get(&st.id)) {
                 use crate::board::CheckPhase as P;
                 ui.add_space(8.0);

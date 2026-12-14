@@ -527,6 +527,7 @@ impl Backend {
         let (mut kept, kept_at_start) = { let k = self.kept.lock().unwrap(); (KeptChats { kept: k.kept.clone(), deleted: k.deleted.clone() }, k.deleted.clone()) };
         let mut stopped_early: HashSet<String> = HashSet::new();
         let mut looked: HashSet<String> = HashSet::new(); // summarized this pass, shown or not: their cached summaries stay
+        let (prev_changes, extras) = (self.snapshot.read().unwrap().changes.clone(), extras_on());
         for s in &sessions {
             let is_kept = kept.kept.contains(&s.session_id);
             // Old closed sessions are never shown unless kept: skip reading their transcripts (the first pass used to read all 30 days).
@@ -597,6 +598,9 @@ impl Backend {
                 branch: crate::util::git_branch_ttl(&s.cwd, Duration::from_secs(5)),
                 board_step: m["boardStep"].as_u64().map(|x| x as u32),
                 board_gone: m["boardGone"].as_bool().unwrap_or(false),
+                // A note on the turn that just ended: only for chats that finished lately (a restart must not ask about every old chat).
+                recap: sum.as_ref().filter(|x| level == Level::Ready && (s.live || s.chat.is_some()) && now - x.mtime < RECAP_FRESH_MS)
+                    .and_then(|x| self.recap(&s.session_id, x, prev_changes.get(&s.session_id).map(|c| c.touched.as_slice()), extras)),
             };
             let active = s.live && matches!(level, Level::You | Level::Busy | Level::Failed);
             if level == Level::Failed || (!s.live && sum.as_ref().is_some_and(|x| x.api_error.is_some())) { stopped_early.insert(s.session_id.clone()); }
@@ -682,7 +686,7 @@ impl Backend {
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.credit.hash(&mut h); s.saved_billing.hash(&mut h); s.wait.hash(&mut h); }
+            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.recap.hash(&mut h); s.credit.hash(&mut h); s.saved_billing.hash(&mut h); s.wait.hash(&mut h); }
             for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); }
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h);
             let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);

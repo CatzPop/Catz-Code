@@ -95,6 +95,8 @@ pub struct SessionView {
     /// Its step was cleared or deleted off the board (chat-meta `boardGone`): it no longer counts as that step's chat,
     /// so a new step that reuses the number starts clean. `board_step` stays for its worktree.
     pub board_gone: bool,
+    /// What its last finished turn did, in up to three short lines (one Haiku call per reply on the API key, `Backend::recap`); None = not written.
+    pub recap: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -295,6 +297,8 @@ pub struct Backend {
     closed: Mutex<(Instant, Vec<Value>)>,
     titles: Mutex<Titles>,
     turn_states: Mutex<TurnStates>,
+    /// The optional helpers' answers and their one queue (`backend/chats.rs` `Extras`).
+    extras: Mutex<Extras>,
     fable: Mutex<(bool, Option<String>, f64)>, // running, error, last try
     /// Latest `claude logs` output: (bg id, text). None while a fetch is running.
     pub logs: Mutex<Option<(String, String)>>,
@@ -392,6 +396,7 @@ impl Backend {
             closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
             titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
             turn_states: Mutex::new(TurnStates::load()),
+            extras: Mutex::new(Extras::load()),
             fable: Mutex::new((false, None, 0.0)),
             logs: Mutex::new(None),
             logs_req: Mutex::new((0, String::new())),
@@ -802,6 +807,28 @@ mod tests {
     }
 
     #[test]
+    fn helper_answers_are_asked_once_and_survive_a_save() {
+        use super::{parse_recap, Extras, ExtraKind as K};
+        assert_eq!(parse_recap("- Added the Save button.\n\n* cargo test passes (302).\nline 3: The click itself is untested.\nA fourth line."), Some("Added the Save button.\ncargo test passes (302).\nThe click itself is untested.".into()));
+        assert_eq!(parse_recap("  \n"), None);
+        let mut x = Extras::default();
+        assert_eq!(x.get_or_queue(K::Recap, "c1", 7, false, || unreachable!()), None, "helpers off: nothing is queued");
+        assert_eq!(x.get_or_queue(K::Recap, "c1", 7, true, || "q7".into()), None);
+        assert_eq!(x.get_or_queue(K::Recap, "c1", 7, true, || unreachable!()), None, "already queued");
+        assert_eq!(x.queue.len(), 1);
+        x.get_or_queue(K::Recap, "c1", 8, true, || "q8".into());
+        assert_eq!(x.queue.iter().map(|q| q.3.as_str()).collect::<Vec<_>>(), ["q8"], "a newer reply replaces the older question");
+        x.known.insert((K::Recap, "c1".into()), (8, "Did it.\nTests pass.".into()));
+        x.failed.insert((K::Recap, "c2".into()), 3);
+        assert_eq!(x.get_or_queue(K::Recap, "c2", 3, true, || unreachable!()), None, "no answer last time: not asked again for the same reply");
+        let back = Extras::from_json(&x.to_json());
+        assert_eq!(back.known.get(&(K::Recap, "c1".into())), Some(&(8, "Did it.\nTests pass.".to_string())));
+        let mut back = back;
+        assert_eq!(back.get_or_queue(K::Recap, "c1", 8, false, || unreachable!()).as_deref(), Some("Did it.\nTests pass."));
+        assert_eq!(back.get_or_queue(K::Recap, "c1", 9, false, || unreachable!()), None, "a note on an older reply isn't shown for a newer one");
+    }
+
+    #[test]
     fn triage_answers_parse() {
         use super::{parse_triage as p, triage_question};
         use crate::gate::Triage as T;
@@ -894,7 +921,7 @@ mod tests {
     fn view(id: &str, cwd: &str, step: Option<u32>) -> super::SessionView {
         super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(), wait: super::Wait::None,
             last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
-            saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false }
+            saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false, recap: None }
     }
     fn tok(out: u64) -> crate::history::Tokens { crate::history::Tokens { input: 1, output: out, cache_read: 0, cache_write: 0, requests: 1 } }
 

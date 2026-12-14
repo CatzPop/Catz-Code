@@ -127,7 +127,7 @@ pub(super) fn demo_sessions(snap: &mut Snapshot) {
         saved_model: None, saved_effort: None, credit: i % 4 == 1, saved_billing: if i % 4 == 1 { Some("credit".into()) } else { None }, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
         branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),
         board_step: None,
-        board_gone: false,
+        board_gone: false, recap: None,
     }).collect();
 }
 
