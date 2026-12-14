@@ -863,10 +863,13 @@ fn model_combo(ui: &mut egui::Ui, salt: &str, text: String, cur: &str, dflt: &st
         let mut drop = None;
         for (v, l) in crate::models::list() {
             let custom = crate::models::is_custom(&v);
-            ui.horizontal(|ui| {
-                if ui.selectable_label(cur == v, if v.is_empty() { dflt } else { l.as_str() }).clicked() { pick = Some(v.clone()); }
-                if custom && ui.small_button("✕").on_hover_text("Remove this name from the list").clicked() { drop = Some(v.clone()); }
-            });
+            // Full-width row (the combo's justified layout), so the space right of a short name is clickable too; ✕ sits on top at the right.
+            let r = ui.add(egui::Button::selectable(cur == v, if v.is_empty() { dflt } else { l.as_str() }).min_size(Vec2::new(0.0, 26.0)));
+            if r.clicked() { pick = Some(v.clone()); }
+            if custom {
+                let x = egui::Rect::from_center_size(r.rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(20.0));
+                if ui.put(x, egui::Button::new("✕").small()).on_hover_text("Remove this name from the list").clicked() { drop = Some(v.clone()); }
+            }
         }
         if let Some(d) = drop { crate::models::remove(&d); }
         ui.separator();
