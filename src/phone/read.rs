@@ -35,6 +35,19 @@ pub(super) fn prompts_json(b: &Backend, id: Option<&str>, project: Option<&str>)
 }
 pub(super) fn level_str(l: Level) -> &'static str { match l { Level::You => "you", Level::Busy => "busy", Level::Ready => "done", Level::Done => "closed", Level::Failed => "failed" } }
 
+/// The home tree's word for a chat (`home_layout::status_of`), so the phone sorts and colours chats like the PC.
+pub(super) fn status_str(s: &crate::backend::SessionView) -> &'static str {
+    use crate::home_layout::Status as S;
+    match crate::home_layout::status_of(s) { S::Need => "need", S::Work => "work", S::Wait => "wait", S::Done | S::Planned => "done" }
+}
+/// What a live chat waits on, as the PC writes it on its row ("needs a decision · which layout"); None when it waits on nothing.
+pub(super) fn wait_json(s: &crate::backend::SessionView) -> Value {
+    use crate::backend::Wait as W;
+    if !s.live { return Value::Null; }
+    let kind = match &s.wait { W::None => return Value::Null, W::Ok => "ok", W::Reply(_) => "reply", W::Decision(_) => "decision", W::On(_) => "on" };
+    json!({ "kind": kind, "line": cut(&s.wait.line(), 200) })
+}
+
 pub(super) fn state_json(b: &Backend) -> Value {
     let snap = b.snapshot.read().unwrap().clone();
     let project = |cwd: &str| snap.projects.iter().find(|p| norm_path(&p.path) == norm_path(cwd)).map(|p| p.name.clone()).unwrap_or_else(|| basename(cwd));
@@ -47,6 +60,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
         "topic": snap.chat_topics.get(&s.session_id), "lastAction": snap.last_action.get(&s.session_id),
         "ppath": crate::backend::project_key(&snap.projects, &s.cwd), "ours": s.is_our_chat, "stopped": snap.stopped_early.contains(&s.session_id),
         "ask": if s.level == Level::You { ask_json(b, &s.session_id) } else { Value::Null },
+        "status": status_str(s), "wait": wait_json(s), "credit": s.credit, "uncommitted": snap.uncommitted.get(&s.session_id),
     })).collect();
     let lim = |l: &Option<crate::usage::Limit>| l.as_ref().map(|l| json!({ "pct": l.pct, "resets": l.resets_at, "stale": l.stale }));
     let win = |w: &crate::usage::Window| json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests });
@@ -70,7 +84,9 @@ pub(super) fn state_json(b: &Backend) -> Value {
             "areaTokens": snap.tokens.by_area.get(key).map(|m| m.iter().map(|(a, w)| (a.clone(), tokens_json(w))).collect::<serde_json::Map<String, Value>>()).unwrap_or_default() }));
     }
     let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
-    let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect();
+    // The git line of the home tree: counts only (file lists stay on the PC).
+    let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path,
+        "git": snap.git.iter().find(|(k, _)| norm_path(k) == norm_path(&p.path)).map(|(_, g)| json!({ "branch": g.branch, "upstream": g.upstream, "ahead": g.ahead, "behind": g.behind, "changed": g.files.len(), "conflicts": g.conflicts })) })).collect();
     let modes: Vec<Value> = MODES.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let models: Vec<Value> = crate::models::list().into_iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let efforts: Vec<Value> = EFFORTS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
@@ -171,7 +187,13 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "tokens": sv.and_then(|s| s.tokens_total),
         "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone)),
         "changes": snap.changes.get(&id).map(|c| json!({ "touched": c.touched.iter().take(60).collect::<Vec<_>>(), "more": c.touched.len().saturating_sub(60), "outOfScope": c.out_of_scope.iter().take(60).collect::<Vec<_>>() })),
-        "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()) });
+        "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()),
+        // The PC's Activity tab: the same facts, in the same order; plus the row's status and what it waits on.
+        "status": sv.map_or("work", status_str), "wait": sv.map_or(Value::Null, wait_json), "credit": sv.is_some_and(|s| s.credit),
+        "facts": sv.map(|s| crate::home_inspector::facts(s, s.level == Level::Failed || snap.stopped_early.contains(&id), now_ms()).into_iter().map(|(k, v)| json!([k, cut(&v, 300)])).collect::<Vec<_>>()),
+        "lastAction": snap.last_action.get(&id).filter(|a| !a.is_empty()).cloned().or_else(|| sv.and_then(|s| s.last_activity.clone())).map(|a| cut(&a, 300)),
+        "cmds": snap.console.get(&id).map_or(0, |v| v.len()),
+        "subagents": b.phone_subagents(&id, sv.is_some_and(|s| s.live)).iter().take(30).map(|a| json!({ "what": cut(&a.description, 160), "state": a.state, "model": a.model.as_deref().map(pretty_model), "doing": a.last_activity.as_deref().map(|t| cut(t, 160)), "type": a.agent_type })).collect::<Vec<_>>() });
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
     let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));

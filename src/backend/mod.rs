@@ -555,6 +555,8 @@ impl Backend {
             PhoneChat { alive: g.alive, busy: g.busy, pending: g.pending.clone(), queued: g.queue.len(), mode: g.permission_mode.clone(), error: g.error.clone() } });
         (sum, chat)
     }
+    /// A chat's subagents for the phone's chat view (the same list the PC's open chat shows).
+    pub fn phone_subagents(&self, id: &str, live: bool) -> Vec<crate::transcript::Subagent> { self.transcripts.lock().unwrap().subagents(id, live, true) }
 
     /// Phone send: same path as the composer, but run on the action worker (so it can't race a PC send)
     /// and the result comes back to the caller instead of a PC toast. A phone-started chat doesn't open on the PC.
