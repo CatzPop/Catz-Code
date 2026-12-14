@@ -223,18 +223,24 @@ pub(super) fn folders_combo(ui: &mut egui::Ui, salt: &str, main: &mut String, ex
         for (path, name) in &rows {
             let is_main = !main.is_empty() && same_dir(path, main);
             let mut on = is_main || extras.iter().any(|d| same_dir(d, path));
-            ui.horizontal(|ui| {
-                ui.set_min_height(30.0);
-                let r = ui.add_enabled(!is_main || main_movable, egui::Checkbox::new(&mut on, RichText::new(name).color(TEXT)));
+            // The whole row is the hit target (not just the checkbox and its text); the row is registered first so the checkbox keeps its own click.
+            let enabled = !is_main || main_movable;
+            let (rect, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+            if enabled && row.hovered() { ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill); }
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(4.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            {
+                let ui = &mut child;
+                let r = ui.add_enabled(enabled, egui::Checkbox::new(&mut on, RichText::new(name).color(TEXT)));
                 if is_main { ui.label(RichText::new("main").size(10.5).color(DIM)); }
-                let r = r.on_hover_text(path);
-                if r.changed() {
+                let mut changed = r.on_hover_text(path).changed();
+                if row.on_hover_text(path).clicked() { on = !on; changed = true; }
+                if changed {
                     let mut list: Vec<String> = extras.to_vec();
                     let mut m = main.clone();
                     if on {
                         if m.is_empty() { m = path.clone(); } else { list.push(path.clone()); }
                     } else if is_main {
-                        if list.is_empty() { return; } // keep at least one folder
+                        if list.is_empty() { continue; } // keep at least one folder
                         m = list.remove(0);
                     } else {
                         list.retain(|d| !same_dir(d, path));
@@ -242,7 +248,7 @@ pub(super) fn folders_combo(ui: &mut egui::Ui, salt: &str, main: &mut String, ex
                     *main = m.clone();
                     act = DirAct::Set(m, list);
                 }
-            });
+            }
         }
         ui.separator();
         if ui.add(egui::Button::new("Other folder…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { act = DirAct::Add; ui.close(); }
