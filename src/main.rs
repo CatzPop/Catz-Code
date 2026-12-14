@@ -70,6 +70,8 @@ static STOP_CHATS: AtomicBool = AtomicBool::new(false);
 static UPDATE_READY: AtomicBool = AtomicBool::new(false);
 /// Set by the header's Restart button (ui.rs); `App::logic` then restarts like the tray item.
 static RESTART_CLICKED: AtomicBool = AtomicBool::new(false);
+/// "Start with Windows" as the Run key last said (read at start, after the tray item and after the Settings switch); the tray tick and the Settings window both show it.
+static AUTOSTART_ON: AtomicBool = AtomicBool::new(false);
 /// The single-instance mutex, so a launch-time update can hand it to the new copy.
 static INSTANCE: AtomicUsize = AtomicUsize::new(0);
 
@@ -231,6 +233,8 @@ struct App {
     popups: popup::Popups,
     /// Tray "Phone server" checkbox, kept in step when the sidebar's Phone menu flips it. None in --shot mode.
     phone_check: Option<Arc<UiThread<CheckMenuItem>>>,
+    /// The tray's "Start with Windows" tick: follows `AUTOSTART_ON` (the Settings window can change it too).
+    startup_check: Option<Arc<UiThread<CheckMenuItem>>>,
     /// Tray "Restart" item; its label says when a new build is waiting.
     restart_item: Option<Arc<UiThread<MenuItem>>>,
     update_shown: bool,
@@ -328,6 +332,7 @@ impl App {
             if let Some(r) = &self.restart_item { r.get().set_text(if ready { "Restart to update (new build ready)" } else { RESTART_LABEL }); }
         }
         if let Some(c) = &self.phone_check { let on = phone::running(); if c.get().is_checked() != on { c.get().set_checked(on); } }
+        if let Some(c) = &self.startup_check { let on = AUTOSTART_ON.load(Ordering::SeqCst); if c.get().is_checked() != on { c.get().set_checked(on); } }
         let st = self.ui.attention;
         if st == self.tray_state { return; }
         self.tray_state = st;
@@ -726,7 +731,7 @@ fn main() -> eframe::Result {
                 popups.shot = Some((path.clone(), false, Arc::new(AtomicBool::new(false))));
             }
             let shot = Shot { path, view, started: std::time::Instant::now(), asked: false, done: Arc::new(AtomicBool::new(false)), resize };
-            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, restart_item: None, update_shown: false }));
+            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
             Arc::new(move || { quit.store(true, Ordering::SeqCst); b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
@@ -750,7 +755,8 @@ fn main() -> eframe::Result {
         let show = MenuItem::new("Open Catz Code", true, None);
         let phone_item = MenuItem::new("Phone view (QR code)...", true, None);
         let phone_on = CheckMenuItem::new(format!("Phone server (port {})", phone::PORT), true, phone::running(), None);
-        let startup = CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None);
+        AUTOSTART_ON.store(autostart::is_enabled(), Ordering::SeqCst);
+        let startup = CheckMenuItem::new("Start with Windows", true, AUTOSTART_ON.load(Ordering::SeqCst), None);
         let restart = MenuItem::new(RESTART_LABEL, true, None);
         let exit = MenuItem::new("Quit (chats keep running)", true, None);
         let exit_stop = MenuItem::new("Quit and stop all chats", true, None);
@@ -767,7 +773,8 @@ fn main() -> eframe::Result {
                 std::thread::sleep(std::time::Duration::from_secs(5));
             });
         }
-        let startup = UiThread(startup);
+        let startup = Arc::new(UiThread(startup));
+        let startup_check = startup.clone();
         let phone_on = Arc::new(UiThread(phone_on));
         let tray = TrayIconBuilder::new().with_icon(tray_icon_img(None)).with_tooltip("Catz Code").with_menu(Box::new(menu)).with_menu_on_left_click(false).build()?;
         { let ctx = ctx.clone();
@@ -802,7 +809,8 @@ fn main() -> eframe::Result {
                 // muda has already flipped the check mark; apply that, then show what the registry really says.
                 let item = startup.get();
                 if let Err(err) = autostart::set_enabled(item.is_checked()) { eprintln!("Start with Windows: {err}"); }
-                item.set_checked(autostart::is_enabled());
+                AUTOSTART_ON.store(autostart::is_enabled(), Ordering::SeqCst);
+                item.set_checked(AUTOSTART_ON.load(Ordering::SeqCst));
             }
           })); }
 
@@ -810,7 +818,7 @@ fn main() -> eframe::Result {
         // --open <session-id>: start with that session open.
         if let Some(i) = args.iter().position(|a| a == "--open") { if let Some(id) = args.get(i + 1) { ui_state.select(ui::Sel::Session(id.clone())); } }
         if args.iter().any(|a| a == "--update-failed") { b.toast("The new build crashed when it started, so the dashboard went back to the previous one.", true); }
-        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), restart_item: Some(restart_item), update_shown: false }))
+        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false }))
     }));
     if RESTART.load(Ordering::SeqCst) { update::relaunch_after_exit(); }
     result

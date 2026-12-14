@@ -165,6 +165,8 @@ pub struct Ui {
     rename_project: Option<(String, String)>,
     /// "Pause all" clicked: waiting on the confirm window.
     confirm_pause_all: bool,
+    /// The Settings window: the tab it shows (0 General, 1 Phone, 2 API key); None = closed.
+    settings: Option<usize>,
     shown_toasts: Vec<Toast>,
     focus_composer: bool,
     focus_search: bool,
@@ -180,7 +182,7 @@ pub struct Ui {
     sel_mark: HashMap<usize, (u64, Instant)>, // per slot: feed version and time when its chat was opened; older feeds are stale
     /// The last panes (`Prefs::panes`) have been reopened (or there was nothing to reopen).
     sel_restored: bool,
-    /// Sidebar size factor as the home view has it (for the ••• menu's slider) and a change made there, applied after the home view is drawn.
+    /// Sidebar size factor as the home view has it (for the Settings window's slider) and a change made there, applied after the home view is drawn.
     side_scale_now: f32, set_side_scale: Option<f32>,
     condensed: bool, set_condensed: Option<bool>, // chat density as the ••• menu shows it; a choice made there is applied after the home view is drawn
     text_focus_prev: bool, // a text field had focus at the end of the last frame (egui drops focus on Esc before we see it)
@@ -195,7 +197,7 @@ pub struct Ui {
     /// Dev board: a step waiting on "Delete" confirmation (project path, step id).
     board_del: Option<(String, u32)>,
     board_clear: Option<(String, bool)>,
-    /// Phone alerts (ntfy) settings shown in the ••• menu.
+    /// Phone alerts (ntfy) settings shown in the Settings window.
     notify: crate::notify::Settings,
     /// API key settings: only the last 4 characters of the saved key and the text being typed; the key itself is never held here after saving.
     api_key_tail: Option<String>,
@@ -277,7 +279,7 @@ impl Ui {
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         Ui { b, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
-            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
+            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
             board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None }
@@ -400,7 +402,7 @@ impl Ui {
             let mut home = std::mem::take(&mut self.home);
             if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
             if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT
-            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" || d == "git" { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
+            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" || d == "git" || d.starts_with("settings") { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
             // The Terminal tab's sessions come from the backend (the demo's canned ones stay); a terminal just opened is shown.
             if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); st.tab = crate::home_layout::Tab::Terminal; } }
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
@@ -423,7 +425,7 @@ impl Ui {
             self.apply_pane_act(ui.ctx());
             // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
-            // The sidebar's size (slider in its footer or in the ••• menu) and dragged width: saved once nothing is being dragged.
+            // The sidebar's size (slider in its footer or in the Settings window) and dragged width: saved once nothing is being dragged.
             if let Some(sc) = self.set_side_scale.take() { home.scale = crate::home_layout::Dims::clamp_scale(sc); }
             self.side_scale_now = home.scale;
             if (home.scale != self.prefs.side_scale || home.side_w != self.prefs.side_w) && !ui.input(|i| i.pointer.any_down()) { self.prefs.side_scale = home.scale; self.prefs.side_w = home.side_w; self.prefs.save(); }
@@ -439,6 +441,7 @@ impl Ui {
             self.add_project_window(ui);
             self.rename_project_window(ui);
             self.confirm_pause_all_window(ui);
+            self.settings_window(ui, &snap);
             self.logs_window(ui);
             let ctx = ui.ctx();
             self.text_focus_prev = ctx.text_edit_focused();
@@ -562,7 +565,7 @@ impl Ui {
     /// The home view's bar, right side (drawn right to left, so the first item ends up rightmost): a "•••" menu with the
     /// rarely used items, then Restart to update, Pause all, Usage, Dev board, and the slim plan meters (a click drops the full ones down).
     fn home_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: view options, sound, phone, add a project, restart");
+        let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: view options, settings, add a project, restart");
         egui::Popup::menu(&r).show(|ui| {
             ui.set_min_width(230.0);
             if ui.button(if self.prefs.hide_done { "◉ Hide closed chats" } else { "○ Hide closed chats" }).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); ui.close(); }
@@ -572,35 +575,9 @@ impl Ui {
                 if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); ui.close(); }
                 for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); ui.close(); } }
             });
-            if ui.button(if self.prefs.public { "◉ Public mode (turn off)" } else { "○ Public mode" }).on_hover_text("Shows a demo instead of your real projects and chats, for screen sharing").clicked() { self.prefs.public = !self.prefs.public; self.prefs.save(); ui.close(); }
             ui.separator();
-            ui.label(RichText::new("Sidebar size").size(12.0).color(DIM));
-            { let mut sc = self.side_scale_now; if crate::home::size_row(ui, &mut sc) { self.set_side_scale = Some(sc); } }
-            ui.separator();
+            if ui.button("Settings…").on_hover_text("Sound, sidebar size, start with Windows, phone, API key").clicked() { self.open_settings(0); ui.close(); }
             if ui.button("+ Add a project…").clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
-            if ui.button(if self.prefs.sound { "Sound: on (turn off)" } else { "Sound: off (turn on)" }).on_hover_text("Sound when a session finishes or needs you").clicked() { self.prefs.sound = !self.prefs.sound; self.prefs.save(); ui.close(); }
-            ui.separator();
-            use crate::phone;
-            if phone::running() {
-                let url = phone::lan_ip().map(|ip| format!("{ip}:{}", phone::PORT)).unwrap_or_else(|| format!("port {}", phone::PORT));
-                ui.label(RichText::new(format!("● Phone server on · {url}")).size(12.5).color(OK));
-                if ui.button("Phone: show QR code").clicked() { phone::open_pair_page(phone::PORT); ui.close(); }
-                if ui.button("Phone: turn off").clicked() { let _ = phone::set_enabled(&self.b, false); ui.close(); }
-            } else {
-                if let Some(e) = phone::last_error() { ui.label(RichText::new(e).size(12.5).color(BAD)); }
-                if ui.button("Phone: turn on").on_hover_text("Lets your phone on the same Wi-Fi see and answer chats").clicked() { if let Err(e) = phone::set_enabled(&self.b, true) { self.b.toast(e, true); } ui.close(); }
-            }
-            ui.menu_button(if self.notify.enabled { "Phone alerts: on" } else { "Phone alerts: off" }, |ui| {
-                ui.set_min_width(280.0);
-                let before = self.notify.clone();
-                ui.checkbox(&mut self.notify.enabled, "Send alerts to my phone (ntfy)").on_hover_text("A push when a chat needs you");
-                ui.label(RichText::new("ntfy topic URL, e.g. https://ntfy.sh/my-secret-topic").size(12.0).color(DIM));
-                ui.add(egui::TextEdit::singleline(&mut self.notify.url).desired_width(260.0).hint_text("https://ntfy.sh/…"));
-                ui.checkbox(&mut self.notify.show_names, "Show project and chat names").on_hover_text("Off: the push only says \"A chat needs you\". Names leave this PC when on.");
-                ui.checkbox(&mut self.notify.boards, "Also alert on dev board problems");
-                if self.notify != before { crate::notify::save(&self.notify); }
-            });
-            ui.menu_button(match &self.api_key_tail { Some(t) => format!("Anthropic API key: …{t} ({}{})", if crate::anthropic::use_api() { "jobs use key" } else { "jobs use plan" }, if self.api_chat_credit { " · chats on credit" } else { "" }), None => "Anthropic API key (optional)".into() }, |ui| self.api_key_menu(ui));
             ui.separator();
             if ui.button("Restart Catz Code").on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
         });
@@ -663,7 +640,7 @@ impl Ui {
         let term = terminal_view::focused(&ctx); // typing in a terminal: Esc, Ctrl+N and the single keys belong to the shell
         let esc = esc_pressed && !typing && !popup && !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let ctrl_n = !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
-        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else { self.select(Sel::None); } }
+        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.settings.is_some() { self.settings = None; } else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
         if ui.ctx().text_edit_focused() || term { return; }
@@ -696,8 +673,16 @@ impl Ui {
         snap.projects.first().map(|p| p.path.clone()).unwrap_or_default()
     }
 
-    /// The "Anthropic API key" settings menu: key, what jobs and new chats run on, spend and cap.
-    fn api_key_menu(&mut self, ui: &mut egui::Ui) {
+    /// Open the Settings window on a tab, with what the files say now (the phone page can change the alerts too).
+    fn open_settings(&mut self, tab: usize) {
+        self.notify = crate::notify::load();
+        self.api_key_tail = crate::anthropic::key_tail();
+        self.api_chat_credit = crate::anthropic::chats_default_credit();
+        self.settings = Some(tab);
+    }
+
+    /// The Settings window's "API key" tab (also `--demo apikey`): key, what jobs and new chats run on, spend and cap.
+    pub(super) fn api_key_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(280.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Background jobs use:").size(12.5));

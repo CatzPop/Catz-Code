@@ -1,4 +1,4 @@
-// Toasts and the add-project / rename-project / logs windows.
+// Toasts and the add-project / rename-project / settings / logs windows.
 use super::*;
 
 impl Ui {
@@ -109,6 +109,87 @@ impl Ui {
         });
         if yes { self.b.chat_interrupt_all(); }
         if !open || yes || no { self.confirm_pause_all = false; }
+    }
+
+    /// The Settings window (••• menu > "Settings…"; `--demo settings|settings-phone|settings-api` draws it open on made-up values).
+    pub(super) fn settings_window(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("settings")) {
+            self.settings = Some(match d { "settings-phone" => 1, "settings-api" => 2, _ => 0 });
+            self.api_key_tail = Some("demo".into()); // never the real key tail or topic URL in a picture
+            self.notify = crate::notify::Settings { enabled: true, url: "https://ntfy.sh/demo-topic".into(), show_names: false, boards: true };
+        }
+        let Some(mut tab) = self.settings else { return };
+        let mut open = true;
+        let area = ui.ctx().content_rect().size();
+        egui::Window::new(RichText::new("Settings").font(semibold(15.0))).id(egui::Id::unique("settings_win")).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+            ui.set_width(460.0_f32.min(area.x - 60.0).max(240.0));
+            ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; for (i, n) in ["General", "Phone", "API key"].into_iter().enumerate() { if seg_item(ui, n, tab == i, None).clicked() { tab = i; } } });
+            ui.separator();
+            let max_h = (area.y - 150.0).max(120.0); // as tall as its tab needs, up to the window: a Window's own default height would cut it at ~400
+            egui::ScrollArea::vertical().id_salt("settings_scroll").max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
+                ui.push_id(("settings_tab", tab), |ui| match tab { 0 => self.settings_general(ui, snap), 1 => self.settings_phone(ui), _ => self.api_key_menu(ui) });
+            });
+        });
+        self.settings = open.then_some(tab);
+    }
+
+    fn settings_general(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let head = |ui: &mut egui::Ui, t: &str| { ui.add_space(4.0); ui.label(RichText::new(t).font(semibold(13.0)).color(TEXT)); };
+        let hint = |ui: &mut egui::Ui, t: &str| { ui.label(RichText::new(t).size(11.5).color(DIM)); };
+        head(ui, "Chats");
+        if switch(ui, self.prefs.hide_done, "Hide closed chats").on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
+        if switch(ui, self.condensed, "Condense chats").on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Show").size(12.5));
+            let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
+            egui::ComboBox::from_id_salt("set_project").width(220.0).selected_text(cur.unwrap_or_else(|| "All projects".into())).show_ui(ui, |ui| {
+                if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); }
+                for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); } }
+            });
+        });
+        ui.separator();
+        head(ui, "Sidebar size");
+        { let mut sc = self.side_scale_now; if crate::home::size_row(ui, &mut sc) { self.set_side_scale = Some(sc); } }
+        ui.separator();
+        head(ui, "Sound");
+        if switch(ui, self.prefs.sound, "Chime when a chat finishes or needs you").clicked() { self.prefs.sound = !self.prefs.sound; self.prefs.save(); }
+        ui.separator();
+        head(ui, "Start-up");
+        let auto = crate::AUTOSTART_ON.load(std::sync::atomic::Ordering::SeqCst);
+        if switch(ui, auto, "Start with Windows").on_hover_text("Catz Code starts in the tray when you sign in").clicked() && !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Err(e) = crate::autostart::set_enabled(!auto) { self.b.toast(format!("Start with Windows: {e}"), true); }
+            crate::AUTOSTART_ON.store(crate::autostart::is_enabled(), std::sync::atomic::Ordering::SeqCst);
+        }
+        ui.separator();
+        head(ui, "Screen sharing");
+        if switch(ui, self.prefs.public, "Public mode").on_hover_text("Shows a demo instead of your real projects and chats").clicked() { self.prefs.public = !self.prefs.public; self.prefs.save(); }
+        hint(ui, "Shows a demo instead of your real projects and chats.");
+    }
+
+    fn settings_phone(&mut self, ui: &mut egui::Ui) {
+        use crate::phone;
+        let head = |ui: &mut egui::Ui, t: &str| { ui.add_space(4.0); ui.label(RichText::new(t).font(semibold(13.0)).color(TEXT)); };
+        head(ui, "Phone remote");
+        let on = phone::running();
+        if switch(ui, on, "Phone server").on_hover_text("Lets your phone on the same Wi-Fi see and answer chats").clicked() { if let Err(e) = phone::set_enabled(&self.b, !on) { self.b.toast(e, true); } }
+        if on {
+            let url = phone::lan_ip().map(|ip| format!("{ip}:{}", phone::PORT)).unwrap_or_else(|| format!("port {}", phone::PORT));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("● On · {url}")).size(12.5).color(OK));
+                if button(ui, "Show QR code", Btn::Normal, true).on_hover_text("Opens the pairing page in your browser").clicked() { phone::open_pair_page(phone::PORT); }
+            });
+        } else {
+            match phone::last_error() { Some(e) => { ui.label(RichText::new(e).size(12.5).color(BAD)); } None => { ui.label(RichText::new("Off. Your phone on the same Wi-Fi can see and answer chats when it is on.").size(11.5).color(DIM)); } }
+        }
+        ui.separator();
+        head(ui, "Phone alerts (ntfy)");
+        let before = self.notify.clone();
+        if switch(ui, self.notify.enabled, "Send alerts to my phone").on_hover_text("A push when a chat needs you").clicked() { self.notify.enabled = !self.notify.enabled; }
+        ui.label(RichText::new("ntfy topic URL, e.g. https://ntfy.sh/my-secret-topic").size(11.5).color(DIM));
+        ui.add(egui::TextEdit::singleline(&mut self.notify.url).id_salt("set_ntfy_url").desired_width(f32::INFINITY).hint_text("https://ntfy.sh/…"));
+        if switch(ui, self.notify.show_names, "Show project and chat names").on_hover_text("Off: the push only says \"A chat needs you\". Names leave this PC when on.").clicked() { self.notify.show_names = !self.notify.show_names; }
+        if switch(ui, self.notify.boards, "Also alert on dev board problems").clicked() { self.notify.boards = !self.notify.boards; }
+        if self.notify != before { crate::notify::save(&self.notify); }
     }
 
     pub(super) fn logs_window(&mut self, ui: &mut egui::Ui) {
