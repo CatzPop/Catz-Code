@@ -121,6 +121,8 @@ pub struct Snapshot {
     pub links: Vec<LinkView>,
     /// Shell commands each chat ran, by session id (`console.rs`; newest last, recent chats only).
     pub console: Arc<HashMap<String, Vec<crate::console::Entry>>>,
+    /// Code changes each recent chat made (`code.rs`, the Code tab), by session id, oldest first.
+    pub code: Arc<HashMap<String, Arc<Vec<crate::code::Edit>>>>,
     /// Topic tree per project path (`topics.rs`), and each chat's topic path (only chats that have one; already resolved to an existing topic).
     pub topics: Arc<crate::topics::Topics>,
     pub chat_topics: HashMap<String, String>,
@@ -231,8 +233,6 @@ pub struct ChatView {
     pub alive: bool,
     pub busy: bool,
     pub draft: String,
-    /// The tool call being written / run right now, with its code so far (`chat::LiveTool::view`).
-    pub live: Option<crate::chat::LiveView>,
     /// Finished tool calls seen live: tool_use id -> seconds it ran.
     pub tool_secs: HashMap<String, f64>,
     pub pending: Vec<Pending>,
@@ -350,6 +350,11 @@ pub struct Backend {
     console_out: Mutex<(u64, Arc<HashMap<String, Vec<crate::console::Entry>>>)>,
     /// Parsed transcript tail per chat, reused while the file is unchanged: (len, mtime) -> entries.
     console_parsed: Mutex<HashMap<String, ((u64, u64), Vec<crate::console::Entry>)>>,
+    /// Code edits per chat, refreshed by their own thread; (hash of what changed, edits), and the parse per transcript (len, mtime).
+    code_out: Mutex<(u64, Arc<HashMap<String, Arc<Vec<crate::code::Edit>>>>)>,
+    code_parsed: Mutex<HashMap<String, ((u64, u64), Arc<Vec<crate::code::Edit>>)>>,
+    /// The tool call each running chat is writing right now (`chat::LiveTool::view`), refreshed on every poke; the Code tab streams it.
+    live_code: Mutex<Arc<HashMap<String, crate::chat::LiveView>>>,
     /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
     changes_out: Mutex<(u64, Arc<HashMap<String, ChatChanges>>)>,
     /// Touched paths per chat, reused while its transcript is unchanged: (len, mtime, project) -> paths.
@@ -432,6 +437,9 @@ impl Backend {
             plans: Mutex::new(Arc::new(crate::plan::Plans::load(&plans_file()))),
             console_out: Mutex::new((0, Arc::new(HashMap::new()))),
             console_parsed: Mutex::new(HashMap::new()),
+            code_out: Mutex::new((0, Arc::new(HashMap::new()))),
+            code_parsed: Mutex::new(HashMap::new()),
+            live_code: Mutex::new(Arc::new(HashMap::new())),
             changes_out: Mutex::new((0, Arc::new(HashMap::new()))),
             changes_parsed: Mutex::new(HashMap::new()),
             git_out: Mutex::new((0, Arc::new(HashMap::new()))), git_repos: Mutex::new(HashMap::new()), git_tried: Mutex::new(HashMap::new()), git_busy: Mutex::new(HashMap::new()),
@@ -510,6 +518,12 @@ impl Backend {
             b.console_tick();
             std::thread::sleep(Duration::from_secs(if b.fast_poll() { 3 } else { 20 }));
         }); }
+        // Code changes per chat (`code.rs`, the Code tab): parsed from the transcript tail, reused while it is unchanged.
+        { let b = self.clone(); std::thread::spawn(move || loop {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            b.code_tick();
+            std::thread::sleep(Duration::from_secs(if b.fast_poll() { 2 } else { 20 }));
+        }); }
         // Files each recent chat touched (`changes.rs`): parsed from the transcripts, reused while a transcript is unchanged.
         { let b = self.clone(); std::thread::spawn(move || loop {
             if b.quitting.load(Ordering::Relaxed) { return; }
@@ -543,7 +557,7 @@ impl Backend {
                 if b.quitting.load(Ordering::Relaxed) { return; }
                 if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); b.links_tick(); b.areas_tick(); }
                 // A poke usually means you did something in the open chat: show it before the slower full rebuild.
-                if poked { let key = b.build_feed(); if key != last_feed_key { last_feed_key = key; (b.repaint)(); } }
+                if poked { let key = b.build_feed(); if key != last_feed_key { last_feed_key = key; (b.repaint)(); } if b.live_tick() { (b.repaint)(); } }
                 let every = if b.fast_poll() { 1500 } else { 4000 };
                 if poked || last_full.elapsed() >= Duration::from_millis(every) {
                     b.build_state(false);
@@ -631,6 +645,8 @@ impl Backend {
     pub fn feed_for(&self, id: &str) -> Arc<FeedView> { self.feeds.read().unwrap().get(id).cloned().unwrap_or_default() }
     /// The newest feed version handed out so far (a selection made now ignores feeds up to this one).
     pub fn feed_version(&self) -> u64 { self.feed_version.load(Ordering::SeqCst) }
+    /// The tool call each running chat is writing right now (chat id -> what it has typed so far).
+    pub fn live_code(&self) -> Arc<HashMap<String, crate::chat::LiveView>> { self.live_code.lock().unwrap().clone() }
 
     /// A public-mode demo chat (`home_demo` ids): nothing may act on it. Says so in a toast and returns true.
     pub fn demo_chat(&self, id: &str) -> bool {

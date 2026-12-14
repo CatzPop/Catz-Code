@@ -269,20 +269,13 @@ impl Ui {
                     self.claude_text(ui, &d, maxw);
                     nodes.push(None);
                 }
-                // The tool call Claude is writing / running right now, with its code as it streams in.
-                if let Some(l) = chat.as_ref().and_then(|c| c.live.as_ref()).filter(|_| working) {
-                    ui.add_space(8.0);
-                    live_box(ui, l, maxw);
-                    nodes.push(None);
-                }
                 if !shown && working && !asking {
                     ui.add_space(8.0);
                     let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User);
                     let since = turn.map(|i| feed.feed[i].ts).filter(|t| *t > 0.0);
                     // Steps this turn; unknown (0, hidden) when the turn started before the loaded part of the feed.
                     let steps = turn.map_or(0, |i| feed.feed[i + 1..].iter().filter(|f| f.kind == FeedKind::Tool).count());
-                    let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone())
-                        .or_else(|| chat.as_ref().and_then(|c| c.live.as_ref()).map(|l| l.name.clone()));
+                    let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone());
                     term_now(ui, current.as_deref(), since, steps); nodes.push(None);
                 }
                 let mut shapes = vec![];
@@ -523,63 +516,6 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Opt
 
 /// A tool's run time: `0.4s`, `12s`, `2m 05s`.
 fn fmt_secs(s: f64) -> String { if s < 10.0 { format!("{s:.1}s") } else { fmt_dur(s) } }
-
-/// The tool call being written right now: a header (verb, file, `+N`, time) and its last lines as they stream in,
-/// green rows with line numbers, the replaced text of an Edit in red above them, and a blinking cursor while it is typed.
-fn live_box(ui: &mut egui::Ui, l: &crate::chat::LiveView, maxw: f32) {
-    let w = (maxw.min(MSG_COL + 120.0) - 8.0).max(160.0);
-    let (col, past) = tool_style(&format!("{}: x", l.name));
-    let writing = l.written.is_none();
-    let verb = match (l.name.as_str(), writing) {
-        ("Write", true) => "Writing".to_string(), ("Edit" | "MultiEdit" | "NotebookEdit", true) => "Editing".to_string(), (_, true) => "Preparing".to_string(),
-        ("Bash" | "PowerShell" | "mcp__terminal__run", false) => "Running".to_string(), _ => past,
-    };
-    let t = animate(ui, ui.available_rect_before_wrap());
-    let mono = egui::FontId::monospace(12.0);
-    let numbered = matches!(l.name.as_str(), "Write" | "NotebookEdit");
-    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| {
-        ui.set_width(w);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        // Header row.
-        let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
-        let p = ui.painter().clone();
-        let y = hr.center().y;
-        let mut x = hr.left() + 10.0;
-        let vg = p.layout_no_wrap(verb, mono.clone(), col);
-        p.galley(egui::Pos2::new(x, y - vg.size().y / 2.0), vg.clone(), col); x += vg.size().x + 10.0;
-        let secs = (now_ms() - l.written.unwrap_or(l.started)) / 1000.0;
-        let right = if writing { format!("+{}  ·  {}", l.lines, fmt_dur(secs.max(0.0))) } else { format!("+{}  ·  running {}", l.lines, fmt_dur(secs.max(0.0))) };
-        let rg = p.layout_no_wrap(right, egui::FontId::monospace(11.0), DIM);
-        p.galley(egui::Pos2::new(hr.right() - 10.0 - rg.size().x, y - rg.size().y / 2.0), rg.clone(), DIM);
-        if let Some(path) = &l.path {
-            let mut job = egui::text::LayoutJob::single_section(path.clone(), egui::TextFormat { font_id: mono.clone(), color: TEXT, ..Default::default() });
-            job.wrap = egui::text::TextWrapping { max_width: (hr.right() - 20.0 - rg.size().x - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-            let pg = ui.fonts_mut(|fo| fo.layout_job(job));
-            p.galley(egui::Pos2::new(x, y - pg.size().y / 2.0), pg, TEXT);
-        }
-        p.hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, LINE2));
-        ui.add_space(4.0);
-        let row = |ui: &mut egui::Ui, num: Option<usize>, sign: &str, text: &str, tint: Color32, fg: Color32, cursor: bool| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 17.0), Sense::hover());
-            let p = ui.painter().with_clip_rect(r);
-            p.rect_filled(r, 0.0, tint);
-            let y = r.center().y;
-            if let Some(n) = num { p.text(egui::Pos2::new(r.left() + 40.0, y), egui::Align2::RIGHT_CENTER, n.to_string(), mono.clone(), DIM2); }
-            p.text(egui::Pos2::new(r.left() + 48.0, y), egui::Align2::LEFT_CENTER, sign, mono.clone(), fg);
-            let g = p.layout_no_wrap(text.replace('\t', "    "), mono.clone(), TEXT);
-            let tx = r.left() + 64.0;
-            p.galley(egui::Pos2::new(tx, y - g.size().y / 2.0), g.clone(), TEXT);
-            if cursor && (t * 2.0) as i64 % 2 == 0 { p.rect_filled(egui::Rect::from_min_size(egui::Pos2::new(tx + g.size().x + 1.0, y - 7.0), Vec2::new(7.0, 14.0)), 0.0, TERM_ACC); }
-        };
-        if let Some(old) = &l.old { for line in old.lines() { row(ui, None, "-", line, alpha(BAD, 0.10), BAD, false); } }
-        let lines: Vec<&str> = l.code.split('\n').collect();
-        let n = lines.len();
-        for (i, line) in lines.iter().enumerate() {
-            row(ui, numbered.then_some(l.first + i), "+", line, alpha(OK, 0.09), OK, writing && i + 1 == n);
-        }
-        ui.add_space(4.0);
-    });
-}
 
 /// Terminal look: the working line at the end of the feed, `● Verb… (12s · 3 steps)` with a blinking block.
 fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize) {

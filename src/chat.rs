@@ -31,6 +31,8 @@ pub struct LiveTool { pub id: String, pub name: String, pub json: String, pub st
 /// What the chat pane shows of a `LiveTool`: the code being written, decoded from the unfinished JSON.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveView {
+    /// The tool_use id (the Code tab shows the transcript's copy instead once it has one).
+    pub id: String,
     pub name: String,
     pub path: Option<String>,
     /// The last `LIVE_LINES` lines of the text being written (Write content, Edit new text, a command).
@@ -42,7 +44,8 @@ pub struct LiveView {
     pub started: f64, pub written: Option<f64>,
 }
 
-pub const LIVE_LINES: usize = 22;
+/// Lines of a live tool call kept for the Code tab (the newest).
+pub const LIVE_LINES: usize = 400;
 
 /// The field of a tool's input that holds the text worth watching.
 fn live_field(tool: &str) -> &'static [&'static str] {
@@ -101,7 +104,7 @@ impl LiveTool {
         let first = lines.saturating_sub(LIVE_LINES);
         let old = if self.name == "Edit" || self.name == "MultiEdit" { partial_str(&self.json, "old_string").map(|o| o.split('\n').take(6).collect::<Vec<_>>().join("\n")) } else { None };
         let path = partial_str(&self.json, "file_path").or_else(|| partial_str(&self.json, "notebook_path")).filter(|p| !p.is_empty());
-        Some(LiveView { name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, old, started: self.started, written: self.written })
+        Some(LiveView { id: self.id.clone(), name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, old, started: self.started, written: self.written })
     }
 }
 
@@ -904,10 +907,11 @@ mod tests {
 
     #[test]
     fn live_view_keeps_the_last_lines() {
-        let body: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
+        let n = LIVE_LINES + 18;
+        let body: Vec<String> = (1..=n).map(|i| format!("line {i}")).collect();
         let t = LiveTool { name: "Write".into(), json: format!("{{\"content\":{}", serde_json::to_string(&body.join("\n")).unwrap().trim_end_matches('"')), ..Default::default() };
         let v = t.view().unwrap();
-        assert_eq!((v.first, v.lines, v.code.lines().count()), (40 - LIVE_LINES + 1, 40, LIVE_LINES));
-        assert!(v.code.ends_with("line 40"));
+        assert_eq!((v.first, v.lines, v.code.lines().count()), (n - LIVE_LINES + 1, n, LIVE_LINES));
+        assert!(v.code.ends_with(&format!("line {n}")));
     }
 }

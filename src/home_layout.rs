@@ -83,8 +83,8 @@ pub enum FibreKind { Need, Work, Done, Plan, Thread, /** a chat that stopped ear
 pub enum Mode { #[default] Tree, Status }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tab { #[default] Activity, Commands, Console, Plan, Terminal }
-impl Tab { pub const ALL: [Tab; 5] = [Tab::Activity, Tab::Commands, Tab::Console, Tab::Plan, Tab::Terminal]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Commands => "Commands", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
+pub enum Tab { #[default] Activity, Code, Commands, Console, Plan, Terminal }
+impl Tab { pub const ALL: [Tab; 6] = [Tab::Activity, Tab::Code, Tab::Commands, Tab::Console, Tab::Plan, Tab::Terminal]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Code => "Code", Tab::Commands => "Commands", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskKind { Permission, Question }
@@ -337,6 +337,9 @@ pub struct HomeState {
     pub terms: crate::ui::terminal_view::TermsUi,
     /// The project whose Git pane is open (set by the app each frame; the tree lights its git line).
     pub git_open: Option<String>,
+    /// Code tab: the file picked per chat, and the tool call each running chat is typing (set by the app each frame).
+    pub code: crate::ui::code_view::CodeUi,
+    pub code_live: std::sync::Arc<HashMap<String, crate::chat::LiveView>>,
 }
 
 /// `path` None = a new area in `project`; Some = renaming that area. `text` is what the box holds.
