@@ -83,8 +83,10 @@ pub enum FibreKind { Need, Work, Done, Plan, Thread, /** a chat that stopped ear
 pub enum Mode { #[default] Tree, Status }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tab { #[default] Activity, Code, Commands, Console, Plan, Terminal }
-impl Tab { pub const ALL: [Tab; 6] = [Tab::Activity, Tab::Code, Tab::Commands, Tab::Console, Tab::Plan, Tab::Terminal]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Code => "Code", Tab::Commands => "Commands", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
+pub enum Tab { Activity, #[default] Code, Commands, Console, Plan, Terminal }
+impl Tab { pub const ALL: [Tab; 6] = [Tab::Activity, Tab::Code, Tab::Commands, Tab::Console, Tab::Plan, Tab::Terminal];
+    /// The tabs the tab rows show (the others are still opened by actions: a plan link, a terminal pick, a saved pane).
+    pub const SHOWN: [Tab; 2] = [Tab::Code, Tab::Commands]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Code => "Code", Tab::Commands => "Console", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskKind { Permission, Question }
@@ -787,16 +789,14 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         l.projects.push(pb);
         y += P_GAP * k;
     }
-    // projects with no chats: small chips at the bottom
-    if !quiet.is_empty() {
-        let (mut x, mut cy) = (10.0 * k, y + 2.0 * k);
-        for (qk, n) in &quiet {
-            let w = ((n.chars().count() as f32 * 6.6 + 18.0) * k).min(side_w - 20.0 * k);
-            if x + w > side_w - 10.0 * k && x > 10.0 * k { x = 10.0 * k; cy += (CHIP_H + 5.0) * k; }
-            l.quiet.push(QuietChip { project: qk.clone(), name: n.clone(), rect: Rect::from_min_size(pos2(x, cy), vec2(w, CHIP_H * k)) });
-            x += w + 5.0 * k;
-        }
-        y = cy + (CHIP_H + 3.0) * k;
+    // projects with no chats: plain project rows at the bottom (same look as the busy ones, "quiet" summary, + new chat)
+    for (qk, n) in &quiet {
+        let prect = Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, P_H * k));
+        let git = c.snap.git.get(qk).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
+        let pb = ProjectBox { path: qk.clone(), name: n.clone(), rect: prect, bottom: prect.max.y, needs: 0, working: 0, waiting: 0, finished: 0, planned: planned_parts(c.snap, qk).len(), selected: c.st.sel_project.as_deref() == Some(qk.as_str()), folded: false, git, scale: k };
+        if !qk.is_empty() { l.news.push(NewBox { project: qk.clone(), rect: pb.new_chat_rect() }); }
+        l.projects.push(pb);
+        y += (P_STEP + P_GAP) * k;
     }
     l.size = vec2(side_w, y + 30.0 * k);
 }
@@ -915,10 +915,11 @@ mod tests {
         assert_eq!(l.chats.len(), s.sessions.len());
         assert!(l.chats.iter().any(|c| c.status == Status::Done));
         assert!(l.nows.is_empty() && l.buttons.is_empty() && l.planned.is_empty() && l.folds.is_empty() && l.bars.is_empty() && l.quiet_head.is_none());
-        // projects with chats are rows, the other eight are chips
+        // every project is a row: the ones with chats first, then the quiet ones
         let with_chats: HashSet<String> = s.sessions.iter().filter_map(|x| project_of(&s, x)).collect();
-        assert_eq!((l.projects.len(), l.quiet.len()), (with_chats.len(), 14 - with_chats.len()));
-        assert!(l.projects.iter().all(|p| with_chats.contains(&p.path)) && l.quiet.iter().all(|q| !with_chats.contains(&q.project)));
+        assert!(l.projects.len() == 14 && l.quiet.is_empty());
+        let first_quiet = l.projects.iter().position(|p| !with_chats.contains(&p.path)).unwrap();
+        assert!(first_quiet == with_chats.len() && l.projects[first_quiet..].iter().all(|p| !with_chats.contains(&p.path)));
         // one column: everything inside SIDE_W, rows of the specified heights, chats right of their project's trunk
         assert_eq!(l.size.x, SIDE_W);
         assert!(l.chats.iter().all(|c| c.rect.height() == C_H && c.rect.min.x >= CHAT_X && c.rect.max.x <= SIDE_W - SIDE_X && (c.dot.x - c.rect.min.x - 10.0).abs() < 0.01));
@@ -1161,16 +1162,15 @@ mod tests {
     }
 
     #[test]
-    fn project_without_chats_is_a_chip() {
+    fn project_without_chats_is_a_plain_row() {
         let (mut s, _) = demo();
         let empty = s.projects.iter().find(|p| !s.sessions.iter().any(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&p.path))).unwrap().clone();
         let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
-        assert!(!l.projects.iter().any(|p| p.path == empty.path) && !l.news.iter().any(|n| n.project == empty.path));
-        let q = l.quiet.iter().find(|q| q.project == empty.path).expect("a chip");
-        assert_eq!(l.click(q.rect.center()), Some(HomeAction::NewChat { project: Some(empty.path.clone()) }));
-        assert!(q.rect.min.x >= 0.0 && q.rect.max.x <= SIDE_W && q.rect.min.y > l.projects.last().unwrap().bottom);
-        // chips wrap inside the column
-        assert!(l.quiet.iter().map(|q| q.rect.min.y as i32).collect::<HashSet<_>>().len() >= 2, "eight chips take more than one line");
+        let q = l.projects.iter().find(|p| p.path == empty.path).expect("a row");
+        assert!(l.quiet.is_empty() && q.rect.height() == P_H && q.bottom == q.rect.max.y && q.needs + q.working + q.waiting + q.finished == 0);
+        let nb = l.news.iter().find(|n| n.project == empty.path).expect("its + new chat");
+        assert_eq!(l.click(nb.rect.center()), Some(HomeAction::NewChat { project: Some(empty.path.clone()) }));
+        assert!(!l.chats.iter().any(|c| c.project == empty.path) && !l.areas.iter().any(|a| a.project == empty.path));
         // a real area on a project with no chats keeps the project a row (so the area can be renamed or deleted)
         std::sync::Arc::make_mut(&mut s.topics).add(&empty.path, "Fresh area").unwrap();
         let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
@@ -1179,7 +1179,7 @@ mod tests {
         let (mut s, _) = demo();
         s.sessions = Default::default(); s.plans = Default::default();
         let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
-        assert!(l.empty && !l.quiet.is_empty() && l.quiet.iter().map(|q| q.rect).chain(l.projects.iter().map(|p| p.rect)).all(|r| r.min.y >= 28.0), "chips and rows sit below the message");
+        assert!(l.empty && !l.projects.is_empty() && l.projects.iter().all(|p| p.rect.min.y >= 28.0), "rows sit below the message");
     }
 
     #[test]
