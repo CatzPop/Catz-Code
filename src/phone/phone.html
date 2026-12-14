@@ -127,6 +127,7 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .cl2 { margin:1px 0 0 17px; font-size:12px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .cl2.mono { font-family:var(--mono); font-size:11.5px; } .cl2.why { color:var(--dim); white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .ask { margin:7px 0 2px 17px; } .ask pre { font:12px var(--mono); background:rgba(0,0,0,.35); border-radius:7px; padding:7px 9px; margin:0 0 7px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:84px; overflow:hidden; }
 .ask .row { margin-top:0; }
+.more { display:block; width:100%; border:0; background:none; color:var(--dim); font-size:13px; padding:6px 0 8px; text-align:left; padding-left:17px; }
 .shead2 { display:flex; align-items:center; gap:8px; margin:16px 2px 5px; } .shead2::after { content:""; flex:1; height:1px; background:var(--line); } .shead2 .n { font-weight:700; }
 .hit { background:var(--panel); border:1px solid var(--line); border-radius:9px; padding:8px 11px; margin-bottom:6px; cursor:pointer; }
 .hit b { display:block; font-size:13px; } .hit span { display:block; font-size:12.5px; color:var(--faint); margin-top:2px; word-break:break-word; }
@@ -390,7 +391,7 @@ const selects = (items, cur, onchange) => { const s = el("select"); for (const i
 function setTab(t) { tab = t; prefs.tab = t; savePrefs(); renderNav(); }
 function renderNav() {
   headMeter();
-  const urgent = state ? state.sessions.filter(s => s.level === "you" || s.level === "failed").length : 0;
+  const urgent = state ? state.sessions.filter(s => statusOf(s) === "need").length : 0;
   for (const t of ["chats", "board", "usage"]) { const b = $("n-" + t); b.classList.toggle("on", tab === t); }
   const old = document.querySelector("#n-chats .badge"); if (old) old.remove();
   if (urgent) $("n-chats").append(el("span", "badge", String(urgent)));
@@ -568,7 +569,9 @@ function chatsTab(top, body, r) {
     for (const k of ["need", "work", "wait", "done", "closed"]) {
       const list = ss.filter(s => statusOf(s) === k).sort((a, b) => b.ts - a.ts); if (!list.length) continue;
       const h = el("div", "shead2 caps"); const n = el("span", "n", String(list.length)); n.style.color = SCOL[k]; h.append(el("span", null, HEAD[k]), n); m.append(h);
-      list.forEach(s => m.append(row(s, s.id === cur, { flat: true, where: true })));
+      const some = k === "closed" && !expanded.closed ? list.slice(0, 20) : list;
+      some.forEach(s => m.append(row(s, s.id === cur, { flat: true, where: true })));
+      if (some.length < list.length) m.append(moreBtn(list.length - some.length, "closed"));
     }
     if (!ss.length && !filtering) m.append(el("div", "empty", "No chats yet. Tap + to start one."));
   } else {
@@ -576,6 +579,8 @@ function chatsTab(top, body, r) {
     const groups = state.projects.map(p => ({ name: p.name, path: p.path, key: pkey(p.path), git: p.git, list: [] }));
     const byKey = {}; groups.forEach(g => { byKey[g.key] = g; });
     for (const s of ss) { const k = s.ppath ? pkey(s.ppath) : "name:" + s.project; let g = byKey[k]; if (!g) { g = { name: s.project, path: null, key: k, list: [] }; byKey[k] = g; groups.push(g); } g.list.push(s); }
+    // Closed chats: the newest few of a project, the rest behind a button (there can be hundreds).
+    for (const g of groups) { const cl = g.list.filter(s => s.level === "closed"); if (cl.length > 5 && !expanded["closed|" + g.key]) { const keep = new Set(cl.sort((a, b) => b.ts - a.ts).slice(0, 5)); g.hidden = cl.length - 5; g.list = g.list.filter(s => s.level !== "closed" || keep.has(s)); } }
     const full = groups.filter(g => g.list.length), idle = filtering ? [] : groups.filter(g => !g.list.length);
     for (const g of full.concat(idle)) {
       const cnt = { need: 0, work: 0, wait: 0, done: 0, closed: 0 }; g.list.forEach(s => { cnt[statusOf(s)]++; });
@@ -602,13 +607,16 @@ function chatsTab(top, body, r) {
       // Chats with no area hang straight off the project; then each area with its chats.
       const kids = el("div", "kids"), areas = areasOf(g.path), known = new Set(areas.map(a => a.path)), by = {};
       for (const s of g.list) { const a = known.has(s.topic || "") ? s.topic : ""; (by[a] = by[a] || []).push(s); }
-      (by[""] || []).sort(order).forEach(s => kids.append(row(s, s.id === cur)));
+      const loose = (by[""] || []).sort(order);
+      loose.filter(s => s.level !== "closed").forEach(s => kids.append(row(s, s.id === cur)));
       for (const a of areas) {
         const list = by[a.path]; if (!list) continue;
         const ab = el("div", "ablock"), ah = el("div", "ahead"), ak = el("div", "akids");
         ah.append(el("span", null, areaLabel(a.path)), el("span", "n", String(list.length))); ah.onclick = () => areaSheet(g.path, a.path);
         list.sort(order).forEach(s => ak.append(row(s, s.id === cur))); ab.append(ah, ak); kids.append(ab);
       }
+      loose.filter(s => s.level === "closed").forEach(s => kids.append(row(s, s.id === cur))); // closed chats with no area: after the areas
+      if (g.hidden) kids.append(moreBtn(g.hidden, "closed|" + g.key));
       box.append(kids);
     }
     if (!groups.length) m.append(el("div", "empty", "No projects yet. Add one in Catz Code on your PC."));
@@ -623,6 +631,7 @@ function chatsTab(top, body, r) {
   if (!ss.length && filtering && !(query.length >= 2 && hitsFor === query && (hits || []).some(h => state.sessions.some(s => s.id === h.id)))) m.append(el("div", "empty", query ? "Nothing matches." : filter === "you" ? "Nothing needs you right now." : "Nothing is working right now."));
   m.append(el("div", "note", "Live from your PC · works on your network while Catz Code is running"));
 }
+function moreBtn(n, key) { const b = el("button", "more", "Show " + n + " more closed"); b.onclick = () => { expanded[key] = true; renderTab(true); }; return b; }
 const HEADS = { need: "need you", work: "working", wait: "waiting", done: "finished" };
 
 // ---------- sheets ----------
@@ -825,7 +834,7 @@ function boardTab(m) {
   const b = bs.find(x => pkey(x.path) === pkey(prefs.board) && x.total) || bs.find(x => x.done < x.total) || bs.find(x => x.total) || bs[0];
   // Which board: one at a time, like the PC.
   const pick = el("div", "rng"); pick.style.marginTop = "2px";
-  for (const x of bs) { if (!x.total && x !== b) continue; const c = el("button", "fchip" + (x === b ? " on" : ""), x.project + " " + x.done + "/" + x.total); c.onclick = () => { prefs.board = x.path; savePrefs(); renderTab(true); }; pick.append(c); }
+  for (const x of bs) { if (!x.total && !x.bad && x !== b) continue; const c = el("button", "fchip" + (x === b ? " on" : ""), x.project + " " + x.done + "/" + x.total); c.onclick = () => { prefs.board = x.path; savePrefs(); renderTab(true); }; pick.append(c); }
   const np = el("button", "fchip", "+ Plan work"); np.onclick = () => planSheet(b.path); pick.append(np); w.append(pick);
   const bopt = () => ({ project: b.path, mode: prefs.bmode || "auto", model: prefs.bmodel || "" });
   const left = b.total - b.done;
@@ -1039,8 +1048,8 @@ function renderSubs(h) {
 }
 // Activity: the PC's facts about this chat, the files it changed and who it talks with.
 function renderActivity(h) {
-  const peers = state ? peersOf(h.id) : [], w = subView(h, "actw");
-  const sig = JSON.stringify([h.id, h.facts, h.lastAction, h.changes, peers]); if (sig === viewSig) return; viewSig = sig;
+  const first = !$("main").querySelector(".actw"), peers = state ? peersOf(h.id) : [], w = subView(h, "actw");
+  const sig = JSON.stringify([h.id, h.facts, h.lastAction, h.changes, peers]); if (sig === viewSig && !first) return; viewSig = sig;
   w.replaceChildren();
   if (h.lastAction) { const l = el("div", "last"); l.append(el("span", "caps", "Last action"), el("span", null, h.lastAction)); w.append(l); }
   const g = el("div", "facts");
@@ -1101,8 +1110,8 @@ function renderConsole(c, h) {
 }
 // Plan: the parts of this chat's area (or of its project when it has no area), as on the PC's Plan tab.
 function renderPlan(h) {
-  const w = subView(h, "planw"), area = h.topic || "", parts = state && h.ppath ? partsOf(h.ppath, area) : [];
-  const sig = JSON.stringify([h.id, h.ppath, area, parts]); if (sig === viewSig) return; viewSig = sig;
+  const first = !$("main").querySelector(".planw"), w = subView(h, "planw"), area = h.topic || "", parts = state && h.ppath ? partsOf(h.ppath, area) : [];
+  const sig = JSON.stringify([h.id, h.ppath, area, parts]); if (sig === viewSig && !first) return; viewSig = sig;
   w.replaceChildren();
   if (!h.ppath || !state) { w.append(el("div", "empty", "This chat isn't in one of your projects, so it has no plan.")); return; }
   const again = () => { viewSig = ""; tick(); };
@@ -1401,6 +1410,7 @@ wideMq.addEventListener("change", () => { $("side").dataset.sig = ""; $("side").
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 $("back").onclick = () => { location.hash = tab === "chats" ? "" : "#" + tab; };
 $("newbtn").onclick = () => { newArea = ""; location.hash = "#new"; };
+$("hmeter").onclick = () => { setTab("usage"); location.hash = "#usage"; };
 $("rstbtn").onclick = () => { if (state) menuSheet(); };
 $("jump").onclick = () => { window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" }); $("jump").style.display = "none"; };
 window.addEventListener("scroll", () => { if (nearBottom()) $("jump").style.display = "none"; });
