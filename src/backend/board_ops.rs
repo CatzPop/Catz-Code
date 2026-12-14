@@ -178,7 +178,9 @@ impl Backend {
                         else { crate::gate::run(&step_run_dir(&project, id), &command, crate::gate::CHECK_TIMEOUT) };
                     // The check passed: the reviewer reads how the chat ended (one blocking call, so here and not on the job worker).
                     let verdict = if r.passed() { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_review(&project, id, &command)) } else { None };
-                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r, verdict)); } }
+                    // It failed: whose failure is it (this step's, other work in the repo, or nothing in the code)?
+                    let triage = if !r.passed() && !matches!(r.outcome, crate::gate::Outcome::NotStarted(_)) { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_triage(&project, id, &command, &r)) } else { None };
+                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r, verdict, triage)); } }
                 });
             }
             GateWork::Act { project, id, action } => self.job(move |b| b.board_gate_apply(&project, id, action)),
@@ -186,12 +188,12 @@ impl Backend {
     }
 
     /// A step's check finished: decide, record it, carry it out. Runs on the job worker.
-    pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>) {
+    pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>, triage: Option<crate::gate::Triage>) {
         let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
         let action = {
             let mut mem = self.board_mem.lock().unwrap();
             let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id)) else { return };
-            m.gate_decide_v(id, crate::gate::End::Finished, Some(result), verdict.as_ref(), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
+            m.gate_decide_v(id, crate::gate::End::Finished, Some(result), verdict.as_ref(), triage.as_ref(), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
         };
         self.board_checks_save();
         // The reviewer wants a person to look at a step its chat had already ticked off: open again, so nothing after it starts.
@@ -200,6 +202,30 @@ impl Backend {
             if board.step(id).is_some_and(|s| s.status == crate::board::Status::Done) { if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); } }
         }
         self.board_gate_apply(project, id, action);
+    }
+
+    /// Whose failure a failed check of step `id` is, by one API call (blocks: the check's thread only). None = the helpers are off or it
+    /// gave no answer: `gate::decide` goes by its file-name rule, as without a key.
+    pub(super) fn board_triage(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult) -> Option<crate::gate::Triage> {
+        use crate::{board::Status, gate::Outcome};
+        if !extras_on() { return None; }
+        let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+        let step = board.step(id)?;
+        let snap = self.snapshot.read().unwrap().clone();
+        let sid = snap.board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+        let list = |v: &[String]| { let mut l = v.iter().take(30).cloned().collect::<Vec<_>>().join(", "); if v.len() > 30 { l += &format!(" and {} more", v.len() - 30); } l };
+        let mut facts = vec![];
+        if let Some(f) = step.files.as_ref().filter(|f| !f.is_empty()) { facts.push(format!("The step's own files: {}", f.join(", "))); }
+        match sid.as_ref().and_then(|s| snap.changes.get(s)) {
+            Some(ch) if !ch.touched.is_empty() => facts.push(format!("Files the step's chat changed: {}", list(&ch.touched))),
+            Some(_) => facts.push("Files the step's chat changed: none.".to_string()),
+            None => {}
+        }
+        if !r.files.is_empty() { facts.push(format!("Project files the output names: {}", list(&r.files))); }
+        let others: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status == Status::Working).map(|s| format!("step {} ({}){}", s.id, s.title, s.files.as_ref().filter(|f| !f.is_empty()).map(|f| format!(", files: {}", f.join(", "))).unwrap_or_default())).collect();
+        facts.push(if others.is_empty() { "Other steps in progress in this repo: none.".to_string() } else { format!("Other steps in progress in this repo: {}", others.join("; ")) });
+        let what = match &r.outcome { Outcome::Exited(c) => format!("exited with code {c}"), Outcome::TimedOut => format!("did not finish within {} minutes and was stopped", crate::gate::CHECK_TIMEOUT.as_secs() / 60), Outcome::NotStarted(m) => format!("could not start: {m}") };
+        ask_triage(&triage_question(id, &step.title, command, &what, &r.tail, &facts))
     }
 
     /// The reviewer's word on step `id`, whose chat finished and whose check just passed. Blocks on one API call: the check's thread only.
@@ -301,6 +327,11 @@ impl Backend {
             }
             A::Pause { reason } => self.board_gate_pause(project, id, &reason),
             A::WaitForSiblings => {}
+            // The failure looked like nothing in the code: the same check once more (the gate is already back to "running").
+            A::Recheck => {
+                let command = self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).map(|g| g.command.clone());
+                if let Some(command) = command { self.board_gate_run(GateWork::Check { project: project.to_string(), id, command }); }
+            }
         }
         self.poke();
         (self.repaint)();

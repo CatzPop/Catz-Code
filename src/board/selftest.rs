@@ -418,14 +418,27 @@ Files: `ui.rs` if needed
         gate_look_j(&mut m, &wb, &two(C::Busy), true, true, now);
         gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3);
         check("...and a step being reviewed isn't gated a second time", gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3 + g) == vec![GateAct::Check { id: 1, command: String::new() }]);
-        check("reviewer: \"review\" pauses the step with its reason", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Review("the tests were skipped".into())), &nctx(), now) == G::Pause { reason: format!("{REVIEW_SAYS}the tests were skipped") }
+        check("reviewer: \"review\" pauses the step with its reason", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Review("the tests were skipped".into())), None, &nctx(), now) == G::Pause { reason: format!("{REVIEW_SAYS}the tests were skipped") }
             && m.gates[&2].phase == CheckPhase::Paused(format!("{REVIEW_SAYS}the tests were skipped")) && m.gates[&2].attempt.fixes == 0 && m.gates[&2].retries == 0);
         m.gate_begin(2, &nctx(), now + h);
-        check("reviewer: \"done\" marks the step done", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Done), &nctx(), now + h) == G::Done && m.gates[&2].phase == CheckPhase::Passed);
+        check("reviewer: \"done\" marks the step done", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Done), None, &nctx(), now + h) == G::Done && m.gates[&2].phase == CheckPhase::Passed);
         m.gate_begin(2, &nctx(), now + 2.0 * h);
-        check("reviewer: one that can't be asked never marks a step done", matches!(m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Unavailable("this month's API spend cap is reached".into())), &nctx(), now + 2.0 * h), G::Pause { .. }));
+        check("reviewer: one that can't be asked never marks a step done", matches!(m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Unavailable("this month's API spend cap is reached".into())), None, &nctx(), now + 2.0 * h), G::Pause { .. }));
         m.gate_begin(1, &ctx(), now);
-        check("reviewer: a failing check goes back to the chat first, whatever the reviewer would say", matches!(m.gate_decide_v(1, End::Finished, Some(bad(&["src/a.rs"])), Some(&V::Done), &ctx(), now), G::Fix { .. }));
+        check("reviewer: a failing check goes back to the chat first, whatever the reviewer would say", matches!(m.gate_decide_v(1, End::Finished, Some(bad(&["src/a.rs"])), Some(&V::Done), None, &ctx(), now), G::Fix { .. }));
+        // Triage of a failed check: a flaky failure runs again once, then waits for the user; the re-run uses no fix round.
+        use crate::gate::Triage as Tr;
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx(), now);
+        let fl = Tr::Flaky("the registry timed out".into());
+        check("triage: a flaky failure runs the check again without a fix round", m.gate_decide_v(1, End::Finished, Some(bad(&["src/a.rs"])), None, Some(&fl), &ctx(), now) == G::Recheck && m.gates[&1].phase == CheckPhase::Running && (m.gates[&1].attempt.fixes, m.gates[&1].attempt.reruns) == (0, 1));
+        check("...once: then the step waits for the user", matches!(m.gate_decide_v(1, End::Finished, Some(bad(&["src/a.rs"])), None, Some(&fl), &ctx(), now), G::Pause { .. }) && matches!(m.gates[&1].phase, CheckPhase::Paused(_)));
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx(), now);
+        check("triage: \"other chat's breakage\" with nobody else working goes to the step's chat (no endless wait)", matches!(m.gate_decide_v(1, End::Finished, Some(bad(&["src/zz.rs"])), None, Some(&Tr::Other("zz.rs is step 2's".into())), &ctx(), now), G::Fix { .. }));
+        m.siblings_busy = true;
+        check("...and waits while another chat works, even when the output names the step's own file", m.gate_decide_v(1, End::Finished, Some(bad(&["src/a.rs"])), None, Some(&Tr::Other("zz.rs is step 2's".into())), &ctx(), now) == G::WaitForSiblings);
+        check("triage: \"the step's own\" isn't held back by the file-name rule", matches!(m.gate_decide_v(1, End::Finished, Some(bad(&["src/zz.rs"])), None, Some(&Tr::Mine), &ctx(), now), G::Fix { .. }));
         // While the reviewer reads a step its chat already ticked off, the stage after it doesn't start.
         let rb = parse("# Board: t\n\n# Stage 1: A\n## [x] 1. a\nFiles: src/a.rs\n\n# Stage 2: B\n## [ ] 2. b\nFiles: src/b.rs\n");
         let rt = |s1: T, s2: T| std::collections::HashMap::from([(1u32, Task { state: s1, session: Some("s1".into()) }), (2u32, Task { state: s2, session: None })]);
@@ -434,7 +447,7 @@ Files: `ui.rs` if needed
         m.gate_begin(1, &nctx(), now);
         m.gate_reviewing(1, now);
         check("reviewer: nothing after a step starts while it is being reviewed", auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, now + 1e3).is_empty() && auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, now + 1e3 + 2.0 * ADVANCE_SETTLE_MS).is_empty());
-        m.gate_decide_v(1, End::Finished, Some(ok_r2()), Some(&V::Done), &nctx(), now + 2e3 + 2.0 * ADVANCE_SETTLE_MS);
+        m.gate_decide_v(1, End::Finished, Some(ok_r2()), Some(&V::Done), None, &nctx(), now + 2e3 + 2.0 * ADVANCE_SETTLE_MS);
         let t0 = now + 3e3 + 2.0 * ADVANCE_SETTLE_MS;
         check("...and it starts once the reviewer said done (after the settle time)", auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, t0).is_empty() && matches!(auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, t0 + ADVANCE_SETTLE_MS).as_slice(), [A::Start(v)] if v.len() == 1 && v[0].id == 2));
     }
