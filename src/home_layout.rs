@@ -235,6 +235,10 @@ pub struct AreaBar { pub key: String, pub rect: Rect, pub count: usize, pub coll
 #[derive(Clone, Debug)]
 pub struct NewBox { pub project: String, pub rect: Rect }
 
+/// The caption above the projects with no chats: `count` of them, `folded` = their rows are hidden.
+#[derive(Clone, Debug)]
+pub struct QuietBar { pub rect: Rect, pub count: usize, pub folded: bool }
+
 #[derive(Clone, Debug)]
 pub struct QuietChip { pub project: String, pub name: String, pub rect: Rect }
 
@@ -288,6 +292,8 @@ pub struct Layout {
     pub area_names: HashMap<String, Vec<String>>,
     pub bars: Vec<AreaBar>,
     pub quiet_head: Option<Pos2>,
+    /// Tree mode: the "No chats · N" caption above the projects that have no chats (a click folds them away).
+    pub quiet_bar: Option<QuietBar>,
     pub quiet: Vec<QuietChip>,
     pub fibres: Vec<Fibre>,
     pub links: Vec<LinkRoute>,
@@ -343,6 +349,10 @@ pub struct HomeState {
     pub git_open: Option<String>,
     /// Finished chats the user hasn't looked at since they finished (`seen::Seen`, filled by the app each frame): a dot on their row.
     pub unseen: HashSet<String>,
+    /// Projects with no chats are folded under their caption (ui-prefs `quietFolded`).
+    pub quiet_folded: bool,
+    /// Projects sorted by when a chat was last started there, newest first (ui-prefs `sortRecent`); off = the user's own order (drag / Move menu).
+    pub sort_recent: bool,
     /// Code tab: the file picked per chat, and the tool call each running chat is typing (set by the app each frame).
     pub code: crate::ui::code_view::CodeUi,
     pub code_live: std::sync::Arc<HashMap<String, crate::chat::LiveView>>,
@@ -371,6 +381,8 @@ pub enum ChatFilter { #[default] All, Need, Work }
 /// Everything the home view asks the app to do. State-only ones (`HomeState::apply`) never reach the backend.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HomeAction {
+    /// Fold / unfold the projects that have no chats.
+    ToggleQuiet,
     SelectChat(String),
     /// The inspector's "Chat" tab: select the chat and open its chat panel.
     OpenChat(String),
@@ -455,6 +467,7 @@ impl HomeState {
             HomeAction::EditArea { project, path } => { self.area_edit = Some(AreaEdit { project: project.clone(), path: path.clone(), text: path.clone().unwrap_or_default() }); true }
             HomeAction::ToggleProject(p) => { if !self.folded.remove(p) { self.folded.insert(p.clone()); } self.sel_project = Some(p.clone()); self.sel_area = None; true }
             HomeAction::FoldArea { project, area } => { let k = area_key(project, area); if !self.collapsed.remove(&k) { self.collapsed.insert(k); } self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); true }
+            HomeAction::ToggleQuiet => { self.quiet_folded = !self.quiet_folded; true }
             HomeAction::ToggleFold(p) => { if !self.expanded.remove(p) { self.expanded.insert(p.clone()); } true }
             _ => false,
         }
@@ -507,6 +520,8 @@ pub enum Hit {
     Area { project: String, area: String },
     Project(String),
     Quiet(String),
+    /// The "No chats" caption.
+    QuietBar,
 }
 
 impl Layout {
@@ -535,6 +550,7 @@ impl Layout {
         if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
         if let Some(x) = self.projects.iter().find(|x| x.git_rect().is_some_and(|g| g.contains(p))) { return Hit::Git(x.path.clone()); }
         if let Some(a) = self.areas.iter().find(|a| a.rect.contains(p)) { return Hit::Area { project: a.project.clone(), area: a.path.clone() }; }
+        if self.quiet_bar.as_ref().is_some_and(|b| b.rect.contains(p)) { return Hit::QuietBar; }
         if let Some(x) = self.projects.iter().find(|x| x.rect.contains(p)) { return Hit::Project(x.path.clone()); }
         if let Some(q) = self.quiet.iter().find(|q| q.rect.contains(p)) { return Hit::Quiet(q.project.clone()); }
         Hit::None
@@ -570,6 +586,7 @@ impl Layout {
             Hit::Project(p) => HomeAction::ToggleProject(p.clone()),
             // A project with no chats has nothing to select: its chip starts a new chat there.
             Hit::Quiet(p) => HomeAction::NewChat { project: Some(p.clone()) },
+            Hit::QuietBar => HomeAction::ToggleQuiet,
         })
     }
 
@@ -613,6 +630,12 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
         let key = crate::backend::project_key(&snap.projects, &s.cwd).unwrap_or_default();
         let (area, part) = split_topic(snap.chat_topics.get(&s.session_id).map(|s| s.as_str()).unwrap_or(""));
         by_proj.entry(key).or_default().push(Item { s, status: status_of(s), area, part });
+    }
+    if st.sort_recent {
+        // newest chat start first (not its activity: a working chat never makes the projects jump); projects without chats keep their own order
+        let mut last: HashMap<String, f64> = HashMap::new();
+        for s in &snap.sessions { if let Some(k) = crate::backend::project_key(&snap.projects, &s.cwd) { let t = last.entry(k).or_default(); *t = t.max(s.started_at); } }
+        order.sort_by(|a, b| last.get(&b.0).copied().unwrap_or(0.0).total_cmp(&last.get(&a.0).copied().unwrap_or(0.0)));
     }
     if by_proj.contains_key("") { order.push((String::new(), "Other".into())); }
     if let Some(pf) = &st.project { order.retain(|(k, _)| k == pf); }
@@ -793,8 +816,12 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         l.projects.push(pb);
         y += P_GAP * k;
     }
-    // projects with no chats: plain project rows at the bottom (same look as the busy ones, "quiet" summary, + new chat)
-    for (qk, n) in &quiet {
+    // projects with no chats: under a "No chats · N" caption that folds them away, then plain project rows (same look as the busy ones, "quiet" summary, + new chat)
+    if !quiet.is_empty() {
+        l.quiet_bar = Some(QuietBar { rect: Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, CAPT_H * k)), count: quiet.len(), folded: c.st.quiet_folded });
+        y += (CAPT_H + 4.0) * k;
+    }
+    for (qk, n) in quiet.iter().filter(|_| !c.st.quiet_folded) {
         let prect = Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, P_H * k));
         let git = c.snap.git.get(qk).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
         let pb = ProjectBox { path: qk.clone(), name: n.clone(), rect: prect, bottom: prect.max.y, needs: 0, working: 0, waiting: 0, finished: 0, planned: planned_parts(c.snap, qk).len(), unseen: 0, selected: c.st.sel_project.as_deref() == Some(qk.as_str()), folded: false, git, scale: k };
@@ -1205,6 +1232,32 @@ mod tests {
         let f = &l.fibres[0];
         assert_eq!(f.at(0.0), f.from);
         assert_eq!(f.at(1.0), f.to);
+    }
+
+    #[test]
+    fn quiet_projects_fold_under_their_caption_and_recent_sort_puts_the_newest_chat_first() {
+        let snap = home_demo::demo_snapshot();
+        let mut st = HomeState { mode: Mode::Tree, ..Default::default() };
+        let l = build(&snap, &HashMap::new(), &st, 900.0, home_demo::NOW);
+        let quiet: Vec<&ProjectBox> = l.projects.iter().filter(|p| p.needs + p.working + p.waiting + p.finished == 0 && !l.chats.iter().any(|c| c.project == p.path)).collect();
+        let qb = l.quiet_bar.clone().expect("the demo has projects without chats");
+        assert_eq!(qb.count, quiet.len());
+        assert!(!qb.folded && quiet.iter().all(|p| p.rect.min.y > qb.rect.max.y), "the caption sits above them");
+        assert_eq!(l.hit(qb.rect.center()), Hit::QuietBar);
+        assert!(st.apply(&l.action_for(&Hit::QuietBar).unwrap()) && st.quiet_folded);
+        let f = build(&snap, &HashMap::new(), &st, 900.0, home_demo::NOW);
+        assert_eq!(f.projects.len(), l.projects.len() - quiet.len(), "folded: only the caption is left");
+        assert!(f.quiet_bar.as_ref().is_some_and(|b| b.folded && b.count == quiet.len()));
+        // recent sort: the project whose chat started last comes first
+        st.quiet_folded = false;
+        let mut sn = snap.clone();
+        let last = l.projects.iter().rev().find(|p| l.chats.iter().any(|c| c.project == p.path)).unwrap().path.clone();
+        let id = l.chats.iter().find(|c| c.project == last).unwrap().id.clone();
+        for s in sn.sessions.iter_mut() { if s.session_id == id { s.started_at = home_demo::NOW; } }
+        st.sort_recent = true;
+        let r = build(&sn, &HashMap::new(), &st, 900.0, home_demo::NOW);
+        assert_eq!(r.projects[0].path, last);
+        assert!(r.projects.iter().skip_while(|p| r.chats.iter().any(|c| c.project == p.path)).all(|p| !r.chats.iter().any(|c| c.project == p.path)), "quiet ones stay below");
     }
 
     #[test]
