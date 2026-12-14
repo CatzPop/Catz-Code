@@ -39,6 +39,22 @@ pub(super) fn done_clause_j(board: &crate::board::Board, id: u32, judge: bool) -
     }
 }
 
+/// What the reviewer is told about the files a step's chat changed outside the step's own (`out`, lower case): which of them belong to
+/// another step that isn't done (a collision with that step's work, worked out here from the `Files:` lines) and which belong to nobody.
+pub(super) fn scope_facts(board: &crate::board::Board, id: u32, out: &[String]) -> Vec<String> {
+    use crate::board::Status;
+    let (mut owned, mut free) = (vec![], vec![]);
+    for f in out.iter().take(40) {
+        let owners: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status != Status::Done && s.files.as_ref().is_some_and(|fl| crate::gate::in_scope(f, fl)))
+            .map(|s| format!("step {} ({}, {})", s.id, s.title, if s.status == Status::Working { "in progress" } else { "to do" })).collect();
+        if owners.is_empty() { free.push(f.clone()); } else { owned.push(format!("{f} -> {}", owners.join(" and "))); }
+    }
+    let mut v = vec![];
+    if !owned.is_empty() { v.push(format!("Changed outside its own files, in files that belong to another step that isn't done: {}", owned.join("; "))); }
+    if !free.is_empty() { v.push(format!("Changed outside its own files, in files no open step owns: {}{}", free.join(", "), if out.len() > 40 { " and more" } else { "" })); }
+    v
+}
+
 /// What the plan limits mean for the boards. A limit that just reset (stale) holds nothing.
 pub(super) fn limits_pause(l: &crate::usage::Limits) -> Option<crate::board::Pause> {
     let w = |x: &Option<crate::usage::Limit>| x.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
@@ -252,7 +268,7 @@ impl Backend {
         if let Some(ch) = sid.as_ref().and_then(|s| snap.changes.get(s)) {
             let list = |v: &[String]| { let mut l = v.iter().take(30).cloned().collect::<Vec<_>>().join(", "); if v.len() > 30 { l += &format!(" and {} more", v.len() - 30); } l };
             facts.push(if ch.touched.is_empty() { "Files its chat changed: none.".to_string() } else { format!("Files its chat changed ({}): {}", ch.touched.len(), list(&ch.touched)) });
-            if !ch.out_of_scope.is_empty() { facts.push(format!("Of those, outside the step's own files: {}", list(&ch.out_of_scope))); }
+            facts.extend(scope_facts(&board, id, &ch.out_of_scope));
         }
         if let Some(f) = &step.files { facts.push(format!("The step's own files: {}", if f.is_empty() { "none (it edits no files)".to_string() } else { f.join(", ") })); }
         if let Some(n) = sid.as_ref().and_then(|s| snap.uncommitted.get(s)).filter(|n| **n > 0) { facts.push(format!("{n} of the files it changed are not committed yet.")); }
