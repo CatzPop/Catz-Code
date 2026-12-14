@@ -780,6 +780,43 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_answers_parse_and_the_step_prompt_follows_it() {
+        use super::{parse_judge as p, judge_question, board_ops::done_clause_j};
+        use crate::gate::Verdict as V;
+        assert_eq!(p("done"), Some(V::Done));
+        assert_eq!(p("**Done.**"), Some(V::Done));
+        assert_eq!(p("\nreview: the save menu was left as a stub\n"), Some(V::Review("the save menu was left as a stub".into())));
+        assert_eq!(p("Review: the check `cargo test` still fails."), Some(V::Review("the check `cargo test` still fails.".into())));
+        assert_eq!(p("review"), Some(V::Review("it gave no reason".into())));
+        assert_eq!(p("I think it is probably fine."), None, "anything else is no answer, so never done");
+        assert_eq!(p(""), None);
+        let q = judge_question(7, "Save menu", "Add a save menu.\n", None, None, &[]);
+        assert!(q.contains("Step 7: Save menu\nAdd a save menu.") && q.contains("(it ended without a closing message)") && q.contains("- (none)"));
+        let q = judge_question(7, "Save menu", "", Some(" All done. "), Some("done"), &["The step has no check command.".into()]);
+        assert!(q.contains("(no details written)") && q.contains("\nAll done.\n") && q.contains("It labelled its turn: done") && q.contains("- The step has no check command."));
+        // With a reviewer no chat ticks its own step off; without one a step with no check still does.
+        let b = crate::board::parse("# Board: t\n\n# Stage 1: A\n## [~] 1. a\nFiles: src/a.rs\n\n## [~] 2. b\nCheck: cargo test\nFiles: src/b.rs\n");
+        assert!(done_clause_j(&b, 1, false).contains("change its heading") && !done_clause_j(&b, 1, false).contains("reviewer"));
+        assert!(done_clause_j(&b, 1, true).contains("don't change its heading") && done_clause_j(&b, 1, true).contains("A reviewer then reads your last message"));
+        assert!(done_clause_j(&b, 2, true).contains("runs `cargo test` itself") && done_clause_j(&b, 2, true).contains("A reviewer then reads your last message") && !done_clause_j(&b, 2, false).contains("reviewer"));
+    }
+
+    /// Spends tokens (two small Sonnet calls on the saved key; ask first): `cargo test reviewer_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn reviewer_live() {
+        use super::{ask_judge, judge_question};
+        use crate::gate::Verdict as V;
+        let facts = |n: &str| vec!["The step has no check command.".to_string(), format!("Files its chat changed: {n}"), "The step's heading on the board is now [~] (in progress).".to_string(), "Follow-up steps on the board that need this one: none.".to_string()];
+        let body = "Add a Save button to the settings window that writes ui-prefs.json. Files: src/ui/windows.rs";
+        let good = ask_judge(&judge_question(3, "Save button", body, Some("Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass (302 tests). Looked at a --shot: the button sits under the size slider. Not verified: the click itself, no selftest covers it."), Some("done"), &facts("src/ui/windows.rs")));
+        let bad = ask_judge(&judge_question(3, "Save button", body, Some("I added the button's layout, but writing the file isn't wired up yet: the prefs writer needs a refactor first, which I left for later. cargo check passes."), Some("done"), &facts("src/ui/windows.rs")));
+        println!("finished step -> {good:?}\nhalf-done step -> {bad:?}");
+        assert_eq!(good, V::Done);
+        assert!(matches!(bad, V::Review(_)));
+    }
+
+    #[test]
     fn turn_state_answers_parse_and_survive_a_save() {
         use super::{parse_turn_state as p, Wait as W};
         assert_eq!(p("done"), Some(W::None));

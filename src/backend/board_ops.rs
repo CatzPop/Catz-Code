@@ -22,15 +22,19 @@ pub(super) fn step_run_dir(project: &str, id: u32) -> String {
 }
 
 /// What a step's chat is told about finishing: with a check the dashboard marks the step done once it passes, else the chat marks it.
-pub(super) fn done_clause(board: &crate::board::Board, id: u32) -> String {
+pub(super) fn done_clause(board: &crate::board::Board, id: u32) -> String { done_clause_j(board, id, judge_on()) }
+/// `done_clause` with the reviewer on or off (`judge`): with it no chat ticks its own step off, and its last message is what gets read.
+pub(super) fn done_clause_j(board: &crate::board::Board, id: u32, judge: bool) -> String {
     let rel = crate::board::REL_PATH;
+    let report = if judge { " A reviewer then reads your last message to decide whether the step is done or needs a person to look, so say plainly in it what you did, what you verified and what is left." } else { "" };
     if board.step(id).is_some_and(|s| s.worktree) {
         let b = crate::worktree::branch_name(id);
         let check = board.check_for(id).map(|c| format!("runs `{c}` here, then ")).unwrap_or_default();
-        return format!("This folder is a git worktree on branch {b}. When it's finished and verified, commit all of it on this branch (nothing may stay uncommitted) and stop: the dashboard {check}merges {b} into the main tree and marks the step done itself, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).");
+        return format!("This folder is a git worktree on branch {b}. When it's finished and verified, commit all of it on this branch (nothing may stay uncommitted) and stop: the dashboard {check}merges {b} into the main tree and marks the step done itself, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).{report}");
     }
     match board.check_for(id) {
-        Some(cmd) => format!("When it's finished and verified, stop: the dashboard runs `{cmd}` itself and marks the step done when it passes, so don't change its heading in {rel} (the last paragraph is for a step you can't finish)."),
+        Some(cmd) => format!("When it's finished and verified, stop: the dashboard runs `{cmd}` itself and marks the step done when it passes, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).{report}"),
+        None if judge => format!("When it's finished and verified, stop: the dashboard marks the step done itself, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).{report}"),
         None => format!("When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`."),
     }
 }
@@ -69,6 +73,8 @@ impl Backend {
             view.checks = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty()).map(|(k, m)| (k.clone(), m.gates.clone())).collect();
             return (view, starts, continues, gate_work);
         }
+        // With a reviewer every finished step is gated, not only the ones with a check (two small file reads, before the lock).
+        let judge = !boards.is_empty() && judge_on();
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
@@ -91,7 +97,7 @@ impl Backend {
             // Chats that just finished: their check runs, or (stopped early) the step is retried one level up.
             let states: HashMap<u32, crate::board::ChatState> = chats.get(path).map(|c| c.iter().map(|(id, x)| (*id, x.1)).collect()).unwrap_or_default();
             let before = m.gates.clone();
-            for g in crate::board::gate_look(m, b, &states, on.contains_key(path), now) {
+            for g in crate::board::gate_look_j(m, b, &states, on.contains_key(path), judge, now) {
                 let id = match &g { crate::board::GateAct::Check { id, .. } => *id, crate::board::GateAct::Stopped(id) => *id };
                 let Some(step) = b.step(id) else { continue };
                 // The step's chat says what the first attempt ran with.
@@ -170,7 +176,9 @@ impl Backend {
                     // No check on a worktree step: nothing to run, it passes (the merge is what follows).
                     let r = if command.trim().is_empty() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
                         else { crate::gate::run(&step_run_dir(&project, id), &command, crate::gate::CHECK_TIMEOUT) };
-                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r)); } }
+                    // The check passed: the reviewer reads how the chat ended (one blocking call, so here and not on the job worker).
+                    let verdict = if r.passed() { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_review(&project, id, &command)) } else { None };
+                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r, verdict)); } }
                 });
             }
             GateWork::Act { project, id, action } => self.job(move |b| b.board_gate_apply(&project, id, action)),
@@ -178,15 +186,56 @@ impl Backend {
     }
 
     /// A step's check finished: decide, record it, carry it out. Runs on the job worker.
-    pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult) {
+    pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>) {
         let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
         let action = {
             let mut mem = self.board_mem.lock().unwrap();
             let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id)) else { return };
-            m.gate_decide(id, crate::gate::End::Finished, Some(result), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
+            m.gate_decide_v(id, crate::gate::End::Finished, Some(result), verdict.as_ref(), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
         };
         self.board_checks_save();
+        // The reviewer wants a person to look at a step its chat had already ticked off: open again, so nothing after it starts.
+        if matches!(verdict, Some(crate::gate::Verdict::Review(_))) && matches!(action, crate::gate::Action::Pause { .. }) {
+            let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+            if board.step(id).is_some_and(|s| s.status == crate::board::Status::Done) { if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); } }
+        }
         self.board_gate_apply(project, id, action);
+    }
+
+    /// The reviewer's word on step `id`, whose chat finished and whose check just passed. Blocks on one API call: the check's thread only.
+    /// None = go by the check alone, as without a reviewer: it is off, or it could not be asked and the step has something else that
+    /// vouches for it (a real check that passed, a worktree merge, or its own chat's [x]). A step with nothing else is never ticked off unread.
+    pub(super) fn board_review(&self, project: &str, id: u32, command: &str) -> Option<crate::gate::Verdict> {
+        use crate::{board::Status, gate::Verdict as V};
+        let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+        let step = board.step(id)?;
+        let vouched = !command.trim().is_empty() || step.worktree || step.status == Status::Done;
+        if !judge_on() { return (!vouched).then(|| V::Unavailable("the API key is off".into())); }
+        // Its gate is gone or no longer running (the step was started afresh, or paused meanwhile): nothing to review, and nothing ticked off unread.
+        if !self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| m.gate_reviewing(id, now_ms())) { return (!vouched).then(|| V::Unavailable("the step changed while it was being checked".into())); }
+        self.board_checks_save();
+        self.poke();
+        (self.repaint)();
+        let snap = self.snapshot.read().unwrap().clone();
+        let sid = snap.board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+        let sum = sid.as_ref().and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(s, 8, 900, Duration::ZERO));
+        let mut facts = vec![];
+        facts.push(if command.trim().is_empty() { "The step has no check command.".to_string() } else { format!("The check `{command}` was run by the dashboard just now and passed.") });
+        if let Some(ch) = sid.as_ref().and_then(|s| snap.changes.get(s)) {
+            let list = |v: &[String]| { let mut l = v.iter().take(30).cloned().collect::<Vec<_>>().join(", "); if v.len() > 30 { l += &format!(" and {} more", v.len() - 30); } l };
+            facts.push(if ch.touched.is_empty() { "Files its chat changed: none.".to_string() } else { format!("Files its chat changed ({}): {}", ch.touched.len(), list(&ch.touched)) });
+            if !ch.out_of_scope.is_empty() { facts.push(format!("Of those, outside the step's own files: {}", list(&ch.out_of_scope))); }
+        }
+        if let Some(f) = &step.files { facts.push(format!("The step's own files: {}", if f.is_empty() { "none (it edits no files)".to_string() } else { f.join(", ") })); }
+        if let Some(n) = sid.as_ref().and_then(|s| snap.uncommitted.get(s)).filter(|n| **n > 0) { facts.push(format!("{n} of the files it changed are not committed yet.")); }
+        facts.push(format!("The step's heading on the board is now {}.", match step.status { Status::Done => "[x] (its chat ticked it off itself)", Status::Working => "[~] (in progress)", Status::Todo => "[ ] (to do)" }));
+        let follow: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status != Status::Done && s.needs.as_ref().is_some_and(|n| n.contains(&id))).map(|s| format!("{} ({})", s.id, s.title)).collect();
+        facts.push(if follow.is_empty() { "Follow-up steps on the board that need this one: none.".to_string() } else { format!("Follow-up steps on the board that need this one: {}", follow.join("; ")) });
+        let v = ask_judge(&judge_question(id, &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), sum.as_ref().and_then(|s| s.told.as_deref()), &facts));
+        match v {
+            V::Unavailable(why) if vouched => { self.toast(format!("Board step {id} was not reviewed ({why}); it goes by its check alone"), true); None }
+            v => Some(v),
+        }
     }
 
     /// Stop the automation on a step for the user, and say so.
@@ -264,7 +313,8 @@ impl Backend {
             let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default());
             let Some(step) = board.step(id) else { return };
             // A worktree step with no check "re-runs" its merge.
-            let Some(command) = board.check_for(id).map(String::from).or_else(|| step.worktree.then(String::new)) else { b.toast(format!("Step {id} has no check"), false); return };
+            // ...and with a reviewer, a step with no check is read again.
+            let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {id} has no check"), false); return };
             {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
@@ -301,7 +351,15 @@ impl Backend {
     pub fn board_set(&self, project: &str, id: u32, status: crate::board::Status) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
-        self.job(move |b| { if let Err(e) = crate::board::set_status(&project, id, status) { b.toast(e, true); } b.poke(); });
+        self.job(move |b| {
+            if let Err(e) = crate::board::set_status(&project, id, status) { b.toast(e, true); }
+            // Ticked off by hand: the user has looked, so a pause the reviewer asked for is settled.
+            else if status == crate::board::Status::Done {
+                let cleared = b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| { let r = matches!(m.gates.get(&id).map(|g| &g.phase), Some(crate::board::CheckPhase::Paused(w)) if w.starts_with("the reviewer")); if r { m.gates.remove(&id); } r });
+                if cleared { b.board_checks_save(); }
+            }
+            b.poke();
+        });
     }
 
     /// Take step `id` off the board (its heading and body are removed from BOARD.md).

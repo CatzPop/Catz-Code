@@ -57,7 +57,7 @@ pub(super) fn queue_from_json(v: &Value) -> (Vec<crate::board::Held>, Vec<(u32, 
 pub(super) fn check_to_json(c: &crate::board::StepCheck) -> Value {
     use crate::board::CheckPhase as P;
     use crate::gate::Outcome as O;
-    let (phase, reason) = match &c.phase { P::Running => ("running", ""), P::Fixing => ("fixing", ""), P::Retrying => ("retrying", ""), P::Waiting => ("waiting", ""), P::Passed => ("passed", ""), P::Paused(r) => ("paused", r.as_str()) };
+    let (phase, reason) = match &c.phase { P::Running => ("running", ""), P::Reviewing => ("reviewing", ""), P::Fixing => ("fixing", ""), P::Retrying => ("retrying", ""), P::Waiting => ("waiting", ""), P::Passed => ("passed", ""), P::Paused(r) => ("paused", r.as_str()) };
     let mut v = json!({ "phase": phase, "reason": reason, "effort": c.attempt.effort, "model": c.attempt.model, "fixes": c.attempt.fixes, "retries": c.retries, "command": c.command, "at": c.at });
     if let Some(r) = &c.result {
         let (o, code, msg) = match &r.outcome { O::Exited(n) => ("exited", *n, String::new()), O::TimedOut => ("timeout", 0, String::new()), O::NotStarted(m) => ("notstarted", 0, m.clone()) };
@@ -73,7 +73,7 @@ pub(super) fn check_from_json(v: &Value) -> Option<crate::board::StepCheck> {
     let phase = match vstr(v, "phase")? {
         "fixing" => P::Fixing, "retrying" => P::Retrying, "passed" => P::Passed,
         "paused" => P::Paused(vstr(v, "reason").unwrap_or("").to_string()),
-        // The check or the wait for the other chats was cut short by the restart.
+        // The check, the review or the wait for the other chats was cut short by the restart.
         _ => P::Paused("the dashboard restarted while this was waiting".into()),
     };
     let result = v.get("result").filter(|r| r.is_object()).map(|r| crate::gate::CheckResult {

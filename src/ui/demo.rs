@@ -71,7 +71,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
         let mk = |phase, effort: &str, fixes, retries, result: Option<CheckResult>| StepCheck { phase, attempt: Attempt { effort: Some(effort.into()), model: None, fixes }, retries, command: "cargo test".into(), result, at: now_ms() };
         let fail = CheckResult { outcome: Outcome::Exited(101), tail: "running 12 tests\ntest enemy::wave_speed ... FAILED\n\nfailures:\n    enemy::wave_speed\n\nthread 'enemy::wave_speed' panicked at src/enemy.rs:48:9:\nassertion `left == right` failed\n  left: 1.0\n right: 1.6".into(), files: vec!["src/enemy.rs".into()] };
         let ok = CheckResult { outcome: Outcome::Exited(0), tail: "test result: ok. 12 passed".into(), files: vec![] };
-        snap.board_auto.checks.insert(p.clone(), HashMap::from([(4, mk(P::Running, "high", 0, 0, None)), (7, mk(P::Fixing, "medium", 1, 0, Some(fail.clone()))), (8, mk(P::Paused("the fix rounds are used up at the highest effort".into()), "xhigh", 2, 1, Some(fail))), (3, mk(P::Passed, "medium", 0, 0, Some(ok)))]));
+        snap.board_auto.checks.insert(p.clone(), HashMap::from([(4, mk(P::Running, "high", 0, 0, None)), (7, mk(P::Fixing, "medium", 1, 0, Some(fail.clone()))), (8, mk(P::Paused(format!("{}its last message says the wave timer is still a stub", crate::gate::REVIEW_SAYS)), "xhigh", 0, 0, None)), (3, mk(P::Passed, "medium", 0, 0, Some(ok)))]));
     }
     snap.agents.insert(p.clone(), vec!["code-reviewer".into(), "game-designer".into()]);
     snap.boards.insert(p, Arc::new(b));

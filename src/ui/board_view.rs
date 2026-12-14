@@ -122,7 +122,11 @@ impl Ui {
             let (note, note_col): (String, Color32) = match ts {
                 T::Failed => (sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat stopped on an error".into()), BAD),
                 T::NeedsYou => (sess.map(|s| s.last_activity.clone().unwrap_or_else(|| s.label.clone())).unwrap_or_else(|| "Its chat is waiting for you".into()), YOU),
-                T::Check => ("Its chat ended without marking the step done".into(), YOU),
+                // The reviewer's reason when it is what stopped the step.
+                T::Check => (match auto.checks.get(&p.path).and_then(|c| c.get(&id)).map(|c| &c.phase) {
+                    Some(crate::board::CheckPhase::Paused(w)) if w.starts_with(crate::gate::REVIEW_SAYS) => format!("Needs review: {}", &w[crate::gate::REVIEW_SAYS.len()..]),
+                    Some(crate::board::CheckPhase::Reviewing) => "Its chat ended · the reviewer is reading it".into(),
+                    _ => "Its chat ended without marking the step done".into() }, YOU),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, YOU),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), DIM),
@@ -526,7 +530,10 @@ impl Ui {
                 use crate::board::CheckPhase as P;
                 ui.add_space(8.0);
                 let failed = g.result.as_ref().is_some_and(|r| !r.passed());
-                let (word, col) = match &g.phase { P::Running => ("Check running", BUSY), P::Passed => ("Check passed", OK), P::Fixing => ("Check failed, fix sent to the chat", YOU), P::Retrying => ("Check failed, started again one level up", YOU), P::Waiting => ("Check failed outside this step's files, waiting for other chats", YOU), P::Paused(_) => ("Check needs you", BAD) };
+                // A step with no check of its own is here for the reviewer alone (a worktree step: for its merge).
+                let plain = g.command.is_empty() && !st.worktree;
+                let (word, col) = match &g.phase { P::Running => ("Check running", BUSY), P::Reviewing => ("Reviewer is reading how its chat ended", BUSY), P::Passed if plain => ("Reviewed: done", OK), P::Passed => ("Check passed", OK), P::Fixing => ("Check failed, fix sent to the chat", YOU), P::Retrying => ("Check failed, started again one level up", YOU), P::Waiting => ("Check failed outside this step's files, waiting for other chats", YOU),
+                    P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => ("Needs review", YOU), P::Paused(_) if plain => ("Review needs you", BAD), P::Paused(_) => ("Check needs you", BAD) };
                 egui::Frame::new().fill(alpha(col, 0.07)).stroke(Stroke::new(1.0, alpha(col, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -536,8 +543,8 @@ impl Ui {
                         ui.label(RichText::new(att).size(12.0).color(DIM));
                         if !g.command.is_empty() { ui.label(RichText::new(format!("`{}`", g.command)).size(12.0).color(DIM2).monospace()); }
                     });
-                    if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(BAD)); }
-                    if let Some(r) = &g.result {
+                    if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
+                    if let Some(r) = g.result.as_ref().filter(|_| !g.command.is_empty()) {
                         let what = match &r.outcome { crate::gate::Outcome::Exited(0) => "exit 0".to_string(), crate::gate::Outcome::Exited(c) => format!("exit {c}"), crate::gate::Outcome::TimedOut => "timed out".to_string(), crate::gate::Outcome::NotStarted(e) => format!("could not start: {e}") };
                         ui.label(RichText::new(format!("Last run: {what}")).size(12.0).color(DIM));
                         if !r.tail.trim().is_empty() {
@@ -546,8 +553,8 @@ impl Ui {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.add_enabled_ui(writable && failed && !matches!(g.phase, P::Running), |ui| { if button(ui, "Fix it", Btn::Primary, true).on_hover_text("Send this check's output to the step's chat and ask it to fix it").clicked() { *hit = Some((st.id, Act::Fix)); } });
-                        ui.add_enabled_ui(writable && !matches!(g.phase, P::Running), |ui| { if button(ui, "Re-run check", Btn::Normal, true).on_hover_text("Run the check again now, with the fix rounds back").clicked() { *hit = Some((st.id, Act::Rerun)); } });
+                        ui.add_enabled_ui(writable && failed && !matches!(g.phase, P::Running | P::Reviewing), |ui| { if button(ui, "Fix it", Btn::Primary, true).on_hover_text("Send this check's output to the step's chat and ask it to fix it").clicked() { *hit = Some((st.id, Act::Fix)); } });
+                        ui.add_enabled_ui(writable && !matches!(g.phase, P::Running | P::Reviewing), |ui| { if button(ui, if plain { "Review again" } else { "Re-run check" }, Btn::Normal, true).on_hover_text("Run the check again now, with the fix rounds back. With an API key, the reviewer then reads the chat's last message again").clicked() { *hit = Some((st.id, Act::Rerun)); } });
                     });
                 });
             }

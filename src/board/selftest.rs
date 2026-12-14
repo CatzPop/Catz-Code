@@ -389,6 +389,39 @@ Files: `ui.rs` if needed
         gate_look(&mut m, &wb, &two(C::Busy), true, now);
         gate_look(&mut m, &wb, &two(C::Finished), true, now + 1e3);
         check("gate: a worktree step with no check is gated with an empty command, a plain one isn't", wb.steps[0].worktree && gate_look(&mut m, &wb, &two(C::Finished), true, now + 1e3 + g) == vec![GateAct::Check { id: 1, command: String::new() }]);
+
+        // The reviewer: with it on, every finished step is gated, and its word decides after the check.
+        use crate::gate::{Verdict as V, REVIEW_SAYS};
+        let mut m = AutoMem::default();
+        gate_look_j(&mut m, &wb, &two(C::Busy), true, true, now);
+        gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3);
+        check("reviewer: a plain step with no check is gated too (empty command)", gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3 + g) == vec![GateAct::Check { id: 1, command: String::new() }, GateAct::Check { id: 2, command: String::new() }]);
+        let nctx = || GateCtx { effort: Some("medium"), model: None, files: Some(&files), command: "" };
+        let mut m = AutoMem::default();
+        m.gate_begin(2, &nctx(), now);
+        check("reviewer: only a running gate moves on to the review", m.gate_reviewing(2, now) && m.gates[&2].phase == CheckPhase::Reviewing && !m.gate_reviewing(2, now) && !m.gate_reviewing(7, now));
+        gate_look_j(&mut m, &wb, &two(C::Busy), true, true, now);
+        gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3);
+        check("...and a step being reviewed isn't gated a second time", gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3 + g) == vec![GateAct::Check { id: 1, command: String::new() }]);
+        check("reviewer: \"review\" pauses the step with its reason", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Review("the tests were skipped".into())), &nctx(), now) == G::Pause { reason: format!("{REVIEW_SAYS}the tests were skipped") }
+            && m.gates[&2].phase == CheckPhase::Paused(format!("{REVIEW_SAYS}the tests were skipped")) && m.gates[&2].attempt.fixes == 0 && m.gates[&2].retries == 0);
+        m.gate_begin(2, &nctx(), now + h);
+        check("reviewer: \"done\" marks the step done", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Done), &nctx(), now + h) == G::Done && m.gates[&2].phase == CheckPhase::Passed);
+        m.gate_begin(2, &nctx(), now + 2.0 * h);
+        check("reviewer: one that can't be asked never marks a step done", matches!(m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Unavailable("this month's API spend cap is reached".into())), &nctx(), now + 2.0 * h), G::Pause { .. }));
+        m.gate_begin(1, &ctx(), now);
+        check("reviewer: a failing check goes back to the chat first, whatever the reviewer would say", matches!(m.gate_decide_v(1, End::Finished, Some(bad(&["src/a.rs"])), Some(&V::Done), &ctx(), now), G::Fix { .. }));
+        // While the reviewer reads a step its chat already ticked off, the stage after it doesn't start.
+        let rb = parse("# Board: t\n\n# Stage 1: A\n## [x] 1. a\nFiles: src/a.rs\n\n# Stage 2: B\n## [ ] 2. b\nFiles: src/b.rs\n");
+        let rt = |s1: T, s2: T| std::collections::HashMap::from([(1u32, Task { state: s1, session: Some("s1".into()) }), (2u32, Task { state: s2, session: None })]);
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &parse(&rb.raw.replace("[x] 1.", "[~] 1.")), &rt(T::Running, T::Waiting), true, None, false, now);
+        m.gate_begin(1, &nctx(), now);
+        m.gate_reviewing(1, now);
+        check("reviewer: nothing after a step starts while it is being reviewed", auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, now + 1e3).is_empty() && auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, now + 1e3 + 2.0 * ADVANCE_SETTLE_MS).is_empty());
+        m.gate_decide_v(1, End::Finished, Some(ok_r2()), Some(&V::Done), &nctx(), now + 2e3 + 2.0 * ADVANCE_SETTLE_MS);
+        let t0 = now + 3e3 + 2.0 * ADVANCE_SETTLE_MS;
+        check("...and it starts once the reviewer said done (after the settle time)", auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, t0).is_empty() && matches!(auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, t0 + ADVANCE_SETTLE_MS).as_slice(), [A::Start(v)] if v.len() == 1 && v[0].id == 2));
     }
     println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
     ok

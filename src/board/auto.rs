@@ -158,7 +158,7 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let now_state: std::collections::HashMap<u32, TaskState> = b.steps.iter().filter_map(|x| state(x.id).map(|t| (x.id, t))).collect();
     let mut settled = true;
     // A check is still being decided: the step it belongs to may yet be reopened, so nothing after it starts.
-    let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Waiting));
+    let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing | CheckPhase::Waiting));
     // ...and a start that was about to happen before the check began doesn't count any more: it waits out the settle time again afterwards.
     if gating { settled = false; mem.advance = None; }
     if mem.baseline && auto && !gating {
@@ -230,6 +230,8 @@ pub const GATE_SETTLE_MS: f64 = 10e3;
 pub enum CheckPhase {
     /// The check is running.
     Running,
+    /// The check passed (or there is none) and the reviewer is reading how the chat ended.
+    Reviewing,
     /// The check failed and the fix prompt went to the step's chat.
     Fixing,
     /// The step was started again, one level up.
@@ -285,11 +287,17 @@ impl AutoMem {
         g.phase = CheckPhase::Running; g.command = ctx.command.to_string(); g.at = now;
     }
     /// The check finished (`result`), or the chat stopped early (`End::StoppedEarly`, no result): what to do next. Records it.
-    pub fn gate_decide(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, ctx: &GateCtx, now: f64) -> crate::gate::Action {
+    pub fn gate_decide(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, ctx: &GateCtx, now: f64) -> crate::gate::Action { self.gate_decide_v(id, end, result, None, ctx, now) }
+    /// The reviewer is being asked about step `id` (its check just passed). Only a gate that is still running moves on to it.
+    pub fn gate_reviewing(&mut self, id: u32, now: f64) -> bool {
+        match self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { Some(g) => { g.phase = CheckPhase::Reviewing; g.at = now; true } None => false }
+    }
+    /// `gate_decide` with the reviewer's word on a passed check (`verdict`; None = no reviewer).
+    pub fn gate_decide_v(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, verdict: Option<&crate::gate::Verdict>, ctx: &GateCtx, now: f64) -> crate::gate::Action {
         use crate::gate::Action;
         let siblings_busy = self.siblings_busy;
         let g = self.gate_entry(id, ctx, now);
-        let act = crate::gate::decide(&crate::gate::Input { end, result: result.as_ref(), attempt: &g.attempt, files: ctx.files, siblings_busy, command: ctx.command });
+        let act = crate::gate::decide(&crate::gate::Input { end, result: result.as_ref(), attempt: &g.attempt, files: ctx.files, siblings_busy, command: ctx.command, verdict });
         if result.is_some() { g.result = result; }
         g.attempt.apply(&act);
         g.command = ctx.command.to_string();
@@ -317,7 +325,10 @@ impl AutoMem {
 /// - stopped early (error, not the usage limit): only with `auto` on, and not for a step that is already [x];
 /// - a failure that waited for the other chats in the project is checked again once none of them is working.
 /// A chat already finished when the dashboard started is left alone; so is a step whose check is running right now.
-pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, auto: bool, now: f64) -> Vec<GateAct> {
+pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, auto: bool, now: f64) -> Vec<GateAct> { gate_look_j(mem, b, chats, auto, false, now) }
+/// `gate_look` with the reviewer on (`judge`): every finished step goes through the gate, one without a check with an empty command
+/// (it "passes" at once and the reviewer decides).
+pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, auto: bool, judge: bool, now: f64) -> Vec<GateAct> {
     use ChatState as C;
     let mut acts = vec![];
     if !b.errors.is_empty() { return acts; }
@@ -336,10 +347,10 @@ pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap
                 mem.worked.remove(&s.id);
                 mem.fin.remove(&s.id);
                 // Not a step to check: reset to "to do", its check running right now, or one that passed and is done (a follow-up question in its chat).
-                if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| g.phase == CheckPhase::Running || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
+                if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing) || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
                 match c {
-                    // A worktree step always goes through the gate: with no check it passes at once, and the merge is what follows.
-                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
+                    // A worktree step always goes through the gate: with no check it passes at once, and the merge is what follows. So does every step when there is a reviewer.
+                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree || judge { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
                     _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); },
                 }
             }

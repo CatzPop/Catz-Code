@@ -75,7 +75,52 @@ pub(super) fn ask_turn_state(question: &str) -> Option<Wait> {
         })
 }
 
-const TITLE_PROMPT: &str = "You name chat conversations. Given a conversation, reply with ONLY a short title (2-6 words, no quotes, no trailing period) describing what it is currently about. Prefer the most recent topic if it changed.";
+// ---- the board's reviewer: is a step whose chat finished really done? ----
+// One call on the API key with no tools. Its answer only ever ticks the step off or pauses it for the user (`gate::Verdict`): it plans nothing
+// and never edits the board's text. Off (`judge_on` false) = boards work as they do without it.
+
+const JUDGE_PROMPT: &str = "You review whether a coding assistant finished ONE step of a project task board. You get the step's text, the assistant's last message, and facts the dashboard measured itself (the check's result, the files changed, the board). You cannot ask for more. Answer with ONE line and nothing else, in one of these two forms:
+done
+review: <why a person should look, at most 15 words>
+Rules:
+1. done = the last message plainly reports that the whole step was carried out, and nothing in the message or the facts contradicts it. Notes about things only a person can try by hand, optional suggestions, things it left alone on purpose, and work that belongs to other steps all still count as done.
+2. Also done = it could not finish everything, says so, and what is left was handed over: the facts list a follow-up step on the board that needs this one. The step is then closed with a Done/Left note on purpose.
+3. review = any of: part of the step was skipped, stubbed, failed, blocked or left for later with no follow-up step in the facts; it reports failing tests, checks or errors it did not fix; it asks the user something, waits on something, or wants a go-ahead; the step calls for changes and the facts show no file was changed; the message is about something other than this step; the message only says it is done without saying what was done.
+4. Trust the measured facts over the message. A file changed outside the step's own files is worth a mention only when it looks like the wrong work was done.
+5. When you cannot tell, answer review.";
+
+/// The reviewer is in use: a key is saved and the small jobs are set to use it (the API key menu's switch). Never in a read-only copy.
+pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && crate::anthropic::use_api() }
+
+/// What the reviewer is shown about a step. `facts` = lines the dashboard measured (check, files, board).
+pub(super) fn judge_question(id: u32, title: &str, body: &str, reply: Option<&str>, told: Option<&str>, facts: &[String]) -> String {
+    format!("Step {id}: {title}\n{}\n\nThe assistant's last message (start and end of it when long):\n{}\n\nIt labelled its turn: {}\n\nMeasured facts:\n{}\n\nVerdict:",
+        if body.trim().is_empty() { "(no details written)" } else { body.trim() }, reply.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("(it ended without a closing message)"),
+        told.unwrap_or("(nothing)"), if facts.is_empty() { "- (none)".to_string() } else { facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n") })
+}
+
+/// The reviewer's one-line answer -> verdict. None = not an answer.
+pub(super) fn parse_judge(out: &str) -> Option<crate::gate::Verdict> {
+    out.lines().find_map(|l| {
+        let l = l.trim().trim_start_matches(['*', '`', '"', '-', ' ']);
+        let low = l.to_lowercase();
+        if low.starts_with("review") {
+            let why = clip(l.split_once(':').map_or("", |(_, w)| w).trim().trim_matches(|c: char| "*`\"'<> ".contains(c)), 160);
+            Some(crate::gate::Verdict::Review(if why.is_empty() { "it gave no reason".into() } else { why }))
+        } else if low.starts_with("done") { Some(crate::gate::Verdict::Done) } else { None }
+    })
+}
+
+/// One call to the reviewer (blocks, up to 60 s: never on the UI or the state thread). A call that fails is `Unavailable`, never "done".
+pub(super) fn ask_judge(question: &str) -> crate::gate::Verdict {
+    use crate::gate::Verdict as V;
+    match crate::anthropic::messages(crate::anthropic::JUDGE_MODEL, JUDGE_PROMPT, question, 80) {
+        Ok((text, _)) => parse_judge(&text).unwrap_or_else(|| V::Unavailable("its answer could not be read".into())),
+        Err(e) => V::Unavailable(match e.kind.as_str() { "spend_cap" => "this month's API spend cap is reached".into(), "no_key" => "no API key is saved".into(), "network" => "the API could not be reached".into(), k => format!("the API answered {k}") }),
+    }
+}
+
+const TITLE_PROMPT: &str ="You name chat conversations. Given a conversation, reply with ONLY a short title (2-6 words, no quotes, no trailing period) describing what it is currently about. Prefer the most recent topic if it changed.";
 
 /// Haiku's answer -> a clean title. None = not a title.
 pub(super) fn parse_title(text: &str) -> Option<String> {
