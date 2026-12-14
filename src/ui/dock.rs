@@ -56,9 +56,10 @@ impl Ui {
         if self.drag.is_none() { trace(|| format!("held {what:?}")); self.drag = Some(Drag { what, moving: false, outside: false }); }
     }
 
-    /// Once a frame, before drawing: follow the held handle.
+    /// Once a frame, before drawing (and before the shortcuts: Esc during a drag calls it off and does nothing else): follow the held handle.
     pub(super) fn drag_step(&mut self, ctx: &egui::Context) {
         let Some(d) = &self.drag else { return };
+        if d.moving && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { trace(|| "called off".into()); self.drag = None; return; }
         let win = ctx.content_rect();
         let (down, released, origin, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.press_origin(), i.pointer.latest_pos()));
         let next = step(d, down, released, origin, pos, win);
@@ -74,7 +75,7 @@ impl Ui {
         if ctx.input(|i| i.pointer.primary_released()) { self.finish_drag(None, false); return; }
         let Some(pos) = ctx.input(|i| i.pointer.latest_pos()).filter(|_| d.moving) else { return };
         let title = match &d.what { Held::Pane(Pane::Side) => "Projects".to_string(), Held::Pane(Pane::Slot(i)) => self.view_title(snap, *i), Held::Tab(c, t) => self.sel_title(snap, &Sel::Tab(c.clone(), *t)) };
-        let text = if d.outside { format!("{title}  ·  release to pop out") } else { title };
+        let text = if d.outside && d.what != Held::Pane(Pane::Side) { format!("{title}  ·  release to pop out") } else { title };
         let win = ctx.content_rect();
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dock_drag_ghost")));
         let g = p.layout_no_wrap(text, semibold(12.5), TEXT);
@@ -124,7 +125,7 @@ impl Ui {
                 ui.ctx().set_cursor_icon(if g.row { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
                 ui.painter().rect_filled(g.rect, 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, if r.dragged() { 190 } else { 120 }));
             }
-            if r.dragged() { if let Some(p) = r.interact_pointer_pos() { if let Some(w) = self.panes.resize(g, if g.row { p.x } else { p.y }) { cx.side_w_out = Some(w); } } }
+            if r.dragged() { if let Some(p) = r.interact_pointer_pos() { let to = if g.row { p.x } else { p.y }; trace(|| format!("edge {:?}/{} row={} to {to:.0}", g.path, g.at, g.row)); if let Some(w) = self.panes.resize(g, to) { cx.side_w_out = Some(w); } } }
         }
         for s in &placed.strips { self.strip(ui, snap, s); }
         for (pane, own, _) in &placed.panes {

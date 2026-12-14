@@ -389,6 +389,7 @@ impl Ui {
             if since.elapsed() > Duration::from_millis(700) { self.prefs.panes = self.panes.clone(); self.prefs.save(); self.panes_dirty = None; } else { ui.ctx().request_repaint_after(Duration::from_millis(250)); }
         } else { self.panes_dirty = None; }
         {
+            self.drag_step(ui.ctx());
             self.shortcuts(ui, &snap);
             self.attention = attention(&snap);
             // A chat, new chat, Dev board, Usage, terminal or Git opens in a pane (the inspector gives way); Esc / ✕ closes it.
@@ -412,7 +413,6 @@ impl Ui {
             self.condensed = home.state().condensed;
             home.state().git_open = self.panes.views.iter().find_map(|v| if let Sel::Git(p) = v { Some(self.git_project(&snap, p)) } else { None });
             let home_snap = snap.clone();
-            self.drag_step(ui.ctx());
             let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), docked, solo, &mut |ui, slot| match slot {
                 crate::home::Slot::Bar => { self.home_bar(ui, &snap); vec![] }
                 crate::home::Slot::Filters => { self.home_filters(ui, &snap); vec![] }
