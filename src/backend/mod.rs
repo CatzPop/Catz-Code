@@ -881,7 +881,7 @@ mod tests {
         assert!(triage_question(4, "Waves", "cargo test", "timed out", "  ", &[]).contains("(no output)"));
     }
 
-    /// Spends tokens (five small calls on the saved key, Haiku and Sonnet, about half a cent; ask first): `cargo test helpers_live -- --ignored --nocapture`.
+    /// Spends tokens (seven small calls on the saved key, Haiku and Sonnet, about half a cent; ask first): `cargo test helpers_live -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn helpers_live() {

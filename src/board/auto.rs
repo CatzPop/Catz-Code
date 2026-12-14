@@ -230,10 +230,11 @@ pub fn stage_key(b: &Board, i: usize) -> String { b.stages.get(i).map(|s| s.step
 impl AutoMem {
     /// Stages (indexes) that became finished since the last look: every step [x] and no check, review or fix still under way on any of them.
     /// The first look of a run only records where the board is, so a restart reports nothing for stages that were finished long ago.
+    /// A stage of one step is left out: its step's own note says it all (and a board of one-step stages would get a note per step).
     pub fn newly_done(&mut self, b: &Board) -> Vec<usize> {
         if !b.errors.is_empty() { return vec![]; }
         let settled = |i: usize| b.stages[i].steps.iter().all(|id| !self.gates.get(id).is_some_and(|g| !matches!(g.phase, CheckPhase::Passed | CheckPhase::Paused(_))));
-        let now: Vec<(usize, String)> = (0..b.stages.len()).filter(|&i| !b.stages[i].steps.is_empty() && b.stage_done(i) && settled(i)).map(|i| (i, stage_key(b, i))).collect();
+        let now: Vec<(usize, String)> = (0..b.stages.len()).filter(|&i| b.stages[i].steps.len() >= 2 && b.stage_done(i) && settled(i)).map(|i| (i, stage_key(b, i))).collect();
         let out = match &self.stages_done { None => vec![], Some(prev) => now.iter().filter(|(_, k)| !prev.contains(k)).map(|(i, _)| *i).collect() };
         self.stages_done = Some(now.into_iter().map(|x| x.1).collect());
         out

@@ -55,6 +55,13 @@ pub(super) fn scope_facts(board: &crate::board::Board, id: u32, out: &[String]) 
     v
 }
 
+/// What a stage's wrap-up note is kept under: the project, the stage's step ids and a hash of their titles (a new plan that reuses the
+/// numbers after "Clear all" is another stage).
+pub(super) fn wrap_id(project: &str, b: &crate::board::Board, i: usize) -> String {
+    let titles: String = b.stages.get(i).into_iter().flat_map(|s| s.steps.iter()).filter_map(|id| b.step(*id)).map(|s| s.title.as_str()).collect::<Vec<_>>().join("\n");
+    format!("{project}|{}|{:x}", crate::board::stage_key(b, i), reply_key(&titles))
+}
+
 /// What the plan limits mean for the boards. A limit that just reset (stale) holds nothing.
 pub(super) fn limits_pause(l: &crate::usage::Limits) -> Option<crate::board::Pause> {
     let w = |x: &Option<crate::usage::Limit>| x.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
@@ -148,15 +155,14 @@ impl Backend {
                     (st.id, st.title.clone(), note)
                 }).collect();
                 let q = wrap_question(b.intro.lines().next().unwrap_or("").trim_start_matches("Board:").trim(), if stage.title.is_empty() { "(untitled)" } else { &stage.title }, &steps);
-                let id = format!("{path}|{}", crate::board::stage_key(b, i));
-                self.extras.lock().unwrap().get_or_queue(ExtraKind::Wrap, &id, reply_key(&q), true, || q.clone());
+                self.extras.lock().unwrap().get_or_queue(ExtraKind::Wrap, &wrap_id(path.as_str(), b, i), reply_key(&q), true, || q.clone());
                 self.pump_extras();
             }
         }
         { let x = self.extras.lock().unwrap();
           if x.known.keys().any(|k| k.0 == ExtraKind::Wrap) {
               for (path, b) in boards {
-                  let notes: HashMap<String, String> = (0..b.stages.len()).map(|i| crate::board::stage_key(b, i)).filter_map(|k| x.peek(ExtraKind::Wrap, &format!("{path}|{k}")).map(|t| (k, t.to_string()))).collect();
+                  let notes: HashMap<String, String> = (0..b.stages.len()).filter(|i| b.stage_done(*i)).filter_map(|i| x.peek(ExtraKind::Wrap, &wrap_id(path, b, i)).map(|t| (crate::board::stage_key(b, i), t.to_string()))).collect();
                   if !notes.is_empty() { view.wraps.insert(path.clone(), notes); }
               }
           } }
@@ -231,14 +237,16 @@ impl Backend {
     /// A step's check finished: decide, record it, carry it out. Runs on the job worker.
     pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>, triage: Option<crate::gate::Triage>) {
         let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
+        let failed = !result.passed();
         let action = {
             let mut mem = self.board_mem.lock().unwrap();
             let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id)) else { return };
             m.gate_decide_v(id, crate::gate::End::Finished, Some(result), verdict.as_ref(), triage.as_ref(), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
         };
         self.board_checks_save();
-        // The reviewer wants a person to look at a step its chat had already ticked off: open again, so nothing after it starts.
-        if matches!(verdict, Some(crate::gate::Verdict::Review(_))) && matches!(action, crate::gate::Action::Pause { .. }) {
+        // The reviewer wants a person to look at a step its chat had already ticked off (or its check keeps failing on something flaky):
+        // open again, so nothing after it starts.
+        if crate::gate::reopens(&action, verdict.as_ref(), triage.as_ref(), failed) {
             let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
             if board.step(id).is_some_and(|s| s.status == crate::board::Status::Done) { if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); } }
         }
@@ -393,7 +401,7 @@ impl Backend {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
                 m.gate_begin(id, &crate::board::GateCtx { effort: step.effort.as_deref(), model: None, files: step.files.as_deref(), command: &command }, now_ms());
-                if let Some(g) = m.gates.get_mut(&id) { g.attempt.fixes = 0; }
+                if let Some(g) = m.gates.get_mut(&id) { g.attempt.fixes = 0; g.attempt.reruns = 0; }
             }
             b.board_checks_save();
             b.poke();

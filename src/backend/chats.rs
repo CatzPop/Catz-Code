@@ -91,11 +91,18 @@ Rules:
 6. When you cannot tell, answer review.";
 
 /// The reviewer is in use: a key is saved and the small jobs are set to use it (the API key menu's switch). Never in a read-only copy.
-pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && crate::anthropic::use_api() }
+pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && cached(&JUDGE_ON, crate::anthropic::use_api) }
+/// The switches are small files read on every state pass: one read every few seconds is enough.
+static JUDGE_ON: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+static NEAR_CAP: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+fn cached(slot: &Mutex<Option<(Instant, bool)>>, read: impl FnOnce() -> bool) -> bool {
+    let mut g = slot.lock().unwrap();
+    match *g { Some((at, v)) if at.elapsed() < Duration::from_secs(3) => v, _ => { let v = read(); *g = Some((Instant::now(), v)); v } }
+}
 
 /// The optional helpers on the key (summaries, triage, drafts, filing, wrap-ups) are in use: as the reviewer, and the month's spend is
 /// still under `anthropic::EXTRAS_CAP_SHARE` of the cap. Off = each of them does what the app did without a key.
-pub(super) fn extras_on() -> bool { judge_on() && !crate::anthropic::near_cap() }
+pub(super) fn extras_on() -> bool { judge_on() && !cached(&NEAR_CAP, crate::anthropic::near_cap) }
 
 /// One small call on the key for an optional helper. None = no usable answer (also when the call was refused or failed): the caller falls back.
 fn ask_small(model: &str, system: &str, user: &str, max_tokens: u32) -> Option<String> {
@@ -109,6 +116,8 @@ fn ask_small(model: &str, system: &str, user: &str, max_tokens: u32) -> Option<S
 pub(super) fn notes_file() -> PathBuf { data_dir().join("chat-notes.json") }
 /// A turn that ended longer ago than this gets no note (after a restart only the recent chats are asked about).
 pub(super) const RECAP_FRESH_MS: f64 = 2.0 * 3600e3;
+/// ...and one that ended less than this ago isn't asked about yet.
+pub(super) const RECAP_SETTLE_MS: f64 = 10e3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ExtraKind { Recap, /** which of its project's areas a chat belongs in ("" = none fits) */ Area, /** a finished board stage's wrap-up (id = project path | stage key) */ Wrap }

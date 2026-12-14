@@ -292,6 +292,12 @@ pub enum Triage {
     Flaky(String),
 }
 
+/// A step its chat already ticked off goes back to "in progress" when the gate stops on it for the user with the work unproven: the reviewer
+/// asked for a look, or its check failed and wasn't sent back for a fix (a flaky failure that came twice). Else the next stage would start on it.
+pub fn reopens(action: &Action, verdict: Option<&Verdict>, triage: Option<&Triage>, check_failed: bool) -> bool {
+    matches!(action, Action::Pause { .. }) && (matches!(verdict, Some(Verdict::Review(_))) || (check_failed && matches!(triage, Some(Triage::Flaky(_)))))
+}
+
 /// A failure that looks like no code's fault is run again this many times (per fix round) before the step waits for the user.
 pub const MAX_RERUNS: u32 = 1;
 
@@ -383,6 +389,11 @@ mod tests {
         assert!(matches!(dec(&bad_mine, &b, false, Some(&mine)), Action::Fix { .. }));
         b.apply(&Action::Fix { prompt: String::new() });
         assert_eq!((b.fixes, b.reruns), (1, 0));
+        // A step its chat had ticked off is opened again when the flaky failure pauses it (and when the reviewer asks for a look), not otherwise.
+        let mut again = a.clone(); again.apply(&Action::Recheck);
+        let pause = dec(&bad_mine, &again, true, Some(&flaky));
+        assert!(reopens(&pause, None, Some(&flaky), true) && reopens(&Action::Pause { reason: "x".into() }, Some(&Verdict::Review("y".into())), None, false));
+        assert!(!reopens(&Action::Recheck, None, Some(&flaky), true) && !reopens(&Action::Pause { reason: "x".into() }, None, Some(&mine), true) && !reopens(&Action::Pause { reason: "x".into() }, Some(&Verdict::Unavailable("z".into())), None, false) && !reopens(&Action::Done, Some(&Verdict::Done), None, false));
         // A check that passed or couldn't start isn't triaged.
         assert_eq!(dec(&res(Outcome::Exited(0), &[]), &a, false, Some(&flaky)), Action::Done);
         assert!(matches!(dec(&res(Outcome::NotStarted("no shell".into()), &[]), &a, false, Some(&flaky)), Action::Pause { .. }));
