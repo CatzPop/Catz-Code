@@ -835,6 +835,18 @@ mod tests {
     }
 
     #[test]
+    fn out_of_scope_files_are_matched_to_the_open_steps_that_own_them() {
+        let b = crate::board::parse("# Board: t\n\n# Stage 1: A\n## [~] 1. a\nFiles: src/a.rs\n\n## [~] 2. Enemy waves\nFiles: src/enemy/, ui.rs\n\n## [x] 3. c\nFiles: src/done.rs\n\n## [ ] 4. d\nFiles: src/*.toml\n");
+        let out: Vec<String> = ["src/enemy/wave.rs", "src/done.rs", "docs/readme.md", "src/x/ui.rs", "src/cfg.toml"].iter().map(|s| s.to_string()).collect();
+        let f = super::board_ops::scope_facts(&b, 1, &out);
+        assert_eq!(f.len(), 2);
+        assert!(f[0].contains("src/enemy/wave.rs -> step 2 (Enemy waves, in progress)") && f[0].contains("src/x/ui.rs -> step 2") && f[0].contains("src/cfg.toml -> step 4 (d, to do)") && !f[0].contains("done.rs"), "{}", f[0]);
+        assert!(f[1].contains("src/done.rs, docs/readme.md"), "a finished step no longer owns its files: {}", f[1]);
+        assert!(super::board_ops::scope_facts(&b, 1, &[]).is_empty());
+        assert!(super::board_ops::scope_facts(&b, 2, &["src/enemy/wave.rs".to_string()])[0].contains("no open step owns"), "its own step isn't another step");
+    }
+
+    #[test]
     fn triage_answers_parse() {
         use super::{parse_triage as p, triage_question};
         use crate::gate::Triage as T;

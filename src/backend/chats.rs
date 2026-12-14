@@ -86,8 +86,9 @@ Rules:
 1. done = the last message plainly reports that the whole step was carried out, and nothing in the message or the facts contradicts it. Notes about things only a person can try by hand, optional suggestions, things it left alone on purpose, and work that belongs to other steps all still count as done.
 2. Also done = it could not finish everything, says so, and what is left was handed over: the facts list a follow-up step on the board that needs this one. The step is then closed with a Done/Left note on purpose.
 3. review = any of: part of the step was skipped, stubbed, failed, blocked or left for later with no follow-up step in the facts; it reports failing tests, checks or errors it did not fix; it asks the user something, waits on something, or wants a go-ahead; the step calls for changes and the facts show no file was changed; the message is about something other than this step; the message only says it is done without saying what was done.
-4. Trust the measured facts over the message. A file changed outside the step's own files is worth a mention only when it looks like the wrong work was done.
-5. When you cannot tell, answer review.";
+4. Trust the measured facts over the message.
+5. Files changed outside the step's own: fine when no open step owns them. When the facts say a changed file belongs to another step that isn't done, answer review and name that step and file, unless the message itself explains the edit as a small necessary touch (an import, a registration line, a shared type or constant).
+6. When you cannot tell, answer review.";
 
 /// The reviewer is in use: a key is saved and the small jobs are set to use it (the API key menu's switch). Never in a read-only copy.
 pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && crate::anthropic::use_api() }
