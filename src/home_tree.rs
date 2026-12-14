@@ -209,7 +209,7 @@ fn project_menu(ui: &mut Ui, out: &mut Vec<HomeAction>, path: &str, name: &str, 
     if ui.button("New chat here").clicked() { out.push(HomeAction::NewChat { project: Some(path.to_string()) }); ui.close(); }
     if ui.button("Add area…").clicked() { out.push(HomeAction::EditArea { project: path.to_string(), path: None }); ui.close(); }
     if ui.button("Rename…").clicked() { out.push(HomeAction::RenameProject { path: path.to_string(), name: name.to_string() }); ui.close(); }
-    // sorted by recent use (••• menu): the user's own order isn't shown, so it can't be moved
+    // a project with no chats is sorted by last use: moving it would show nothing
     if movable {
         ui.separator();
         for (label, dir) in [("Move to top", -2), ("Move up", -1), ("Move down", 1), ("Move to bottom", 2)] {
@@ -300,7 +300,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     for pb in &layout.projects {
         let r = rr(pb.rect);
         if !r.intersects(clip) { continue; }
-        let rsp = ui.interact(r, idb.with(("project", &pb.path)), if pb.path.is_empty() || st.sort_recent { Sense::click() } else { Sense::click_and_drag() }).on_hover_cursor(CursorIcon::PointingHand);
+        let rsp = ui.interact(r, idb.with(("project", &pb.path)), if pb.path.is_empty() || pb.quiet { Sense::click() } else { Sense::click_and_drag() }).on_hover_cursor(CursorIcon::PointingHand);
         let hot = rsp.hovered() || rsp.contains_pointer();
         let cy = r.center().y;
         let top = if pb.needs > 0 { YOU } else if pb.working > 0 { BUSY } else if pb.waiting > 0 { crate::look::CYAN } else { DONE };
@@ -345,7 +345,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Project(pb.path.clone())) { out.push(a); } }
         if rsp.dragged() { ui.set_cursor_icon(CursorIcon::Grabbing); proj_drag = Some(pb.path.clone()); }
         if rsp.drag_stopped() { proj_drop = ui.input(|i| i.pointer.latest_pos()).map(|q| (pb.path.clone(), q.y - off.y)); }
-        if !pb.path.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &pb.path, &pb.name, !st.sort_recent)); }
+        if !pb.path.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &pb.path, &pb.name, !pb.quiet)); }
     }
 
     // "No chats · N" caption above the projects without chats: a click folds them away
@@ -716,7 +716,7 @@ mod tests {
 
     #[test]
     fn summaries_and_subtitles() {
-        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, unseen: 0, selected: false, folded: false, git: None, scale: 1.0 };
+        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, unseen: 0, quiet: false, selected: false, folded: false, git: None, scale: 1.0 };
         let v: Vec<String> = summary_pieces(&pb).into_iter().map(|x| x.0).collect();
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;

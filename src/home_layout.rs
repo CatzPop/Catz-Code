@@ -158,7 +158,7 @@ impl GitLine {
 }
 
 #[derive(Clone, Debug)]
-pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, /** finished chats not looked at yet (`ChatBox.unseen`) */ pub unseen: usize, pub selected: bool, /** its areas and chats are folded away (a click on the row) */ pub folded: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
+pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, /** finished chats not looked at yet (`ChatBox.unseen`) */ pub unseen: usize, /** no chats: sits under the "No chats" caption, sorted by last use (not draggable) */ pub quiet: bool, pub selected: bool, /** its areas and chats are folded away (a click on the row) */ pub folded: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
 impl ProjectBox {
     fn k(&self) -> f32 { if self.scale > 0.0 { self.scale } else { 1.0 } }
     fn git_w(&self) -> f32 { self.git.as_ref().map_or(0.0, |g| g.zone_w() * self.k()) }
@@ -351,8 +351,6 @@ pub struct HomeState {
     pub unseen: HashSet<String>,
     /// Projects with no chats are folded under their caption (ui-prefs `quietFolded`).
     pub quiet_folded: bool,
-    /// Projects sorted by when a chat was last started there, newest first (ui-prefs `sortRecent`); off = the user's own order (drag / Move menu).
-    pub sort_recent: bool,
     /// Code tab: the file picked per chat, and the tool call each running chat is typing (set by the app each frame).
     pub code: crate::ui::code_view::CodeUi,
     pub code_live: std::sync::Arc<HashMap<String, crate::chat::LiveView>>,
@@ -529,7 +527,7 @@ impl Layout {
     pub fn k(&self) -> f32 { if self.scale > 0.0 { self.scale } else { 1.0 } }
     /// Drag-reorder of a project box released (or hovering) at layout y: Some((project to go before or None = end, y of the drop line)); None = no move.
     pub fn project_drop(&self, from: &str, y: f32) -> Option<(Option<String>, f32)> {
-        let ps: Vec<&ProjectBox> = self.projects.iter().filter(|p| !p.path.is_empty()).collect();
+        let ps: Vec<&ProjectBox> = self.projects.iter().filter(|p| !p.path.is_empty() && !p.quiet).collect();
         let i = ps.iter().position(|p| p.path == from)?;
         let j = ps.iter().position(|p| y < p.rect.center().y).unwrap_or(ps.len());
         if j == i || j == i + 1 { return None; }
@@ -630,12 +628,6 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
         let key = crate::backend::project_key(&snap.projects, &s.cwd).unwrap_or_default();
         let (area, part) = split_topic(snap.chat_topics.get(&s.session_id).map(|s| s.as_str()).unwrap_or(""));
         by_proj.entry(key).or_default().push(Item { s, status: status_of(s), area, part });
-    }
-    if st.sort_recent {
-        // newest chat start first (not its activity: a working chat never makes the projects jump); projects without chats keep their own order
-        let mut last: HashMap<String, f64> = HashMap::new();
-        for s in &snap.sessions { if let Some(k) = crate::backend::project_key(&snap.projects, &s.cwd) { let t = last.entry(k).or_default(); *t = t.max(s.started_at); } }
-        order.sort_by(|a, b| last.get(&b.0).copied().unwrap_or(0.0).total_cmp(&last.get(&a.0).copied().unwrap_or(0.0)));
     }
     if by_proj.contains_key("") { order.push((String::new(), "Other".into())); }
     if let Some(pf) = &st.project { order.retain(|(k, _)| k == pf); }
@@ -811,12 +803,14 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             }
         }
         let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
-        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, unseen: items.iter().filter(|it| c.st.unseen.contains(&it.s.session_id)).count(), selected, folded, git, scale: k };
+        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, quiet: false, unseen: items.iter().filter(|it| c.st.unseen.contains(&it.s.session_id)).count(), selected, folded, git, scale: k };
         if !key.is_empty() { l.news.push(NewBox { project: key.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
         y += P_GAP * k;
     }
     // projects with no chats: under a "No chats · N" caption that folds them away, then plain project rows (same look as the busy ones, "quiet" summary, + new chat)
+    // last used first (newest Claude Code transcript in the project, `Snapshot.project_used`); projects with chats keep the user's own order
+    quiet.sort_by(|a, b| c.snap.project_used.get(&b.0).copied().unwrap_or(0.0).total_cmp(&c.snap.project_used.get(&a.0).copied().unwrap_or(0.0)));
     if !quiet.is_empty() {
         l.quiet_bar = Some(QuietBar { rect: Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, CAPT_H * k)), count: quiet.len(), folded: c.st.quiet_folded });
         y += (CAPT_H + 4.0) * k;
@@ -824,7 +818,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
     for (qk, n) in quiet.iter().filter(|_| !c.st.quiet_folded) {
         let prect = Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, P_H * k));
         let git = c.snap.git.get(qk).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
-        let pb = ProjectBox { path: qk.clone(), name: n.clone(), rect: prect, bottom: prect.max.y, needs: 0, working: 0, waiting: 0, finished: 0, planned: planned_parts(c.snap, qk).len(), unseen: 0, selected: c.st.sel_project.as_deref() == Some(qk.as_str()), folded: false, git, scale: k };
+        let pb = ProjectBox { path: qk.clone(), name: n.clone(), rect: prect, bottom: prect.max.y, needs: 0, working: 0, waiting: 0, finished: 0, planned: planned_parts(c.snap, qk).len(), unseen: 0, quiet: true, selected: c.st.sel_project.as_deref() == Some(qk.as_str()), folded: false, git, scale: k };
         if !qk.is_empty() { l.news.push(NewBox { project: qk.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
         y += (P_STEP + P_GAP) * k;
@@ -886,7 +880,7 @@ mod tests {
     fn project_drop_positions() {
         let mut l = Layout::default();
         for (i, n) in ["a", "b", "c"].iter().enumerate() {
-            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, unseen: 0, selected: false, folded: false, git: None, scale: 1.0 });
+            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, unseen: 0, quiet: false, selected: false, folded: false, git: None, scale: 1.0 });
         }
         assert_eq!(l.project_drop("a", 140.0).map(|x| x.0), Some(Some("c".into())));
         assert_eq!(l.project_drop("a", 500.0).map(|x| x.0), Some(None));
@@ -1248,16 +1242,17 @@ mod tests {
         let f = build(&snap, &HashMap::new(), &st, 900.0, home_demo::NOW);
         assert_eq!(f.projects.len(), l.projects.len() - quiet.len(), "folded: only the caption is left");
         assert!(f.quiet_bar.as_ref().is_some_and(|b| b.folded && b.count == quiet.len()));
-        // recent sort: the project whose chat started last comes first
+        // the projects with chats keep the saved order; the quiet ones go by last use, newest first
         st.quiet_folded = false;
         let mut sn = snap.clone();
-        let last = l.projects.iter().rev().find(|p| l.chats.iter().any(|c| c.project == p.path)).unwrap().path.clone();
-        let id = l.chats.iter().find(|c| c.project == last).unwrap().id.clone();
-        for s in sn.sessions.iter_mut() { if s.session_id == id { s.started_at = home_demo::NOW; } }
-        st.sort_recent = true;
+        let used: HashMap<String, f64> = quiet.iter().enumerate().map(|(i, p)| (p.path.clone(), i as f64)).collect(); // the last one was used most recently
+        sn.project_used = std::sync::Arc::new(used);
         let r = build(&sn, &HashMap::new(), &st, 900.0, home_demo::NOW);
-        assert_eq!(r.projects[0].path, last);
-        assert!(r.projects.iter().skip_while(|p| r.chats.iter().any(|c| c.project == p.path)).all(|p| !r.chats.iter().any(|c| c.project == p.path)), "quiet ones stay below");
+        let busy = |l: &Layout| l.projects.iter().filter(|p| !p.quiet).map(|p| p.path.clone()).collect::<Vec<_>>();
+        assert_eq!(busy(&r), busy(&l), "projects with chats: the user's own order");
+        let q: Vec<String> = r.projects.iter().filter(|p| p.quiet).map(|p| p.path.clone()).collect();
+        assert_eq!(q, quiet.iter().rev().map(|p| p.path.clone()).collect::<Vec<_>>());
+        assert!(r.projects.iter().skip_while(|p| !p.quiet).all(|p| p.quiet), "quiet ones stay below");
     }
 
     #[test]

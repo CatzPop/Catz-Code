@@ -140,6 +140,8 @@ pub struct Snapshot {
     pub uncommitted: HashMap<String, usize>,
     /// Saved token totals (`history.rs`) per board step and per area.
     pub tokens: Arc<TokenTotals>,
+    /// Project path -> when it was last used (ms): its newest Claude Code transcript, or a chat in this snapshot. Sorts the sidebar's "No chats" projects.
+    pub project_used: Arc<HashMap<String, f64>>,
 }
 
 /// What one chat changed: every path it touched (project-relative, lower case, `/`) and the ones its step's `Files:` line doesn't cover.

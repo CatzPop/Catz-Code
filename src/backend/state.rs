@@ -38,6 +38,29 @@ pub(super) fn level_of(s: &Sess, sum: Option<&Summary>) -> (Level, String) {
 }
 
 /// The project (its path as listed in `projects`) a folder belongs to: exact match, else the deepest project that contains it.
+/// Project path -> last use (ms): the newest `*.jsonl` in its `~/.claude/projects/<cwd with every non-alphanumeric as '-'>` folder (re-read at most once a minute),
+/// or a newer chat in `sessions`.
+fn project_used(projects: &[Project], sessions: &[SessionView]) -> Arc<HashMap<String, f64>> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, HashMap<String, f64>)>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if c.as_ref().is_none_or(|(t, m)| t.elapsed() > std::time::Duration::from_secs(60) || projects.iter().any(|p| !m.contains_key(&p.path))) {
+        let root = crate::util::projects_dir();
+        let m = projects.iter().map(|p| {
+            let dir: String = p.path.trim_end_matches(['/', '\\']).chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
+            let newest = fs::read_dir(root.join(dir)).into_iter().flatten().flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+                .filter_map(|e| e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64() * 1000.0).fold(0.0, f64::max);
+            (p.path.clone(), newest)
+        }).collect();
+        *c = Some((std::time::Instant::now(), m));
+    }
+    let mut m = c.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+    drop(c);
+    for s in sessions { if let Some(k) = project_key(projects, &s.cwd) { let t = m.entry(k).or_default(); *t = t.max(s.last_ts.max(s.started_at)); } }
+    Arc::new(m)
+}
+
 pub fn project_key(projects: &[Project], cwd: &str) -> Option<String> {
     let c = norm_path(cwd);
     projects.iter().filter(|p| { let n = norm_path(&p.path); !n.is_empty() && (c == n || c.starts_with(&format!("{n}\\"))) })
@@ -754,7 +777,8 @@ impl Backend {
         let (git_sig, git) = { let c = self.git_out.lock().unwrap(); (c.0, c.1.clone()) };
         let uncommitted = super::gitops::uncommitted(&out, &projects, &changes, &git);
         let tokens = Arc::new(token_totals(&out, &projects, &chat_topics, &self.history_sessions.lock().unwrap()));
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
+        let project_used = project_used(&projects, &out);
+        let snap = Snapshot { project_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
