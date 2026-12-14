@@ -159,10 +159,11 @@ pub fn details(dir: &str, files: &[String]) -> std::collections::HashMap<String,
 }
 
 const DIFF_LINES: usize = 600;
-fn capped(text: &str) -> String {
+fn capped(text: &str) -> String { capped_at(text, DIFF_LINES) }
+fn capped_at(text: &str, max: usize) -> String {
     let n = text.lines().count();
-    if n <= DIFF_LINES { return text.to_string(); }
-    format!("{}\n… {} more lines", text.lines().take(DIFF_LINES).collect::<Vec<_>>().join("\n"), n - DIFF_LINES)
+    if n <= max { return text.to_string(); }
+    format!("{}\n… {} more lines", text.lines().take(max).collect::<Vec<_>>().join("\n"), n - max)
 }
 
 /// The diff of one changed file (a path from `Status.files`) against HEAD; an untracked file is shown as all added, a folder as a list.
@@ -225,6 +226,56 @@ pub fn merge(dir: &str) -> Result<(), String> {
     }
 }
 
+/// One commit of the Git pane's History tab. `at` = commit time (ms since the epoch); `pushed` = the branch's remote has it
+/// (false for every commit when the branch tracks no remote).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Commit { pub sha: String, pub short: String, pub subject: String, pub body: String, pub author: String, pub at: u64, pub parents: usize, pub pushed: bool }
+
+const LOG_FORMAT: &str = "%H%x1f%h%x1f%P%x1f%an%x1f%ct%x1f%s%x1f%b%x1e";
+/// Parse `git log --format=LOG_FORMAT` (records end in 0x1e, fields split by 0x1f). `pushed` is left false.
+pub fn parse_log(out: &str) -> Vec<Commit> {
+    out.split('\x1e').filter_map(|rec| {
+        let f: Vec<&str> = rec.trim_start_matches(['\n', '\r']).splitn(7, '\x1f').collect();
+        if f.len() < 6 || f[0].is_empty() { return None; }
+        Some(Commit { sha: f[0].into(), short: f[1].into(), parents: f[2].split_whitespace().count(), author: f[3].into(), at: f[4].trim().parse::<u64>().unwrap_or(0) * 1000, subject: f[5].into(), body: f.get(6).map_or(String::new(), |b| b.trim().to_string()), pushed: false })
+    }).collect()
+}
+
+/// The commits the branch's remote doesn't have yet (full shas). None = git couldn't tell (no remote branch, or it is gone).
+fn unpushed(dir: &str) -> Option<std::collections::HashSet<String>> {
+    let mut c = git(dir, true); c.args(["--no-optional-locks", "rev-list", "@{u}..HEAD"]);
+    run(c, 20).ok().map(|o| o.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+}
+
+/// The last `n` commits of the current branch, newest first, each marked pushed or not (`upstream` = the branch tracks a remote). Reads only.
+pub fn log(dir: &str, n: usize, upstream: bool) -> Vec<Commit> {
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "log", &format!("-{n}"), &format!("--format={LOG_FORMAT}")]);
+    let mut v = run(c, 30).map(|o| parse_log(&o)).unwrap_or_default();
+    if upstream && let Some(mine) = unpushed(dir) { for x in &mut v { x.pushed = !mine.contains(&x.sha); } }
+    v
+}
+
+/// What one commit changed (the patch, no header), cut at `COMMIT_LINES` lines. Reads only.
+pub fn show(dir: &str, sha: &str) -> String {
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "show", "--no-color", "--format=", "--first-parent", sha]);
+    match run(c, 30) { Ok(t) if t.trim().is_empty() => "No file changes in this commit.".into(), Ok(t) => capped_at(&t, COMMIT_LINES), Err(e) => format!("git: {e}") }
+}
+const COMMIT_LINES: usize = 2000;
+
+/// Undo the last commit and keep its changes (`reset --soft HEAD~1`): only for an ordinary commit (one parent) the remote doesn't have yet,
+/// so nothing pushed is ever rewritten. Ok = the undone commit's subject.
+pub fn undo_last(dir: &str, upstream: bool) -> Result<String, String> {
+    let mut c = git(dir, false); c.args(["log", "-1", &format!("--format={LOG_FORMAT}")]);
+    let head = parse_log(&run(c, 20)?).into_iter().next().ok_or("No commit to undo")?;
+    if head.parents != 1 { return Err("Only an ordinary commit can be undone here (this one is the first commit or a merge)".into()); }
+    if upstream && !unpushed(dir).ok_or("Can't tell whether that commit is pushed (the remote branch is gone?), so it isn't undone")?.contains(&head.sha) { return Err("That commit is already pushed; undoing it here would rewrite the remote's history".into()); }
+    let mut r = git(dir, false); r.args(["reset", "--soft", "HEAD~1"]);
+    run(r, 30)?;
+    Ok(head.subject)
+}
+
 /// "4m ago" for the popover's "Fetched" row.
 pub fn ago(now_ms: f64, at_ms: u64) -> String {
     if at_ms == 0 { return "never".into(); }
@@ -243,6 +294,15 @@ mod tests {
         assert_eq!((s.branch.as_str(), s.upstream, s.ahead, s.behind, s.conflicts), ("feat/x", true, 2, 3, 1));
         assert_eq!(s.files, ["src/main.rs", "new name.rs", "both.rs", "notes/"]);
         assert!(s.diverged() && !s.clean());
+    }
+
+    #[test]
+    fn parses_log_records() {
+        let out = "aaa\x1fa1\x1fp1\x1fAnn\x1f1700000000\x1ffix: one\x1fbody line\n\n\x1e\nbbb\x1fb2\x1fp1 p2\x1fBob\x1f1700000100\x1fMerge x\x1f\x1e\n";
+        let v = parse_log(out);
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].sha.as_str(), v[0].short.as_str(), v[0].parents, v[0].author.as_str(), v[0].at, v[0].subject.as_str(), v[0].body.as_str()), ("aaa", "a1", 1, "Ann", 1_700_000_000_000, "fix: one", "body line"));
+        assert_eq!((v[1].parents, v[1].body.as_str()), (2, ""));
     }
 
     #[test]
@@ -333,7 +393,17 @@ mod tests {
         assert!(commit_all(&one, "second").unwrap().ends_with("second"));
         let s = status(&one, &repo).unwrap();
         assert_eq!((s.ahead, s.behind, s.changed()), (1, 0, 0));
+        // history: the new commit is not pushed, the first is; undo keeps the change, then commit it again
+        let l = log(&one, 10, true);
+        assert_eq!(l.iter().map(|c| (c.subject.as_str(), c.pushed)).collect::<Vec<_>>(), [("second", false), ("first", true)]);
+        assert!(show(&one, &l[0].sha).contains("+2"));
+        assert_eq!(undo_last(&one, true).unwrap(), "second");
+        let s = status(&one, &repo).unwrap();
+        assert_eq!((s.ahead, s.changed()), (0, 1));
+        assert!(undo_last(&one, true).unwrap_err().contains("first commit"), "the root commit is never undone");
+        commit_all(&one, "second").unwrap();
         push(&one).unwrap();
+        assert!(undo_last(&one, true).unwrap_err().contains("pushed"), "a pushed commit is never undone");
         assert!(status(&one, &repo).unwrap().clean());
         // behind: someone else pushes; known only after a fetch
         g(&b, &["clone", "remote.git", "two"]);

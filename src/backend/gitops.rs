@@ -7,7 +7,7 @@ use crate::git;
 
 /// What the Git pane's buttons ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change with this message */ Commit(String), /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>) }
+pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change with this message */ Commit(String), /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>), /** undo the last commit, keep its changes (never a pushed one) */ Undo }
 
 /// What the Git pane shows beyond `git::Status`: per changed file its mark and line counts. `sig` = the status it was made for.
 #[derive(Clone, Debug)]
@@ -20,6 +20,13 @@ static DETAILS: std::sync::LazyLock<Mutex<HashMap<String, Slot<Arc<GitDetail>>>>
 static DIFFS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<GitDiff>>>> = std::sync::LazyLock::new(Default::default);
 /// Commit-message drafts per project: `busy` while one is written, `value` = a finished one the pane hasn't taken yet.
 static DRAFTS: std::sync::LazyLock<Mutex<HashMap<String, Slot<String>>>> = std::sync::LazyLock::new(Default::default);
+/// The History tab's commits per project (`sig` = the status they were read for) and each commit's patch ((project, sha), never stale).
+static LOGS: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Commit>>)>>>> = std::sync::LazyLock::new(Default::default);
+static SHOWS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<Arc<String>>>>> = std::sync::LazyLock::new(Default::default);
+/// When the open Git pane last asked for a fresh status of its project (so the counts are seconds old, not the tick's 10-30 s).
+static WATCHED: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> = std::sync::LazyLock::new(Default::default);
+const WATCH_EVERY: Duration = Duration::from_secs(3);
+const LOG_LEN: usize = 60;
 /// How long what the pane shows may be before it is read again (a file edited again changes no status, only its diff).
 const DETAIL_MAX_AGE: Duration = Duration::from_secs(4);
 
@@ -137,6 +144,59 @@ impl Backend {
         have
     }
 
+    /// The open Git pane calls this every frame: re-reads its project's status on a thread at most every `WATCH_EVERY`.
+    pub fn git_watch(&self, project: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        { let mut w = WATCHED.lock().unwrap(); if w.get(project).is_some_and(|t| t.elapsed() < WATCH_EVERY) { return; } w.insert(project.to_string(), Instant::now()); }
+        if self.git_busy.lock().unwrap().contains_key(project) { return; }
+        let (me, p) = (self.arc(), project.to_string());
+        std::thread::spawn(move || me.git_refresh(&p));
+    }
+
+    /// The History tab's last commits of a project (None until the first read). Re-read on a thread when the status changed or after 15 s.
+    pub fn git_log(&self, project: &str, st: &git::Status) -> Option<Arc<Vec<git::Commit>>> {
+        let sig = status_sig(st);
+        let (have, start) = {
+            let mut m = LOGS.lock().unwrap();
+            let slot = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false });
+            let stale = slot.value.as_ref().is_none_or(|(s, at, _)| *s != sig || at.elapsed() > Duration::from_secs(15));
+            let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
+            if start { slot.busy = true; }
+            (slot.value.as_ref().map(|v| v.2.clone()), start)
+        };
+        if start {
+            let (me, p, up) = (self.arc(), project.to_string(), st.upstream);
+            std::thread::spawn(move || {
+                let v = git::log(&p, LOG_LEN, up);
+                LOGS.lock().unwrap().insert(p, Slot { value: Some((sig, Instant::now(), Arc::new(v))), busy: false });
+                (me.repaint)();
+            });
+        }
+        have
+    }
+
+    /// The patch of one commit (read once on a thread; a commit never changes).
+    pub fn git_show(&self, project: &str, sha: &str) -> Option<Arc<String>> {
+        let key = (project.to_string(), sha.to_string());
+        let start = {
+            let mut m = SHOWS.lock().unwrap();
+            if let Some(s) = m.get(&key) { return s.value.clone(); }
+            if m.len() > 24 { m.clear(); }
+            let start = !PASSIVE.load(Ordering::Relaxed);
+            m.insert(key.clone(), Slot { value: None, busy: start });
+            start
+        };
+        if start {
+            let me = self.arc();
+            std::thread::spawn(move || {
+                let t = git::show(&key.0, &key.1);
+                SHOWS.lock().unwrap().insert(key, Slot { value: Some(Arc::new(t)), busy: false });
+                (me.repaint)();
+            });
+        }
+        None
+    }
+
     /// "Draft": write a commit subject for `paths` (as in `Status.files`) from their diff, on a thread, with one Haiku call on the API key.
     /// The pane picks it up with `git_draft_take`. Nothing is committed here.
     pub fn git_draft(&self, project: &str, paths: Vec<String>) {
@@ -162,7 +222,7 @@ impl Backend {
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) => "Committing…" };
+        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) => "Committing…", GitOp::Undo => "Undoing…" };
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
         (self.repaint)();
         let (me, p) = (self.arc(), project.to_string());
@@ -174,6 +234,7 @@ impl Backend {
                 GitOp::Merge => git::merge(&p).map(|_| "Merged".into()),
                 GitOp::Commit(msg) => git::commit_all(&p, msg).map(|l| format!("Committed {l}")),
                 GitOp::CommitPaths(msg, paths) => git::commit_paths(&p, msg, paths).map(|l| format!("Committed {l}")),
+                GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(&p).is_none_or(|s| s.upstream); git::undo_last(&p, up).map(|s| format!("Undid \"{s}\"; its changes are back in the list")) }
             };
             me.git_busy.lock().unwrap().remove(&p);
             me.git_refresh(&p);
