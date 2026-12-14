@@ -566,20 +566,27 @@ impl Ui {
     /// rarely used items, then Restart to update, Pause all, Usage, Dev board, and the slim plan meters (a click drops the full ones down).
     fn home_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: view options, settings, add a project, restart");
-        egui::Popup::menu(&r).show(|ui| {
-            ui.set_min_width(230.0);
-            if ui.button(if self.prefs.hide_done { "◉ Hide closed chats" } else { "○ Hide closed chats" }).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); ui.close(); }
-            if ui.button(if self.condensed { "◉ Condense chats" } else { "○ Condense chats" }).on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); ui.close(); }
+        // Rows with painted icons; the view switches flip in place and keep the menu open, the actions close it.
+        let mid = egui::Id::new("home_more_menu");
+        if self.demo.as_deref() == Some("more") { egui::Popup::open_id(ui.ctx(), mid); }
+        egui::Popup::menu(&r).id(mid).align(egui::RectAlign::BOTTOM_END).gap(4.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(260.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            menu_caption(ui, "VIEW");
+            if menu_row(ui, MenuIcon::Eye, "Hide closed chats", MenuEnd::Switch(self.prefs.hide_done)).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
+            if menu_row(ui, MenuIcon::Rows, "Condense chats", MenuEnd::Switch(self.condensed)).on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); }
             let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
-            ui.menu_button(format!("Show: {}", cur.unwrap_or_else(|| "all projects".into())), |ui| {
+            let sr = menu_row(ui, MenuIcon::Folder, "Show", MenuEnd::Value(cur.as_deref().unwrap_or("All projects")));
+            egui::containers::menu::SubMenu::new().show(ui, &sr, |ui| {
+                ui.set_min_width(200.0);
                 if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); ui.close(); }
                 for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); ui.close(); } }
             });
-            ui.separator();
-            if ui.button("Settings…").on_hover_text("Sound, sidebar size, start with Windows, phone, API key").clicked() { self.open_settings(0); ui.close(); }
-            if ui.button("+ Add a project…").clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
-            ui.separator();
-            if ui.button("Restart Catz Code").on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
+            ui.add_space(3.0); ui.separator(); ui.add_space(1.0);
+            menu_caption(ui, "APP");
+            if menu_row(ui, MenuIcon::Gear, "Settings…", MenuEnd::None).on_hover_text("Sound, sidebar size, start with Windows, phone, API key").clicked() { self.open_settings(0); ui.close(); }
+            if menu_row(ui, MenuIcon::Plus, "Add a project…", MenuEnd::None).clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
+            if menu_row(ui, MenuIcon::Restart, "Restart Catz Code", MenuEnd::None).on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
         });
         if crate::UPDATE_READY.load(std::sync::atomic::Ordering::Relaxed) && button(ui, "Restart to update", Btn::Primary, true).on_hover_text("A newer build is ready. Running chats keep going and reconnect.").clicked() {
             crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst);
