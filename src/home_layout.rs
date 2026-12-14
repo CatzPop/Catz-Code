@@ -722,7 +722,8 @@ fn chat_vine(cb: &ChatBox) -> FibreKind { if cb.failed { FibreKind::Fail } else 
 fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>, d: &Dims) {
     let k = d.scale;
     let side_w = d.width;
-    let mut y = 8.0 * k;
+    // the "No chats yet" / "No chats match" line is painted at the top: rows and chips start under it
+    let mut y = if l.empty || l.no_match { 30.0 * k } else { 8.0 * k };
     let mut quiet: Vec<(String, String)> = vec![];
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     for (key, name) in order {
@@ -1118,6 +1119,11 @@ mod tests {
         std::sync::Arc::make_mut(&mut s.topics).add(&empty.path, "Fresh area").unwrap();
         let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
         assert!(l.projects.iter().any(|p| p.path == empty.path) && l.areas.iter().any(|a| a.project == empty.path && a.path == "Fresh area" && a.count == 0));
+        // no chats at all: the chips start under the "No chats yet" line, not on it
+        let (mut s, _) = demo();
+        s.sessions = Default::default(); s.plans = Default::default();
+        let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
+        assert!(l.empty && !l.quiet.is_empty() && l.quiet.iter().map(|q| q.rect).chain(l.projects.iter().map(|p| p.rect)).all(|r| r.min.y >= 28.0), "chips and rows sit below the message");
     }
 
     #[test]
