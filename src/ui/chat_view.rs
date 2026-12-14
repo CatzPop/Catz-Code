@@ -173,6 +173,7 @@ impl Ui {
             if can_type {
                 if self.composer(ui, id, busy, busy, |_| {}) {
                     let text = self.drafts.remove(id).unwrap_or_default();
+                    let text = self.with_paths(id, text);
                     let images = self.attach.remove(id).unwrap_or_default();
                     let cwd = s.as_ref().map(|s| s.cwd.as_str());
                     let t = text.trim();

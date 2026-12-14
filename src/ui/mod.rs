@@ -154,6 +154,12 @@ pub struct Ui {
     att_tx: std::sync::mpsc::Sender<(String, Result<crate::attach::Image, String>)>,
     att_rx: std::sync::mpsc::Receiver<(String, Result<crate::attach::Image, String>)>,
     att_busy: Arc<std::sync::atomic::AtomicUsize>, // decodes in flight
+    /// Files and folders (not images) waiting to go with the next message, per composer key: (path, is folder).
+    /// Sent as a list of paths under the text; Claude reads them from disk.
+    att_paths: HashMap<String, Vec<(std::path::PathBuf, bool)>>,
+    /// What the 📎 Files… / Folder… dialogs picked (they run off the UI thread): (composer key, paths).
+    pick_tx: std::sync::mpsc::Sender<(String, Vec<std::path::PathBuf>)>,
+    pick_rx: std::sync::mpsc::Receiver<(String, Vec<std::path::PathBuf>)>,
     /// Extra folders for the chat on the new-chat screen (besides the project folder).
     new_dirs: Vec<String>,
     /// Folders picked in the (threaded) folder dialog: (None = new chat | Some(session id), folders).
@@ -278,8 +284,9 @@ impl Ui {
         let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
+        let (pick_tx, pick_rx) = std::sync::mpsc::channel();
         Ui { b, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
-            attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
+            attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
