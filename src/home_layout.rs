@@ -45,7 +45,6 @@ pub const SIDE_DEL: f32 = 16.0;
 pub const CHIP_H: f32 = 20.0;
 const PILL_H: f32 = 16.0;
 const PILL_NEW_W: f32 = 40.0;
-const PILL_AREA_W: f32 = 38.0;
 /// The sidebar's size slider: every row height, font, dot, badge and hit area is the base number times this (ui-prefs `sideScale`).
 pub const SCALE_MIN: f32 = 1.0;
 pub const SCALE_MAX: f32 = 1.8;
@@ -157,21 +156,18 @@ impl GitLine {
 }
 
 #[derive(Clone, Debug)]
-pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, pub selected: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
+pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, pub selected: bool, /** its areas and chats are folded away (a click on the row) */ pub folded: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
 impl ProjectBox {
     fn k(&self) -> f32 { if self.scale > 0.0 { self.scale } else { 1.0 } }
     fn git_w(&self) -> f32 { self.git.as_ref().map_or(0.0, |g| g.zone_w() * self.k()) }
-    /// The git badges at the row's right end (a click opens the git popover). None = not in a git repo.
-    pub fn git_rect(&self) -> Option<Rect> { self.git.as_ref().map(|_| Rect::from_min_max(pos2(self.rect.max.x - self.git_w(), self.rect.min.y), self.rect.max)) }
-    fn pill_right(&self) -> f32 { self.rect.max.x - if self.git.is_some() { self.git_w() + 4.0 * self.k() } else { 6.0 * self.k() } }
-    /// The "+ Area" pill (shown while the pointer is on the row), left of the git badges.
-    pub fn add_area_rect(&self) -> Rect { let (r, k) = (self.pill_right(), self.k()); Rect::from_min_size(pos2(r - PILL_AREA_W * k, self.rect.center().y - PILL_H * k / 2.0), vec2(PILL_AREA_W * k, PILL_H * k)) }
-    /// The "+ chat" pill (new chat in this project), left of "+ Area".
-    pub fn new_chat_rect(&self) -> Rect { let k = self.k(); let r = self.pill_right() - (PILL_AREA_W + 4.0) * k; Rect::from_min_size(pos2(r - PILL_NEW_W * k, self.rect.center().y - PILL_H * k / 2.0), vec2(PILL_NEW_W * k, PILL_H * k)) }
+    /// Room the git badges take, just left of the "+ chat" pill (the painter draws them right after the name and counts; this reserves the space and is the hit area in tests).
+    pub fn git_rect(&self) -> Option<Rect> { let k = self.k(); self.git.as_ref().map(|_| { let r = self.rect.max.x - (6.0 + PILL_NEW_W + 4.0) * k; Rect::from_min_max(pos2(r - self.git_w(), self.rect.min.y), pos2(r, self.rect.max.y)) }) }
+    /// The "+ chat" pill (new chat in this project), at the row's right end (shown while the pointer is on the row).
+    pub fn new_chat_rect(&self) -> Rect { let k = self.k(); let r = self.rect.max.x - 6.0 * k; Rect::from_min_size(pos2(r - PILL_NEW_W * k, self.rect.center().y - PILL_H * k / 2.0), vec2(PILL_NEW_W * k, PILL_H * k)) }
 }
 
 #[derive(Clone, Debug)]
-pub struct AreaBox { pub project: String, pub path: String, pub label: String, pub rect: Rect, pub count: usize, pub status: Status, /** input + output tokens of the area (0 = none saved) */ pub tokens: u64 }
+pub struct AreaBox { pub project: String, pub path: String, pub label: String, pub rect: Rect, pub count: usize, pub status: Status, /** its chats are folded away (a click on the caption) */ pub folded: bool, /** input + output tokens of the area (0 = none saved) */ pub tokens: u64 }
 
 #[derive(Clone, Debug)]
 pub struct ChatBox {
@@ -293,6 +289,8 @@ pub struct Layout {
     pub links: Vec<LinkRoute>,
     /// Links whose chats aren't both on screen (folded away).
     pub links_hidden: usize,
+    /// Finished chats the bar filters keep (folded ones too): what the sidebar's "Clear done" button deletes.
+    pub done: Vec<String>,
     /// Status mode: planned cards beyond `DONE_CAP`.
     pub more_done: usize,
     /// Tree mode: the size factor and the column width this layout was built for (0 = not built: `k()` says 1).
@@ -313,8 +311,10 @@ pub struct HomeState {
     pub expanded: BTreeSet<String>,
     /// All chat rows shrunk to one line (header "Chats" menu).
     pub condensed: bool,
-    /// Areas whose chats are retracted (key: project|area).
+    /// Areas whose chats are retracted (key: project|area, `area_key`).
     pub collapsed: BTreeSet<String>,
+    /// Projects whose areas and chats are folded away (a click on the project row).
+    pub folded: BTreeSet<String>,
     pub sel_chat: Option<String>,
     pub sel_project: Option<String>,
     pub sel_area: Option<String>,
@@ -379,6 +379,12 @@ pub enum HomeAction {
     SetCondensed(bool),
     /// Retract / drop down one project's chats (key from `AreaBar`).
     ToggleArea(String),
+    /// A click on a project row: fold its areas and chats away, or drop them down again (and select the project). View-only.
+    ToggleProject(String),
+    /// A click on an area caption: fold its chats away, or drop them down again (and select the area). View-only.
+    FoldArea { project: String, area: String },
+    /// The sidebar's "Clear done": delete these finished chats from the dashboard (one toast).
+    DeleteChats(Vec<String>),
     ToggleFold(String),
     NewChat { project: Option<String> },
     Allow { chat: String, request_id: Option<String> },
@@ -438,6 +444,8 @@ impl HomeState {
             HomeAction::SetCondensed(v) => { self.condensed = *v; true }
             HomeAction::ToggleArea(k) => { if !self.collapsed.remove(k) { self.collapsed.insert(k.clone()); } true }
             HomeAction::EditArea { project, path } => { self.area_edit = Some(AreaEdit { project: project.clone(), path: path.clone(), text: path.clone().unwrap_or_default() }); true }
+            HomeAction::ToggleProject(p) => { if !self.folded.remove(p) { self.folded.insert(p.clone()); } self.sel_project = Some(p.clone()); self.sel_area = None; true }
+            HomeAction::FoldArea { project, area } => { let k = area_key(project, area); if !self.collapsed.remove(&k) { self.collapsed.insert(k); } self.sel_project = Some(project.clone()); self.sel_area = Some(area.clone()); true }
             HomeAction::ToggleFold(p) => { if !self.expanded.remove(p) { self.expanded.insert(p.clone()); } true }
             _ => false,
         }
@@ -480,7 +488,6 @@ pub enum Hit {
     Button(String, ButtonKind, Option<String>),
     Fold(String),
     New(String),
-    AddArea(String),
     /// A project row's git badges.
     Git(String),
     Delete(String),
@@ -517,7 +524,6 @@ impl Layout {
         if let Some(c) = self.chats.iter().find(|c| c.rect.contains(p)) { return Hit::Chat(c.id.clone()); }
         if let Some(n) = self.nows.iter().find(|n| n.rect.contains(p)) { return Hit::Now(n.chat.clone()); }
         if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
-        if let Some(x) = self.projects.iter().find(|x| !x.path.is_empty() && x.add_area_rect().contains(p)) { return Hit::AddArea(x.path.clone()); }
         if let Some(x) = self.projects.iter().find(|x| x.git_rect().is_some_and(|g| g.contains(p))) { return Hit::Git(x.path.clone()); }
         if let Some(a) = self.areas.iter().find(|a| a.rect.contains(p)) { return Hit::Area { project: a.project.clone(), area: a.path.clone() }; }
         if let Some(x) = self.projects.iter().find(|x| x.rect.contains(p)) { return Hit::Project(x.path.clone()); }
@@ -546,14 +552,13 @@ impl Layout {
             Hit::Button(chat, ButtonKind::Answer, _) => HomeAction::SelectChat(chat.clone()),
             Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
             Hit::New(p) => HomeAction::NewChat { project: Some(p.clone()) },
-            Hit::AddArea(p) => HomeAction::EditArea { project: p.clone(), path: None },
             Hit::Git(p) => HomeAction::OpenGit(p.clone()),
             Hit::Delete(id) => HomeAction::DeleteChat(id.clone()),
             Hit::Close(id) => HomeAction::CloseChat(id.clone()),
             Hit::Chat(id) | Hit::Now(id) => HomeAction::SelectChat(id.clone()),
             Hit::Planned { project, area, .. } => HomeAction::OpenPlan { project: project.clone(), area: area.clone() },
-            Hit::Area { project, area } => HomeAction::SelectArea { project: project.clone(), area: area.clone() },
-            Hit::Project(p) => HomeAction::SelectProject(p.clone()),
+            Hit::Area { project, area } => HomeAction::FoldArea { project: project.clone(), area: area.clone() },
+            Hit::Project(p) => HomeAction::ToggleProject(p.clone()),
             // A project with no chats has nothing to select: its chip starts a new chat there.
             Hit::Quiet(p) => HomeAction::NewChat { project: Some(p.clone()) },
         })
@@ -567,6 +572,9 @@ impl Layout {
         v.into_iter().map(|c| c.id.clone()).collect()
     }
 }
+
+/// `HomeState::collapsed`'s key for an area (case-blind, like the tree's area match).
+pub fn area_key(project: &str, area: &str) -> String { format!("{project}|{}", area.to_lowercase()) }
 
 fn pair(a: &str, b: &str) -> (String, String) { if a <= b { (a.into(), b.into()) } else { (b.into(), a.into()) } }
 
@@ -604,6 +612,7 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
     for lk in &snap.links { l.link_pairs.insert(pair(&lk.a, &lk.b)); }
     let linked_ids: HashSet<&str> = snap.links.iter().flat_map(|k| [k.a.as_str(), k.b.as_str()]).collect();
     for items in by_proj.values_mut() { items.sort_by_key(rank_key); }
+    l.done = order.iter().flat_map(|(k, _)| by_proj.get(k).into_iter().flatten()).filter(|i| i.status == Status::Done && i.s.level != Level::Failed && !snap.stopped_early.contains(&i.s.session_id)).map(|i| i.s.session_id.clone()).collect();
     let none = order.iter().all(|(k, _)| by_proj.get(k).is_none_or(|v| v.is_empty()));
     l.no_match = none && (narrowed || st.project.is_some()) && !snap.sessions.is_empty();
     l.empty = none && !l.no_match && snap.plans.projects.is_empty();
@@ -717,7 +726,8 @@ fn vine(x1: f32, y1: f32, x2: f32, y2: f32, kind: FibreKind) -> Fibre { let c = 
 fn chat_vine(cb: &ChatBox) -> FibreKind { if cb.failed { FibreKind::Fail } else { fibre_kind(cb.status) } }
 
 /// The sidebar outline (design 3 of mockups/ui-compact.html): per project a row, then (only when the project has more than one area) an
-/// area caption above that area's chat rows; vines run from the project's dot to every caption and chat. Everything is visible, nothing folds.
+/// area caption above that area's chat rows; vines run from the project's dot to every caption and chat. A folded project (`HomeState::folded`) is its row
+/// alone; a folded area (`HomeState::collapsed`) is its caption alone.
 /// Projects with no chats (and no area to show) are chips at the bottom.
 fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>, d: &Dims) {
     let k = d.scale;
@@ -745,18 +755,21 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         let trunk_y = py + (P_H - 2.0) * k;
         let prect = Rect::from_min_size(pos2(SIDE_X * k, py), vec2(side_w - 2.0 * SIDE_X * k, P_H * k));
         y += P_STEP * k;
-        for (area, rows) in &shown {
+        let folded = c.st.folded.contains(key);
+        for (area, rows) in shown.iter().filter(|_| !folded) {
             let (mut ax, mut ay, mut cx) = (TRUNK_X * k, trunk_y, CHAT_X * k);
+            let mut fold_rows = false;
             if multi || rows.is_empty() {
                 let astatus = rows.iter().map(|i| i.status).reduce(worst).unwrap_or(Status::Done);
                 let kind = if astatus == Status::Done && rows.iter().any(|i| i.s.level == Level::Failed || c.snap.stopped_early.contains(&i.s.session_id)) { FibreKind::Fail } else { fibre_kind(astatus) };
                 let crect = Rect::from_min_size(pos2(CAPT_X * k, y), vec2(side_w - (CAPT_X + SIDE_X) * k, CAPT_H * k));
                 l.fibres.push(vine(TRUNK_X * k, trunk_y, CHAT_X * k, y + CAPT_H * k / 2.0, kind));
                 let label = if area.is_empty() { "Unfiled".to_string() } else { (*area).clone() };
-                l.areas.push(AreaBox { project: key.clone(), path: (*area).clone(), label, rect: crect, count: rows.len(), status: astatus, tokens: 0 });
+                fold_rows = c.st.collapsed.contains(&area_key(key, area));
+                l.areas.push(AreaBox { project: key.clone(), path: (*area).clone(), label, rect: crect, count: rows.len(), status: astatus, folded: fold_rows, tokens: 0 });
                 ax = (CAPT_X + 4.0) * k; ay = y + (CAPT_H - 2.0) * k; cx = CHAT_X_AREA * k; y += CAPT_H * k;
             }
-            for it in rows {
+            for it in rows.iter().filter(|_| !fold_rows) {
                 let rect = Rect::from_min_size(pos2(cx, y), vec2(side_w - cx - SIDE_X * k, C_H * k));
                 let mut cb = chat_box(c, it, key, name, rect);
                 cb.dot = pos2(cx + 10.0 * k, rect.center().y);
@@ -766,7 +779,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             }
         }
         let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
-        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: y - (C_STEP - C_H) * k, needs, working, waiting, finished, planned: n_planned, selected, git, scale: k };
+        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, selected, folded, git, scale: k };
         if !key.is_empty() { l.news.push(NewBox { project: key.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
         y += P_GAP * k;
@@ -839,7 +852,7 @@ mod tests {
     fn project_drop_positions() {
         let mut l = Layout::default();
         for (i, n) in ["a", "b", "c"].iter().enumerate() {
-            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, selected: false, git: None, scale: 1.0 });
+            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, selected: false, folded: false, git: None, scale: 1.0 });
         }
         assert_eq!(l.project_drop("a", 140.0).map(|x| x.0), Some(Some("c".into())));
         assert_eq!(l.project_drop("a", 500.0).map(|x| x.0), Some(None));
@@ -869,11 +882,7 @@ mod tests {
         assert!(l.area_names[&proj].iter().any(|n| n == "Brand New Area"));
         let rects: Vec<Rect> = l.areas.iter().map(|x| x.rect).chain(l.chats.iter().map(|c| c.rect)).collect();
         no_overlap(&rects);
-        let pb = l.projects.iter().find(|p| p.path == proj).unwrap();
-        let c = pb.add_area_rect().center();
-        assert_eq!(l.hit(c), Hit::AddArea(proj.clone()));
-        let act = l.click(c).unwrap();
-        assert_eq!(act, HomeAction::EditArea { project: proj.clone(), path: None });
+        let act = HomeAction::EditArea { project: proj.clone(), path: None };
         let mut st2 = HomeState::default();
         assert!(st2.apply(&act));
         assert_eq!(st2.area_edit.as_ref().map(|e| (e.project.as_str(), e.path.clone(), e.text.as_str())), Some((proj.as_str(), None, "")));
@@ -949,10 +958,9 @@ mod tests {
             for p in &l.projects {
                 assert_eq!(l.hit(pos2(p.rect.min.x + 3.0, p.rect.center().y)), Hit::Project(p.path.clone()));
                 if p.path.is_empty() { continue; }
-                assert!((p.add_area_rect().height() - PILL_H * scale).abs() < 0.01 && p.rect.contains_rect(p.add_area_rect()) && p.rect.contains_rect(p.new_chat_rect()));
-                assert_eq!(l.hit(p.add_area_rect().center()), Hit::AddArea(p.path.clone()));
+                assert!((p.new_chat_rect().height() - PILL_H * scale).abs() < 0.01 && p.rect.contains_rect(p.new_chat_rect()));
                 assert_eq!(l.hit(p.new_chat_rect().center()), Hit::New(p.path.clone()));
-                if let Some(g) = p.git_rect() { assert!((g.width() - p.git.as_ref().unwrap().zone_w() * scale).abs() < 0.01); assert_eq!(l.hit(g.center()), Hit::Git(p.path.clone())); assert!(g.min.x >= p.new_chat_rect().max.x - 0.01 - 4.0 * scale); }
+                if let Some(g) = p.git_rect() { assert!((g.width() - p.git.as_ref().unwrap().zone_w() * scale).abs() < 0.01); assert_eq!(l.hit(g.center()), Hit::Git(p.path.clone())); assert!(g.max.x <= p.new_chat_rect().min.x + 0.01); }
             }
             for q in &l.quiet { assert_eq!(l.hit(q.rect.center()), Hit::Quiet(q.project.clone())); }
         }
@@ -1037,19 +1045,18 @@ mod tests {
         let mut bare = l.projects[0].clone();
         bare.git = None;
         for p in l.projects.iter().chain([&wide, &bare]) {
-            let mut r = vec![p.add_area_rect(), p.new_chat_rect()];
+            let mut r = vec![p.new_chat_rect()];
             if let Some(g) = p.git_rect() { r.push(g); }
             no_overlap(&r);
             assert!(r.iter().all(|x| p.rect.contains(x.min) && p.rect.contains(x.max)), "{}: controls inside the row", p.name);
             if !std::ptr::eq(p, &wide) { assert!(p.new_chat_rect().min.x > p.rect.min.x + 60.0, "{}: room left of the pills", p.name); }
         }
-        // every project (not "Other") has its "+ chat" pill, which starts a chat there; "+ Area", the git badges and the row itself have their own hits
+        // every project (not "Other") has its "+ chat" pill, which starts a chat there; the git badges and the row itself have their own hits
         for p in l.projects.iter().filter(|p| !p.path.is_empty()) {
             let nb = l.news.iter().find(|n| n.project == p.path).expect("+ chat pill");
             assert_eq!(l.click(nb.rect.center()), Some(HomeAction::NewChat { project: Some(p.path.clone()) }));
-            assert_eq!(l.click(p.add_area_rect().center()), Some(HomeAction::EditArea { project: p.path.clone(), path: None }));
             if let Some(g) = p.git_rect() { assert_eq!(l.click(g.center()), Some(HomeAction::OpenGit(p.path.clone()))); }
-            assert_eq!(l.click(pos2(p.rect.min.x + 30.0, p.rect.center().y)), Some(HomeAction::SelectProject(p.path.clone())));
+            assert_eq!(l.click(pos2(p.rect.min.x + 30.0, p.rect.center().y)), Some(HomeAction::ToggleProject(p.path.clone())));
         }
         // the ✕ of a chat row is inside the row and clear of its status dot
         for c in &l.chats { if let Some(d) = c.del.or(c.close) { assert!(c.rect.contains(d.min) && c.rect.contains(d.max) && d.min.x > c.dot.x + DOT_R); } }
@@ -1102,6 +1109,52 @@ mod tests {
         assert!(st.apply(&HomeAction::ToggleFold(beyond.clone())));
         let (_, l2) = tree_layout(&st);
         assert!(l2.planned.is_empty() && l2.folds.is_empty() && l2.chats.len() == l.chats.len() && l2.size == l.size);
+    }
+
+    #[test]
+    fn project_and_area_clicks_fold_and_unfold() {
+        let (_, l) = tree_layout(&HomeState::default());
+        // a project row click folds its areas and chats away, a second one drops them down again
+        let pb = l.projects.iter().find(|p| l.chats.iter().filter(|c| c.project == p.path).count() > 0).unwrap().clone();
+        let act = l.click(pos2(pb.rect.min.x + 30.0, pb.rect.center().y)).unwrap();
+        assert_eq!(act, HomeAction::ToggleProject(pb.path.clone()));
+        let mut st = HomeState::default();
+        assert!(st.apply(&act));
+        assert_eq!(st.sel_project.as_deref(), Some(pb.path.as_str()));
+        let (_, f) = tree_layout(&st);
+        assert!(f.chats.iter().all(|c| c.project != pb.path) && f.areas.iter().all(|a| a.project != pb.path));
+        let fp = f.projects.iter().find(|p| p.path == pb.path).unwrap();
+        assert!(fp.folded && fp.bottom >= fp.rect.max.y && fp.needs + fp.working + fp.waiting + fp.finished == pb.needs + pb.working + pb.waiting + pb.finished, "the row keeps its counts");
+        assert!(f.chats.len() < l.chats.len() && f.size.y < l.size.y);
+        assert!(st.apply(&HomeAction::ToggleProject(pb.path.clone())));
+        let (_, u) = tree_layout(&st);
+        assert_eq!(u.chats.len(), l.chats.len());
+        // an area caption click folds that area's rows; the caption stays (with its count)
+        let ab = l.areas.iter().find(|a| a.count > 0).unwrap().clone();
+        let act = l.click(ab.rect.center()).unwrap();
+        assert_eq!(act, HomeAction::FoldArea { project: ab.project.clone(), area: ab.path.clone() });
+        let mut st = HomeState::default();
+        assert!(st.apply(&act));
+        let (_, f) = tree_layout(&st);
+        let fa = f.areas.iter().find(|a| a.project == ab.project && a.path == ab.path).unwrap();
+        assert!(fa.folded && fa.count == ab.count);
+        assert_eq!(f.chats.len(), l.chats.len() - ab.count);
+        assert!(f.chats.iter().all(|c| !(c.project == ab.project && c.area.eq_ignore_ascii_case(&ab.path))));
+        assert!(st.apply(&act));
+        assert_eq!(tree_layout(&st).1.chats.len(), l.chats.len());
+    }
+
+    #[test]
+    fn clear_done_lists_finished_chats_only_folded_ones_too() {
+        let (s, l) = tree_layout(&HomeState::default());
+        assert!(!l.done.is_empty());
+        for id in &l.done { let sv = s.sessions.iter().find(|x| &x.session_id == id).unwrap(); assert!(status_of(sv) == Status::Done && sv.level != Level::Failed && !s.stopped_early.contains(id)); }
+        let all = s.sessions.iter().filter(|x| status_of(x) == Status::Done && x.level != Level::Failed && !s.stopped_early.contains(&x.session_id)).count();
+        assert_eq!(l.done.len(), all);
+        let st = HomeState { folded: l.projects.iter().map(|p| p.path.clone()).collect(), ..Default::default() };
+        let (_, f) = tree_layout(&st);
+        assert!(f.chats.is_empty());
+        assert_eq!(f.done.len(), l.done.len(), "folded projects' finished chats are still cleared");
     }
 
     #[test]

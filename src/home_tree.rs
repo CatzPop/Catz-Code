@@ -113,6 +113,13 @@ fn line(p: &Painter, x: f32, cy: f32, text: &str, font: FontId, color: Color32, 
     p.galley(pos2(x, cy - sz.y / 2.0), g, color);
     sz.x
 }
+/// A small filled triangle at `at` (its left middle): pointing down = open, right = folded.
+fn chevron(p: &Painter, at: Pos2, open: bool, col: Color32, k: f32) {
+    let s = 3.5 * k;
+    let pts = if open { vec![pos2(at.x, at.y - s * 0.6), pos2(at.x + 2.0 * s, at.y - s * 0.6), pos2(at.x + s, at.y + s * 0.8)] } else { vec![pos2(at.x + s * 0.4, at.y - s), pos2(at.x + s * 0.4, at.y + s), pos2(at.x + s * 1.8, at.y)] };
+    p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+}
+
 fn poly(p: &Painter, pts: Vec<Pos2>, stroke: Stroke) { p.add(Shape::line(pts, stroke)); }
 
 /// The small drawn signs of a git badge: changed files, commits to push, commits to pull, in sync.
@@ -298,7 +305,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if pb.needs > 0 { p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 7.0 * k, alpha(top, 0.14)); }
         p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 4.0 * k, top);
         // the git badges (right end), then the counts after the name
-        let zone_left = pb.git_rect().map_or(r.max.x - 6.0 * k, |g| rr(g).min.x);
+        let zone_left = rr(pb.git_rect().unwrap_or(pb.new_chat_rect())).min.x;
         let counts: Vec<(String, Color32)> = [(pb.needs, YOU), (pb.working, BUSY), (pb.waiting, crate::look::CYAN), (pb.finished, alpha(DIM, 0.8)), (pb.planned, MAYBE)].into_iter().filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c)).collect();
         let counts_w: f32 = counts.iter().map(|(t, _)| (t.len() as f32 * 6.3 + 7.0) * k).sum();
         let name = if pb.name.is_empty() { "Other" } else { &pb.name };
@@ -306,17 +313,21 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let nw = line(&p, nx, cy, name, semibold(12.5 * k), TEXT, (zone_left - nx - counts_w - 12.0 * k).max(36.0 * k));
         let mut x = nx + nw + 8.0 * k;
         for (t, c) in &counts { x += line(&p, x, cy, t, semibold(10.5 * k), *c, 40.0 * k) + 7.0 * k; }
+        // ▸ folded (always shown) / ▾ open (while the pointer is on the row): a click on the row folds it
+        if pb.folded || hot { chevron(&p, pos2(x + 2.0 * k, cy), !pb.folded, alpha(DIM, if pb.folded { 0.9 } else { 0.6 }), k); x += 12.0 * k; }
         if let Some(g) = &pb.git {
-            let gr = rr(pb.git_rect().unwrap_or(pb.rect));
+            let gw = pb.git.as_ref().map_or(0.0, |g| g.zone_w()) * k;
+            let gx = (x + 2.0 * k).min(zone_left + gw);
+            let gr = Rect::from_min_max(pos2(gx, r.min.y), pos2(gx + gw, r.max.y));
             let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Git: files changed, commits to push, commits to pull. Click to open the Git pane");
             let open = st.git_open.as_deref() == Some(pb.path.as_str());
             if grsp.hovered() || open { p.rect_filled(gr.shrink2(vec2(1.0, 2.0)), 6.0 * k, white(if open { 0.10 } else { 0.06 })); }
-            git_badges(&p, r.max.x - 6.0 * k, cy, g, k);
+            git_badges(&p, gr.max.x - 6.0 * k, cy, g, k);
             if grsp.clicked() { if let Some(a) = layout.action_for(&Hit::Git(pb.path.clone())) { out.push(a); } }
         }
-        // "+ chat" and "+ Area" show while the pointer is on the row
+        // "+ chat" shows while the pointer is on the row
         if hot && !pb.path.is_empty() {
-            for (rect, label, tip, hit) in [(pb.new_chat_rect(), "+ chat", "Start a new chat in this project", Hit::New(pb.path.clone())), (pb.add_area_rect(), "+ Area", "Add an area to this project", Hit::AddArea(pb.path.clone()))] {
+            for (rect, label, tip, hit) in [(pb.new_chat_rect(), "+ chat", "Start a new chat in this project", Hit::New(pb.path.clone()))] {
                 let br = rr(rect);
                 let bsp = ui.interact(br, idb.with(("pill", &pb.path, label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
                 let hv = bsp.hovered();
@@ -348,7 +359,8 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let rsp = ui.interact(r, idb.with(("area", &ab.project, &ab.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
         if rsp.hovered() { p.rect_filled(r, 5.0 * k, white(0.05)); }
         let tw = line(&p, r.min.x + 2.0 * k, r.center().y, &ab.label.to_uppercase(), semibold(9.5 * k), alpha(DIM, 0.95), r.width() - 30.0 * k);
-        p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, ab.count.to_string(), FontId::proportional(9.5 * k), alpha(DIM, 0.6));
+        let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, ab.count.to_string(), FontId::proportional(9.5 * k), alpha(DIM, 0.6)).width();
+        if ab.folded || rsp.hovered() { chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !ab.folded, alpha(DIM, if ab.folded { 0.9 } else { 0.6 }), k); }
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Area { project: ab.project.clone(), area: ab.path.clone() }) { out.push(a); } }
         // General ("" path) and areas that only exist through a chat's stored path have no topic to rename or delete.
         if ab.path.is_empty() && !ab.project.is_empty() {
@@ -679,7 +691,7 @@ mod tests {
 
     #[test]
     fn summaries_and_subtitles() {
-        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false, git: None, scale: 1.0 };
+        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false, folded: false, git: None, scale: 1.0 };
         let v: Vec<String> = summary_pieces(&pb).into_iter().map(|x| x.0).collect();
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;

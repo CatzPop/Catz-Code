@@ -63,7 +63,14 @@ impl DockCx<'_> {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let mut drag = dock && drag_grip(ui);
                     drag |= ui.add(egui::Label::new(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM)).selectable(false).sense(if dock { egui::Sense::drag() } else { egui::Sense::hover() })).is_pointer_button_down_on() && dock;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ctl = pane_ctl(ui, moves, false, None); });
+                    let (l, acts) = (self.l, &mut *self.acts);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ctl = pane_ctl(ui, moves, false, None);
+                        // Clear done: delete every finished chat the filters show (folded ones too); greyed when there is none
+                        let n = l.done.len();
+                        let r = ui.add_enabled_ui(n > 0, |ui| look::button(ui, &if n > 0 { format!("Clear done · {n}") } else { "Clear done".into() }, Btn::Ghost, true)).inner;
+                        if r.on_hover_text("Delete every finished chat from the dashboard (their transcripts stay on disk). Chats that need you, are working or failed stay").clicked() && n > 0 { acts.push(HomeAction::DeleteChats(l.done.clone())); }
+                    });
                     ctl.grab = drag;
                 });
             });
@@ -155,6 +162,7 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         Answer { chat, request_id, text } => { if let Some(r) = request_id.or_else(|| first_request(b, &chat)) { b.chat_answer(&chat, &r, false, false, Some(&text)); } }
         SendReply { chat, text } => { let cwd = snap.sessions.iter().find(|s| s.session_id == chat).map(|s| s.cwd.clone()); b.chat_send(Some(&chat), &text, vec![], cwd.as_deref(), None, None, vec![], &chat); }
         DeleteChat(id) => b.chat_delete(&id),
+        DeleteChats(ids) => b.chat_delete_many(&ids),
         CloseChat(id) => b.chat_close(&id),
         OpenFolder(path) => b.open_folder(&path),
         OpenUrl(u) => b.open_url(&u),
@@ -173,7 +181,7 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
         ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
-        SelectChat(_) | OpenChat(_) | OpenBeside(_) | TearTab { .. } | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) | OpenGit(_) => {}
+        SelectChat(_) | OpenChat(_) | OpenBeside(_) | TearTab { .. } | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleProject(_) | FoldArea { .. } | ToggleFold(_) | EditArea { .. } | NewChat { .. } | RenameProject { .. } | SelectTerm(_) | OpenGit(_) => {}
         NewTerm { project } => b.term_open(&project),
         CloseTerm(id) => b.term_close(&id),
     }
