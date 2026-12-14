@@ -241,6 +241,8 @@ pub struct BoardAuto {
     pub checks: HashMap<String, HashMap<u32, crate::board::StepCheck>>,
     /// The shared check run under way on a board with `Checks: shared`: project path -> run.
     pub runs: HashMap<String, CheckRun>,
+    /// `Checks: shared`: checks wait in the queue because these steps are fixing a failed check in the project folder: project path -> step ids.
+    pub fix_holds: HashMap<String, Vec<u32>>,
     /// Wrap-up notes of finished stages (written on the API key, never into BOARD.md): project path -> `board::stage_key` -> note.
     pub wraps: HashMap<String, HashMap<String, String>>,
 }
