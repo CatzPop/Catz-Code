@@ -272,17 +272,42 @@ pub struct Input<'a> {
     pub siblings_busy: bool,
     /// The check command, for the fix prompt.
     pub command: &'a str,
+    /// The reviewer's word, asked once the check passed; None = no reviewer (off, or the backend goes by the check alone).
+    pub verdict: Option<&'a Verdict>,
 }
+
+/// What the reviewer said about a step whose chat finished and whose check passed (one API call with no tools: `backend/chats.rs` `ask_judge`).
+/// It only ever leads to the step being ticked off or paused for the user; it never edits the plan.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Done,
+    /// A person should look (why, one line).
+    Review(String),
+    /// It could not be asked (why): the step is never ticked off on its word.
+    Unavailable(String),
+}
+
+/// How a pause reason starts when the reviewer asked for it (the board words such a step "Needs review").
+pub const REVIEW_SAYS: &str = "the reviewer says: ";
 
 pub fn decide(i: &Input) -> Action {
     if i.end == End::StoppedEarly { return escalate(i.attempt, "stopped early"); }
-    let Some(r) = i.result else { return Action::Done };
-    if r.passed() { return Action::Done; }
+    let Some(r) = i.result else { return reviewed(i) };
+    if r.passed() { return reviewed(i); }
     if let Outcome::NotStarted(why) = &r.outcome { return Action::Pause { reason: format!("the check could not run: {why}") }; }
     // A sibling chat in the repo can break the check: when nothing the check names is this step's, wait for siblings and look again.
     if i.siblings_busy && all_outside(r, i.files) { return Action::WaitForSiblings; }
     if i.attempt.fixes < MAX_FIX_ROUNDS { return Action::Fix { prompt: fix_prompt(i.command, r, i.attempt.fixes + 1) }; }
     escalate(i.attempt, "the check still fails after the fixes")
+}
+
+/// The check passed (or there is none): the reviewer has the last word. Its "review" uses no fix round and no retry: the step waits for the user.
+fn reviewed(i: &Input) -> Action {
+    match i.verdict {
+        Some(Verdict::Review(why)) => Action::Pause { reason: format!("{REVIEW_SAYS}{why}") },
+        Some(Verdict::Unavailable(why)) => Action::Pause { reason: format!("the reviewer could not be asked ({why}); look at it yourself, then use \"Mark done\" or \"Review again\"") },
+        Some(Verdict::Done) | None => Action::Done,
+    }
 }
 
 fn escalate(a: &Attempt, why: &str) -> Action {
@@ -311,7 +336,24 @@ mod tests {
     fn failed(files: &[&str]) -> CheckResult { res(Outcome::Exited(101), files) }
     fn fs(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
     fn input<'a>(end: End, result: Option<&'a CheckResult>, attempt: &'a Attempt, files: Option<&'a [String]>, siblings_busy: bool) -> Input<'a> {
-        Input { end, result, attempt, files, siblings_busy, command: "cargo test" }
+        Input { end, result, attempt, files, siblings_busy, command: "cargo test", verdict: None }
+    }
+
+    #[test]
+    fn the_reviewer_has_the_last_word_only_after_a_pass() {
+        let a = Attempt::new(Some("low"), None);
+        let (ok, bad) = (res(Outcome::Exited(0), &[]), failed(&["src/a.rs"]));
+        let with = |r: Option<&CheckResult>, v: &Verdict| decide(&Input { verdict: Some(v), ..input(End::Finished, r, &a, None, false) });
+        assert_eq!(with(Some(&ok), &Verdict::Done), Action::Done);
+        assert_eq!(with(None, &Verdict::Done), Action::Done);
+        assert_eq!(with(Some(&ok), &Verdict::Review("tests were skipped".into())), Action::Pause { reason: format!("{REVIEW_SAYS}tests were skipped") });
+        assert!(matches!(with(Some(&ok), &Verdict::Unavailable("this month's API cap is reached".into())), Action::Pause { reason } if reason.contains("API cap") && !reason.starts_with(REVIEW_SAYS)), "never done on a reviewer that didn't answer");
+        // A failing check is the chat's to fix first: the reviewer isn't what decides.
+        assert!(matches!(with(Some(&bad), &Verdict::Done), Action::Fix { .. }));
+        // A review costs no fix round and doesn't climb the ladder.
+        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS };
+        assert_eq!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::Finished, Some(&ok), &top, None, false) }), Action::Done);
+        assert!(matches!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::StoppedEarly, None, &a, None, false) }), Action::Retry { .. }));
     }
 
     // ----- decide -----

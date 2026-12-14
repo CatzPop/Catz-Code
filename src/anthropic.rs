@@ -10,6 +10,8 @@ const URL: &str = "https://api.anthropic.com/v1/messages";
 const VERSION: &str = "2023-06-01";
 /// The cheapest model, used by the Test button.
 pub const TEST_MODEL: &str = "claude-haiku-5-5";
+/// The board's reviewer (`backend/chats.rs` `ask_judge`): decides whether a finished step is done, so it is a step up from the cheapest.
+pub const JUDGE_MODEL: &str = "claude-sonnet-5-5";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage { pub input_tokens: u64, pub output_tokens: u64, pub cache_read_tokens: u64, pub cache_write_tokens: u64 }
@@ -510,7 +512,7 @@ mod tests {
         }
         let mut files = vec![];
         walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-        let allowed = ["anthropic.rs", "main.rs", "mod.rs", "misc.rs", "chats.rs", "chat.rs", "chathost.rs"]; // main: `mod`; ui/mod.rs: settings; backend/misc.rs: Test button; backend/chats.rs: titles, turn-state labels, which chats run on the credit; chat.rs: tallies a credit chat's turns; chathost.rs: a host started with --api-credit reads the key file itself for its claude child's env
+        let allowed = ["anthropic.rs", "main.rs", "mod.rs", "misc.rs", "chats.rs", "chat.rs", "chathost.rs"]; // main: `mod`; ui/mod.rs: settings; backend/misc.rs: Test button; backend/chats.rs: titles, turn-state labels, the board's reviewer, which chats run on the credit; chat.rs: tallies a credit chat's turns; chathost.rs: a host started with --api-credit reads the key file itself for its claude child's env
         for f in files {
             let name = f.file_name().unwrap().to_string_lossy().into_owned();
             let src = std::fs::read_to_string(&f).unwrap();
