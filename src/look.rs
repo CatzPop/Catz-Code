@@ -195,6 +195,74 @@ pub fn switch(ui: &mut egui::Ui, on: bool, text: &str) -> Response {
     resp
 }
 
+/// The painted icon at the start of a `menu_row`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum MenuIcon { Eye, Rows, Folder, Gear, Plus, Restart }
+
+/// What a `menu_row` shows at its right end: nothing, an on/off switch, or a value with a chevron (a sub-menu).
+#[derive(Clone, Copy, PartialEq)]
+pub enum MenuEnd<'a> { None, Switch(bool), Value(&'a str) }
+
+/// A small caps caption over a group of `menu_row`s.
+pub fn menu_caption(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| { ui.add_space(10.0); ui.label(egui::RichText::new(text).font(semibold(10.5)).color(DIM2)); });
+    ui.add_space(1.0);
+}
+
+/// A full-width 30 px menu row: painted icon, label, and a switch / value + chevron at the right. Hover lights the whole row.
+pub fn menu_row(ui: &mut egui::Ui, icon: MenuIcon, text: &str, end: MenuEnd) -> Response {
+    let w = ui.available_width().max(200.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hot = resp.hovered() || resp.has_focus();
+    let p = ui.painter();
+    if hot { p.rect_filled(rect, 7.0, white(0.07)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let ink = if hot { TEXT } else { DIM };
+    let c = egui::pos2(rect.left() + 19.0, rect.center().y);
+    let st = Stroke::new(1.4, ink);
+    match icon {
+        MenuIcon::Eye => {
+            let pts = |s: f32| (0..=16).map(|i| { let t = i as f32 / 16.0; c + Vec2::new(-6.5 + 13.0 * t, s * 4.2 * (t * std::f32::consts::PI).sin()) }).collect::<Vec<_>>();
+            p.add(Shape::line(pts(-1.0), st)); p.add(Shape::line(pts(1.0), st)); p.circle_stroke(c, 2.0, st);
+        }
+        MenuIcon::Rows => { for dy in [-4.0, 0.0, 4.0] { p.line_segment([c + Vec2::new(-6.0, dy), c + Vec2::new(6.0, dy)], st); } }
+        MenuIcon::Folder => {
+            p.add(Shape::closed_line(vec![c + Vec2::new(-6.5, -5.0), c + Vec2::new(-2.0, -5.0), c + Vec2::new(-0.5, -3.0), c + Vec2::new(6.5, -3.0), c + Vec2::new(6.5, 5.0), c + Vec2::new(-6.5, 5.0)], st));
+        }
+        MenuIcon::Gear => {
+            p.circle_stroke(c, 4.0, st); p.circle_stroke(c, 1.6, st);
+            for i in 0..8 { let a = i as f32 * TAU / 8.0; let d = Vec2::angled(a); p.line_segment([c + d * 4.0, c + d * 6.5], Stroke::new(2.0, ink)); }
+        }
+        MenuIcon::Plus => { p.line_segment([c + Vec2::new(-6.0, 0.0), c + Vec2::new(6.0, 0.0)], st); p.line_segment([c + Vec2::new(0.0, -6.0), c + Vec2::new(0.0, 6.0)], st); }
+        MenuIcon::Restart => {
+            arc(p, c, 5.5, -FRAC_PI_2 + 0.5, TAU - 1.0, st);
+            let tip = c + Vec2::angled(-FRAC_PI_2 + 0.5) * 5.5;
+            p.add(Shape::line(vec![tip + Vec2::new(-3.5, -1.5), tip, tip + Vec2::new(-0.5, 3.5)], st));
+        }
+    }
+    let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(13.0), TEXT);
+    p.galley_with_override_text_color(egui::pos2(rect.left() + 36.0, rect.center().y - galley.size().y / 2.0), galley, if hot { TEXT } else { alpha(TEXT, 0.9) });
+    match end {
+        MenuEnd::None => {}
+        MenuEnd::Switch(on) => {
+            let (tw, th) = (26.0, 14.0);
+            let track = Rect::from_min_size(egui::pos2(rect.right() - 10.0 - tw, rect.center().y - th / 2.0), Vec2::new(tw, th));
+            p.rect(track, th / 2.0, if on { alpha(ACCENT, 0.85) } else { white(0.08) }, Stroke::new(1.0, if on { ACCENT } else { LINE2 }), egui::StrokeKind::Inside);
+            p.circle_filled(egui::pos2(if on { track.right() - th / 2.0 } else { track.left() + th / 2.0 }, track.center().y), th / 2.0 - 2.5, if on { Color32::WHITE } else { DIM });
+        }
+        MenuEnd::Value(v) => {
+            let a = egui::pos2(rect.right() - 13.0, rect.center().y);
+            p.add(Shape::line(vec![a + Vec2::new(-2.5, -4.5), a + Vec2::new(2.0, 0.0), a + Vec2::new(-2.5, 4.5)], Stroke::new(1.5, ink)));
+            let g = p.layout_no_wrap(v.to_string(), FontId::proportional(12.0), DIM);
+            let max = (rect.width() - 36.0 - 30.0 - 120.0).max(40.0);
+            let x = a.x - 10.0 - g.size().x.min(max);
+            p.with_clip_rect(Rect::from_x_y_ranges(x..=a.x - 8.0, rect.y_range())).galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, DIM);
+        }
+    }
+    resp
+}
+
 /// A 26 px ghost button with a painted chevron, pointing left (`dir` < 0) or right: a column header's move button. Greyed when not `enabled`.
 pub fn chevron_button(ui: &mut egui::Ui, dir: i32, enabled: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
