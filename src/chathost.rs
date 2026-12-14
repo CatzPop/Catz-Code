@@ -615,7 +615,9 @@ fn job_new() -> usize {
         let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if j.is_null() { return 0; }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // BREAKAWAY_OK: a dashboard a chat starts (a restart from its shell) can leave the job (`leave_kill_job` in main.rs),
+        // else deleting or closing that chat later killed the whole app. Other children stay in the job.
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
         j as usize
     }
