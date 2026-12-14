@@ -439,6 +439,11 @@ Files: `ui.rs` if needed
         check("...then it is reported, once", m.newly_done(&sb("x", "x")) == [0] && m.newly_done(&sb("x", "x")).is_empty());
         check("...and again when a step was reopened and finished again", m.newly_done(&sb("x", "~")).is_empty() && m.newly_done(&sb("x", "x")) == [0]);
 
+        let ob = |a: &str| parse(&format!("# Board: t\n\n# Stage 1: A\n## [{a}] 1. a\nFiles: src/a.rs\n\n# Stage 2: B\n## [ ] 2. b\nFiles: src/b.rs\n"));
+        let mut m = AutoMem::default();
+        m.newly_done(&ob("~"));
+        check("wrap-up: a stage of one step gets none", m.newly_done(&ob("x")).is_empty());
+
         // Triage of a failed check: a flaky failure runs again once, then waits for the user; the re-run uses no fix round.
         use crate::gate::Triage as Tr;
         let mut m = AutoMem::default();

@@ -604,9 +604,11 @@ impl Backend {
                 branch: crate::util::git_branch_ttl(&s.cwd, Duration::from_secs(5)),
                 board_step: m["boardStep"].as_u64().map(|x| x as u32),
                 board_gone: m["boardGone"].as_bool().unwrap_or(false),
-                // A note on the turn that just ended: only for chats that finished lately (a restart must not ask about every old chat).
-                recap: sum.as_ref().filter(|x| level == Level::Ready && (s.live || s.chat.is_some()) && now - x.mtime < RECAP_FRESH_MS)
-                    .and_then(|x| self.recap(&s.session_id, x, prev_changes.get(&s.session_id).map(|c| c.touched.as_slice()), extras)),
+                // A note on the turn that just ended. Asked only for chats that finished lately (a restart must not ask about every old chat)
+                // and not in the first seconds (a turn that goes on at once would cost a call for nothing).
+                // A note that was written stays for as long as that reply is the chat's last (also closed, also after a restart).
+                recap: sum.as_ref().and_then(|x| self.recap(&s.session_id, x, prev_changes.get(&s.session_id).map(|c| c.touched.as_slice()),
+                    extras && level == Level::Ready && (s.live || s.chat.is_some()) && (RECAP_SETTLE_MS..RECAP_FRESH_MS).contains(&(now - x.mtime)))),
             };
             let active = s.live && matches!(level, Level::You | Level::Busy | Level::Failed);
             if level == Level::Failed || (!s.live && sum.as_ref().is_some_and(|x| x.api_error.is_some())) { stopped_early.insert(s.session_id.clone()); }
