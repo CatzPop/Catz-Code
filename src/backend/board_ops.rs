@@ -14,6 +14,19 @@ pub(super) enum GateWork {
 /// isn't this step's to deal with.
 pub(super) struct RunPart { pub id: u32, pub verdict: Option<crate::gate::Verdict>, pub triage: Option<crate::gate::Triage>, pub waits: bool }
 
+/// What each step of a failed shared run gets: `owners` = the steps the failure went to (`gate::blame`), `triage` = what the triage
+/// call made of it for those it was asked about. A failure that is nothing in the code ("flaky": a locked file, the network) is
+/// nobody's: every step goes back for one more run, none waits on another and none gets a fix prompt. Else the owners are decided
+/// on their triage and the rest wait for them.
+pub(super) fn run_parts(ids: &[u32], owners: &[u32], triage: &HashMap<u32, crate::gate::Triage>) -> Vec<RunPart> {
+    let mut flaky: Vec<(&u32, &crate::gate::Triage)> = triage.iter().filter(|(_, t)| matches!(t, crate::gate::Triage::Flaky(_))).collect();
+    flaky.sort_by_key(|x| *x.0);
+    match flaky.first() {
+        Some((_, f)) => ids.iter().map(|id| RunPart { id: *id, verdict: None, triage: Some((*f).clone()), waits: false }).collect(),
+        None => ids.iter().map(|id| RunPart { id: *id, verdict: None, triage: triage.get(id).cloned(), waits: !owners.contains(id) }).collect(),
+    }
+}
+
 /// Where step `step`'s chat runs: its git worktree for a `Worktree: yes` step (made if it isn't there yet), else the project folder.
 pub(super) fn step_dir(project: &str, step: &crate::board::Step) -> Result<String, String> {
     if !step.worktree { return Ok(project.to_string()); }
@@ -292,18 +305,18 @@ impl Backend {
                     // Per step: the reviewer's word (passed), or whose failure it is and what kind (failed). `waits` = not this step's to deal with.
                     let mut per: Vec<RunPart> = vec![];
                     if r.passed() {
-                        for id in &ids { per.push(RunPart { id: *id, verdict: b.board_review(&project, *id, &run.command), triage: None, waits: false }); }
+                        // (The slot is free by now: a step that was started afresh and is in a newer run is not this run's to review.)
+                        for id in &ids { if b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.run_covers(seq, *id)) { per.push(RunPart { id: *id, verdict: b.board_review(&project, *id, &run.command), triage: None, waits: false }); } }
                     } else {
                         let owners = if matches!(r.outcome, O::Exited(_)) { b.board_blame(&project, &run.steps, &r) } else { ids.clone() };
-                        for id in &ids {
-                            let triage = match &r.outcome {
-                                // A run that was stopped at its time limit says nothing about anybody's code: once more, then it waits for the user. Never a fix prompt.
-                                O::TimedOut => Some(Triage::Flaky(format!("timed out after {} minutes", run.limit_secs / 60))),
-                                O::Exited(_) if ids.len() == 1 => b.board_triage(&project, *id, &run.command, &r),
-                                _ => None,
-                            };
-                            per.push(RunPart { id: *id, verdict: None, triage, waits: !owners.contains(id) });
-                        }
+                        // What kind of failure it is: a run stopped at its time limit says nothing about anybody's code (once more, then it
+                        // waits for the user; never a fix prompt); else the triage call is asked about each step the failure went to.
+                        let triage: HashMap<u32, Triage> = match &r.outcome {
+                            O::TimedOut => ids.iter().map(|id| (*id, Triage::Flaky(format!("timed out after {} minutes", run.limit_secs / 60)))).collect(),
+                            O::Exited(_) => owners.iter().filter_map(|id| b.board_triage(&project, *id, &run.command, &r).map(|t| (*id, t))).collect(),
+                            O::NotStarted(_) => HashMap::new(),
+                        };
+                        per = run_parts(&ids, &owners, &triage);
                     }
                     let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
                     b.job(move |b| b.board_run_result(&project, seq, &run.command, r, per, note));
@@ -801,4 +814,24 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
         });
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::Triage;
+
+    #[test]
+    fn failed_shared_run_parts() {
+        let view = |v: Vec<RunPart>| -> Vec<(u32, Option<Triage>, bool)> { v.into_iter().map(|p| (p.id, p.triage, p.waits)).collect() };
+        // The failure went to step 2: it is decided (on its triage, when there is one), the others wait for it.
+        assert_eq!(view(run_parts(&[1, 2, 3], &[2], &HashMap::new())), [(1, None, true), (2, None, false), (3, None, true)]);
+        assert_eq!(view(run_parts(&[1, 2], &[2], &HashMap::from([(2, Triage::Mine)]))), [(1, None, true), (2, Some(Triage::Mine), false)]);
+        // Nothing in the code (a locked file): nobody waits on anybody, every step gets the flaky word, so each is run once more and none gets a fix prompt.
+        let fl = Triage::Flaky("a locked exe".into());
+        assert_eq!(view(run_parts(&[1, 2, 3], &[3], &HashMap::from([(3, fl.clone())]))), [(1, Some(fl.clone()), false), (2, Some(fl.clone()), false), (3, Some(fl.clone()), false)]);
+        // A run stopped at its limit: the same word for every step.
+        let t = Triage::Flaky("timed out after 25 minutes".into());
+        assert!(view(run_parts(&[4, 5], &[4, 5], &HashMap::from([(4, t.clone()), (5, t.clone())]))).iter().all(|p| p.1 == Some(t.clone()) && !p.2));
+    }
 }

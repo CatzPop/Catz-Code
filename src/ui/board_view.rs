@@ -587,6 +587,12 @@ impl Ui {
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
                     if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms())).size(12.0).color(if r.overdue { YOU } else { DIM })); }
                     else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r)).size(12.0).color(DIM)); }
+                    // No run under way and it still waits: a step is fixing a failed check, and the next run starts when that fix is in.
+                    else if g.phase == P::Queued {
+                        let mut fixing: Vec<u32> = snap.board_auto.checks.get(&p.path).map(|m| m.iter().filter(|(_, c)| matches!(c.phase, P::Fixing | P::Retrying)).map(|(id, _)| *id).collect()).unwrap_or_default();
+                        fixing.sort();
+                        if !fixing.is_empty() { ui.label(RichText::new(format!("Waits until the fix in {} is in: one run then checks them together", step_list(&fixing))).size(12.0).color(DIM)); }
+                    }
                     if let Some(r) = g.result.as_ref().filter(|_| !g.command.is_empty()) {
                         let what = match &r.outcome { crate::gate::Outcome::Exited(0) => "exit 0".to_string(), crate::gate::Outcome::Exited(c) => format!("exit {c}"), crate::gate::Outcome::TimedOut => "timed out".to_string(), crate::gate::Outcome::NotStarted(e) => format!("could not start: {e}") };
                         ui.label(RichText::new(format!("Last run: {what}")).size(12.0).color(DIM));
