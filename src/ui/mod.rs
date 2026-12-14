@@ -9,6 +9,7 @@ mod git_view;
 mod panels;
 pub mod panes;
 mod dock;
+pub use dock::TRACE as DOCK_TRACE;
 pub mod terminal_view;
 mod windows;
 pub use board_view::worktree_merge;
@@ -137,8 +138,6 @@ pub struct Ui {
     pane_float: bool,
     /// The drawn pane is the only one beside the sidebar (new chat, narrow window): nothing to drag it onto.
     pane_solo: bool,
-    /// The drawn pane's header is being dragged this frame (the dock moves the pane).
-    pane_drag: bool,
     /// A pane header's ‹ › ✕ / pop-out clicked this frame: (pane, what).
     pane_act: Option<(panes::Pane, crate::home::Ctl)>,
     search: String,
@@ -217,12 +216,10 @@ pub struct Ui {
     git: git_view::GitUi,
     /// A view a pane asked to open while it was drawn (applied after the panes are drawn).
     pane_open: Option<Sel>,
-    /// A view whose tab label was dragged out of a chat's tab row this frame: it becomes a pane and the dock carries on the drag.
-    tear: Option<Sel>,
+    /// The handle held down right now (a pane's grip or title, a tab of a tab group, a chat's tab label): `dock::Drag`.
+    drag: Option<dock::Drag>,
     /// The tab each chat pane shows in place of its feed (slot -> tab; no entry = the chat itself). Memory only.
     chat_tab: HashMap<usize, crate::home_layout::Tab>,
-    /// The pane being dragged was outside the window on the last frame (dropping it there pops it out).
-    drag_outside: bool,
     /// Since when the dock differs from the saved one (ui-prefs is written once it has been still for a moment).
     panes_dirty: Option<Instant>,
 }
@@ -278,12 +275,12 @@ impl Ui {
         let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
-        Ui { b, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_drag: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, tear: None, chat_tab: HashMap::new(), drag_outside: false, panes_dirty: None }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None }
     }
 
     /// Open a view where it already is; a chat in the chat pane; anything else in a new pane (`Panes::target`). `Sel::None` closes
@@ -415,11 +412,12 @@ impl Ui {
             self.condensed = home.state().condensed;
             home.state().git_open = self.panes.views.iter().find_map(|v| if let Sel::Git(p) = v { Some(self.git_project(&snap, p)) } else { None });
             let home_snap = snap.clone();
+            self.drag_step(ui.ctx());
             let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), docked, solo, &mut |ui, slot| match slot {
                 crate::home::Slot::Bar => { self.home_bar(ui, &snap); vec![] }
                 crate::home::Slot::Filters => { self.home_filters(ui, &snap); vec![] }
                 crate::home::Slot::Dock(cx) => { self.dock(ui, &snap, cx); vec![] }
-                crate::home::Slot::Pane(i, cx) => { (self.pane_float, self.pane_solo) = (false, true); ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx)); (self.pane_drag, self.pane_solo) = (false, false); vec![] }
+                crate::home::Slot::Pane(i, cx) => { (self.pane_float, self.pane_solo) = (false, true); ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx)); self.pane_solo = false; vec![] }
             });
             self.cur_pane = self.panes.last;
             self.apply_pane_act(ui.ctx());
@@ -436,6 +434,7 @@ impl Ui {
             if let Some(c) = self.set_condensed.take() { self.home.state().condensed = c; }
             self.focus_search = false;
             self.on_exit(&snap, exit, ui.ctx());
+            self.drag_end(ui.ctx(), &snap);
             self.toasts(ui);
             self.add_project_window(ui);
             self.rename_project_window(ui);
@@ -448,14 +447,8 @@ impl Ui {
     }
 
     /// What a pane header's ‹ › ✕ / pop-out asked for this frame (applied after the panes are drawn).
-    fn apply_pane_act(&mut self, ctx: &egui::Context) {
+    fn apply_pane_act(&mut self, _ctx: &egui::Context) {
         if let Some(v) = self.pane_open.take() { self.select(v); }
-        // A tab pulled out of a chat's tab row: it gets a pane of its own, and the dock is told that pane is the thing being dragged,
-        // so it follows the pointer and lands where it is dropped (the button is still down).
-        if let Some(v) = self.tear.take() {
-            let i = match self.panes.find(&v) { Some(i) => i, None => { let mut at = 0; self.edit_panes(|p| at = p.open_new(v)); at } };
-            if let Some(id) = self.panes.drag_id(i) { ctx.set_dragged_id(id); }
-        }
         let Some((p, c)) = self.pane_act.take() else { return };
         if c.mv != 0 { self.panes.move_pane(p, c.mv); }
         let panes::Pane::Slot(i) = p else { return };
@@ -464,9 +457,9 @@ impl Ui {
     }
 
     /// What the home view (or a popped-out pane) asked the app to do.
-    fn on_exit(&mut self, snap: &Snapshot, exit: Option<crate::home::Exit>, ctx: &egui::Context) {
+    fn on_exit(&mut self, snap: &Snapshot, exit: Option<crate::home::Exit>, _ctx: &egui::Context) {
         match exit {
-            Some(crate::home::Exit::TearTab(chat, tab)) => { self.tear = Some(Sel::Tab(chat, tab)); self.apply_pane_act(ctx); }
+            Some(crate::home::Exit::TearTab(chat, tab)) => self.grab(dock::Held::Tab(chat, tab)),
             Some(crate::home::Exit::NewChat(p)) => {
                 let p = p.unwrap_or_else(|| self.default_project(snap));
                 // Preset the new chat's area to the one selected in the tree (same project only).
@@ -526,19 +519,20 @@ impl Ui {
                 ui.allocate_ui_with_layout(Vec2::new(w, 26.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     if !float { drag = crate::home::drag_grip(ui); }
-                    drag |= ui.add(egui::Label::new(RichText::new(title).font(semibold(14.0)).color(TEXT)).selectable(false).sense(if float { Sense::hover() } else { Sense::drag() })).dragged();
+                    drag |= ui.add(egui::Label::new(RichText::new(title).font(semibold(14.0)).color(TEXT)).selectable(false).sense(if float { Sense::hover() } else { Sense::drag() })).is_pointer_button_down_on() && !float;
                     extra(self, ui);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| { ctl = crate::home::pane_ctl(ui, moves, true, Some(float)); });
-                ctl.drag = drag;
+                ctl.grab = drag;
             });
         });
         self.take_ctl(ctl);
     }
 
-    /// Hands a pane header's ‹ › ✕ / pop-out click to `draw` (applied after the panes are drawn); a drag goes to the dock right away.
+    /// Hands a pane header's ‹ › ✕ / pop-out click to `draw` (applied after the panes are drawn); its grip or title held down is the
+    /// start of a possible drag of this pane (`dock::Drag`; not in a window of its own, nor alone beside the sidebar).
     pub(super) fn take_ctl(&mut self, c: crate::home::Ctl) {
-        if c.drag { self.pane_drag = true; }
+        if c.grab && !self.pane_float && !self.pane_solo { self.grab(dock::Held::Pane(panes::Pane::Slot(self.cur_pane))); }
         if c.close || c.mv != 0 || c.pop { self.pane_act = Some((panes::Pane::Slot(self.cur_pane), c)); }
     }
 

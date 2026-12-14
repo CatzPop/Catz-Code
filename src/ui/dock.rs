@@ -1,125 +1,186 @@
-// The dock drawn: the tile tree of `panes.rs` (sidebar + docked panes; drag a header to split, tab or reorder, drag an edge to
-// resize) and the popped-out panes, each in a native window of its own. The model and its rules are in `panes.rs`.
-use super::panes::Pane;
+// The dock drawn: the layout of `panes.rs` (sidebar, panes, tab groups; the edges between them resize) and the popped-out panes,
+// each in a native window of its own. Also the ONE gesture that rearranges it (`Drag`): a handle (a pane's grip or title, a tab of
+// a tab group, a tab label of a chat) is pressed and pulled; nothing changes while it is held, a ghost follows the pointer and the
+// place it would take is outlined; the layout changes once, on release. A press released without moving is a plain click.
+use super::panes::{self, Pane};
 use super::*;
 use crate::home::DockCx;
-use egui_tiles::{Container, Tile, TileId, Tiles, UiResponse};
+use crate::home_layout::Tab;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Gap between tiles (the edge the user drags to resize).
-const GAP: f32 = 3.0;
-/// Narrowest a tile gets.
-const MIN_TILE: f32 = 220.0;
+/// The pointer has to move this far from where it was pressed before a held handle counts as dragged.
+const START: f32 = 8.0;
+/// `--shot --drag`: the gesture's steps are written to stderr.
+pub static TRACE: AtomicBool = AtomicBool::new(false);
+fn trace(msg: impl FnOnce() -> String) { if TRACE.load(Ordering::Relaxed) { eprintln!("dock: {}", msg()); } }
 
-struct Behavior<'a, 'b> { app: &'a mut Ui, snap: &'a Snapshot, cx: &'a mut DockCx<'b>, moves: HashMap<TileId, (bool, bool)>, edited: bool }
+/// What a drag carries: a pane of the dock, or a tab of a chat that becomes a pane when dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Held { Pane(Pane), Tab(String, Tab) }
+/// The handle held down right now. `moving`: pulled far enough to be a drag. `outside`: the pointer left the window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drag { pub what: Held, pub moving: bool, pub outside: bool }
 
-impl egui_tiles::Behavior<Pane> for Behavior<'_, '_> {
-    fn pane_ui(&mut self, ui: &mut egui::Ui, tile: TileId, pane: &mut Pane) -> UiResponse {
-        let moves = self.moves.get(&tile).copied().unwrap_or((false, false));
-        let drag = match *pane {
-            Pane::Side => {
-                let c = ui.push_id("home_col_tree", |ui| self.cx.side_pane(ui, moves, true)).inner;
-                if c.mv != 0 { self.app.pane_act = Some((Pane::Side, c)); }
-                c.drag
-            }
-            Pane::Slot(i) => {
-                self.app.pane_float = false;
-                // An id per slot keeps two panes' widgets apart, and a pane's scroll position and focus stay with it when it moves.
-                ui.push_id(("dock_slot", i), |ui| self.app.pane(ui, self.snap, i, moves, self.cx));
-                std::mem::take(&mut self.app.pane_drag)
-            }
-        };
-        if drag { UiResponse::DragStarted } else { UiResponse::None }
-    }
-    fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
-        match *pane { Pane::Side => "Projects".into(), Pane::Slot(i) => self.app.view_title(self.snap, i).into() }
-    }
-    fn is_tab_closable(&self, tiles: &Tiles<Pane>, tile: TileId) -> bool { matches!(tiles.get_pane(&tile), Some(Pane::Slot(_))) }
-    /// A tab's ✕ closes the view through the app (feeds, focus), not by dropping the tile.
-    fn on_tab_close(&mut self, tiles: &mut Tiles<Pane>, tile: TileId) -> bool {
-        if let Some(Pane::Slot(i)) = tiles.get_pane(&tile) { self.app.pane_act = Some((Pane::Slot(*i), crate::home::Ctl { close: true, ..Default::default() })); }
-        false
-    }
-    fn simplification_options(&self) -> egui_tiles::SimplificationOptions { panes::simplify() }
-    fn gap_width(&self, _: &egui::Style) -> f32 { GAP }
-    fn min_size(&self) -> f32 { MIN_TILE }
-    fn tab_bar_height(&self, _: &egui::Style) -> f32 { 28.0 }
-    fn tab_bar_color(&self, _: &egui::Visuals) -> Color32 { Color32::from_rgb(0x08, 0x09, 0x0d) }
-    fn tab_bg_color(&self, _: &egui::Visuals, _: &Tiles<Pane>, _: TileId, st: &egui_tiles::TabState) -> Color32 { if st.active { PANEL2 } else { Color32::TRANSPARENT } }
-    fn tab_text_color(&self, _: &egui::Visuals, _: &Tiles<Pane>, _: TileId, st: &egui_tiles::TabState) -> Color32 { if st.active { TEXT } else { DIM } }
-    fn drag_preview_color(&self, _: &egui::Visuals) -> Color32 { alpha(ACCENT, 0.22) }
-    fn drag_preview_stroke(&self, _: &egui::Visuals) -> Stroke { Stroke::new(1.5, ACCENT) }
-    fn resize_stroke(&self, _: &egui::Style, st: egui_tiles::ResizeState) -> Stroke {
-        match st { egui_tiles::ResizeState::Idle => Stroke::NONE, _ => Stroke::new(2.0, Color32::from_rgba_unmultiplied(120, 170, 255, 150)) }
-    }
-    fn on_edit(&mut self, _: egui_tiles::EditAction) { self.edited = true; }
-}
-
-/// Is the pointer outside the window (or gone)? `content_rect` is read first: calling it inside `ctx.input` locks the context
-/// twice, which froze the app on every pane drag.
-fn pointer_outside(ctx: &egui::Context) -> bool {
-    let win = ctx.content_rect();
-    ctx.input(|inp| inp.pointer.latest_pos().is_none_or(|p| !win.contains(p)))
+/// The next state of a held handle, from this frame's pointer: None = let go of (or the button is no longer down).
+pub fn step(d: &Drag, down: bool, released: bool, origin: Option<egui::Pos2>, pos: Option<egui::Pos2>, win: egui::Rect) -> Option<Drag> {
+    if !down && !released { return None; }
+    let mut d = d.clone();
+    if !d.moving && origin.zip(pos).is_some_and(|(o, p)| o.distance(p) > START) { d.moving = true; }
+    // on the release frame the last known side counts too (the pointer may be reported gone)
+    let out = pos.is_none_or(|p| !win.contains(p));
+    d.outside = d.moving && (out || (released && d.outside));
+    Some(d)
 }
 
 impl Ui {
-    /// What a tab strip (and a popped-out window's title bar) calls slot `i`.
+    /// What a tab (and a popped-out window's title bar) calls slot `i`.
     pub(super) fn view_title(&self, snap: &Snapshot, i: usize) -> String {
+        match self.panes.views.get(i) { Some(v) => self.sel_title(snap, v), None => String::new() }
+    }
+    fn sel_title(&self, snap: &Snapshot, v: &Sel) -> String {
         let chat = |id: &str| snap.sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Chat".into());
-        match self.panes.views.get(i) {
-            Some(Sel::Session(id)) => chat(id),
-            Some(Sel::Tab(id, t)) => format!("{} · {}", t.label(), chat(id)),
-            Some(Sel::New(_)) => "New chat".into(),
-            Some(Sel::Board(_)) => "Dev board".into(),
-            Some(Sel::Usage) => "Usage".into(),
-            Some(Sel::Term(_)) => "Terminal".into(),
-            Some(Sel::Git(_)) => "Git".into(),
-            Some(Sel::None) | None => String::new(),
+        match v {
+            Sel::Session(id) => chat(id),
+            Sel::Tab(id, t) => format!("{} · {}", t.label(), chat(id)),
+            Sel::New(_) => "New chat".into(),
+            Sel::Board(_) => "Dev board".into(),
+            Sel::Usage => "Usage".into(),
+            Sel::Term(_) => "Terminal".into(),
+            Sel::Git(_) => "Git".into(),
+            Sel::None => String::new(),
         }
     }
 
-    /// The dock: the sidebar and every docked pane as tiles.
+    /// A handle is held down (called every frame it is): the start of a possible drag. Nothing else happens until it moves.
+    pub(super) fn grab(&mut self, what: Held) {
+        if self.drag.is_none() { trace(|| format!("held {what:?}")); self.drag = Some(Drag { what, moving: false, outside: false }); }
+    }
+
+    /// Once a frame, before drawing: follow the held handle.
+    pub(super) fn drag_step(&mut self, ctx: &egui::Context) {
+        let Some(d) = &self.drag else { return };
+        let win = ctx.content_rect();
+        let (down, released, origin, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.press_origin(), i.pointer.latest_pos()));
+        let next = step(d, down, released, origin, pos, win);
+        if next.as_ref().is_some_and(|n| n.moving) && !d.moving { trace(|| "drag started".into()); }
+        if next.is_none() { trace(|| "let go".into()); }
+        self.drag = next;
+        if self.drag.as_ref().is_some_and(|d| d.moving) { ctx.set_cursor_icon(egui::CursorIcon::Grabbing); ctx.request_repaint(); }
+    }
+
+    /// Once a frame, after drawing: the ghost beside the pointer; a release the dock didn't take (it wasn't drawn) ends the drag here.
+    pub(super) fn drag_end(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        let Some(d) = self.drag.clone() else { return };
+        if ctx.input(|i| i.pointer.primary_released()) { self.finish_drag(None, false); return; }
+        let Some(pos) = ctx.input(|i| i.pointer.latest_pos()).filter(|_| d.moving) else { return };
+        let title = match &d.what { Held::Pane(Pane::Side) => "Projects".to_string(), Held::Pane(Pane::Slot(i)) => self.view_title(snap, *i), Held::Tab(c, t) => self.sel_title(snap, &Sel::Tab(c.clone(), *t)) };
+        let text = if d.outside { format!("{title}  ·  release to pop out") } else { title };
+        let win = ctx.content_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dock_drag_ghost")));
+        let g = p.layout_no_wrap(text, semibold(12.5), TEXT);
+        let r = egui::Rect::from_min_size(pos + Vec2::new(14.0, 16.0), g.size() + Vec2::new(20.0, 12.0));
+        // kept inside the window, so it is readable at the right and bottom edges too
+        let r = r.translate(Vec2::new((win.right() - 4.0 - r.right()).min(0.0), (win.bottom() - 4.0 - r.bottom()).min(0.0)));
+        p.rect(r, 7.0, PANEL3, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+        p.galley(r.min + Vec2::new(10.0, 6.0), g, TEXT);
+    }
+
+    /// The button came up: the one moment the layout changes. `drop`: the place under the pointer (None = none). `docked`: the dock
+    /// was on screen (a tab pulled out with no dock to aim at just opens as a pane). Outside the window = pop out.
+    fn finish_drag(&mut self, drop: Option<panes::Drop>, docked: bool) {
+        let Some(d) = self.drag.take() else { return };
+        if !d.moving { return; }
+        trace(|| format!("dropped {:?} outside={} on {:?}", d.what, d.outside, drop.map(|x| (x.target, x.zone))));
+        match d.what {
+            Held::Pane(p) => match (drop, p) {
+                (Some(dr), _) if !d.outside => self.edit_panes(|ps| ps.place(p, dr.target, dr.zone)),
+                (_, Pane::Slot(i)) if d.outside => self.edit_panes(|ps| ps.set_float(i, true)),
+                _ => {}
+            },
+            Held::Tab(chat, t) => {
+                if !d.outside && drop.is_none() && docked { return; }
+                // the chat pane that showed this tab in place goes back to its feed
+                let views = &self.panes.views;
+                self.chat_tab.retain(|i, shown| !(*shown == t && matches!(views.get(*i), Some(Sel::Session(id)) if *id == chat)));
+                self.edit_panes(|ps| {
+                    let i = ps.open_new(Sel::Tab(chat, t));
+                    ps.set_float(i, d.outside);
+                    if let Some(dr) = drop.filter(|_| !d.outside) { ps.place(Pane::Slot(i), dr.target, dr.zone); }
+                });
+            }
+        }
+        trace(|| format!("layout {:?} float {:?}", self.panes.root, self.panes.floats()));
+    }
+
+    /// The dock: the sidebar and every docked pane where the layout puts them.
     pub(super) fn dock(&mut self, ui: &mut egui::Ui, snap: &Snapshot, cx: &mut DockCx) {
-        let mut tree = std::mem::replace(&mut self.panes.tree, egui_tiles::Tree::empty(egui::Id::new("catz_dock_taken")));
-        // Each tile's ‹ ›: its place among its siblings.
-        let mut moves = HashMap::new();
-        for (_, t) in tree.tiles.iter() {
-            let kids = match t { Tile::Container(Container::Linear(l)) => &l.children, Tile::Container(Container::Tabs(tb)) => &tb.children, _ => continue };
-            for (k, id) in kids.iter().enumerate() { moves.insert(*id, (k > 0, k + 1 < kids.len())); }
+        let rect = ui.max_rect();
+        let placed = self.panes.layout(rect, cx.side.then_some(cx.side_w));
+        // The edges: drag one and its two neighbours trade room (the sidebar's own edge sets the sidebar's width).
+        for g in &placed.gaps {
+            let hit = if g.row { g.rect.expand2(Vec2::new(2.0, 0.0)) } else { g.rect.expand2(Vec2::new(0.0, 2.0)) };
+            let r = ui.interact(hit, ui.id().with(("dock_gap", &g.path, g.at)), Sense::drag());
+            if (r.hovered() || r.dragged()) && self.drag.is_none() {
+                ui.ctx().set_cursor_icon(if g.row { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+                ui.painter().rect_filled(g.rect, 0.0, Color32::from_rgba_unmultiplied(120, 170, 255, if r.dragged() { 190 } else { 120 }));
+            }
+            if r.dragged() { if let Some(p) = r.interact_pointer_pos() { if let Some(w) = self.panes.resize(g, if g.row { p.x } else { p.y }) { cx.side_w_out = Some(w); } } }
         }
-        // Tree mode: the sidebar keeps its width in pixels (the tiles share a row by proportion): its share is set from the row's
-        // width of the last frame. Only when it sits in a row; in a column or a tab group it takes what it gets.
-        let side_tile = tree.tiles.find_pane(&Pane::Side);
-        let row = side_tile.and_then(|s| tree.tiles.parent_of(s)).and_then(|p| Some((p, tree.tiles.rect(p)?)));
-        let mut pinned = None;
-        if let (true, Some(sid), Some((pid, prect))) = (cx.side, side_tile, row) {
-            if let Some(Tile::Container(Container::Linear(l))) = tree.tiles.get_mut(pid) {
-                let n = l.children.len();
-                if l.dir == egui_tiles::LinearDir::Horizontal && n > 1 {
-                    let avail = prect.width() - GAP * (n - 1) as f32;
-                    let want = cx.side_w.clamp(MIN_TILE.min(avail * 0.5), (avail - MIN_TILE * (n - 1) as f32).max(avail * 0.3));
-                    let others: f32 = l.children.iter().filter(|c| **c != sid).map(|c| l.shares[*c]).sum();
-                    if avail - want > 1.0 && others > 0.0 { l.shares.set_share(sid, want / (avail - want) * others); pinned = Some(want); }
+        for s in &placed.strips { self.strip(ui, snap, s); }
+        for (pane, own, _) in &placed.panes {
+            let moves = (self.panes.can_move(*pane, -1), self.panes.can_move(*pane, 1));
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("dock_pane", *pane)).max_rect(*own).layout(Layout::top_down(Align::Min)));
+            child.set_clip_rect(own.intersect(ui.clip_rect()));
+            match *pane {
+                Pane::Side => {
+                    let c = child.push_id("home_col_tree", |ui| cx.side_pane(ui, moves, true)).inner;
+                    if c.mv != 0 { self.pane_act = Some((Pane::Side, c)); }
+                    if c.grab { self.grab(Held::Pane(Pane::Side)); }
                 }
+                // An id per slot keeps two panes' widgets apart, and a pane's scroll position and focus stay with it when it moves.
+                Pane::Slot(i) => { self.pane_float = false; child.push_id(("dock_slot", i), |ui| self.pane(ui, snap, i, moves, cx)); }
             }
         }
-        let mut bh = Behavior { app: self, snap, cx, moves, edited: false };
-        tree.ui(&mut bh, ui);
-        // The user dragged the sidebar's edge: its new width is what it keeps from now on.
-        if let (Some(want), Some(r)) = (pinned, side_tile.and_then(|s| tree.tiles.rect(s))) {
-            if (r.width() - want).abs() > 1.5 && ui.input(|i| i.pointer.any_down()) && tree.dragged_id(ui.ctx()).is_none() { bh.cx.side_w_out = Some(r.width()); }
+        // A handle pulled far enough: outline where it would land; on release, put it there.
+        let Some(d) = self.drag.clone().filter(|d| d.moving) else { return };
+        let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
+        let what = match &d.what { Held::Pane(p) => Some(*p), Held::Tab(c, t) => self.panes.find(&Sel::Tab(c.clone(), *t)).filter(|i| !self.panes.is_float(*i)).map(Pane::Slot) };
+        let drop = pos.filter(|_| !d.outside).and_then(|p| self.panes.drop_at(&placed, rect, p, what));
+        if released { self.finish_drag(drop, true); return; }
+        if let Some(dr) = drop {
+            let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("dock_drop")));
+            p.rect(dr.rect.shrink(2.0), 6.0, alpha(ACCENT, 0.20), Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
         }
-        // A pane dropped outside the window pops out into a window of its own.
-        let ctx = ui.ctx().clone();
-        match tree.dragged_id(&ctx).and_then(|t| tree.tiles.get_pane(&t).copied()) {
-            Some(Pane::Slot(i)) => {
-                let outside = pointer_outside(&ctx);
-                if ctx.input(|inp| inp.pointer.any_released()) { if outside || self.drag_outside { self.pane_act = Some((Pane::Slot(i), crate::home::Ctl { pop: true, ..Default::default() })); } self.drag_outside = false; } else { self.drag_outside = outside; }
-            }
-            _ => self.drag_outside = false,
+    }
+
+    /// A tab group's strip: a click on a tab shows it, its ✕ closes it, pulling it drags that pane.
+    fn strip(&mut self, ui: &mut egui::Ui, snap: &Snapshot, s: &panes::Strip) {
+        ui.painter().rect_filled(s.rect, 0.0, Color32::from_rgb(0x08, 0x09, 0x0d));
+        let room = ((s.rect.width() - 6.0) / s.tabs.len().max(1) as f32 - 2.0).max(40.0);
+        let mut x = s.rect.left() + 3.0;
+        for (k, t) in s.tabs.iter().enumerate() {
+            let Pane::Slot(i) = *t else { continue };
+            let (on, title) = (k == s.active, self.view_title(snap, i));
+            let g = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(12.5), TEXT);
+            let r = egui::Rect::from_min_size(egui::pos2(x, s.rect.top() + 3.0), Vec2::new((g.size().x + 40.0).min(room).min(260.0), s.rect.height() - 3.0));
+            x = r.right() + 2.0;
+            let id = ui.id().with(("dock_tab", i));
+            let tab = ui.interact(r, id, Sense::click_and_drag()).on_hover_text(format!("{title}\nClick to show it. Drag it to move it: onto an edge to split, out of the window to pop it out."));
+            // (registered after the tab, so it gets its own click)
+            let xr = ui.interact(egui::Rect::from_center_size(egui::pos2(r.right() - 13.0, r.center().y), Vec2::splat(18.0)), id.with("x"), Sense::click()).on_hover_text("Close");
+            let p = ui.painter();
+            let round = egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+            if on { p.rect_filled(r, round, PANEL2); } else if tab.hovered() { p.rect_filled(r, round, crate::look::white(0.04)); }
+            let fg = if on || tab.hovered() { TEXT } else { DIM };
+            p.with_clip_rect(egui::Rect::from_min_max(r.min, egui::pos2(xr.rect.left() - 2.0, r.bottom()))).galley_with_override_text_color(egui::pos2(r.left() + 10.0, r.center().y - g.size().y * 0.5), g, fg);
+            if xr.hovered() { p.rect_filled(xr.rect, 4.0, crate::look::white(0.08)); }
+            let (c, xc) = (xr.rect.center(), Stroke::new(1.2, if xr.hovered() { TEXT } else { DIM }));
+            p.line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], xc);
+            p.line_segment([c + Vec2::new(-3.5, 3.5), c + Vec2::new(3.5, -3.5)], xc);
+            if xr.clicked() { self.pane_act = Some((*t, crate::home::Ctl { close: true, ..Default::default() })); }
+            else if tab.clicked() { self.panes.activate(*t); }
+            else if tab.is_pointer_button_down_on() && !xr.is_pointer_button_down_on() { self.grab(Held::Pane(*t)); }
         }
-        self.panes.tree = tree;
-        // Dragging can only move tiles; still, never trust the tree to match the slots.
-        self.panes.sanitize();
     }
 
     /// Every popped-out pane in a native window of its own. Runs from `App::logic` (also while the main window is hidden).
@@ -142,7 +203,6 @@ impl Ui {
                         self.pane_float = true;
                         ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx));
                         self.pane_float = false;
-                        self.pane_drag = false;
                     });
                     if ctx.input(|inp| inp.viewport().close_requested()) { redock = true; }
                 });
@@ -158,115 +218,42 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
-    // The tab gestures, run through a headless egui context (no window, no real pointer): a click on a tab's label is a click,
-    // a drag pulls the tab out, the dock takes over that drag and drops the pane where the pointer is released.
-    use super::panes::{Pane, Panes};
-    use super::Sel;
-    use crate::home_layout::Tab;
-    use eframe::egui::{self, pos2, Event, PointerButton, Pos2, RawInput, Rect, Sense};
-    use egui_tiles::{TileId, UiResponse};
-
-    struct Probe { clicked: u32, drag_started: u32, label: Rect }
-    impl egui_tiles::Behavior<Pane> for Probe {
-        fn pane_ui(&mut self, ui: &mut egui::Ui, _: TileId, pane: &mut Pane) -> UiResponse {
-            if *pane == Pane::Slot(0) {
-                let r = crate::look::seg_item_sense(ui, "Activity", false, None, Sense::click_and_drag());
-                self.label = r.rect;
-                if r.clicked() { self.clicked += 1; }
-                if r.drag_started() { self.drag_started += 1; }
-            }
-            ui.allocate_space(ui.available_size());
-            UiResponse::None
-        }
-        fn tab_title_for_pane(&mut self, _: &Pane) -> egui::WidgetText { "t".into() }
-        fn simplification_options(&self) -> egui_tiles::SimplificationOptions { super::panes::simplify() }
-    }
-
-    const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1200.0, 700.0));
-    fn frame(ctx: &egui::Context, p: &mut Panes, probe: &mut Probe, events: Vec<Event>) {
-        let input = RawInput { screen_rect: Some(SCREEN), events, ..Default::default() };
-        ctx.run_ui(input, |ui| { egui::CentralPanel::default().show(ui, |ui| p.tree.ui(probe, ui)); }).drop_without_applying_deltas();
-    }
-    fn button(pos: Pos2, pressed: bool) -> Event { Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() } }
-    fn setup() -> (egui::Context, Panes, Probe) {
-        let (ctx, mut p, mut probe) = (egui::Context::default(), Panes::default(), Probe { clicked: 0, drag_started: 0, label: Rect::NOTHING });
-        p.open_view(Sel::Session("a".into())); p.open_view(Sel::Usage);
-        for _ in 0..3 { frame(&ctx, &mut p, &mut probe, vec![]); } // lay out, so the label has its rect
-        assert!(probe.label.width() > 10.0 && SCREEN.contains_rect(probe.label));
-        (ctx, p, probe)
-    }
-    fn tile(p: &Panes, i: usize) -> TileId { p.tree.tiles.find_pane(&Pane::Slot(i)).unwrap() }
+    use super::*;
+    use eframe::egui::{pos2, Rect};
+    const WIN: Rect = Rect::from_min_max(egui::Pos2::ZERO, pos2(1200.0, 700.0));
+    fn held() -> Drag { Drag { what: Held::Tab("a".into(), Tab::Activity), moving: false, outside: false } }
 
     #[test]
-    fn a_click_on_a_tab_is_a_click_not_a_drag() {
-        let (ctx, mut p, mut probe) = setup();
-        let at = probe.label.center();
-        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(at)]);
-        frame(&ctx, &mut p, &mut probe, vec![button(at, true)]);
-        frame(&ctx, &mut p, &mut probe, vec![button(at, false)]);
-        frame(&ctx, &mut p, &mut probe, vec![]);
-        assert_eq!((probe.clicked, probe.drag_started), (1, 0));
-    }
-
-    /// Press on the label and pull: one drag start; the app then opens the tab as a pane and hands the drag to the dock.
-    fn tear(ctx: &egui::Context, p: &mut Panes, probe: &mut Probe) -> usize {
-        let at = probe.label.center();
-        frame(ctx, p, probe, vec![Event::PointerMoved(at)]);
-        frame(ctx, p, probe, vec![button(at, true)]);
-        for k in 1..=4 { frame(ctx, p, probe, vec![Event::PointerMoved(at + egui::vec2(12.0 * k as f32, 6.0 * k as f32))]); if probe.drag_started > 0 { break; } }
-        assert_eq!((probe.clicked, probe.drag_started), (0, 1));
-        let i = p.open_new(Sel::Tab("a".into(), Tab::Activity));
-        ctx.set_dragged_id(p.drag_id(i).unwrap());
-        i
+    fn a_press_is_not_a_drag_until_it_moves() {
+        let at = pos2(400.0, 100.0);
+        // pressed and held still, or wiggled a little: still just held (a release now is a click, handled by the widget)
+        let d = step(&held(), true, false, Some(at), Some(at), WIN).unwrap();
+        assert!(!d.moving);
+        let d = step(&d, true, false, Some(at), Some(at + Vec2::new(5.0, 3.0)), WIN).unwrap();
+        assert!(!d.moving);
+        let d = step(&d, false, true, Some(at), Some(at + Vec2::new(5.0, 3.0)), WIN).unwrap();
+        assert!(!d.moving && !d.outside);
+        // the frame after the release it is gone
+        assert_eq!(step(&d, false, false, None, Some(at), WIN), None);
     }
 
     #[test]
-    fn a_dragged_tab_becomes_a_pane_the_dock_drags_and_drops() {
-        let (ctx, mut p, mut probe) = setup();
-        let i = tear(&ctx, &mut p, &mut probe);
-        let before = p.tree.tiles.parent_of(tile(&p, i));
-        // the dock sees the new pane as the thing being dragged; the label doesn't start a second drag
-        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(pos2(600.0, 300.0))]);
-        assert_eq!(p.tree.dragged_id(&ctx), Some(tile(&p, i)));
-        // drop it on the bottom edge of the sidebar: a split there, so its parent is no longer the top row
-        let side = p.tree.tiles.rect(p.tree.tiles.find_pane(&Pane::Side).unwrap()).unwrap();
-        let drop = pos2(side.center().x, side.bottom() - 12.0);
-        for _ in 0..3 { frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(drop)]); }
-        frame(&ctx, &mut p, &mut probe, vec![button(drop, false)]);
-        for _ in 0..2 { frame(&ctx, &mut p, &mut probe, vec![]); }
-        p.sanitize();
-        assert_eq!(probe.drag_started, 1);
-        assert_eq!(p.tree.dragged_id(&ctx), None);
-        assert!(p.docked().contains(&i));
-        assert_ne!(p.tree.tiles.parent_of(tile(&p, i)), before, "the pane moved to where it was dropped");
-    }
-
-    #[test]
-    fn a_pane_released_outside_the_window_is_still_the_dragged_one() {
-        let (ctx, mut p, mut probe) = setup();
-        let i = tear(&ctx, &mut p, &mut probe);
-        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(pos2(900.0, 300.0))]);
-        // the pointer leaves the window with the button down, then the button is released out there
-        let out = pos2(1500.0, 300.0);
-        frame(&ctx, &mut p, &mut probe, vec![Event::PointerGone]);
-        assert_eq!(p.tree.dragged_id(&ctx), Some(tile(&p, i)), "leaving the window doesn't end the drag");
-        frame(&ctx, &mut p, &mut probe, vec![Event::PointerMoved(out)]);
-        assert!(ctx.input(|inp| inp.pointer.latest_pos().is_none_or(|q| !SCREEN.contains(q))));
-        frame(&ctx, &mut p, &mut probe, vec![button(out, false)]);
-        // what `Ui::dock` reads on the release frame to pop the pane out
-        assert!(ctx.input(|inp| inp.pointer.any_released()));
-        assert_eq!(p.tree.dragged_id(&ctx).and_then(|t| p.tree.tiles.get_pane(&t).copied()), Some(Pane::Slot(i)));
-    }
-
-    /// `Ui::dock` asks this every frame of a pane drag; it once locked the context twice and hung the app.
-    #[test]
-    fn pointer_outside_doesnt_deadlock() {
-        let ctx = egui::Context::default();
-        let mut seen = vec![];
-        for ev in [Event::PointerMoved(pos2(600.0, 300.0)), Event::PointerMoved(pos2(1500.0, 300.0))] {
-            let input = RawInput { screen_rect: Some(SCREEN), events: vec![ev], ..Default::default() };
-            ctx.run_ui(input, |ui| seen.push(super::pointer_outside(ui.ctx()))).drop_without_applying_deltas();
-        }
-        assert_eq!(seen, [false, true]);
+    fn pulled_far_enough_it_drags_and_knows_when_it_left_the_window() {
+        let at = pos2(400.0, 100.0);
+        let d = step(&held(), true, false, Some(at), Some(at + Vec2::new(9.0, 0.0)), WIN).unwrap();
+        assert!(d.moving && !d.outside);
+        // it stays a drag when it comes back near where it started
+        let d = step(&d, true, false, Some(at), Some(at), WIN).unwrap();
+        assert!(d.moving);
+        let out = step(&d, true, false, Some(at), Some(pos2(1500.0, 100.0)), WIN).unwrap();
+        assert!(out.outside);
+        // released out there with the pointer reported gone: still outside
+        let gone = step(&out, false, true, Some(at), None, WIN).unwrap();
+        assert!(gone.moving && gone.outside);
+        // back inside before the release: not outside
+        let back = step(&out, true, false, Some(at), Some(pos2(600.0, 300.0)), WIN).unwrap();
+        assert!(!step(&back, false, true, Some(at), Some(pos2(600.0, 300.0)), WIN).unwrap().outside);
+        // a handle that was never pulled can't be "outside"
+        assert!(!step(&held(), true, false, Some(at), None, WIN).unwrap().outside);
     }
 }

@@ -189,9 +189,9 @@ pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_em
 /// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
 pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
 /// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `ctl`: the pane's own controls (move, close, pop out, drag).
-/// `tab_drag`: a tab's label was dragged out of the row this frame (Some(None) = "Chat", which is the pane itself).
+/// `tab_grab`: a tab's label is held down (the start of a possible drag; Some(None) = "Chat", which is the pane itself).
 #[derive(Default)]
-pub struct HeadOut { pub tab: Option<Option<Tab>>, pub ctl: crate::home::Ctl, pub tab_drag: Option<Option<Tab>> }
+pub struct HeadOut { pub tab: Option<Option<Tab>>, pub ctl: crate::home::Ctl, pub tab_grab: Option<Option<Tab>> }
 
 fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, TEXT).size().x }
 
@@ -209,29 +209,29 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl F
             let chips_w: f32 = h.chips.iter().map(|(t, _)| text_w(ui, t, look::semibold(11.0)) + 18.0 + ui.spacing().item_spacing.x).sum();
             let room = (ui.available_width() - chips_w - if h.ctl.is_some() { 126.0 } else { 0.0 }).max(80.0);
             let tw = text_w(ui, h.title, look::bold(15.0)) + 4.0;
-            ui.scope(|ui| { ui.set_max_width(room.min(tw)); let t = egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate(); drag |= if grip { ui.add(t.selectable(false).sense(egui::Sense::drag())).dragged() } else { ui.add(t); false }; });
+            ui.scope(|ui| { ui.set_max_width(room.min(tw)); let t = egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate(); drag |= if grip { ui.add(t.selectable(false).sense(egui::Sense::drag())).is_pointer_button_down_on() } else { ui.add(t); false }; });
             let left = room - tw;
             if !h.place.is_empty() && left > 110.0 { ui.scope(|ui| { ui.set_max_width(left - 8.0); ui.add(egui::Label::new(RichText::new(h.place).size(12.0).color(DIM)).truncate()); }); }
             // In a narrow pane the chips that don't fit are left out (they never run under the pane's buttons).
             let keep = if h.ctl.is_some() { 126.0 } else { 0.0 };
             for (t, c) in &h.chips { if ui.available_width() - keep >= text_w(ui, t, look::semibold(11.0)) + 18.0 { look::badge(ui, t, *c, true); } }
             if let Some(m) = h.ctl { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { o.ctl = crate::home::pane_ctl(ui, m, true, Some(h.float)); }); }
-            o.ctl.drag = drag;
+            o.ctl.grab = drag;
         });
         // The tabs wrap in a narrow pane, and what sits on the right moves to its own line when it doesn't fit beside them.
         ui.horizontal_wrapped(|ui| {
-            // In a docked pane a tab's label is also a handle: a click shows the tab here, dragging it pulls it out as a pane of its own.
+            // In a docked pane a tab's label is also a handle: a click shows the tab here; pressed and pulled, it is dragged out and
+            // becomes a pane of its own where it is dropped (nothing changes before the drop).
             let grab = h.grab;
             let sense = if grab { egui::Sense::click_and_drag() } else { egui::Sense::click() };
             let r = look::seg_item_sense(ui, "Chat", active.is_none(), None, sense).on_hover_text(if grab { "The chat itself. Drag to move this pane." } else { "The chat itself" });
             if r.clicked() && active.is_some() { o.tab = Some(None); }
-            if grab && r.dragged() { o.tab_drag = Some(None); }
+            if grab && r.is_pointer_button_down_on() { o.tab_grab = Some(None); }
             for t in Tab::ALL {
                 let r = look::seg_item_sense(ui, t.label(), active == Some(t), None, sense);
-                let r = if grab { r.on_hover_text("Click to show it here. Drag it out to dock it somewhere else, or out of the window to pop it out.") } else { r };
+                let r = if grab { r.on_hover_text("Click to show it here. Drag it onto a pane to dock it there as a pane of its own, or out of the window to pop it out.") } else { r };
                 if r.clicked() && active != Some(t) { o.tab = Some(Some(t)); }
-                if grab && r.drag_started() { o.tab_drag = Some(Some(t)); }
-                if grab && r.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
+                if grab && r.is_pointer_button_down_on() { o.tab_grab = Some(Some(t)); }
             }
             // (a wrapping row reports the whole row as available: measure what is left of this line)
             let mut rem = ui.max_rect().right() - ui.cursor().left();
@@ -257,8 +257,8 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false, grab: true };
     let o = chat_head(ui, &head, Some(st.tab), |_| {});
     if let Some(t) = o.tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
-    // A label dragged out: "Chat" opens the chat's pane, any other tab becomes a pane the dock drags.
-    match o.tab_drag { Some(Some(tab)) => out.push(HomeAction::TearTab { chat: s.session_id.clone(), tab }), Some(None) if ui.input(|i| i.pointer.any_released()) => out.push(HomeAction::OpenChat(s.session_id.clone())), _ => {} }
+    // A tab's label held down: the start of a possible drag (dropped, the tab opens as a pane).
+    if let Some(Some(tab)) = o.tab_grab { out.push(HomeAction::TearTab { chat: s.session_id.clone(), tab }); }
 }
 
 fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => DIM2 } }
