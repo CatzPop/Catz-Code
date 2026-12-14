@@ -748,7 +748,18 @@ impl Backend {
     /// Remove a chat from the dashboard (home view ✕): stops it if it is ours, then hides it until it has new activity.
     /// The transcript stays on disk.
     pub fn chat_delete(&self, id: &str) {
-        if self.demo_chat(id) { return; }
+        if let Some(name) = self.chat_delete_quiet(id) { self.toast(format!("Deleted \"{}\" from the dashboard (its transcript stays on disk)", clip(&name, 40)), false); }
+    }
+
+    /// The sidebar's "Clear done": delete every one of these chats, one toast for all.
+    pub fn chat_delete_many(&self, ids: &[String]) {
+        let n = ids.iter().filter(|id| self.chat_delete_quiet(id).is_some()).count();
+        if n > 0 { self.toast(format!("Deleted {n} finished chat{} from the dashboard (transcripts stay on disk)", if n == 1 { "" } else { "s" }), false); }
+    }
+
+    /// Deletes the chat without a toast; Some(its name) when it did (None for a demo chat).
+    fn chat_delete_quiet(&self, id: &str) -> Option<String> {
+        if self.demo_chat(id) { return None; }
         let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).unwrap_or_default();
         // The board step's git worktree this chat ran in, if it did: read before the chat is dropped from the list.
         let worktree = { let snap = self.snapshot.read().unwrap().clone(); snap.sessions.iter().find(|s| s.session_id == id).and_then(|s| { let p = project_key(&snap.projects, &s.cwd)?; chat_worktree(&p, &s.cwd, s.board_step).map(|n| (p, n)) }) };
@@ -759,9 +770,9 @@ impl Backend {
         self.job(move |b| { b.save_kept(); for (x, y) in peers { b.link_remove(&x, &y); } });
         { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone(); snap.sessions.retain(|s| s.session_id != id); *w = Arc::new(snap); }
         (self.repaint)();
-        self.toast(format!("Deleted \"{}\" from the dashboard (its transcript stays on disk)", clip(&name, 40)), false);
         self.poke();
         if let Some((project, step)) = worktree { self.worktree_cleanup(project, step); }
+        Some(name)
     }
 
     /// A chat of board step `step` was deleted from the dashboard: remove the step's git worktree and its merged branch when the board is
