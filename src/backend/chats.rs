@@ -111,8 +111,8 @@ pub(super) fn notes_file() -> PathBuf { data_dir().join("chat-notes.json") }
 pub(super) const RECAP_FRESH_MS: f64 = 2.0 * 3600e3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ExtraKind { Recap, /** which of its project's areas a chat belongs in ("" = none fits) */ Area }
-impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap => "recaps", ExtraKind::Area => "areas" } } }
+pub(super) enum ExtraKind { Recap, /** which of its project's areas a chat belongs in ("" = none fits) */ Area, /** a finished board stage's wrap-up (id = project path | stage key) */ Wrap }
+impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap => "recaps", ExtraKind::Area => "areas", ExtraKind::Wrap => "wraps" } } }
 
 /// id -> (hash of what was asked, the answer) per kind; `failed` = asked, no usable answer (not asked again for the same thing).
 #[derive(Default)]
@@ -122,7 +122,7 @@ impl Extras {
     pub(super) fn load() -> Self { Self::from_json(&read_json(&notes_file()).unwrap_or(json!({}))) }
     pub(super) fn from_json(v: &Value) -> Self {
         let mut known = HashMap::new();
-        for kind in [ExtraKind::Recap, ExtraKind::Area] {
+        for kind in [ExtraKind::Recap, ExtraKind::Area, ExtraKind::Wrap] {
             for (id, e) in v.get(kind.tag()).and_then(Value::as_object).into_iter().flatten() {
                 if let (Some(k), Some(t)) = (vstr(e, "k").and_then(|k| k.parse().ok()), vstr(e, "t")) { known.insert((kind, id.clone()), (k, t.to_string())); }
             }
@@ -134,6 +134,8 @@ impl Extras {
         for ((kind, id), (k, t)) in &self.known { v[kind.tag()][id] = json!({ "k": k.to_string(), "t": t }); }
         v
     }
+    /// The latest answer for `id`, whatever it was asked with.
+    pub(super) fn peek(&self, kind: ExtraKind, id: &str) -> Option<&str> { self.known.get(&(kind, id.to_string())).map(|x| x.1.as_str()) }
     /// The answer for `id` if it was given for this very `key`; else queue `text` (once) and say None. `ask` false = only look.
     pub(super) fn get_or_queue(&mut self, kind: ExtraKind, id: &str, key: u64, ask: bool, text: impl FnOnce() -> String) -> Option<String> {
         let at = (kind, id.to_string());
@@ -145,7 +147,7 @@ impl Extras {
     }
 }
 
-const RECAP_PROMPT: &str = "You write a note on how a coding assistant's last turn went, for a person who will not open the chat. You get the user's request, the start and end of the assistant's closing message, and the files it changed. Write at most 3 short lines of plain text (no markdown, no bullets, no preamble), each under 110 characters:
+pub(super) const RECAP_PROMPT: &str = "You write a note on how a coding assistant's last turn went, for a person who will not open the chat. You get the user's request, the start and end of the assistant's closing message, and the files it changed. Write at most 3 short lines of plain text (no markdown, no bullets, no preamble), each under 110 characters:
 line 1: what was done or answered.
 line 2: what was verified and how. Leave the line out if the message doesn't say.
 line 3: what is left open or needs the person. Leave the line out if nothing is.
@@ -163,7 +165,7 @@ pub(super) fn parse_recap(out: &str) -> Option<String> {
     if lines.is_empty() { None } else { Some(lines.join("\n")) }
 }
 
-const AREA_PROMPT: &str = "You file a chat under one of a project's areas. You get the list of areas (one path per line; \"/\" separates an area from its sub-area) and the chat's title. Answer with ONE line and nothing else: one path from the list, copied exactly as written, or the word none when no area clearly fits. Never invent or change an area. Prefer the most specific area that fits.";
+pub(super) const AREA_PROMPT: &str = "You file a chat under one of a project's areas. You get the list of areas (one path per line; \"/\" separates an area from its sub-area) and the chat's title. Answer with ONE line and nothing else: one path from the list, copied exactly as written, or the word none when no area clearly fits. Never invent or change an area. Prefer the most specific area that fits.";
 
 pub(super) fn area_question(title: &str, paths: &[String]) -> String {
     format!("Areas:\n{}\n\nChat title: {}\n\nArea:", paths.iter().take(80).cloned().collect::<Vec<_>>().join("\n"), clip(title, 200))
@@ -177,7 +179,7 @@ pub(super) fn parse_area(out: &str) -> Option<String> {
 }
 
 // ---- commit message draft (the Git pane's "Draft" button) ----
-const COMMIT_PROMPT: &str = "You write the subject line of a git commit from its diff. Answer with ONE line and nothing else: the subject, at most 100 characters, no quotes, no trailing period, no body. Follow the style of the repo's recent subjects when they are given (for example conventional commits: `fix(ui): ...`, `feat(board): ...`). Say what changed for the user or the code, not which files. When the diff holds several unrelated changes, name the main ones, separated by commas. Never mention AI, an assistant or a co-author.";
+pub(super) const COMMIT_PROMPT: &str = "You write the subject line of a git commit from its diff. Answer with ONE line and nothing else: the subject, at most 100 characters, no quotes, no trailing period, no body. Follow the style of the repo's recent subjects when they are given (for example conventional commits: `fix(ui): ...`, `feat(board): ...`). Say what changed for the user or the code, not which files. When the diff holds several unrelated changes, name the main ones, separated by commas. Never mention AI, an assistant or a co-author.";
 /// The most diff text a draft is written from (keeps one draft well under a tenth of a cent on Haiku).
 pub(super) const DRAFT_MAX_CHARS: usize = 16_000;
 
@@ -194,6 +196,19 @@ pub(super) fn parse_commit(out: &str) -> Option<String> {
 
 /// One draft (blocks: its own thread only). None = no usable answer.
 pub(super) fn ask_commit(question: &str) -> Option<String> { ask_small(crate::anthropic::TEST_MODEL, COMMIT_PROMPT, question, 60).and_then(|t| parse_commit(&t)) }
+
+// ---- wrap-up of a finished board stage (a note for the user; never written to the board) ----
+pub(super) const WRAP_PROMPT: &str = "You write a short wrap-up of one finished stage of a project task board, for the project's owner. You get the stage's steps, each with a note on how its chat ended. Write at most 5 short lines of plain text (no markdown, no bullets, no preamble), each under 120 characters: first what the stage delivered; then anything left open, skipped, unverified or worth trying by hand; then what the next stage should know, if anything. Only say what the notes show. Do not suggest new steps or a plan.";
+
+pub(super) fn wrap_question(board: &str, stage: &str, steps: &[(u32, String, String)]) -> String {
+    format!("Board: {board}\nFinished stage: {stage}\n\n{}\n\nWrap-up:", steps.iter().map(|(id, title, note)| format!("Step {id}: {title}\n{}", if note.trim().is_empty() { "(no note on how its chat ended)" } else { note.trim() })).collect::<Vec<_>>().join("\n\n"))
+}
+
+/// The model's wrap-up -> up to five clean lines. None = nothing usable.
+pub(super) fn parse_wrap(out: &str) -> Option<String> {
+    let lines: Vec<String> = out.lines().map(|l| l.trim().trim_start_matches(['-', '*', '•', '#', ' ']).trim()).filter(|l| !l.is_empty()).take(5).map(|l| clip(l, 170)).collect();
+    if lines.is_empty() { None } else { Some(lines.join("\n")) }
+}
 
 // ---- triage of a failed check ----
 const TRIAGE_PROMPT: &str = "A coding assistant finished one step of a project task board and the step's check command then failed. Decide whose failure it is from the check's output and the facts. Answer with ONE line and nothing else, in one of these three forms:
@@ -322,6 +337,7 @@ impl Backend {
             let res = if extras_on() { match kind {
                 ExtraKind::Recap => ask_small(crate::anthropic::TEST_MODEL, RECAP_PROMPT, &text, 140).and_then(|t| parse_recap(&t)),
                 ExtraKind::Area => ask_small(crate::anthropic::TEST_MODEL, AREA_PROMPT, &text, 30).and_then(|t| parse_area(&t)),
+                ExtraKind::Wrap => ask_small(crate::anthropic::JUDGE_MODEL, WRAP_PROMPT, &text, 260).and_then(|t| parse_wrap(&t)),
             } } else { None };
             let shown: HashSet<String> = me.snapshot.read().unwrap().sessions.iter().map(|s| s.session_id.clone()).collect();
             let mut x = me.extras.lock().unwrap();
@@ -330,7 +346,7 @@ impl Backend {
                 Some(t) => {
                     x.known.insert(at.clone(), (key, t));
                     x.failed.remove(&at);
-                    if !shown.is_empty() { x.known.retain(|(_, i), _| shown.contains(i)); } // chats no longer listed
+                    if !shown.is_empty() { x.known.retain(|(k, i), _| *k == ExtraKind::Wrap || shown.contains(i)); } // chats no longer listed
                     write_json(&notes_file(), &x.to_json());
                 }
                 None => { x.failed.insert(at, key); }

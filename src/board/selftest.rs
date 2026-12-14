@@ -426,6 +426,19 @@ Files: `ui.rs` if needed
         check("reviewer: one that can't be asked never marks a step done", matches!(m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Unavailable("this month's API spend cap is reached".into())), None, &nctx(), now + 2.0 * h), G::Pause { .. }));
         m.gate_begin(1, &ctx(), now);
         check("reviewer: a failing check goes back to the chat first, whatever the reviewer would say", matches!(m.gate_decide_v(1, End::Finished, Some(bad(&["src/a.rs"])), Some(&V::Done), None, &ctx(), now), G::Fix { .. }));
+        // A stage that just finished is reported once (for its wrap-up), not on the first look and not while a review is under way.
+        let sb = |a: &str, b2: &str| parse(&format!("# Board: t\n\n# Stage 1: A\n## [{a}] 1. a\nFiles: src/a.rs\n\n## [{b2}] 2. b\nFiles: src/b.rs\n\n# Stage 2: B\n## [ ] 3. c\nFiles: src/c.rs\n"));
+        let mut m = AutoMem::default();
+        check("wrap-up: the first look only records the board", m.newly_done(&sb("x", "x")).is_empty() && m.newly_done(&sb("x", "x")).is_empty() && stage_key(&sb("x", "x"), 0) == "1-2");
+        let mut m = AutoMem::default();
+        m.newly_done(&sb("x", "~"));
+        m.gate_begin(2, &nctx(), now);
+        m.gate_reviewing(2, now);
+        check("wrap-up: a stage isn't finished while one of its steps is being reviewed", m.newly_done(&sb("x", "x")).is_empty());
+        m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Done), None, &nctx(), now);
+        check("...then it is reported, once", m.newly_done(&sb("x", "x")) == [0] && m.newly_done(&sb("x", "x")).is_empty());
+        check("...and again when a step was reopened and finished again", m.newly_done(&sb("x", "~")).is_empty() && m.newly_done(&sb("x", "x")) == [0]);
+
         // Triage of a failed check: a flaky failure runs again once, then waits for the user; the re-run uses no fix round.
         use crate::gate::Triage as Tr;
         let mut m = AutoMem::default();

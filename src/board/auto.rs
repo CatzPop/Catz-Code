@@ -122,6 +122,8 @@ pub struct AutoMem {
     /// Steps that were already [x] when their chat's current turn was first seen working: a follow-up in a finished step's chat.
     /// The reviewer leaves those alone (its last message is about something else, and a "review" would open a finished step again).
     follow: std::collections::HashSet<u32>,
+    /// The stages that were finished (and their checks settled) at the last look, by `stage_key`; None before the first look of this run.
+    stages_done: Option<Vec<String>>,
     /// Steps whose chat has looked finished since this time (ms), waiting out `GATE_SETTLE_MS`.
     fin: std::collections::HashMap<u32, f64>,
     /// The gate (check + fix rounds + retries) per step. Saved in `board-checks.json` by the backend.
@@ -220,6 +222,22 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
         if !r.sent && pause.is_none() && r.at.is_some_and(|at| now >= at + RESUME_GRACE_MS) { r.sent = true; acts.push(AutoAct::Continue(id)); }
     }
     acts
+}
+
+/// What names a stage in the notes kept about it: its step ids. A stage that gets another step is another stage.
+pub fn stage_key(b: &Board, i: usize) -> String { b.stages.get(i).map(|s| s.steps.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("-")).unwrap_or_default() }
+
+impl AutoMem {
+    /// Stages (indexes) that became finished since the last look: every step [x] and no check, review or fix still under way on any of them.
+    /// The first look of a run only records where the board is, so a restart reports nothing for stages that were finished long ago.
+    pub fn newly_done(&mut self, b: &Board) -> Vec<usize> {
+        if !b.errors.is_empty() { return vec![]; }
+        let settled = |i: usize| b.stages[i].steps.iter().all(|id| !self.gates.get(id).is_some_and(|g| !matches!(g.phase, CheckPhase::Passed | CheckPhase::Paused(_))));
+        let now: Vec<(usize, String)> = (0..b.stages.len()).filter(|&i| !b.stages[i].steps.is_empty() && b.stage_done(i) && settled(i)).map(|i| (i, stage_key(b, i))).collect();
+        let out = match &self.stages_done { None => vec![], Some(prev) => now.iter().filter(|(_, k)| !prev.contains(k)).map(|(i, _)| *i).collect() };
+        self.stages_done = Some(now.into_iter().map(|x| x.1).collect());
+        out
+    }
 }
 
 // ---------- the gate: what happens when a step's chat finishes ----------
