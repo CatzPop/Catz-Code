@@ -607,6 +607,10 @@ impl Ui {
         let mut bar = self.prefs.meter_bar;
         let fit = (((w - 30.0) / (bar + 95.0)) as usize).min(items.len()); // each meter is the bar plus about 95 for label and percentage
         if auto && fit == items.len() && fit > 0 { bar = ((w - 40.0) / fit as f32 - 95.0).clamp(crate::look::METER_BAR_DEFAULT, 260.0); }
+        // A longer bar never drops a meter: the bars stop growing once every meter just fits.
+        let room = if items.is_empty() { f32::MAX } else { (w - 40.0) / items.len() as f32 - 95.0 };
+        if room >= *crate::look::METER_BAR_RANGE.start() { bar = bar.min(room); }
+        let fit = (((w - 30.0) / (bar + 95.0)) as usize).min(items.len());
         let pid = egui::Id::new("home_meters_popup");
         if self.demo.as_deref() == Some("meters") { egui::Popup::open_id(ui.ctx(), pid); }
         // `--demo apikey`: the API key menu's content drawn open (a nested menu can't be opened by hand in a shot); a made-up key tail, never the real one.
