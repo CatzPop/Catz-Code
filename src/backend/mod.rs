@@ -231,6 +231,10 @@ pub struct ChatView {
     pub alive: bool,
     pub busy: bool,
     pub draft: String,
+    /// The tool call being written / run right now, with its code so far (`chat::LiveTool::view`).
+    pub live: Option<crate::chat::LiveView>,
+    /// Finished tool calls seen live: tool_use id -> seconds it ran.
+    pub tool_secs: HashMap<String, f64>,
     pub pending: Vec<Pending>,
     pub error: Option<String>,
     pub permission_mode: String,

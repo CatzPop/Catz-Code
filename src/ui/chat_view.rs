@@ -243,7 +243,8 @@ impl Ui {
                     // Tool steps stay tight; text gets air around it, most of it around what the user said.
                     if i > 0 { ui.add_space(if is_tool && prev_tool { 0.0 } else if is_user || prev_user { 22.0 } else { 10.0 }); }
                     (prev_tool, prev_user) = (is_tool, is_user);
-                    let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user).hash(&mut h); h.finish() };
+                    let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); let secs = m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied();
+                        (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user, secs.map(f64::to_bits)).hash(&mut h); h.finish() };
                     // Known height and well outside the viewport: reserve the space instead of laying it out (and parsing its Markdown) every frame.
                     let y = ui.cursor().top() - origin;
                     if let Some(&(hgt, node)) = self.row_cache.get(&key).filter(|(hgt, _)| y + hgt < viewport.min.y - 600.0 || y > viewport.max.y + 600.0) {
@@ -254,7 +255,7 @@ impl Ui {
                     let out = ui.push_id(i, |ui| match m.kind {
                         FeedKind::User => { term_user(ui, &m.text, maxw); None }
                         FeedKind::Claude => { self.claude_text(ui, &m.text, maxw); None }
-                        FeedKind::Tool => { term_tool(ui, &m.text, m.done, working, maxw); None }
+                        FeedKind::Tool => { term_tool(ui, &m.text, m.done, working, m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied(), maxw); None }
                     });
                     let (node, top) = (out.inner, out.response.rect.min);
                     self.row_cache.insert(key, (out.response.rect.height(), node.map(|(p, c)| (p - top, c))));
@@ -262,17 +263,26 @@ impl Ui {
                 }
                 let draft = chat.as_ref().map(|c| c.draft.clone()).filter(|d| !d.is_empty());
                 let asking = chat.as_ref().is_some_and(|c| !c.pending.is_empty());
+                let shown = draft.is_some();
                 if let Some(d) = draft {
                     ui.add_space(8.0);
                     self.claude_text(ui, &d, maxw);
                     nodes.push(None);
-                } else if working && !asking {
+                }
+                // The tool call Claude is writing / running right now, with its code as it streams in.
+                if let Some(l) = chat.as_ref().and_then(|c| c.live.as_ref()).filter(|_| working) {
+                    ui.add_space(8.0);
+                    live_box(ui, l, maxw);
+                    nodes.push(None);
+                }
+                if !shown && working && !asking {
                     ui.add_space(8.0);
                     let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User);
                     let since = turn.map(|i| feed.feed[i].ts).filter(|t| *t > 0.0);
                     // Steps this turn; unknown (0, hidden) when the turn started before the loaded part of the feed.
                     let steps = turn.map_or(0, |i| feed.feed[i + 1..].iter().filter(|f| f.kind == FeedKind::Tool).count());
-                    let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone());
+                    let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone())
+                        .or_else(|| chat.as_ref().and_then(|c| c.live.as_ref()).map(|l| l.name.clone()));
                     term_now(ui, current.as_deref(), since, steps); nodes.push(None);
                 }
                 let mut shapes = vec![];
@@ -479,7 +489,7 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
 }
 
 /// Terminal look: one tool step as `  ⎿ Verb detail`, with ✓ when done and a blinking dot while it runs.
-fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, maxw: f32) {
+fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Option<f64>, maxw: f32) {
     let (col, verb) = tool_style(text);
     let running = !done && working;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(maxw, 18.0), Sense::hover());
@@ -495,13 +505,77 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, maxw: f32
     p.galley(egui::Pos2::new(x, y - vg.size().y / 2.0), vg, vc); x += vw + 8.0;
     let detail = text.split_once(": ").map_or("", |t| t.1).replace('\n', " ");
     let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat { font_id: f, color: if running { TEXT } else { DIM }, ..Default::default() });
-    job.wrap = egui::text::TextWrapping { max_width: (rect.right() - 24.0 - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    // How long the tool ran (seen live by this dashboard only), right-aligned before the ✓.
+    let tg = secs.map(|s| p.layout_no_wrap(fmt_secs(s), egui::FontId::monospace(11.0), DIM2));
+    let tw = tg.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+    job.wrap = egui::text::TextWrapping { max_width: (rect.right() - 24.0 - tw - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let dg = ui.fonts_mut(|fo| fo.layout_job(job));
     p.galley(egui::Pos2::new(x, y - dg.size().y / 2.0), dg, DIM);
+    if let Some(g) = tg { p.galley(egui::Pos2::new(rect.right() - 20.0 - g.size().x, y - g.size().y / 2.0), g, DIM2); }
     let r = egui::Pos2::new(rect.right() - 10.0, y);
     if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", egui::FontId::proportional(12.0), OK); }
     else if running { if (animate(ui, rect) * 2.0) as i64 % 2 == 0 { p.circle_filled(r, 3.0, TERM_ACC); } }
     resp.on_hover_text(text);
+}
+
+/// A tool's run time: `0.4s`, `12s`, `2m 05s`.
+fn fmt_secs(s: f64) -> String { if s < 10.0 { format!("{s:.1}s") } else { fmt_dur(s) } }
+
+/// The tool call being written right now: a header (verb, file, `+N`, time) and its last lines as they stream in,
+/// green rows with line numbers, the replaced text of an Edit in red above them, and a blinking cursor while it is typed.
+fn live_box(ui: &mut egui::Ui, l: &crate::chat::LiveView, maxw: f32) {
+    let w = (maxw.min(MSG_COL + 120.0) - 8.0).max(160.0);
+    let (col, past) = tool_style(&format!("{}: x", l.name));
+    let writing = l.written.is_none();
+    let verb = match (l.name.as_str(), writing) {
+        ("Write", true) => "Writing".to_string(), ("Edit" | "MultiEdit" | "NotebookEdit", true) => "Editing".to_string(), (_, true) => "Preparing".to_string(),
+        ("Bash" | "PowerShell" | "mcp__terminal__run", false) => "Running".to_string(), _ => past,
+    };
+    let t = animate(ui, ui.available_rect_before_wrap());
+    let mono = egui::FontId::monospace(12.0);
+    let numbered = matches!(l.name.as_str(), "Write" | "NotebookEdit");
+    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(0, 0)).show(ui, |ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // Header row.
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
+        let p = ui.painter().clone();
+        let y = hr.center().y;
+        let mut x = hr.left() + 10.0;
+        let vg = p.layout_no_wrap(verb, mono.clone(), col);
+        p.galley(egui::Pos2::new(x, y - vg.size().y / 2.0), vg.clone(), col); x += vg.size().x + 10.0;
+        let secs = (now_ms() - l.written.unwrap_or(l.started)) / 1000.0;
+        let right = if writing { format!("+{}  ·  {}", l.lines, fmt_dur(secs.max(0.0))) } else { format!("+{}  ·  running {}", l.lines, fmt_dur(secs.max(0.0))) };
+        let rg = p.layout_no_wrap(right, egui::FontId::monospace(11.0), DIM);
+        p.galley(egui::Pos2::new(hr.right() - 10.0 - rg.size().x, y - rg.size().y / 2.0), rg.clone(), DIM);
+        if let Some(path) = &l.path {
+            let mut job = egui::text::LayoutJob::single_section(path.clone(), egui::TextFormat { font_id: mono.clone(), color: TEXT, ..Default::default() });
+            job.wrap = egui::text::TextWrapping { max_width: (hr.right() - 20.0 - rg.size().x - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let pg = ui.fonts_mut(|fo| fo.layout_job(job));
+            p.galley(egui::Pos2::new(x, y - pg.size().y / 2.0), pg, TEXT);
+        }
+        p.hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, LINE2));
+        ui.add_space(4.0);
+        let row = |ui: &mut egui::Ui, num: Option<usize>, sign: &str, text: &str, tint: Color32, fg: Color32, cursor: bool| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 17.0), Sense::hover());
+            let p = ui.painter().with_clip_rect(r);
+            p.rect_filled(r, 0.0, tint);
+            let y = r.center().y;
+            if let Some(n) = num { p.text(egui::Pos2::new(r.left() + 40.0, y), egui::Align2::RIGHT_CENTER, n.to_string(), mono.clone(), DIM2); }
+            p.text(egui::Pos2::new(r.left() + 48.0, y), egui::Align2::LEFT_CENTER, sign, mono.clone(), fg);
+            let g = p.layout_no_wrap(text.replace('\t', "    "), mono.clone(), TEXT);
+            let tx = r.left() + 64.0;
+            p.galley(egui::Pos2::new(tx, y - g.size().y / 2.0), g.clone(), TEXT);
+            if cursor && (t * 2.0) as i64 % 2 == 0 { p.rect_filled(egui::Rect::from_min_size(egui::Pos2::new(tx + g.size().x + 1.0, y - 7.0), Vec2::new(7.0, 14.0)), 0.0, TERM_ACC); }
+        };
+        if let Some(old) = &l.old { for line in old.lines() { row(ui, None, "-", line, alpha(BAD, 0.10), BAD, false); } }
+        let lines: Vec<&str> = l.code.split('\n').collect();
+        let n = lines.len();
+        for (i, line) in lines.iter().enumerate() {
+            row(ui, numbered.then_some(l.first + i), "+", line, alpha(OK, 0.09), OK, writing && i + 1 == n);
+        }
+        ui.add_space(4.0);
+    });
 }
 
 /// Terminal look: the working line at the end of the feed, `● Verb… (12s · 3 steps)` with a blinking block.

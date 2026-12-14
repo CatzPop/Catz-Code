@@ -24,6 +24,87 @@ pub struct Pending {
     pub suggestions: Option<Value>,
 }
 
+/// A tool call Claude is writing right now: its input streams in as pieces of JSON (`input_json_delta`).
+#[derive(Clone, Debug, Default)]
+pub struct LiveTool { pub id: String, pub name: String, pub json: String, pub started: f64, pub written: Option<f64> }
+
+/// What the chat pane shows of a `LiveTool`: the code being written, decoded from the unfinished JSON.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveView {
+    pub name: String,
+    pub path: Option<String>,
+    /// The last `LIVE_LINES` lines of the text being written (Write content, Edit new text, a command).
+    pub code: String,
+    /// Line number of the first line of `code` (1-based) and how many lines there are in all.
+    pub first: usize, pub lines: usize,
+    /// Edit: the text being replaced (its first lines).
+    pub old: Option<String>,
+    pub started: f64, pub written: Option<f64>,
+}
+
+pub const LIVE_LINES: usize = 22;
+
+/// The field of a tool's input that holds the text worth watching.
+fn live_field(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "Write" => &["content"],
+        "Edit" | "MultiEdit" => &["new_string"],
+        "NotebookEdit" => &["new_source"],
+        "Bash" | "PowerShell" | "mcp__terminal__run" => &["command"],
+        _ => &[],
+    }
+}
+
+/// The value of string field `key` in a JSON object that may still be cut off: decodes escapes up to the closing quote or the
+/// end of what has arrived (an escape cut in half is left out). The last occurrence wins (MultiEdit's latest edit).
+/// None when the field hasn't started yet.
+pub fn partial_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let mut at = None;
+    let mut from = 0;
+    while let Some(i) = json[from..].find(&pat) {
+        let s = from + i;
+        // A key starts right after `{`, `,` or whitespace; inside a string value its quotes would be escaped.
+        let ok = json[..s].trim_end().ends_with(['{', ',']);
+        let rest = json[s + pat.len()..].trim_start();
+        if ok { if let Some(r) = rest.strip_prefix(':') { if let Some(v) = r.trim_start().strip_prefix('"') { at = Some(json.len() - v.len()); } } }
+        from = s + pat.len();
+    }
+    let v = &json[at?..];
+    let mut out = String::with_capacity(v.len());
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' => match it.next() {
+                Some('n') => out.push('\n'), Some('t') => out.push('\t'), Some('r') => {}, Some('b') => {}, Some('f') => {},
+                Some('u') => {
+                    let h: String = it.by_ref().take(4).collect();
+                    if h.len() < 4 { break; }
+                    match u32::from_str_radix(&h, 16).ok().and_then(char::from_u32) { Some(ch) => out.push(ch), None => out.push('\u{fffd}') }
+                }
+                Some(o) => out.push(o),
+                None => break,
+            },
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+impl LiveTool {
+    /// None = nothing worth showing for this tool (yet).
+    pub fn view(&self) -> Option<LiveView> {
+        let code = live_field(&self.name).iter().find_map(|k| partial_str(&self.json, k))?;
+        let all: Vec<&str> = code.split('\n').collect();
+        let lines = all.len();
+        let first = lines.saturating_sub(LIVE_LINES);
+        let old = if self.name == "Edit" || self.name == "MultiEdit" { partial_str(&self.json, "old_string").map(|o| o.split('\n').take(6).collect::<Vec<_>>().join("\n")) } else { None };
+        let path = partial_str(&self.json, "file_path").or_else(|| partial_str(&self.json, "notebook_path")).filter(|p| !p.is_empty());
+        Some(LiveView { name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, old, started: self.started, written: self.written })
+    }
+}
+
 pub struct Chat {
     pub session_id: String,
     pub cwd: String,
@@ -31,6 +112,10 @@ pub struct Chat {
     pub alive: bool,
     pub busy: bool,
     pub draft: String,
+    /// The tool call being written or run right now (cleared when its result comes back or the next message starts).
+    pub live_tool: Option<LiveTool>,
+    /// Tool run times seen live: (tool_use id, input finished ms, result ms; 0 = still running). Not from replays (wrong clock), capped.
+    pub tool_times: Vec<(String, f64, f64)>,
     pub pending: Vec<Pending>,
     pub queue: VecDeque<Value>,
     pub started_at: f64,
@@ -224,7 +309,7 @@ impl Chat {
     #[allow(clippy::too_many_arguments)]
     fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
         out: Option<Sender<ClientMsg>>, host_id: String, host_pid: u32) -> Chat {
-        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
+        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
             error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false }
     }
 
@@ -308,8 +393,25 @@ impl Chat {
                 let e = &m["event"];
                 match vstr(e, "type") {
                     // Claude also starts turns on its own (background agents/tasks reporting back), not only when you send.
-                    Some("message_start") => { self.busy = true; self.draft.clear(); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); } }
+                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); } }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("text_delta") => { self.draft.push_str(vstr(&e["delta"], "text").unwrap_or("")); }
+                    Some("content_block_start") if vstr(&e["content_block"], "type") == Some("tool_use") => {
+                        let b = &e["content_block"];
+                        self.live_tool = Some(LiveTool { id: vstr(b, "id").unwrap_or("").into(), name: vstr(b, "name").unwrap_or("").into(), json: String::new(), started: now_ms(), written: None });
+                    }
+                    Some("content_block_delta") if vstr(&e["delta"], "type") == Some("input_json_delta") => {
+                        if let Some(t) = self.live_tool.as_mut().filter(|t| t.written.is_none()) { t.json.push_str(vstr(&e["delta"], "partial_json").unwrap_or("")); }
+                    }
+                    Some("content_block_stop") => {
+                        if let Some(t) = self.live_tool.as_mut().filter(|t| t.written.is_none()) {
+                            let now = now_ms();
+                            t.written = Some(now);
+                            if !replay && !t.id.is_empty() {
+                                if self.tool_times.len() >= 300 { self.tool_times.drain(..100); }
+                                self.tool_times.push((t.id.clone(), now, 0.0));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -319,6 +421,8 @@ impl Chat {
             "user" if m["parent_tool_use_id"].is_null() => {
                 let done: Vec<&str> = m["message"]["content"].as_array().into_iter().flatten().filter(|b| vstr(b, "type") == Some("tool_result")).filter_map(|b| vstr(b, "tool_use_id")).collect();
                 if !done.is_empty() {
+                    if self.live_tool.as_ref().is_some_and(|t| done.contains(&t.id.as_str())) { self.live_tool = None; }
+                    if !replay { let now = now_ms(); for t in self.tool_times.iter_mut().filter(|t| t.2 == 0.0 && done.contains(&t.0.as_str())) { t.2 = now; } }
                     let ids = &self.tool_ids;
                     self.pending.retain(|p| match ids.get(&p.request_id) { Some(t) => !done.contains(&t.as_str()), None => !replay });
                     self.tool_ids.retain(|_, t| !done.contains(&t.as_str()));
@@ -353,6 +457,7 @@ impl Chat {
             "result" => {
                 self.busy = false;
                 self.draft.clear();
+                self.live_tool = None;
                 // The turn is over, so nothing it asked can still be waiting.
                 self.pending.clear();
                 self.tool_ids.clear();
@@ -498,7 +603,7 @@ impl Chats {
             let failed = match end { chathost::ClientEnd::Exit(code) => code.is_some_and(|x| x != 0), chathost::ClientEnd::HostGone => true };
             let mut c = chat.lock().unwrap();
             let unsent = c.queue.len();
-            c.alive = false; c.busy = false; c.pending.clear(); c.draft.clear(); c.queue.clear(); c.out = None;
+            c.alive = false; c.busy = false; c.pending.clear(); c.draft.clear(); c.live_tool = None; c.queue.clear(); c.out = None;
             if !c.stopping {
                 let stderr = if err_file.trim().is_empty() { c.stderr.clone() } else { err_file };
                 if failed { c.error = Some(clip(if stderr.trim().is_empty() { "Claude exited unexpectedly" } else { stderr.trim() }, 400)); }
@@ -758,5 +863,51 @@ mod tests {
         let hc = HostChat { session_id: "s".into(), credit: true, ..Default::default() };
         assert!(serde_json::from_slice::<HostChat>(&serde_json::to_vec(&hc).unwrap()).unwrap().credit);
         assert!(!serde_json::from_str::<HostChat>(r#"{"session_id":"s","cwd":"C:/p"}"#).unwrap().credit, "a file from before this feature is a plan chat");
+    }
+
+    #[test]
+    fn partial_str_reads_unfinished_json() {
+        assert_eq!(partial_str(r#"{"file_path":"a.rs","content":"fn main() {\n    pri"#, "content").as_deref(), Some("fn main() {\n    pri"));
+        assert_eq!(partial_str(r#"{"file_path":"a.rs","content":"x\"y\" \u00e9z"}"#, "content").as_deref(), Some("x\"y\" éz"));
+        assert_eq!(partial_str(r#"{"content":"ab\"#, "content").as_deref(), Some("ab"), "an escape cut in half is left out");
+        assert_eq!(partial_str(r#"{"content":"ab\u00"#, "content").as_deref(), Some("ab"));
+        assert_eq!(partial_str(r#"{"file_path":"a.rs","con"#, "content"), None, "field not started");
+        // A value that mentions the key is not the key.
+        assert_eq!(partial_str(r#"{"old_string":"\"new_string\": \"no\"","new_string":"yes"#, "new_string").as_deref(), Some("yes"));
+        assert_eq!(partial_str(r#"{"edits":[{"new_string":"one"},{"new_string":"two"#, "new_string").as_deref(), Some("two"), "MultiEdit: the latest edit");
+    }
+
+    #[test]
+    fn live_tool_streams_then_clears_on_its_result() {
+        let mut c = blank();
+        let ev = |e: Value| json!({ "type": "stream_event", "parent_tool_use_id": null, "event": e });
+        c.on_message(&ev(json!({ "type": "message_start", "message": {} })), false);
+        c.on_message(&ev(json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "Write", "input": {} } })), false);
+        for p in [r#"{"file_pa"#, r#"th":"src/a.rs","con"#, r#"tent":"l1\nl2\n"#, r#"l3"}"#] {
+            c.on_message(&ev(json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": p } })), false);
+        }
+        let v = c.live_tool.as_ref().and_then(|t| t.view()).expect("a view while writing");
+        assert_eq!((v.name.as_str(), v.path.as_deref(), v.code.as_str(), v.first, v.lines, v.written.is_none()), ("Write", Some("src/a.rs"), "l1\nl2\nl3", 1, 3, true));
+        c.on_message(&ev(json!({ "type": "content_block_stop", "index": 1 })), false);
+        assert!(c.live_tool.as_ref().is_some_and(|t| t.written.is_some()));
+        assert_eq!(c.tool_times.iter().map(|t| (t.0.as_str(), t.2)).collect::<Vec<_>>(), [("t1", 0.0)]);
+        c.on_message(&result_for("t1"), false);
+        assert!(c.live_tool.is_none());
+        assert!(c.tool_times[0].2 >= c.tool_times[0].1 && c.tool_times[0].2 > 0.0);
+        // A replay rebuilds nothing timed.
+        let mut r = blank();
+        r.on_message(&ev(json!({ "type": "content_block_start", "content_block": { "type": "tool_use", "id": "t2", "name": "Read" } })), true);
+        r.on_message(&ev(json!({ "type": "content_block_stop" })), true);
+        assert!(r.tool_times.is_empty());
+        assert!(r.live_tool.as_ref().is_some_and(|t| t.view().is_none()), "Read has nothing to watch");
+    }
+
+    #[test]
+    fn live_view_keeps_the_last_lines() {
+        let body: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
+        let t = LiveTool { name: "Write".into(), json: format!("{{\"content\":{}", serde_json::to_string(&body.join("\n")).unwrap().trim_end_matches('"')), ..Default::default() };
+        let v = t.view().unwrap();
+        assert_eq!((v.first, v.lines, v.code.lines().count()), (40 - LIVE_LINES + 1, 40, LIVE_LINES));
+        assert!(v.code.ends_with("line 40"));
     }
 }
