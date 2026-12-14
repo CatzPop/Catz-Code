@@ -170,8 +170,9 @@ impl Ui {
         use crate::phone;
         let head = |ui: &mut egui::Ui, t: &str| { ui.add_space(4.0); ui.label(RichText::new(t).font(semibold(13.0)).color(TEXT)); };
         head(ui, "Phone remote");
+        let passive = crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed); // a shot's copy shows made-up values: it never changes the real settings
         let on = phone::running();
-        if switch(ui, on, "Phone server").on_hover_text("Lets your phone on the same Wi-Fi see and answer chats").clicked() { if let Err(e) = phone::set_enabled(&self.b, !on) { self.b.toast(e, true); } }
+        if switch(ui, on, "Phone server").on_hover_text("Lets your phone on the same Wi-Fi see and answer chats").clicked() && !passive { if let Err(e) = phone::set_enabled(&self.b, !on) { self.b.toast(e, true); } }
         if on {
             let url = phone::lan_ip().map(|ip| format!("{ip}:{}", phone::PORT)).unwrap_or_else(|| format!("port {}", phone::PORT));
             ui.horizontal(|ui| {
@@ -189,7 +190,7 @@ impl Ui {
         ui.add(egui::TextEdit::singleline(&mut self.notify.url).id_salt("set_ntfy_url").desired_width(f32::INFINITY).hint_text("https://ntfy.sh/…"));
         if switch(ui, self.notify.show_names, "Show project and chat names").on_hover_text("Off: the push only says \"A chat needs you\". Names leave this PC when on.").clicked() { self.notify.show_names = !self.notify.show_names; }
         if switch(ui, self.notify.boards, "Also alert on dev board problems").clicked() { self.notify.boards = !self.notify.boards; }
-        if self.notify != before { crate::notify::save(&self.notify); }
+        if self.notify != before && !passive { crate::notify::save(&self.notify); }
     }
 
     pub(super) fn logs_window(&mut self, ui: &mut egui::Ui) {
