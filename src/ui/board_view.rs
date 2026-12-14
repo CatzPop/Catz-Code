@@ -107,6 +107,10 @@ impl Ui {
         let n = b.stages.len();
         let auto = &snap.board_auto;
         let auto_on = auto.on.contains(&p.path);
+        // A shared check run under way shows its minutes: they move without a new snapshot.
+        let run = auto.runs.get(&p.path);
+        let now = now_ms();
+        if run.is_some() { ui.ctx().request_repaint_after(Duration::from_secs(5)); }
         // Starts that wait for the limit pause to end.
         let held: &[u32] = auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let at_or_in = |ts: f64| { let w = crate::util::clock_or_in(ts); if w.starts_with("in ") { w } else { format!("at {w}") } };
@@ -126,6 +130,8 @@ impl Ui {
                 T::Check => (match auto.checks.get(&p.path).and_then(|c| c.get(&id)).map(|c| &c.phase) {
                     Some(crate::board::CheckPhase::Paused(w)) if w.starts_with(crate::gate::REVIEW_SAYS) => format!("Needs review: {}", &w[crate::gate::REVIEW_SAYS.len()..]),
                     Some(crate::board::CheckPhase::Reviewing) => "Its chat ended · the reviewer is reading it".into(),
+                    Some(crate::board::CheckPhase::Queued) => "Its chat ended · its check waits its turn".into(),
+                    Some(crate::board::CheckPhase::Running) => match run.filter(|r| r.steps.contains(&id)) { Some(r) => format!("Its chat ended · check running · {}", mins((now - r.started) / 1000.0)), None => "Its chat ended · check running".into() },
                     _ => "Its chat ended without marking the step done".into() }, YOU),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, YOU),
@@ -305,6 +311,7 @@ impl Ui {
                 Act::Delete => self.board_del = Some((p.path.clone(), id)),
                 Act::Fix => self.b.board_check_fix(&p.path, id),
                 Act::Rerun => self.b.board_check_rerun(&p.path, id),
+                Act::Stop => self.b.board_check_stop(&p.path),
                 Act::Anyway => self.b.board_start_anyway(),
                 Act::Set(s) => self.b.board_set(&p.path, id, s),
             }
@@ -563,6 +570,9 @@ impl Ui {
                 let failed = g.result.as_ref().is_some_and(|r| !r.passed());
                 // A step with no check of its own is here for the reviewer alone (a worktree step: for its merge).
                 let plain = g.command.is_empty() && !st.worktree;
+                // `Checks: shared`: the one run under way in this project, and whether it stands for this step.
+                let run = snap.board_auto.runs.get(&p.path);
+                let mine = run.filter(|r| g.phase == P::Running && r.steps.contains(&st.id));
                 let (word, col) = match &g.phase { P::Running => ("Check running", BUSY), P::Queued => ("Check waiting its turn", BUSY), P::Reviewing => ("Reviewer is reading how its chat ended", BUSY), P::Passed if plain => ("Reviewed: done", OK), P::Passed => ("Check passed", OK), P::Fixing => ("Check failed, fix sent to the chat", YOU), P::Retrying => ("Check failed, started again one level up", YOU), P::Waiting => ("Check failed outside this step's files, waiting for other chats", YOU),
                     P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => ("Needs review", YOU), P::Paused(_) if plain => ("Review needs you", BAD), P::Paused(_) => ("Check needs you", BAD) };
                 egui::Frame::new().fill(alpha(col, 0.07)).stroke(Stroke::new(1.0, alpha(col, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -575,6 +585,8 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(format!("`{}`", g.command)).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
+                    if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms())).size(12.0).color(if r.overdue { YOU } else { DIM })); }
+                    else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r)).size(12.0).color(DIM)); }
                     if let Some(r) = g.result.as_ref().filter(|_| !g.command.is_empty()) {
                         let what = match &r.outcome { crate::gate::Outcome::Exited(0) => "exit 0".to_string(), crate::gate::Outcome::Exited(c) => format!("exit {c}"), crate::gate::Outcome::TimedOut => "timed out".to_string(), crate::gate::Outcome::NotStarted(e) => format!("could not start: {e}") };
                         ui.label(RichText::new(format!("Last run: {what}")).size(12.0).color(DIM));
@@ -586,6 +598,8 @@ impl Ui {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(writable && failed && !matches!(g.phase, P::Running | P::Queued | P::Reviewing), |ui| { if button(ui, "Fix it", Btn::Primary, true).on_hover_text("Send this check's output to the step's chat and ask it to fix it").clicked() { *hit = Some((st.id, Act::Fix)); } });
                         ui.add_enabled_ui(writable && !matches!(g.phase, P::Running | P::Queued | P::Reviewing), |ui| { if button(ui, if plain { "Review again" } else { "Re-run check" }, Btn::Normal, true).on_hover_text("Run the check again now, with the fix rounds back. With an API key, the reviewer then reads the chat's last message again").clicked() { *hit = Some((st.id, Act::Rerun)); } });
+                        // Only a shared run can be stopped; a step waiting behind it sees the button greyed.
+                        if run.is_some() && matches!(g.phase, P::Running | P::Queued) { ui.add_enabled_ui(mine.is_some(), |ui| { if button(ui, "Stop check", Btn::Normal, true).on_hover_text("Stop this check run now. Its steps then wait for \"Re-run check\"").clicked() { *hit = Some((st.id, Act::Stop)); } }); }
                     });
                 });
             }
@@ -621,12 +635,62 @@ pub fn worktree_merge(st: &crate::board::Step, g: Option<&crate::board::StepChec
     }
 }
 
+/// Seconds as whole minutes for the check lines ("6 min"); under a minute says so.
+fn mins(secs: f64) -> String { if secs < 60.0 { "under a minute".into() } else { format!("{} min", (secs / 60.0) as u64) } }
+
+/// "step 4" / "steps 4, 7".
+fn step_list(ids: &[u32]) -> String { format!("step{} {}", if ids.len() == 1 { "" } else { "s" }, ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")) }
+
+/// The line under "Check running" on a `Checks: shared` board, for step `id` that the run stands for: which steps share the run
+/// (left out when it is this step alone), how long it has run, how long it usually takes (once a run has passed) and when it is stopped.
+fn run_line(run: &CheckRun, id: u32, now: f64) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    // "about under a minute" reads wrong: a short check is just "under a minute".
+    let about = |u: u32| if u < 60 { "" } else { "about " };
+    if run.steps.iter().any(|s| *s != id) { parts.push(format!("One run for {}", step_list(&run.steps))); }
+    parts.push(format!("{} so far", mins((now - run.started).max(0.0) / 1000.0)));
+    match run.usual { Some(u) if run.overdue => parts.push(format!("longer than usual ({}{})", about(u), mins(u as f64))), Some(u) => parts.push(format!("usually {}{}", about(u), mins(u as f64))), None if run.overdue => parts.push("longer than usual".into()), None => {} }
+    parts.push(format!("stopped at {}", mins(run.limit as f64)));
+    parts.join(" · ")
+}
+
+/// What a step whose check waits its turn waits on, while another run is under way.
+fn wait_line(run: &CheckRun) -> String { format!("Waits for the check of {} to finish", step_list(&run.steps)) }
+
 /// What a button on a board step does.
 #[derive(Clone, Copy)]
-pub(super) enum BoardAct { Open, Start, Retry, Resolve, Delete, Fix, Rerun, Anyway, Set(crate::board::Status) }
+pub(super) enum BoardAct { Open, Start, Retry, Resolve, Delete, Fix, Rerun, Stop, Anyway, Set(crate::board::Status) }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_line_texts() {
+        use super::run_line;
+        let now = 1_000_000_000.0;
+        let run = |steps: &[u32], ago_s: f64, usual, overdue| crate::backend::CheckRun { steps: steps.to_vec(), started: now - ago_s * 1000.0, usual, limit: 25 * 60, overdue };
+        // Several steps share the run.
+        assert_eq!(run_line(&run(&[4, 7], 6.0 * 60.0 + 20.0, Some(8 * 60), false), 4, now), "One run for steps 4, 7 · 6 min so far · usually about 8 min · stopped at 25 min");
+        // This step alone: just the times.
+        assert_eq!(run_line(&run(&[4], 6.0 * 60.0, Some(8 * 60), false), 4, now), "6 min so far · usually about 8 min · stopped at 25 min");
+        // No passing run yet: nothing to compare with.
+        assert_eq!(run_line(&run(&[4], 30.0, None, false), 4, now), "under a minute so far · stopped at 25 min");
+        // Well past the usual time.
+        assert_eq!(run_line(&run(&[4, 7], 19.0 * 60.0, Some(8 * 60), true), 7, now), "One run for steps 4, 7 · 19 min so far · longer than usual (about 8 min) · stopped at 25 min");
+        // A check that takes seconds, and one past its time with nothing to compare with.
+        assert_eq!(run_line(&run(&[4], 30.0, Some(40), false), 4, now), "under a minute so far · usually under a minute · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], 3.0 * 60.0, Some(40), true), 4, now), "3 min so far · longer than usual (under a minute) · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], 3.0 * 60.0, None, true), 4, now), "3 min so far · longer than usual · stopped at 25 min");
+        // A clock that went back never shows a negative time.
+        assert_eq!(run_line(&run(&[4], -90.0, None, false), 4, now), "under a minute so far · stopped at 25 min");
+    }
+
+    #[test]
+    fn wait_line_texts() {
+        let run = |steps: &[u32]| crate::backend::CheckRun { steps: steps.to_vec(), started: 0.0, usual: None, limit: 600, overdue: false };
+        assert_eq!(super::wait_line(&run(&[4, 7])), "Waits for the check of steps 4, 7 to finish");
+        assert_eq!(super::wait_line(&run(&[4])), "Waits for the check of step 4 to finish");
+    }
+
     #[test]
     fn worktree_merge_states() {
         use crate::board::{parse, CheckPhase as P, StepCheck};

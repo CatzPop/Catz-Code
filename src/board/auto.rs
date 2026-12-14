@@ -155,6 +155,8 @@ pub struct Run {
     pub warned: bool,
 }
 
+/// How long after a fix prompt went out (or a retry was started) its chat is given to show up as working.
+pub const FIX_START_MS: f64 = 30e3;
 /// How many passing run times are kept per project.
 pub const PASS_KEPT: usize = 5;
 /// Why a check that a restart cut short is paused (`board-checks.json` is read without the board, so the pause is the same for every
@@ -380,9 +382,24 @@ impl AutoMem {
     }
     /// `Checks: shared`: step `id`'s check runs again as it is (the gate said so): back in the queue, whatever it was doing.
     pub fn gate_requeue(&mut self, id: u32, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Queued; g.at = now; } }
-    /// `Checks: shared`: steps whose check a restart cut short go back in the queue (`has_check` = the step still has a check command).
-    /// True = something changed.
-    pub fn requeue_restarted(&mut self, has_check: impl Fn(u32) -> bool, now: f64) -> bool {
+    /// `Checks: shared`: a step other than `except` got a failed check to fix (or was started again) and its check will be asked for
+    /// again: its chat is working, waits for the user or the limit, has just finished (the look hasn't asked for its check yet), or
+    /// the fix went out less than `FIX_START_MS` ago. A step that waits for it must not be checked before it: it would get a run of
+    /// its own on the unfixed tree, and the failure with it.
+    pub fn fix_under_way(&self, except: Option<u32>, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
+        self.gates.iter().any(|(id, g)| Some(*id) != except && matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)
+            && (now - g.at < FIX_START_MS || matches!(chats.get(id), Some(ChatState::Busy | ChatState::NeedsYou | ChatState::LimitHit)) || self.worked.contains(id) || self.fin.contains_key(id)))
+    }
+    /// `Checks: shared`: the look asked for step `id`'s check (`GateAct::Check` with a command): it joins the queue. Not yet for a step
+    /// that waits for the steps a shared failure went to, while one of them is still at it (or the wait is younger than the settle time).
+    pub fn shared_ask(&mut self, id: u32, ctx: &GateCtx, chats: &std::collections::HashMap<u32, ChatState>, now: f64) {
+        if self.gates.get(&id).is_some_and(|g| g.phase == CheckPhase::Waiting) && (now - self.gates[&id].at < GATE_SETTLE_MS || self.fix_under_way(Some(id), chats, now)) { return; }
+        self.gate_queue(id, ctx, now);
+    }
+    /// `Checks: shared`: steps whose check a restart cut short go back in the queue (`has_check` = the step still has a check command),
+    /// once no fix is under way (one of them may have been waiting for it). True = something changed.
+    pub fn requeue_restarted(&mut self, has_check: impl Fn(u32) -> bool, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
+        if self.fix_under_way(None, chats, now) { return false; }
         let mut any = false;
         for (id, g) in self.gates.iter_mut() {
             if matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && has_check(*id) { g.phase = CheckPhase::Queued; g.at = now; any = true; }
@@ -565,9 +582,52 @@ mod shared_tests {
     fn restart_puts_cut_short_checks_back_in_the_queue() {
         let mut m = AutoMem::default();
         for (id, why) in [(1, RESTARTED), (2, "the reviewer says: look"), (3, RESTARTED), (4, STOPPED)] { m.gate_begin(id, &ctx("cargo test"), 1.0); m.gate_pause(id, why, 2.0); }
-        assert!(m.requeue_restarted(|id| id != 3, 5.0));
+        let none = std::collections::HashMap::new();
+        // Not while a step is still fixing a failed check (one of these may have been waiting for it).
+        m.gate_begin(8, &ctx("cargo test"), 1.0);
+        m.gates.get_mut(&8).unwrap().phase = CheckPhase::Fixing;
+        assert!(!m.requeue_restarted(|_| true, &std::collections::HashMap::from([(8, ChatState::Busy)]), 100e3) && phase(&m, 1) == CheckPhase::Paused(RESTARTED.into()));
+        m.gates.remove(&8);
+        assert!(m.requeue_restarted(|id| id != 3, &none, 5.0));
         assert_eq!([1, 2, 3, 4].map(|id| phase(&m, id)), [CheckPhase::Queued, CheckPhase::Paused("the reviewer says: look".into()), CheckPhase::Paused(RESTARTED.into()), CheckPhase::Paused(STOPPED.into())], "only a restart's pause, and only with a check to run");
-        assert!(!m.requeue_restarted(|_| true, 6.0) || phase(&m, 3) == CheckPhase::Queued);
+        assert!(m.requeue_restarted(|_| true, &none, 6.0) && phase(&m, 3) == CheckPhase::Queued);
+    }
+
+    #[test]
+    fn a_waiting_step_is_checked_with_the_step_that_fixes_not_before_it() {
+        use ChatState as C;
+        let b = parse(BOARD);
+        let chats = |one: C| std::collections::HashMap::from([(1u32, one), (2u32, C::Finished)]);
+        let mut m = AutoMem::default();
+        // Steps 1 and 2 were checked in one run; it failed in step 1's file: 1 fixes (prompt sent at 0), 2 waits.
+        for id in [1, 2] { m.gate_begin(id, &ctx("cargo test"), 0.0); }
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Fixing;
+        m.gate_wait(2, bad(), 0.0);
+        let look = |m: &mut AutoMem, c: &std::collections::HashMap<u32, C>, now: f64| -> Option<Run> {
+            m.siblings_busy = c.values().any(|x| *x == C::Busy);
+            for act in gate_look(m, &b, c, true, now) { if let GateAct::Check { id, command } = act { m.shared_ask(id, &ctx(&command), c, now); } }
+            m.next_run(&b, 600, now)
+        };
+        // The fix prompt is on its way (chat 1 not working yet), then chat 1 works, then it has just finished: step 2 is never run alone.
+        assert!(look(&mut m, &chats(C::Finished), 15e3).is_none(), "the fix's chat gets time to start");
+        assert!(look(&mut m, &chats(C::Busy), 20e3).is_none());
+        assert!(look(&mut m, &chats(C::Busy), 300e3).is_none());
+        assert!(look(&mut m, &chats(C::Finished), 301e3).is_none() && phase(&m, 2) == CheckPhase::Waiting, "chat 1 just finished: its check isn't asked for yet");
+        let r = look(&mut m, &chats(C::Finished), 301e3 + GATE_SETTLE_MS).expect("one run for both");
+        assert_eq!(r.steps.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 2]);
+        // The step that had the fix is paused for the user instead (nobody is at it any more): the waiting step is checked.
+        let mut m = AutoMem::default();
+        for id in [1, 2] { m.gate_begin(id, &ctx("cargo test"), 0.0); }
+        m.gate_pause(1, "the check still fails after the fixes; already at the top effort on Opus", 0.0);
+        m.gate_wait(2, bad(), 0.0);
+        assert_eq!(look(&mut m, &chats(C::Finished), 60e3).map(|r| r.steps), Some(vec![(2, 60e3)]));
+        // A fix whose chat is gone or failed holds nobody for ever.
+        let mut m = AutoMem::default();
+        for id in [1, 2] { m.gate_begin(id, &ctx("cargo test"), 0.0); }
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Fixing;
+        m.gate_wait(2, bad(), 0.0);
+        assert!(m.fix_under_way(Some(2), &chats(C::Failed), 10e3) && !m.fix_under_way(Some(2), &chats(C::Failed), 40e3) && !m.fix_under_way(Some(1), &chats(C::Busy), 40e3));
+        assert!(m.fix_under_way(Some(2), &chats(C::LimitHit), 40e3) && m.fix_under_way(Some(2), &chats(C::NeedsYou), 40e3));
     }
 
     #[test]

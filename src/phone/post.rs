@@ -147,14 +147,16 @@ pub(super) fn text_of<'a>(v: &'a Value, key: &str, max: usize, what: &str) -> Re
 /// {project, op?, step?, mode?, model?, on?, goal?, status?}: the Dev board's buttons. `op`:
 /// start (default: one to-do step of an unlocked stage) · stage (every to-do step of the current stage) · run (auto-advance on + stage) ·
 /// auto (`on`) · retry (a step whose chat stopped) · resolve (a new chat finishes a stuck step) · set (`status` todo|done) ·
-/// plan (`goal` -> a chat that writes steps) · regroup · anyway (ignore the limit pause; no project needed).
+/// plan (`goal` -> a chat that writes steps) · regroup · anyway (ignore the limit pause; no project needed) ·
+/// stopcheck (stops the shared check run under way on a `Checks: shared` board; no step, nothing happens when none runs).
 pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     use crate::board::{Status, TaskState};
     let op = vstr(v, "op").filter(|o| !o.is_empty()).unwrap_or("start");
-    if !["start", "stage", "run", "auto", "retry", "resolve", "set", "plan", "regroup", "anyway", "fix", "recheck"].contains(&op) { return Err(bad("Unknown board action")); }
+    if !["start", "stage", "run", "auto", "retry", "resolve", "set", "plan", "regroup", "anyway", "fix", "recheck", "stopcheck"].contains(&op) { return Err(bad("Unknown board action")); }
     if op == "anyway" { if passive() { return Err(no_tokens("Starting steps")); } b.board_start_anyway(); return ok(); }
     let snap = b.snapshot.read().unwrap().clone();
     let path = project_of(&snap, v)?;
+    if op == "stopcheck" { if passive() { return Err(no_tokens("Stopping a check")); } b.board_check_stop(&path); return ok(); }
     let mode = vstr(v, "mode").filter(|m| !m.is_empty()).unwrap_or("auto");
     if !MODES.iter().any(|(m, _)| *m == mode) { return Err(bad("Unknown permission mode")); }
     let model = vstr(v, "model").unwrap_or("");

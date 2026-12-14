@@ -826,7 +826,7 @@ function usageTab(m) {
 }
 
 const WORD = { done: "Done", running: "Working", needsyou: "Needs you", failed: "Failed", check: "Check it", paused: "Limit hit", ready: "Ready", waiting: "Waiting" };
-const CHK = { running: "running", reviewing: "passed, being reviewed", fixing: "failed, fixing", retrying: "failed, retrying", waiting: "waits for other chats", passed: "passed", paused: "needs you" };
+const CHK = { running: "running", queued: "waiting its turn", reviewing: "passed, being reviewed", fixing: "failed, fixing", retrying: "failed, retrying", waiting: "waits for other chats", passed: "passed", paused: "needs you" };
 function boardTab(m) {
   const w = el("div", "wrapw"); m.append(w);
   const bs = state.boards || [];
@@ -854,6 +854,11 @@ function boardTab(m) {
   if (b.bad) w.append(el("div", "pause", "The board file needs fixing before anything can start: " + b.bad));
   if (state.pause) { const p = el("div", "pause"); p.append(document.createTextNode("New starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%" + (state.pause.until ? " (resets " + until(state.pause.until) + ")" : "") + ". "));
     const go = el("button", "btn sm", "Start now anyway"); go.onclick = () => act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); p.append(go); w.append(p); }
+  // `Checks: shared` board: one check run stands for several steps. Its line goes on each of those cards, the one Stop button here.
+  const crun = b.run, mins = n => n < 1 ? "under a minute" : n + " min";
+  const runTxt = crun ? "One run for step" + (crun.steps.length > 1 ? "s " : " ") + crun.steps.join(", ") + " · " + mins(Math.max(0, Math.floor(((state.now || Date.now()) - crun.started) / 60000))) + " so far" + (crun.usual != null ? " · usually about " + mins(Math.round(crun.usual / 60)) : "") + (crun.overdue ? " · running longer than usual" : "") : "";
+  if (crun) { const p = el("div", "pause"); p.append(document.createTextNode("A check is running. " + runTxt + ". "));
+    const sb = el("button", "btn sm", "Stop check"); sb.onclick = () => { if (!confirm("Stop the check that is running? Its steps then wait for you to re-run it.")) return; sb.disabled = true; act("/api/board", { project: b.path, op: "stopcheck" }, "Stopping the check"); }; p.append(sb); w.append(p); }
   const curStage = b.current != null ? b.stages[b.current] : null;
   const ready = curStage ? curStage.steps.filter(s => s.state === "ready" && !stepStarting[b.path + "#" + s.id]) : [];
   if (left) {
@@ -894,12 +899,13 @@ function boardTab(m) {
         const res = ck.result, failed = res && !res.passed;
         const att = [ck.model, ck.effort].filter(Boolean).join(" · ") + (ck.fixes ? " · fix round " + ck.fixes : "") + (ck.retries ? " · retried " + ck.retries + "×" : "");
         const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : ck.phase === "running" || ck.phase === "reviewing" ? "running" : failed || ck.phase === "paused" ? "failed" : ""), "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); c.append(cl);
+        if (crun && ck.phase === "running" && crun.steps.includes(s.id)) { const rl = el("div", "sub", runTxt); if (crun.overdue) rl.style.color = "var(--you)"; c.append(rl); }
         if (ck.why) c.append(el("div", "sub", ck.why));
         if (res && !res.passed) c.append(el("div", "sub", res.outcome === "timeout" ? "The check timed out." : res.outcome === "notstarted" ? "The check couldn't start." : "Exit code " + res.code + (res.files.length ? " · " + res.files.slice(0, 4).join(", ") : "")));
         if (toolOpen[key] && res && res.tail) { const d = el("div", "cent failed"); d.classList.add("open"); d.append(el("pre", null, res.tail)); c.append(d); }
         if (failed && !["running", "fixing"].includes(ck.phase) && s.session) { const fx = el("button", "btn pri sm", "Fix it"); fx.title = "Send the check's output to the step's chat"; fx.onclick = () => { fx.disabled = true; act("/api/board", Object.assign(bopt(), { op: "fix", step: s.id }), "Sent to the chat"); }; row.append(fx); }
       }
-      if (s.hasCheck && s.status !== "done" && !b.bad && !(ck && ["running", "reviewing"].includes(ck.phase))) { const rc = el("button", "btn sm", "Re-run check"); rc.onclick = () => { rc.disabled = true; act("/api/board", Object.assign(bopt(), { op: "recheck", step: s.id }), "Check started"); }; row.append(rc); }
+      if (s.hasCheck && s.status !== "done" && !b.bad && !(ck && ["running", "queued", "reviewing"].includes(ck.phase))) { const rc = el("button", "btn sm", "Re-run check"); rc.onclick = () => { rc.disabled = true; act("/api/board", Object.assign(bopt(), { op: "recheck", step: s.id }), "Check started"); }; row.append(rc); }
       // A started step stays "ready" until its chat is up: keep its button off for that step until the state moves (or 20 s pass).
       if (s.state !== "ready") delete stepStarting[key]; else if (stepStarting[key] && Date.now() - stepStarting[key] >= 20000) delete stepStarting[key];
       if (s.state === "ready" && stepStarting[key]) { const go = el("button", "btn pri sm", "Starting…"); go.disabled = true; row.append(go); }

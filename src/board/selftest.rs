@@ -468,6 +468,177 @@ Files: `ui.rs` if needed
         m.gate_decide_v(1, End::Finished, Some(ok_r2()), Some(&V::Done), None, &nctx(), now + 2e3 + 2.0 * ADVANCE_SETTLE_MS);
         let t0 = now + 3e3 + 2.0 * ADVANCE_SETTLE_MS;
         check("...and it starts once the reviewer said done (after the settle time)", auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, t0).is_empty() && matches!(auto_step(&mut m, &rb, &rt(T::Done, T::Ready), true, None, false, t0 + ADVANCE_SETTLE_MS).as_slice(), [A::Start(v)] if v.len() == 1 && v[0].id == 2));
+
+        // `Checks: shared`: the checks of finished steps take turns, and one run stands for every step waiting with the same command.
+        // Driven the way the backend's tick does it (`board_auto_tick`): look, queue what the look returns, then the next run.
+        use crate::gate::Covered;
+        use CheckPhase as P;
+        type Chats = std::collections::HashMap<u32, ChatState>;
+        fn sctx(b: &Board, id: u32) -> GateCtx<'_> { GateCtx { effort: None, model: None, files: b.step(id).and_then(|s| s.files.as_deref()), command: b.check_for(id).unwrap_or("") } }
+        // One tick: the run that starts now (shared board), and the steps whose own check starts now (any other board).
+        fn tick(m: &mut AutoMem, b: &Board, chats: &Chats, now: f64) -> (Option<Run>, Vec<u32>) {
+            m.siblings_busy = chats.values().any(|c| matches!(c, ChatState::Busy));
+            let mut begun = vec![];
+            for act in gate_look_j(m, b, chats, true, false, now) {
+                let GateAct::Check { id, command } = act else { continue };
+                let ctx = sctx(b, id);
+                if b.shared_checks && !command.trim().is_empty() { m.shared_ask(id, &ctx, chats, now); }
+                else { m.gate_begin(id, &ctx, now); begun.push(id); }
+            }
+            if !b.shared_checks { return (None, begun); }
+            m.requeue_restarted(|id| b.check_for(id).is_some(), chats, now);
+            let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
+            (m.next_run(b, limit, now), begun)
+        }
+        // The chats of steps 1 and 2 work, then finish together: what the tick after the settle time starts.
+        fn both_finish(mut m: AutoMem, b: &Board, now: f64) -> (AutoMem, Option<Run>, Vec<u32>) {
+            let two = |c: ChatState| Chats::from([(1u32, c), (2u32, c)]);
+            auto_step(&mut m, b, &b.tasks(|_| None), true, None, false, now);
+            tick(&mut m, b, &two(ChatState::Busy), now);
+            tick(&mut m, b, &two(ChatState::Finished), now + 1e3);
+            let (run, begun) = tick(&mut m, b, &two(ChatState::Finished), now + 1e3 + GATE_SETTLE_MS);
+            (m, run, begun)
+        }
+        fn got(r: Option<Run>) -> Run { r.unwrap_or(Run { seq: 0, steps: vec![], command: String::new(), started: 0.0, limit_secs: 0, cancel: Default::default(), warned: false }) }
+        let st = |l: &[(u32, ChatState)]| l.iter().copied().collect::<Chats>();
+        let ph = |m: &AutoMem, id: u32| m.gates.get(&id).map(|g| g.phase.clone());
+        let run_ids = |r: &Run| r.steps.iter().map(|x| x.0).collect::<Vec<u32>>();
+        let sh = parse("# Board: t\nChecks: shared\nCheck-timeout: 25m\nCheck: cargo test\n\n# Stage 1: A\n## [~] 1. a\nFiles: src/a.rs\n\n## [~] 2. b\nFiles: src/b.rs\n\n## [~] 3. c\nFiles: src/c.rs\n\n# Stage 2: B\n## [ ] 4. d\nNeeds: 2\nFiles: src/d.rs\n");
+        let sh_ticked = parse(&sh.raw.replace("[~] 1.", "[x] 1.").replace("[~] 2.", "[x] 2."));
+        let sh_free = parse(&sh.raw.replace("Check-timeout: 25m\n", ""));
+        let plain = parse(&sh.raw.replace("Checks: shared\n", ""));
+        let cov = |r: &Run| r.steps.iter().map(|(id, at)| Covered { id: *id, files: sh.step(*id).and_then(|s| s.files.as_deref()), touched: &[], at: *at }).collect::<Vec<_>>();
+        let pass = |m: &mut AutoMem, b: &Board, id: u32, at: f64| m.gate_decide_v(id, End::Finished, Some(ok_r2()), Some(&V::Done), None, &sctx(b, id), at);
+
+        // 1. the board's lines
+        check("shared: `Checks: shared` and `Check-timeout: 25m` in the board's notes are read", sh.errors.is_empty() && sh.shared_checks && sh.check_timeout == Some(25 * 60) && sh.check_for(2) == Some("cargo test"));
+        let in_step = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: A\n## [ ] 1. a\nChecks: shared\nCheck-timeout: 5m\n");
+        check("...and are ignored inside a step", in_step.steps.len() == 1 && !in_step.shared_checks && in_step.check_timeout.is_none());
+        check("...a board without the lines has neither, and each line stands by itself", !gb.shared_checks && gb.check_timeout.is_none() && !plain.shared_checks && plain.check_timeout == Some(25 * 60) && sh_free.shared_checks && sh_free.check_timeout.is_none());
+
+        // 2. three chats finish: one run at a time
+        let all = |a: ChatState, b: ChatState, c: ChatState| st(&[(1, a), (2, b), (3, c)]);
+        let mut m = AutoMem::default();
+        let quiet = tick(&mut m, &sh, &all(C::Busy, C::Busy, C::Busy), now).0.is_none() && tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Busy), now + 1e3).0.is_none() && m.gates.is_empty();
+        check("shared: nothing is queued or run before the chats have looked finished a moment", quiet);
+        let r1 = got(tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Busy), now + 1e3 + g).0);
+        check("shared: two steps that finished with the same command get one run that stands for both", run_ids(&r1) == [1, 2] && r1.command == "cargo test" && [1, 2].iter().all(|id| ph(&m, *id) == Some(P::Running)) && m.run.as_ref().is_some_and(|r| r.seq == r1.seq));
+        check("...which may run as long as the board's Check-timeout: line says", r1.limit_secs == 25 * 60 && r1.started == now + 1e3 + g);
+        check("...and a second look while it is under way starts no other run", tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), now + 2e3 + g).0.is_none() && m.run.as_ref().is_some_and(|r| r.seq == r1.seq));
+        let late3 = tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), now + 2e3 + 2.0 * g).0;
+        check("shared: a step that finishes meanwhile waits in the queue for the next run", late3.is_none() && ph(&m, 3) == Some(P::Queued) && [1, 2].iter().all(|id| ph(&m, *id) == Some(P::Running)) && m.run.as_ref().is_some_and(|r| run_ids(r) == [1, 2]));
+
+        // 3. the run passes
+        m.run_end(r1.seq + 7, None);
+        check("shared: only the run that holds the slot can free it", m.run.is_some());
+        m.run_end(r1.seq, Some(480));
+        check("shared: the end of a run frees the slot and keeps how long a passing run took", m.run.is_none() && m.pass_secs == [480]);
+        let t3 = now + 500e3;
+        check("shared: a passing run marks every step it stood for done, each through the gate", m.gate_decide(1, End::Finished, Some(ok_r2()), &sctx(&sh, 1), t3) == G::Done && pass(&mut m, &sh, 2, t3) == G::Done && ph(&m, 1) == Some(P::Passed) && ph(&m, 2) == Some(P::Passed) && ph(&m, 3) == Some(P::Queued));
+        let r2 = got(tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), t3 + 1e3).0);
+        check("...then the next run starts, for the step that waited", run_ids(&r2) == [3] && r2.seq != r1.seq && ph(&m, 3) == Some(P::Running) && ph(&m, 1) == Some(P::Passed));
+        m.run_end(r2.seq, Some(500));
+        check("...and with nothing left in the queue no run starts", pass(&mut m, &sh, 3, t3 + 2e3) == G::Done && m.pass_secs == [480, 500] && tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), t3 + 3e3).0.is_none() && m.run.is_none());
+        check("shared: only the last passing run times are kept", { let mut k = AutoMem::default(); for i in 1..=8 { k.run_end(0, Some(i * 60)); } k.pass_secs.len() == PASS_KEPT && k.pass_secs.last() == Some(&480) && k.pass_secs.first() == Some(&240) });
+
+        // 4. the run fails in a file one step owns
+        let (mut m, r, _) = both_finish(AutoMem::default(), &sh, now);
+        let r = got(r);
+        let tf = now + 60e3;
+        m.run_end(r.seq, None);
+        let who = crate::gate::blame(&bad(&["src/a.rs"]), &cov(&r));
+        check("shared: a failed run that names one step's file is that step's", run_ids(&r) == [1, 2] && who == [1] && crate::gate::blame(&bad(&["src/a.rs", "src/b.rs"]), &cov(&r)) == [1, 2]);
+        let fix1 = m.gate_decide(1, End::Finished, Some(bad(&["src/a.rs"])), &sctx(&sh, 1), tf);
+        m.gate_wait(2, bad(&["src/a.rs"]), tf);
+        check("...it gets the fix prompt; a failed run's time isn't kept", matches!(fix1, G::Fix { .. }) && ph(&m, 1) == Some(P::Fixing) && m.gates[&1].attempt.fixes == 1 && m.run.is_none() && m.pass_secs.is_empty());
+        check("...and the other step waits, with the result kept and no fix round used", ph(&m, 2) == Some(P::Waiting) && m.gates[&2].result.as_ref().is_some_and(|x| x.tail == "boom" && x.code() == Some(101)) && m.gates[&2].attempt.fixes == 0);
+        check("shared: only a step of a run that is still running can be made to wait", { let mut k = m.clone(); k.gate_wait(1, ok_r2(), tf); k.gate_wait(9, ok_r2(), tf); ph(&k, 1) == Some(P::Fixing) && !k.gates.contains_key(&9) });
+        let ticked_t = sh_ticked.tasks(|_| None);
+        check("...nothing after the waiting step starts meanwhile", ticked_t[&4].state == T::Ready && auto_step(&mut m, &sh_ticked, &ticked_t, true, None, false, tf + 500.0).is_empty() && auto_step(&mut m, &sh_ticked, &ticked_t, true, None, false, tf + 500.0 + 2.0 * s).is_empty());
+        let idle = st(&[(1, C::Finished), (2, C::Finished)]);
+        check("shared: the waiting step isn't asked again before the fix has had time to start", tick(&mut m, &sh, &idle, tf + 1e3).0.is_none() && ph(&m, 2) == Some(P::Waiting));
+        check("...nor while the chat with the fix works", tick(&mut m, &sh, &st(&[(1, C::Busy), (2, C::Finished)]), tf + 2e3).0.is_none() && tick(&mut m, &sh, &st(&[(1, C::Busy), (2, C::Finished)]), tf + 9.0 * g).0.is_none() && ph(&m, 2) == Some(P::Waiting) && ph(&m, 1) == Some(P::Fixing));
+        // The fix is in (chat 1 finished); another chat of the project works until chat 1 has looked finished a moment.
+        let tq = tf + 300e3;
+        check("...nor while another chat of the project works", tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Busy), tq).0.is_none() && ph(&m, 2) == Some(P::Waiting));
+        let r = got(tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), tq + g).0);
+        check("shared: when the fixed step and the one that waited are asked again in the same look (another chat worked until then), the next run stands for both", run_ids(&r) == [1, 2] && r.steps.iter().all(|x| x.1 == tq + g) && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Running));
+        m.run_end(r.seq, Some(480));
+        check("...and when it passes both are done, the fix round of the one that had the failure still counted", pass(&mut m, &sh, 1, tq + 2.0 * g) == G::Done && pass(&mut m, &sh, 2, tq + 2.0 * g) == G::Done && (m.gates[&1].attempt.fixes, m.gates[&2].attempt.fixes) == (1, 0) && m.pass_secs == [480]);
+        let ta = tq + 3.0 * g;
+        check("...then what comes after them starts (after the settle time)", auto_step(&mut m, &sh_ticked, &ticked_t, true, None, false, ta).is_empty() && ids(&auto_step(&mut m, &sh_ticked, &ticked_t, true, None, false, ta + s)) == [4]);
+
+        // 5. a failure that names nobody's file: steps 2 and 1 finish, in that order, while step 3's run is under way
+        let mut m = AutoMem::default();
+        tick(&mut m, &sh, &all(C::Busy, C::Busy, C::Busy), now);
+        tick(&mut m, &sh, &all(C::Busy, C::Busy, C::Finished), now + 1e3);
+        let r3 = got(tick(&mut m, &sh, &all(C::Busy, C::Busy, C::Finished), now + 1e3 + g).0);
+        tick(&mut m, &sh, &all(C::Busy, C::Finished, C::Finished), now + 2e3 + g);
+        tick(&mut m, &sh, &all(C::Busy, C::Finished, C::Finished), now + 2e3 + 2.0 * g);
+        tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), now + 3e3 + 2.0 * g);
+        let held = tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), now + 3e3 + 3.0 * g).0.is_none();
+        check("shared: steps that finish one after the other while a run is under way all wait for the next one", run_ids(&r3) == [3] && held && ph(&m, 1) == Some(P::Queued) && ph(&m, 2) == Some(P::Queued));
+        m.run_end(r3.seq, Some(300));
+        pass(&mut m, &sh, 3, now + 300e3);
+        let r = got(tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), now + 301e3).0);
+        check("...which stands for both, the one that waited longest first", run_ids(&r) == [2, 1] && r.steps[0].1 < r.steps[1].1);
+        m.run_end(r.seq, None);
+        check("shared: a failure that names nobody's file, or no file, goes to the step that finished last, alone", crate::gate::blame(&bad(&["src/zz.rs"]), &cov(&r)) == [1] && crate::gate::blame(&bad(&[]), &cov(&r)) == [1]);
+        let fix1 = m.gate_decide(1, End::Finished, Some(bad(&["src/zz.rs"])), &sctx(&sh, 1), now + 400e3);
+        m.gate_wait(2, bad(&["src/zz.rs"]), now + 400e3);
+        check("...it gets the fix prompt with nobody else working, the other waits", !m.siblings_busy && matches!(fix1, G::Fix { .. }) && ph(&m, 1) == Some(P::Fixing) && ph(&m, 2) == Some(P::Waiting) && m.gates[&2].attempt.fixes == 0);
+        check("shared: a run that stood for one step is that step's, whatever it names", crate::gate::blame(&bad(&["src/zz.rs"]), &cov(&r3)) == [3]);
+
+        // 6. a run stopped at its time limit: once more, then the user; never a fix prompt
+        let (mut m, r, _) = both_finish(AutoMem::default(), &sh_free, now);
+        let r = got(r);
+        check("shared: with no Check-timeout: line and no passing run yet a run gets 10 minutes", run_ids(&r) == [1, 2] && r.limit_secs == 600);
+        let late = || CheckResult { outcome: Outcome::TimedOut, tail: "boom".into(), files: vec!["src/a.rs".into()] };
+        let fl = Tr::Flaky(format!("timed out after {} minutes", r.limit_secs / 60));
+        let timed_out = |m: &mut AutoMem, seq: u64, at: f64| -> Vec<G> { m.run_end(seq, None); [1, 2].iter().map(|id| { let act = m.gate_decide_v(*id, End::Finished, Some(late()), None, Some(&fl), &sctx(&sh_free, *id), at); if act == G::Recheck { m.gate_requeue(*id, at); } act }).collect() };
+        let acts = timed_out(&mut m, r.seq, now + 700e3);
+        check("shared: a run stopped at its time limit runs once more for every step it stood for, with no fix round", acts == [G::Recheck, G::Recheck] && [1, 2].iter().all(|id| ph(&m, *id) == Some(P::Queued) && (m.gates[id].attempt.fixes, m.gates[id].attempt.reruns) == (0, 1)) && m.pass_secs.is_empty());
+        let r = got(tick(&mut m, &sh_free, &idle, now + 701e3).0);
+        check("...as one run again", run_ids(&r) == [1, 2] && r.limit_secs == 600 && ph(&m, 1) == Some(P::Running));
+        let acts = timed_out(&mut m, r.seq, now + 1400e3);
+        check("...the second time the steps wait for the user, with the time limit as the reason", acts.len() == 2 && acts.iter().all(|a| matches!(a, G::Pause { reason } if reason.contains("timed out after 10 minutes")) && crate::gate::reopens(a, None, Some(&fl), true)) && [1, 2].iter().all(|id| matches!(ph(&m, *id), Some(P::Paused(_)))));
+        check("...never a fix prompt, and nothing runs by itself after that", [1, 2].iter().all(|id| m.gates[id].attempt.fixes == 0 && m.gates[id].retries == 0) && tick(&mut m, &sh_free, &idle, now + 1401e3).0.is_none() && m.run.is_none());
+        {
+            use crate::gate::{limit, overdue, usual, CHECK_TIMEOUT};
+            let secs = std::time::Duration::from_secs;
+            check("limit: the usual time of a check is the median of its last passing runs", usual(&[]).is_none() && usual(&[480]) == Some(480) && usual(&[600, 420, 480]) == Some(480) && usual(&[400, 500, 480, 2000]) == Some(480));
+            check("limit: the board's Check-timeout: line wins", limit(Some(1500), Some(480)) == secs(1500) && limit(Some(60), None) == secs(60));
+            check("limit: else three times the usual run, between 10 minutes and an hour", limit(None, Some(480)) == secs(1440) && limit(None, Some(60)) == CHECK_TIMEOUT && limit(None, Some(3000)) == secs(3600));
+            check("limit: else 10 minutes", limit(None, None) == CHECK_TIMEOUT && CHECK_TIMEOUT == secs(600));
+            check("limit: a run is overdue past twice its usual time and at least 3 minutes over; never with no usual time", !overdue(960, Some(480)) && overdue(961, Some(480)) && !overdue(240, Some(60)) && overdue(241, Some(60)) && !overdue(9999, None));
+        }
+        let mut learned = AutoMem::default();
+        learned.pass_secs = vec![470, 2000, 480];
+        check("limit: the next run of a board with no line gets three times what its passing runs usually took", got(both_finish(learned.clone(), &sh_free, now).1).limit_secs == 1440 && got(both_finish(learned, &sh, now).1).limit_secs == 1500);
+
+        // 7. a restart: gates saved as running or queued come back paused with RESTARTED
+        let saved = |why: &str| StepCheck { phase: P::Paused(why.into()), attempt: crate::gate::Attempt::new(Some("medium"), None), retries: 0, command: "cargo test".into(), result: None, at: now - h };
+        let review = format!("{REVIEW_SAYS}the tests were skipped");
+        let gates = || std::collections::HashMap::from([(1u32, saved(RESTARTED)), (2, saved(RESTARTED)), (3, saved(&review)), (4, saved(STOPPED))]);
+        let mut m = AutoMem::with_gates(gates());
+        let r = got(tick(&mut m, &sh, &Chats::new(), now).0);
+        check("restart: checks it cut short go back in the queue and run, as one run", run_ids(&r) == [1, 2] && r.command == "cargo test" && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Running));
+        check("...but not a step the reviewer paused, nor one whose check the user stopped", ph(&m, 3) == Some(P::Paused(review.clone())) && ph(&m, 4) == Some(P::Paused(STOPPED.into())));
+        let mut m = AutoMem::with_gates(gates());
+        check("restart: only a step that still has a check to run is queued again", m.requeue_restarted(|id| id != 1, &Chats::new(), now) && ph(&m, 1) == Some(P::Paused(RESTARTED.into())) && ph(&m, 2) == Some(P::Queued) && !m.requeue_restarted(|id| id != 1, &Chats::new(), now));
+
+        // 8. a board without the line: the same events, each step's own check as before
+        let (mut m, r, begun) = both_finish(AutoMem::default(), &plain, now);
+        check("no `Checks: shared` line: each finished step's own check starts at once, nothing is queued and no run is made", r.is_none() && begun == [1, 2] && m.run.is_none() && [1, 2].iter().all(|id| ph(&m, *id) == Some(P::Running)));
+        let fix1 = m.gate_decide(1, End::Finished, Some(bad(&["src/a.rs"])), &sctx(&plain, 1), tf);
+        check("...a failure is the step's own and a pass is done, with no step made to wait for another", matches!(fix1, G::Fix { .. }) && ph(&m, 1) == Some(P::Fixing) && m.gate_decide(2, End::Finished, Some(ok_r2()), &sctx(&plain, 2), tf) == G::Done && ph(&m, 2) == Some(P::Passed));
+        tick(&mut m, &plain, &st(&[(1, C::Busy), (2, C::Finished)]), tf + 2e3);
+        tick(&mut m, &plain, &idle, tf + 300e3);
+        let (r, begun) = tick(&mut m, &plain, &idle, tf + 300e3 + g);
+        check("...and after the fix only that step's check runs again", r.is_none() && begun == [1] && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Passed) && m.run.is_none() && m.pass_secs.is_empty());
+        let mut m = AutoMem::with_gates(gates());
+        let (r, begun) = tick(&mut m, &plain, &Chats::new(), now);
+        check("...a restart leaves its cut-short checks paused for the user", r.is_none() && begun.is_empty() && ph(&m, 1) == Some(P::Paused(RESTARTED.into())) && ph(&m, 2) == Some(P::Paused(RESTARTED.into())) && !m.gates.values().any(|g| g.phase == P::Queued));
     }
     println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
     ok
