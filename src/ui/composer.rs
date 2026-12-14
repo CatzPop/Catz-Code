@@ -24,6 +24,7 @@ impl Ui {
             std::thread::spawn(move || { let _ = tx.send((k, crate::attach::from_color_image(&img, "Pasted image"))); busy.fetch_sub(1, SeqCst); });
         }
         if !dropped.is_empty() { self.load_files(key, dropped); }
+        while let Ok((k, files)) = self.pick_rx.try_recv() { self.load_files(&k, files); }
         while let Ok((k, r)) = self.att_rx.try_recv() {
             match r { Ok(img) => self.attach.entry(k).or_default().push(img), Err(e) => self.b.toast(e, true) }
         }
@@ -32,9 +33,10 @@ impl Ui {
             // `--shot --demo attach`: two fake attachments, to check the look.
             let fake: Vec<_> = [[220, 60, 60], [60, 140, 230]].iter().filter_map(|c| crate::attach::from_bytes(&crate::attach::test_png(*c), "demo.png").ok()).collect();
             self.attach.insert(key.to_string(), fake);
+            self.att_paths.insert(key.to_string(), vec![(r"D:\Projects\demo\src\main.rs".into(), false), (r"D:\Projects\demo\assets".into(), true)]);
         }
         self.attachment_row(ui, key, hovering);
-        let mut pick = false;
+        let mut pick: Option<bool> = None; // Some(true) = folder dialog
         // Typing "/" in a chat lists the dashboard's commands; clicking one fills it in.
         if key != "new" {
             let typed = self.drafts.get(key).cloned().unwrap_or_default();
@@ -71,7 +73,12 @@ impl Ui {
             // The pickers wrap in a narrow pane, and Send moves to its own line when it doesn't fit beside them.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                if button(ui, "📎 Image", Btn::Ghost, false).on_hover_text("Attach images. You can also paste one with Ctrl+V or drop files on the window.").clicked() { pick = true; }
+                let r = button(ui, "📎 Attach", Btn::Ghost, false).on_hover_text("Attach files, folders or images. You can also drop them on the window, or paste an image with Ctrl+V.");
+                egui::Popup::menu(&r).show(|ui| {
+                    ui.set_min_width(150.0);
+                    if ui.add(egui::Button::new("Files…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { pick = Some(false); ui.close(); }
+                    if ui.add(egui::Button::new("Folder…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { pick = Some(true); ui.close(); }
+                });
                 extra(ui);
                 // (a wrapping row reports the whole row as available: measure what is left of this line)
                 let mut rem = ui.max_rect().right() - ui.cursor().left();
@@ -87,17 +94,17 @@ impl Ui {
         });
         crate::look::size_grip(ui, gk, frame.response.rect, te_h, true, 36.0, (ui.ctx().content_rect().height() * 0.6).max(80.0));
         if stop && key != "new" { self.b.chat_interrupt(key); }
-        if pick {
-            // Off the UI thread: the dialog is modal and decoding a big photo takes a moment.
-            let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
+        if let Some(folder) = pick {
+            // Off the UI thread: the dialog is modal. The picks come back through `pick_rx` (images are decoded from there).
+            let (tx, k, ctx) = (self.pick_tx.clone(), key.to_string(), ui.ctx().clone());
             std::thread::spawn(move || {
-                let files = rfd::FileDialog::new().set_title("Attach images").add_filter("Images", crate::attach::EXTS).pick_files().unwrap_or_default();
-                busy.fetch_add(files.len(), SeqCst);
-                for f in files { let _ = tx.send((k.clone(), crate::attach::from_file(&f))); busy.fetch_sub(1, SeqCst); }
+                let d = rfd::FileDialog::new();
+                let files = if folder { d.set_title("Attach folders").pick_folders() } else { d.set_title("Attach files").pick_files() }.unwrap_or_default();
+                if !files.is_empty() { let _ = tx.send((k, files)); ctx.request_repaint(); }
             });
         }
         let text = self.drafts.get(key).map(|t| t.trim().to_string()).unwrap_or_default();
-        let has_images = self.attach.get(key).is_some_and(|a| !a.is_empty());
+        let has_images = self.attach.get(key).is_some_and(|a| !a.is_empty()) || self.att_paths.get(key).is_some_and(|a| !a.is_empty());
         if send && self.att_busy.load(SeqCst) > 0 { self.b.toast("Still loading an image, one moment", false); return false; }
         if send && text.is_empty() && !has_images { return false; }
         if send { if let Some(t) = self.drafts.get_mut(key) { *t = t.trim_end_matches('\n').to_string(); } }
@@ -116,8 +123,11 @@ impl Ui {
 
     pub(super) fn load_files(&mut self, key: &str, files: Vec<std::path::PathBuf>) {
         for f in files {
-            if !crate::attach::is_image_path(&f) {
-                self.b.toast(format!("{} isn't an image (png, jpg, gif, webp or bmp)", f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), true);
+            // Images go in as real image blocks; any other file or a folder goes in as its path (Claude reads it from disk).
+            let dir = f.is_dir(); // one stat per dropped item
+            if dir || !crate::attach::is_image_path(&f) {
+                let list = self.att_paths.entry(key.to_string()).or_default();
+                if !list.iter().any(|(p, _)| p == &f) { list.push((f, dir)); }
                 continue;
             }
             let (tx, k, busy) = (self.att_tx.clone(), key.to_string(), self.att_busy.clone());
@@ -126,12 +136,24 @@ impl Ui {
         }
     }
 
-    /// Thumbnails of the images waiting to be sent, each with a round ✕ to remove it.
+    /// The message text with the attached files and folders listed under it (and taken off the composer).
+    pub(super) fn with_paths(&mut self, key: &str, text: String) -> String {
+        let Some(list) = self.att_paths.remove(key).filter(|l| !l.is_empty()) else { return text };
+        let mut out = text.trim_end().to_string();
+        if !out.is_empty() { out.push_str("\n\n"); }
+        out.push_str("Attached (read them from disk):");
+        for (p, dir) in list { out.push_str(&format!("\n- {} `{}`", if dir { "folder" } else { "file" }, p.display())); }
+        out
+    }
+
+    /// Thumbnails of the images and chips of the files/folders waiting to be sent, each with a round ✕ to remove it.
     pub(super) fn attachment_row(&mut self, ui: &mut egui::Ui, key: &str, hovering: bool) {
         let list = self.attach.get(key).cloned().unwrap_or_default();
+        let paths = self.att_paths.get(key).cloned().unwrap_or_default();
         let loading = self.att_busy.load(SeqCst) > 0;
-        if list.is_empty() && !loading && !hovering { return; }
+        if list.is_empty() && paths.is_empty() && !loading && !hovering { return; }
         let mut remove = None;
+        let mut remove_path = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             for img in &list {
@@ -153,14 +175,34 @@ impl Ui {
                 ui.painter().line_segment([c + Vec2::new(d, -d), c + Vec2::new(-d, d)], Stroke::new(1.5, Color32::WHITE));
                 if xr.on_hover_text("Remove").clicked() { remove = Some(img.uid); }
             }
+            for (i, (p, dir)) in paths.iter().enumerate() {
+                let mut name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                if name.chars().count() > 36 { name = format!("{}…", name.chars().take(35).collect::<String>()); }
+                let galley = ui.painter().layout_no_wrap(name, egui::FontId::proportional(12.5), TEXT);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 56.0, 30.0), Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::same(8), white(0.04));
+                ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
+                let ic = egui::pos2(rect.left() + 15.0, rect.center().y);
+                if *dir { crate::look::folder_icon(ui.painter(), ic, DIM) } else { crate::look::tool_icon(ui.painter(), ic, "Read", DIM) }
+                ui.painter().galley(egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+                resp.on_hover_text(format!("{} {}", if *dir { "Folder" } else { "File" }, p.display()));
+                let c = egui::pos2(rect.right() - 14.0, rect.center().y);
+                let xr = ui.interact(egui::Rect::from_center_size(c, Vec2::splat(20.0)), egui::Id::unique(("att_px", key, i)), Sense::click());
+                ui.painter().circle_filled(c, 8.0, if xr.hovered() { BAD } else { Color32::from_black_alpha(200) });
+                let d = 3.0;
+                ui.painter().line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], Stroke::new(1.5, Color32::WHITE));
+                ui.painter().line_segment([c + Vec2::new(d, -d), c + Vec2::new(-d, d)], Stroke::new(1.5, Color32::WHITE));
+                if xr.on_hover_text("Remove").clicked() { remove_path = Some(i); }
+            }
             if loading { ui.label(RichText::new("Loading image…").size(11.5).color(DIM)); }
-            if hovering { ui.label(RichText::new("Drop images to attach them").size(12.0).color(TEXT)); }
+            if hovering { ui.label(RichText::new("Drop files or folders to attach them").size(12.0).color(TEXT)); }
         });
         ui.add_space(6.0);
         if let Some(uid) = remove {
             if let Some(a) = self.attach.get_mut(key) { a.retain(|i| i.uid != uid); }
             self.thumbs.remove(&uid);
         }
+        if let Some(i) = remove_path { if let Some(a) = self.att_paths.get_mut(key) { if i < a.len() { a.remove(i); } } }
     }
 
     /// "Push to branch…" and "Push & merge to main": each sends Claude a message asking it to do that git work.

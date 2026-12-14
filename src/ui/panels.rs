@@ -71,6 +71,7 @@ impl Ui {
         }
         if sent {
             let text = self.drafts.get(&key).cloned().unwrap_or_default();
+            let text = self.with_paths(&key, text);
             let model = Some(self.prefs.model.clone()).filter(|m| !m.is_empty());
             // A model picked for one chat must not carry over to the next new chat (e.g. another project).
             if !self.prefs.model.is_empty() { self.prefs.model.clear(); self.prefs.save(); }

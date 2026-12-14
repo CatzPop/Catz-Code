@@ -664,6 +664,12 @@ pub fn tool_style(text: &str) -> (Color32, String) {
     }
 }
 
+/// Small line-art folder (attached folders in the message box).
+pub fn folder_icon(p: &Painter, c: Pos2, col: Color32) {
+    let v = |x: f32, y: f32| c + Vec2::new(x, y);
+    p.add(Shape::closed_line(vec![v(-5.0, -3.8), v(-1.6, -3.8), v(0.0, -2.2), v(5.0, -2.2), v(5.0, 4.0), v(-5.0, 4.0)], Stroke::new(1.5, col)));
+}
+
 /// Small line-art icon for a tool family (emoji render flat grey here, so these are painted).
 pub fn tool_icon(p: &Painter, c: Pos2, text: &str, col: Color32) {
     let v = |x: f32, y: f32| c + Vec2::new(x, y);
