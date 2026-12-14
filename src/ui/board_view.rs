@@ -311,7 +311,9 @@ impl Ui {
         }
     }
 
-    /// The board as a metro map: `board_metro::build` lays the steps out (column = how deep its needs go, a chain stays on one row).
+    /// The board as a metro map on a time line: `board_metro::build_parts` lays the steps out in four parts left to right (done, now =
+    /// running or waiting for you, next = ready, later = waiting on other steps), each under a caption; inside a part a step sits right
+    /// of what it needs and a chain stays on one row. Every line ends in an arrow at the step it unlocks.
     /// Station ring in the state colour (filled = done, dashed = waiting), name above, action or "waits on" chips below; the line
     /// out of a station takes that station's state (green solid = done, blue moving dashes = running, dashed = not finished).
     /// A clicked station lights up what it needs and what it unlocks and dims the rest; its prompt opens below the map.
@@ -322,7 +324,8 @@ impl Ui {
         let held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let g = crate::board_metro::Geom::default();
         let raw: Vec<(u32, Vec<u32>)> = b.steps.iter().map(|s| (s.id, b.needs(s.id))).collect();
-        let m = crate::board_metro::build(&crate::board_metro::reduce(&raw), &g);
+        let part = |id: u32| match state(id) { T::Done => 0, T::Ready => 2, T::Waiting => 3, _ => 1 };
+        let m = crate::board_metro::build_parts(&crate::board_metro::reduce(&raw), &part, &g);
         if m.nodes.is_empty() { return; }
         // The clicked station, what it needs (all the way back) and what it unlocks (all the way on).
         let lit: Option<HashSet<u32>> = lit_pick.map(|id| {
@@ -343,10 +346,19 @@ impl Ui {
         let mut clicked: Option<u32> = None;
         let mut bg_clicked = false;
         egui::ScrollArea::horizontal().id_salt(("metro", &p.path)).auto_shrink([false, true]).show(ui, |ui| {
-            let (rect, bg) = ui.allocate_exact_size(vec2(m.size.x.max(ui.available_width()), m.size.y.max(70.0)), Sense::click());
+            // A caption strip over the map: DONE / NOW / NEXT / LATER over their columns, a faint divider between two parts.
+            const CAP: f32 = 18.0;
+            let (rect, bg) = ui.allocate_exact_size(vec2(m.size.x.max(ui.available_width()), m.size.y.max(70.0) + CAP), Sense::click());
             bg_clicked = bg.clicked();
-            let o = rect.min.to_vec2();
+            let o = rect.min.to_vec2() + vec2(0.0, CAP);
             let painter = ui.painter_at(rect);
+            let colx = |c: usize| o.x + g.x0 + c as f32 * g.col_w;
+            for (k, &(part, c0, _)) in m.parts.iter().enumerate() {
+                let (word, col) = match part { 0 => ("DONE", OK), 1 => ("NOW", BUSY), 2 => ("NEXT", TEXT), _ => ("LATER", DIM) };
+                let left = if k == 0 { rect.min.x + 12.0 } else { colx(c0) - g.col_w / 2.0 + 12.0 };
+                painter.text(pos2(left, rect.min.y + 4.0), egui::Align2::LEFT_TOP, word, semibold(11.0), alpha(col, 0.85));
+                if k > 0 { let x = colx(c0) - g.col_w / 2.0; painter.line_segment([pos2(x, rect.min.y + 2.0), pos2(x, rect.max.y - 2.0)], Stroke::new(1.0, alpha(TEXT, 0.08))); }
+            }
             let mut moving = false;
             // Lines first, stations over them.
             for e in &m.edges {
@@ -357,9 +369,16 @@ impl Ui {
                 let stroke = Stroke::new(if strong { 4.5 } else { 3.0 }, if lit_line { alpha(base, 0.85) } else { alpha(base, 0.12) });
                 let pts: Vec<Pos2> = e.path.iter().map(|q| *q + o).collect();
                 match fs {
-                    T::Done => { painter.add(Shape::line(pts, stroke)); }
-                    T::Running => { moving = true; painter.extend(Shape::dashed_line_with_offset(&pts, stroke, &[9.0], &[6.0], -t * 22.0)); }
+                    T::Done => { painter.add(Shape::line(pts.clone(), stroke)); }
+                    T::Running => { moving = true; painter.extend(Shape::dashed_line_with_offset(&pts, stroke, &[9.0], &[6.0], (-t * 22.0).rem_euclid(15.0))); }
                     _ => { painter.extend(Shape::dashed_line(&pts, stroke, 3.0, 7.0)); }
+                }
+                // Arrow head just outside the ring of the step this line unlocks.
+                if let [.., a, z] = pts[..] {
+                    let d = (z - a).normalized();
+                    let tip = z - d * 11.5;
+                    let (back, side) = (tip - d * 9.0, vec2(-d.y, d.x) * 5.0);
+                    painter.add(Shape::convex_polygon(vec![tip, back + side, back - side], stroke.color, Stroke::NONE));
                 }
             }
             if moving { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
