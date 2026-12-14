@@ -136,7 +136,7 @@ pub struct Ui {
     pane_moves: (bool, bool),
     pane_rect: egui::Rect,
     pane_float: bool,
-    /// The drawn pane is the only one beside the sidebar (new chat, narrow window): nothing to drag it onto.
+    /// The drawn pane is the only one beside the sidebar (narrow window): nothing to drag it onto.
     pane_solo: bool,
     /// A pane header's ‹ › ✕ / pop-out clicked this frame: (pane, what).
     pane_act: Option<(panes::Pane, crate::home::Ctl)>,

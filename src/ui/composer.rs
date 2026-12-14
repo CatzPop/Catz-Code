@@ -68,11 +68,15 @@ impl Ui {
             if self.focus_composer && self.cur_pane == self.panes.last { r.request_focus(); self.focus_composer = false; }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) { send = true; }
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            // The pickers wrap in a narrow pane, and Send moves to its own line when it doesn't fit beside them.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 if button(ui, "📎 Image", Btn::Ghost, false).on_hover_text("Attach images. You can also paste one with Ctrl+V or drop files on the window.").clicked() { pick = true; }
                 extra(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // (a wrapping row reports the whole row as available: measure what is left of this line)
+                let mut rem = ui.max_rect().right() - ui.cursor().left();
+                if rem < 110.0 { ui.end_row(); rem = ui.max_rect().width(); }
+                ui.allocate_ui_with_layout(Vec2::new(rem, 30.0), Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, "Send ➤", Btn::Primary, false).clicked() { send = true; }
                     if show_stop && button(ui, "■ Stop", Btn::Normal, false).clicked() { stop = true; }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
