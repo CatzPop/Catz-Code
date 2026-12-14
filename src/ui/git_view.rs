@@ -126,7 +126,7 @@ impl Ui {
                 let label = format!("Commit {n} file{} to {}", if n == 1 { "" } else { "s" }, st.branch);
                 let bw = 30.0 + label.chars().count() as f32 * 7.0;
                 // "Draft": a subject written from the ticked files' diff (one small call on the API key); only offered when the helpers are on.
-                if !demo && self.b.extras_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if demo || self.b.extras_flag.load(std::sync::atomic::Ordering::Relaxed) {
                     let drafting = self.b.git_draft_busy(&project);
                     if let Some(d) = self.b.git_draft_take(&project) {
                         if self.git.draft_from.take().is_some_and(|was| was == self.git.msg) { self.git.msg = d; } else { self.b.toast(format!("Draft (not put in, you typed meanwhile): {d}"), false); }

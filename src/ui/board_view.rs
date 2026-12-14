@@ -532,6 +532,12 @@ impl Ui {
                 ui.label(RichText::new("ITS CHAT'S LAST TURN").size(10.5).color(DIM2));
                 ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap());
             }
+            // The wrap-up of the step's stage, once the whole stage is finished (a note for the user; it isn't in BOARD.md).
+            if let Some(w) = snap.boards.get(&p.path).and_then(|b| b.stage_of(st.id).map(|i| crate::board::stage_key(b, i))).and_then(|k| snap.board_auto.wraps.get(&p.path).and_then(|m| m.get(&k))) {
+                ui.add_space(6.0);
+                ui.label(RichText::new("STAGE WRAP-UP").size(10.5).color(DIM2));
+                ui.add(egui::Label::new(RichText::new(w).size(12.5).color(TEXT)).wrap());
+            }
             if let Some(g) = snap.board_auto.checks.get(&p.path).and_then(|m| m.get(&st.id)) {
                 use crate::board::CheckPhase as P;
                 ui.add_space(8.0);

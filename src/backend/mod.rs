@@ -222,6 +222,8 @@ pub struct BoardAuto {
     pub resume_at: HashMap<String, HashMap<u32, f64>>,
     /// Each step's check: where it stands, the attempt (effort / model / fix rounds) and the last result. Project path -> step id.
     pub checks: HashMap<String, HashMap<u32, crate::board::StepCheck>>,
+    /// Wrap-up notes of finished stages (written on the API key, never into BOARD.md): project path -> `board::stage_key` -> note.
+    pub wraps: HashMap<String, HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -814,6 +816,14 @@ mod tests {
         use super::{parse_recap, Extras, ExtraKind as K};
         assert_eq!(parse_recap("- Added the Save button.\n\n* cargo test passes (302).\nline 3: The click itself is untested.\nA fourth line."), Some("Added the Save button.\ncargo test passes (302).\nThe click itself is untested.".into()));
         assert_eq!(parse_recap("  \n"), None);
+        use super::{parse_wrap, wrap_question};
+        assert_eq!(parse_wrap("# Wrap-up\n- Waves and power-ups are in.\n\n- The boss fight was not tried by hand.\n"), Some("Wrap-up\nWaves and power-ups are in.\nThe boss fight was not tried by hand.".into()));
+        assert_eq!(parse_wrap("\n"), None);
+        let q = wrap_question("Space shooter", "Stage 2: Enemies", &[(4, "Waves".into(), "Added waves.\nTests pass.".into()), (5, "Boss".into(), " ".into())]);
+        assert!(q.contains("Finished stage: Stage 2: Enemies") && q.contains("Step 4: Waves\nAdded waves.\nTests pass.") && q.contains("Step 5: Boss\n(no note on how its chat ended)"));
+        let mut x = Extras::default();
+        x.known.insert((K::Wrap, "D:/p|1-2".into()), (1, "Done.".into()));
+        assert_eq!(Extras::from_json(&x.to_json()).peek(K::Wrap, "D:/p|1-2"), Some("Done."));
         use super::{parse_commit, commit_question};
         assert_eq!(parse_commit("`fix(ui): the Draft button keeps what you typed.`\n\nBody text."), Some("fix(ui): the Draft button keeps what you typed".into()));
         assert_eq!(parse_commit("Subject: feat(git): commit message drafts"), Some("feat(git): commit message drafts".into()));
@@ -869,6 +879,36 @@ mod tests {
         let q = triage_question(4, "Waves", "cargo test", "exited with code 101", &long, &["Other steps in progress in this repo: none.".into()]);
         assert!(q.contains("Step 4: Waves") && q.contains("`cargo test`") && q.ends_with("Whose failure:") && q.contains("error: boom") && q.len() < 4600, "only the end of the output is sent");
         assert!(triage_question(4, "Waves", "cargo test", "timed out", "  ", &[]).contains("(no output)"));
+    }
+
+    /// Spends tokens (five small calls on the saved key, Haiku and Sonnet, about half a cent; ask first): `cargo test helpers_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn helpers_live() {
+        use super::*;
+        use crate::gate::Triage as T;
+        let ask = |model: &str, sys: &str, q: &str, max: u32| crate::anthropic::messages(model, sys, q, max).map(|r| r.0).unwrap_or_else(|e| format!("ERROR {e}"));
+        let (haiku, sonnet) = (crate::anthropic::TEST_MODEL, crate::anthropic::JUDGE_MODEL);
+        let facts = vec!["The step's own files: src/ui/windows.rs".to_string(), "Files the step's chat changed: src/ui/windows.rs".to_string(), "Other steps in progress in this repo: step 5 (Enemy waves), files: src/enemy/".to_string()];
+        let mine = ask_triage(&triage_question(3, "Save button", "cargo test", "exited with code 101", "error[E0308]: mismatched types\n  --> src/ui/windows.rs:88:21\n   |\n88 |     let n: u32 = \"x\";\nerror: could not compile `app` (bin \"app\") due to 1 previous error", &facts));
+        let other = ask_triage(&triage_question(3, "Save button", "cargo test", "exited with code 101", "error[E0425]: cannot find function `spawn_wave` in this scope\n  --> src/enemy/waves.rs:40:9\nerror: could not compile `app` (bin \"app\") due to 1 previous error", &facts));
+        let flaky = ask_triage(&triage_question(3, "Save button", "cargo test", "exited with code 101", "    Updating crates.io index\nwarning: spurious network error (3 tries remaining): failed to connect to index.crates.io: Could not resolve host\nerror: failed to get `serde` as a dependency of package `app`\nCaused by: network failure seems to have happened", &facts));
+        println!("triage: own error -> {mine:?}\ntriage: another step's file -> {other:?}\ntriage: network -> {flaky:?}");
+        let recap = parse_recap(&ask(haiku, RECAP_PROMPT, "User's request:\nAdd a Save button to the settings window.\n\nThe assistant's closing message (start and end of it when long):\nAdded the Save button to `settings_window`; it writes ui-prefs.json through the tmp+rename helper. cargo check and cargo test pass (302 tests). Not verified: the click itself, no selftest covers it.\n\nFiles it changed: src/ui/windows.rs\n\nNote:", 140));
+        println!("recap -> {recap:?}");
+        let area = parse_area(&ask(haiku, AREA_PROMPT, &area_question("Fix the QR pairing page on the phone", &["Board".into(), "Phone".into(), "UI/Home".into(), "Usage".into()]), 30));
+        println!("area -> {area:?}");
+        let commit = parse_commit(&ask(haiku, COMMIT_PROMPT, &commit_question("=== src/ui/windows.rs\n@@ -80,6 +80,9 @@\n     ui.add(egui::Slider::new(&mut self.side_scale, 1.0..=1.8));\n+    if ui.button(\"Save\").clicked() {\n+        self.b.save_prefs();\n+    }\n", &["fix(phone): closed chats capped per project".into(), "feat(ui): Settings window (General / Phone / API key)".into()]), 60));
+        println!("commit -> {commit:?}");
+        let wrap = parse_wrap(&ask(sonnet, WRAP_PROMPT, &wrap_question("Space shooter", "Stage 2: Enemies", &[(4, "Waves".into(), "Added enemy waves that speed up with the score.\ncargo test passes.".into()), (8, "Power-ups".into(), "Added rapid fire and the shield as drops.\nThe wave timer in the drop code is still a stub.".into())]), 260));
+        println!("wrap -> {wrap:?}");
+        assert_eq!(mine, Some(T::Mine));
+        assert!(matches!(other, Some(T::Other(_))), "{other:?}");
+        assert!(matches!(flaky, Some(T::Flaky(_))), "{flaky:?}");
+        assert!(recap.as_deref().is_some_and(|r| r.lines().count() <= 3 && r.to_lowercase().contains("save")), "{recap:?}");
+        assert_eq!(area.as_deref(), Some("Phone"));
+        assert!(commit.as_deref().is_some_and(|c| c.len() <= 110 && !c.contains('\n')), "{commit:?}");
+        assert!(wrap.as_deref().is_some_and(|w| w.lines().count() <= 5 && w.to_lowercase().contains("stub")), "{wrap:?}");
     }
 
     /// Spends tokens (two small Sonnet calls on the saved key; ask first): `cargo test reviewer_live -- --ignored --nocapture`.

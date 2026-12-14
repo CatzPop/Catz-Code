@@ -690,7 +690,7 @@ impl Ui {
             if ui.selectable_label(!on, "Plan (claude -p)").clicked() && on { if let Err(e) = crate::anthropic::set_use_api(false) { self.b.toast(e, true); } }
             if ui.add_enabled(self.api_key_tail.is_some(), egui::Button::selectable(on, "API key")).clicked() && !on { if let Err(e) = crate::anthropic::set_use_api(true) { self.b.toast(e, true); } }
         });
-        ui.label(RichText::new("The small API calls of this app (chat titles, turn-state check). With the key, a reviewer also decides when a board step is done or needs review.").size(12.0).color(DIM));
+        ui.label(RichText::new("The small API calls of this app (chat titles, turn-state check). With the key, a reviewer also decides when a board step is done or needs review, and small helpers write turn notes, stage wrap-ups and commit drafts, sort out failed checks and file chats (they stop at 80% of the cap).").size(12.0).color(DIM));
         ui.horizontal(|ui| {
             ui.label(RichText::new("New chats run on:").size(12.5));
             let on = self.api_chat_credit;

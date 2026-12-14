@@ -94,6 +94,8 @@ impl Backend {
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
+        // Stages that just finished: (project, stage index), for their wrap-up notes.
+        let mut wrap_asks: Vec<(String, usize)> = vec![];
         for (path, b) in boards {
             let Some(t) = tasks.get(path) else { continue };
             let m = mem.entry(path.clone()).or_default();
@@ -127,6 +129,7 @@ impl Backend {
                 }
             }
             gates_changed |= m.gates != before;
+            for i in m.newly_done(b) { wrap_asks.push((path.clone(), i)); }
             if !m.gates.is_empty() { view.checks.insert(path.clone(), m.gates.clone()); }
             if !m.held.is_empty() { view.held.insert(path.clone(), m.held.iter().map(|h| h.id).collect()); }
             let r = m.resume_at();
@@ -135,6 +138,28 @@ impl Backend {
         drop(mem);
         if gates_changed { self.board_checks_save(); }
         if queue_changed { self.board_auto_save(); }
+        // A wrap-up note for each stage that just finished (helpers on), from the notes on how its steps' chats ended; then what there is to show.
+        if self.extras_flag.load(Ordering::Relaxed) {
+            for (path, i) in wrap_asks {
+                let (Some(b), Some(stage)) = (boards.get(&path), boards.get(&path).and_then(|b| b.stages.get(i))) else { continue };
+                let steps: Vec<(u32, String, String)> = stage.steps.iter().filter_map(|id| b.step(*id)).map(|st| {
+                    let sess = chats.get(&path).and_then(|c| c.get(&st.id)).and_then(|c| sessions.iter().find(|s| s.session_id == c.0));
+                    let note = sess.and_then(|s| s.recap.clone()).or_else(|| sess.and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(&s.session_id, 8, 900, Duration::from_secs(20))).and_then(|x| x.reply_end.as_deref().map(|r| clip(r, 700)))).unwrap_or_default();
+                    (st.id, st.title.clone(), note)
+                }).collect();
+                let q = wrap_question(b.intro.lines().next().unwrap_or("").trim_start_matches("Board:").trim(), if stage.title.is_empty() { "(untitled)" } else { &stage.title }, &steps);
+                let id = format!("{path}|{}", crate::board::stage_key(b, i));
+                self.extras.lock().unwrap().get_or_queue(ExtraKind::Wrap, &id, reply_key(&q), true, || q.clone());
+                self.pump_extras();
+            }
+        }
+        { let x = self.extras.lock().unwrap();
+          if x.known.keys().any(|k| k.0 == ExtraKind::Wrap) {
+              for (path, b) in boards {
+                  let notes: HashMap<String, String> = (0..b.stages.len()).map(|i| crate::board::stage_key(b, i)).filter_map(|k| x.peek(ExtraKind::Wrap, &format!("{path}|{k}")).map(|t| (k, t.to_string()))).collect();
+                  if !notes.is_empty() { view.wraps.insert(path.clone(), notes); }
+              }
+          } }
         (view, starts, continues, gate_work)
     }
 
