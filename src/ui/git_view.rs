@@ -16,6 +16,8 @@ pub struct GitUi {
     msg: String,
     /// A commit was asked for: the changed files then, and whether its "Committing…" has shown yet. The message is cleared only when it worked.
     committing: Option<(Vec<String>, bool)>,
+    /// A draft was asked for: the message as it was then. The draft fills the box only if nothing was typed meanwhile.
+    draft_from: Option<String>,
 }
 fn tkey(project: &str, path: &str) -> String { format!("{project}\0{path}") }
 fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 }
@@ -123,6 +125,18 @@ impl Ui {
                 let n = ticked_all.len();
                 let label = format!("Commit {n} file{} to {}", if n == 1 { "" } else { "s" }, st.branch);
                 let bw = 30.0 + label.chars().count() as f32 * 7.0;
+                // "Draft": a subject written from the ticked files' diff (one small call on the API key); only offered when the helpers are on.
+                if !demo && self.b.extras_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let drafting = self.b.git_draft_busy(&project);
+                    if let Some(d) = self.b.git_draft_take(&project) {
+                        if self.git.draft_from.take().is_some_and(|was| was == self.git.msg) { self.git.msg = d; } else { self.b.toast(format!("Draft (not put in, you typed meanwhile): {d}"), false); }
+                    }
+                    if drafting { ui.ctx().request_repaint_after(Duration::from_millis(300)); }
+                    if ui.add_enabled_ui(idle && n > 0 && !drafting, |ui| button(ui, if drafting { "Drafting…" } else { "Draft" }, Btn::Ghost, true).on_hover_text("Write a commit message from the ticked files' changes (one small call on your API key). You can edit it before committing").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else { "One moment" })).inner.clicked() {
+                        self.git.draft_from = Some(self.git.msg.clone());
+                        self.b.git_draft(&project, ticked_all.clone());
+                    }
+                }
                 let r = ui.add_enabled(idle, egui::TextEdit::singleline(&mut self.git.msg).hint_text("Commit message").desired_width((ui.available_width() - bw - 8.0).max(120.0)));
                 let ok = idle && n > 0 && msg_ok;
                 let clicked = ui.add_enabled_ui(ok, |ui| button(ui, &label, Btn::Primary, false).on_hover_text("Commits the ticked files only; the rest stays as it is").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else { "Type a commit message first" })).inner.clicked();

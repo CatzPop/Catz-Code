@@ -176,6 +176,25 @@ pub(super) fn parse_area(out: &str) -> Option<String> {
     Some(if l.eq_ignore_ascii_case("none") { String::new() } else { clip(l, 120) })
 }
 
+// ---- commit message draft (the Git pane's "Draft" button) ----
+const COMMIT_PROMPT: &str = "You write the subject line of a git commit from its diff. Answer with ONE line and nothing else: the subject, at most 100 characters, no quotes, no trailing period, no body. Follow the style of the repo's recent subjects when they are given (for example conventional commits: `fix(ui): ...`, `feat(board): ...`). Say what changed for the user or the code, not which files. When the diff holds several unrelated changes, name the main ones, separated by commas. Never mention AI, an assistant or a co-author.";
+/// The most diff text a draft is written from (keeps one draft well under a tenth of a cent on Haiku).
+pub(super) const DRAFT_MAX_CHARS: usize = 16_000;
+
+pub(super) fn commit_question(diff: &str, subjects: &[String]) -> String {
+    format!("Recent subjects in this repo:\n{}\n\nThe diff to commit:\n{diff}\n\nSubject:", if subjects.is_empty() { "(none)".to_string() } else { subjects.join("\n") })
+}
+
+/// The model's line -> a clean subject. None = nothing usable.
+pub(super) fn parse_commit(out: &str) -> Option<String> {
+    let l = out.lines().map(|l| l.trim().trim_matches(|c: char| "`\"' ".contains(c))).find(|l| !l.is_empty() && !l.starts_with("```"))?;
+    let l = l.strip_prefix("Subject:").unwrap_or(l).trim().trim_end_matches('.');
+    if l.is_empty() || l.to_lowercase().contains("co-authored-by") { None } else { Some(clip(l, 110)) }
+}
+
+/// One draft (blocks: its own thread only). None = no usable answer.
+pub(super) fn ask_commit(question: &str) -> Option<String> { ask_small(crate::anthropic::TEST_MODEL, COMMIT_PROMPT, question, 60).and_then(|t| parse_commit(&t)) }
+
 // ---- triage of a failed check ----
 const TRIAGE_PROMPT: &str = "A coding assistant finished one step of a project task board and the step's check command then failed. Decide whose failure it is from the check's output and the facts. Answer with ONE line and nothing else, in one of these three forms:
 mine

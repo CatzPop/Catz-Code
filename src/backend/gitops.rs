@@ -18,6 +18,8 @@ pub struct GitDiff { pub sig: u64, pub at: Instant, pub text: Option<Arc<String>
 struct Slot<T> { value: Option<T>, busy: bool }
 static DETAILS: std::sync::LazyLock<Mutex<HashMap<String, Slot<Arc<GitDetail>>>>> = std::sync::LazyLock::new(Default::default);
 static DIFFS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<GitDiff>>>> = std::sync::LazyLock::new(Default::default);
+/// Commit-message drafts per project: `busy` while one is written, `value` = a finished one the pane hasn't taken yet.
+static DRAFTS: std::sync::LazyLock<Mutex<HashMap<String, Slot<String>>>> = std::sync::LazyLock::new(Default::default);
 /// How long what the pane shows may be before it is read again (a file edited again changes no status, only its diff).
 const DETAIL_MAX_AGE: Duration = Duration::from_secs(4);
 
@@ -134,6 +136,28 @@ impl Backend {
         }
         have
     }
+
+    /// "Draft": write a commit subject for `paths` (as in `Status.files`) from their diff, on a thread, with one Haiku call on the API key.
+    /// The pane picks it up with `git_draft_take`. Nothing is committed here.
+    pub fn git_draft(&self, project: &str, paths: Vec<String>) {
+        if PASSIVE.load(Ordering::Relaxed) || paths.is_empty() { return; }
+        { let mut m = DRAFTS.lock().unwrap(); let s = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false }); if s.busy { return; } s.busy = true; s.value = None; }
+        (self.repaint)();
+        let (me, p) = (self.arc(), project.to_string());
+        std::thread::spawn(move || {
+            let res = if !extras_on() { Err("Drafts need a saved API key with background jobs set to \"API key\" (and room under the monthly cap)".to_string()) } else {
+                let (diff, subjects) = git::draft_material(&p, &paths, DRAFT_MAX_CHARS);
+                ask_commit(&commit_question(&diff, &subjects)).ok_or_else(|| "No draft came back; type the message yourself".to_string())
+            };
+            let mut m = DRAFTS.lock().unwrap();
+            match res { Ok(t) => { m.insert(p, Slot { value: Some(t), busy: false }); } Err(e) => { m.remove(&p); drop(m); me.toast(e, true); } }
+            (me.repaint)();
+        });
+    }
+    /// A draft is being written for this project.
+    pub fn git_draft_busy(&self, project: &str) -> bool { DRAFTS.lock().unwrap().get(project).is_some_and(|s| s.busy) }
+    /// The finished draft, handed over once.
+    pub fn git_draft_take(&self, project: &str) -> Option<String> { DRAFTS.lock().unwrap().get_mut(project).and_then(|s| s.value.take()) }
 
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
