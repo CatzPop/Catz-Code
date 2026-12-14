@@ -624,6 +624,28 @@ fn log_stderr_to_file() {
     std::panic::set_hook(Box::new(move |info| { eprintln!("--- panic at unix {}", secs()); default(info); }));
 }
 
+/// Whether this process runs in a job that ends it when the job's owner goes away (a chat host's or a terminal's shell job).
+fn in_kill_job() -> bool {
+    use windows_sys::Win32::System::JobObjects::*;
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    // A null job handle = the job this process is in (fails when it is in none).
+    let ok = unsafe { QueryInformationJobObject(std::ptr::null_mut(), JobObjectExtendedLimitInformation, &mut info as *mut _ as *mut _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32, std::ptr::null_mut()) };
+    ok != 0 && info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0
+}
+
+/// A dashboard started from a chat's shell (a chat restarting it) sits in that chat host's kill-on-close job, and so does every tray
+/// restart after it (the new copy inherits the job): deleting or closing that chat then killed the app. Start again outside the job.
+/// None = not in such a job; Some(true) = a copy outside it was started, exit now; Some(false) = the job doesn't allow leaving it.
+fn leave_kill_job(args: &[String]) -> Option<bool> {
+    const LEFT: &str = "CATZ_LEFT_JOB";
+    if std::env::var_os(LEFT).is_some() { unsafe { std::env::remove_var(LEFT); } return None; } // the copy started below: chats it starts must not see it
+    if !in_kill_job() { return None; }
+    let exe = std::env::current_exe().ok()?;
+    use std::os::windows::process::CommandExt;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    Some(std::process::Command::new(exe).args(&args[1..]).env(LEFT, "1").creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn().is_ok())
+}
+
 fn main() -> eframe::Result {
     update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
     if let Some(code) = areas_import_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --areas-import: no window, tray or mutex
@@ -669,7 +691,14 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let args: Vec<String> = std::env::args().collect();
+    // --job-probe <file>: no window; runs the start's job check (`leave_kill_job`) and appends "<pid> in_kill_job=… left=…" to <file>.
+    if let Some(f) = args.iter().position(|a| a == "--job-probe").and_then(|i| args.get(i + 1)) {
+        let left = leave_kill_job(&args);
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) { use std::io::Write; let _ = writeln!(out, "{} in_kill_job={} left={left:?}", std::process::id(), in_kill_job()); }
+        std::process::exit(0);
+    }
     let shot_path = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1).cloned());
+    let mut stuck_in_job = false;
     if let Some(d) = args.iter().position(|a| a == "--drag").and_then(|i| args.get(i + 1)).filter(|_| shot_path.is_some()) {
         let moves: Vec<[f32; 4]> = d.split(';').filter_map(|m| { let n: Vec<f32> = m.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]]) }).collect();
         *DRAG_SCRIPT.lock().unwrap() = Some(DragScript { moves, hold: args.iter().any(|a| a == "--drag-hold"), armed: false, frame: 0, done: false });
@@ -679,6 +708,9 @@ fn main() -> eframe::Result {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
         backend::PASSIVE.store(true, Ordering::SeqCst);
     } else {
+        let job = if args.iter().any(|a| a == "--quit") { None } else { leave_kill_job(&args) };
+        if job == Some(true) { return Ok(()); }
+        stuck_in_job = job == Some(false);
         update::wait_for_parent(&args); // a tray restart: let the old copy finish quitting first
         if !single_instance() { return Ok(()); }
     }
@@ -690,6 +722,7 @@ fn main() -> eframe::Result {
     // The one real dashboard: take back the chats whose hosts kept running while it was gone.
     if shot_path.is_none() { backend::REATTACH.store(true, Ordering::SeqCst); }
     if shot_path.is_none() { log_stderr_to_file(); }
+    if stuck_in_job { eprintln!("--- started inside a chat's or terminal's job that can't be left: ending that chat or terminal ends this app"); }
     let (rgba, w, h) = cat_icon(64, None);
     // --shot only: --size WxH renders at another window size (e.g. 1920x1080) to check the layout there.
     let dims = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.split_once('x'))
