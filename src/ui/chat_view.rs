@@ -291,11 +291,10 @@ impl Ui {
     pub(super) fn claude_text(&mut self, ui: &mut egui::Ui, text: &str, maxw: f32) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new("●").family(egui::FontFamily::Monospace).size(MSG_FONT).color(TERM_ACC));
+            ui.add(egui::Label::new(RichText::new("●").family(egui::FontFamily::Monospace).size(MSG_FONT).color(TERM_ACC)).selectable(false));
             ui.vertical(|ui| {
                 ui.set_max_width((maxw.min(MSG_COL) - 24.0).max(120.0));
-                ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(MSG_FONT));
-                CommonMarkViewer::new().show(ui, &mut self.md, text);
+                super::md::show(ui, text, MSG_FONT);
             });
         });
     }

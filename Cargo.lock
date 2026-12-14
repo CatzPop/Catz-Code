@@ -659,6 +659,7 @@ dependencies = [
  "egui_commonmark",
  "embed-resource",
  "image",
+ "pulldown-cmark",
  "qrcodegen",
  "raw-window-handle",
  "rfd",
