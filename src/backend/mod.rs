@@ -315,6 +315,8 @@ pub struct Backend {
     last_levels: Mutex<HashMap<String, Level>>,
     live_ids: Mutex<HashSet<String>>,
     pub quitting: AtomicBool,
+    /// The optional helpers on the API key are in use (`chats::extras_on`), as of the last state pass: for the UI, which must not read files.
+    pub extras_flag: AtomicBool,
     /// Set by the UI; when hidden in the tray we poll less often.
     pub visible: AtomicBool,
     /// When the phone page last asked for something (ms); while recent, poll at the visible rate even if hidden.
@@ -408,6 +410,7 @@ impl Backend {
             last_levels: Mutex::new(HashMap::new()),
             live_ids: Mutex::new(HashSet::new()),
             quitting: AtomicBool::new(false),
+            extras_flag: AtomicBool::new(false),
             visible: AtomicBool::new(true),
             phone_seen: AtomicU64::new(0),
             phone_remap: Mutex::new(HashMap::new()),
@@ -811,6 +814,12 @@ mod tests {
         use super::{parse_recap, Extras, ExtraKind as K};
         assert_eq!(parse_recap("- Added the Save button.\n\n* cargo test passes (302).\nline 3: The click itself is untested.\nA fourth line."), Some("Added the Save button.\ncargo test passes (302).\nThe click itself is untested.".into()));
         assert_eq!(parse_recap("  \n"), None);
+        use super::{parse_commit, commit_question};
+        assert_eq!(parse_commit("`fix(ui): the Draft button keeps what you typed.`\n\nBody text."), Some("fix(ui): the Draft button keeps what you typed".into()));
+        assert_eq!(parse_commit("Subject: feat(git): commit message drafts"), Some("feat(git): commit message drafts".into()));
+        assert_eq!(parse_commit("```\n```"), None);
+        assert_eq!(parse_commit("Co-Authored-By: someone"), None);
+        assert!(commit_question("=== a.rs\n+x", &["fix: a".into()]).contains("Recent subjects in this repo:\nfix: a\n\nThe diff to commit:\n=== a.rs"));
         use super::{parse_area, area_question};
         assert_eq!(parse_area("`UI/Home`"), Some("UI/Home".into()));
         assert_eq!(parse_area("\nArea: Phone\n"), Some("Phone".into()));

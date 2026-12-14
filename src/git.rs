@@ -186,6 +186,25 @@ pub fn file_diff(dir: &str, path: &str) -> String {
     }
 }
 
+/// What a commit-message draft is written from: the diffs of `paths` (as in `Status.files`) against HEAD, at most `max_chars` in all
+/// (the rest is named, not shown), and the subjects of the last commits (the repo's own style). Reads only.
+pub fn draft_material(dir: &str, paths: &[String], max_chars: usize) -> (String, Vec<String>) {
+    let mut text = String::new();
+    let mut left_out = vec![];
+    for p in paths {
+        if text.len() >= max_chars { left_out.push(p.as_str()); continue; }
+        let d = file_diff(dir, p);
+        let room = max_chars - text.len();
+        let d = if d.len() > room { let mut cut = room; while !d.is_char_boundary(cut) { cut -= 1; } format!("{}\n(cut)", &d[..cut]) } else { d };
+        text.push_str(&format!("=== {p}\n{d}\n"));
+    }
+    if !left_out.is_empty() { text.push_str(&format!("=== also changed, not shown: {}\n", left_out.join(", "))); }
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "log", "-8", "--format=%s"]);
+    let subjects = run(c, 30).map(|o| o.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()).unwrap_or_default();
+    (text, subjects)
+}
+
 /// Push the current branch to the branch it tracks. Never forces.
 pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.arg("push"); run(c, 180).map(|_| ()) }
 

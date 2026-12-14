@@ -533,6 +533,7 @@ impl Backend {
         let mut stopped_early: HashSet<String> = HashSet::new();
         let mut looked: HashSet<String> = HashSet::new(); // summarized this pass, shown or not: their cached summaries stay
         let (prev_changes, extras) = (self.snapshot.read().unwrap().changes.clone(), extras_on());
+        self.extras_flag.store(extras, Ordering::Relaxed);
         for s in &sessions {
             let is_kept = kept.kept.contains(&s.session_id);
             // Old closed sessions are never shown unless kept: skip reading their transcripts (the first pass used to read all 30 days).
