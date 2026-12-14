@@ -449,6 +449,11 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, st: &HomeState, l: &Layout, 
                 });
                 ui.add_space(8.0);
             }
+            if let Some(r) = s.recap.as_deref() {
+                look::caps(ui, "Last turn", DIM2);
+                ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap());
+                ui.add_space(8.0);
+            }
             let mut f = facts(s, failed, now_ms);
             if let Some(n) = snap.console.get(id).map(|e| e.len()).filter(|n| *n > 0) { f.insert(f.len().min(7), ("Commands", n.to_string())); }
             fact_grid(ui, &f, status_color(status_of(s), failed));

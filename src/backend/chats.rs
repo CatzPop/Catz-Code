@@ -101,6 +101,67 @@ fn ask_small(model: &str, system: &str, user: &str, max_tokens: u32) -> Option<S
     crate::anthropic::messages(model, system, user, max_tokens).ok().map(|r| r.0.trim().to_string()).filter(|t| !t.is_empty())
 }
 
+// ---- the optional helpers' store and queue ----
+// Each helper asks once per thing (keyed by a hash of what it was shown), one call at a time on one worker, so the board's reviewer never
+// waits behind a pile of them. Answers are kept in `chat-notes.json`; nothing is asked in a read-only copy or with the helpers off.
+
+pub(super) fn notes_file() -> PathBuf { data_dir().join("chat-notes.json") }
+/// A turn that ended longer ago than this gets no note (after a restart only the recent chats are asked about).
+pub(super) const RECAP_FRESH_MS: f64 = 2.0 * 3600e3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ExtraKind { Recap }
+impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap => "recaps" } } }
+
+/// id -> (hash of what was asked, the answer) per kind; `failed` = asked, no usable answer (not asked again for the same thing).
+#[derive(Default)]
+pub(super) struct Extras { pub(super) known: HashMap<(ExtraKind, String), (u64, String)>, pub(super) failed: HashMap<(ExtraKind, String), u64>, pub(super) queue: Vec<(ExtraKind, String, u64, String)>, pub(super) busy: bool }
+
+impl Extras {
+    pub(super) fn load() -> Self { Self::from_json(&read_json(&notes_file()).unwrap_or(json!({}))) }
+    pub(super) fn from_json(v: &Value) -> Self {
+        let mut known = HashMap::new();
+        for kind in [ExtraKind::Recap] {
+            for (id, e) in v.get(kind.tag()).and_then(Value::as_object).into_iter().flatten() {
+                if let (Some(k), Some(t)) = (vstr(e, "k").and_then(|k| k.parse().ok()), vstr(e, "t")) { known.insert((kind, id.clone()), (k, t.to_string())); }
+            }
+        }
+        Extras { known, ..Default::default() }
+    }
+    pub(super) fn to_json(&self) -> Value {
+        let mut v = json!({});
+        for ((kind, id), (k, t)) in &self.known { v[kind.tag()][id] = json!({ "k": k.to_string(), "t": t }); }
+        v
+    }
+    /// The answer for `id` if it was given for this very `key`; else queue `text` (once) and say None. `ask` false = only look.
+    pub(super) fn get_or_queue(&mut self, kind: ExtraKind, id: &str, key: u64, ask: bool, text: impl FnOnce() -> String) -> Option<String> {
+        let at = (kind, id.to_string());
+        if let Some((k, t)) = self.known.get(&at) { if *k == key { return Some(t.clone()); } }
+        if !ask || self.failed.get(&at) == Some(&key) || self.queue.iter().any(|q| q.0 == kind && q.1 == id && q.2 == key) { return None; }
+        self.queue.retain(|q| !(q.0 == kind && q.1 == id)); // an older question about the same thing no longer matters
+        self.queue.push((kind, id.to_string(), key, text()));
+        None
+    }
+}
+
+const RECAP_PROMPT: &str = "You write a note on how a coding assistant's last turn went, for a person who will not open the chat. You get the user's request, the start and end of the assistant's closing message, and the files it changed. Write at most 3 short lines of plain text (no markdown, no bullets, no preamble), each under 110 characters:
+line 1: what was done or answered.
+line 2: what was verified and how. Leave the line out if the message doesn't say.
+line 3: what is left open or needs the person. Leave the line out if nothing is.
+Only say what the message or the file list shows. If the message says little, one line is enough.";
+
+pub(super) fn recap_question(sum: &Summary, reply: &str, touched: Option<&[String]>) -> String {
+    let files = match touched { Some(t) if !t.is_empty() => { let mut l = t.iter().take(20).cloned().collect::<Vec<_>>().join(", "); if t.len() > 20 { l += &format!(" and {} more", t.len() - 20); } l } Some(_) => "none".into(), None => "(not known)".into() };
+    format!("User's request:\n{}\n\nThe assistant's closing message (start and end of it when long):\n{reply}\n\nFiles it changed: {files}\n\nNote:", clip(sum.last_user_prompt.as_deref().unwrap_or("(not known)"), 800))
+}
+
+/// The model's note -> up to three clean lines. None = nothing usable.
+pub(super) fn parse_recap(out: &str) -> Option<String> {
+    let lines: Vec<String> = out.lines().map(|l| l.trim().trim_start_matches(['-', '*', '•', ' ']).trim()).map(|l| l.strip_prefix("line 1:").or(l.strip_prefix("line 2:")).or(l.strip_prefix("line 3:")).unwrap_or(l).trim())
+        .filter(|l| !l.is_empty()).take(3).map(|l| clip(l, 160)).collect();
+    if lines.is_empty() { None } else { Some(lines.join("\n")) }
+}
+
 // ---- triage of a failed check ----
 const TRIAGE_PROMPT: &str = "A coding assistant finished one step of a project task board and the step's check command then failed. Decide whose failure it is from the check's output and the facts. Answer with ONE line and nothing else, in one of these three forms:
 mine
@@ -203,6 +264,47 @@ impl Backend {
         drop(t);
         self.pump_turn_states();
         (None, true)
+    }
+
+    /// A short note on the chat's finished turn (None until it is written, or when it can't be: no closing reply, helpers off).
+    /// `on` = `extras_on()`, read once per state pass by the caller.
+    pub(super) fn recap(&self, id: &str, sum: &Summary, touched: Option<&[String]>, on: bool) -> Option<String> {
+        let reply = sum.reply_end.as_deref()?;
+        let ask = on && !self.quitting.load(Ordering::Relaxed);
+        let got = self.extras.lock().unwrap().get_or_queue(ExtraKind::Recap, id, reply_key(reply), ask, || recap_question(sum, reply, touched));
+        if got.is_none() && ask { self.pump_extras(); }
+        got
+    }
+
+    /// The helpers' one worker: the next queued question, one call at a time.
+    pub(super) fn pump_extras(&self) {
+        let mut x = self.extras.lock().unwrap();
+        if x.busy || x.queue.is_empty() { return; }
+        let (kind, id, key, text) = x.queue[0].clone();
+        x.busy = true;
+        drop(x);
+        let me = self.arc();
+        std::thread::spawn(move || {
+            // The cap share may have been reached since it was queued.
+            let res = if extras_on() { match kind { ExtraKind::Recap => ask_small(crate::anthropic::TEST_MODEL, RECAP_PROMPT, &text, 140).and_then(|t| parse_recap(&t)) } } else { None };
+            let shown: HashSet<String> = me.snapshot.read().unwrap().sessions.iter().map(|s| s.session_id.clone()).collect();
+            let mut x = me.extras.lock().unwrap();
+            let at = (kind, id.clone());
+            match res {
+                Some(t) => {
+                    x.known.insert(at.clone(), (key, t));
+                    x.failed.remove(&at);
+                    if !shown.is_empty() { x.known.retain(|(k, i), _| *k != ExtraKind::Recap || shown.contains(i)); } // chats no longer listed
+                    write_json(&notes_file(), &x.to_json());
+                }
+                None => { x.failed.insert(at, key); }
+            }
+            x.queue.retain(|q| !(q.0 == kind && q.1 == id && q.2 == key));
+            x.busy = false;
+            drop(x);
+            me.pump_extras();
+            me.poke();
+        });
     }
 
     fn pump_turn_states(&self) {

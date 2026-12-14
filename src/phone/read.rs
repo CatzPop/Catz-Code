@@ -190,7 +190,7 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()),
         // The PC's Activity tab: the same facts, in the same order; plus the row's status and what it waits on.
         "status": sv.map_or("work", status_str), "wait": sv.map_or(Value::Null, wait_json), "credit": sv.is_some_and(|s| s.credit),
-        "facts": sv.map(|s| crate::home_inspector::facts(s, s.level == Level::Failed || snap.stopped_early.contains(&id), now_ms()).into_iter().map(|(k, v)| json!([k, cut(&v, 300)])).collect::<Vec<_>>()),
+        "facts": sv.map(|s| s.recap.iter().map(|r| json!(["Last turn", cut(r, 480)])).chain(crate::home_inspector::facts(s, s.level == Level::Failed || snap.stopped_early.contains(&id), now_ms()).into_iter().map(|(k, v)| json!([k, cut(&v, 300)]))).collect::<Vec<_>>()),
         "lastAction": snap.last_action.get(&id).filter(|a| !a.is_empty()).cloned().or_else(|| sv.and_then(|s| s.last_activity.clone())).map(|a| cut(&a, 300)),
         "cmds": snap.console.get(&id).map_or(0, |v| v.len()),
         "subagents": (if sv.is_some_and(|s| s.live) { b.phone_subagents(&id, true) } else { Vec::new() }).iter().take(30).map(|a| json!({ "what": cut(&a.description, 160), "state": a.state, "model": a.model.as_deref().map(pretty_model), "doing": a.last_activity.as_deref().map(|t| cut(t, 160)), "type": a.agent_type })).collect::<Vec<_>>() });

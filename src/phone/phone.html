@@ -188,7 +188,7 @@ button.chip { cursor:pointer; }
 /* activity, commands, console, plan tabs */
 .last { display:flex; gap:9px; align-items:baseline; background:var(--panel2); border-radius:8px; padding:7px 11px; margin:2px 0 12px; } .last span:last-child { font:12.5px var(--mono); min-width:0; overflow-wrap:anywhere; }
 .facts { display:grid; grid-template-columns:repeat(auto-fill, minmax(140px, 1fr)); gap:12px 14px; margin:0 2px; }
-.fact b { display:block; font-weight:500; font-size:14px; overflow-wrap:anywhere; margin-top:1px; } .fact.wide { grid-column:1 / -1; } .fact.wide b { font:12.5px var(--mono); color:var(--dim); }
+.fact b { display:block; font-weight:500; font-size:14px; overflow-wrap:anywhere; margin-top:1px; } .fact.wide { grid-column:1 / -1; } .fact.wide b { font:12.5px var(--mono); color:var(--dim); } .fact.turn b { font:inherit; font-size:13.5px; color:inherit; white-space:pre-line; }
 .file { font:12.5px var(--mono); color:var(--dim); padding:3px 2px; overflow-wrap:anywhere; } .file.out { color:#e0a030; }
 .term { background:var(--pane); border:1px solid var(--line); border-radius:8px; padding:10px 11px; font:12px/1.5 var(--mono); color:#c9ced9; white-space:pre-wrap; overflow-wrap:anywhere; min-height:120px; }
 .term .ttl { font-family:"Segoe UI", system-ui, sans-serif; font-size:11px; color:var(--faint); margin-bottom:8px; white-space:normal; }
@@ -1053,7 +1053,7 @@ function renderActivity(h) {
   w.replaceChildren();
   if (h.lastAction) { const l = el("div", "last"); l.append(el("span", "caps", "Last action"), el("span", null, h.lastAction)); w.append(l); }
   const g = el("div", "facts");
-  for (const [k, v] of h.facts || []) { const d = el("div", "fact" + (k === "Folder" ? " wide" : "")), b = el("b", null, v); if (k === "Status") b.style.color = failedOf(h) ? "var(--bad)" : SCOL[statusOf(h)]; d.append(el("span", "caps", k), b); g.append(d); }
+  for (const [k, v] of h.facts || []) { const d = el("div", "fact" + (k === "Folder" ? " wide" : k === "Last turn" ? " wide turn" : "")), b = el("b", null, v); if (k === "Status") b.style.color = failedOf(h) ? "var(--bad)" : SCOL[statusOf(h)]; d.append(el("span", "caps", k), b); g.append(d); }
   if (!(h.facts || []).length) g.append(el("div", "none", "Nothing known about this chat yet."));
   w.append(g);
   const c = h.changes;
