@@ -139,18 +139,15 @@ impl Backend {
                 let command = b.check_for(id).unwrap_or("").to_string();
                 let ctx = crate::board::GateCtx { effort: effort.as_deref(), model: model.as_deref(), files: step.files.as_deref(), command: &command };
                 match g {
-                    // `Checks: shared`: the check waits its turn. A step that waits for the chats a shared failure went to is not asked
-                    // again before their fix has had time to start (its chat counts as a busy sibling from then on).
-                    crate::board::GateAct::Check { .. } if b.shared_checks && !command.trim().is_empty() => {
-                        if !m.gates.get(&id).is_some_and(|g| g.phase == crate::board::CheckPhase::Waiting && now - g.at < crate::board::GATE_SETTLE_MS) { m.gate_queue(id, &ctx, now); }
-                    }
+                    // `Checks: shared`: the check waits its turn (a step that waits for a fix in another step: until that one is asked for too).
+                    crate::board::GateAct::Check { .. } if b.shared_checks && !command.trim().is_empty() => m.shared_ask(id, &ctx, &states, now),
                     crate::board::GateAct::Check { .. } => { m.gate_begin(id, &ctx, now); gate_work.push(GateWork::Check { project: path.clone(), id, command: command.clone() }); }
                     crate::board::GateAct::Stopped(_) => { let action = m.gate_decide(id, crate::gate::End::StoppedEarly, None, &ctx, now); gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
                 }
             }
             if b.shared_checks {
                 // Checks a restart cut short go back in the queue; then the next run, when none is under way.
-                m.requeue_restarted(|id| b.check_for(id).is_some(), now);
+                m.requeue_restarted(|id| b.check_for(id).is_some(), &states, now);
                 let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
                 if let Some(run) = m.next_run(b, limit, now) { gate_work.push(GateWork::Run { project: path.clone(), run }); }
             } else {
@@ -312,8 +309,12 @@ impl Backend {
 
     /// `Checks: shared`: the user stopped the run that stood for these steps. They wait for "Re-run check". Runs on the job worker.
     pub(super) fn board_run_stopped(&self, project: &str, ids: &[u32]) {
+        let mut paused: Vec<u32> = vec![];
         { let mut mem = self.board_mem.lock().unwrap();
-          if let Some(m) = mem.get_mut(project) { for id in ids { if m.gates.get(id).is_some_and(|g| g.phase == crate::board::CheckPhase::Running) { m.gate_pause(*id, crate::board::STOPPED, now_ms()); } } } }
+          if let Some(m) = mem.get_mut(project) { for id in ids { if m.gates.get(id).is_some_and(|g| g.phase == crate::board::CheckPhase::Running) { m.gate_pause(*id, crate::board::STOPPED, now_ms()); paused.push(*id); } } } }
+        // A step its chat had ticked off is open again: its work is unproven, so nothing after it may start (as after a flaky failure).
+        let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+        for id in paused { if board.step(id).is_some_and(|s| s.status == crate::board::Status::Done) { if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); } } }
         self.board_checks_save();
         self.toast("Check stopped".to_string(), false);
         self.poke();
@@ -343,7 +344,6 @@ impl Backend {
     }
 
     /// "Stop check": stop the shared run of `project` that is under way (its steps then wait for "Re-run check").
-    #[allow(dead_code)]
     pub fn board_check_stop(&self, project: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         if let Some(r) = self.board_mem.lock().unwrap().get(project).and_then(|m| m.run.as_ref()) { r.cancel.store(true, Ordering::Relaxed); }

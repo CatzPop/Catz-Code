@@ -115,7 +115,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         check(&format!("{route} for unknown chat refused"), st.contains("404"), st);
     }
     for (route, body) in [("/api/topic", r#"{"project":"C:\\Windows","op":"add","path":"X"}"#), ("/api/plan", r#"{"project":"C:\\Windows","area":"","op":"add","title":"x"}"#),
-        ("/api/board", r#"{"project":"C:\\Windows","op":"run"}"#), ("/api/board", r#"{"project":"C:\\Windows","op":"plan","goal":"x"}"#)] {
+        ("/api/board", r#"{"project":"C:\\Windows","op":"run"}"#), ("/api/board", r#"{"project":"C:\\Windows","op":"plan","goal":"x"}"#), ("/api/board", r#"{"project":"C:\\Windows","op":"stopcheck"}"#)] {
         let (st, e) = post(route, Some(&t), j, body, None);
         check(&format!("{route} for a non-project refused"), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("projects")), format!("{st} · {}", e["error"]));
     }
@@ -141,7 +141,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         }
         // Valid requests whose backend calls also guard themselves: stopped by the no-tokens check.
         for (route, body) in [("/api/topic", json!({ "project": p["path"], "op": "add", "path": "Selftest area 9f3" })), ("/api/plan", json!({ "project": p["path"], "area": "", "op": "add", "title": "selftest part" })),
-            ("/api/board", json!({ "project": p["path"], "op": "plan", "goal": "selftest" }))] {
+            ("/api/board", json!({ "project": p["path"], "op": "plan", "goal": "selftest" })), ("/api/board", json!({ "project": p["path"], "op": "stopcheck" }))] {
             let (st, e) = post(route, Some(&t), j, &body.to_string(), None);
             check(&format!("valid {route} refused in a no-tokens run"), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
         }
