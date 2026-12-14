@@ -203,8 +203,11 @@ pub(super) fn parse_commit(out: &str) -> Option<String> {
     if l.is_empty() || l.to_lowercase().contains("co-authored-by") { None } else { Some(clip(l, 110)) }
 }
 
-/// One draft (blocks: its own thread only). None = no usable answer.
-pub(super) fn ask_commit(question: &str) -> Option<String> { ask_small(crate::anthropic::TEST_MODEL, COMMIT_PROMPT, question, 60).and_then(|t| parse_commit(&t)) }
+/// One draft (blocks: its own thread only). Err = why there is none, for the toast (the API error, or what the model said instead).
+pub(super) fn ask_commit(question: &str) -> Result<String, String> {
+    let t = crate::anthropic::messages(crate::anthropic::TEST_MODEL, COMMIT_PROMPT, question, 60).map_err(|e| format!("No draft came back ({}); type the message yourself", clip(&e.to_string(), 160)))?.0;
+    parse_commit(&t).ok_or_else(|| if t.trim().is_empty() { "No draft came back (the reply was empty); type the message yourself".to_string() } else { format!("No usable draft (the reply was: {}); type the message yourself", clip(t.trim(), 120)) })
+}
 
 // ---- wrap-up of a finished board stage (a note for the user; never written to the board) ----
 pub(super) const WRAP_PROMPT: &str = "You write a short wrap-up of one finished stage of a project task board, for the project's owner. You get the stage's steps, each with a note on how its chat ended. Write at most 5 short lines of plain text (no markdown, no bullets, no preamble), each under 120 characters: first what the stage delivered; then anything left open, skipped, unverified or worth trying by hand; then what the next stage should know, if anything. Only say what the notes show. Do not suggest new steps or a plan.";
