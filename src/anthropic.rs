@@ -250,6 +250,11 @@ pub fn billing_stale(running_credit: bool, pref: Option<&str>, now: Resolved) ->
 /// This month's tally has reached the cap: no further turn may start on the key.
 pub fn cap_reached() -> bool { capped(&read_ledger(&spend_path()), &month_key(now_secs_i())) }
 fn capped(l: &Ledger, month: &str) -> bool { l.spent(month) >= l.cap_usd }
+/// Share of the monthly cap past which the optional helpers (summaries, triage, drafts, filing, wrap-ups) stop, so what is left
+/// goes to the board's reviewer and the credit chats.
+pub const EXTRAS_CAP_SHARE: f64 = 0.8;
+/// This month's tally has passed `EXTRAS_CAP_SHARE` of the cap.
+pub fn near_cap() -> bool { let l = read_ledger(&spend_path()); l.spent(&month_key(now_secs_i())) >= l.cap_usd * EXTRAS_CAP_SHARE }
 pub fn resolve_chat(pref: Option<&str>) -> Resolved { resolve_run_on(pref, chats_default_credit(), has_key(), cap_reached()) }
 
 /// Add one credit chat turn's cost to this month's tally.

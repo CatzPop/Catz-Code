@@ -290,19 +290,20 @@ impl AutoMem {
         g.phase = CheckPhase::Running; g.command = ctx.command.to_string(); g.at = now;
     }
     /// The check finished (`result`), or the chat stopped early (`End::StoppedEarly`, no result): what to do next. Records it.
-    pub fn gate_decide(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, ctx: &GateCtx, now: f64) -> crate::gate::Action { self.gate_decide_v(id, end, result, None, ctx, now) }
+    pub fn gate_decide(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, ctx: &GateCtx, now: f64) -> crate::gate::Action { self.gate_decide_v(id, end, result, None, None, ctx, now) }
     /// The reviewer is being asked about step `id` (its check just passed). Only a gate that is still running moves on to it.
     pub fn gate_reviewing(&mut self, id: u32, now: f64) -> bool {
         match self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { Some(g) => { g.phase = CheckPhase::Reviewing; g.at = now; true } None => false }
     }
     /// The turn that just ended in step `id`'s chat was a follow-up in a step that was already done: not the reviewer's to judge.
     pub fn follow_up(&self, id: u32) -> bool { self.follow.contains(&id) }
-    /// `gate_decide` with the reviewer's word on a passed check (`verdict`; None = no reviewer).
-    pub fn gate_decide_v(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, verdict: Option<&crate::gate::Verdict>, ctx: &GateCtx, now: f64) -> crate::gate::Action {
+    /// `gate_decide` with the reviewer's word on a passed check (`verdict`) or the triage of a failed one (`triage`); None = not asked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gate_decide_v(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, verdict: Option<&crate::gate::Verdict>, triage: Option<&crate::gate::Triage>, ctx: &GateCtx, now: f64) -> crate::gate::Action {
         use crate::gate::Action;
         let siblings_busy = self.siblings_busy;
         let g = self.gate_entry(id, ctx, now);
-        let act = crate::gate::decide(&crate::gate::Input { end, result: result.as_ref(), attempt: &g.attempt, files: ctx.files, siblings_busy, command: ctx.command, verdict });
+        let act = crate::gate::decide(&crate::gate::Input { end, result: result.as_ref(), attempt: &g.attempt, files: ctx.files, siblings_busy, command: ctx.command, verdict, triage });
         if result.is_some() { g.result = result; }
         g.attempt.apply(&act);
         g.command = ctx.command.to_string();
@@ -311,6 +312,7 @@ impl AutoMem {
             Action::Done => CheckPhase::Passed,
             Action::Fix { .. } => CheckPhase::Fixing,
             Action::WaitForSiblings => CheckPhase::Waiting,
+            Action::Recheck => CheckPhase::Running,
             Action::Retry { .. } => { g.retries += 1; CheckPhase::Retrying }
             Action::Pause { reason } => CheckPhase::Paused(reason.clone()),
         };

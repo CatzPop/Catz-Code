@@ -92,6 +92,50 @@ Rules:
 /// The reviewer is in use: a key is saved and the small jobs are set to use it (the API key menu's switch). Never in a read-only copy.
 pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && crate::anthropic::use_api() }
 
+/// The optional helpers on the key (summaries, triage, drafts, filing, wrap-ups) are in use: as the reviewer, and the month's spend is
+/// still under `anthropic::EXTRAS_CAP_SHARE` of the cap. Off = each of them does what the app did without a key.
+pub(super) fn extras_on() -> bool { judge_on() && !crate::anthropic::near_cap() }
+
+/// One small call on the key for an optional helper. None = no usable answer (also when the call was refused or failed): the caller falls back.
+fn ask_small(model: &str, system: &str, user: &str, max_tokens: u32) -> Option<String> {
+    crate::anthropic::messages(model, system, user, max_tokens).ok().map(|r| r.0.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+// ---- triage of a failed check ----
+const TRIAGE_PROMPT: &str = "A coding assistant finished one step of a project task board and the step's check command then failed. Decide whose failure it is from the check's output and the facts. Answer with ONE line and nothing else, in one of these three forms:
+mine
+other: <why, at most 15 words>
+flaky: <why, at most 15 words>
+Rules:
+1. flaky = the failure is not about the code at all: a download or network error, a file locked or in use by another process, no disk space or memory, a missing tool or toolchain, a timeout with no error in the output, a crash of the build tool itself. Running the same command again may well pass.
+2. other = every error is in files the step's chat did not change and that are not the step's own files, AND nothing suggests the step's changes caused them (for example a signature it changed that other files call). Typical: another step's half-written file doesn't compile.
+3. mine = everything else: errors in files the chat changed or the step owns, errors its changes caused elsewhere, failing tests of the code it worked on.
+4. When you cannot tell, answer mine.";
+
+/// What the triage call is shown. `tail` = the end of the check's output.
+pub(super) fn triage_question(id: u32, title: &str, command: &str, what: &str, tail: &str, facts: &[String]) -> String {
+    let t = tail.trim_end(); let n = t.chars().count();
+    let tail: String = if n > 4000 { t.chars().skip(n - 4000).collect() } else { t.to_string() };
+    format!("Step {id}: {title}\nCheck command: `{command}`\nIt {what}.\n\nFacts:\n{}\n\nEnd of the check's output:\n```\n{}\n```\n\nWhose failure:",
+        facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"), if tail.trim().is_empty() { "(no output)" } else { &tail })
+}
+
+/// The triage call's one-line answer. None = not an answer.
+pub(super) fn parse_triage(out: &str) -> Option<crate::gate::Triage> {
+    use crate::gate::Triage as T;
+    out.lines().find_map(|l| {
+        let l = l.trim().trim_start_matches(['*', '`', '"', '-', ' ']);
+        let low = l.to_lowercase();
+        let why = || { let w = clip(l.split_once(':').map_or("", |(_, w)| w).trim().trim_matches(|c: char| "*`\"'<> ".contains(c)), 160); if w.is_empty() { "no reason given".to_string() } else { w } };
+        if low.starts_with("mine") { Some(T::Mine) } else if low.starts_with("other") { Some(T::Other(why())) } else if low.starts_with("flaky") { Some(T::Flaky(why())) } else { None }
+    })
+}
+
+/// One triage call (blocks: the check's thread only). None = not asked or no answer: the gate's own rule decides.
+pub(super) fn ask_triage(question: &str) -> Option<crate::gate::Triage> {
+    ask_small(crate::anthropic::JUDGE_MODEL, TRIAGE_PROMPT, question, 60).and_then(|t| parse_triage(&t))
+}
+
 /// What the reviewer is shown about a step. `facts` = lines the dashboard measured (check, files, board).
 pub(super) fn judge_question(id: u32, title: &str, body: &str, reply: Option<&str>, told: Option<&str>, facts: &[String]) -> String {
     format!("Step {id}: {title}\n{}\n\nThe assistant's last message (start and end of it when long):\n{}\n\nIt labelled its turn: {}\n\nMeasured facts:\n{}\n\nVerdict:",

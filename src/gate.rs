@@ -224,15 +224,16 @@ pub fn next_rung(effort: Option<&str>, model: Option<&str>) -> Option<(String, O
 
 /// The chat's current attempt at a step. A retry starts a new attempt with no fix rounds used.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Attempt { pub effort: Option<String>, pub model: Option<String>, pub fixes: u32 }
+pub struct Attempt { pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32 }
 
 impl Attempt {
-    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0 } }
+    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0 } }
     /// Record what `decide` said once it has been carried out.
     pub fn apply(&mut self, a: &Action) {
         match a {
-            Action::Fix { .. } => self.fixes += 1,
-            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; }
+            Action::Fix { .. } => { self.fixes += 1; self.reruns = 0; }
+            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; self.reruns = 0; }
+            Action::Recheck => self.reruns += 1,
             Action::Done | Action::WaitForSiblings | Action::Pause { .. } => {}
         }
     }
@@ -259,6 +260,8 @@ pub enum Action {
     Retry { effort: String, model: Option<String> },
     /// Stop automation on this step for the user.
     Pause { reason: String },
+    /// Run the check again as it is: the failure didn't look like any code's fault (triage said "flaky"). Uses no fix round.
+    Recheck,
 }
 
 pub struct Input<'a> {
@@ -274,7 +277,23 @@ pub struct Input<'a> {
     pub command: &'a str,
     /// The reviewer's word, asked once the check passed; None = no reviewer (off, or the backend goes by the check alone).
     pub verdict: Option<&'a Verdict>,
+    /// What the triage call made of a failed check; None = not asked (off, or it didn't answer): the file-name rule decides, as before.
+    pub triage: Option<&'a Triage>,
 }
+
+/// Whose fault a failed check is, as one API call read its output (`backend/chats.rs` `ask_triage`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Triage {
+    /// The step's own work (also the answer when it can't tell): the output goes back to its chat.
+    Mine,
+    /// Other work in the repo broke it (why).
+    Other(String),
+    /// Nothing in the code: network, a locked file, a missing tool, a timeout with no error (why).
+    Flaky(String),
+}
+
+/// A failure that looks like no code's fault is run again this many times (per fix round) before the step waits for the user.
+pub const MAX_RERUNS: u32 = 1;
 
 /// What the reviewer said about a step whose chat finished and whose check passed (one API call with no tools: `backend/chats.rs` `ask_judge`).
 /// It only ever leads to the step being ticked off or paused for the user; it never edits the plan.
@@ -295,8 +314,13 @@ pub fn decide(i: &Input) -> Action {
     let Some(r) = i.result else { return reviewed(i) };
     if r.passed() { return reviewed(i); }
     if let Outcome::NotStarted(why) = &r.outcome { return Action::Pause { reason: format!("the check could not run: {why}") }; }
-    // A sibling chat in the repo can break the check: when nothing the check names is this step's, wait for siblings and look again.
-    if i.siblings_busy && all_outside(r, i.files) { return Action::WaitForSiblings; }
+    if let Some(Triage::Flaky(why)) = i.triage {
+        return if i.attempt.reruns < MAX_RERUNS { Action::Recheck } else { Action::Pause { reason: format!("the check keeps failing on something that doesn't look like the step's code ({why}); sort that out, then use \"Re-run check\"") } };
+    }
+    // A sibling chat in the repo can break the check: wait for siblings and look again. Whose fault it is: the triage's word when there is one,
+    // else the rule (nothing the check names is this step's). Never without a busy sibling: the wait would end at once and check again, for ever.
+    let others = match i.triage { Some(Triage::Mine) => false, Some(Triage::Other(_)) => true, _ => all_outside(r, i.files) };
+    if i.siblings_busy && others { return Action::WaitForSiblings; }
     if i.attempt.fixes < MAX_FIX_ROUNDS { return Action::Fix { prompt: fix_prompt(i.command, r, i.attempt.fixes + 1) }; }
     escalate(i.attempt, "the check still fails after the fixes")
 }
@@ -336,7 +360,32 @@ mod tests {
     fn failed(files: &[&str]) -> CheckResult { res(Outcome::Exited(101), files) }
     fn fs(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
     fn input<'a>(end: End, result: Option<&'a CheckResult>, attempt: &'a Attempt, files: Option<&'a [String]>, siblings_busy: bool) -> Input<'a> {
-        Input { end, result, attempt, files, siblings_busy, command: "cargo test", verdict: None }
+        Input { end, result, attempt, files, siblings_busy, command: "cargo test", verdict: None, triage: None }
+    }
+
+    #[test]
+    fn triage_decides_whose_failure_it_is() {
+        let (bad_mine, bad_out) = (failed(&["src/a.rs"]), failed(&["src/z.rs"]));
+        let files = fs(&["src/a.rs"]);
+        let dec = |r: &CheckResult, a: &Attempt, busy: bool, t: Option<&Triage>| decide(&Input { triage: t, ..input(End::Finished, Some(r), a, Some(&files), busy) });
+        let a = Attempt::new(Some("low"), None);
+        let (mine, other, flaky) = (Triage::Mine, Triage::Other("src/z.rs is step 4's".into()), Triage::Flaky("crates.io timed out".into()));
+        // "mine" beats the file-name rule; "other" waits only while a sibling works (else the chat gets it, as before).
+        assert_eq!(dec(&bad_out, &a, true, None), Action::WaitForSiblings);
+        assert!(matches!(dec(&bad_out, &a, true, Some(&mine)), Action::Fix { .. }));
+        assert_eq!(dec(&bad_mine, &a, true, Some(&other)), Action::WaitForSiblings);
+        assert!(matches!(dec(&bad_mine, &a, false, Some(&other)), Action::Fix { .. }), "no busy sibling: never a wait");
+        // "flaky": the check runs again once without a fix round, then the step waits for the user. A fix round gives the re-run back.
+        assert_eq!(dec(&bad_mine, &a, false, Some(&flaky)), Action::Recheck);
+        let mut b = a.clone(); b.apply(&Action::Recheck);
+        assert_eq!((b.fixes, b.reruns), (0, 1));
+        assert!(matches!(dec(&bad_mine, &b, true, Some(&flaky)), Action::Pause { reason } if reason.contains("crates.io timed out")));
+        assert!(matches!(dec(&bad_mine, &b, false, Some(&mine)), Action::Fix { .. }));
+        b.apply(&Action::Fix { prompt: String::new() });
+        assert_eq!((b.fixes, b.reruns), (1, 0));
+        // A check that passed or couldn't start isn't triaged.
+        assert_eq!(dec(&res(Outcome::Exited(0), &[]), &a, false, Some(&flaky)), Action::Done);
+        assert!(matches!(dec(&res(Outcome::NotStarted("no shell".into()), &[]), &a, false, Some(&flaky)), Action::Pause { .. }));
     }
 
     #[test]
@@ -351,7 +400,7 @@ mod tests {
         // A failing check is the chat's to fix first: the reviewer isn't what decides.
         assert!(matches!(with(Some(&bad), &Verdict::Done), Action::Fix { .. }));
         // A review costs no fix round and doesn't climb the ladder.
-        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS };
+        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0 };
         assert_eq!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::Finished, Some(&ok), &top, None, false) }), Action::Done);
         assert!(matches!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::StoppedEarly, None, &a, None, false) }), Action::Retry { .. }));
     }
@@ -413,7 +462,7 @@ mod tests {
 
     #[test]
     fn exhausted_fixes_at_the_top_pause() {
-        let a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS };
+        let a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0 };
         let bad = failed(&[]);
         let act = decide(&input(End::Finished, Some(&bad), &a, None, false));
         let Action::Pause { reason } = act else { panic!("{act:?}") };

@@ -744,7 +744,7 @@ mod tests {
         use super::{check_from_json, check_to_json};
         use crate::board::{CheckPhase as P, StepCheck};
         use crate::gate::{Attempt, CheckResult, Outcome};
-        let c = StepCheck { phase: P::Fixing, attempt: Attempt { effort: Some("high".into()), model: Some("opus".into()), fixes: 1 }, retries: 2, command: "cargo test".into(),
+        let c = StepCheck { phase: P::Fixing, attempt: Attempt { effort: Some("high".into()), model: Some("opus".into()), fixes: 1, reruns: 1 }, retries: 2, command: "cargo test".into(),
             result: Some(CheckResult { outcome: Outcome::Exited(101), tail: "boom".into(), files: vec!["src/a.rs".into()] }), at: 5.0 };
         assert_eq!(check_from_json(&check_to_json(&c)), Some(c.clone()));
         let timed = StepCheck { result: Some(CheckResult { outcome: Outcome::TimedOut, tail: "x".into(), files: vec![] }), phase: P::Paused("why".into()), ..c.clone() };
@@ -799,6 +799,22 @@ mod tests {
         assert!(done_clause_j(&b, 1, false).contains("change its heading") && !done_clause_j(&b, 1, false).contains("reviewer"));
         assert!(done_clause_j(&b, 1, true).contains("don't change its heading") && done_clause_j(&b, 1, true).contains("A reviewer then reads your last message"));
         assert!(done_clause_j(&b, 2, true).contains("runs `cargo test` itself") && done_clause_j(&b, 2, true).contains("A reviewer then reads your last message") && !done_clause_j(&b, 2, false).contains("reviewer"));
+    }
+
+    #[test]
+    fn triage_answers_parse() {
+        use super::{parse_triage as p, triage_question};
+        use crate::gate::Triage as T;
+        assert_eq!(p("mine"), Some(T::Mine));
+        assert_eq!(p("**Mine.**"), Some(T::Mine));
+        assert_eq!(p("other: src/enemy.rs is step 5's and doesn't compile yet"), Some(T::Other("src/enemy.rs is step 5's and doesn't compile yet".into())));
+        assert_eq!(p("\nFlaky: crates.io could not be reached\n"), Some(T::Flaky("crates.io could not be reached".into())));
+        assert_eq!(p("flaky"), Some(T::Flaky("no reason given".into())));
+        assert_eq!(p("It looks like a compile error."), None, "no answer: the gate's own rule decides");
+        let long = "x".repeat(9000) + "\nerror: boom";
+        let q = triage_question(4, "Waves", "cargo test", "exited with code 101", &long, &["Other steps in progress in this repo: none.".into()]);
+        assert!(q.contains("Step 4: Waves") && q.contains("`cargo test`") && q.ends_with("Whose failure:") && q.contains("error: boom") && q.len() < 4600, "only the end of the output is sent");
+        assert!(triage_question(4, "Waves", "cargo test", "timed out", "  ", &[]).contains("(no output)"));
     }
 
     /// Spends tokens (two small Sonnet calls on the saved key; ask first): `cargo test reviewer_live -- --ignored --nocapture`.
