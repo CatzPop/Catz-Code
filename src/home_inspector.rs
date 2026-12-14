@@ -309,6 +309,17 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
             return out;
         }
     }
+    // A chat's code changes fill the rest of the panel; the file list and the diff scroll themselves.
+    if st.tab == Tab::Code { if let Subject::Chat { id, .. } = &sub {
+        let cwd = snap.sessions.iter().find(|s| &s.session_id == id).map(|s| s.cwd.clone()).unwrap_or_default();
+        let live = st.code_live.clone();
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
+            crate::ui::code_view::show(ui, snap, &mut st.code, id, &cwd, live.get(id));
+        });
+        return out;
+    } }
     // A chat's command log also fills the rest of the panel and scrolls itself; the ask box stays above it.
     if st.tab == Tab::Commands { if let Subject::Chat { id, .. } = &sub {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
@@ -335,6 +346,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
                 Tab::Activity => tab_activity(ui, snap, st, l, &sub, now_ms, &mut out),
                 Tab::Commands => { ui.label(RichText::new("The command log shows one chat's shell commands in the order they ran. Pick a chat.").color(DIM)); } // a chat's log is drawn above, full height
                 Tab::Console => tab_console(ui, snap, &sub),
+                Tab::Code => { ui.label(RichText::new("The Code tab shows what one chat wrote and changed, file by file. Pick a chat.").color(DIM)); } // a chat's is drawn above, full height
                 Tab::Plan => tab_plan(ui, snap, st, &sub, &mut out),
                 Tab::Terminal => {} // drawn above, full height
             }

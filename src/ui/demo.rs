@@ -19,13 +19,11 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
                 { "label": "Sound on finish", "description": "Short beep when a session is done" },
                 { "label": "Tray badge" },
                 { "label": "Desktop toast", "description": "A Windows notification with the session name and what it needs from you" } ] } ] }) };
-    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), live: None, tool_secs: HashMap::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
+    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), tool_secs: HashMap::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
         pending: match which { "perm" => vec![perm], "ask" => vec![ask], _ => vec![perm, ask] } });
-    if which == "live" { // `--demo live`: Claude in the middle of writing a file, run times on the finished steps
-        let now = now_ms();
+    if which == "code" { // `--demo code`: the Code tab with made-up edits; run times on the finished steps
         let c = f.chat.as_mut().unwrap();
         c.busy = true; c.pending.clear();
-        c.live = Some(crate::chat::LiveView { name: "Write".into(), path: Some("src/recent.rs".into()), first: 9, lines: 21, old: None, started: now - 6e3, written: None, code: DEMO_LIVE.to_string() });
         c.tool_secs = f.feed.iter().filter(|m| m.done).filter_map(|m| m.tool_id.clone()).enumerate().map(|(i, t)| (t, 0.3 + (i % 7) as f64 * 1.7)).collect();
     }
     let now = now_ms();
@@ -193,16 +191,37 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
             input: json!({ "command": "ffmpeg -hwaccel cuda -i in.mkv -c:v hevc_nvenc out.mkv", "description": "Test the GPU encode" }) }],
         _ => vec![],
     };
-    // A busy chat is in the middle of writing a file: the live code box under the feed.
-    let live = (s.level == Level::Busy).then(|| crate::chat::LiveView { name: "Write".into(), path: Some(target.clone()), first: 9, lines: 21, old: None, started: now - 6e3, written: None,
-        code: DEMO_LIVE.to_string() });
     let tool_secs: HashMap<String, f64> = [("demo-t2", 0.4), ("demo-t3", 1.2), ("demo-t5", 2.8), ("demo-t6", 12.3)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
     FeedView { session_id: id.to_string(), feed: items, model: s.model.clone(), stats, version: u64::MAX,
-        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), live, tool_secs, error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
+        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), tool_secs, error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
         subagents: vec![] }
 }
 
 const DEMO_LIVE: &str = "    let mut out = Vec::with_capacity(items.len());\n    for it in items {\n        if it.hidden { continue; }\n        let key = (it.kind, it.name.to_lowercase());\n        if !seen.insert(key) { continue; }\n\n        out.push(Row { id: it.id, label: it.name.clone(), when: it.ts });\n    }\n    out.sort_by(|a, b| b.when.total_cmp(&a.when));\n    out.truncate(LIMIT);\n    out\n}\n";
+
+/// `--demo code`: made-up edits of a chat in `cwd` for the Code tab (a new file, an edit with line numbers, a failed edit, one still running).
+pub(super) fn demo_code(cwd: &str) -> Arc<Vec<crate::code::Edit>> {
+    use crate::code::{Edit, Hunk, State};
+    let now = now_ms();
+    let f = |n: &str| format!("{}\\{n}", cwd.trim_end_matches('\\'));
+    let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    Arc::new(vec![
+        Edit { tool_id: "c1".into(), tool: "Write".into(), path: f("src\\recent.rs"), created: true, state: State::Done, ts_start: Some(now - 600e3), ts_end: Some(now - 598.6e3),
+            hunks: vec![Hunk { old_start: 0, new_start: 1, lines: l(&["+//! Recently used items, newest first.", "+use std::collections::HashSet;", "+", "+pub const LIMIT: usize = 12;", "+", "+pub struct Row { pub id: u64, pub label: String, pub when: f64 }", "+", "+pub fn recent(items: Vec<Item>) -> Vec<Row> {", "+    let mut seen = HashSet::new();", "+    todo!()", "+}"]) }], ..Default::default() },
+        Edit { tool_id: "c2".into(), tool: "Edit".into(), path: f("src\\ui\\sidebar.rs"), state: State::Done, ts_start: Some(now - 420e3), ts_end: Some(now - 419.2e3),
+            hunks: vec![Hunk { old_start: 41, new_start: 41, lines: l(&["     fn draw(&mut self, ui: &mut Ui) {", "-        let rows = self.items.clone();", "+        let rows = crate::recent::recent(self.items.clone());", "         for r in rows {", "-            ui.label(&r.name);", "+            ui.label(&r.label);", "         }"]) }], ..Default::default() },
+        Edit { tool_id: "c3".into(), tool: "Edit".into(), path: f("src\\ui\\sidebar.rs"), state: State::Failed, ts_start: Some(now - 300e3), ts_end: Some(now - 299.9e3), error: "String to replace not found in file.".into(),
+            hunks: vec![Hunk { old_start: 0, new_start: 0, lines: l(&["-    fn header(&self)", "+    fn header(&self, ui: &mut Ui)"]) }], ..Default::default() },
+        Edit { tool_id: "c4".into(), tool: "Write".into(), path: f("src\\recent.rs"), state: State::Done, ts_start: Some(now - 60e3), ts_end: Some(now - 59e3),
+            hunks: vec![Hunk { old_start: 8, new_start: 8, lines: l(&[" pub fn recent(items: Vec<Item>) -> Vec<Row> {", "     let mut seen = HashSet::new();", "-    todo!()", "+    let mut out = Vec::with_capacity(items.len());"]) }], ..Default::default() },
+    ])
+}
+
+/// `--demo code`: the tool call being typed right now, in the Code tab.
+pub(super) fn demo_live(cwd: &str) -> crate::chat::LiveView {
+    crate::chat::LiveView { id: "c5".into(), name: "Write".into(), path: Some(format!("{}\\src\\recent.rs", cwd.trim_end_matches('\\'))), first: 1, lines: 20, old: None, started: now_ms() - 6e3, written: None,
+        code: format!("//! Recently used items, newest first.\nuse std::collections::HashSet;\n\npub const LIMIT: usize = 12;\n\npub struct Row {{ pub id: u64, pub label: String, pub when: f64 }}\n\npub fn recent(items: Vec<Item>) -> Vec<Row> {{\n    let mut seen = HashSet::new();\n{}", DEMO_LIVE.trim_end_matches('\n').trim_end_matches('}').trim_end()) }
+}
 
 /// `--shot --demo term`: canned terminals for one project (colours, bold / dim / inverse / underline, 256 + truecolor, box drawing,
 /// a wide character, a cursor after the prompt) plus a second one whose shell has exited. Fed through `Session::fake`: no process.

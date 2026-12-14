@@ -3,6 +3,7 @@
 
 mod board_view;
 mod chat_view;
+pub mod code_view;
 mod composer;
 mod demo;
 mod git_view;
@@ -366,6 +367,7 @@ impl Ui {
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("git") { let mut s = (*snap).clone(); demo_git(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); s.history = Arc::new(crate::history::demo()); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("code") { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
         let public = self.prefs.public && self.demo.is_none();
@@ -404,6 +406,8 @@ impl Ui {
             if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT
             let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" || d == "git" || d.starts_with("settings") { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
             // The Terminal tab's sessions come from the backend (the demo's canned ones stay); a terminal just opened is shown.
+            // The Code tab streams the tool call a running chat is typing.
+            home.state().code_live = if self.demo.as_deref() == Some("code") { Arc::new(snap.sessions.iter().map(|x| (x.session_id.clone(), demo_live(&x.cwd))).collect()) } else { b.live_code() };
             if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); st.tab = crate::home_layout::Tab::Terminal; } }
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
             // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).

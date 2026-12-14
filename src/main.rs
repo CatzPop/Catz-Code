@@ -19,6 +19,7 @@ mod board_metro;
 mod chat;
 mod chathost;
 #[allow(dead_code)]
+mod code;
 mod console;
 #[allow(dead_code)]
 mod home;

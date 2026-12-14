@@ -246,6 +246,57 @@ impl Backend {
         if changed { self.poke(); }
     }
 
+    /// Refresh `code_out`: the code edits of live and recent (24 h) chats, from their transcripts. Own thread: reads files.
+    pub(super) fn code_tick(&self) {
+        let snap = self.snapshot.read().unwrap().clone();
+        let now = now_ms();
+        let mut ids: Vec<(&String, f64)> = snap.sessions.iter().filter(|s| s.live || s.last_ts.max(s.started_at) > now - 24.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at))).collect();
+        ids.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ids.truncate(24);
+        let mut out: HashMap<String, Arc<Vec<crate::code::Edit>>> = HashMap::new();
+        for (id, _) in ids {
+            if self.quitting.load(Ordering::Relaxed) { return; }
+            let Some(path) = self.transcripts.lock().unwrap().find(id) else { continue };
+            let Ok(md) = fs::metadata(&path) else { continue };
+            let sig = (md.len(), mtime_ms(&md) as u64);
+            let cached = self.code_parsed.lock().unwrap().get(id).filter(|(s, _)| *s == sig).map(|(_, e)| e.clone());
+            let edits = match cached {
+                Some(e) => e,
+                None => {
+                    let Some(text) = crate::console::read_file_tail(&path, 8 * 1024 * 1024) else { continue };
+                    let e = Arc::new(crate::code::parse_jsonl(&text));
+                    self.code_parsed.lock().unwrap().insert(id.clone(), (sig, e.clone()));
+                    e
+                }
+            };
+            if !edits.is_empty() { out.insert(id.clone(), edits); }
+        }
+        { let mut c = self.code_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut v: Vec<_> = out.iter().map(|(k, e)| (k, e.len(), e.last().map(|l| (&l.tool_id, l.state as u8, l.hunks.len(), l.ts_end.map(|t| t as u64))))).collect();
+            v.sort(); v.hash(&mut h); h.finish()
+        };
+        let changed = { let mut g = self.code_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
+        if changed { self.poke(); }
+    }
+
+    /// Refresh `live_code` from the running chats (no IO; each chat lock held only to copy its view). True when it changed.
+    pub(super) fn live_tick(&self) -> bool {
+        // (the map lock is let go before any chat lock is taken; the id is read under the chat lock, it may have been remapped)
+        let chats: Vec<crate::chat::ChatRef> = self.chats.map.lock().unwrap().values().cloned().collect();
+        let mut m = HashMap::new();
+        for c in chats {
+            let g = c.lock().unwrap();
+            if let Some(v) = g.live_tool.as_ref().filter(|_| g.busy).and_then(|t| t.view()) { m.insert(g.session_id.clone(), v); }
+        }
+        let mut g = self.live_code.lock().unwrap();
+        if **g == m { return false; }
+        *g = Arc::new(m);
+        true
+    }
+
     /// Refresh `changes_out`: the files each live or recent (24 h) chat touched, from its transcript. Own thread: reads files.
     pub(super) fn changes_tick(&self) {
         let snap = self.snapshot.read().unwrap().clone();
@@ -667,6 +718,7 @@ impl Backend {
         let topics = self.topics.lock().unwrap().clone();
         let plans = self.plans.lock().unwrap().clone();
         let console = self.console_out.lock().unwrap().1.clone();
+        let code = self.code_out.lock().unwrap().1.clone();
         let links: Vec<LinkView> = { let l = self.links.lock().unwrap(); l.links.iter().map(|k| LinkView { a: k.a.clone(), b: k.b.clone(), budget: k.budget, max_budget: k.max_budget, queued: l.queued_for(&k.a) + l.queued_for(&k.b) }).collect() };
         // Chats nobody has filed (ours, or finished ones; no `topic` in their meta, not even ""): once named, file by the best area match. A chat the user filed is never touched.
         let mut auto_filed: HashMap<String, String> = HashMap::new();
@@ -702,7 +754,7 @@ impl Backend {
         let (git_sig, git) = { let c = self.git_out.lock().unwrap(); (c.0, c.1.clone()) };
         let uncommitted = super::gitops::uncommitted(&out, &projects, &changes, &git);
         let tokens = Arc::new(token_totals(&out, &projects, &chat_topics, &self.history_sessions.lock().unwrap()));
-        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
+        let snap = Snapshot { ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
@@ -722,6 +774,7 @@ impl Backend {
             format!("{:?}{:?}", snap.topics, snap.plans).hash(&mut h);
             let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h);
             console_sig(&snap.console).hash(&mut h);
+            self.code_out.lock().unwrap().0.hash(&mut h);
             changes_sig.hash(&mut h); git_sig.hash(&mut h);
             let mut st: Vec<(&String, u32, u64, u64)> = snap.tokens.by_step.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w.output, w.input))).collect(); st.sort(); st.hash(&mut h);
             let mut ar: Vec<(&String, &String, u64, u64)> = snap.tokens.by_area.iter().flat_map(|(k, m)| m.iter().map(move |(a, w)| (k, a, w.output, w.input))).collect(); ar.sort(); ar.hash(&mut h);
@@ -760,13 +813,13 @@ impl Backend {
         let subagents = self.transcripts.lock().unwrap().subagents(&id, live, true);
         let cv = chat.as_ref().map(|c| { let g = c.lock().unwrap(); ChatView {
             alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(),
-            live: g.live_tool.as_ref().and_then(|t| t.view()), tool_secs: g.tool_times.iter().filter(|t| t.2 > 0.0).map(|t| (t.0.clone(), (t.2 - t.1) / 1000.0)).collect(), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
+            tool_secs: g.tool_times.iter().filter(|t| t.2 > 0.0).map(|t| (t.0.clone(), (t.2 - t.1) / 1000.0)).collect(), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));
         let key = format!("{id}|{}|{}|{:?}|{}|{}",
             sum.as_ref().map_or(0.0, |s| s.mtime), sum.as_ref().map_or(0, |s| s.feed.len()),
-            cv.as_ref().map(|c| (c.alive, c.busy, c.draft.len(), c.pending.len(), c.error.clone(), c.queued, c.credit, c.live.as_ref().map(|l| (l.lines, l.code.len(), l.written.is_some(), l.old.as_ref().map(|o| o.len()))), c.tool_secs.len())),
+            cv.as_ref().map(|c| (c.alive, c.busy, c.draft.len(), c.pending.len(), c.error.clone(), c.queued, c.credit, c.tool_secs.len())),
             subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default());
         let mut fk = self.feed_key.lock().unwrap();
         if fk.get(&id) == Some(&key) { return key; }
