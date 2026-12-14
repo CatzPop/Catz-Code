@@ -481,9 +481,12 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
         ui.add_space(shift);
         egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
             ui.set_width((w - 24.0 - shift).max(100.0));
-            ui.label(RichText::new("YOU").family(egui::FontFamily::Monospace).size(10.5).color(DIM));
-            ui.add_space(2.0);
-            ui.add(egui::Label::new(RichText::new(text).family(egui::FontFamily::Monospace).size(13.5).color(Color32::WHITE)).wrap().selectable(true));
+            // The frame inherits the row's horizontal layout: stack the tag above the text.
+            ui.vertical(|ui| {
+                ui.label(RichText::new("YOU").family(egui::FontFamily::Monospace).size(10.5).color(DIM));
+                ui.add_space(5.0);
+                ui.add(egui::Label::new(RichText::new(text).family(egui::FontFamily::Monospace).size(13.5).color(Color32::WHITE)).wrap().selectable(true));
+            });
         });
     });
 }
