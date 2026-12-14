@@ -158,6 +158,10 @@ pub fn credit_start() -> Option<f64> { read_ledger(&spend_path()).credit_start }
 pub fn build_request(model: &str, system: &str, user: &str, max_tokens: u32) -> Value {
     let mut v = json!({ "model": model, "max_tokens": max_tokens, "messages": [{ "role": "user", "content": user }] });
     if !system.is_empty() { v["system"] = json!(system); }
+    // Haiku 5.5 / Sonnet 5.5 think by default: on these tiny caps (30-80 tokens) the thinking ate the whole cap and the reply had no text.
+    // Haiku takes "disabled" (its default effort is medium, allowed); Sonnet 5.5 rejects "disabled" and takes "between_tools" (default effort high, allowed).
+    if model.starts_with("claude-haiku-5") { v["thinking"] = json!({ "type": "disabled" }); }
+    else if model.starts_with("claude-sonnet-5-5") { v["thinking"] = json!({ "type": "between_tools" }); }
     v
 }
 
@@ -299,6 +303,9 @@ mod tests {
         assert_eq!(v["messages"][0]["role"], "user");
         assert_eq!(v["messages"][0]["content"], "hi");
         assert!(build_request("m", "", "hi", 1).get("system").is_none(), "an empty system prompt is left out");
+        assert_eq!(v["thinking"]["type"], "disabled", "Haiku 5.5 thinks by default; a small cap would go to thinking and return no text");
+        assert_eq!(build_request(JUDGE_MODEL, "", "hi", 80)["thinking"]["type"], "between_tools", "Sonnet 5.5 rejects disabled");
+        assert!(build_request("m", "", "hi", 1).get("thinking").is_none());
     }
 
     #[test]
