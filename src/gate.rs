@@ -271,8 +271,11 @@ const TIMEOUT_MARK: &str = "[stopped at the check's time limit: ";
 
 /// Note in a timed-out result how long the check was given (only when that isn't `CHECK_TIMEOUT`), for the texts that name it.
 pub fn mark_timeout(r: &mut CheckResult, limit: Duration) {
-    if r.outcome == Outcome::TimedOut && limit != CHECK_TIMEOUT { r.tail = format!("{}\n{TIMEOUT_MARK}{} minutes]", r.tail.trim_end(), limit.as_secs() / 60).trim_start().to_string(); }
+    if r.outcome == Outcome::TimedOut && limit != CHECK_TIMEOUT { r.tail = format!("{}\n{TIMEOUT_MARK}{} minutes]", r.tail.trim_end(), mins(limit.as_secs())).trim_start().to_string(); }
 }
+
+/// Seconds as whole minutes, to the nearest one.
+pub fn mins(secs: u64) -> u64 { (secs + 30) / 60 }
 
 /// How many minutes a timed-out check was given: what `mark_timeout` noted, else the default.
 pub fn timed_out_mins(r: &CheckResult) -> u64 {
@@ -427,7 +430,9 @@ pub fn fix_prompt(command: &str, r: &CheckResult, round: u32) -> String {
         Outcome::TimedOut => format!("did not finish within {} minutes and was stopped", timed_out_mins(r)),
         Outcome::NotStarted(m) => format!("could not start: {m}"),
     };
-    let tail = if r.tail.trim().is_empty() { "(no output)" } else { r.tail.as_str() };
+    // (Without the note `mark_timeout` left: the minutes are in the sentence already.)
+    let tail = r.tail.rfind(TIMEOUT_MARK).filter(|i| !r.tail[*i..].contains('\n')).map_or(r.tail.as_str(), |i| &r.tail[..i]).trim_end();
+    let tail = if tail.trim().is_empty() { "(no output)" } else { tail };
     format!("The check `{command}` {what} (fix {round} of {MAX_FIX_ROUNDS}). Fix what it reports in your step's files, run the check yourself, and stop when it passes. Last output:\n```\n{tail}\n```")
 }
 
@@ -716,6 +721,13 @@ mod tests {
         let mut failed_run = failed(&[]);
         mark_timeout(&mut failed_run, Duration::from_secs(60));
         assert_eq!(failed_run.tail, "boom", "only a timeout is marked");
+        // To the nearest minute; and a check that printed nothing still says so in the fix prompt.
+        let mut quiet = CheckResult { outcome: Outcome::TimedOut, tail: String::new(), files: vec![] };
+        mark_timeout(&mut quiet, Duration::from_secs(690));
+        assert_eq!(timed_out_mins(&quiet), 12);
+        let p = fix_prompt("cargo test", &quiet, 1);
+        assert!(p.contains("within 12 minutes") && p.contains("(no output)") && !p.contains("[stopped at"), "{p}");
+        assert!(!fix_prompt("cargo test", &r, 1).contains("[stopped at") && fix_prompt("cargo test", &r, 1).contains("boom"));
     }
 
     #[test]
