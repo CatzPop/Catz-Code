@@ -119,6 +119,9 @@ pub struct AutoMem {
     advance: Option<(Vec<u32>, f64)>,
     /// Steps whose chat was seen working in this run (so a chat that was already finished at a restart isn't checked again).
     worked: std::collections::HashSet<u32>,
+    /// Steps that were already [x] when their chat's current turn was first seen working: a follow-up in a finished step's chat.
+    /// The reviewer leaves those alone (its last message is about something else, and a "review" would open a finished step again).
+    follow: std::collections::HashSet<u32>,
     /// Steps whose chat has looked finished since this time (ms), waiting out `GATE_SETTLE_MS`.
     fin: std::collections::HashMap<u32, f64>,
     /// The gate (check + fix rounds + retries) per step. Saved in `board-checks.json` by the backend.
@@ -292,6 +295,8 @@ impl AutoMem {
     pub fn gate_reviewing(&mut self, id: u32, now: f64) -> bool {
         match self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { Some(g) => { g.phase = CheckPhase::Reviewing; g.at = now; true } None => false }
     }
+    /// The turn that just ended in step `id`'s chat was a follow-up in a step that was already done: not the reviewer's to judge.
+    pub fn follow_up(&self, id: u32) -> bool { self.follow.contains(&id) }
     /// `gate_decide` with the reviewer's word on a passed check (`verdict`; None = no reviewer).
     pub fn gate_decide_v(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, verdict: Option<&crate::gate::Verdict>, ctx: &GateCtx, now: f64) -> crate::gate::Action {
         use crate::gate::Action;
@@ -312,7 +317,7 @@ impl AutoMem {
         act
     }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
-    pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); }
+    pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
     /// A fresh memory that already holds these gates (loaded from `board-checks.json`).
@@ -336,7 +341,7 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
     for s in &b.steps {
         match chats.get(&s.id) {
             Some(C::Busy | C::NeedsYou) => {
-                mem.worked.insert(s.id);
+                if mem.worked.insert(s.id) { if s.status == Status::Done { mem.follow.insert(s.id); } else { mem.follow.remove(&s.id); } }
                 mem.fin.remove(&s.id);
                 // The user is working on a step that was paused for them: it gets its fix rounds again.
                 if let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Paused(_))) { g.phase = CheckPhase::Fixing; g.attempt.fixes = 0; g.at = now; }
@@ -350,7 +355,7 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
                 if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing) || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
                 match c {
                     // A worktree step always goes through the gate: with no check it passes at once, and the merge is what follows. So does every step when there is a reviewer.
-                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree || judge { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
+                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree || (judge && !mem.follow.contains(&s.id)) { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
                     _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); },
                 }
             }
