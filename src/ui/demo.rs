@@ -19,8 +19,15 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
                 { "label": "Sound on finish", "description": "Short beep when a session is done" },
                 { "label": "Tray badge" },
                 { "label": "Desktop toast", "description": "A Windows notification with the session name and what it needs from you" } ] } ] }) };
-    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
+    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), live: None, tool_secs: HashMap::new(), error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
         pending: match which { "perm" => vec![perm], "ask" => vec![ask], _ => vec![perm, ask] } });
+    if which == "live" { // `--demo live`: Claude in the middle of writing a file, run times on the finished steps
+        let now = now_ms();
+        let c = f.chat.as_mut().unwrap();
+        c.busy = true; c.pending.clear();
+        c.live = Some(crate::chat::LiveView { name: "Write".into(), path: Some("src/recent.rs".into()), first: 9, lines: 21, old: None, started: now - 6e3, written: None, code: DEMO_LIVE.to_string() });
+        c.tool_secs = f.feed.iter().filter(|m| m.done).filter_map(|m| m.tool_id.clone()).enumerate().map(|(i, t)| (t, 0.3 + (i % 7) as f64 * 1.7)).collect();
+    }
     let now = now_ms();
     let ag = |id: &str, d: &str, t: Option<&str>, st: &'static str, ago_s: f64, m: Option<&str>, act: Option<&str>| crate::transcript::Subagent {
         id: id.into(), description: d.into(), agent_type: t.map(Into::into), background: false, state: st, mtime: now - ago_s * 1000.0,
@@ -186,10 +193,16 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
             input: json!({ "command": "ffmpeg -hwaccel cuda -i in.mkv -c:v hevc_nvenc out.mkv", "description": "Test the GPU encode" }) }],
         _ => vec![],
     };
+    // A busy chat is in the middle of writing a file: the live code box under the feed.
+    let live = (s.level == Level::Busy).then(|| crate::chat::LiveView { name: "Write".into(), path: Some(target.clone()), first: 9, lines: 21, old: None, started: now - 6e3, written: None,
+        code: DEMO_LIVE.to_string() });
+    let tool_secs: HashMap<String, f64> = [("demo-t2", 0.4), ("demo-t3", 1.2), ("demo-t5", 2.8), ("demo-t6", 12.3)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
     FeedView { session_id: id.to_string(), feed: items, model: s.model.clone(), stats, version: u64::MAX,
-        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
+        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), live, tool_secs, error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
         subagents: vec![] }
 }
+
+const DEMO_LIVE: &str = "    let mut out = Vec::with_capacity(items.len());\n    for it in items {\n        if it.hidden { continue; }\n        let key = (it.kind, it.name.to_lowercase());\n        if !seen.insert(key) { continue; }\n\n        out.push(Row { id: it.id, label: it.name.clone(), when: it.ts });\n    }\n    out.sort_by(|a, b| b.when.total_cmp(&a.when));\n    out.truncate(LIMIT);\n    out\n}\n";
 
 /// `--shot --demo term`: canned terminals for one project (colours, bold / dim / inverse / underline, 256 + truecolor, box drawing,
 /// a wide character, a cursor after the prompt) plus a second one whose shell has exited. Fed through `Session::fake`: no process.
