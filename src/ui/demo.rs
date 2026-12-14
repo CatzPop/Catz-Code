@@ -292,3 +292,11 @@ pub(crate) fn demo_git_info(files: &[String]) -> HashMap<String, crate::git::Fil
 
 /// The diff the Git pane shows for the picked file in `--demo git`.
 pub(crate) const DEMO_DIFF: &str = "diff --git a/src/world/erosion.rs b/src/world/erosion.rs\nindex 3f2a1c4..9b7d0e1 100644\n--- a/src/world/erosion.rs\n+++ b/src/world/erosion.rs\n@@ -41,9 +41,14 @@ pub fn erode(map: &mut HeightMap, drops: u32) {\n     for _ in 0..drops {\n         let mut drop = Drop::spawn(map);\n-        while drop.life > 0.0 {\n-            drop.step(map);\n-        }\n+        let mut steps = 0;\n+        while drop.life > 0.0 && steps < MAX_STEPS {\n+            drop.step(map);\n+            drop.life -= EVAPORATION;\n+            steps += 1;\n+        }\n+        map.deposit(drop.pos, drop.sediment);\n     }\n }\n \n@@ -88,6 +93,7 @@ impl Drop {\n         self.vel = self.vel * INERTIA + grad * (1.0 - INERTIA);\n         self.pos += self.vel.normalize_or_zero();\n+        self.sediment = self.sediment.min(self.capacity());\n     }\n }\n";
+
+/// The History tab's commits in `--demo git` / `git-history`: the newest one not pushed yet (`demo_git` has ahead = 1).
+pub(crate) fn demo_git_log(now: f64) -> Vec<crate::git::Commit> {
+    let now = now as u64;
+    [("feat(world): erosion stops after MAX_STEPS and drops its sediment", "Drops could run forever on flat ground; they now give up after MAX_STEPS and leave what they carry.", 12, false),
+     ("fix(player): wall jump keeps its height on slopes", "", 95, true), ("feat(ui): inventory grid with drag and drop", "", 260, true), ("chore: bump noise to 0.9", "", 1500, true), ("docs: how world gen works", "", 3000, true)]
+        .iter().enumerate().map(|(i, (s, b, min, pushed))| crate::git::Commit { sha: format!("demo{i}"), short: format!("{:07x}", 0x3f2a1c4 + i * 977), subject: s.to_string(), body: b.to_string(), author: "CatzPop".into(), at: now - min * 60_000, parents: 1, pushed: *pushed }).collect()
+}
