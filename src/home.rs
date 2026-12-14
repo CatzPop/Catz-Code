@@ -41,7 +41,7 @@ fn tree_body(ui: &mut egui::Ui, l: &hl::Layout, st: &mut HomeState, scale: &mut 
 }
 
 /// What the app draws inside the home view: its part of the top bar, the whole dock (sidebar + every docked pane, `ui/dock.rs`),
-/// or one pane alone beside the sidebar (new chat, narrow window).
+/// or one pane alone beside the sidebar (narrow window).
 pub enum Slot<'a, 'b> { Bar, Filters, Dock(&'a mut DockCx<'b>), Pane(usize, &'a mut DockCx<'b>) }
 
 /// What a pane (docked or in its own window) and the sidebar need from the home view while they are drawn.

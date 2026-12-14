@@ -307,11 +307,10 @@ impl Panes {
         if float { self.undock(i); if self.last == i { self.last = self.docked().last().copied().unwrap_or(i); } } else { self.dock(i); self.last = i; }
     }
 
-    /// The one slot drawn beside the sidebar instead of the whole dock: the new-chat screen while it is open; in a window narrower
-    /// than `NARROW_W` with several docked views, the one opened last.
+    /// The one slot drawn beside the sidebar instead of the whole dock: in a window narrower than `NARROW_W` with several docked
+    /// views, the one opened last. (The new-chat screen is a pane like any other: it opens in the chat's place and the layout stays.)
     pub fn solo(&self, width: f32) -> Option<usize> {
         let d = self.docked();
-        if let Some(i) = d.iter().copied().find(|&i| matches!(self.views[i], Sel::New(_))) { return Some(i); }
         if d.len() > 1 && width < NARROW_W { return Some(if d.contains(&self.last) { self.last } else { d[d.len() - 1] }); }
         None
     }
@@ -599,17 +598,19 @@ mod tests {
     }
 
     #[test]
-    fn solo_in_a_narrow_window_and_for_new_chat() {
+    fn solo_in_a_narrow_window_only() {
         let mut p = Panes::default();
         p.open_view(s("a")); p.open_view(Sel::Board(String::new()));
         assert_eq!(p.solo(1600.0), None);
         assert_eq!(p.solo(1280.0), Some(1)); // the last opened
         p.open_view(s("b"));
         assert_eq!(p.solo(1280.0), Some(0));
-        p.open_view(Sel::New("proj".into())); // takes the chat's pane, drawn alone
-        assert_eq!(p.solo(1800.0), Some(0));
+        // the new-chat screen takes the chat's pane and the layout stays as it is (the board keeps its place beside it)
+        let before = p.root.clone();
+        assert_eq!(p.open_view(Sel::New("proj".into())), 0);
+        assert_eq!((p.solo(1800.0), &p.root), (None, &before));
         p.open_view(s("c"));
-        assert_eq!(p.solo(1800.0), None);
+        assert_eq!((p.solo(1800.0), &p.root), (None, &before));
         let mut one = Panes::default(); one.open_view(s("a"));
         assert_eq!(one.solo(900.0), None);
     }
