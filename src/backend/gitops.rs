@@ -147,7 +147,7 @@ impl Backend {
         std::thread::spawn(move || {
             let res = if !extras_on() { Err("Drafts need a saved API key with background jobs set to \"API key\" (and room under the monthly cap)".to_string()) } else {
                 let (diff, subjects) = git::draft_material(&p, &paths, DRAFT_MAX_CHARS);
-                ask_commit(&commit_question(&diff, &subjects)).ok_or_else(|| "No draft came back; type the message yourself".to_string())
+                ask_commit(&commit_question(&diff, &subjects))
             };
             let mut m = DRAFTS.lock().unwrap();
             match res { Ok(t) => { m.insert(p, Slot { value: Some(t), busy: false }); } Err(e) => { m.remove(&p); drop(m); me.toast(e, true); } }
