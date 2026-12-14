@@ -72,6 +72,24 @@ pub(super) fn effort_line(line: &str) -> Option<Option<String>> {
     Some(["low", "medium", "high", "xhigh"].contains(&v.as_str()).then_some(v))
 }
 
+/// `Checks: shared` in the board's notes: the steps' checks take turns, and one run stands for every step waiting with the same command.
+pub(super) fn shared_line(line: &str) -> bool {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    l.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("checks:")) && l[7..].trim_start_matches(['*', '_']).trim().trim_matches('`').trim().eq_ignore_ascii_case("shared")
+}
+
+/// `Check-timeout: 25m` (also `25`, `25 min`, `1h`) in the board's notes: how long one check may run, in seconds (1 minute to 3 hours).
+/// None = not such a line, or a time that can't be read.
+pub(super) fn timeout_line(line: &str) -> Option<u32> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    if !l.get(..14)?.eq_ignore_ascii_case("check-timeout:") { return None; }
+    let rest = l[14..].trim_start_matches(['*', '_']).trim().trim_matches('`').trim().to_ascii_lowercase();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: u32 = digits.parse().ok()?;
+    let mins = match rest[digits.len()..].trim() { "" | "m" | "min" | "mins" | "minute" | "minutes" => n, "h" | "hour" | "hours" => n.checked_mul(60)?, _ => return None };
+    (1..=180).contains(&mins).then_some(mins * 60)
+}
+
 /// `Check: cargo check && cargo test` (also `**Check:**`, the command in backticks). None = not a Check line or nothing after it.
 pub(super) fn check_line(line: &str) -> Option<String> {
     let l = line.trim().trim_start_matches(['*', '_']);
@@ -258,6 +276,8 @@ pub fn parse(raw: &str) -> Board {
         .chain(stages.into_iter().filter(|(s, _)| !s.steps.is_empty()).map(|(mut s, note)| { s.note = note.join("\n").trim().to_string(); s })).collect();
     check_needs(&mut b);
     b.check = intro.iter().find_map(|l| check_line(l));
+    b.shared_checks = intro.iter().any(|l| shared_line(l));
+    b.check_timeout = intro.iter().find_map(|l| timeout_line(l));
     b.intro = intro.iter().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_string();
     b
 }

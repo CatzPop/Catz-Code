@@ -6,7 +6,13 @@ pub(super) enum GateWork {
     Check { project: String, id: u32, command: String },
     /// Carry out what `gate::decide` said.
     Act { project: String, id: u32, action: crate::gate::Action },
+    /// `Checks: shared`: run this one check for every step the run stands for, then decide for each.
+    Run { project: String, run: crate::board::Run },
 }
+
+/// One step of a finished shared run: the reviewer's word (the run passed), or what kind of failure it is; `waits` = the failure
+/// isn't this step's to deal with.
+pub(super) struct RunPart { pub id: u32, pub verdict: Option<crate::gate::Verdict>, pub triage: Option<crate::gate::Triage>, pub waits: bool }
 
 /// Where step `step`'s chat runs: its git worktree for a `Worktree: yes` step (made if it isn't there yet), else the project folder.
 pub(super) fn step_dir(project: &str, step: &crate::board::Step) -> Result<String, String> {
@@ -101,6 +107,8 @@ impl Backend {
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
+        // Shared runs that are well past their usual time (told once): (project, minutes so far, usual minutes).
+        let mut slow: Vec<(String, u64, u32)> = vec![];
         // Stages that just finished: (project, stage index), for their wrap-up notes.
         let mut wrap_asks: Vec<(String, usize)> = vec![];
         for (path, b) in boards {
@@ -131,9 +139,32 @@ impl Backend {
                 let command = b.check_for(id).unwrap_or("").to_string();
                 let ctx = crate::board::GateCtx { effort: effort.as_deref(), model: model.as_deref(), files: step.files.as_deref(), command: &command };
                 match g {
+                    // `Checks: shared`: the check waits its turn. A step that waits for the chats a shared failure went to is not asked
+                    // again before their fix has had time to start (its chat counts as a busy sibling from then on).
+                    crate::board::GateAct::Check { .. } if b.shared_checks && !command.trim().is_empty() => {
+                        if !m.gates.get(&id).is_some_and(|g| g.phase == crate::board::CheckPhase::Waiting && now - g.at < crate::board::GATE_SETTLE_MS) { m.gate_queue(id, &ctx, now); }
+                    }
                     crate::board::GateAct::Check { .. } => { m.gate_begin(id, &ctx, now); gate_work.push(GateWork::Check { project: path.clone(), id, command: command.clone() }); }
                     crate::board::GateAct::Stopped(_) => { let action = m.gate_decide(id, crate::gate::End::StoppedEarly, None, &ctx, now); gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
                 }
+            }
+            if b.shared_checks {
+                // Checks a restart cut short go back in the queue; then the next run, when none is under way.
+                m.requeue_restarted(|id| b.check_for(id).is_some(), now);
+                let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
+                if let Some(run) = m.next_run(b, limit, now) { gate_work.push(GateWork::Run { project: path.clone(), run }); }
+            } else {
+                // The board's `Checks: shared` line was taken out while checks waited their turn: they run the old way.
+                let mut left: Vec<u32> = m.gates.iter().filter(|(_, g)| g.phase == crate::board::CheckPhase::Queued).map(|(id, _)| *id).collect();
+                left.sort();
+                for id in left { if let Some(g) = m.gates.get_mut(&id) { g.phase = crate::board::CheckPhase::Running; g.at = now; gate_work.push(GateWork::Check { project: path.clone(), id, command: g.command.clone() }); } }
+            }
+            let usual = crate::gate::usual(&m.pass_secs);
+            if let Some(r) = m.run.as_mut() {
+                let secs = ((now - r.started) / 1000.0).max(0.0) as u64;
+                let overdue = crate::gate::overdue(secs, usual);
+                if overdue && !r.warned { r.warned = true; slow.push((path.clone(), secs / 60, usual.unwrap_or(0) / 60)); }
+                view.runs.insert(path.clone(), CheckRun { steps: r.steps.iter().map(|s| s.0).collect(), started: r.started, usual, limit: r.limit_secs, overdue });
             }
             gates_changed |= m.gates != before;
             for i in m.newly_done(b) { wrap_asks.push((path.clone(), i)); }
@@ -143,6 +174,10 @@ impl Backend {
             if !r.is_empty() { view.resume_at.insert(path.clone(), r); }
         }
         drop(mem);
+        for (path, mins, usual) in slow {
+            let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(path);
+            self.toast(format!("{name}: the board's check has run {mins} min (usually about {usual}); \"Stop check\" on the board stops it"), true);
+        }
         if gates_changed { self.board_checks_save(); }
         if queue_changed { self.board_auto_save(); }
         // A wrap-up note for each stage that just finished (helpers on), from the notes on how its steps' chats ended; then what there is to show.
@@ -231,11 +266,97 @@ impl Backend {
                 });
             }
             GateWork::Act { project, id, action } => self.job(move |b| b.board_gate_apply(&project, id, action)),
+            GateWork::Run { project, run } => {
+                let me = self.me.clone();
+                std::thread::spawn(move || {
+                    use crate::gate::{Outcome as O, Triage};
+                    let ids: Vec<u32> = run.steps.iter().map(|s| s.0).collect();
+                    let Some(first) = ids.first().copied() else { return };
+                    let t0 = std::time::Instant::now();
+                    let r = crate::gate::run_until(&step_run_dir(&project, first), &run.command, Duration::from_secs(run.limit_secs as u64), &run.cancel, true);
+                    let secs = t0.elapsed().as_secs() as u32;
+                    let Some(b) = me.upgrade() else { return };
+                    // The command is over: the next run may start (the review and triage calls below don't hold it up).
+                    b.board_run_free(&project, run.seq, r.as_ref().filter(|r| r.passed()).map(|_| secs));
+                    if b.quitting.load(Ordering::Relaxed) { return; }
+                    let Some(r) = r else { b.job(move |b| b.board_run_stopped(&project, &ids)); return };
+                    // Per step: the reviewer's word (passed), or whose failure it is and what kind (failed). `waits` = not this step's to deal with.
+                    let mut per: Vec<RunPart> = vec![];
+                    if r.passed() {
+                        for id in &ids { per.push(RunPart { id: *id, verdict: b.board_review(&project, *id, &run.command), triage: None, waits: false }); }
+                    } else {
+                        let owners = if matches!(r.outcome, O::Exited(_)) { b.board_blame(&project, &run.steps, &r) } else { ids.clone() };
+                        for id in &ids {
+                            let triage = match &r.outcome {
+                                // A run that was stopped at its time limit says nothing about anybody's code: once more, then it waits for the user. Never a fix prompt.
+                                O::TimedOut => Some(Triage::Flaky(format!("timed out after {} minutes", run.limit_secs / 60))),
+                                O::Exited(_) if ids.len() == 1 => b.board_triage(&project, *id, &run.command, &r),
+                                _ => None,
+                            };
+                            per.push(RunPart { id: *id, verdict: None, triage, waits: !owners.contains(id) });
+                        }
+                    }
+                    let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+                    b.job(move |b| b.board_run_result(&project, &run.command, r, per, note));
+                });
+            }
         }
+    }
+
+    /// `Checks: shared`: the run `seq` of `project` is over; `pass_secs` = it passed, in this many seconds (kept for the usual time).
+    pub(super) fn board_run_free(&self, project: &str, seq: u64, pass_secs: Option<u32>) {
+        if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.run_end(seq, pass_secs); }
+        if pass_secs.is_some() { self.board_checks_save(); }
+        self.poke();
+    }
+
+    /// `Checks: shared`: the user stopped the run that stood for these steps. They wait for "Re-run check". Runs on the job worker.
+    pub(super) fn board_run_stopped(&self, project: &str, ids: &[u32]) {
+        { let mut mem = self.board_mem.lock().unwrap();
+          if let Some(m) = mem.get_mut(project) { for id in ids { if m.gates.get(id).is_some_and(|g| g.phase == crate::board::CheckPhase::Running) { m.gate_pause(*id, crate::board::STOPPED, now_ms()); } } } }
+        self.board_checks_save();
+        self.toast("Check stopped".to_string(), false);
+        self.poke();
+        (self.repaint)();
+    }
+
+    /// `Checks: shared`: a run's command finished. Each step it stood for is decided on its own: a step the failure isn't for waits for
+    /// the others (`AutoMem::gate_wait`), the rest go through the gate as after a check of their own. Runs on the job worker.
+    pub(super) fn board_run_result(&self, project: &str, command: &str, result: crate::gate::CheckResult, per: Vec<RunPart>, note: Option<String>) {
+        for p in per {
+            if p.waits {
+                if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_wait(p.id, result.clone(), now_ms()); }
+            } else { self.board_gate_result_n(project, p.id, command, result.clone(), p.verdict, p.triage, note.as_deref()); }
+        }
+        self.board_checks_save();
+        self.poke();
+        (self.repaint)();
+    }
+
+    /// Whose failure a failed shared run is (`gate::blame`): by each step's `Files:` and the files its chat changed.
+    pub(super) fn board_blame(&self, project: &str, steps: &[(u32, f64)], r: &crate::gate::CheckResult) -> Vec<u32> {
+        let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
+        let snap = self.snapshot.read().unwrap().clone();
+        let touched: Vec<Vec<String>> = steps.iter().map(|(id, _)| snap.board_tasks.get(project).and_then(|t| t.get(id)).and_then(|t| t.session.as_ref()).and_then(|s| snap.changes.get(s)).map(|c| c.touched.iter().map(|f| f.replace('\\', "/").to_ascii_lowercase()).collect()).unwrap_or_default()).collect();
+        let covered: Vec<crate::gate::Covered> = steps.iter().zip(&touched).map(|((id, at), t)| crate::gate::Covered { id: *id, files: board.step(*id).and_then(|s| s.files.as_deref()), touched: t, at: *at }).collect();
+        crate::gate::blame(r, &covered)
+    }
+
+    /// "Stop check": stop the shared run of `project` that is under way (its steps then wait for "Re-run check").
+    #[allow(dead_code)]
+    pub fn board_check_stop(&self, project: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        if let Some(r) = self.board_mem.lock().unwrap().get(project).and_then(|m| m.run.as_ref()) { r.cancel.store(true, Ordering::Relaxed); }
     }
 
     /// A step's check finished: decide, record it, carry it out. Runs on the job worker.
     pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>, triage: Option<crate::gate::Triage>) {
+        self.board_gate_result_n(project, id, command, result, verdict, triage, None)
+    }
+
+    /// `board_gate_result` with a note that is added to a fix prompt (a shared run tells the chat which steps it stood for).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn board_gate_result_n(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>, triage: Option<crate::gate::Triage>, note: Option<&str>) {
         let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
         let failed = !result.passed();
         let action = {
@@ -250,6 +371,7 @@ impl Backend {
             let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
             if board.step(id).is_some_and(|s| s.status == crate::board::Status::Done) { if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); } }
         }
+        let action = match (action, note) { (crate::gate::Action::Fix { prompt }, Some(n)) => crate::gate::Action::Fix { prompt: format!("{prompt}\n\n{n}") }, (a, _) => a };
         self.board_gate_apply(project, id, action);
     }
 
@@ -379,7 +501,11 @@ impl Backend {
             // The failure looked like nothing in the code: the same check once more (the gate is already back to "running").
             A::Recheck => {
                 let command = self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).map(|g| g.command.clone());
-                if let Some(command) = command { self.board_gate_run(GateWork::Check { project: project.to_string(), id, command }); }
+                // `Checks: shared`: it waits its turn like any other check.
+                if board.shared_checks && command.as_ref().is_some_and(|c| !c.trim().is_empty()) {
+                    if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_requeue(id, now_ms()); }
+                    self.board_checks_save();
+                } else if let Some(command) = command { self.board_gate_run(GateWork::Check { project: project.to_string(), id, command }); }
             }
         }
         self.poke();
@@ -397,15 +523,18 @@ impl Backend {
             // A worktree step with no check "re-runs" its merge.
             // ...and with a reviewer, a step with no check is read again.
             let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {id} has no check"), false); return };
+            // `Checks: shared`: the check waits its turn (the next look at the board starts the run).
+            let shared = board.shared_checks && !command.trim().is_empty();
             {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
-                m.gate_begin(id, &crate::board::GateCtx { effort: step.effort.as_deref(), model: None, files: step.files.as_deref(), command: &command }, now_ms());
+                let ctx = crate::board::GateCtx { effort: step.effort.as_deref(), model: None, files: step.files.as_deref(), command: &command };
+                if shared { m.gate_queue(id, &ctx, now_ms()); } else { m.gate_begin(id, &ctx, now_ms()); }
                 if let Some(g) = m.gates.get_mut(&id) { g.attempt.fixes = 0; g.attempt.reruns = 0; }
             }
             b.board_checks_save();
             b.poke();
-            b.board_gate_run(GateWork::Check { project, id, command });
+            if !shared { b.board_gate_run(GateWork::Check { project, id, command }); }
         });
     }
 

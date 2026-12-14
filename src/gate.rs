@@ -44,7 +44,17 @@ impl CheckResult {
 
 /// Run `cmd` through the shell in `project` and wait (blocking: call from a worker thread, see `spawn`). Never panics.
 pub fn run(project: &str, cmd: &str, timeout: Duration) -> CheckResult {
-    let fail = |m: String| CheckResult { outcome: Outcome::NotStarted(m), tail: String::new(), files: vec![] };
+    run_until(project, cmd, timeout, &std::sync::atomic::AtomicBool::new(false), false).unwrap_or(CheckResult { outcome: Outcome::TimedOut, tail: String::new(), files: vec![] })
+}
+
+/// A line that opens a compiler diagnostic of this kind: `warning: ...`, `warning[...]`, `error: ...`, `error[E0308]: ...`.
+fn opens(line: &str, kind: &str) -> bool { line.strip_prefix(kind).is_some_and(|r| r.starts_with(':') || r.starts_with('[')) }
+
+/// `run` that can be stopped: None = `cancel` was set while it ran (the whole process tree is killed, as on a timeout).
+/// `skip_warnings` = files named inside a compiler warning (from its `warning:` line to the next blank line) don't count as named:
+/// a warning never fails a check, so it says nothing about whose failure it is.
+pub fn run_until(project: &str, cmd: &str, timeout: Duration, cancel: &std::sync::atomic::AtomicBool, skip_warnings: bool) -> Option<CheckResult> {
+    let fail = |m: String| Some(CheckResult { outcome: Outcome::NotStarted(m), tail: String::new(), files: vec![] });
     if !crate::util::is_dir(project) { return fail(format!("project folder not found: {project}")); }
     if cmd.trim().is_empty() { return fail("empty check command".into()); }
     let mut c = shell(cmd);
@@ -61,12 +71,15 @@ pub fn run(project: &str, cmd: &str, timeout: Duration) -> CheckResult {
         std::thread::spawn(move || {
             let mut r = BufReader::new(out);
             let mut buf = vec![];
+            let mut warning = false;
             loop {
                 buf.clear();
                 match r.read_until(b'\n', &mut buf) { Ok(0) | Err(_) => break, Ok(_) => {} }
                 let line = crate::util::strip_ansi(&String::from_utf8_lossy(&buf));
                 let line = crate::util::cut(line.trim_end(), MAX_LINE);
-                for p in scan_paths(&line, &root) {
+                let head = line.trim_start();
+                if head.is_empty() || opens(head, "error") { warning = false; } else if opens(head, "warning") { warning = true; }
+                for p in if skip_warnings && warning { vec![] } else { scan_paths(&line, &root) } {
                     let mut f = files.lock().unwrap();
                     if f.len() < MAX_FILES && !f.contains(&p) { f.push(p); }
                 }
@@ -78,9 +91,11 @@ pub fn run(project: &str, cmd: &str, timeout: Duration) -> CheckResult {
         });
     }
     let deadline = Instant::now() + timeout;
+    let mut stopped = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
+            Ok(None) if cancel.load(std::sync::atomic::Ordering::Relaxed) => { stopped = true; kill_tree(&mut child); break None; }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => { kill_tree(&mut child); break None; }
         }
@@ -89,8 +104,9 @@ pub fn run(project: &str, cmd: &str, timeout: Duration) -> CheckResult {
     let _ = done_rx.recv_timeout(Duration::from_secs(2));
     let tail = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
     let files = files.lock().unwrap().clone();
+    if stopped { return None; }
     let outcome = match status { Some(st) => Outcome::Exited(st.code().unwrap_or(-1)), None => Outcome::TimedOut };
-    CheckResult { outcome, tail, files }
+    Some(CheckResult { outcome, tail, files })
 }
 
 /// `run` on its own thread; the result arrives on the channel (UI/automation threads never block on a check).
@@ -205,6 +221,50 @@ pub fn all_outside(result: &CheckResult, files: Option<&[String]>) -> bool {
     let Some(files) = files else { return false };
     !result.files.is_empty() && result.files.iter().all(|f| !in_scope(f, files))
 }
+
+// ---------- shared checks: one run for several steps (`Checks: shared`) ----------
+
+/// One of the steps a shared check run stood for.
+pub struct Covered<'a> {
+    pub id: u32,
+    /// The step's `Files:` (None = unknown).
+    pub files: Option<&'a [String]>,
+    /// Files its chat wrote or edited (lower case, `/`).
+    pub touched: &'a [String],
+    /// When its check was asked for (ms): the later, the more recent its work.
+    pub at: f64,
+}
+
+/// Whose failure a failed shared run is: the steps that get it to deal with (the rest wait for them and are checked again).
+/// A step owns the failure when the output names a file that is its own (`Files:`) or that its chat changed. No step owns any named
+/// file (or none is named): the step that finished last gets it, alone: one chat sorts out a failure that may come from how the steps combine.
+/// Never empty for a run that stood for a step.
+pub fn blame(result: &CheckResult, covered: &[Covered]) -> Vec<u32> {
+    if covered.len() <= 1 { return covered.iter().map(|c| c.id).collect(); }
+    let owns = |c: &Covered| result.files.iter().any(|f| c.files.is_some_and(|l| in_scope(f, l)) || c.touched.iter().any(|t| t == f));
+    let owners: Vec<u32> = covered.iter().filter(|c| owns(c)).map(|c| c.id).collect();
+    if !owners.is_empty() { return owners; }
+    covered.iter().max_by(|a, b| a.at.total_cmp(&b.at).then(a.id.cmp(&b.id))).map(|c| vec![c.id]).unwrap_or_default()
+}
+
+/// How long this project's check usually takes: the median of its last passing runs (seconds). None = no passing run yet.
+pub fn usual(pass_secs: &[u32]) -> Option<u32> {
+    let mut v = pass_secs.to_vec();
+    v.sort_unstable();
+    v.get(v.len().checked_sub(1)? / 2).copied()
+}
+
+/// How long a shared check may run: the board's `Check-timeout:`, else three times the usual run (10 minutes to an hour), else 10 minutes.
+pub fn limit(explicit: Option<u32>, usual: Option<u32>) -> Duration {
+    match (explicit, usual) {
+        (Some(s), _) => Duration::from_secs(s as u64),
+        (None, Some(u)) => Duration::from_secs((u as u64 * 3).clamp(CHECK_TIMEOUT.as_secs(), 3600)),
+        (None, None) => CHECK_TIMEOUT,
+    }
+}
+
+/// A run that is well past the usual time (twice it, and at least 3 minutes over): worth telling the user.
+pub fn overdue(elapsed_secs: u64, usual: Option<u32>) -> bool { usual.is_some_and(|u| elapsed_secs > (u as u64 * 2).max(u as u64 + 180)) }
 
 // ---------- escalation ----------
 
@@ -609,6 +669,85 @@ mod tests {
         d.to_string_lossy().into_owned()
     }
     fn sleep_cmd() -> &'static str { if cfg!(windows) { "ping -n 30 127.0.0.1 > nul" } else { "sleep 30" } }
+
+    #[test]
+    fn shared_run_blame() {
+        let (fa, fb) = (fs(&["src/a.rs"]), fs(&["src/b/"]));
+        let (ta, tb, none) = (fs(&["src/a.rs", "docs/x.md"]), fs(&["src/b/y.rs"]), fs(&[]));
+        let two = [Covered { id: 1, files: Some(&fa), touched: &ta, at: 10.0 }, Covered { id: 2, files: Some(&fb), touched: &tb, at: 20.0 }];
+        // The step whose file the output names gets it; the other waits.
+        assert_eq!(blame(&failed(&["src/a.rs"]), &two), [1]);
+        assert_eq!(blame(&failed(&["src/b/deep/z.rs"]), &two), [2], "a folder in Files: covers what is in it");
+        assert_eq!(blame(&failed(&["src/a.rs", "src/b/y.rs"]), &two), [1, 2], "both named: each fixes its own");
+        // A file outside every step's Files: goes to the step whose chat changed it.
+        assert_eq!(blame(&failed(&["docs/x.md"]), &two), [1]);
+        // Nobody's file, or no file at all: the step that finished last, alone.
+        assert_eq!(blame(&failed(&["src/other.rs"]), &two), [2]);
+        assert_eq!(blame(&failed(&[]), &two), [2]);
+        let tie = [Covered { id: 7, files: None, touched: &none, at: 5.0 }, Covered { id: 3, files: None, touched: &none, at: 5.0 }];
+        assert_eq!(blame(&failed(&["src/a.rs"]), &tie), [7], "unknown Files: own nothing; a tie goes to the higher step");
+        // One step, or none: no choice to make.
+        assert_eq!(blame(&failed(&["src/zzz.rs"]), &two[..1]), [1]);
+        assert!(blame(&failed(&[]), &[]).is_empty());
+    }
+
+    #[test]
+    fn shared_run_times() {
+        assert_eq!((usual(&[]), usual(&[480]), usual(&[600, 420, 480]), usual(&[400, 500, 480, 2000])), (None, Some(480), Some(480), Some(480)));
+        assert_eq!(limit(Some(1500), Some(480)), Duration::from_secs(1500), "the board's line wins");
+        assert_eq!((limit(None, None), limit(None, Some(60)), limit(None, Some(480)), limit(None, Some(3000))), (CHECK_TIMEOUT, CHECK_TIMEOUT, Duration::from_secs(1440), Duration::from_secs(3600)));
+        assert!(!overdue(9999, None) && !overdue(960, Some(480)) && overdue(961, Some(480)));
+        assert!(!overdue(240, Some(60)) && overdue(241, Some(60)), "a short check gets 3 minutes of slack");
+    }
+
+    #[test]
+    fn a_timeout_with_no_triage_is_never_a_fix_on_the_flaky_path() {
+        // What a shared run hands to `decide` for a run stopped at its time limit: once more, then the user; no fix prompt, no retry.
+        let t = res(Outcome::TimedOut, &["src/a.rs"]);
+        let fl = Triage::Flaky("timed out after 25 minutes".into());
+        let mut a = Attempt::new(Some("medium"), None);
+        let mut i = input(End::Finished, Some(&t), &a, None, false);
+        i.triage = Some(&fl);
+        assert_eq!(decide(&i), Action::Recheck);
+        a.apply(&Action::Recheck);
+        let mut i = input(End::Finished, Some(&t), &a, None, false);
+        i.triage = Some(&fl);
+        let act = decide(&i);
+        assert!(matches!(&act, Action::Pause { reason } if reason.contains("timed out after 25 minutes")), "{act:?}");
+        assert!(reopens(&act, None, Some(&fl), true), "a ticked step opens again: the next stage must not start on it");
+    }
+
+    #[test]
+    fn run_can_be_stopped_and_kills_the_tree() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = std::env::temp_dir().to_string_lossy().into_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(700)); c2.store(true, Ordering::Relaxed); });
+        // A grandchild that would run for a minute: the stop must not wait for it.
+        let cmd = if cfg!(windows) { "echo started && ping -n 60 127.0.0.1 > NUL" } else { "echo started && sleep 60" };
+        let t0 = Instant::now();
+        let r = run_until(&d, cmd, Duration::from_secs(120), &cancel, false);
+        assert!(r.is_none(), "{r:?}");
+        assert!(t0.elapsed() < Duration::from_secs(20), "stopped after {:?}", t0.elapsed());
+        // Not stopped: the same call is a plain run.
+        let ok = run_until(&d, "echo fine", Duration::from_secs(30), &AtomicBool::new(false), false).unwrap();
+        assert!(ok.passed() && ok.tail.contains("fine"));
+    }
+
+    #[test]
+    fn files_named_in_warnings_can_be_left_out() {
+        use std::sync::atomic::AtomicBool;
+        let d = std::env::temp_dir().to_string_lossy().into_owned();
+        let blank = if cfg!(windows) { "echo." } else { "echo" };
+        let cmd = format!("echo warning: unused variable && echo   --^> src/warn.rs:3:9 && {blank} && echo error[E0308]: mismatched types && echo   --^> src/bad.rs:7:1 && {blank} && echo warning[lint]: old && echo error: right after it && echo   --^> src/bad2.rs:1:1 && exit 1");
+        let cmd = if cfg!(windows) { cmd } else { cmd.replace("--^>", "'-->'") };
+        let all = run_until(&d, &cmd, Duration::from_secs(30), &AtomicBool::new(false), false).unwrap();
+        assert_eq!(all.files, ["src/warn.rs", "src/bad.rs", "src/bad2.rs"], "{}", all.tail);
+        let errs = run_until(&d, &cmd, Duration::from_secs(30), &AtomicBool::new(false), true).unwrap();
+        assert_eq!(errs.files, ["src/bad.rs", "src/bad2.rs"], "{}", errs.tail);
+        assert_eq!(errs.outcome, Outcome::Exited(1));
+    }
 
     #[test]
     fn runs_pass_and_fail_with_exit_code_and_output() {

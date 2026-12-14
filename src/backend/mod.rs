@@ -211,6 +211,21 @@ pub fn chat_changes(touched: Vec<String>, files: Option<&[String]>) -> ChatChang
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkView { pub a: String, pub b: String, pub budget: u32, pub max_budget: u32, pub queued: usize }
 
+/// A shared check run under way (`Checks: shared`), as the board's cards show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckRun {
+    /// The steps this one run stands for.
+    pub steps: Vec<u32>,
+    /// When its command started (ms).
+    pub started: f64,
+    /// How long this project's check usually takes (seconds); None = no passing run yet.
+    pub usual: Option<u32>,
+    /// How long it may run before it is stopped (seconds).
+    pub limit: u32,
+    /// It is well past the usual time.
+    pub overdue: bool,
+}
+
 /// The board automation, as the UI shows it (see `board::auto_step`).
 #[derive(Clone, Debug, Default)]
 pub struct BoardAuto {
@@ -224,6 +239,8 @@ pub struct BoardAuto {
     pub resume_at: HashMap<String, HashMap<u32, f64>>,
     /// Each step's check: where it stands, the attempt (effort / model / fix rounds) and the last result. Project path -> step id.
     pub checks: HashMap<String, HashMap<u32, crate::board::StepCheck>>,
+    /// The shared check run under way on a board with `Checks: shared`: project path -> run.
+    pub runs: HashMap<String, CheckRun>,
     /// Wrap-up notes of finished stages (written on the API key, never into BOARD.md): project path -> `board::stage_key` -> note.
     pub wraps: HashMap<String, HashMap<String, String>>,
 }
@@ -782,7 +799,7 @@ mod tests {
         // A passed check keeps no output; a check cut short by a restart waits for the user.
         let passed = check_from_json(&check_to_json(&StepCheck { phase: P::Passed, ..c.clone() })).unwrap();
         assert_eq!((passed.phase, passed.result.map(|r| r.tail)), (P::Passed, Some(String::new())));
-        for phase in [P::Running, P::Waiting] { assert!(matches!(check_from_json(&check_to_json(&StepCheck { phase, ..c.clone() })).unwrap().phase, P::Paused(_))); }
+        for phase in [P::Running, P::Queued, P::Waiting] { assert!(matches!(check_from_json(&check_to_json(&StepCheck { phase, ..c.clone() })).unwrap().phase, P::Paused(_))); }
         assert_eq!(check_from_json(&serde_json::json!({})), None);
     }
 
