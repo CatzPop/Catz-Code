@@ -130,7 +130,38 @@ pub struct AutoMem {
     pub gates: std::collections::HashMap<u32, StepCheck>,
     /// Set by the backend before each look: another chat in this project is working (a failing check may be its doing).
     pub siblings_busy: bool,
+    /// `Checks: shared`: the one check run of this project that is under way (memory only; a restart puts its steps back in the queue).
+    pub run: Option<Run>,
+    run_seq: u64,
+    /// `Checks: shared`: how long the last passing runs took (seconds, newest last, at most `PASS_KEPT`). Saved in `board-checks.json`.
+    pub pass_secs: Vec<u32>,
 }
+
+/// A shared check run under way: one command, run once, standing for every step in `steps`.
+#[derive(Clone, Debug)]
+pub struct Run {
+    /// Tells this run from the next one (the slot is only freed by the run that holds it).
+    pub seq: u64,
+    /// The steps it stands for, each with the time its check was asked for (ms).
+    pub steps: Vec<(u32, f64)>,
+    pub command: String,
+    /// When the command was started (ms).
+    pub started: f64,
+    /// How long it may run (seconds).
+    pub limit_secs: u32,
+    /// Set to stop it ("Stop check").
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The user was told it runs longer than usual.
+    pub warned: bool,
+}
+
+/// How many passing run times are kept per project.
+pub const PASS_KEPT: usize = 5;
+/// Why a check that a restart cut short is paused (`board-checks.json` is read without the board, so the pause is the same for every
+/// board; one with `Checks: shared` puts such a step back in its queue at the first look).
+pub const RESTARTED: &str = "the dashboard restarted while this was waiting";
+/// Why the steps of a run the user stopped are paused.
+pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
 
 impl AutoMem {
     pub fn hold(&mut self, h: Held) { if !self.held.iter().any(|x| x.id == h.id) { self.held.push(h); } }
@@ -163,7 +194,7 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let now_state: std::collections::HashMap<u32, TaskState> = b.steps.iter().filter_map(|x| state(x.id).map(|t| (x.id, t))).collect();
     let mut settled = true;
     // A check is still being decided: the step it belongs to may yet be reopened, so nothing after it starts.
-    let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing | CheckPhase::Waiting));
+    let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting));
     // ...and a start that was about to happen before the check began doesn't count any more: it waits out the settle time again afterwards.
     if gating { settled = false; mem.advance = None; }
     if mem.baseline && auto && !gating {
@@ -252,6 +283,8 @@ pub const GATE_SETTLE_MS: f64 = 10e3;
 pub enum CheckPhase {
     /// The check is running.
     Running,
+    /// `Checks: shared`: the check waits its turn (one run at a time per project; the next run stands for every step waiting with its command).
+    Queued,
     /// The check passed (or there is none) and the reviewer is reading how the chat ended.
     Reviewing,
     /// The check failed and the fix prompt went to the step's chat.
@@ -337,6 +370,51 @@ impl AutoMem {
         };
         act
     }
+    /// `Checks: shared`: step `id`'s check is wanted; it waits its turn (`next_run`). A step that passed before starts over; one whose
+    /// check is running or being reviewed right now is left alone.
+    pub fn gate_queue(&mut self, id: u32, ctx: &GateCtx, now: f64) {
+        if self.gates.get(&id).is_some_and(|g| g.phase == CheckPhase::Passed) { self.gates.remove(&id); }
+        if self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing)) { return; }
+        let g = self.gate_entry(id, ctx, now);
+        g.phase = CheckPhase::Queued; g.command = ctx.command.to_string(); g.at = now;
+    }
+    /// `Checks: shared`: step `id`'s check runs again as it is (the gate said so): back in the queue, whatever it was doing.
+    pub fn gate_requeue(&mut self, id: u32, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Queued; g.at = now; } }
+    /// `Checks: shared`: steps whose check a restart cut short go back in the queue (`has_check` = the step still has a check command).
+    /// True = something changed.
+    pub fn requeue_restarted(&mut self, has_check: impl Fn(u32) -> bool, now: f64) -> bool {
+        let mut any = false;
+        for (id, g) in self.gates.iter_mut() {
+            if matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && has_check(*id) { g.phase = CheckPhase::Queued; g.at = now; any = true; }
+        }
+        any
+    }
+    /// `Checks: shared`: the next run, when none is under way and a step waits: the step that has waited longest, and with it every
+    /// other waiting step with the same command in the same folder (a `Worktree: yes` step runs in its own, so alone). They become
+    /// `Running`. Only steps waiting right now: a step that asks later waits for the run after this one.
+    pub fn next_run(&mut self, b: &Board, limit_secs: u32, now: f64) -> Option<Run> {
+        if self.run.is_some() { return None; }
+        let mut queued: Vec<(u32, f64)> = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && b.step(**id).is_some()).map(|(id, g)| (*id, g.at)).collect();
+        queued.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        let head = queued.first()?.0;
+        let command = self.gates[&head].command.clone();
+        let alone = |id: u32| b.step(id).is_some_and(|s| s.worktree);
+        let steps: Vec<(u32, f64)> = if alone(head) { vec![queued[0]] } else { queued.into_iter().filter(|(id, _)| !alone(*id) && self.gates[id].command == command).collect() };
+        for (id, _) in &steps { if let Some(g) = self.gates.get_mut(id) { g.phase = CheckPhase::Running; g.at = now; } }
+        self.run_seq += 1;
+        let run = Run { seq: self.run_seq, steps, command, started: now, limit_secs, cancel: Default::default(), warned: false };
+        self.run = Some(run.clone());
+        Some(run)
+    }
+    /// The run `seq` is over (its command returned or was stopped): the next one may start. `pass_secs` = it passed, in this many seconds.
+    pub fn run_end(&mut self, seq: u64, pass_secs: Option<u32>) {
+        if self.run.as_ref().is_some_and(|r| r.seq == seq) { self.run = None; }
+        if let Some(s) = pass_secs { self.pass_secs.push(s); let n = self.pass_secs.len(); if n > PASS_KEPT { self.pass_secs.drain(..n - PASS_KEPT); } }
+    }
+    /// A shared run failed and the failure isn't step `id`'s to deal with: it waits for the steps that got it, then is checked again.
+    pub fn gate_wait(&mut self, id: u32, result: crate::gate::CheckResult, now: f64) {
+        if let Some(g) = self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { g.phase = CheckPhase::Waiting; g.result = Some(result); g.at = now; }
+    }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
     pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
@@ -373,7 +451,7 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
                 mem.worked.remove(&s.id);
                 mem.fin.remove(&s.id);
                 // Not a step to check: reset to "to do", its check running right now, or one that passed and is done (a follow-up question in its chat).
-                if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing) || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
+                if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing) || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
                 match c {
                     // A worktree step always goes through the gate: with no check it passes at once, and the merge is what follows. So does every step when there is a reviewer.
                     C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree || (judge && !mem.follow.contains(&s.id)) { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
@@ -391,4 +469,119 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
         for id in waiting { if let Some(cmd) = b.check_for(id) { acts.push(GateAct::Check { id, command: cmd.to_string() }); } }
     }
     acts
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use crate::gate::{CheckResult, Outcome};
+
+    const BOARD: &str = "# Board: t\nChecks: shared\nCheck-timeout: 25m\nCheck: cargo test\n\n# Stage 1: a\n## [~] 1. one\nFiles: a.rs\n\n## [~] 2. two\nFiles: b.rs\n\n## [~] 3. three\nCheck: npm test\nFiles: c.rs\n\n## [~] 4. four\nWorktree: yes\nFiles: d.rs\n\n## [ ] 5. five\nNeeds: 1\nFiles: e.rs\n";
+    fn ctx(command: &str) -> GateCtx<'_> { GateCtx { effort: None, model: None, files: None, command } }
+    fn phase(m: &AutoMem, id: u32) -> CheckPhase { m.gates[&id].phase.clone() }
+    fn bad() -> CheckResult { CheckResult { outcome: Outcome::Exited(1), tail: "boom".into(), files: vec![] } }
+
+    #[test]
+    fn board_lines() {
+        let b = parse(BOARD);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!((b.shared_checks, b.check_timeout, b.check_for(1), b.check_for(3)), (true, Some(25 * 60), Some("cargo test"), Some("npm test")));
+        let plain = parse("# Board: t\nCheck: cargo test\n\n## [ ] 1. one\nChecks: shared\nCheck-timeout: 5m\n");
+        assert_eq!((plain.shared_checks, plain.check_timeout), (false, None), "only in the notes, not in a step");
+        for (line, want) in [("Check-timeout: 25m", Some(1500)), ("**Check-timeout:** `40 min`", Some(2400)), ("check-timeout: 2h", Some(7200)), ("Check-timeout: 12", Some(720)),
+            ("Check-timeout: 0", None), ("Check-timeout: 4h", None), ("Check-timeout: soon", None), ("Check-timeout: 5 parsecs", None), ("Check: cargo test", None), ("Check-timeout:", None)] {
+            assert_eq!(timeout_line(line), want, "{line}");
+        }
+        for (line, want) in [("Checks: shared", true), ("**Checks:** `shared`", true), ("checks: SHARED", true), ("Checks: each", false), ("Check: shared", false), ("Checks:", false), ("Some Checks: shared", false)] {
+            assert_eq!(shared_line(line), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn checks_take_turns_and_one_run_stands_for_the_same_command() {
+        let b = parse(BOARD);
+        let mut m = AutoMem::default();
+        m.gate_queue(2, &ctx("cargo test"), 10.0);
+        m.gate_queue(1, &ctx("cargo test"), 20.0);
+        m.gate_queue(3, &ctx("npm test"), 30.0);
+        m.gate_queue(4, &ctx("cargo test"), 40.0);
+        assert!([1, 2, 3, 4].iter().all(|id| phase(&m, *id) == CheckPhase::Queued));
+        let r = m.next_run(&b, 1500, 100.0).expect("a run starts");
+        assert_eq!((r.steps.clone(), r.command.as_str(), r.limit_secs, r.started), (vec![(2, 10.0), (1, 20.0)], "cargo test", 1500, 100.0), "longest wait first; another command and a worktree step are not in it");
+        assert_eq!([1, 2, 3, 4].map(|id| phase(&m, id)), [CheckPhase::Running, CheckPhase::Running, CheckPhase::Queued, CheckPhase::Queued]);
+        // One at a time: nothing else starts, and a step that asks now waits for the run after this one.
+        assert!(m.next_run(&b, 1500, 101.0).is_none());
+        m.gates.remove(&1);
+        m.gate_queue(1, &ctx("cargo test"), 102.0);
+        assert!(m.next_run(&b, 1500, 103.0).is_none() && phase(&m, 1) == CheckPhase::Queued);
+        // A run that isn't the one holding the slot can't free it.
+        m.run_end(r.seq + 7, None);
+        assert!(m.run.is_some());
+        m.run_end(r.seq, Some(480));
+        assert!(m.run.is_none() && m.pass_secs == [480]);
+        let r2 = m.next_run(&b, 600, 200.0).unwrap();
+        assert_eq!((r2.steps.clone(), r2.command.as_str()), (vec![(3, 30.0)], "npm test"));
+        assert!(r2.seq != r.seq);
+        m.run_end(r2.seq, None);
+        let r3 = m.next_run(&b, 600, 300.0).unwrap();
+        assert_eq!(r3.steps, vec![(4, 40.0)], "a worktree step runs alone, in its own folder");
+        m.run_end(r3.seq, None);
+        assert_eq!(m.next_run(&b, 600, 400.0).unwrap().steps, vec![(1, 102.0)]);
+    }
+
+    #[test]
+    fn queue_rules() {
+        let b = parse(BOARD);
+        let mut m = AutoMem::default();
+        // Running or being reviewed: asking again changes nothing. Passed: starts over.
+        m.gate_begin(1, &ctx("cargo test"), 1.0);
+        m.gate_queue(1, &ctx("cargo test"), 2.0);
+        assert_eq!((phase(&m, 1), m.gates[&1].at), (CheckPhase::Running, 1.0));
+        assert!(m.gate_reviewing(1, 3.0));
+        m.gate_queue(1, &ctx("cargo test"), 4.0);
+        assert_eq!(phase(&m, 1), CheckPhase::Reviewing);
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
+        m.gates.get_mut(&1).unwrap().attempt.fixes = 2;
+        m.gate_queue(1, &ctx("cargo test"), 5.0);
+        assert_eq!((phase(&m, 1), m.gates[&1].attempt.fixes), (CheckPhase::Queued, 0));
+        // The gate's "run it again" puts a running gate back in the queue, fix rounds kept.
+        m.gate_begin(2, &ctx("cargo test"), 6.0);
+        m.gates.get_mut(&2).unwrap().attempt.fixes = 1;
+        m.gate_requeue(2, 7.0);
+        assert_eq!((phase(&m, 2), m.gates[&2].attempt.fixes), (CheckPhase::Queued, 1));
+        // A step that is no longer on the board is never run.
+        m.gate_queue(9, &ctx("cargo test"), 0.5);
+        assert_eq!(m.next_run(&b, 600, 8.0).unwrap().steps, vec![(1, 5.0), (2, 7.0)]);
+        // Not this step's failure: it waits with the result; only a step of the run can.
+        m.gate_wait(1, bad(), 9.0);
+        m.gate_wait(9, bad(), 9.0);
+        assert_eq!((phase(&m, 1), m.gates[&1].result.clone(), phase(&m, 9)), (CheckPhase::Waiting, Some(bad()), CheckPhase::Queued));
+        // The times of the last passing runs: the newest `PASS_KEPT`.
+        for s in 1..=8 { m.run_end(0, Some(s * 60)); }
+        assert_eq!(m.pass_secs, [240, 300, 360, 420, 480]);
+    }
+
+    #[test]
+    fn restart_puts_cut_short_checks_back_in_the_queue() {
+        let mut m = AutoMem::default();
+        for (id, why) in [(1, RESTARTED), (2, "the reviewer says: look"), (3, RESTARTED), (4, STOPPED)] { m.gate_begin(id, &ctx("cargo test"), 1.0); m.gate_pause(id, why, 2.0); }
+        assert!(m.requeue_restarted(|id| id != 3, 5.0));
+        assert_eq!([1, 2, 3, 4].map(|id| phase(&m, id)), [CheckPhase::Queued, CheckPhase::Paused("the reviewer says: look".into()), CheckPhase::Paused(RESTARTED.into()), CheckPhase::Paused(STOPPED.into())], "only a restart's pause, and only with a check to run");
+        assert!(!m.requeue_restarted(|_| true, 6.0) || phase(&m, 3) == CheckPhase::Queued);
+    }
+
+    #[test]
+    fn a_waiting_check_holds_the_next_stage() {
+        // Step 1 is done on the board and step 5 just became ready: nothing starts while 1's check is still in the queue.
+        let done = BOARD.replace("## [~] 1. one", "## [x] 1. one");
+        let (before, after) = (parse(BOARD), parse(&done));
+        let tasks = |b: &Board| b.tasks(|_| None);
+        let mut m = AutoMem::default();
+        assert!(auto_step(&mut m, &before, &tasks(&before), true, None, false, 0.0).is_empty());
+        m.gate_queue(1, &ctx("cargo test"), 1.0);
+        for t in [1e3, 40e3, 80e3] { assert!(auto_step(&mut m, &after, &tasks(&after), true, None, false, t).is_empty(), "held at {t}"); }
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
+        assert!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3).is_empty(), "the settle time starts once the check is through");
+        assert_eq!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3 + ADVANCE_SETTLE_MS), vec![AutoAct::Start(vec![Held { id: 5, auto: true, mode: None, model: None, at: None }])]);
+    }
 }

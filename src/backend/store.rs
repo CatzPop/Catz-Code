@@ -57,7 +57,7 @@ pub(super) fn queue_from_json(v: &Value) -> (Vec<crate::board::Held>, Vec<(u32, 
 pub(super) fn check_to_json(c: &crate::board::StepCheck) -> Value {
     use crate::board::CheckPhase as P;
     use crate::gate::Outcome as O;
-    let (phase, reason) = match &c.phase { P::Running => ("running", ""), P::Reviewing => ("reviewing", ""), P::Fixing => ("fixing", ""), P::Retrying => ("retrying", ""), P::Waiting => ("waiting", ""), P::Passed => ("passed", ""), P::Paused(r) => ("paused", r.as_str()) };
+    let (phase, reason) = match &c.phase { P::Running => ("running", ""), P::Queued => ("queued", ""), P::Reviewing => ("reviewing", ""), P::Fixing => ("fixing", ""), P::Retrying => ("retrying", ""), P::Waiting => ("waiting", ""), P::Passed => ("passed", ""), P::Paused(r) => ("paused", r.as_str()) };
     let mut v = json!({ "phase": phase, "reason": reason, "effort": c.attempt.effort, "model": c.attempt.model, "fixes": c.attempt.fixes, "reruns": c.attempt.reruns, "retries": c.retries, "command": c.command, "at": c.at });
     if let Some(r) = &c.result {
         let (o, code, msg) = match &r.outcome { O::Exited(n) => ("exited", *n, String::new()), O::TimedOut => ("timeout", 0, String::new()), O::NotStarted(m) => ("notstarted", 0, m.clone()) };
@@ -74,7 +74,7 @@ pub(super) fn check_from_json(v: &Value) -> Option<crate::board::StepCheck> {
         "fixing" => P::Fixing, "retrying" => P::Retrying, "passed" => P::Passed,
         "paused" => P::Paused(vstr(v, "reason").unwrap_or("").to_string()),
         // The check, the review or the wait for the other chats was cut short by the restart.
-        _ => P::Paused("the dashboard restarted while this was waiting".into()),
+        _ => P::Paused(crate::board::RESTARTED.into()),
     };
     let result = v.get("result").filter(|r| r.is_object()).map(|r| crate::gate::CheckResult {
         outcome: match vstr(r, "outcome") { Some("timeout") => O::TimedOut, Some("notstarted") => O::NotStarted(vstr(r, "message").unwrap_or("").to_string()), _ => O::Exited(r["code"].as_i64().unwrap_or(-1) as i32) },
@@ -100,6 +100,11 @@ pub(super) fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
         let gates: HashMap<u32, crate::board::StepCheck> = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, check_from_json(c)?))).collect();
         (!gates.is_empty()).then(|| (path.clone(), crate::board::AutoMem::with_gates(gates)))
     }).collect();
+    // How long each project's shared check runs took (`Checks: shared`).
+    for (path, t) in v["times"].as_object().into_iter().flatten() {
+        let secs: Vec<u32> = t.as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect();
+        if !secs.is_empty() { mem.entry(path.clone()).or_default().pass_secs = secs; }
+    }
     // The queue (starts held for the limit, continue times) lives in board-auto.json next to the toggles.
     let auto = read_json(&board_auto_file()).unwrap_or(json!({}));
     for (path, q) in auto["queue"].as_object().into_iter().flatten() {
@@ -235,7 +240,8 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let all: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty())
             .map(|(k, m)| (k.clone(), Value::Object(m.gates.iter().map(|(id, c)| (id.to_string(), check_to_json(c))).collect()))).collect();
-        self.job(move |_| write_json(&board_checks_file(), &json!({ "projects": all })));
+        let times: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.pass_secs.is_empty()).map(|(k, m)| (k.clone(), json!(m.pass_secs))).collect();
+        self.job(move |_| write_json(&board_checks_file(), &json!({ "projects": all, "times": times })));
     }
 
 }
