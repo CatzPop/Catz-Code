@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** open (or close) the Git pane of this project */ OpenGit(String),
     /// A chat row's "open beside" button: the chat goes to a pane of its own.
     OpenBeside(String),
-    /// A tab's label dragged out of the inspector: that tab of that chat becomes a pane, and the dock carries on the drag.
+    /// A tab's label in the inspector is held down: the start of a possible drag (`ui::dock::Drag`); dropped, that tab of that chat becomes a pane.
     TearTab(String, crate::home_layout::Tab) }
 
 /// The sidebar's "A- [slider] A+" row: the size factor as a percentage from 100 to 180. True while it changes.
@@ -62,9 +62,9 @@ impl DockCx<'_> {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let mut drag = dock && drag_grip(ui);
-                    drag |= ui.add(egui::Label::new(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM)).selectable(false).sense(if dock { egui::Sense::drag() } else { egui::Sense::hover() })).dragged();
+                    drag |= ui.add(egui::Label::new(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM)).selectable(false).sense(if dock { egui::Sense::drag() } else { egui::Sense::hover() })).is_pointer_button_down_on() && dock;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ctl = pane_ctl(ui, moves, false, None); });
-                    ctl.drag = drag;
+                    ctl.grab = drag;
                 });
             });
             tree_body(ui, self.l, self.st, self.scale, self.acts, side);
@@ -74,19 +74,19 @@ impl DockCx<'_> {
 }
 
 /// What a pane header's controls asked for: `mv` -1 / +1 = move the pane one place, `close` = ✕, `pop` = pop out into its own
-/// window (or dock again), `drag` = the header is being dragged (the dock moves the pane).
+/// window (or dock again), `grab` = the header's grip or title is held down (the start of a possible drag, `ui::dock::Drag`).
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
-pub struct Ctl { pub mv: i32, pub close: bool, pub pop: bool, pub drag: bool }
+pub struct Ctl { pub mv: i32, pub close: bool, pub pop: bool, pub grab: bool }
 
-/// The six dots at the start of a pane header: drag them (or the title) to move the pane. True while dragged.
+/// The six dots at the start of a pane header: drag them (or the title) to move the pane. True while held down.
 pub fn drag_grip(ui: &mut egui::Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 22.0), egui::Sense::drag());
-    let resp = resp.on_hover_text("Drag to move this pane: drop it on an edge to split, on a pane to make tabs");
-    let hot = resp.hovered() || resp.dragged();
-    if hot { ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab }); }
+    let resp = resp.on_hover_text("Drag to move this pane: drop it on a pane's edge to split it, on its middle to make tabs, outside the window to pop it out");
+    let hot = resp.hovered() || resp.is_pointer_button_down_on();
+    if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::Grab); }
     let col = if hot { TEXT } else { look::alpha(crate::ui::DIM, 0.6) };
     for (ix, iy) in [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)] { ui.painter().circle_filled(rect.center() + egui::vec2(-2.5 + 5.0 * ix as f32, -5.0 + 5.0 * iy as f32), 1.3, col); }
-    resp.dragged()
+    resp.is_pointer_button_down_on()
 }
 
 /// A pane header's ‹ › (and ✕ for a view) at the right end of its row; call inside a right-to-left layout.

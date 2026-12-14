@@ -58,8 +58,8 @@ impl Ui {
                 }
             });
             // A click on a tab shows it here, in place of the feed ("Chat" brings the feed back); a copy of that tab pulled out
-            // earlier comes back with it. Dragging a tab's label pulls it out as a pane of its own (applied after the frame, where the
-            // dock takes over the drag); dragging "Chat" moves this pane.
+            // earlier comes back with it. A tab's label held down is the start of a possible drag (`dock::Drag`): dropped somewhere,
+            // it becomes a pane of its own; "Chat" held down drags this pane.
             let slot = self.cur_pane;
             match out.tab {
                 Some(None) => { self.chat_tab.remove(&slot); }
@@ -67,9 +67,9 @@ impl Ui {
                 None => {}
             }
             let mut ctl = out.ctl;
-            match out.tab_drag {
-                Some(None) => ctl.drag = true,
-                Some(Some(t)) => { self.tear = Some(Sel::Tab(id.to_string(), t)); if active == Some(t) { self.chat_tab.remove(&slot); } }
+            match out.tab_grab {
+                Some(None) => ctl.grab = true,
+                Some(Some(t)) => self.grab(dock::Held::Tab(id.to_string(), t)),
                 None => {}
             }
             self.take_ctl(ctl);

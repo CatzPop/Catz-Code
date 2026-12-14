@@ -274,13 +274,20 @@ impl Shot {
             if let Some(t) = std::env::args().skip_while(|a| a != "--tab").nth(1).and_then(|t| ui::panes::tab_parse(&t)) { ui.show_chat_tab(t); }
             // `--dock tabs|rows|grid`: the opened views as one tab group / stacked / in a grid (layouts a drag would build).
             let args: Vec<String> = std::env::args().collect();
-            match args.iter().position(|a| a == "--dock").and_then(|i| args.get(i + 1)).map(String::as_str) { Some("tabs") => ui.panes.arrange(egui_tiles::ContainerKind::Tabs), Some("rows") => ui.panes.arrange(egui_tiles::ContainerKind::Vertical), Some("grid") => ui.panes.arrange(egui_tiles::ContainerKind::Grid), _ => {} }
+            match args.iter().position(|a| a == "--dock").and_then(|i| args.get(i + 1)).map(String::as_str) { Some("tabs") => ui.panes.arrange(ui::panes::Arrange::Tabs), Some("rows") => ui.panes.arrange(ui::panes::Arrange::Rows), Some("grid") => ui.panes.arrange(ui::panes::Arrange::Grid), _ => {} }
             self.started = std::time::Instant::now() - std::time::Duration::from_secs(2); // give the feed a moment
             if ui.demo.is_some() { // toasts only live in memory and expire after 4-7 s; the shot is taken ~2.5 s from now
                 b.toast("Session id copied", false);
                 b.toast("That session is still open in another window. Reply there or use the claude.ai link.", true);
             }
             return; // `t` above predates the reset: don't take the shot in this same frame
+        }
+        // `--drag`: the gestures start once the views have settled, and the picture waits for them.
+        match drag_script_state() {
+            Some((false, _)) if t > 3.2 => { if let Some(s) = DRAG_SCRIPT.lock().unwrap().as_mut() { s.armed = true; } ctx.request_repaint(); return; }
+            Some((true, false)) => { self.started = std::time::Instant::now() - std::time::Duration::from_millis(3900); ctx.request_repaint(); return; }
+            Some((false, _)) => return,
+            _ => {}
         }
         if t > 4.5 && !self.asked {
             self.asked = true;
@@ -432,12 +439,40 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); }
 
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) { autoscroll(ctx, raw); }
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) { autoscroll(ctx, raw); drag_script(raw); }
 }
 
 /// Browser-style autoscroll: click the middle button once, move the mouse away from where you clicked and whatever is under the
 /// pointer keeps scrolling (farther = faster, both directions); click again, any other button or Esc stops it.
 /// Done by feeding wheel events into the input, so every scroll area gets it.
+/// `--shot <png> --drag "x1,y1,x2,y2[;x1,y1,x2,y2…]" [--drag-hold]`: pointer gestures fed into the off-screen copy's input (egui
+/// events, never OS input), to check the dock's drags in the real UI: each one presses at 1, glides to 2 and releases (1 = 2: a
+/// click); the dock writes what it did to stderr (`ui::DOCK_TRACE`), and the picture is taken after the last one. `--drag-hold`:
+/// the last one is not released, so the picture shows the drag in flight (ghost + drop outline).
+struct DragScript { moves: Vec<[f32; 4]>, hold: bool, armed: bool, frame: usize, done: bool }
+static DRAG_SCRIPT: std::sync::Mutex<Option<DragScript>> = std::sync::Mutex::new(None);
+/// (armed, done) of the `--drag` script; None = no script.
+fn drag_script_state() -> Option<(bool, bool)> { DRAG_SCRIPT.lock().unwrap().as_ref().map(|s| (s.armed, s.done)) }
+fn drag_script(raw: &mut egui::RawInput) {
+    const GLIDE: usize = 12;
+    let mut g = DRAG_SCRIPT.lock().unwrap();
+    let Some(s) = g.as_mut().filter(|s| s.armed && !s.done) else { return };
+    raw.focused = true; // the copy's window is never active
+    let (k, f) = (s.frame / (GLIDE + 6), s.frame % (GLIDE + 6));
+    s.frame += 1;
+    let Some(m) = s.moves.get(k) else { s.done = true; return };
+    let (a, b) = (egui::pos2(m[0], m[1]), egui::pos2(m[2], m[3]));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    match f {
+        0 => raw.events.push(egui::Event::PointerMoved(a)),
+        1 => raw.events.push(button(a, true)),
+        f if f < GLIDE + 2 => raw.events.push(egui::Event::PointerMoved(a + (b - a) * ((f - 1) as f32 / GLIDE as f32))),
+        f if f == GLIDE + 2 => raw.events.push(egui::Event::PointerMoved(b)),
+        f if f == GLIDE + 3 => if s.hold && k + 1 == s.moves.len() { s.done = true; } else { raw.events.push(button(b, false)); },
+        _ => {}
+    }
+}
+
 fn autoscroll(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::sync::Mutex;
     use std::time::Instant;
@@ -628,6 +663,11 @@ fn main() -> eframe::Result {
     }
     let args: Vec<String> = std::env::args().collect();
     let shot_path = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1).cloned());
+    if let Some(d) = args.iter().position(|a| a == "--drag").and_then(|i| args.get(i + 1)).filter(|_| shot_path.is_some()) {
+        let moves: Vec<[f32; 4]> = d.split(';').filter_map(|m| { let n: Vec<f32> = m.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]]) }).collect();
+        *DRAG_SCRIPT.lock().unwrap() = Some(DragScript { moves, hold: args.iter().any(|a| a == "--drag-hold"), armed: false, frame: 0, done: false });
+        ui::DOCK_TRACE.store(true, Ordering::Relaxed);
+    }
     if shot_path.is_some() {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
         backend::PASSIVE.store(true, Ordering::SeqCst);
