@@ -189,6 +189,8 @@ pub struct Ui {
     sel_mark: HashMap<usize, (u64, Instant)>, // per slot: feed version and time when its chat was opened; older feeds are stale
     /// The last panes (`Prefs::panes`) have been reopened (or there was nothing to reopen).
     sel_restored: bool,
+    /// Finished chats the user hasn't looked at yet (`seen-chats.json`): stamped while a chat is drawn in a focused window.
+    seen: crate::seen::Seen,
     /// Sidebar size factor as the home view has it (for the Settings window's slider) and a change made there, applied after the home view is drawn.
     side_scale_now: f32, set_side_scale: Option<f32>,
     condensed: bool, set_condensed: Option<bool>, // chat density as the ••• menu shows it; a choice made there is applied after the home view is drawn
@@ -290,7 +292,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
     }
 
     /// Open a view where it already is; a chat in the chat pane; anything else in a new pane (`Panes::target`). `Sel::None` closes
@@ -425,6 +427,10 @@ impl Ui {
               st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
             self.condensed = home.state().condensed;
             home.state().git_open = self.panes.views.iter().find_map(|v| if let Sel::Git(p) = v { Some(self.git_project(&snap, p)) } else { None });
+            // finished chats not looked at yet: a dot on their row (no pane open = the inspector shows the picked chat, that counts as looking)
+            if docked == 0 && ui.ctx().input(|i| i.viewport().focused == Some(true)) { if let Some(s) = home.selected().and_then(|id| snap.sessions.iter().find(|s| s.session_id == id)) { self.seen.mark(s); } }
+            self.seen.tick();
+            if demo.is_none() { home.state().unseen = self.seen.unseen(&snap.sessions); } // the home demo marks its own
             let home_snap = snap.clone();
             let exit = crate::home::draw(ui, &home_snap, &mut home, &b, demo.as_deref(), docked, solo, &mut |ui, slot| match slot {
                 crate::home::Slot::Bar => { self.home_bar(ui, &snap); vec![] }
@@ -497,6 +503,8 @@ impl Ui {
         let view = self.panes.views.get(i).cloned().unwrap_or(Sel::None);
         // Every pane has the same ground: black, with a hairline around it.
         ui.painter().rect(ui.max_rect(), 0.0, PANE_FILL, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)), egui::StrokeKind::Inside);
+        // a chat on screen in a window that has focus counts as looked at (the dot for "finished, not seen yet" goes)
+        if let Sel::Session(id) | Sel::Tab(id, _) = &view { if ui.ctx().input(|i| i.viewport().focused == Some(true)) { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { self.seen.mark(s); } } }
         match view {
             Sel::Session(id) => self.detail(ui, snap, &id, cx),
             Sel::New(p) => self.new_chat(ui, snap, &p),

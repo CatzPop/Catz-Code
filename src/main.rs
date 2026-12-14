@@ -9,6 +9,7 @@ mod git;
 mod notify;
 mod prompts;
 mod search;
+mod seen;
 mod worktree;
 mod autostart;
 mod backend;

@@ -93,6 +93,7 @@ pub fn summary_pieces(p: &ProjectBox) -> Vec<(String, Status)> {
     if p.working > 0 { v.push((format!("{} working", p.working), Status::Work)); }
     if p.waiting > 0 { v.push((format!("{} waiting", p.waiting), Status::Wait)); }
     if p.finished > 0 { v.push((format!("{} done", p.finished), Status::Done)); }
+    if p.unseen > 0 { v.push((format!("{} new", p.unseen), Status::Done)); }
     if p.planned > 0 { v.push((format!("{} planned", p.planned), Status::Planned)); }
     if v.is_empty() { v.push(("quiet".into(), Status::Done)); }
     v
@@ -306,7 +307,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 4.0 * k, top);
         // the git badges (right end), then the counts after the name
         let zone_left = rr(pb.git_rect().unwrap_or(pb.new_chat_rect())).min.x;
-        let counts: Vec<(String, Color32)> = [(pb.needs, YOU), (pb.working, BUSY), (pb.waiting, crate::look::CYAN), (pb.finished, alpha(DIM, 0.8)), (pb.planned, MAYBE)].into_iter().filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c)).collect();
+        let counts: Vec<(String, Color32)> = [(pb.needs, YOU), (pb.working, BUSY), (pb.waiting, crate::look::CYAN), (pb.finished, alpha(DIM, 0.8)), (pb.planned, MAYBE)].into_iter().filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c)).chain((pb.unseen > 0).then(|| (format!("{} new", pb.unseen), OK))).collect();
         let counts_w: f32 = counts.iter().map(|(t, _)| (t.len() as f32 * 6.3 + 7.0) * k).sum();
         let name = if pb.name.is_empty() { "Other" } else { &pb.name };
         let nx = r.min.x + 22.0 * k;
@@ -418,10 +419,17 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
                 ui.interact(Rect::from_center_size(c0, vec2(12.0, 12.0) * k), idb.with(("credit", &cb.id)), Sense::hover()).on_hover_text("Runs on API credit (billed to your API key, not your plan)");
                 right -= 14.0 * k;
             }
+            if cb.unseen {
+                // finished since the user last looked at it: a green dot (opening the chat clears it)
+                let c0 = pos2(right - 4.0 * k, cy);
+                p.circle_filled(c0, 3.5 * k, OK);
+                ui.interact(Rect::from_center_size(c0, vec2(12.0, 12.0) * k), idb.with(("unseen", &cb.id)), Sense::hover()).on_hover_text("Finished, not looked at yet");
+                right -= 12.0 * k;
+            }
             let nx = r.min.x + 19.0 * k;
             let (wait, wc) = row_wait(cb);
             if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, FontId::proportional(10.0 * k), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 6.0 * k; }
-            line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot { alpha(TEXT, 0.62) } else { TEXT }, (right - nx).max(20.0 * k));
+            line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(TEXT, 0.62) } else { TEXT }, (right - nx).max(20.0 * k));
         } else {
             let fill = if cb.failed { alpha(c, 0.07) } else { match cb.status { Status::Need => alpha(c, 0.07), Status::Work => alpha(c, 0.05), _ => alpha(c, 0.03) } };
             if cb.selected { crate::look::radial_glow(&p, r.center(), vec2(r.width() * 0.7, r.height() * 1.4), c, 0.10); }
@@ -434,6 +442,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let orb = pos2(r.min.x + 20.0, r.center().y);
             if cb.status == Status::Work && !cb.waiting { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(orb, 6.5 + pulse * 1.5, alpha(c, 0.10 + 0.08 * pulse)); }
             p.circle_filled(orb, 3.6, c);
+            if cb.unseen { p.circle_filled(orb + vec2(5.0, -6.0), 3.0, OK); } // finished, not looked at yet
             let one = r.height() < 30.0;
             let ty = if one { r.center().y } else { r.min.y + 13.0 };
             line(&p, right - 30.0, ty, &cb.age, FontId::proportional(10.0), alpha(DIM, 0.75), 30.0);
@@ -691,12 +700,12 @@ mod tests {
 
     #[test]
     fn summaries_and_subtitles() {
-        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, selected: false, folded: false, git: None, scale: 1.0 };
+        let mut pb = ProjectBox { path: "p".into(), name: "P".into(), rect: Rect::ZERO, bottom: 0.0, needs: 2, working: 0, waiting: 0, finished: 4, planned: 1, unseen: 0, selected: false, folded: false, git: None, scale: 1.0 };
         let v: Vec<String> = summary_pieces(&pb).into_iter().map(|x| x.0).collect();
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
-        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false };
+        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), tokens: Some(12_000), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false };
         assert_eq!(card_sub(&c, false), "ui · opus · 12,000 tokens");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · 12,000 tokens");
     }

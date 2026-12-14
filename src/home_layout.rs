@@ -158,7 +158,7 @@ impl GitLine {
 }
 
 #[derive(Clone, Debug)]
-pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, pub selected: bool, /** its areas and chats are folded away (a click on the row) */ pub folded: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
+pub struct ProjectBox { pub path: String, pub name: String, /** the project's row (`P_H` high) */ pub rect: Rect, /** y where its last chat row ends (the project's whole group is `rect.min.y..bottom`) */ pub bottom: f32, pub needs: usize, pub working: usize, /** chats waiting on something that isn't you */ pub waiting: usize, pub finished: usize, pub planned: usize, /** finished chats not looked at yet (`ChatBox.unseen`) */ pub unseen: usize, pub selected: bool, /** its areas and chats are folded away (a click on the row) */ pub folded: bool, /** None = not in a git repo (no badges on the row) */ pub git: Option<GitLine>, /** the sidebar's size factor the row was built with (1.0 in status mode) */ pub scale: f32 }
 impl ProjectBox {
     fn k(&self) -> f32 { if self.scale > 0.0 { self.scale } else { 1.0 } }
     fn git_w(&self) -> f32 { self.git.as_ref().map_or(0.0, |g| g.zone_w() * self.k()) }
@@ -206,6 +206,8 @@ pub struct ChatBox {
     pub changed: usize,
     /// The chat runs on the API credit (its process has the key): a small gold diamond on the card.
     pub credit: bool,
+    /// Finished since the user last looked at it: a green dot and a bright title.
+    pub unseen: bool,
 }
 
 /// The "Happening now" card next to an active chat.
@@ -339,6 +341,8 @@ pub struct HomeState {
     pub terms: crate::ui::terminal_view::TermsUi,
     /// The project whose Git pane is open (set by the app each frame; the tree lights its git line).
     pub git_open: Option<String>,
+    /// Finished chats the user hasn't looked at since they finished (`seen::Seen`, filled by the app each frame): a dot on their row.
+    pub unseen: HashSet<String>,
     /// Code tab: the file picked per chat, and the tool call each running chat is typing (set by the app each frame).
     pub code: crate::ui::code_view::CodeUi,
     pub code_live: std::sync::Arc<HashMap<String, crate::chat::LiveView>>,
@@ -653,7 +657,7 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
         status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st, c.k), close: close_rect(s, it.status, failed, rect, c.st, c.k), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work && !waiting), tokens: s.tokens_total.or(s.tokens_today.map(|(a, b)| a + b)), model: s.model.clone(),
-        selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()), changed: c.snap.uncommitted.get(&s.session_id).copied().unwrap_or(0), credit: s.credit,
+        selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()), changed: c.snap.uncommitted.get(&s.session_id).copied().unwrap_or(0), credit: s.credit, unseen: c.st.unseen.contains(&s.session_id),
     }
 }
 
@@ -713,12 +717,12 @@ pub fn fit_width(l: &Layout, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
     let k = l.k();
     let mut w = 0.0f32;
     for c in &l.chats {
-        let badge = if c.changed > 0 { 30.0 * k } else { 0.0 } + if c.credit { 14.0 * k } else { 0.0 };
+        let badge = if c.changed > 0 { 30.0 * k } else { 0.0 } + if c.credit { 14.0 * k } else { 0.0 } + if c.unseen { 12.0 * k } else { 0.0 };
         w = w.max(c.rect.min.x + 19.0 * k + measure(&c.title, 12.0 * k, false) + badge + (5.0 + SIDE_X) * k);
     }
     for a in &l.areas { w = w.max(a.rect.min.x + 2.0 * k + measure(&a.label.to_uppercase(), 9.5 * k, true) + 30.0 * k + SIDE_X * k); }
     for p in &l.projects {
-        let n = [p.needs, p.working, p.waiting, p.finished, p.planned].iter().filter(|n| **n > 0).count() as f32;
+        let n = [p.needs, p.working, p.waiting, p.finished, p.planned, p.unseen].iter().filter(|n| **n > 0).count() as f32;
         let name = if p.name.is_empty() { "Other" } else { &p.name };
         let git = p.git.as_ref().map_or(0.0, |g| g.zone_w() * k);
         w = w.max(p.rect.min.x + 22.0 * k + measure(name, 12.5 * k, true) + 8.0 * k + n * 14.0 * k + git + 12.0 * k + SIDE_X * k);
@@ -784,7 +788,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
             }
         }
         let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
-        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, selected, folded, git, scale: k };
+        let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, unseen: items.iter().filter(|it| c.st.unseen.contains(&it.s.session_id)).count(), selected, folded, git, scale: k };
         if !key.is_empty() { l.news.push(NewBox { project: key.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
         y += P_GAP * k;
@@ -793,7 +797,7 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
     for (qk, n) in &quiet {
         let prect = Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, P_H * k));
         let git = c.snap.git.get(qk).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
-        let pb = ProjectBox { path: qk.clone(), name: n.clone(), rect: prect, bottom: prect.max.y, needs: 0, working: 0, waiting: 0, finished: 0, planned: planned_parts(c.snap, qk).len(), selected: c.st.sel_project.as_deref() == Some(qk.as_str()), folded: false, git, scale: k };
+        let pb = ProjectBox { path: qk.clone(), name: n.clone(), rect: prect, bottom: prect.max.y, needs: 0, working: 0, waiting: 0, finished: 0, planned: planned_parts(c.snap, qk).len(), unseen: 0, selected: c.st.sel_project.as_deref() == Some(qk.as_str()), folded: false, git, scale: k };
         if !qk.is_empty() { l.news.push(NewBox { project: qk.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
         y += (P_STEP + P_GAP) * k;
@@ -855,7 +859,7 @@ mod tests {
     fn project_drop_positions() {
         let mut l = Layout::default();
         for (i, n) in ["a", "b", "c"].iter().enumerate() {
-            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, selected: false, folded: false, git: None, scale: 1.0 });
+            l.projects.push(ProjectBox { path: n.to_string(), name: n.to_string(), rect: Rect::from_min_size(pos2(0.0, i as f32 * 100.0), vec2(200.0, 80.0)), bottom: i as f32 * 100.0 + 80.0, needs: 0, waiting: 0, working: 0, finished: 0, planned: 0, unseen: 0, selected: false, folded: false, git: None, scale: 1.0 });
         }
         assert_eq!(l.project_drop("a", 140.0).map(|x| x.0), Some(Some("c".into())));
         assert_eq!(l.project_drop("a", 500.0).map(|x| x.0), Some(None));
@@ -1201,6 +1205,21 @@ mod tests {
         let f = &l.fibres[0];
         assert_eq!(f.at(0.0), f.from);
         assert_eq!(f.at(1.0), f.to);
+    }
+
+    #[test]
+    fn unseen_chats_get_their_dot_and_their_project_counts_them() {
+        let snap = home_demo::demo_snapshot();
+        let s = snap.sessions.iter().find(|x| x.live && x.level == Level::Ready).unwrap();
+        let mut st = HomeState { mode: Mode::Tree, ..Default::default() };
+        st.unseen.insert(s.session_id.clone());
+        let l = build(&snap, &HashMap::new(), &st, 900.0, home_demo::NOW);
+        assert!(l.chats.iter().all(|c| c.unseen == (c.id == s.session_id)));
+        let c = l.chats.iter().find(|c| c.unseen).unwrap();
+        assert!(l.projects.iter().all(|p| p.unseen == (p.path == c.project) as usize), "only its project counts one");
+        st.folded.insert(c.project.clone());
+        let f = build(&snap, &HashMap::new(), &st, 900.0, home_demo::NOW);
+        assert_eq!(f.projects.iter().find(|p| p.path == c.project).unwrap().unseen, 1, "a folded project still says it has a new one");
     }
 
     #[test]
