@@ -54,6 +54,13 @@ impl egui_tiles::Behavior<Pane> for Behavior<'_, '_> {
     fn on_edit(&mut self, _: egui_tiles::EditAction) { self.edited = true; }
 }
 
+/// Is the pointer outside the window (or gone)? `content_rect` is read first: calling it inside `ctx.input` locks the context
+/// twice, which froze the app on every pane drag.
+fn pointer_outside(ctx: &egui::Context) -> bool {
+    let win = ctx.content_rect();
+    ctx.input(|inp| inp.pointer.latest_pos().is_none_or(|p| !win.contains(p)))
+}
+
 impl Ui {
     /// What a tab strip (and a popped-out window's title bar) calls slot `i`.
     pub(super) fn view_title(&self, snap: &Snapshot, i: usize) -> String {
@@ -105,7 +112,7 @@ impl Ui {
         let ctx = ui.ctx().clone();
         match tree.dragged_id(&ctx).and_then(|t| tree.tiles.get_pane(&t).copied()) {
             Some(Pane::Slot(i)) => {
-                let outside = ctx.input(|inp| inp.pointer.latest_pos().is_none_or(|p| !ctx.content_rect().contains(p)));
+                let outside = pointer_outside(&ctx);
                 if ctx.input(|inp| inp.pointer.any_released()) { if outside || self.drag_outside { self.pane_act = Some((Pane::Slot(i), crate::home::Ctl { pop: true, ..Default::default() })); } self.drag_outside = false; } else { self.drag_outside = outside; }
             }
             _ => self.drag_outside = false,
@@ -249,5 +256,17 @@ mod tests {
         // what `Ui::dock` reads on the release frame to pop the pane out
         assert!(ctx.input(|inp| inp.pointer.any_released()));
         assert_eq!(p.tree.dragged_id(&ctx).and_then(|t| p.tree.tiles.get_pane(&t).copied()), Some(Pane::Slot(i)));
+    }
+
+    /// `Ui::dock` asks this every frame of a pane drag; it once locked the context twice and hung the app.
+    #[test]
+    fn pointer_outside_doesnt_deadlock() {
+        let ctx = egui::Context::default();
+        let mut seen = vec![];
+        for ev in [Event::PointerMoved(pos2(600.0, 300.0)), Event::PointerMoved(pos2(1500.0, 300.0))] {
+            let input = RawInput { screen_rect: Some(SCREEN), events: vec![ev], ..Default::default() };
+            ctx.run_ui(input, |ui| seen.push(super::pointer_outside(ui.ctx()))).drop_without_applying_deltas();
+        }
+        assert_eq!(seen, [false, true]);
     }
 }
