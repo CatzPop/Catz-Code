@@ -811,6 +811,12 @@ mod tests {
         use super::{parse_recap, Extras, ExtraKind as K};
         assert_eq!(parse_recap("- Added the Save button.\n\n* cargo test passes (302).\nline 3: The click itself is untested.\nA fourth line."), Some("Added the Save button.\ncargo test passes (302).\nThe click itself is untested.".into()));
         assert_eq!(parse_recap("  \n"), None);
+        use super::{parse_area, area_question};
+        assert_eq!(parse_area("`UI/Home`"), Some("UI/Home".into()));
+        assert_eq!(parse_area("\nArea: Phone\n"), Some("Phone".into()));
+        assert_eq!(parse_area("None."), Some(String::new()), "none fits: remembered, so it isn't asked again");
+        assert_eq!(parse_area(""), None);
+        assert!(area_question("Fix the QR page", &["Phone".into(), "UI/Home".into()]).contains("Areas:\nPhone\nUI/Home\n\nChat title: Fix the QR page"));
         let mut x = Extras::default();
         assert_eq!(x.get_or_queue(K::Recap, "c1", 7, false, || unreachable!()), None, "helpers off: nothing is queued");
         assert_eq!(x.get_or_queue(K::Recap, "c1", 7, true, || "q7".into()), None);
