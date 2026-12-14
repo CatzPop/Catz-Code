@@ -227,7 +227,7 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl F
             let r = look::seg_item_sense(ui, "Chat", active.is_none(), None, sense).on_hover_text(if grab { "The chat itself. Drag to move this pane." } else { "The chat itself" });
             if r.clicked() && active.is_some() { o.tab = Some(None); }
             if grab && r.is_pointer_button_down_on() { o.tab_grab = Some(None); }
-            for t in Tab::ALL {
+            for t in Tab::SHOWN {
                 let r = look::seg_item_sense(ui, t.label(), active == Some(t), None, sense);
                 let r = if grab { r.on_hover_text("Click to show it here. Drag it onto a pane to dock it there as a pane of its own, or out of the window to pop it out.") } else { r };
                 if r.clicked() && active != Some(t) { o.tab = Some(Some(t)); }
@@ -297,7 +297,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
         egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(egui::Margin { left: 16, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                for t in Tab::ALL { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } }
+                for t in Tab::SHOWN { if look::seg_item(ui, t.label(), st.tab == t, None).clicked() { out.push(HomeAction::SetTab(t)); } }
             });
         });
     }
