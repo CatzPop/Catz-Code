@@ -42,6 +42,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let n = v["sessions"].as_array().map_or(0, |a| a.len());
     check("state", st.contains("200") && v["ready"] == true, format!("{st} · {n} sessions"));
     check("state never carries the API key", crate::anthropic::stored_key_absent_from(&body), String::new());
+    check("state has each chat's status and wait, and each project's git slot", v["sessions"].as_array().is_none_or(|a| a.iter().all(|s| s["status"].is_string() && s.get("wait").is_some() && s["credit"].is_boolean())) && v["projects"].as_array().is_none_or(|a| a.iter().all(|p| p.get("git").is_some() && p["git"].get("files").is_none())), String::new());
     check("state has links/topics/plans/console", v["links"].is_array() && v["topics"].is_object() && v["plans"].is_object() && v["console"].is_object(), String::new());
     let (st, _) = get(&format!("/api/feed?t={t}&id=..%2F..%2Fsecret"));
     check("bad id refused", st.contains("404"), st);
@@ -50,6 +51,8 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let f: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let items = f["items"].as_array().map_or(0, |a| a.len());
         check("feed", st.contains("200") && f["key"].is_string(), format!("{st} · {items} items · {}", f["head"]["name"]));
+        check("feed head has the Activity facts, status and subagents", f["head"]["facts"].as_array().is_some_and(|a| a.first().is_some_and(|x| x[0] == "Status")) && f["head"]["status"].is_string() && f["head"]["subagents"].is_array(), String::new());
+        check("feed never carries the API key", crate::anthropic::stored_key_absent_from(&body), String::new());
         let key = f["key"].as_str().unwrap_or("");
         let (_, body) = get(&format!("/api/feed?t={t}&id={id}&since={key}"));
         let f2: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
