@@ -196,7 +196,12 @@ impl Backend {
         let (area, from_line) = self.topics.lock().unwrap().step_area(project, step.area.as_deref(), stage);
         self.file_chat(sid, project, &area);
         if let Some(n) = remapped { self.file_chat(n, project, &area); }
-        if !from_line { self.toast(format!("Step {} has no Area: line; its chat is filed under \"{area}\"", step.id), true); }
+        if !from_line {
+            self.toast(format!("Step {} has no Area: line; its chat is filed under \"{area}\"", step.id), true);
+            // Filed by a guess: with the helpers on, the model may still move it to the area that fits (`build_state`).
+            chat_meta_set(sid, json!({ "topicGuess": true }));
+            if let Some(n) = remapped { chat_meta_set(n, json!({ "topicGuess": true })); }
+        }
     }
 
     /// Some(true) while the chat is mid-turn (or has a prompt open / input queued), Some(false) when a message may be handed over
@@ -351,7 +356,7 @@ impl Backend {
         let (id, project, path) = (id.to_string(), project.to_string(), crate::topics::normalize(path));
         self.job(move |s| {
             if !path.is_empty() && !s.topics.lock().unwrap().exists(&project, &path) { s.toast("That topic doesn't exist", true); return; }
-            chat_meta_set(&id, json!({ "topic": path, "topicProject": project }));
+            chat_meta_set(&id, json!({ "topic": path, "topicProject": project, "topicGuess": false })); // the user's own choice: never refiled
             s.feed_key.lock().unwrap().clear(); s.poke(); (s.repaint)();
         });
     }
@@ -663,12 +668,25 @@ impl Backend {
         // Chats nobody has filed (ours, or finished ones; no `topic` in their meta, not even ""): once named, file by the best area match. A chat the user filed is never touched.
         let mut auto_filed: HashMap<String, String> = HashMap::new();
         if !PASSIVE.load(Ordering::Relaxed) {
-            for s in out.iter().filter(|s| (s.is_our_chat || !s.live) && all_meta[&s.session_id].get("topic").is_none() && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
+            for s in out.iter().filter(|s| (s.is_our_chat || !s.live) && (all_meta[&s.session_id].get("topic").is_none() || all_meta[&s.session_id]["topicGuess"] == true) && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
                 let Some(key) = project_key(&projects, &s.cwd) else { continue };
                 let learned: Vec<(&str, &str)> = out.iter().filter(|o| o.session_id != s.session_id && project_key(&projects, &o.cwd).as_deref() == Some(key.as_str()))
                     .filter_map(|o| vstr(&all_meta[&o.session_id], "topic").filter(|t| !t.is_empty()).map(|t| (t, o.name.as_str()))).collect();
                 let title = match vstr(&all_meta[&s.session_id], "firstName").filter(|f| *f != s.name.as_str()) { Some(f) => format!("{} {f}", s.name), None => s.name.clone() }; // the first message names the chat too
-                if let Some(area) = topics.suggest(&key, &title, &learned) { self.file_chat(&s.session_id, &key, &area); auto_filed.insert(s.session_id.clone(), area); }
+                let guessed = all_meta[&s.session_id]["topicGuess"] == true; // a step chat filed under a guess: the word match was already used
+                if let Some(area) = (!guessed).then(|| topics.suggest(&key, &title, &learned)).flatten() { self.file_chat(&s.session_id, &key, &area); auto_filed.insert(s.session_id.clone(), area); continue; }
+                // No word match: with the helpers on, the model picks from the project's areas, once per title. Only chats active lately (not every old one after a restart).
+                let paths = topics.paths(&key);
+                if paths.is_empty() || !(s.live || now - s.last_ts < RECAP_FRESH_MS) { continue; }
+                let akey = reply_key(&format!("{title}\n{}", paths.join("\n")));
+                let ans = self.extras.lock().unwrap().get_or_queue(ExtraKind::Area, &s.session_id, akey, extras, || area_question(&title, &paths));
+                match ans {
+                    // An area that still exists; "" = it found none (a guessed one then stays where it is).
+                    Some(a) => if let Some(area) = (!a.is_empty()).then(|| topics.canonical(&key, &a)).flatten() {
+                        self.file_chat(&s.session_id, &key, &area); if guessed { chat_meta_set(&s.session_id, json!({ "topicGuess": false })); } auto_filed.insert(s.session_id.clone(), area);
+                    } else if guessed { chat_meta_set(&s.session_id, json!({ "topicGuess": false })); },
+                    None => if extras { self.pump_extras(); },
+                }
             }
         }
         let chat_topics: HashMap<String, String> = out.iter().filter_map(|s| {

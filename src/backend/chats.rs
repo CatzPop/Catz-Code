@@ -110,8 +110,8 @@ pub(super) fn notes_file() -> PathBuf { data_dir().join("chat-notes.json") }
 pub(super) const RECAP_FRESH_MS: f64 = 2.0 * 3600e3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ExtraKind { Recap }
-impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap => "recaps" } } }
+pub(super) enum ExtraKind { Recap, /** which of its project's areas a chat belongs in ("" = none fits) */ Area }
+impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap => "recaps", ExtraKind::Area => "areas" } } }
 
 /// id -> (hash of what was asked, the answer) per kind; `failed` = asked, no usable answer (not asked again for the same thing).
 #[derive(Default)]
@@ -121,7 +121,7 @@ impl Extras {
     pub(super) fn load() -> Self { Self::from_json(&read_json(&notes_file()).unwrap_or(json!({}))) }
     pub(super) fn from_json(v: &Value) -> Self {
         let mut known = HashMap::new();
-        for kind in [ExtraKind::Recap] {
+        for kind in [ExtraKind::Recap, ExtraKind::Area] {
             for (id, e) in v.get(kind.tag()).and_then(Value::as_object).into_iter().flatten() {
                 if let (Some(k), Some(t)) = (vstr(e, "k").and_then(|k| k.parse().ok()), vstr(e, "t")) { known.insert((kind, id.clone()), (k, t.to_string())); }
             }
@@ -160,6 +160,19 @@ pub(super) fn parse_recap(out: &str) -> Option<String> {
     let lines: Vec<String> = out.lines().map(|l| l.trim().trim_start_matches(['-', '*', '•', ' ']).trim()).map(|l| l.strip_prefix("line 1:").or(l.strip_prefix("line 2:")).or(l.strip_prefix("line 3:")).unwrap_or(l).trim())
         .filter(|l| !l.is_empty()).take(3).map(|l| clip(l, 160)).collect();
     if lines.is_empty() { None } else { Some(lines.join("\n")) }
+}
+
+const AREA_PROMPT: &str = "You file a chat under one of a project's areas. You get the list of areas (one path per line; \"/\" separates an area from its sub-area) and the chat's title. Answer with ONE line and nothing else: one path from the list, copied exactly as written, or the word none when no area clearly fits. Never invent or change an area. Prefer the most specific area that fits.";
+
+pub(super) fn area_question(title: &str, paths: &[String]) -> String {
+    format!("Areas:\n{}\n\nChat title: {}\n\nArea:", paths.iter().take(80).cloned().collect::<Vec<_>>().join("\n"), clip(title, 200))
+}
+
+/// The model's pick -> the area path as it wrote it ("" = none fits). The caller checks that the area exists.
+pub(super) fn parse_area(out: &str) -> Option<String> {
+    let l = out.lines().map(|l| l.trim().trim_matches(|c: char| "*`\"'<>. ".contains(c))).find(|l| !l.is_empty())?;
+    let l = l.strip_prefix("Area:").or(l.strip_prefix("area:")).unwrap_or(l).trim();
+    Some(if l.eq_ignore_ascii_case("none") { String::new() } else { clip(l, 120) })
 }
 
 // ---- triage of a failed check ----
@@ -286,7 +299,10 @@ impl Backend {
         let me = self.arc();
         std::thread::spawn(move || {
             // The cap share may have been reached since it was queued.
-            let res = if extras_on() { match kind { ExtraKind::Recap => ask_small(crate::anthropic::TEST_MODEL, RECAP_PROMPT, &text, 140).and_then(|t| parse_recap(&t)) } } else { None };
+            let res = if extras_on() { match kind {
+                ExtraKind::Recap => ask_small(crate::anthropic::TEST_MODEL, RECAP_PROMPT, &text, 140).and_then(|t| parse_recap(&t)),
+                ExtraKind::Area => ask_small(crate::anthropic::TEST_MODEL, AREA_PROMPT, &text, 30).and_then(|t| parse_area(&t)),
+            } } else { None };
             let shown: HashSet<String> = me.snapshot.read().unwrap().sessions.iter().map(|s| s.session_id.clone()).collect();
             let mut x = me.extras.lock().unwrap();
             let at = (kind, id.clone());
@@ -294,7 +310,7 @@ impl Backend {
                 Some(t) => {
                     x.known.insert(at.clone(), (key, t));
                     x.failed.remove(&at);
-                    if !shown.is_empty() { x.known.retain(|(k, i), _| *k != ExtraKind::Recap || shown.contains(i)); } // chats no longer listed
+                    if !shown.is_empty() { x.known.retain(|(_, i), _| shown.contains(i)); } // chats no longer listed
                     write_json(&notes_file(), &x.to_json());
                 }
                 None => { x.failed.insert(at, key); }
