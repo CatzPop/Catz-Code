@@ -2,7 +2,8 @@
 // the total size. No painting, no IO, no locks (look: mockups/board-deps-2.html #1 "Metro"). The painter adds its scroll offset
 // (long boards scroll sideways: `Metro::size` is the content size).
 //
-// Column = 0 for a step without needs, else 1 + the deepest need's column. Rows (the part that takes care):
+// Column = 0 for a step without needs, else 1 + the deepest need's column (`build_parts`: the same inside each part of the time line,
+// done / now / next / later, the parts side by side). Rows (the part that takes care):
 //  * a chain stays on one row: a step takes the (lower) median row of its needs when that cell is free;
 //  * steps that lead on (the "trunk") are placed first, siblings centred on the parent's row; dead-end steps and roots that only
 //    feed dead ends are placed after, on their need's row when free, else below the trunk's band, so the chains stay in the middle;
@@ -75,6 +76,8 @@ pub struct Metro {
     pub size: Vec2,
     /// `(step, need)` pairs that were dropped: unknown id, a step needing itself, or closing a cycle.
     pub bad: Vec<(u32, u32)>,
+    /// `(part, first column, last column)` of each part that has a step, left to right (`build_parts`; one part 0 from `build`).
+    pub parts: Vec<(u8, usize, usize)>,
 }
 
 impl Metro {
@@ -189,20 +192,25 @@ impl Place<'_> {
     }
 }
 
-fn visit(i: usize, needs: &mut [Vec<usize>], state: &mut [u8], col: &mut [usize], ids: &[u32], bad: &mut Vec<(u32, u32)>) {
+fn visit(i: usize, needs: &mut [Vec<usize>], state: &mut [u8], order: &mut Vec<usize>, ids: &[u32], bad: &mut Vec<(u32, u32)>) {
     state[i] = 1;
     let mut keep = vec![];
     for j in needs[i].clone() {
         if state[j] == 1 { bad.push((ids[i], ids[j])); continue; }
-        if state[j] == 0 { visit(j, needs, state, col, ids, bad); }
+        if state[j] == 0 { visit(j, needs, state, order, ids, bad); }
         keep.push(j);
     }
-    col[i] = keep.iter().map(|&j| col[j] + 1).max().unwrap_or(0);
     needs[i] = keep;
     state[i] = 2;
+    order.push(i);
 }
 
-pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro {
+pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro { build_parts(steps, &|_| 0, g) }
+
+/// The timeline map: `part(id)` puts each step in a part of the time line (0 done, 1 now, 2 next, 3 later); the parts run left to
+/// right, each over its own columns (`Metro::parts`), and inside a part a step still sits right of what it needs. A step that needs
+/// a step of a later part moves into that part (lines always run left to right).
+pub fn build_parts(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, g: &Geom) -> Metro {
     let mut ids: Vec<u32> = vec![];
     let mut idx: HashMap<u32, usize> = HashMap::new();
     let mut raw: Vec<&Vec<u32>> = vec![];
@@ -224,8 +232,24 @@ pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro {
             }
         }
     }
-    let (mut col, mut state) = (vec![0usize; n], vec![0u8; n]);
-    for i in 0..n { if state[i] == 0 { visit(i, &mut needs, &mut state, &mut col, &ids, &mut bad); } }
+    let (mut state, mut order) = (vec![0u8; n], vec![]);
+    for i in 0..n { if state[i] == 0 { visit(i, &mut needs, &mut state, &mut order, &ids, &mut bad); } }
+    // `order` lists needs before the steps that need them. Part = own part, or a later one a need is in.
+    let mut ph = vec![0u8; n];
+    for &i in &order { ph[i] = needs[i].iter().map(|&j| ph[j]).fold(part(ids[i]), u8::max); }
+    // Columns: part by part, each starting right of the one before; inside a part, 1 + the deepest need of the same part.
+    let mut col = vec![0usize; n];
+    let mut parts: Vec<(u8, usize, usize)> = vec![];
+    let mut start = 0usize;
+    for p in ph.iter().copied().collect::<std::collections::BTreeSet<u8>>() {
+        let mut last = start;
+        for &i in order.iter().filter(|&&i| ph[i] == p) {
+            col[i] = needs[i].iter().map(|&j| col[j] + 1).fold(start, usize::max);
+            last = last.max(col[i]);
+        }
+        parts.push((p, start, last));
+        start = last + 1;
+    }
     let mut deps: Vec<Vec<usize>> = vec![vec![]; n];
     for i in 0..n { for &j in &needs[i] { deps[j].push(i); } }
     // Trunk = a step the board goes on through; not a dead end, not a root that only feeds dead ends.
@@ -235,7 +259,7 @@ pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro {
     let mut p = Place { col: &col, needs: &needs, row: vec![None; n], st: HashMap::new(), blk: HashMap::new(), gap: HashMap::new(), maxrow: None };
     // Phase 1: the trunk, column by column; siblings with the same wish are centred on it.
     for c in 1..=maxc {
-        let here: Vec<usize> = (0..n).filter(|&i| col[i] == c && trunk[i]).collect();
+        let here: Vec<usize> = (0..n).filter(|&i| col[i] == c && trunk[i] && !needs[i].is_empty()).collect();
         for &s in &here { for nd in needs[s].clone() { p.ensure(nd); } }
         let mut v: Vec<(i32, usize)> = here.iter().map(|&s| (p.med(s), s)).collect();
         v.sort();
@@ -301,7 +325,7 @@ pub fn build(steps: &[(u32, Vec<u32>)], g: &Geom) -> Metro {
         nd.below_w = clear(&|w| Metro::below_rect(&c, w, g));
     }
     let size = vec2(2.0 * g.x0 + maxc as f32 * g.col_w, 2.0 * g.y0 + maxr as f32 * g.row_h);
-    Metro { nodes, edges, size, bad }
+    Metro { nodes, edges, size, bad, parts }
 }
 
 /// Drops every need that another need of the same step already leads to (3 -> 5 -> 9 makes "9 needs 3" a repeat), so a board on the
@@ -493,6 +517,27 @@ mod tests {
         let ys: Vec<f32> = m.nodes.iter().map(|n| n.center.y).collect();
         assert_eq!(ys[1] - ys[0], 56.0);
         assert_eq!(ys[2] - ys[1], 56.0);
+    }
+
+    #[test]
+    fn timeline_parts_run_left_to_right() {
+        // demo board: 1 2 3 done, 4-8 now, 10 next, 9 11 later (mockups/board-metro-timeline.html)
+        let part = |id: u32| match id { 1..=3 => 0, 4..=8 => 1, 10 => 2, _ => 3 };
+        let g = Geom::default();
+        let m = build_parts(&reduce(&mockup()), &part, &g);
+        for (id, c) in [(1, 0), (2, 0), (3, 1), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2), (10, 3), (9, 4), (11, 5)] { assert_eq!(cr(&m, id).0, c, "step {id}"); }
+        assert_eq!(m.parts, vec![(0, 0, 1), (1, 2, 2), (2, 3, 3), (3, 4, 5)]);
+        assert_eq!(m.lines_through_stations(), vec![]);
+        assert_eq!(m.labels_on_lines(&g), vec![]);
+        for e in &m.edges { assert!(m.node(e.from).unwrap().center.x < m.node(e.to).unwrap().center.x, "{}->{}", e.from, e.to); }
+        // a done step whose need isn't done moves into that need's part; a part with no step has no columns
+        let m = build_parts(&[(1, vec![]), (2, vec![1])], &|id| if id == 2 { 0 } else { 3 }, &g);
+        assert_eq!(m.parts, vec![(3, 0, 1)]);
+        assert!(m.node(1).unwrap().center.x < m.node(2).unwrap().center.x);
+        // roots that only start in a later part (no needs) never panic and get a row
+        let m = build_parts(&[(1, vec![]), (2, vec![]), (3, vec![2])], &|id| id as u8 - 1, &g);
+        assert_eq!(m.nodes.len(), 3);
+        assert_eq!(m.lines_through_stations(), vec![]);
     }
 
     #[test]
