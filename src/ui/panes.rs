@@ -445,7 +445,7 @@ impl Panes {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({ "views": self.views.iter().map(code).collect::<Vec<_>>(), "float": self.float, "layout": serde_json::to_value(&self.root).unwrap_or(serde_json::Value::Null), "last": self.last })
     }
-    /// From ui-prefs: the `dock` object (a build before 2026-12-14 kept an `egui_tiles` tree there: its views open in one row); else
+    /// From ui-prefs: the `dock` object (the build before this one kept an `egui_tiles` tree there under `tree`: its views open in one row); else
     /// the two panes of an older build (`panes`: views a/b + the column order); else (before panes) the one `lastSel` panel.
     /// Anything that doesn't parse or doesn't add up falls back to the default layout.
     pub fn from_prefs(v: &serde_json::Value) -> Self {
