@@ -377,8 +377,10 @@ impl AutoMem {
     pub fn gate_queue(&mut self, id: u32, ctx: &GateCtx, now: f64) {
         if self.gates.get(&id).is_some_and(|g| g.phase == CheckPhase::Passed) { self.gates.remove(&id); }
         if self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing)) { return; }
+        // A step that waited for another step's fix keeps the time of the failed run: the step that just fixed is the one that "finished last".
+        let waited = self.gates.get(&id).filter(|g| g.phase == CheckPhase::Waiting).map(|g| g.at);
         let g = self.gate_entry(id, ctx, now);
-        g.phase = CheckPhase::Queued; g.command = ctx.command.to_string(); g.at = now;
+        g.phase = CheckPhase::Queued; g.command = ctx.command.to_string(); g.at = waited.unwrap_or(now);
     }
     /// `Checks: shared`: step `id`'s check runs again as it is (the gate said so): back in the queue, whatever it was doing.
     pub fn gate_requeue(&mut self, id: u32, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Queued; g.at = now; } }
@@ -388,7 +390,12 @@ impl AutoMem {
     /// its own on the unfixed tree, and the failure with it.
     pub fn fix_under_way(&self, except: Option<u32>, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
         self.gates.iter().any(|(id, g)| Some(*id) != except && matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)
-            && (now - g.at < FIX_START_MS || matches!(chats.get(id), Some(ChatState::Busy | ChatState::NeedsYou | ChatState::LimitHit)) || self.worked.contains(id) || self.fin.contains_key(id)))
+            && (now - g.at < FIX_START_MS || match chats.get(id) {
+                Some(ChatState::Busy | ChatState::NeedsYou | ChatState::LimitHit) => true,
+                // Just finished: the look asks for its check once it has settled. (A chat that is no longer listed asks for nothing.)
+                Some(ChatState::Finished | ChatState::Failed) => self.worked.contains(id) || self.fin.contains_key(id),
+                None => false,
+            }))
     }
     /// `Checks: shared`: the look asked for step `id`'s check (`GateAct::Check` with a command): it joins the queue. Not yet for a step
     /// that waits for the steps a shared failure went to, while one of them is still at it (or the wait is younger than the settle time).
@@ -411,6 +418,9 @@ impl AutoMem {
     /// `Running`. Only steps waiting right now: a step that asks later waits for the run after this one.
     pub fn next_run(&mut self, b: &Board, limit_secs: u32, now: f64) -> Option<Run> {
         if self.run.is_some() { return None; }
+        // A step set back to "to do", or one that has no check any more, has nothing to run; the rest run the board's command as it is now.
+        self.gates.retain(|id, g| g.phase != CheckPhase::Queued || b.step(*id).is_none() || (b.step(*id).is_some_and(|s| s.status != Status::Todo) && b.check_for(*id).is_some()));
+        for (id, g) in self.gates.iter_mut().filter(|(_, g)| g.phase == CheckPhase::Queued) { if let Some(c) = b.check_for(*id) { g.command = c.to_string(); } }
         let mut queued: Vec<(u32, f64)> = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && b.step(**id).is_some()).map(|(id, g)| (*id, g.at)).collect();
         queued.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         let head = queued.first()?.0;
@@ -422,6 +432,17 @@ impl AutoMem {
         let run = Run { seq: self.run_seq, steps, command, started: now, limit_secs, cancel: Default::default(), warned: false };
         self.run = Some(run.clone());
         Some(run)
+    }
+    /// `next_run`, unless a step is fixing a failed check right now (`fix_under_way`): a run on the tree it is still fixing would
+    /// fail for the steps in it, and they would be blamed for it. The steps wait in the queue and run with the fixed step.
+    pub fn next_run_when_clear(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, limit_secs: u32, now: f64) -> Option<Run> {
+        if self.fix_under_way(None, chats, now) { return None; }
+        self.next_run(b, limit_secs, now)
+    }
+    /// The result of run `seq` is still step `id`'s to take: its gate is the one that run started (running, or being reviewed after it),
+    /// not one a later start of the step made, and not one a newer run stands for.
+    pub fn run_covers(&self, seq: u64, id: u32) -> bool {
+        self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing)) && !self.run.as_ref().is_some_and(|r| r.seq != seq && r.steps.iter().any(|s| s.0 == id))
     }
     /// The run `seq` is over (its command returned or was stopped): the next one may start. `pass_secs` = it passed, in this many seconds.
     pub fn run_end(&mut self, seq: u64, pass_secs: Option<u32>) {
@@ -614,13 +635,29 @@ mod shared_tests {
         assert!(look(&mut m, &chats(C::Busy), 300e3).is_none());
         assert!(look(&mut m, &chats(C::Finished), 301e3).is_none() && phase(&m, 2) == CheckPhase::Waiting, "chat 1 just finished: its check isn't asked for yet");
         let r = look(&mut m, &chats(C::Finished), 301e3 + GATE_SETTLE_MS).expect("one run for both");
-        assert_eq!(r.steps.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(r.steps.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 1], "the step that waited keeps the failed run's time");
         // The step that had the fix is paused for the user instead (nobody is at it any more): the waiting step is checked.
         let mut m = AutoMem::default();
         for id in [1, 2] { m.gate_begin(id, &ctx("cargo test"), 0.0); }
         m.gate_pause(1, "the check still fails after the fixes; already at the top effort on Opus", 0.0);
         m.gate_wait(2, bad(), 0.0);
-        assert_eq!(look(&mut m, &chats(C::Finished), 60e3).map(|r| r.steps), Some(vec![(2, 60e3)]));
+        assert_eq!(look(&mut m, &chats(C::Finished), 60e3).map(|r| r.steps), Some(vec![(2, 0.0)]));
+        // While a step fixes, no run starts at all: a step that finished meanwhile would run on the unfixed tree and be blamed.
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx("cargo test"), 0.0);
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Fixing;
+        m.gate_queue(2, &ctx("cargo test"), 1.0);
+        assert!(m.next_run_when_clear(&b, &chats(C::Busy), 600, 60e3).is_none() && phase(&m, 2) == CheckPhase::Queued);
+        m.gate_queue(1, &ctx("cargo test"), 70e3);
+        assert_eq!(m.next_run_when_clear(&b, &chats(C::Finished), 600, 70e3).map(|r| r.steps), Some(vec![(2, 1.0), (1, 70e3)]));
+        // A step that waited keeps the failed run's time, so the step that fixed counts as the one that finished last.
+        let mut m = AutoMem::default();
+        for id in [1, 2] { m.gate_begin(id, &ctx("cargo test"), 0.0); }
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Fixing;
+        m.gate_wait(2, bad(), 5.0);
+        m.gate_queue(2, &ctx("cargo test"), 99.0);
+        m.gate_queue(1, &ctx("cargo test"), 99.0);
+        assert_eq!((m.gates[&2].at, m.gates[&1].at), (5.0, 99.0));
         // A fix whose chat is gone or failed holds nobody for ever.
         let mut m = AutoMem::default();
         for id in [1, 2] { m.gate_begin(id, &ctx("cargo test"), 0.0); }
@@ -628,6 +665,35 @@ mod shared_tests {
         m.gate_wait(2, bad(), 0.0);
         assert!(m.fix_under_way(Some(2), &chats(C::Failed), 10e3) && !m.fix_under_way(Some(2), &chats(C::Failed), 40e3) && !m.fix_under_way(Some(1), &chats(C::Busy), 40e3));
         assert!(m.fix_under_way(Some(2), &chats(C::LimitHit), 40e3) && m.fix_under_way(Some(2), &chats(C::NeedsYou), 40e3));
+        // Its chat was seen working and is then deleted: nothing is coming from it.
+        gate_look(&mut m, &b, &chats(C::Busy), true, 41e3);
+        assert!(m.fix_under_way(Some(2), &chats(C::Finished), 42e3), "just finished: its check is about to be asked for");
+        assert!(!m.fix_under_way(Some(2), &std::collections::HashMap::from([(2u32, C::Finished)]), 43e3));
+    }
+
+    #[test]
+    fn stale_results_and_reset_steps() {
+        let b = parse(BOARD);
+        let mut m = AutoMem::default();
+        m.gate_queue(1, &ctx("cargo test"), 1.0);
+        m.gate_queue(2, &ctx("cargo test"), 2.0);
+        let r = m.next_run(&b, 600, 10.0).unwrap();
+        assert!(m.run_covers(r.seq, 1) && m.run_covers(r.seq, 2) && !m.run_covers(r.seq, 3));
+        // Step 1 was started afresh during the run and waits again: the old run's result is not its to take.
+        m.gate_reset(1);
+        m.gate_queue(1, &ctx("cargo test"), 20.0);
+        assert!(!m.run_covers(r.seq, 1) && m.run_covers(r.seq, 2));
+        // ...also not once a newer run stands for it.
+        m.run_end(r.seq, Some(60));
+        let r2 = m.next_run(&b, 600, 30.0).unwrap();
+        assert!(!m.run_covers(r.seq, 1) && m.run_covers(r2.seq, 1));
+        m.run_end(r2.seq, None);
+        // A step set back to "to do" is never run (its gate goes); one whose check line was taken out neither. The command is the board's as it is now.
+        let todo = parse(&BOARD.replace("## [~] 2. two", "## [ ] 2. two").replace("Check: npm test\n", "Check: none\n").replace("Check: cargo test", "Check: cargo test --all"));
+        let mut m = AutoMem::default();
+        for id in [1, 2, 3] { m.gate_queue(id, &ctx("cargo test"), id as f64); }
+        let r = m.next_run(&todo, 600, 40.0).unwrap();
+        assert_eq!((r.steps.clone(), r.command.as_str(), m.gates.contains_key(&2), m.gates.contains_key(&3)), (vec![(1, 1.0)], "cargo test --all", false, false));
     }
 
     #[test]

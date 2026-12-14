@@ -266,6 +266,19 @@ pub fn limit(explicit: Option<u32>, usual: Option<u32>) -> Duration {
 /// A run that is well past the usual time (twice it, and at least 3 minutes over): worth telling the user.
 pub fn overdue(elapsed_secs: u64, usual: Option<u32>) -> bool { usual.is_some_and(|u| elapsed_secs > (u as u64 * 2).max(u as u64 + 180)) }
 
+/// The last line of a timed-out check's output when its limit wasn't the default (`mark_timeout`).
+const TIMEOUT_MARK: &str = "[stopped at the check's time limit: ";
+
+/// Note in a timed-out result how long the check was given (only when that isn't `CHECK_TIMEOUT`), for the texts that name it.
+pub fn mark_timeout(r: &mut CheckResult, limit: Duration) {
+    if r.outcome == Outcome::TimedOut && limit != CHECK_TIMEOUT { r.tail = format!("{}\n{TIMEOUT_MARK}{} minutes]", r.tail.trim_end(), limit.as_secs() / 60).trim_start().to_string(); }
+}
+
+/// How many minutes a timed-out check was given: what `mark_timeout` noted, else the default.
+pub fn timed_out_mins(r: &CheckResult) -> u64 {
+    r.tail.lines().last().and_then(|l| l.strip_prefix(TIMEOUT_MARK)).and_then(|l| l.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(CHECK_TIMEOUT.as_secs() / 60)
+}
+
 // ---------- escalation ----------
 
 /// One rung up: effort low -> medium -> high -> xhigh, then the same effort on Opus, then None (pause). No/unknown effort counts as medium
@@ -411,7 +424,7 @@ fn escalate(a: &Attempt, why: &str) -> Action {
 pub fn fix_prompt(command: &str, r: &CheckResult, round: u32) -> String {
     let what = match &r.outcome {
         Outcome::Exited(c) => format!("failed (exit code {c})"),
-        Outcome::TimedOut => format!("did not finish within {} minutes and was stopped", CHECK_TIMEOUT.as_secs() / 60),
+        Outcome::TimedOut => format!("did not finish within {} minutes and was stopped", timed_out_mins(r)),
         Outcome::NotStarted(m) => format!("could not start: {m}"),
     };
     let tail = if r.tail.trim().is_empty() { "(no output)" } else { r.tail.as_str() };
@@ -689,6 +702,20 @@ mod tests {
         // One step, or none: no choice to make.
         assert_eq!(blame(&failed(&["src/zzz.rs"]), &two[..1]), [1]);
         assert!(blame(&failed(&[]), &[]).is_empty());
+    }
+
+    #[test]
+    fn timeout_texts_name_the_limit_that_was_used() {
+        let mut r = res(Outcome::TimedOut, &[]);
+        mark_timeout(&mut r, CHECK_TIMEOUT);
+        assert_eq!((r.tail.as_str(), timed_out_mins(&r)), ("boom", 10), "the default limit leaves the output as it is");
+        assert!(fix_prompt("cargo test", &r, 1).contains("did not finish within 10 minutes"));
+        mark_timeout(&mut r, Duration::from_secs(25 * 60));
+        assert_eq!((r.tail.as_str(), timed_out_mins(&r)), ("boom\n[stopped at the check's time limit: 25 minutes]", 25));
+        assert!(fix_prompt("cargo test", &r, 1).contains("did not finish within 25 minutes"));
+        let mut failed_run = failed(&[]);
+        mark_timeout(&mut failed_run, Duration::from_secs(60));
+        assert_eq!(failed_run.tail, "boom", "only a timeout is marked");
     }
 
     #[test]

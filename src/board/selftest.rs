@@ -486,9 +486,9 @@ Files: `ui.rs` if needed
                 else { m.gate_begin(id, &ctx, now); begun.push(id); }
             }
             if !b.shared_checks { return (None, begun); }
-            m.requeue_restarted(|id| b.check_for(id).is_some(), chats, now);
+            m.requeue_restarted(|id| b.check_for(id).is_some() && b.step(id).is_some_and(|s| s.status != Status::Todo), chats, now);
             let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
-            (m.next_run(b, limit, now), begun)
+            (m.next_run_when_clear(b, chats, limit, now), begun)
         }
         // The chats of steps 1 and 2 work, then finish together: what the tick after the settle time starts.
         fn both_finish(mut m: AutoMem, b: &Board, now: f64) -> (AutoMem, Option<Run>, Vec<u32>) {
@@ -562,7 +562,7 @@ Files: `ui.rs` if needed
         let tq = tf + 300e3;
         check("...nor while another chat of the project works", tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Busy), tq).0.is_none() && ph(&m, 2) == Some(P::Waiting));
         let r = got(tick(&mut m, &sh, &all(C::Finished, C::Finished, C::Finished), tq + g).0);
-        check("shared: when the fixed step and the one that waited are asked again in the same look (another chat worked until then), the next run stands for both", run_ids(&r) == [1, 2] && r.steps.iter().all(|x| x.1 == tq + g) && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Running));
+        check("shared: once the fix is in, one run stands for the fixed step and the one that waited (which keeps the failed run's time, so the fixed step counts as finished last)", run_ids(&r) == [2, 1] && r.steps[0].1 < r.steps[1].1 && r.steps[1].1 == tq + g && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Running));
         m.run_end(r.seq, Some(480));
         check("...and when it passes both are done, the fix round of the one that had the failure still counted", pass(&mut m, &sh, 1, tq + 2.0 * g) == G::Done && pass(&mut m, &sh, 2, tq + 2.0 * g) == G::Done && (m.gates[&1].attempt.fixes, m.gates[&2].attempt.fixes) == (1, 0) && m.pass_secs == [480]);
         let ta = tq + 3.0 * g;
