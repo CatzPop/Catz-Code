@@ -397,6 +397,21 @@ Files: `ui.rs` if needed
         gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3);
         check("reviewer: a plain step with no check is gated too (empty command)", gate_look_j(&mut m, &wb, &two(C::Finished), true, true, now + 1e3 + g) == vec![GateAct::Check { id: 1, command: String::new() }, GateAct::Check { id: 2, command: String::new() }]);
         let nctx = || GateCtx { effort: Some("medium"), model: None, files: Some(&files), command: "" };
+        // A follow-up in the chat of a step that was already [x] (no gate left: finished before a restart, or ticked off by hand).
+        let wb_done = parse(&wb.raw.replace("[~] 2.", "[x] 2."));
+        let mut m = AutoMem::default();
+        gate_look_j(&mut m, &wb_done, &two(C::Busy), true, true, now);
+        gate_look_j(&mut m, &wb_done, &two(C::Finished), true, true, now + 1e3);
+        check("reviewer: a follow-up in a finished step's chat isn't reviewed", gate_look_j(&mut m, &wb_done, &two(C::Finished), true, true, now + 1e3 + g) == vec![GateAct::Check { id: 1, command: String::new() }] && m.follow_up(2) && !m.follow_up(1));
+        let mut m = AutoMem::default();
+        gate_look_j(&mut m, &wb, &two(C::Busy), true, true, now);
+        gate_look_j(&mut m, &wb_done, &two(C::Busy), true, true, now + 1e3);
+        gate_look_j(&mut m, &wb_done, &two(C::Finished), true, true, now + 2e3);
+        check("...but a step its chat ticked off during the turn is", !m.follow_up(2) && gate_look_j(&mut m, &wb_done, &two(C::Finished), true, true, now + 2e3 + g).contains(&GateAct::Check { id: 2, command: String::new() }));
+        let mut m = AutoMem::default();
+        gate_look_j(&mut m, &gb_done, &one(C::Busy), true, true, now);
+        gate_look_j(&mut m, &gb_done, &one(C::Finished), true, true, now);
+        check("...and a done step's own check still runs after a follow-up, marked as one", gate_look_j(&mut m, &gb_done, &one(C::Finished), true, true, now + g) == run() && m.follow_up(1));
         let mut m = AutoMem::default();
         m.gate_begin(2, &nctx(), now);
         check("reviewer: only a running gate moves on to the review", m.gate_reviewing(2, now) && m.gates[&2].phase == CheckPhase::Reviewing && !m.gate_reviewing(2, now) && !m.gate_reviewing(7, now));

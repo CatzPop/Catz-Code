@@ -211,6 +211,8 @@ impl Backend {
         let step = board.step(id)?;
         let vouched = !command.trim().is_empty() || step.worktree || step.status == Status::Done;
         if !judge_on() { return (!vouched).then(|| V::Unavailable("the API key is off".into())); }
+        // A follow-up in the chat of a step that was already done (its check ran again, as always): its last message isn't about finishing the step.
+        if step.status == Status::Done && self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.follow_up(id)) { return None; }
         // Its gate is gone or no longer running (the step was started afresh, or paused meanwhile): nothing to review, and nothing ticked off unread.
         if !self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| m.gate_reviewing(id, now_ms())) { return (!vouched).then(|| V::Unavailable("the step changed while it was being checked".into())); }
         self.board_checks_save();
