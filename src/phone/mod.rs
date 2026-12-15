@@ -274,6 +274,10 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
             Some(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
             None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"not found"}"#),
         },
+        "/api/code" => { let file = query_text(query, "file"); match q("id").and_then(|id| code_json(b, id, file.as_deref())) {
+            Some(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
+            None => respond(&mut s, "404 Not Found", "application/json", br#"{"error":"not found"}"#),
+        } }
         "/pair" if peer.ip().is_loopback() => respond(&mut s, "200 OK", "text/html; charset=utf-8", pair_page(token).as_bytes()),
         _ => respond(&mut s, "404 Not Found", "text/plain", b"not found"),
     }

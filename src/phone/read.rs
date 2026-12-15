@@ -51,7 +51,10 @@ pub(super) fn wait_json(s: &crate::backend::SessionView) -> Value {
 pub(super) fn state_json(b: &Backend) -> Value {
     let snap = b.snapshot.read().unwrap().clone();
     let project = |cwd: &str| snap.projects.iter().find(|p| norm_path(&p.path) == norm_path(cwd)).map(|p| p.name.clone()).unwrap_or_else(|| basename(cwd));
+    // Finished chats not looked at on the PC yet (its green dot; read only, the PC's own file).
+    let seen = crate::seen::Seen::peek();
     let sessions: Vec<Value> = snap.sessions.iter().map(|s| json!({
+        "tokens": s.tokens_total, "unseen": seen.as_ref().is_some_and(|x| x.is_new(s)),
         "id": s.session_id, "name": s.name, "project": project(&s.cwd), "level": level_str(s.level), "label": s.label,
         "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "start": s.started_at, "live": s.live, "kind": s.kind,
         "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
@@ -85,7 +88,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     }
     let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
     // The git line of the home tree: counts only (file lists stay on the PC).
-    let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path,
+    let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path, "used": snap.project_used.get(&p.path),
         "git": snap.git.iter().find(|(k, _)| norm_path(k) == norm_path(&p.path)).map(|(_, g)| json!({ "branch": g.branch, "upstream": g.upstream, "ahead": g.ahead, "behind": g.behind, "changed": g.files.len(), "conflicts": g.conflicts })) })).collect();
     let modes: Vec<Value> = MODES.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let models: Vec<Value> = crate::models::list().into_iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
@@ -142,6 +145,28 @@ pub(super) fn console_full_json(b: &Backend, id: &str) -> Option<Value> {
     Some(json!({ "id": id, "entries": list }))
 }
 
+/// The chat's Code tab (`code_view` on the PC): every file it wrote or edited, newest first, and the edits of `file` (a path from that list,
+/// or the newest file when None) with their diff lines, cut at `CODE_LINES` so a huge Write can't stall the phone.
+pub(super) fn code_json(b: &Backend, id: &str, file: Option<&str>) -> Option<Value> {
+    const CODE_LINES: usize = 1500;
+    let id = resolve(b, id)?;
+    let snap = b.snapshot.read().unwrap().clone();
+    let cwd = snap.sessions.iter().find(|s| s.session_id == id).map(|s| s.cwd.clone()).unwrap_or_default();
+    let edits: &[crate::code::Edit] = snap.code.get(&id).map_or(&[][..], |e| &e[..]);
+    let files = crate::code::files(edits);
+    let key = |p: &str| p.replace('\\', "/").to_lowercase();
+    let pick = file.and_then(|f| files.iter().find(|x| key(&x.path) == key(f))).or(files.first());
+    let list: Vec<Value> = files.iter().take(200).map(|f| json!({ "path": f.path, "short": crate::code::short_path(&f.path, &cwd), "added": f.added, "removed": f.removed, "edits": f.edits.len(), "running": f.running, "failed": f.failed, "last": f.last })).collect();
+    let mut left = CODE_LINES;
+    let shown: Vec<Value> = pick.map(|f| f.edits.iter().rev().filter_map(|i| edits.get(*i)).map(|e| {
+        let (a, r) = e.counts();
+        let hunks: Vec<Value> = e.hunks.iter().map(|h| { let n = h.lines.len().min(left); left -= n; json!({ "old": h.old_start, "new": h.new_start, "lines": h.lines[..n].iter().map(|l| cut(l, 400)).collect::<Vec<_>>(), "more": h.lines.len() - n }) }).collect();
+        json!({ "tool": e.tool, "created": e.created, "state": match e.state { crate::code::State::Running => "running", crate::code::State::Done => "done", crate::code::State::Failed => "failed" },
+            "error": cut(&e.error, 300), "added": a, "removed": r, "secs": e.secs(), "ts": e.ts_start, "cut": e.cut, "hunks": hunks })
+    }).collect()).unwrap_or_default();
+    Some(json!({ "id": id, "files": list, "file": pick.map(|f| f.path.clone()), "edits": shown, "key": format!("{}.{}.{}", edits.len(), edits.iter().filter(|e| e.state == crate::code::State::Running).count(),edits.last().map_or(0, |e| e.hunks.iter().map(|h| h.lines.len()).sum::<usize>())) }))
+}
+
 pub(super) fn console_json(e: &crate::console::Entry, cmd: usize, tail: usize) -> Value {
     use crate::console::State;
     let (state, code) = match e.state { State::Running => ("running", None), State::Exited(c) => ("exited", Some(c)), State::Failed(c) => ("failed", c), State::Killed => ("killed", None) };
@@ -193,6 +218,8 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "facts": sv.map(|s| s.recap.iter().map(|r| json!(["Last turn", cut(r, 480)])).chain(crate::home_inspector::facts(s, s.level == Level::Failed || snap.stopped_early.contains(&id), now_ms()).into_iter().map(|(k, v)| json!([k, cut(&v, 300)]))).collect::<Vec<_>>()),
         "lastAction": snap.last_action.get(&id).filter(|a| !a.is_empty()).cloned().or_else(|| sv.and_then(|s| s.last_activity.clone())).map(|a| cut(&a, 300)),
         "cmds": snap.console.get(&id).map_or(0, |v| v.len()),
+        // The PC header's short facts right of the tabs ("3 cmds · 1k out · 49% ctx").
+        "headLine": sv.map(|s| crate::home_inspector::head_line(s, snap.console.get(&id).map_or(0, |v| v.len()))),
         "subagents": (if sv.is_some_and(|s| s.live) { b.phone_subagents(&id, true) } else { Vec::new() }).iter().take(30).map(|a| json!({ "what": cut(&a.description, 160), "state": a.state, "model": a.model.as_deref().map(pretty_model), "doing": a.last_activity.as_deref().map(|t| cut(t, 160)), "type": a.agent_type })).collect::<Vec<_>>() });
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();

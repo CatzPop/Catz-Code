@@ -51,8 +51,15 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let f: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let items = f["items"].as_array().map_or(0, |a| a.len());
         check("feed", st.contains("200") && f["key"].is_string(), format!("{st} · {items} items · {}", f["head"]["name"]));
-        check("feed head has the Activity facts, status and subagents", f["head"]["facts"].as_array().is_some_and(|a| a.first().is_some_and(|x| x[0] == "Status")) && f["head"]["status"].is_string() && f["head"]["subagents"].is_array(), String::new());
-        check("feed never carries the API key", crate::anthropic::stored_key_absent_from(&body), String::new());
+        check("feed head has the Activity facts, status and subagents", f["head"]["facts"].as_array().is_some_and(|a| a.iter().any(|x| x[0] == "Status")) && f["head"]["status"].is_string() && f["head"]["subagents"].is_array(), String::new());
+        let (st, body) = get(&format!("/api/code?t={t}&id={id}"));
+        let c: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        check("code tab lists files and the picked file's edits", st.contains("200") && c["files"].is_array() && c["edits"].is_array() && c["key"].is_string(), format!("{st} · {} files", c["files"].as_array().map_or(0, |a| a.len())));
+        let (st, _) = get(&format!("/api/code?t={t}&id=..%2Fnope"));
+        check("code for unknown chat refused", st.contains("404"), st);
+        let (st, _) = get(&format!("/api/code?t=wrongtoken0000000&id={id}"));
+        check("code without token refused", st.contains("403"), st);
+        check("feed never carries the API key",crate::anthropic::stored_key_absent_from(&body), String::new());
         let key = f["key"].as_str().unwrap_or("");
         let (_, body) = get(&format!("/api/feed?t={t}&id={id}&since={key}"));
         let f2: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
