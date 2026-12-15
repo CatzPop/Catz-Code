@@ -222,8 +222,10 @@ pub(super) fn demo_code(cwd: &str) -> Arc<Vec<crate::code::Edit>> {
 
 /// `--demo code`: the tool call being typed right now, in the Code tab.
 pub(super) fn demo_live(cwd: &str) -> crate::chat::LiveView {
-    crate::chat::LiveView { id: "c5".into(), name: "Write".into(), path: Some(format!("{}\\src\\recent.rs", cwd.trim_end_matches('\\'))), first: 1, lines: 20, old: None, started: now_ms() - 6e3, written: None,
-        code: format!("//! Recently used items, newest first.\nuse std::collections::HashSet;\n\npub const LIMIT: usize = 12;\n\npub struct Row {{ pub id: u64, pub label: String, pub when: f64 }}\n\npub fn recent(items: Vec<Item>) -> Vec<Row> {{\n    let mut seen = HashSet::new();\n{}", DEMO_LIVE.trim_end_matches('\n').trim_end_matches('}').trim_end()) }
+    let mut l = crate::chat::LiveView { id: "c5".into(), name: "Write".into(), path: Some(format!("{}\\src\\recent.rs", cwd.trim_end_matches('\\'))), first: 1, lines: 20, total: 0, old: None, started: now_ms() - 6e3, written: None,
+        code: format!("//! Recently used items, newest first.\nuse std::collections::HashSet;\n\npub const LIMIT: usize = 12;\n\npub struct Row {{ pub id: u64, pub label: String, pub when: f64 }}\n\npub fn recent(items: Vec<Item>) -> Vec<Row> {{\n    let mut seen = HashSet::new();\n{}", DEMO_LIVE.trim_end_matches('\n').trim_end_matches('}').trim_end()) };
+    l.total = l.code.chars().count();
+    l
 }
 
 /// `--shot --demo term`: canned terminals for one project (colours, bold / dim / inverse / underline, 256 + truecolor, box drawing,

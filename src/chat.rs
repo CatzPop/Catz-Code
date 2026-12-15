@@ -39,6 +39,8 @@ pub struct LiveView {
     pub code: String,
     /// Line number of the first line of `code` (1-based) and how many lines there are in all.
     pub first: usize, pub lines: usize,
+    /// Characters written so far in all (`code` may be only the tail); the Code tab types them out one by one up to this.
+    pub total: usize,
     /// Edit: the text being replaced (its first lines).
     pub old: Option<String>,
     pub started: f64, pub written: Option<f64>,
@@ -106,7 +108,7 @@ impl LiveTool {
         let first = lines.saturating_sub(LIVE_LINES);
         let old = if edit { partial_str(&self.json, "old_string").map(|o| o.split('\n').take(6).collect::<Vec<_>>().join("\n")) } else { None };
         let path = partial_str(&self.json, "file_path").or_else(|| partial_str(&self.json, "notebook_path")).filter(|p| !p.is_empty());
-        Some(LiveView { id: self.id.clone(), name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, old, started: self.started, written: self.written })
+        Some(LiveView { id: self.id.clone(), name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, total: code.chars().count(), old, started: self.started, written: self.written })
     }
 }
 
