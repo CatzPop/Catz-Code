@@ -169,6 +169,10 @@ pub const PASS_KEPT: usize = 5;
 pub const RESTARTED: &str = "the dashboard restarted while this was waiting";
 /// Why the steps of a run the user stopped are paused.
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
+/// A shared run that never gave a result (`AutoMem::reclaim_lost_run`).
+pub const LOST: &str = "its check never reported back; use \"Re-run check\" to run it again";
+/// How long past its time limit a shared run may hold the slot before it counts as lost (seconds).
+pub const LOST_GRACE_SECS: u64 = 600;
 
 impl AutoMem {
     pub fn hold(&mut self, h: Held) { if !self.held.iter().any(|x| x.id == h.id) { self.held.push(h); } }
@@ -485,6 +489,17 @@ impl AutoMem {
         if self.run.as_ref().is_some_and(|r| r.seq == seq) { self.run = None; }
         if let Some(s) = pass_secs { self.pass_secs.push(s); let n = self.pass_secs.len(); if n > PASS_KEPT { self.pass_secs.drain(..n - PASS_KEPT); } }
     }
+    /// `Checks: shared`: a run still holding the slot `LOST_GRACE_SECS` past its time limit has lost its thread (the command is stopped at
+    /// the limit and deciding takes a minute or two): its steps wait for the user ("Re-run check") and the slot is free. Their ids.
+    pub fn reclaim_lost_run(&mut self, now: f64) -> Vec<u32> {
+        let Some(r) = self.run.as_ref().filter(|r| now - r.started > (r.limit_secs as u64 + LOST_GRACE_SECS) as f64 * 1000.0) else { return vec![] };
+        r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seq = r.seq;
+        let ids: Vec<u32> = r.steps.iter().map(|s| s.0).filter(|id| self.run_covers(seq, *id)).collect();
+        for id in &ids { self.gate_pause(*id, LOST, now); }
+        self.run_end(seq, None);
+        ids
+    }
     /// A shared run failed and the failure isn't step `id`'s to deal with: it waits for the steps that got it, then is checked again.
     pub fn gate_wait(&mut self, id: u32, result: crate::gate::CheckResult, now: f64) {
         if let Some(g) = self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { g.phase = CheckPhase::Waiting; g.result = Some(result); g.at = now; }
@@ -569,6 +584,23 @@ mod shared_tests {
         for (line, want) in [("Checks: shared", true), ("**Checks:** `shared`", true), ("checks: SHARED", true), ("Checks: each", false), ("Check: shared", false), ("Checks:", false), ("Some Checks: shared", false)] {
             assert_eq!(shared_line(line), want, "{line}");
         }
+    }
+
+    #[test]
+    fn a_run_that_never_reports_back_frees_the_slot_after_its_limit() {
+        let b = parse(BOARD);
+        let mut m = AutoMem::default();
+        m.gate_queue(1, &ctx("cargo test"), 10.0);
+        m.gate_queue(2, &ctx("cargo test"), 20.0);
+        let r = m.next_run(&b, 1500, 100.0).unwrap();
+        let limit_ms = (1500 + LOST_GRACE_SECS) as f64 * 1000.0;
+        assert!(m.reclaim_lost_run(100.0 + limit_ms - 1.0).is_empty() && m.run.is_some(), "not before its limit and the grace");
+        m.gate_queue(3, &ctx("cargo test"), 30.0);
+        assert_eq!(m.reclaim_lost_run(100.0 + limit_ms + 1.0), vec![1, 2]);
+        assert!(m.run.is_none() && r.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!([1, 2, 3].map(|id| phase(&m, id)), [CheckPhase::Paused(LOST.into()), CheckPhase::Paused(LOST.into()), CheckPhase::Queued]);
+        assert_eq!(m.next_run(&b, 1500, 200.0e6).unwrap().steps, vec![(3, 30.0)], "the next one runs");
+        assert!(m.reclaim_lost_run(201.0e6).is_empty());
     }
 
     #[test]
