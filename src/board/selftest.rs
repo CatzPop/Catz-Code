@@ -421,6 +421,13 @@ Files: `ui.rs` if needed
         check("reviewer: \"review\" pauses the step with its reason", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Review("the tests were skipped".into())), None, &nctx(), now) == G::Pause { reason: format!("{REVIEW_SAYS}the tests were skipped") }
             && m.gates[&2].phase == CheckPhase::Paused(format!("{REVIEW_SAYS}the tests were skipped")) && m.gates[&2].attempt.fixes == 0 && m.gates[&2].retries == 0);
         m.gate_begin(2, &nctx(), now + h);
+        let doubt = V::Doubt("never says what was done".into());
+        check("reviewer: a doubt goes to the step's chat first, using no fix round", matches!(m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&doubt), None, &nctx(), now + h), G::Ask { .. })
+            && m.gates[&2].phase == CheckPhase::Fixing && (m.gates[&2].attempt.asks, m.gates[&2].attempt.fixes, m.gates[&2].retries) == (1, 0, 0));
+        m.gate_begin(2, &nctx(), now + h);
+        check("...and only one that is still there after the chat's answer waits for the user", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&doubt), None, &nctx(), now + h) == G::Pause { reason: format!("{REVIEW_SAYS}never says what was done") }
+            && matches!(m.gates[&2].phase, CheckPhase::Paused(_)));
+        m.gate_begin(2, &nctx(), now + h);
         check("reviewer: \"done\" marks the step done", m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Done), None, &nctx(), now + h) == G::Done && m.gates[&2].phase == CheckPhase::Passed);
         m.gate_begin(2, &nctx(), now + 2.0 * h);
         check("reviewer: one that can't be asked never marks a step done", matches!(m.gate_decide_v(2, End::Finished, Some(ok_r2()), Some(&V::Unavailable("this month's API spend cap is reached".into())), None, &nctx(), now + 2.0 * h), G::Pause { .. }));

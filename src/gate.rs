@@ -300,16 +300,17 @@ pub fn next_rung(effort: Option<&str>, model: Option<&str>) -> Option<(String, O
 
 /// The chat's current attempt at a step. A retry starts a new attempt with no fix rounds used.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Attempt { pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32 }
+pub struct Attempt { pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32, /** times the reviewer's doubt went back to the chat (`Action::Ask`) */ pub asks: u32 }
 
 impl Attempt {
-    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0 } }
+    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0, asks: 0 } }
     /// Record what `decide` said once it has been carried out.
     pub fn apply(&mut self, a: &Action) {
         match a {
             Action::Fix { .. } => { self.fixes += 1; self.reruns = 0; }
-            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; self.reruns = 0; }
+            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; self.reruns = 0; self.asks = 0; }
             Action::Recheck => self.reruns += 1,
+            Action::Ask { .. } => self.asks += 1,
             Action::Done | Action::WaitForSiblings | Action::Pause { .. } => {}
         }
     }
@@ -332,6 +333,9 @@ pub enum Action {
     Fix { prompt: String },
     /// The failure points outside this step's files and siblings are still working: run the check again when they have finished.
     WaitForSiblings,
+    /// The check passed but the reviewer doubts the step is finished: send `prompt` (its doubt) to the same chat, then check and review again.
+    /// Uses no fix round (`Attempt::asks` counts it).
+    Ask { prompt: String },
     /// Start the step again (new chat) at this effort/model.
     Retry { effort: String, model: Option<String> },
     /// Stop automation on this step for the user.
@@ -371,7 +375,7 @@ pub enum Triage {
 /// A step its chat already ticked off goes back to "in progress" when the gate stops on it for the user with the work unproven: the reviewer
 /// asked for a look, or its check failed and wasn't sent back for a fix (a flaky failure that came twice). Else the next stage would start on it.
 pub fn reopens(action: &Action, verdict: Option<&Verdict>, triage: Option<&Triage>, check_failed: bool) -> bool {
-    matches!(action, Action::Pause { .. }) && (matches!(verdict, Some(Verdict::Review(_))) || (check_failed && matches!(triage, Some(Triage::Flaky(_)))))
+    matches!(action, Action::Pause { .. }) && (matches!(verdict, Some(Verdict::Review(_) | Verdict::Doubt(_))) || (check_failed && matches!(triage, Some(Triage::Flaky(_)))))
 }
 
 /// A failure that looks like no code's fault is run again this many times (per fix round) before the step waits for the user.
@@ -382,8 +386,11 @@ pub const MAX_RERUNS: u32 = 1;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     Done,
-    /// A person should look (why, one line).
+    /// A person should look (why, one line): the step waits for the user at once.
     Review(String),
+    /// The reviewer answered "review" (why) and the chat isn't waiting on the user: the chat gets the doubt first (`MAX_ASKS` times),
+    /// and only a doubt that is still there after its answer waits for the user.
+    Doubt(String),
     /// It could not be asked (why): the step is never ticked off on its word.
     Unavailable(String),
 }
@@ -407,9 +414,15 @@ pub fn decide(i: &Input) -> Action {
     escalate(i.attempt, "the check still fails after the fixes")
 }
 
-/// The check passed (or there is none): the reviewer has the last word. Its "review" uses no fix round and no retry: the step waits for the user.
+/// The reviewer's doubt goes back to the step's chat this many times (per attempt) before the step waits for the user.
+pub const MAX_ASKS: u32 = 1;
+
+/// The check passed (or there is none): the reviewer has the last word. Its "review" uses no fix round and no retry: the chat is asked
+/// once to finish or explain (`Verdict::Doubt`), then the step waits for the user.
 fn reviewed(i: &Input) -> Action {
     match i.verdict {
+        Some(Verdict::Doubt(why)) if i.attempt.asks < MAX_ASKS => Action::Ask { prompt: ask_prompt(why) },
+        Some(Verdict::Doubt(why)) => Action::Pause { reason: format!("{REVIEW_SAYS}{why}") },
         Some(Verdict::Review(why)) => Action::Pause { reason: format!("{REVIEW_SAYS}{why}") },
         Some(Verdict::Unavailable(why)) => Action::Pause { reason: format!("the reviewer could not be asked ({why}); look at it yourself, then use \"Mark done\" or \"Review again\"") },
         Some(Verdict::Done) | None => Action::Done,
@@ -421,6 +434,11 @@ fn escalate(a: &Attempt, why: &str) -> Action {
         Some((effort, model)) => Action::Retry { effort, model },
         None => Action::Pause { reason: format!("{why}; already at the top effort on Opus") },
     }
+}
+
+/// The message that goes back to the step's chat when its check passed but the reviewer would not tick the step off.
+pub fn ask_prompt(why: &str) -> String {
+    format!("The board's reviewer read how this step's chat ended and would not mark the step done: {why}\n\nIf part of the step is not finished, finish it now. If part of it can't be finished in this chat, hand it over the way the board rules say (a follow-up step that needs this one, and a Done/Left note on this step). If the step is in fact finished, change nothing.\n\nEither way, end with a short report the reviewer can go by: what was done for each part of the step, why any file outside the step's own was edited, what was verified and what wasn't. Don't ask the user anything unless only they can decide it. If the reviewer still isn't satisfied after this, the step waits for the user.")
 }
 
 /// The message that goes back to the step's chat when the check fails.
@@ -489,9 +507,31 @@ mod tests {
         // A failing check is the chat's to fix first: the reviewer isn't what decides.
         assert!(matches!(with(Some(&bad), &Verdict::Done), Action::Fix { .. }));
         // A review costs no fix round and doesn't climb the ladder.
-        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0 };
+        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0 };
         assert_eq!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::Finished, Some(&ok), &top, None, false) }), Action::Done);
         assert!(matches!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::StoppedEarly, None, &a, None, false) }), Action::Retry { .. }));
+    }
+
+    #[test]
+    fn a_doubt_goes_back_to_the_chat_once_before_the_step_waits_for_the_user() {
+        let mut a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0 };
+        let (ok, bad, doubt) = (res(Outcome::Exited(0), &[]), failed(&["src/a.rs"]), Verdict::Doubt("never says the tiers were done".into()));
+        let with = |a: &Attempt, r: Option<&CheckResult>| decide(&Input { verdict: Some(&doubt), ..input(End::Finished, r, a, None, false) });
+        // The first doubt is the chat's to answer, at any effort and with every fix round used: it costs neither.
+        let act = with(&a, Some(&ok));
+        assert!(matches!(&act, Action::Ask { prompt } if prompt.contains("never says the tiers were done")), "{act:?}");
+        assert!(!reopens(&act, Some(&doubt), None, false));
+        a.apply(&act);
+        assert_eq!((a.asks, a.fixes, a.effort.as_deref()), (1, MAX_FIX_ROUNDS, Some("xhigh")));
+        // Still there after the chat's answer: the step waits for the user, worded as a review, and opens again.
+        let act = with(&a, Some(&ok));
+        assert_eq!(act, Action::Pause { reason: format!("{REVIEW_SAYS}never says the tiers were done") });
+        assert!(reopens(&act, Some(&doubt), None, false));
+        // The same for a step with no check; a failing check is still the check's business; a new attempt may be asked again.
+        assert!(matches!(with(&Attempt::new(None, None), None), Action::Ask { .. }) && matches!(with(&a, None), Action::Pause { .. }));
+        assert!(matches!(with(&Attempt::new(None, None), Some(&bad)), Action::Fix { .. }));
+        a.apply(&Action::Retry { effort: "xhigh".into(), model: None });
+        assert_eq!(a.asks, 0);
     }
 
     // ----- decide -----
@@ -551,7 +591,7 @@ mod tests {
 
     #[test]
     fn exhausted_fixes_at_the_top_pause() {
-        let a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0 };
+        let a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0 };
         let bad = failed(&[]);
         let act = decide(&input(End::Finished, Some(&bad), &a, None, false));
         let Action::Pause { reason } = act else { panic!("{act:?}") };

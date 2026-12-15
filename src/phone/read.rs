@@ -104,7 +104,7 @@ pub(super) fn tokens_json(w: &crate::history::Tokens) -> Value { json!({ "in": w
 /// A step's check for the board card: phase word, attempt, and the last result (its output tail, cut short).
 pub(super) fn check_json(c: &crate::board::StepCheck) -> Value {
     use crate::board::CheckPhase as P;
-    let (phase, why) = match &c.phase { P::Running => ("running", None), P::Queued => ("queued", None), P::Reviewing => ("reviewing", None), P::Fixing => ("fixing", None), P::Retrying => ("retrying", None), P::Waiting => ("waiting", None), P::Passed => ("passed", None), P::Paused(w) => ("paused", Some(w.clone())) };
+    let (phase, why) = match &c.phase { P::Running => ("running", None), P::Queued => ("queued", None), P::Reviewing => ("reviewing", None), P::Fixing if c.result.as_ref().is_some_and(|r| r.passed()) => ("asked", None), P::Fixing => ("fixing", None), P::Retrying => ("retrying", None), P::Waiting => ("waiting", None), P::Passed => ("passed", None), P::Paused(w) => ("paused", Some(w.clone())) };
     let result = c.result.as_ref().map(|r| {
         let t = r.tail.trim_end(); let n = t.chars().count();
         let tail: String = if n > 3000 { t.chars().skip(n - 3000).collect() } else { t.to_string() };
