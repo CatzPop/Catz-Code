@@ -88,7 +88,10 @@ Rules:
 3. review = any of: part of the step was skipped, stubbed, failed, blocked or left for later with no follow-up step in the facts; it reports failing tests, checks or errors it did not fix; it asks the user something, waits on something, or wants a go-ahead; the step calls for changes and the facts show no file was changed; the message is about something other than this step; the message only says it is done without saying what was done.
 4. Trust the measured facts over the message.
 5. Files changed outside the step's own: fine when no open step owns them. When the facts say a changed file belongs to another step that isn't done, answer review and name that step and file, unless the message itself explains the edit as a small necessary touch (an import, a registration line, a shared type or constant).
-6. When you cannot tell, answer review.";
+6. When you cannot tell, answer review.
+7. When the last message only answers a question the user typed into the chat (about the board, the dashboard, a detail) and does not take back the report before it, judge the step by that earlier report.
+8. Waiting on the dashboard's own check or on this review is not waiting on anything: the facts say how the check went.
+9. A small departure from the step's text that the message names and explains (an extra parameter, a different type for a reason) still counts as done.";
 
 /// The reviewer is in use: a key is saved and the small jobs are set to use it (the API key menu's switch). Never in a read-only copy.
 pub(super) fn judge_on() -> bool { !PASSIVE.load(Ordering::Relaxed) && cached(&JUDGE_ON, crate::anthropic::use_api) }
@@ -258,8 +261,10 @@ pub(super) fn ask_triage(question: &str) -> Option<crate::gate::Triage> {
 }
 
 /// What the reviewer is shown about a step. `facts` = lines the dashboard measured (check, files, board).
-pub(super) fn judge_question(id: u32, title: &str, body: &str, reply: Option<&str>, told: Option<&str>, facts: &[String]) -> String {
-    format!("Step {id}: {title}\n{}\n\nThe assistant's last message (start and end of it when long):\n{}\n\nIt labelled its turn: {}\n\nMeasured facts:\n{}\n\nVerdict:",
+/// `earlier` = (the message sent to the chat just before its last turn, the chat's closing message before that), when there was one.
+pub(super) fn judge_question(id: u32, title: &str, body: &str, reply: Option<&str>, told: Option<&str>, earlier: Option<(&str, &str)>, facts: &[String]) -> String {
+    let earlier = earlier.map(|(sent, rep)| format!("The assistant's closing message of the turn before (start and end of it when long):\n{}\n\nThen this was sent to it:\n{}\n\n", rep.trim(), sent.trim())).unwrap_or_default();
+    format!("Step {id}: {title}\n{}\n\n{earlier}The assistant's last message (start and end of it when long):\n{}\n\nIt labelled its turn: {}\n\nMeasured facts:\n{}\n\nVerdict:",
         if body.trim().is_empty() { "(no details written)" } else { body.trim() }, reply.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("(it ended without a closing message)"),
         told.unwrap_or("(nothing)"), if facts.is_empty() { "- (none)".to_string() } else { facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n") })
 }

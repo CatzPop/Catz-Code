@@ -41,6 +41,9 @@ pub struct Summary {
     pub reply_end: Option<String>,
     /// What the chat itself said its turn ended on: the inside of the closing reply's `<state>` line ("done", "reply: go-ahead to push").
     pub told: Option<String>,
+    /// The closing reply of the turn before the last prompt (start and end of it when long): when the last turn only answered a
+    /// question typed into the chat, this is the report the reviewer should still see. None when that turn ended on a tool call.
+    pub reply_before: Option<String>,
 }
 
 /// Told to every dashboard chat (`board::note_file`): end each turn with a state line. `split_state` takes it back out of the text.
@@ -401,6 +404,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     let mut s = Summary { file: file.to_path_buf(), mtime, ..Default::default() };
     let mut last_ts = None;
     let mut last_text: Option<&str> = None;
+    let mut before: Option<&str> = None; // the closing reply of the turn before the last prompt
     for e in &entries {
         let ts = vstr(e, "timestamp").and_then(parse_iso);
         if ts.is_some() { last_ts = ts; }
@@ -433,7 +437,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
             if let Some(c) = m["content"].as_str() {
                 if !is_noise(c) {
                     s.last_user_prompt = Some(clip(c, 300));
-                    s.api_error = None; last_text = None;
+                    s.api_error = None; if last_text.is_some() { before = last_text.take(); }
                     feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: None, done: false });
                 }
             } else if let Some(arr) = m["content"].as_array() {
@@ -447,7 +451,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                             let t = vstr(c, "text").unwrap_or("");
                             if !is_noise(t) {
                                 s.last_user_prompt = Some(clip(t, 300));
-                                s.api_error = None; last_text = None;
+                                s.api_error = None; if last_text.is_some() { before = last_text.take(); }
                                 let body = cut(t, if full { 6000 } else { 600 });
                                 let text = match tag.take() { Some(g) => format!("{g}
 
@@ -460,7 +464,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 }
                 if let Some(g) = tag {
                     s.last_user_prompt = Some(g.clone());
-                    s.api_error = None; last_text = None;
+                    s.api_error = None; if last_text.is_some() { before = last_text.take(); }
                     feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: None, done: false });
                 }
             }
@@ -510,6 +514,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
         || last_text.is_some_and(|t| t.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?')); // the whole reply: the feed's copy is cut short
     s.reply_end = last_text.filter(|_| s.api_error.is_none()).map(|t| reply_ends(t.trim(), 400, 1600));
+    s.reply_before = before.map(|t| split_state(t).0.trim()).filter(|t| !t.is_empty() && s.reply_end.is_some()).map(|t| reply_ends(t, 300, 1300));
     s.last_ts = last_ts.unwrap_or(mtime);
     let n = feed.len();
     let pin = (pinned && n > max_items && max_items > 0).then(|| feed[0].clone());
@@ -670,6 +675,21 @@ mod tests {
             let s = summarize_file(&p, 8, 900, 0.0);
             let _ = fs::remove_file(&p);
             assert_eq!(s.reply_end, want, "{tag}");
+        }
+        // A question typed into a finished step's chat: the report before it is kept (without its state line) beside the answer.
+        let ask = r#"{"type":"user","message":{"role":"user","content":"Why does it say review?"}}"#;
+        let befores = [
+            ("asked", format!("{}\n{ask}\n{}\n", say(r"Step done, committed.\n<state>done</state>"), say(r"Waiting on the check.\n<state>waiting: board check</state>")), Some("Step done, committed.")),
+            ("tool-ended", format!("{tool}\n{ask}\n{}\n", say("Waiting on the check.")), None),
+            ("one-turn", format!("{}\n", say("Step done.")), None),
+            ("unanswered", format!("{}\n{ask}\n", say("Step done.")), None),
+        ];
+        for (tag, body, want) in befores {
+            let p = std::env::temp_dir().join(format!("catz-transcript-before-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, body).unwrap();
+            let s = summarize_file(&p, 8, 900, 0.0);
+            let _ = fs::remove_file(&p);
+            assert_eq!(s.reply_before.as_deref(), want, "{tag}");
         }
         // A long reply that ends on a question still counts as asking (the feed keeps only its start).
         for (tag, text, asks) in [("long-q", "x ".repeat(1500) + "Shall I push it?", true), ("long-done", "x ".repeat(1500) + "Pushed.", false), ("q-then-more", "Shall I push? ".to_string() + &"x ".repeat(1500), false)] {
