@@ -44,11 +44,11 @@ impl Ui {
                         if p.path == cur && moved { r.scroll_to_me(None); }
                     }
                     // A project without a board, picked to plan one: lit so the bar still says where you are.
-                    if !cur.is_empty() && !with.iter().any(|x| x.1.path == cur) { board_chip(ui, &pname, DIM2, 0, 0, true, None).on_hover_text(&cur); }
+                    if !cur.is_empty() && !with.iter().any(|x| x.1.path == cur) { board_chip(ui, &pname, *DIM2, 0, 0, true, None).on_hover_text(&cur); }
                 });
             });
             let empty: Vec<&(usize, &Project, &Arc<crate::board::Board>)> = with.iter().filter(|x| x.2.steps.is_empty() && x.1.path != cur).collect();
-            let r = board_chip(ui, "", DIM2, 0, 0, false, None).on_hover_text("Start a new board, open an empty one or reopen a closed one");
+            let r = board_chip(ui, "", *DIM2, 0, 0, false, None).on_hover_text("Start a new board, open an empty one or reopen a closed one");
             let mut reopen: Option<String> = None;
             egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -92,7 +92,7 @@ impl Ui {
                 let target = if cur.is_empty() { self.board_plan_proj.clone() } else { cur.clone() };
                 let has = snap.boards.contains_key(&target);
                 ui.horizontal(|ui| {
-                    caps(ui, if has { "Plan more steps" } else { "Plan with Claude" }, DIM);
+                    caps(ui, if has { "Plan more steps" } else { "Plan with Claude" }, *DIM);
                     if cur.is_empty() {
                         let tn = snap.projects.iter().find(|p| p.path == target).map(|p| p.name.clone()).unwrap_or_else(|| "Pick a project".into());
                         egui::ComboBox::from_id_salt("board_plan_proj").selected_text(format!("in {tn}")).show_ui(ui, |ui| {
@@ -166,9 +166,9 @@ impl Ui {
                     _ => "Its chat ended without marking the step done".into() }, YOU),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, YOU),
-                T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), DIM),
-                T::Waiting => (format!("Waits on {}", b.waits_on(id, |y| b.is_working(y))), DIM2),
-                _ => (String::new(), DIM),
+                T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), *DIM),
+                T::Waiting => (format!("Waits on {}", b.waits_on(id, |y| b.is_working(y))), *DIM2),
+                _ => (String::new(), *DIM),
             };
             let mut acts: Vec<(&'static str, Btn, Act, &'static str)> = match ts {
                 T::Done => vec![("Open chat", Btn::Normal, Act::Open, "The chat that worked on this step")],
@@ -255,7 +255,7 @@ impl Ui {
                     if show_path { ui.add(egui::Label::new(RichText::new(&p.path).size(11.5).color(DIM2)).truncate()); }
                     let mut job = egui::text::LayoutJob::default();
                     let mut part = |t: String, f: egui::FontId, c: Color32| job.append(&t, 0.0, egui::TextFormat { font_id: f, color: c, ..Default::default() });
-                    part(format!("{done} of {total} done"), semibold(12.5), if total > 0 && done == total { OK } else { DIM });
+                    part(format!("{done} of {total} done"), semibold(12.5), if total > 0 && done == total { OK } else { *DIM });
                     if run_n > 0 { part(format!("  ·  {run_n} running"), egui::FontId::proportional(12.5), BUSY); }
                     if you_n > 0 { part(format!("  ·  {you_n} need{} you", if you_n == 1 { "s" } else { "" }), egui::FontId::proportional(12.5), YOU); }
                     ui.add(egui::Label::new(job).truncate());
@@ -310,7 +310,7 @@ impl Ui {
                             job.append(&head, 0.0, egui::TextFormat { font_id: semibold(12.5), color: YOU, ..Default::default() });
                             let mut rest = format!("   {} limit at {}%.", if pz.weekly { "Weekly" } else { "5-hour" }, pz.pct.round() as i64);
                             if !held.is_empty() { rest += &format!(" {} task{} start{} then.", held.len(), if held.len() == 1 { "" } else { "s" }, if held.len() == 1 { "s" } else { "" }); } else { rest += " Nothing new starts; running chats keep going."; }
-                            job.append(&rest, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: TEXT, ..Default::default() });
+                            job.append(&rest, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: *TEXT, ..Default::default() });
                             ui.add(egui::Label::new(job).truncate()).on_hover_text(format!("The {} limit is at {}%. Nothing new starts; running chats keep going.", if pz.weekly { "weekly" } else { "5-hour" }, pz.pct.round() as i64));
                         });
                     });
@@ -392,10 +392,10 @@ impl Ui {
             let painter = ui.painter_at(rect);
             let colx = |c: usize| o.x + g.x0 + c as f32 * g.col_w;
             for (k, &(part, c0, _)) in m.parts.iter().enumerate() {
-                let (word, col) = match part { 0 => ("DONE", OK), 1 => ("NOW", BUSY), 2 => ("NEXT", TEXT), _ => ("LATER", DIM) };
+                let (word, col) = match part { 0 => ("DONE", OK), 1 => ("NOW", BUSY), 2 => ("NEXT", *TEXT), _ => ("LATER", *DIM) };
                 let left = if k == 0 { rect.min.x + 12.0 } else { colx(c0) - g.col_w / 2.0 + 12.0 };
                 painter.text(pos2(left, rect.min.y + 4.0), egui::Align2::LEFT_TOP, word, semibold(11.0), alpha(col, 0.85));
-                if k > 0 { let x = colx(c0) - g.col_w / 2.0; painter.line_segment([pos2(x, rect.min.y + 2.0), pos2(x, rect.max.y - 2.0)], Stroke::new(1.0, alpha(TEXT, 0.08))); }
+                if k > 0 { let x = colx(c0) - g.col_w / 2.0; painter.line_segment([pos2(x, rect.min.y + 2.0), pos2(x, rect.max.y - 2.0)], Stroke::new(1.0, alpha(*TEXT, 0.08))); }
             }
             let mut moving = false;
             // Lines first, stations over them.
@@ -403,7 +403,7 @@ impl Ui {
                 let fs = state(e.from);
                 let lit_line = on(e.from) && on(e.to);
                 let strong = lit_pick.is_some() && lit_line;
-                let base = match fs { T::Done => OK, T::Running => BUSY, T::Ready => alpha(TEXT, 0.7), s => task_color(s) };
+                let base = match fs { T::Done => OK, T::Running => BUSY, T::Ready => alpha(*TEXT, 0.7), s => task_color(s) };
                 let stroke = Stroke::new(if strong { 4.5 } else { 3.0 }, if lit_line { alpha(base, 0.85) } else { alpha(base, 0.12) });
                 let pts: Vec<Pos2> = e.path.iter().map(|q| *q + o).collect();
                 match fs {
@@ -449,21 +449,21 @@ impl Ui {
                 // Name above
                 let quiet = matches!(ts, T::Done | T::Waiting);
                 let mut job = egui::text::LayoutJob::default();
-                job.append(&format!("{}  ", st.id), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: d(DIM2), ..Default::default() });
-                job.append(&st.title, 0.0, egui::TextFormat { font_id: if quiet { egui::FontId::proportional(12.5) } else { semibold(12.5) }, color: d(if quiet { DIM } else { TEXT }), ..Default::default() });
+                job.append(&format!("{}  ", st.id), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: d(*DIM2), ..Default::default() });
+                job.append(&st.title, 0.0, egui::TextFormat { font_id: if quiet { egui::FontId::proportional(12.5) } else { semibold(12.5) }, color: d(if quiet { *DIM } else { *TEXT }), ..Default::default() });
                 let spent = snap.tokens.step_total(&p.path, n.id);
-                if spent > 0 { job.append(&format!("  {}", crate::util::fmt_tokens(spent)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: d(DIM2), ..Default::default() }); }
+                if spent > 0 { job.append(&format!("  {}", crate::util::fmt_tokens(spent)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: d(*DIM2), ..Default::default() }); }
                 job.wrap = egui::text::TextWrapping { max_width: n.label_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                 let gal = painter.layout_job(job);
                 let tr = egui::Rect::from_min_size(pos2(c.x - gal.size().x / 2.0, c.y - g.label_gap - gal.size().y), gal.size());
                 painter.rect_filled(tr.expand2(vec2(4.0, 1.0)), 4.0, BG);
-                painter.galley(tr.min, gal, TEXT);
+                painter.galley(tr.min, gal, *TEXT);
                 // Below: what it waits on, or what to do
                 let by = c.y + g.label_gap;
                 let small = egui::FontId::proportional(11.5);
                 if ts == T::Waiting {
                     let open = b.waits_list(n.id, |y| b.is_working(y));
-                    let lead = painter.layout_no_wrap("waits on".into(), small.clone(), d(DIM2));
+                    let lead = painter.layout_no_wrap("waits on".into(), small.clone(), d(*DIM2));
                     // As many chips as fit under the ring without touching a line: long names first, then short, then just the ids.
                     let budget = n.below_w - lead.size().x - 8.0;
                     let mut best: (Vec<(String, Color32)>, usize) = (vec![], 0);
@@ -471,7 +471,7 @@ impl Ui {
                         let chips: Vec<(String, Color32)> = open.iter().take(4).map(|(x, f)| (match f { Some(f) if cutn > 0 => format!("{x}: {}", cut(f, cutn)), _ => x.to_string() }, task_color(state(*x)))).collect();
                         let (mut acc, mut k) = (0.0, 0);
                         for (i, (s, _)) in chips.iter().enumerate() {
-                            let w = painter.layout_no_wrap(s.clone(), semibold(11.0), DIM).size().x + 14.0;
+                            let w = painter.layout_no_wrap(s.clone(), semibold(11.0), *DIM).size().x + 14.0;
                             let more = (open.len() - i - 1 > 0) as usize as f32 * 30.0;
                             if acc + w + more > budget { break; }
                             acc += w; k += 1;
@@ -482,12 +482,12 @@ impl Ui {
                     let (mut shown, k) = best;
                     let k = k.max(1).min(shown.len());
                     shown.truncate(k);
-                    if open.len() > k { shown.push((format!("+{}", open.len() - k), DIM2)); }
+                    if open.len() > k { shown.push((format!("+{}", open.len() - k), *DIM2)); }
                     let chips: Vec<_> = shown.iter().map(|(s, cc)| (painter.layout_no_wrap(s.clone(), semibold(11.0), d(*cc)), *cc)).collect();
                     let total = lead.size().x + chips.iter().map(|(g, _)| g.size().x + 14.0).sum::<f32>();
                     let mut x = c.x - total / 2.0;
                     painter.rect_filled(egui::Rect::from_min_size(pos2(x - 4.0, by), vec2(total + 8.0, 16.0)), 4.0, BG);
-                    painter.galley(pos2(x, by + 8.0 - lead.size().y / 2.0), lead.clone(), DIM2);
+                    painter.galley(pos2(x, by + 8.0 - lead.size().y / 2.0), lead.clone(), *DIM2);
                     x += lead.size().x;
                     for (gl, cc) in chips {
                         let w = gl.size().x + 10.0;
@@ -534,7 +534,7 @@ impl Ui {
     pub(super) fn board_detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, st: &crate::board::Step, ts: crate::board::TaskState, note: &str, note_col: Color32, acts: &[(&'static str, Btn, BoardAct, &'static str)], writable: bool, hit: &mut Option<(u32, BoardAct)>) {
         use {crate::board::TaskState as T, BoardAct as Act};
         ui.add_space(6.0);
-        egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, alpha(ACCENT, 0.45))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 10)).outer_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+        egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, alpha(*ACCENT, 0.45))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 10)).outer_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.push_id(("board_det", &p.path, st.id), |ui| {
             ui.horizontal_top(|ui| {
@@ -614,7 +614,7 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(format!("`{}`", g.command)).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
-                    if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms())).size(12.0).color(if r.overdue { YOU } else { DIM })); }
+                    if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms())).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
                     else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r)).size(12.0).color(DIM)); }
                     // No run under way and it still waits: a step is fixing a failed check, and the next run starts when that fix is in.
                     else if let (P::Queued, false, Some(fixing)) = (&g.phase, st.worktree, snap.board_auto.fix_holds.get(&p.path)) { ui.label(RichText::new(format!("Waits until the fix in {} is in", step_list(fixing))).size(12.0).color(DIM)); }

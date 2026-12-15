@@ -230,7 +230,7 @@ pub fn row_wait(c: &ChatBox) -> (String, Color32) {
     match c.status {
         Status::Need => (if first.is_empty() { "needs you".into() } else { first }, YOU),
         Status::Wait => (first, crate::look::CYAN),
-        _ => (first, alpha(DIM, 0.9)),
+        _ => (first, alpha(*DIM, 0.9)),
     }
 }
 
@@ -277,14 +277,14 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let pos = at(h.pos);
         let mut x = pos.x;
         if let Some(s) = h.status { let c = status_color(s, false); p.circle_filled(pos2(x + 4.0, pos.y + 6.0), 3.5, c); x += 14.0; }
-        let g = p.layout_no_wrap(h.label.to_uppercase(), semibold(10.5), alpha(DIM, 0.9));
+        let g = p.layout_no_wrap(h.label.to_uppercase(), semibold(10.5), alpha(*DIM, 0.9));
         let w = g.size().x;
-        p.galley(pos2(x, pos.y), g, DIM);
-        if let Some(n) = h.count { p.text(pos2(x + w + 8.0, pos.y), Align2::LEFT_TOP, n.to_string(), FontId::proportional(10.5), alpha(DIM, 0.6)); }
+        p.galley(pos2(x, pos.y), g, *DIM);
+        if let Some(n) = h.count { p.text(pos2(x + w + 8.0, pos.y), Align2::LEFT_TOP, n.to_string(), FontId::proportional(10.5), alpha(*DIM, 0.6)); }
     }
     let msg_at = if side { pos2(10.0 * k, 10.0 * k) } else { pos2(X_P, 46.0) };
-    if layout.no_match { p.text(at(msg_at), Align2::LEFT_TOP, "No chats match the search or filters.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(DIM, 0.8)); }
-    if layout.empty { p.text(at(msg_at), Align2::LEFT_TOP, "No chats yet. Start one from the + button.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(DIM, 0.8)); }
+    if layout.no_match { p.text(at(msg_at), Align2::LEFT_TOP, "No chats match the search or filters.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(*DIM, 0.8)); }
+    if layout.empty { p.text(at(msg_at), Align2::LEFT_TOP, "No chats yet. Start one from the + button.", FontId::proportional(if side { 12.0 * k } else { 13.0 }), alpha(*DIM, 0.8)); }
 
     // fibres: the quiet ones first, so a trunk shared by several vines shows the busiest colour
     let mut fibres: Vec<&Fibre> = layout.fibres.iter().filter(|f| rr(fibre_bounds(f)).intersects(clip)).collect();
@@ -310,15 +310,15 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 4.0 * k, top);
         // the git badges (right end), then the counts after the name
         let zone_left = rr(pb.git_rect().unwrap_or(pb.new_chat_rect())).min.x;
-        let counts: Vec<(String, Color32)> = [(pb.needs, YOU), (pb.working, BUSY), (pb.waiting, crate::look::CYAN), (pb.finished, alpha(DIM, 0.8)), (pb.planned, MAYBE)].into_iter().filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c)).chain((pb.unseen > 0).then(|| (format!("{} new", pb.unseen), OK))).collect();
+        let counts: Vec<(String, Color32)> = [(pb.needs, YOU), (pb.working, BUSY), (pb.waiting, crate::look::CYAN), (pb.finished, alpha(*DIM, 0.8)), (pb.planned, MAYBE)].into_iter().filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c)).chain((pb.unseen > 0).then(|| (format!("{} new", pb.unseen), OK))).collect();
         let counts_w: f32 = counts.iter().map(|(t, _)| (t.len() as f32 * 6.3 + 7.0) * k).sum();
         let name = if pb.name.is_empty() { "Other" } else { &pb.name };
         let nx = r.min.x + 22.0 * k;
-        let nw = line(&p, nx, cy, name, semibold(12.5 * k), TEXT, (zone_left - nx - counts_w - 12.0 * k).max(36.0 * k));
+        let nw = line(&p, nx, cy, name, semibold(12.5 * k), *TEXT, (zone_left - nx - counts_w - 12.0 * k).max(36.0 * k));
         let mut x = nx + nw + 8.0 * k;
         for (t, c) in &counts { x += line(&p, x, cy, t, semibold(10.5 * k), *c, 40.0 * k) + 7.0 * k; }
         // ▸ folded (always shown) / ▾ open (while the pointer is on the row): a click on the row folds it
-        if pb.folded || hot { chevron(&p, pos2(x + 2.0 * k, cy), !pb.folded, alpha(DIM, if pb.folded { 0.9 } else { 0.6 }), k); x += 12.0 * k; }
+        if pb.folded || hot { chevron(&p, pos2(x + 2.0 * k, cy), !pb.folded, alpha(*DIM, if pb.folded { 0.9 } else { 0.6 }), k); x += 12.0 * k; }
         if let Some(g) = &pb.git {
             let gw = pb.git.as_ref().map_or(0.0, |g| g.zone_w()) * k;
             let gx = (x + 2.0 * k).min(zone_left + gw);
@@ -354,9 +354,9 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if r.intersects(clip) {
             let rsp = ui.interact(r, idb.with("quiet_bar"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if qb.folded { "Show the projects that have no chats" } else { "Hide the projects that have no chats" });
             if rsp.hovered() { p.rect_filled(r, 5.0 * k, white(0.05)); }
-            let tw = line(&p, r.min.x + 2.0 * k, r.center().y, "NO CHATS", semibold(9.5 * k), alpha(DIM, 0.95), r.width() - 30.0 * k);
-            let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, qb.count.to_string(), FontId::proportional(9.5 * k), alpha(DIM, 0.6)).width();
-            chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !qb.folded, alpha(DIM, if qb.folded || rsp.hovered() { 0.9 } else { 0.5 }), k);
+            let tw = line(&p, r.min.x + 2.0 * k, r.center().y, "NO CHATS", semibold(9.5 * k), alpha(*DIM, 0.95), r.width() - 30.0 * k);
+            let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, qb.count.to_string(), FontId::proportional(9.5 * k), alpha(*DIM, 0.6)).width();
+            chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !qb.folded, alpha(*DIM, if qb.folded || rsp.hovered() { 0.9 } else { 0.5 }), k);
             if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::QuietBar) { out.push(a); } }
         }
     }
@@ -375,9 +375,9 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let tip = format!("{} · {} chat{}{}", ab.label, ab.count, if ab.count == 1 { "" } else { "s" }, if ab.tokens > 0 { format!(" · {} tokens", crate::util::fmt_tokens(ab.tokens)) } else { String::new() });
         let rsp = ui.interact(r, idb.with(("area", &ab.project, &ab.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
         if rsp.hovered() { p.rect_filled(r, 5.0 * k, white(0.05)); }
-        let tw = line(&p, r.min.x + 2.0 * k, r.center().y, &ab.label.to_uppercase(), semibold(9.5 * k), alpha(DIM, 0.95), r.width() - 30.0 * k);
-        let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, ab.count.to_string(), FontId::proportional(9.5 * k), alpha(DIM, 0.6)).width();
-        if ab.folded || rsp.hovered() { chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !ab.folded, alpha(DIM, if ab.folded { 0.9 } else { 0.6 }), k); }
+        let tw = line(&p, r.min.x + 2.0 * k, r.center().y, &ab.label.to_uppercase(), semibold(9.5 * k), alpha(*DIM, 0.95), r.width() - 30.0 * k);
+        let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, ab.count.to_string(), FontId::proportional(9.5 * k), alpha(*DIM, 0.6)).width();
+        if ab.folded || rsp.hovered() { chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !ab.folded, alpha(*DIM, if ab.folded { 0.9 } else { 0.6 }), k); }
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Area { project: ab.project.clone(), area: ab.path.clone() }) { out.push(a); } }
         // General ("" path) and areas that only exist through a chat's stored path have no topic to rename or delete.
         if ab.path.is_empty() && !ab.project.is_empty() {
@@ -451,12 +451,12 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let nx = r.min.x + 19.0 * k;
             let (wait, wc) = row_wait(cb);
             if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, FontId::proportional(10.0 * k), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 6.0 * k; }
-            let tw = line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(TEXT, 0.62) } else { TEXT }, (right - nx).max(20.0 * k));
+            let tw = line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(*TEXT, 0.62) } else { *TEXT }, (right - nx).max(20.0 * k));
             // tokens, then the model, right of the name: cut from the end (model first) when the row is narrow; the name keeps its room
             let ix = nx + tw + 7.0 * k;
             if right - ix > 24.0 * k {
                 let info = crate::home_inspector::head_info(cb.tokens, cb.model.as_deref());
-                if !info.is_empty() { line(&p, ix, cy, &info, FontId::proportional(10.0 * k), DIM, right - ix - 4.0 * k); }
+                if !info.is_empty() { line(&p, ix, cy, &info, FontId::proportional(10.0 * k), *DIM, right - ix - 4.0 * k); }
             }
         } else {
             let fill = if cb.failed { alpha(c, 0.07) } else { match cb.status { Status::Need => alpha(c, 0.07), Status::Work => alpha(c, 0.05), _ => alpha(c, 0.03) } };
@@ -473,7 +473,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             if cb.unseen { p.circle_filled(orb + vec2(5.0, -6.0), 3.0, OK); } // finished, not looked at yet
             let one = r.height() < 30.0;
             let ty = if one { r.center().y } else { r.min.y + 13.0 };
-            line(&p, right - 30.0, ty, &cb.age, FontId::proportional(10.0), alpha(DIM, 0.75), 30.0);
+            line(&p, right - 30.0, ty, &cb.age, FontId::proportional(10.0), alpha(*DIM, 0.75), 30.0);
             // files this chat changed that aren't committed yet, left of its age
             let chg_w = if cb.changed > 0 { git_badge(&p, right - 36.0, ty, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED, k) + 6.0 } else { 0.0 };
             // API credit chat: a gold diamond left of the badges (hover says what it is)
@@ -484,11 +484,11 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
                 ui.interact(Rect::from_center_size(c0, vec2(14.0, 14.0)), idb.with(("credit", &cb.id)), Sense::hover()).on_hover_text("Runs on API credit (billed to your API key, not your plan)");
             }
             let tw = right - 34.0 - (r.min.x + 34.0) - chg_w - cr_w - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
-            line(&p, r.min.x + 34.0, ty, &cb.title, semibold(12.0), TEXT, tw.max(20.0));
+            line(&p, r.min.x + 34.0, ty, &cb.title, semibold(12.0), *TEXT, tw.max(20.0));
             let sub = card_sub(cb, status_mode);
             let sub = if cb.failed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else if cb.wait.is_empty() { sub } else if sub.is_empty() || cb.wait.contains(" · ") { cb.wait.clone() } else { format!("{} · {sub}", cb.wait) };
             let sub_right = right - if cb.del.is_some() || cb.close.is_some() { DEL_W + 6.0 } else { 0.0 };
-            if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
+            if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(*DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
         }
         let rsp = if side { rsp.on_hover_text(row_tip(cb)) } else { rsp };
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Chat(cb.id.clone())) { out.push(a); } }
@@ -520,7 +520,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let o = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
         draw_dashed(&p, &o, alpha(MAYBE, 0.4), 1.0, 0.0);
         p.circle_stroke(pos2(r.min.x + 20.0, r.center().y), 3.4, Stroke::new(1.2, alpha(MAYBE, 0.8)));
-        line(&p, r.min.x + 34.0, r.min.y + 13.0, &pl.title, semibold(12.0), alpha(TEXT, 0.8), r.width() - 46.0);
+        line(&p, r.min.x + 34.0, r.min.y + 13.0, &pl.title, semibold(12.0), alpha(*TEXT, 0.8), r.width() - 46.0);
         let sub = if status_mode && !pl.project_name.is_empty() { format!("{} · planned", pl.project_name) } else { "planned".to_string() };
         line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), alpha(MAYBE, 0.8), r.width() - 46.0);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Planned { project: pl.project.clone(), area: pl.area.clone(), part_id: pl.part_id }) { out.push(a); } }
@@ -539,13 +539,13 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let w = r.width() - 34.0 - 10.0 - if has_btn { BTN_W + 8.0 } else { 0.0 };
         match nb.ask.as_ref().and_then(|a| a.code.as_ref()) {
             Some(code) => {
-                line(&p, r.min.x + 32.0, r.min.y + 13.0, &nb.text, FontId::proportional(11.0), TEXT, w);
-                line(&p, r.min.x + 32.0, r.max.y - 12.0, code, FontId::monospace(10.0), alpha(DIM, 0.95), w);
+                line(&p, r.min.x + 32.0, r.min.y + 13.0, &nb.text, FontId::proportional(11.0), *TEXT, w);
+                line(&p, r.min.x + 32.0, r.max.y - 12.0, code, FontId::monospace(10.0), alpha(*DIM, 0.95), w);
             }
             None => {
-                let g = fit(&p, &nb.text, FontId::proportional(11.0), alpha(TEXT, 0.9), w, 2);
+                let g = fit(&p, &nb.text, FontId::proportional(11.0), alpha(*TEXT, 0.9), w, 2);
                 let sz = g.size();
-                p.galley(pos2(r.min.x + 32.0, r.center().y - sz.y / 2.0), g, TEXT);
+                p.galley(pos2(r.min.x + 32.0, r.center().y - sz.y / 2.0), g, *TEXT);
             }
         }
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Now(nb.chat.clone())) { out.push(a); } }
@@ -559,11 +559,11 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         p.rect_filled(r, 6.0 * k, if rsp.hovered() { white(0.07) } else { white(0.03) });
         p.rect_stroke(r, 6.0 * k, Stroke::new(1.0, white(if rsp.hovered() { 0.18 } else { 0.1 })), StrokeKind::Inside);
         let name = if q.name.is_empty() { "Other" } else { &q.name };
-        line(&p, r.min.x + 9.0 * k, r.center().y, name, FontId::proportional(11.0 * k), alpha(TEXT, if rsp.hovered() { 0.9 } else { 0.7 }), r.width() - 16.0 * k);
+        line(&p, r.min.x + 9.0 * k, r.center().y, name, FontId::proportional(11.0 * k), alpha(*TEXT, if rsp.hovered() { 0.9 } else { 0.7 }), r.width() - 16.0 * k);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Quiet(q.project.clone())) { out.push(a); } }
         if !q.project.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &q.project, &q.name, true)); }
     }
-    if layout.more_done > 0 { p.text(pos2(resp.rect.max.x - X_P, resp.rect.max.y - 22.0), Align2::RIGHT_BOTTOM, format!("+ {} more planned", layout.more_done), FontId::proportional(10.5), alpha(DIM, 0.7)); }
+    if layout.more_done > 0 { p.text(pos2(resp.rect.max.x - X_P, resp.rect.max.y - 22.0), Align2::RIGHT_BOTTOM, format!("+ {} more planned", layout.more_done), FontId::proportional(10.5), alpha(*DIM, 0.7)); }
 
     // delete ✕ and close ✕ on chats, after the cards so they sit on top (sidebar rows show them while the pointer is on the row)
     for cb in &layout.chats {
@@ -575,7 +575,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let rsp = ui.interact(d, idb.with((if del { "del" } else { "close" }, &cb.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
         let hot = rsp.hovered();
         if hot { p.rect_filled(d, 6.0 * k, alpha(BAD, 0.18)); }
-        p.text(d.center(), Align2::CENTER_CENTER, if del { "×" } else { "✕" }, semibold((if del { 13.0 } else { 11.0 }) * k), if hot { BAD } else { alpha(DIM, if side { 0.8 } else { 0.55 }) });
+        p.text(d.center(), Align2::CENTER_CENTER, if del { "×" } else { "✕" }, semibold((if del { 13.0 } else { 11.0 }) * k), if hot { BAD } else { alpha(*DIM, if side { 0.8 } else { 0.55 }) });
         if rsp.clicked() { if let Some(a) = layout.action_for(&if del { Hit::Delete(cb.id.clone()) } else { Hit::Close(cb.id.clone()) }) { out.push(a); } }
     }
 
@@ -591,7 +591,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             if hot { p.rect_filled(d, 5.0 * k, white(0.12)); }
             // a two-pane glyph, the right pane lit
             let g = Rect::from_center_size(d.center(), vec2(11.0, 9.0) * k);
-            let col = if hot { TEXT } else { alpha(DIM, 0.85) };
+            let col = if hot { *TEXT } else { alpha(*DIM, 0.85) };
             p.rect_filled(Rect::from_min_max(pos2(g.center().x, g.min.y), g.max), 1.5 * k, alpha(col, 0.55));
             p.rect_stroke(g, 1.5 * k, Stroke::new(1.0, col), StrokeKind::Inside);
             if rsp.clicked() { out.push(HomeAction::OpenBeside(cb.id.clone())); }

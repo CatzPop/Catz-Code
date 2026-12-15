@@ -19,7 +19,7 @@ impl Ui {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 9.0;
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                            let (bg, fg, ch) = if t.error { (BAD, Color32::from_rgb(0x2a, 0, 0), "!") } else { (white(0.1), TEXT, "i") };
+                            let (bg, fg, ch) = if t.error { (BAD, Color32::from_rgb(0x2a, 0, 0), "!") } else { (white(0.1), *TEXT, "i") };
                             ui.painter().circle_filled(r.center(), 10.0, bg);
                             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, bold(11.0), fg);
                             ui.label(RichText::new(&t.text).color(TEXT));
@@ -143,6 +143,14 @@ impl Ui {
     fn settings_general(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let head = |ui: &mut egui::Ui, t: &str| { ui.add_space(4.0); ui.label(RichText::new(t).font(semibold(13.0)).color(TEXT)); };
         let hint = |ui: &mut egui::Ui, t: &str| { ui.label(RichText::new(t).size(11.5).color(DIM)); };
+        head(ui, "Theme");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (i, t) in crate::theme::THEMES.iter().enumerate() {
+                if theme_swatch(ui, t, i == crate::theme::current()).clicked() { crate::theme::select(i); self.prefs.theme = t.key.into(); self.prefs.save(); }
+            }
+        });
+        ui.separator();
         head(ui, "Chats");
         if switch(ui, self.prefs.hide_done, "Hide closed chats").on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
         if switch(ui, self.condensed, "Condense chats").on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); }

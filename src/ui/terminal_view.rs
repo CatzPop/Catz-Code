@@ -206,7 +206,7 @@ pub fn show_chat(ui: &mut egui::Ui, t: &mut TermsUi, chat: &str, title: &str) ->
 
 /// A small button laid over the grid (right edge at `right`, top at `top`). Returns its rect + response; paint it after the grid with `paint_chip`.
 fn chip(ui: &egui::Ui, id: Id, right: f32, top: f32, text: &str) -> (Rect, egui::Response, std::sync::Arc<egui::Galley>) {
-    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), TEXT);
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), *TEXT);
     let rect = Rect::from_min_size(Pos2::new(right - g.size().x - 18.0, top), g.size() + Vec2::new(18.0, 10.0));
     let r = ui.interact(rect, id, Sense::click());
     (rect, r, g)
@@ -214,7 +214,7 @@ fn chip(ui: &egui::Ui, id: Id, right: f32, top: f32, text: &str) -> (Rect, egui:
 fn paint_chip(ui: &egui::Ui, c: &(Rect, egui::Response, std::sync::Arc<egui::Galley>)) {
     let p = ui.painter();
     p.rect(c.0, 7.0, if c.1.hovered() { PANEL3 } else { PANEL2 }, Stroke::new(1.0, look::white(0.12)), egui::StrokeKind::Inside);
-    p.galley(c.0.center() - c.2.size() / 2.0, c.2.clone(), TEXT);
+    p.galley(c.0.center() - c.2.size() / 2.0, c.2.clone(), *TEXT);
     if c.1.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
 }
 
@@ -356,12 +356,12 @@ fn grid(ui: &mut egui::Ui, item: &TermItem, vs: &mut ViewState) {
     }
     if !alive {
         let msg = match s.exit_code() { Some(c) => format!("The shell exited (code {c}). Close this tab with ✕."), None => "The shell ended. Close this tab with ✕.".to_string() };
-        let g = ui.painter().layout_no_wrap(msg, FontId::proportional(12.0), DIM);
+        let g = ui.painter().layout_no_wrap(msg, FontId::proportional(12.0), *DIM);
         let r = Rect::from_min_size(Pos2::new(area.left() + 10.0, area.bottom() - g.size().y - 16.0), g.size() + Vec2::new(16.0, 8.0));
-        p.rect_filled(r, 6.0, look::alpha(PANEL2, 0.92));
-        p.galley(r.min + Vec2::new(8.0, 4.0), g, DIM);
+        p.rect_filled(r, 6.0, look::alpha(*PANEL2, 0.92));
+        p.galley(r.min + Vec2::new(8.0, 4.0), g, *DIM);
     }
-    if snap.offset > 0 { let g = ui.painter().layout_no_wrap(format!("{} / {} lines up", snap.offset, snap.scrollback_len), FontId::proportional(11.0), DIM2); p.galley(Pos2::new(area.left() + 12.0, area.top() + 4.0), g, DIM2); }
+    if snap.offset > 0 { let g = ui.painter().layout_no_wrap(format!("{} / {} lines up", snap.offset, snap.scrollback_len), FontId::proportional(11.0), *DIM2); p.galley(Pos2::new(area.left() + 12.0, area.top() + 4.0), g, *DIM2); }
     p.rect_stroke(area, 8.0, Stroke::new(1.0, if focused_now { look::alpha(SELECT, 0.55) } else { look::white(0.07) }), egui::StrokeKind::Inside);
     if resp.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Text); }
     for c in [&copy_chip, &live_chip].into_iter().flatten() { paint_chip(ui, c); }

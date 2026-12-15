@@ -99,8 +99,8 @@ pub fn avatar(ui: &mut egui::Ui, size: f32, spin: bool) -> Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let t = if spin { animate(ui, rect) } else { 0.0 };
     let p = ui.painter();
-    p.circle_filled(rect.center() + Vec2::new(0.0, 3.0), size / 2.0 + 1.0, alpha(ACCENT, 0.18));
-    gradient_rrect(p, rect, size / 2.0, ACCENT, ACCENT2);
+    p.circle_filled(rect.center() + Vec2::new(0.0, 3.0), size / 2.0 + 1.0, alpha(*ACCENT, 0.18));
+    gradient_rrect(p, rect, size / 2.0, *ACCENT, *ACCENT2);
     let c = rect.center() - Vec2::new(0.0, size * 0.03);
     let body = Rect::from_center_size(c, Vec2::new(size * 0.58, size * 0.40));
     p.rect_filled(body, CornerRadius::same((size * 0.14) as u8), Color32::WHITE);
@@ -160,14 +160,14 @@ pub fn orb_sized(ui: &mut egui::Ui, level: Level, live: bool, size: f32) {
 
 /// Small rounded label with a tinted background (CSS .badge).
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) {
-    let (bg, fg) = if tint { (alpha(color, 0.15), color) } else { (white(0.06), DIM) };
+    let (bg, fg) = if tint { (alpha(color, 0.15), color) } else { (white(0.06), *DIM) };
     egui::Frame::new().fill(bg).corner_radius(CornerRadius::same(99)).inner_margin(Margin::symmetric(9, 1))
         .show(ui, |ui| { ui.label(egui::RichText::new(text).font(semibold(11.0)).color(fg)); });
 }
 
 /// Model pill in the chat header (CSS .model-pill).
 pub fn model_pill(ui: &mut egui::Ui, text: &str) -> Response {
-    egui::Frame::new().fill(alpha(ACCENT, 0.12)).stroke(Stroke::new(1.0, alpha(ACCENT, 0.35))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(9, 1))
+    egui::Frame::new().fill(alpha(*ACCENT, 0.12)).stroke(Stroke::new(1.0, alpha(*ACCENT, 0.35))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(9, 1))
         .show(ui, |ui| { ui.label(egui::RichText::new(text).font(semibold(11.5)).color(ACCENT2)); }).response
 }
 
@@ -181,7 +181,7 @@ pub fn button(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool) -> Response
 
 /// On/off switch with its label to the right (the board's "Auto-advance").
 pub fn switch(ui: &mut egui::Ui, on: bool, text: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.5), TEXT);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.5), *TEXT);
     let (tw, th) = (26.0, 14.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(10.0 + tw + 7.0 + galley.size().x + 10.0, galley.size().y + 10.0), Sense::click());
     if !ui.is_rect_visible(rect) { return resp; }
@@ -189,9 +189,9 @@ pub fn switch(ui: &mut egui::Ui, on: bool, text: &str) -> Response {
     let p = ui.painter();
     if hovered { p.rect(rect, 8.0, white(0.05), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     let track = egui::Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.center().y - th / 2.0), Vec2::new(tw, th));
-    p.rect(track, th / 2.0, if on { alpha(ACCENT, 0.85) } else { white(0.08) }, Stroke::new(1.0, if on { ACCENT } else { LINE2 }), egui::StrokeKind::Inside);
-    p.circle_filled(egui::pos2(if on { track.right() - th / 2.0 } else { track.left() + th / 2.0 }, track.center().y), th / 2.0 - 2.5, if on { Color32::WHITE } else { DIM });
-    p.galley_with_override_text_color(egui::pos2(track.right() + 7.0, rect.center().y - galley.size().y / 2.0), galley, if on || hovered { TEXT } else { DIM });
+    p.rect(track, th / 2.0, if on { alpha(*ACCENT, 0.85) } else { white(0.08) }, Stroke::new(1.0, if on { *ACCENT } else { LINE2 }), egui::StrokeKind::Inside);
+    p.circle_filled(egui::pos2(if on { track.right() - th / 2.0 } else { track.left() + th / 2.0 }, track.center().y), th / 2.0 - 2.5, if on { Color32::WHITE } else { *DIM });
+    p.galley_with_override_text_color(egui::pos2(track.right() + 7.0, rect.center().y - galley.size().y / 2.0), galley, if on || hovered { *TEXT } else { *DIM });
     resp
 }
 
@@ -241,23 +241,23 @@ pub fn menu_row(ui: &mut egui::Ui, icon: MenuIcon, text: &str, end: MenuEnd) -> 
             p.add(Shape::line(vec![tip + Vec2::new(-3.5, -1.5), tip, tip + Vec2::new(-0.5, 3.5)], st));
         }
     }
-    let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(13.0), TEXT);
-    p.galley_with_override_text_color(egui::pos2(rect.left() + 36.0, rect.center().y - galley.size().y / 2.0), galley, if hot { TEXT } else { alpha(TEXT, 0.9) });
+    let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(13.0), *TEXT);
+    p.galley_with_override_text_color(egui::pos2(rect.left() + 36.0, rect.center().y - galley.size().y / 2.0), galley, if hot { *TEXT } else { alpha(*TEXT, 0.9) });
     match end {
         MenuEnd::None => {}
         MenuEnd::Switch(on) => {
             let (tw, th) = (26.0, 14.0);
             let track = Rect::from_min_size(egui::pos2(rect.right() - 10.0 - tw, rect.center().y - th / 2.0), Vec2::new(tw, th));
-            p.rect(track, th / 2.0, if on { alpha(ACCENT, 0.85) } else { white(0.08) }, Stroke::new(1.0, if on { ACCENT } else { LINE2 }), egui::StrokeKind::Inside);
-            p.circle_filled(egui::pos2(if on { track.right() - th / 2.0 } else { track.left() + th / 2.0 }, track.center().y), th / 2.0 - 2.5, if on { Color32::WHITE } else { DIM });
+            p.rect(track, th / 2.0, if on { alpha(*ACCENT, 0.85) } else { white(0.08) }, Stroke::new(1.0, if on { *ACCENT } else { LINE2 }), egui::StrokeKind::Inside);
+            p.circle_filled(egui::pos2(if on { track.right() - th / 2.0 } else { track.left() + th / 2.0 }, track.center().y), th / 2.0 - 2.5, if on { Color32::WHITE } else { *DIM });
         }
         MenuEnd::Value(v) => {
             let a = egui::pos2(rect.right() - 13.0, rect.center().y);
             p.add(Shape::line(vec![a + Vec2::new(-2.5, -4.5), a + Vec2::new(2.0, 0.0), a + Vec2::new(-2.5, 4.5)], Stroke::new(1.5, ink)));
-            let g = p.layout_no_wrap(v.to_string(), FontId::proportional(12.0), DIM);
+            let g = p.layout_no_wrap(v.to_string(), FontId::proportional(12.0), *DIM);
             let max = (rect.width() - 36.0 - 30.0 - 120.0).max(40.0);
             let x = a.x - 10.0 - g.size().x.min(max);
-            p.with_clip_rect(Rect::from_x_y_ranges(x..=a.x - 8.0, rect.y_range())).galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, DIM);
+            p.with_clip_rect(Rect::from_x_y_ranges(x..=a.x - 8.0, rect.y_range())).galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, *DIM);
         }
     }
     resp
@@ -270,7 +270,7 @@ pub fn chevron_button(ui: &mut egui::Ui, dir: i32, enabled: bool) -> Response {
     let hot = enabled && resp.hovered();
     if hot { ui.painter().rect_filled(rect, 7.0, white(0.08)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     let (c, s) = (rect.center(), if dir < 0 { -1.0 } else { 1.0 });
-    let col = if !enabled { alpha(DIM, 0.3) } else if hot { TEXT } else { DIM };
+    let col = if !enabled { alpha(*DIM, 0.3) } else if hot { *TEXT } else { *DIM };
     ui.painter().add(egui::Shape::line(vec![c + Vec2::new(-2.5 * s, -5.0), c + Vec2::new(2.5 * s, 0.0), c + Vec2::new(-2.5 * s, 5.0)], Stroke::new(1.8, col)));
     resp
 }
@@ -297,7 +297,7 @@ pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> Response { button_pad(ui, t
 
 fn button_pad(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool, pad: Vec2) -> Response {
     let font = if kind == Btn::Primary { semibold(if small { 12.5 } else { 14.0 }) } else { FontId::proportional(if small { 12.5 } else { 14.0 }) };
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, TEXT);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, *TEXT);
     let size = galley.size() + pad * 2.0;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(rect) { return resp; }
@@ -308,19 +308,19 @@ fn button_pad(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool, pad: Vec2) 
     let p = ui.painter();
     let fg = match kind {
         Btn::Primary => {
-            p.rect_filled(rect.translate(Vec2::new(0.0, 4.0)).shrink(3.0), r, alpha(ACCENT, if hovered { 0.35 } else { 0.22 }));
-            gradient_rrect(p, rect, r, ACCENT, ACCENT2);
+            p.rect_filled(rect.translate(Vec2::new(0.0, 4.0)).shrink(3.0), r, alpha(*ACCENT, if hovered { 0.35 } else { 0.22 }));
+            gradient_rrect(p, rect, r, *ACCENT, *ACCENT2);
             p.line_segment([rect.left_top() + Vec2::new(r, 1.0), rect.right_top() + Vec2::new(-r, 1.0)], Stroke::new(1.0, white(0.25)));
-            Color32::from_rgb(0x1d, 0x0f, 0x08)
+            *ON_ACCENT
         }
         Btn::Ghost => {
             if hovered { p.rect(rect, r, white(0.05), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); }
-            if hovered { TEXT } else { DIM }
+            *if hovered { TEXT } else { DIM }
         }
         Btn::Normal | Btn::Danger => {
-            let border = if hovered { alpha(if kind == Btn::Danger { BAD } else { ACCENT }, 0.65) } else { LINE2 };
+            let border = if hovered { alpha(if kind == Btn::Danger { BAD } else { *ACCENT }, 0.65) } else { LINE2 };
             p.rect(rect, r, white(if hovered { 0.06 } else { 0.04 }), Stroke::new(1.0, border), egui::StrokeKind::Inside);
-            TEXT
+            *TEXT
         }
     };
     if hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -328,26 +328,42 @@ fn button_pad(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool, pad: Vec2) 
     resp
 }
 
+/// Settings > Theme: one theme as a card in its own colours (ground, accent dot, name); `on` = the theme in use.
+pub fn theme_swatch(ui: &mut egui::Ui, t: &crate::theme::Theme, on: bool) -> Response {
+    use crate::theme as th;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(136.0, 34.0), Sense::click());
+    if !ui.is_rect_visible(rect) { return resp; }
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let border = if on { t.c[th::ACCENT] } else if hovered { white(0.3) } else { LINE2 };
+    p.rect(rect, 9.0, t.c[th::PANEL2], Stroke::new(if on { 2.0 } else { 1.0 }, border), egui::StrokeKind::Inside);
+    let dot = Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
+    gradient_rrect(p, dot, 8.0, t.c[th::ACCENT], t.c[th::ACCENT2]);
+    p.text(Pos2::new(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, t.name, if on { semibold(12.5) } else { FontId::proportional(12.5) }, t.c[th::TEXT]);
+    if hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
 /// Pill-shaped toggle chip (CSS .chip). `count` shows in a small inner pill.
 pub fn chip(ui: &mut egui::Ui, text: &str, on: bool, count: Option<usize>) -> Response {
     let font = if on { semibold(13.0) } else { FontId::proportional(13.0) };
-    let fg = if on { Color32::from_rgb(0x1d, 0x0f, 0x08) } else { DIM };
+    let fg = if on { *ON_ACCENT } else { *DIM };
     let g = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let cg = count.filter(|n| *n > 0).map(|n| ui.painter().layout_no_wrap(n.to_string(), FontId::proportional(11.5), if on { fg } else { TEXT }));
+    let cg = count.filter(|n| *n > 0).map(|n| ui.painter().layout_no_wrap(n.to_string(), FontId::proportional(11.5), if on { fg } else { *TEXT }));
     let cw = cg.as_ref().map_or(0.0, |c| c.size().x + 12.0 + 6.0);
     let size = Vec2::new(g.size().x + 26.0 + cw, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
-    if on { gradient_rrect(p, rect, 15.0, ACCENT, ACCENT2); }
+    if on { gradient_rrect(p, rect, 15.0, *ACCENT, *ACCENT2); }
     else { p.rect(rect, 15.0, white(if resp.hovered() { 0.07 } else { 0.03 }), Stroke::new(1.0, if resp.hovered() { white(0.2) } else { LINE2 }), egui::StrokeKind::Inside); }
-    let fg = if !on && resp.hovered() { TEXT } else { fg };
+    let fg = if !on && resp.hovered() { *TEXT } else { fg };
     let gy = rect.center().y - g.size().y / 2.0;
     p.galley_with_override_text_color(Pos2::new(rect.left() + 13.0, gy), g.clone(), fg);
     if let Some(c) = cg {
         let x = rect.left() + 13.0 + g.size().x + 6.0;
         let pr = Rect::from_min_size(Pos2::new(x, rect.center().y - 9.0), Vec2::new(c.size().x + 12.0, 18.0));
         p.rect_filled(pr, 9.0, if on { Color32::from_rgba_unmultiplied(0, 0, 0, 46) } else { white(0.08) });
-        p.galley(pr.center() - c.size() / 2.0, c, TEXT);
+        p.galley(pr.center() - c.size() / 2.0, c, *TEXT);
     }
     if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     resp
@@ -357,7 +373,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, on: bool, count: Option<usize>) -> Re
 pub fn seg_item(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, Color32, bool)>) -> Response { seg_item_sense(ui, text, on, count, Sense::click()) }
 /// `seg_item` with its sense given: `Sense::click_and_drag()` for a tab that can also be dragged out of its row.
 pub fn seg_item_sense(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(usize, Color32, bool)>, sense: Sense) -> Response {
-    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), TEXT);
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), *TEXT);
     let cg = count.filter(|c| c.0 > 0).map(|(n, col, dark)| (ui.painter().layout_no_wrap(n.to_string(), bold(11.0), if dark { Color32::from_rgb(0x2a, 0x1d, 0x00) } else { col }), col, dark));
     let cw = cg.as_ref().map_or(0.0, |c| c.0.size().x.max(7.0) + 10.0 + 5.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 24.0 + cw, 30.0), sense);
@@ -369,11 +385,11 @@ pub fn seg_item_sense(ui: &mut egui::Ui, text: &str, on: bool, count: Option<(us
     }
     let fg = if on || resp.hovered() { TEXT } else { DIM };
     if !on && resp.hovered() { p.rect_filled(rect, 8.0, white(0.04)); }
-    p.galley_with_override_text_color(Pos2::new(rect.left() + 12.0, rect.center().y - g.size().y / 2.0), g.clone(), fg);
+    p.galley_with_override_text_color(Pos2::new(rect.left() + 12.0, rect.center().y - g.size().y / 2.0), g.clone(), *fg);
     if let Some((c, col, dark)) = cg {
         let pr = Rect::from_min_size(Pos2::new(rect.left() + 12.0 + g.size().x + 5.0, rect.center().y - 8.0), Vec2::new(c.size().x.max(7.0) + 10.0, 16.0));
         p.rect_filled(pr, 8.0, if dark { col } else { alpha(col, 0.22) });
-        p.galley(pr.center() - c.size() / 2.0, c, TEXT);
+        p.galley(pr.center() - c.size() / 2.0, c, *TEXT);
     }
     if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     resp
@@ -387,9 +403,9 @@ pub const METER_BAR_RANGE: std::ops::RangeInclusive<f32> = 30.0..=400.0;
 /// Each item: label, percent used, and the even-pace share of the window gone by (a white tick on the bar).
 pub fn slim_meters(ui: &mut egui::Ui, items: &[(&str, f64, Option<f64>)], open: bool, bar: &mut f32) -> (Response, bool) {
     let bw = (*bar).clamp(*METER_BAR_RANGE.start(), *METER_BAR_RANGE.end());
-    let gs: Vec<_> = items.iter().map(|(l, pct, _)| (ui.painter().layout_no_wrap(l.to_string(), FontId::proportional(11.5), DIM), ui.painter().layout_no_wrap(format!("{}%", (pct.round() as i64).clamp(0, 100)), semibold(11.5), TEXT))).collect();
-    let none = items.is_empty().then(|| ui.painter().layout_no_wrap("Plan limits".to_string(), FontId::proportional(11.5), DIM));
-    let arrow = ui.painter().layout_no_wrap("▾".to_string(), FontId::proportional(13.0), DIM);
+    let gs: Vec<_> = items.iter().map(|(l, pct, _)| (ui.painter().layout_no_wrap(l.to_string(), FontId::proportional(11.5), *DIM), ui.painter().layout_no_wrap(format!("{}%", (pct.round() as i64).clamp(0, 100)), semibold(11.5), *TEXT))).collect();
+    let none = items.is_empty().then(|| ui.painter().layout_no_wrap("Plan limits".to_string(), FontId::proportional(11.5), *DIM));
+    let arrow = ui.painter().layout_no_wrap("▾".to_string(), FontId::proportional(13.0), *DIM);
     let w = 8.0 + gs.iter().map(|(a, b)| a.size().x + 6.0 + bw + 6.0 + b.size().x + 14.0).sum::<f32>() + none.as_ref().map_or(0.0, |g| g.size().x + 8.0) + arrow.size().x + 8.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     if !ui.is_rect_visible(rect) { return (resp, false); }
@@ -407,18 +423,18 @@ pub fn slim_meters(ui: &mut egui::Ui, items: &[(&str, f64, Option<f64>)], open: 
     let mut x = rect.left() + 8.0;
     for ((label, pct_g), (_, pct, pace)) in gs.into_iter().zip(items) {
         let (lw, pw) = (label.size().x, pct_g.size().x);
-        p.galley(Pos2::new(x, cy - label.size().y / 2.0), label, DIM);
+        p.galley(Pos2::new(x, cy - label.size().y / 2.0), label, *DIM);
         x += lw + 6.0;
         p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new(bw, 4.0)), 2.0, white(0.08));
         let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
         p.rect_filled(Rect::from_min_size(Pos2::new(x, cy - 2.0), Vec2::new((bw * frac).max(3.0), 4.0)), 2.0, bar_color(*pct));
         if let Some(f) = pace { let tx = x + bw * f.clamp(0.0, 1.0) as f32; p.line_segment([Pos2::new(tx, cy - 5.0), Pos2::new(tx, cy + 5.0)], Stroke::new(1.5, Color32::WHITE)); }
         x += bw + 6.0;
-        p.galley(Pos2::new(x, cy - pct_g.size().y / 2.0), pct_g, TEXT);
+        p.galley(Pos2::new(x, cy - pct_g.size().y / 2.0), pct_g, *TEXT);
         x += pw + 14.0;
     }
-    if let Some(g) = none { p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, DIM); }
-    p.galley_with_override_text_color(Pos2::new(rect.right() - 8.0 - arrow.size().x, cy - arrow.size().y / 2.0), arrow, if hot { TEXT } else { DIM });
+    if let Some(g) = none { p.galley(Pos2::new(x, cy - g.size().y / 2.0), g, *DIM); }
+    p.galley_with_override_text_color(Pos2::new(rect.right() - 8.0 - arrow.size().x, cy - arrow.size().y / 2.0), arrow, if hot { *TEXT } else { *DIM });
     if resp.hovered() && !grip.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     (resp, saved)
 }
@@ -465,18 +481,18 @@ pub fn fold<R>(ui: &mut egui::Ui, id: egui::Id, title: &str, hint: &str, default
     let pts = if open { vec![c + Vec2::new(-4.5, -2.5), c + Vec2::new(4.5, -2.5), c + Vec2::new(0.0, 3.0)] } else { vec![c + Vec2::new(-2.5, -4.5), c + Vec2::new(-2.5, 4.5), c + Vec2::new(3.0, 0.0)] };
     p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
     let mut job = egui::text::LayoutJob::default();
-    job.append(&title.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.5), color: col, extra_letter_spacing: 1.0, ..Default::default() });
+    job.append(&title.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.5), color: *col, extra_letter_spacing: 1.0, ..Default::default() });
     let tg = p.layout_job(job);
     let tx = rect.left() + 20.0;
     let tw = tg.size().x;
-    p.galley(Pos2::new(tx, rect.center().y - tg.size().y / 2.0), tg, col);
+    p.galley(Pos2::new(tx, rect.center().y - tg.size().y / 2.0), tg, *col);
     let room = rect.right() - (tx + tw + 12.0) - 4.0;
     if !open && room > 30.0 {
         if let Some(h) = hint.lines().map(str::trim).find(|l| !l.is_empty()) {
-            let mut job = egui::text::LayoutJob::single_section(h.to_string(), egui::TextFormat { font_id: FontId::proportional(12.0), color: DIM2, ..Default::default() });
+            let mut job = egui::text::LayoutJob::single_section(h.to_string(), egui::TextFormat { font_id: FontId::proportional(12.0), color: *DIM2, ..Default::default() });
             job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             let hg = p.layout_job(job);
-            p.galley(Pos2::new(tx + tw + 12.0, rect.center().y - hg.size().y / 2.0), hg, DIM2);
+            p.galley(Pos2::new(tx + tw + 12.0, rect.center().y - hg.size().y / 2.0), hg, *DIM2);
         }
     }
     if r.on_hover_text(if open { "Fold this up" } else { "Show this" }).clicked() { st.toggle(ui); }
@@ -517,7 +533,7 @@ pub fn dots(ui: &mut egui::Ui) {
 
 /// Fixed-height tinted pill drawn directly (a Frame-based badge stretches to the row height inside tall rows).
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) -> Response {
-    let (bg, fg) = if tint { (alpha(color, 0.16), color) } else { (white(0.07), DIM) };
+    let (bg, fg) = if tint { (alpha(color, 0.16), color) } else { (white(0.07), *DIM) };
     let g = ui.painter().layout_no_wrap(text.to_string(), semibold(11.5), fg);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 18.0, 20.0), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, bg);
@@ -529,7 +545,7 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) -> Respon
 
 pub fn task_color(s: crate::board::TaskState) -> Color32 {
     use crate::board::TaskState as T;
-    match s { T::Done => OK, T::Running => BUSY, T::NeedsYou | T::Paused => YOU, T::Failed => BAD, T::Check => ACCENT2, T::Ready => TEXT, T::Waiting => DIM2 }
+    match s { T::Done => OK, T::Running => BUSY, T::NeedsYou | T::Paused => YOU, T::Failed => BAD, T::Check => *ACCENT2, T::Ready => *TEXT, T::Waiting => *DIM2 }
 }
 
 pub fn task_word(s: crate::board::TaskState) -> &'static str {
@@ -599,8 +615,8 @@ pub fn lock_icon(ui: &mut egui::Ui, color: Color32) {
 /// The Dev board header's condensed board chip: dot, name, done/total, badge. `name` "" = an icon-only "+" chip (the boards menu).
 pub fn board_chip(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, total: usize, on: bool, badge: Option<(usize, Color32)>) -> Response {
     let plus = name.is_empty();
-    let g = ui.painter().layout_no_wrap(name.to_string(), if on { semibold(12.5) } else { FontId::proportional(12.5) }, TEXT);
-    let cg = ui.painter().layout_no_wrap(if plus { String::new() } else { format!("{done}/{total}") }, FontId::proportional(11.0), DIM2);
+    let g = ui.painter().layout_no_wrap(name.to_string(), if on { semibold(12.5) } else { FontId::proportional(12.5) }, *TEXT);
+    let cg = ui.painter().layout_no_wrap(if plus { String::new() } else { format!("{done}/{total}") }, FontId::proportional(11.0), *DIM2);
     let w = if plus { 30.0 } else { 9.0 + 7.0 + 6.0 + g.size().x + 6.0 + cg.size().x + if badge.is_some() { 21.0 } else { 0.0 } + 10.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     let p = ui.painter();
@@ -614,8 +630,8 @@ pub fn board_chip(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, to
     } else {
         p.circle_filled(Pos2::new(rect.left() + 12.5, y), 3.5, color);
         let x = rect.left() + 22.0;
-        p.galley_with_override_text_color(Pos2::new(x, y - g.size().y / 2.0), g.clone(), if on || hov { TEXT } else { DIM });
-        p.galley(Pos2::new(x + g.size().x + 6.0, y - cg.size().y / 2.0), cg.clone(), DIM2);
+        p.galley_with_override_text_color(Pos2::new(x, y - g.size().y / 2.0), g.clone(), if on || hov { *TEXT } else { *DIM });
+        p.galley(Pos2::new(x + g.size().x + 6.0, y - cg.size().y / 2.0), cg.clone(), *DIM2);
         if let Some((n, col)) = badge {
             let r = egui::Rect::from_min_size(Pos2::new(x + g.size().x + 6.0 + cg.size().x + 6.0, y - 7.5), Vec2::new(15.0, 15.0));
             p.rect_filled(r, 7.5, col);
@@ -633,7 +649,7 @@ pub const PINK: Color32 = Color32::from_rgb(0xff, 0x7a, 0xb8);
 
 /// A session's mood colours: (main, second). Blue/purple working, amber needs you, green done, grey closed.
 pub fn mood(level: Level) -> (Color32, Color32) {
-    match level { Level::Busy => (BUSY, MAYBE), Level::You => (YOU, ACCENT), Level::Ready => (OK, CYAN), Level::Failed => (BAD, ACCENT), Level::Done => (Color32::from_rgb(0x6b, 0x76, 0x9a), ACCENT) }
+    match level { Level::Busy => (BUSY, MAYBE), Level::You => (YOU, *ACCENT), Level::Ready => (OK, CYAN), Level::Failed => (BAD, *ACCENT), Level::Done => (Color32::from_rgb(0x6b, 0x76, 0x9a), *ACCENT) }
 }
 
 fn hash01(i: u32, salt: u32) -> f32 {
@@ -696,7 +712,7 @@ pub fn tool_style(text: &str) -> (Color32, String) {
     match crate::transcript::tool_cat(text) {
         ToolCat::Command => (OK, "Ran".into()),
         ToolCat::Read => (BUSY, "Read".into()),
-        ToolCat::Edit => (ACCENT2, if name == "Write" { "Wrote" } else { "Edited" }.into()),
+        ToolCat::Edit => (*ACCENT2, if name == "Write" { "Wrote" } else { "Edited" }.into()),
         ToolCat::Search => (CYAN, if name == "Glob" { "Listed" } else { "Searched" }.into()),
         ToolCat::Web => (MAYBE, if name == "WebSearch" { "Searched web" } else { "Fetched" }.into()),
         ToolCat::Agent => (PINK, "Sent agent".into()),
@@ -769,7 +785,7 @@ pub fn timeline_step(ui: &mut egui::Ui, text: &str, done: bool, working: bool, m
     p.circle_filled(c, 10.0, BG);
     p.circle_filled(c, 10.0, alpha(nc, if running { 0.32 } else { 0.20 }));
     p.circle_stroke(c, 10.0, Stroke::new(1.2, alpha(nc, 0.8)));
-    tool_icon(&p, c, text, if dim { alpha(TEXT, 0.5) } else { col.lerp_to_gamma(Color32::WHITE, 0.45) });
+    tool_icon(&p, c, text, if dim { alpha(*TEXT, 0.5) } else { col.lerp_to_gamma(Color32::WHITE, 0.45) });
     // Verb, then the detail in monospace, cut to fit.
     let x0 = rect.left() + 37.0;
     let vg = p.layout_no_wrap(verb, semibold(12.0), nc);
@@ -777,14 +793,14 @@ pub fn timeline_step(ui: &mut egui::Ui, text: &str, done: bool, working: bool, m
     p.galley(Pos2::new(x0, rect.center().y - vg.size().y / 2.0), vg, nc);
     let detail = text.split_once(": ").map_or("", |x| x.1).replace('\n', " ");
     let room = (rect.right() - 24.0 - (x0 + vw + 8.0)).max(20.0);
-    let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat { font_id: FontId::monospace(11.5), color: if running { TEXT } else { DIM }, ..Default::default() });
+    let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat { font_id: FontId::monospace(11.5), color: if running { *TEXT } else { *DIM }, ..Default::default() });
     job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let dg = ui.fonts_mut(|f| f.layout_job(job));
-    p.galley(Pos2::new(x0 + vw + 8.0, rect.center().y - dg.size().y / 2.0), dg, DIM);
+    p.galley(Pos2::new(x0 + vw + 8.0, rect.center().y - dg.size().y / 2.0), dg, *DIM);
     let r = Pos2::new(rect.right() - 12.0, rect.center().y);
     if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", FontId::proportional(12.0), OK); }
     else if running { p.circle_filled(r, 3.0, col); }
-    else { p.text(r, egui::Align2::CENTER_CENTER, "·", FontId::proportional(12.0), DIM2); }
+    else { p.text(r, egui::Align2::CENTER_CENTER, "·", FontId::proportional(12.0), *DIM2); }
     resp.on_hover_text(text);
     c
 }
@@ -815,14 +831,14 @@ pub fn stat_tile(ui: &mut egui::Ui, w: f32, label: &str, value: &str, note: &str
     job.append(&label.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.0), color: col, extra_letter_spacing: 0.9, ..Default::default() });
     let lg = ui.fonts_mut(|f| f.layout_job(job));
     p.galley(rect.left_top() + Vec2::new(11.0, 7.0), lg, col);
-    let vg = p.layout_no_wrap(value.to_string(), bold(20.0), TEXT);
+    let vg = p.layout_no_wrap(value.to_string(), bold(20.0), *TEXT);
     let vw = vg.size().x;
-    p.galley(rect.left_top() + Vec2::new(11.0, 21.0), vg, TEXT);
+    p.galley(rect.left_top() + Vec2::new(11.0, 21.0), vg, *TEXT);
     if !note.is_empty() {
-        let mut job = egui::text::LayoutJob::single_section(note.to_string(), egui::TextFormat { font_id: FontId::proportional(10.5), color: DIM, ..Default::default() });
+        let mut job = egui::text::LayoutJob::single_section(note.to_string(), egui::TextFormat { font_id: FontId::proportional(10.5), color: *DIM, ..Default::default() });
         job.wrap = egui::text::TextWrapping { max_width: (rect.right() - 8.0 - (rect.left() + 17.0 + vw)).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let ng = ui.fonts_mut(|f| f.layout_job(job));
-        p.galley(Pos2::new(rect.left() + 17.0 + vw, rect.top() + 36.0 - ng.size().y / 2.0), ng, DIM);
+        p.galley(Pos2::new(rect.left() + 17.0 + vw, rect.top() + 36.0 - ng.size().y / 2.0), ng, *DIM);
     }
     resp
 }
@@ -864,24 +880,24 @@ pub fn range_tile(ui: &mut egui::Ui, w: f32, label: &str, value: &str, unit: &st
     let hovered = resp.hovered();
     let p = ui.painter().clone();
     if on {
-        gradient_rrect(&p, rect, 12.0, alpha(ACCENT, 0.22), alpha(ACCENT, 0.05));
-        p.rect_stroke(rect, 12.0, Stroke::new(1.0, alpha(ACCENT2, 0.6)), egui::StrokeKind::Inside);
+        gradient_rrect(&p, rect, 12.0, alpha(*ACCENT, 0.22), alpha(*ACCENT, 0.05));
+        p.rect_stroke(rect, 12.0, Stroke::new(1.0, alpha(*ACCENT2, 0.6)), egui::StrokeKind::Inside);
     } else {
         p.rect(rect, 12.0, white(if hovered { 0.06 } else { 0.035 }), Stroke::new(1.0, if hovered { LINE2 } else { LINE }), egui::StrokeKind::Inside);
     }
     if hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     let mut job = egui::text::LayoutJob::default();
-    job.append(&label.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.0), color: if on { ACCENT2 } else { DIM }, extra_letter_spacing: 0.9, ..Default::default() });
+    job.append(&label.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.0), color: if on { *ACCENT2 } else { *DIM }, extra_letter_spacing: 0.9, ..Default::default() });
     let lg = ui.fonts_mut(|f| f.layout_job(job));
-    p.galley(rect.left_top() + Vec2::new(12.0, 9.0), lg, DIM);
-    let vg = p.layout_no_wrap(value.to_string(), bold(21.0), TEXT);
+    p.galley(rect.left_top() + Vec2::new(12.0, 9.0), lg, *DIM);
+    let vg = p.layout_no_wrap(value.to_string(), bold(21.0), *TEXT);
     let vw = vg.size().x;
-    p.galley(rect.left_top() + Vec2::new(12.0, 23.0), vg, TEXT);
-    p.text(rect.left_top() + Vec2::new(12.0 + vw + 3.0, 45.0), egui::Align2::LEFT_BOTTOM, unit, FontId::proportional(12.0), DIM);
-    let mut job = egui::text::LayoutJob::single_section(note.to_string(), egui::TextFormat { font_id: FontId::proportional(11.0), color: DIM2, ..Default::default() });
+    p.galley(rect.left_top() + Vec2::new(12.0, 23.0), vg, *TEXT);
+    p.text(rect.left_top() + Vec2::new(12.0 + vw + 3.0, 45.0), egui::Align2::LEFT_BOTTOM, unit, FontId::proportional(12.0), *DIM);
+    let mut job = egui::text::LayoutJob::single_section(note.to_string(), egui::TextFormat { font_id: FontId::proportional(11.0), color: *DIM2, ..Default::default() });
     job.wrap = egui::text::TextWrapping { max_width: w - 20.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let ng = ui.fonts_mut(|f| f.layout_job(job));
-    p.galley(rect.left_top() + Vec2::new(12.0, 51.0), ng, DIM2);
+    p.galley(rect.left_top() + Vec2::new(12.0, 51.0), ng, *DIM2);
     resp
 }
 
@@ -902,13 +918,13 @@ pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)]
         let v = top * i as f64 / 2.0;
         let y = plot.bottom() - plot.height() * i as f32 / 2.0;
         p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, if i == 0 { LINE2 } else { LINE }));
-        p.text(Pos2::new(plot.left() - 8.0, y), egui::Align2::RIGHT_CENTER, if i == 0 { "0".to_string() } else { fmt(v as u64) }, FontId::proportional(10.5), DIM2);
+        p.text(Pos2::new(plot.left() - 8.0, y), egui::Align2::RIGHT_CENTER, if i == 0 { "0".to_string() } else { fmt(v as u64) }, FontId::proportional(10.5), *DIM2);
     }
     let n = bars.len();
     let slot = plot.width() / n as f32;
     let gap = (slot * 0.22).clamp(2.0, 10.0);
     let bw = slot - gap;
-    let label_w = bars.iter().map(|b| p.layout_no_wrap(b.0.clone(), FontId::proportional(10.5), DIM2).size().x).fold(0.0, f32::max) + 8.0;
+    let label_w = bars.iter().map(|b| p.layout_no_wrap(b.0.clone(), FontId::proportional(10.5), *DIM2).size().x).fold(0.0, f32::max) + 8.0;
     let every = ((label_w / slot).ceil() as usize).max(1);
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     for (i, (label, tip, v)) in bars.iter().enumerate() {
@@ -921,10 +937,10 @@ pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)]
             let bar = Rect::from_min_max(Pos2::new(x, plot.bottom() - h.max(2.0)), Pos2::new(x + bw, plot.bottom()));
             let r = (bw / 2.0).min(4.0) as u8;
             let a = if hov || i == n - 1 { 1.0 } else { 0.72 };
-            p.rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, alpha(if i == n - 1 { ACCENT2 } else { ACCENT }, a));
+            p.rect_filled(bar, CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, alpha(if i == n - 1 { *ACCENT2 } else { *ACCENT }, a));
         }
         // Thin from the right so the current period always keeps its label.
-        if (n - 1 - i) % every == 0 { p.text(Pos2::new(x + bw / 2.0, plot.bottom() + 5.0), egui::Align2::CENTER_TOP, label, FontId::proportional(10.5), if hov { TEXT } else { DIM2 }); }
+        if (n - 1 - i) % every == 0 { p.text(Pos2::new(x + bw / 2.0, plot.bottom() + 5.0), egui::Align2::CENTER_TOP, label, FontId::proportional(10.5), if hov { *TEXT } else { *DIM2 }); }
         ui.interact(col, id.with(i), Sense::hover()).on_hover_text(tip);
     }
 }
