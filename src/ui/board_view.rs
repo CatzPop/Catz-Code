@@ -14,30 +14,46 @@ impl Ui {
         let pname = snap.projects.iter().find(|p| p.path == cur).map(|p| p.name.clone()).unwrap_or_else(|| basename(&cur));
         if with.iter().any(|x| x.1.path == cur) { self.board_plan_proj_last = cur.clone(); }
         let mut go: Option<String> = None;
-        // The pane's header row: "Dev board", a tab per board, "+ New board" (they wrap in a narrow pane), ‹ › ✕.
+        // The pane's header row: "Dev board", the open board as a switcher (every board, new and closed ones in its menu),
+        // then a chip for each other board that needs the user or has a step running, ‹ › ✕.
+        // Badge: tasks waiting on the user (yellow), else the ones running (blue).
+        let badge_of = |path: &str| snap.board_tasks.get(path).and_then(|t| {
+            use crate::board::TaskState as T;
+            let you = t.values().filter(|x| matches!(x.state, T::NeedsYou | T::Failed | T::Check)).count();
+            let run = t.values().filter(|x| x.state == T::Running).count();
+            if you > 0 { Some((you, YOU)) } else if run > 0 { Some((run, BUSY)) } else { None }
+        });
         self.pane_head(ui, "Dev board", |me, ui| {
-            for (i, p, b) in &with {
-                // Badge: tasks waiting on the user (yellow), else the ones running (blue).
-                let badge = snap.board_tasks.get(&p.path).and_then(|t| {
-                    use crate::board::TaskState as T;
-                    let you = t.values().filter(|x| matches!(x.state, T::NeedsYou | T::Failed | T::Check)).count();
-                    let run = t.values().filter(|x| x.state == T::Running).count();
-                    if you > 0 { Some((you, YOU)) } else if run > 0 { Some((run, BUSY)) } else { None }
-                });
-                if board_tab(ui, &p.name, PROJECT_COLORS[*i % PROJECT_COLORS.len()], b.done(), b.steps.len(), p.path == cur, badge).on_hover_text(&p.path).clicked() { go = Some(p.path.clone()); }
-            }
+            let color = |i: usize| PROJECT_COLORS[i % PROJECT_COLORS.len()];
             let without: Vec<&Project> = snap.projects.iter().filter(|p| !snap.boards.contains_key(&p.path)).collect();
             let closed: Vec<&Project> = snap.projects.iter().filter(|p| snap.boards.contains_key(&p.path) && me.prefs.closed_boards.contains(&p.path)).collect();
-            if !without.is_empty() || !closed.is_empty() {
-                let mut reopen: Option<String> = None;
-                egui::ComboBox::from_id_salt("board_new").selected_text("+ New board").show_ui(ui, |ui| {
-                    for p in without { if ui.selectable_label(p.path == cur, &p.name).clicked() { go = Some(p.path.clone()); } }
-                    if !closed.is_empty() {
-                        ui.label(RichText::new("Closed boards").size(11.5).color(DIM2));
-                        for p in closed { if ui.selectable_label(false, format!("Reopen {}", p.name)).on_hover_text(&p.path).clicked() { reopen = Some(p.path.clone()); } }
-                    }
-                });
-                if let Some(p) = reopen { me.prefs.closed_boards.remove(&p); me.prefs.save(); go = Some(p); }
+            let open = with.iter().find(|x| x.1.path == cur);
+            let r = match open {
+                Some((i, p, b)) => board_tab(ui, &p.name, color(*i), b.done(), b.steps.len(), true, badge_of(&p.path), true),
+                None => board_tab(ui, if cur.is_empty() { "Boards" } else { &pname }, DIM2, 0, 0, true, None, true),
+            }.on_hover_text("Switch board, start a new one or reopen a closed one");
+            let mut reopen: Option<String> = None;
+            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (i, p, b) in &with {
+                    if board_tab(ui, &p.name, color(*i), b.done(), b.steps.len(), p.path == cur, badge_of(&p.path), false).on_hover_text(&p.path).clicked() { go = Some(p.path.clone()); ui.close(); }
+                }
+                if !without.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("New board in").size(11.5).color(DIM2));
+                    for p in &without { if ui.selectable_label(p.path == cur, &p.name).clicked() { go = Some(p.path.clone()); ui.close(); } }
+                }
+                if !closed.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Closed boards").size(11.5).color(DIM2));
+                    for p in &closed { if ui.selectable_label(false, format!("Reopen {}", p.name)).on_hover_text(&p.path).clicked() { reopen = Some(p.path.clone()); ui.close(); } }
+                }
+            });
+            if let Some(p) = reopen { me.prefs.closed_boards.remove(&p); me.prefs.save(); go = Some(p); }
+            for (i, p, b) in &with {
+                if p.path == cur { continue; }
+                let Some(badge) = badge_of(&p.path) else { continue };
+                if board_tab(ui, &p.name, color(*i), b.done(), b.steps.len(), false, Some(badge), false).on_hover_text(&p.path).clicked() { go = Some(p.path.clone()); }
             }
         });
         egui::ScrollArea::vertical().id_salt(("board", &cur)).auto_shrink([false, false]).show(ui, |ui| {
