@@ -284,10 +284,13 @@ pub fn save_stream_limits(windows: &Value) {
 }
 
 pub fn plan_limits() -> Limits {
-    let now = now_ms();
+    limits_from(read_json(&stream_limits_file()).as_ref(), read_json(&status_dir().join("_latest_limits.json")).as_ref(), now_ms())
+}
+
+/// Each window comes from the newer of the two files that has it: the status line's `rate_limits` can leave a window
+/// out (recent Claude Code sends only `seven_day` there), and then the stream file's copy is used.
+fn limits_from(sl: Option<&Value>, f: Option<&Value>, now: f64) -> Limits {
     let mut out = Limits::default();
-    let sl = read_json(&stream_limits_file());
-    let f = read_json(&status_dir().join("_latest_limits.json"));
     let norm = |pct: Option<f64>, reset: Option<f64>| -> Option<Limit> {
         let pct = pct?;
         match reset { Some(r) if r < now => Some(Limit { pct: 0.0, resets_at: None, stale: true }), r => Some(Limit { pct, resets_at: r, stale: false }) }
@@ -296,22 +299,16 @@ pub fn plan_limits() -> Limits {
         if let Some(n) = v.as_f64() { return Some(if n < 1e12 { n * 1000.0 } else { n }); }
         v.as_str().and_then(parse_iso)
     };
-    let f_saved = f.as_ref().and_then(|f| f["savedAt"].as_f64());
-    let sl_at = sl.as_ref().and_then(|s| s["at"].as_f64());
-    let use_stream = sl.as_ref().is_some_and(|s| !s["windows"]["five_hour"].is_null()) && (f.is_none() || sl_at > f_saved);
-    if use_stream {
-        let w = &sl.as_ref().unwrap()["windows"];
-        let conv = |x: &Value| norm(x["utilization"].as_f64().map(|u| (u * 1000.0).round() / 10.0), reset_of(&x["resetsAt"]));
-        out.saved_at = sl_at;
-        out.five_hour = conv(&w["five_hour"]);
-        out.seven_day = conv(&w["seven_day"]);
-    } else if let Some(f) = &f {
-        let rl = &f["data"]["rate_limits"];
-        out.saved_at = f_saved;
-        out.five_hour = norm(rl["five_hour"]["used_percentage"].as_f64(), reset_of(&rl["five_hour"]["resets_at"]));
-        out.seven_day = norm(rl["seven_day"]["used_percentage"].as_f64(), reset_of(&rl["seven_day"]["resets_at"]));
-    }
-    if let Some(fw) = sl.as_ref().map(|s| &s["windows"][FABLE_WINDOW]).filter(|v| !v.is_null()) {
+    let f_saved = f.and_then(|f| f["savedAt"].as_f64());
+    let sl_at = sl.and_then(|s| s["at"].as_f64());
+    let stream_first = sl.is_some() && (f.is_none() || sl_at > f_saved);
+    let from_stream = |k: &str| sl.map(|s| &s["windows"][k]).filter(|x| !x.is_null()).and_then(|x| norm(x["utilization"].as_f64().map(|u| (u * 1000.0).round() / 10.0), reset_of(&x["resetsAt"])));
+    let from_line = |k: &str| f.map(|f| &f["data"]["rate_limits"][k]).filter(|x| !x.is_null()).and_then(|x| norm(x["used_percentage"].as_f64(), reset_of(&x["resets_at"])));
+    let pick = |k: &str| if stream_first { from_stream(k).or_else(|| from_line(k)) } else { from_line(k).or_else(|| from_stream(k)) };
+    out.saved_at = if stream_first { sl_at.or(f_saved) } else { f_saved.or(sl_at) };
+    out.five_hour = pick("five_hour");
+    out.seven_day = pick("seven_day");
+    if let Some(fw) = sl.map(|s| &s["windows"][FABLE_WINDOW]).filter(|v| !v.is_null()) {
         out.fable = norm(fw["utilization"].as_f64().map(|u| (u * 1000.0).round() / 10.0), reset_of(&fw["resetsAt"]));
         out.fable_seen_at = fw["seenAt"].as_f64();
     }
@@ -346,6 +343,19 @@ pub fn session_status_line(session_id: &str) -> Option<StatusLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn five_hour_kept_when_status_line_omits_it() {
+        let now = 1_797_350_000_000.0;
+        let sl = json!({ "at": now - 60e3, "windows": { "five_hour": { "utilization": 0.03, "resetsAt": 1_797_363_000 }, "seven_day": { "utilization": 0.78, "resetsAt": 1_797_440_400 } } });
+        let line = json!({ "savedAt": now - 1e3, "data": { "rate_limits": { "seven_day": { "used_percentage": 77, "resets_at": 1_797_440_400 } } } });
+        let l = limits_from(Some(&sl), Some(&line), now);
+        assert_eq!(l.five_hour.map(|l| l.pct), Some(3.0));
+        assert_eq!(l.seven_day.map(|l| l.pct), Some(77.0)); // the newer file wins where both have the window
+        let l = limits_from(None, Some(&line), now);
+        assert!(l.five_hour.is_none() && l.seven_day.is_some());
+        let l = limits_from(Some(&sl), None, now);
+        assert_eq!(l.seven_day.map(|l| l.pct), Some(78.0));
+    }
     #[test]
     fn saved_state_roundtrip() {
         let dir = std::env::temp_dir().join(format!("catz-usage-test-{}", std::process::id()));
