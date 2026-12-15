@@ -338,6 +338,10 @@ pub struct Backend {
     /// Slow user actions (sends, chat-meta and project writes) run here, one at a time and in order.
     jobs: Mutex<Sender<Job>>,
     poke: Mutex<Sender<()>>,
+    /// The same pokes for the fast lane (`spawn_threads`): the streaming text and the Code tab's live call, without waiting on `build_state`.
+    live_poke: Mutex<Sender<()>>,
+    /// `build_feed` runs on both lanes: one at a time, so an older read never replaces a newer `FeedView`.
+    feed_lock: Mutex<()>,
     pub repaint: Arc<dyn Fn() + Send + Sync>,
     last_levels: Mutex<HashMap<String, Level>>,
     live_ids: Mutex<HashSet<String>>,
@@ -410,6 +414,7 @@ impl Backend {
         if !PASSIVE.load(Ordering::Relaxed) { import_web_titles(); }
         crate::models::init(); // custom model names load on a worker thread
         let (tx, rx) = channel();
+        let (ltx, lrx) = channel();
         let (jtx, jrx) = channel::<Job>();
         let b = Arc::new_cyclic(|me| Backend {
             feed_key: Mutex::new(HashMap::new()),
@@ -438,6 +443,8 @@ impl Backend {
             select_queue: Mutex::new(vec![]),
             jobs: Mutex::new(jtx),
             poke: Mutex::new(tx),
+            live_poke: Mutex::new(ltx),
+            feed_lock: Mutex::new(()),
             repaint,
             last_levels: Mutex::new(HashMap::new()),
             live_ids: Mutex::new(HashSet::new()),
@@ -468,11 +475,11 @@ impl Backend {
             kept: Mutex::new(KeptChats::load(&kept_file())),
             terms: Mutex::new(Default::default()),
         });
-        b.clone().spawn_threads(rx, jrx);
+        b.clone().spawn_threads(rx, lrx, jrx);
         b
     }
 
-    fn spawn_threads(self: Arc<Self>, rx: Receiver<()>, jobs: Receiver<Job>) {
+    fn spawn_threads(self: Arc<Self>, rx: Receiver<()>, live_rx: Receiver<()>, jobs: Receiver<Job>) {
         // Action worker: holds only a weak ref so it never keeps the backend alive.
         { let me = self.me.clone(); std::thread::spawn(move || {
             for job in jobs { let Some(b) = me.upgrade() else { return }; job(&b); }
@@ -562,6 +569,21 @@ impl Backend {
             b.maybe_check_fable();
             std::thread::sleep(Duration::from_secs(300));
         }); }
+        // Fast lane: every poke (each streamed piece of a reply or tool call) shows in the open chat and the Code tab at once,
+        // at most ~30 times a second, without waiting behind the full rebuild below (`build_state`, slow when it runs long).
+        { let me = self.me.clone(); std::thread::spawn(move || {
+            while live_rx.recv().is_ok() {
+                while live_rx.try_recv().is_ok() {}
+                let Some(b) = me.upgrade() else { return };
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                let t = Instant::now();
+                let fv = b.feed_version.load(Ordering::SeqCst);
+                b.build_feed();
+                if b.live_tick() | (b.feed_version.load(Ordering::SeqCst) != fv) { (b.repaint)(); }
+                drop(b);
+                std::thread::sleep(Duration::from_millis(33).saturating_sub(t.elapsed()));
+            }
+        }); }
         // Main loop: rebuild the feed of the open session often, the full state every ~1.5s or when poked.
         { let b = self.clone(); std::thread::spawn(move || {
             // Chats whose host outlived the last dashboard come back first, so the first snapshot (and the board
@@ -577,8 +599,6 @@ impl Backend {
                 while rx.try_recv().is_ok() {}
                 if b.quitting.load(Ordering::Relaxed) { return; }
                 if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); b.links_tick(); b.areas_tick(); }
-                // A poke usually means you did something in the open chat: show it before the slower full rebuild.
-                if poked { let key = b.build_feed(); if key != last_feed_key { last_feed_key = key; (b.repaint)(); } if b.live_tick() { (b.repaint)(); } }
                 let every = if b.fast_poll() { 1500 } else { 4000 };
                 if poked || last_full.elapsed() >= Duration::from_millis(every) {
                     b.build_state(false);
@@ -654,7 +674,7 @@ impl Backend {
 
     fn arc(&self) -> Arc<Backend> { self.me.upgrade().expect("backend alive") }
 
-    pub fn poke(&self) { let _ = self.poke.lock().unwrap().send(()); }
+    pub fn poke(&self) { let _ = self.poke.lock().unwrap().send(()); let _ = self.live_poke.lock().unwrap().send(()); }
 
     /// The chats the panes show (at most two; order doesn't matter). Each gets its own `FeedView` (`feed_for`).
     pub fn select(&self, ids: Vec<String>) {
