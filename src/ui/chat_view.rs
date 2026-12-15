@@ -239,6 +239,16 @@ impl Ui {
                 let rail = ui.painter().add(egui::Shape::Noop);
                 let mut nodes: Vec<Option<(egui::Pos2, Color32)>> = Vec::with_capacity(feed.feed.len() + 1); // None breaks the rail
                 let (mut prev_tool, mut prev_user) = (false, false);
+                // egui drops a text selection as soon as a label holding one of its ends is not drawn on screen. While text is
+                // selected, the rows it may span (every row seen on screen since it began) are laid out even when scrolled away,
+                // invisible and click-through, so both ends stay reached and copy gets the whole text.
+                let sel_key = ui.scope_id().with(("feed_sel", id));
+                let selecting = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+                let sel: Option<(usize, usize)> = if selecting { ui.data(|d| d.get_temp(sel_key)) } else { None };
+                let mut seen: Option<(usize, usize)> = None;
+                let on_screen = |y: f32, h: f32| y < viewport.max.y && y + h > viewport.min.y;
+                let keep = |i: usize| sel.is_some_and(|(lo, hi)| (lo..=hi).contains(&i));
+                let note = |i: usize, s: &mut Option<(usize, usize)>| *s = Some(s.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
                 for (i, m) in feed.feed.iter().enumerate() {
                     let (is_tool, is_user) = (matches!(m.kind, FeedKind::Tool), matches!(m.kind, FeedKind::User));
                     // Tool steps stay tight; text gets air around it, most of it around what the user said.
@@ -248,20 +258,27 @@ impl Ui {
                         (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user, secs.map(f64::to_bits)).hash(&mut h); h.finish() };
                     // Known height and well outside the viewport: reserve the space instead of laying it out (and parsing its Markdown) every frame.
                     let y = ui.cursor().top() - origin;
-                    if let Some(&(hgt, node)) = self.row_cache.get(&key).filter(|(hgt, _)| y + hgt < viewport.min.y - 600.0 || y > viewport.max.y + 600.0) {
+                    let cached = self.row_cache.get(&key).copied();
+                    let hide = keep(i) && cached.is_some_and(|(hgt, _)| !on_screen(y, hgt));
+                    if let Some((hgt, node)) = cached.filter(|(hgt, _)| !keep(i) && (y + hgt < viewport.min.y - 600.0 || y > viewport.max.y + 600.0)) {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, hgt), Sense::hover());
                         nodes.push(node.map(|(d, c)| (r.min + d, c)));
                         continue;
                     }
-                    let out = ui.push_id(i, |ui| match m.kind {
+                    // Same ids as when shown (no extra scope); unclipped so egui sees its labels, painting nothing, taking no clicks.
+                    let out = ui.push_id(i, |ui| { if hide { ui.set_clip_rect(egui::Rect::EVERYTHING); ui.set_opacity(0.0); ui.disable(); } match m.kind {
                         FeedKind::User => { term_user(ui, &m.text, maxw); None }
                         FeedKind::Claude => { self.claude_text(ui, &m.text, maxw); None }
                         FeedKind::Tool => { term_tool(ui, &m.text, m.done, working, m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied(), maxw); None }
-                    });
+                    } });
+                    if on_screen(y, out.response.rect.height()) { note(i, &mut seen); }
                     let (node, top) = (out.inner, out.response.rect.min);
                     self.row_cache.insert(key, (out.response.rect.height(), node.map(|(p, c)| (p - top, c))));
                     nodes.push(node);
                 }
+                // Selecting: widen what the selection may span by what is on screen now. Not selecting: start from what is on screen.
+                let span = match (sel, seen) { (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))), (a, b) => a.or(b) };
+                ui.data_mut(|d| match span { Some(s) => { d.insert_temp(sel_key, s); } None => { d.remove::<(usize, usize)>(sel_key); } });
                 let draft = chat.as_ref().map(|c| c.draft.clone()).filter(|d| !d.is_empty());
                 let asking = chat.as_ref().is_some_and(|c| !c.pending.is_empty());
                 let shown = draft.is_some();
