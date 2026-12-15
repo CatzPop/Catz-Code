@@ -496,8 +496,12 @@ impl Backend {
         facts.push(format!("The step's heading on the board is now {}.", match step.status { Status::Done => "[x] (its chat ticked it off itself)", Status::Working => "[~] (in progress)", Status::Todo => "[ ] (to do)" }));
         let follow: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status != Status::Done && s.needs.as_ref().is_some_and(|n| n.contains(&id))).map(|s| format!("{} ({})", s.id, s.title)).collect();
         facts.push(if follow.is_empty() { "Follow-up steps on the board that need this one: none.".to_string() } else { format!("Follow-up steps on the board that need this one: {}", follow.join("; ")) });
-        let v = ask_judge(&judge_question(id, &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), sum.as_ref().and_then(|s| s.told.as_deref()), &facts));
+        if self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).is_some_and(|g| g.attempt.asks > 0) { facts.push("The reviewer objected to this step once before; its chat was asked to finish the step or explain, and the last message is its answer.".to_string()); }
+        let told = sum.as_ref().and_then(|s| s.told.as_deref());
+        let v = ask_judge(&judge_question(id, &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), told, &facts));
         match v {
+            // The chat gets the reviewer's doubt first (`gate::MAX_ASKS`), unless it said itself that it waits on the user.
+            V::Review(why) if !told.is_some_and(|t| t.starts_with("reply") || t.starts_with("decision")) => Some(V::Doubt(why)),
             V::Unavailable(why) if vouched => { self.toast(format!("Board step {id} was not reviewed ({why}); it goes by its check alone"), true); None }
             v => Some(v),
         }
@@ -516,7 +520,9 @@ impl Backend {
         let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
         let Some(step) = board.step(id) else { return };
         // The plan limit holds every new start and every message the gate would send: the step waits for the user instead.
-        if matches!(action, A::Fix { .. } | A::Retry { .. }) && self.board_pause_now().is_some() {
+        if matches!(action, A::Fix { .. } | A::Ask { .. } | A::Retry { .. }) && self.board_pause_now().is_some() {
+            // (A doubt that was never sent isn't used up: "Re-run check" asks the chat then.)
+            if matches!(action, A::Ask { .. }) { if let Some(g) = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| m.gates.get_mut(&id)) { g.attempt.asks = g.attempt.asks.saturating_sub(1); } }
             self.board_gate_pause(project, id, "the plan limit is nearly used up; use \"Fix it\" or \"Re-run check\" when it has reset");
             return;
         }
@@ -544,13 +550,15 @@ impl Backend {
                     }
                 }
             }
-            A::Fix { prompt } => {
+            A::Fix { prompt } | A::Ask { prompt } => {
+                // A step its chat had already marked [x] is open again until the check passes and the reviewer agrees. Before the message goes
+                // out: a chat seen working on a step that still reads [x] counts as a follow-up, which the reviewer doesn't read.
+                if step.status != Status::Working { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } }
                 let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
                 match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(&step_run_dir(project, id)), None, None, vec![], None, false)) {
                     None => self.board_gate_pause(project, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
                     Some(Err(e)) => self.board_gate_pause(project, id, &format!("the fix could not be sent: {e}")),
-                    // A step its chat had already marked [x] is open again until the check passes.
-                    Some(Ok(_)) => if step.status != Status::Working { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } },
+                    Some(Ok(_)) => {}
                 }
             }
             A::Retry { effort, model } => {

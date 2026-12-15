@@ -815,7 +815,7 @@ mod tests {
         use super::{check_from_json, check_to_json};
         use crate::board::{CheckPhase as P, StepCheck};
         use crate::gate::{Attempt, CheckResult, Outcome};
-        let c = StepCheck { phase: P::Fixing, attempt: Attempt { effort: Some("high".into()), model: Some("opus".into()), fixes: 1, reruns: 1 }, retries: 2, command: "cargo test".into(),
+        let c = StepCheck { phase: P::Fixing, attempt: Attempt { effort: Some("high".into()), model: Some("opus".into()), fixes: 1, reruns: 1, asks: 1 }, retries: 2, command: "cargo test".into(),
             result: Some(CheckResult { outcome: Outcome::Exited(101), tail: "boom".into(), files: vec!["src/a.rs".into()] }), at: 5.0 };
         assert_eq!(check_from_json(&check_to_json(&c)), Some(c.clone()));
         let timed = StepCheck { result: Some(CheckResult { outcome: Outcome::TimedOut, tail: "x".into(), files: vec![] }), phase: P::Paused("why".into()), ..c.clone() };

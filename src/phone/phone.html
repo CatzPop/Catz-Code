@@ -826,7 +826,7 @@ function usageTab(m) {
 }
 
 const WORD = { done: "Done", running: "Working", needsyou: "Needs you", failed: "Failed", check: "Check it", paused: "Limit hit", ready: "Ready", waiting: "Waiting" };
-const CHK = { running: "running", queued: "waiting its turn", reviewing: "passed, being reviewed", fixing: "failed, fixing", retrying: "failed, retrying", waiting: "waits for other chats", passed: "passed", paused: "needs you" };
+const CHK = { running: "running", queued: "waiting its turn", reviewing: "passed, being reviewed", fixing: "failed, fixing", asked: "passed, reviewer's doubt is with its chat", retrying: "failed, retrying", waiting: "waits for other chats", passed: "passed", paused: "needs you" };
 function boardTab(m) {
   const w = el("div", "wrapw"); m.append(w);
   const bs = state.boards || [];

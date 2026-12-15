@@ -374,7 +374,7 @@ impl AutoMem {
         g.at = now;
         g.phase = match &act {
             Action::Done => CheckPhase::Passed,
-            Action::Fix { .. } => CheckPhase::Fixing,
+            Action::Fix { .. } | Action::Ask { .. } => CheckPhase::Fixing,
             Action::WaitForSiblings => CheckPhase::Waiting,
             Action::Recheck => CheckPhase::Running,
             Action::Retry { .. } => { g.retries += 1; CheckPhase::Retrying }
