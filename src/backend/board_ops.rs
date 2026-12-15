@@ -498,7 +498,8 @@ impl Backend {
         facts.push(if follow.is_empty() { "Follow-up steps on the board that need this one: none.".to_string() } else { format!("Follow-up steps on the board that need this one: {}", follow.join("; ")) });
         if self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).is_some_and(|g| g.attempt.asks > 0) { facts.push("The reviewer objected to this step once before; its chat was asked to finish the step or explain, and the last message is its answer.".to_string()); }
         let told = sum.as_ref().and_then(|s| s.told.as_deref());
-        let v = ask_judge(&judge_question(id, &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), told, &facts));
+        let earlier = sum.as_ref().and_then(|s| Some((s.last_user_prompt.as_deref()?, s.reply_before.as_deref()?)));
+        let v = ask_judge(&judge_question(id, &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), told, earlier, &facts));
         match v {
             // The chat gets the reviewer's doubt first (`gate::MAX_ASKS`), unless it said itself that it waits on the user.
             V::Review(why) if !told.is_some_and(|t| t.starts_with("reply") || t.starts_with("decision")) => Some(V::Doubt(why)),
