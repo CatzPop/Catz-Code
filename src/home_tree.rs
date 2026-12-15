@@ -401,14 +401,20 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     }
 
     // gold links under the cards' dots (drawn before cards so the cards stay readable)
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    // in the sidebar a long route crosses other rows' vines and labels, so it shows only while one of its ends (or its pip) is hovered or selected
     let mut link_pips: Vec<(Rect, &LinkRoute)> = vec![];
     for lk in &layout.links {
+        let pip = rr(lk.pip);
+        if pip.intersects(clip) { link_pips.push((pip, lk)); }
+        let row_hot = |id: &str| layout.chat(id).is_some_and(|c| pointer.is_some_and(|q| rr(c.rect).contains(q))) || st.sel_chat.as_deref() == Some(id);
+        let shown = lk.always || pointer.is_some_and(|q| pip.contains(q)) || row_hot(&lk.a) || row_hot(&lk.b);
+        if !shown { continue; }
         let route = Fibre { from: at(lk.route.from), c1: at(lk.route.c1), c2: at(lk.route.c2), to: at(lk.route.to), kind: lk.route.kind };
         if !fibre_bounds(&route).intersects(clip) { continue; }
         let pts = flatten(&route, FIBRE_STEPS);
         poly(&p, pts.clone(), Stroke::new(5.0 * k, alpha(GOLD, 0.06)));
         draw_dashed_k(&p, &pts, alpha(GOLD, 0.8), 1.5 * k.sqrt(), 0.0, k);
-        link_pips.push((Rect::from_center_size(route.at(0.5), if side { vec2(16.0, 13.0) * k } else { vec2(26.0, 18.0) }), lk));
     }
 
     // chats
@@ -554,7 +560,6 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     if layout.more_done > 0 { p.text(pos2(resp.rect.max.x - X_P, resp.rect.max.y - 22.0), Align2::RIGHT_BOTTOM, format!("+ {} more planned", layout.more_done), FontId::proportional(10.5), alpha(DIM, 0.7)); }
 
     // delete ✕ and close ✕ on chats, after the cards so they sit on top (sidebar rows show them while the pointer is on the row)
-    let pointer = ui.input(|i| i.pointer.hover_pos());
     for cb in &layout.chats {
         let (Some(d), del) = (cb.del.or(cb.close), cb.del.is_some()) else { continue };
         let d = rr(d);

@@ -264,7 +264,10 @@ pub fn side_route_k(a: Pos2, b: Pos2, lane: usize, k: f32) -> Fibre {
 }
 
 #[derive(Clone, Debug)]
-pub struct LinkRoute { pub a: String, pub b: String, pub route: Fibre, pub budget: u32, pub max_budget: u32 }
+/// `pip`: the budget badge (click = remove). In the sidebar it sits on the incoming vine just left of the upper chat's dot (stacked leftwards when that chat
+/// has several), never on the route's middle, which lands on other rows' labels; `always`: draw the route at rest (status mode, or sidebar rows next to each other);
+/// other sidebar routes show only while an end's row or the pip is hovered or an end is the selected chat.
+pub struct LinkRoute { pub a: String, pub b: String, pub route: Fibre, pub budget: u32, pub max_budget: u32, pub pip: Rect, pub always: bool }
 
 /// Gold dashed route between two chat cards' left edges, bulging left of both; `lane` shifts the bulge so links don't overlap.
 pub fn link_route(a_left: Pos2, b_left: Pos2, lane: usize) -> Fibre {
@@ -648,6 +651,7 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
 
     // gold links between visible chats
     let mut lanes: Vec<(f32, f32, usize)> = vec![]; // (y_min, y_max, lane) of links placed so far
+    let mut pips_at: HashMap<String, usize> = HashMap::new(); // sidebar: pips already beside a chat's dot
     for lk in &snap.links {
         match (l.chat(&lk.a), l.chat(&lk.b)) {
             (Some(a), Some(b)) => {
@@ -655,7 +659,20 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
                 let (y0, y1) = (pa.y.min(pb.y) - 4.0 * d.scale, pa.y.max(pb.y) + 4.0 * d.scale);
                 let lane = (0..).find(|n| !lanes.iter().any(|(a0, a1, ln)| ln == n && y0 <= *a1 && *a0 <= y1)).unwrap_or(0);
                 lanes.push((y0, y1, lane));
-                let route = if st.mode == Mode::Tree { side_route_k(pa, pb, lane, d.scale) } else { link_route(pa, pb, lane) }; l.links.push(LinkRoute { a: lk.a.clone(), b: lk.b.clone(), route, budget: lk.budget, max_budget: lk.max_budget }); }
+                let k = d.scale;
+                let (route, pip, always) = if st.mode == Mode::Tree {
+                    let route = side_route_k(pa, pb, lane, k);
+                    // upper end first, else the lower one; no room left of either dot: no pip (the inspector's Unlink still removes it)
+                    let ends = if pa.y <= pb.y { [(&lk.a, pa), (&lk.b, pb)] } else { [(&lk.b, pb), (&lk.a, pa)] };
+                    let pip = ends.iter().find_map(|(id, dot)| {
+                        let n = pips_at.get(*id).copied().unwrap_or(0);
+                        let cx = dot.x - (14.5 + n as f32 * 17.0) * k;
+                        (cx - 8.0 * k >= 0.5 * k).then(|| { pips_at.insert((*id).clone(), n + 1); Rect::from_center_size(pos2(cx, dot.y), vec2(16.0, 13.0) * k) })
+                    }).unwrap_or(Rect::NOTHING);
+                    let adjacent = (pa.x - pb.x).abs() < 0.5 && (pa.y - pb.y).abs() <= C_STEP * k + 0.5;
+                    (route, pip, adjacent)
+                } else { let route = link_route(pa, pb, lane); let pip = Rect::from_center_size(route.at(0.5), vec2(26.0, 18.0)); (route, pip, true) };
+                l.links.push(LinkRoute { a: lk.a.clone(), b: lk.b.clone(), route, budget: lk.budget, max_budget: lk.max_budget, pip, always }); }
             _ => l.links_hidden += 1,
         }
     }
@@ -1462,7 +1479,14 @@ mod tests {
             assert_eq!((lk.route.from, lk.route.to), (ca.dot, cb.dot), "links join the status dots");
             for q in [lk.route.from, lk.route.c1, lk.route.c2, lk.route.to] { assert!(q.x >= 0.0 && q.x <= SIDE_W, "{q:?}"); }
             assert!(lk.route.c1.x < lk.route.from.x.min(lk.route.to.x), "bulges left of both dots");
+            // the pip sits beside one end's dot (or is left out when both are full), never on another row's label
+            if lk.pip == Rect::NOTHING { continue; }
+            assert!([ca, cb].iter().any(|c| (lk.pip.center().y - c.dot.y).abs() < 0.5 && lk.pip.max.x < c.dot.x) && lk.pip.min.x >= 0.0, "{:?}", lk.pip);
+            assert!(!l.areas.iter().any(|a| a.rect.intersects(lk.pip)) && !l.projects.iter().any(|p| p.rect.intersects(lk.pip)), "pip on a caption or project row");
         }
+        for lk in &l.links { let (ca, cb) = (l.chat(&lk.a).unwrap(), l.chat(&lk.b).unwrap()); assert!(lk.always == ((ca.dot.y - cb.dot.y).abs() <= C_STEP + 0.5 && ca.dot.x == cb.dot.x), "only next-door rows draw the route at rest"); }
+        assert!(l.links.iter().filter(|lk| lk.pip != Rect::NOTHING).count() * 2 > l.links.len(), "most links keep a pip");
+        for (i, a) in l.links.iter().enumerate() { for b in &l.links[i + 1..] { assert!(!a.pip.intersects(b.pip), "pips overlap: {:?} {:?}", a.pip, b.pip); } }
     }
 
     #[test]
