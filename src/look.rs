@@ -451,6 +451,39 @@ pub fn caps(ui: &mut egui::Ui, text: &str, color: Color32) -> Response {
     ui.add(egui::Label::new(job).selectable(false))
 }
 
+/// A section that folds up: a full-width header row (painted chevron + small-caps title, and while folded a dim
+/// one-line `hint` of what's inside) that toggles its body. The open state lives in egui memory under `id`.
+pub fn fold<R>(ui: &mut egui::Ui, id: egui::Id, title: &str, hint: &str, default_open: bool, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
+    let open = st.is_open();
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    let hov = r.hovered();
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); ui.painter().rect_filled(rect, 6.0, white(0.04)); }
+    let col = if hov { TEXT } else { DIM2 };
+    let p = ui.painter();
+    let c = Pos2::new(rect.left() + 9.0, rect.center().y);
+    let pts = if open { vec![c + Vec2::new(-4.5, -2.5), c + Vec2::new(4.5, -2.5), c + Vec2::new(0.0, 3.0)] } else { vec![c + Vec2::new(-2.5, -4.5), c + Vec2::new(-2.5, 4.5), c + Vec2::new(3.0, 0.0)] };
+    p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&title.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.5), color: col, extra_letter_spacing: 1.0, ..Default::default() });
+    let tg = p.layout_job(job);
+    let tx = rect.left() + 20.0;
+    let tw = tg.size().x;
+    p.galley(Pos2::new(tx, rect.center().y - tg.size().y / 2.0), tg, col);
+    let room = rect.right() - (tx + tw + 12.0) - 4.0;
+    if !open && room > 30.0 {
+        if let Some(h) = hint.lines().map(str::trim).find(|l| !l.is_empty()) {
+            let mut job = egui::text::LayoutJob::single_section(h.to_string(), egui::TextFormat { font_id: FontId::proportional(12.0), color: DIM2, ..Default::default() });
+            job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let hg = p.layout_job(job);
+            p.galley(Pos2::new(tx + tw + 12.0, rect.center().y - hg.size().y / 2.0), hg, DIM2);
+        }
+    }
+    if r.on_hover_text(if open { "Fold this up" } else { "Show this" }).clicked() { st.toggle(ui); }
+    st.store(ui.ctx());
+    if st.is_open() { Some(body(ui)) } else { None }
+}
+
 /// Moving highlight along the top edge of a busy card (CSS .card.busy::before).
 pub fn sweep(ui: &egui::Ui, rect: Rect) {
     let t = animate(ui, rect);

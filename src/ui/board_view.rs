@@ -585,15 +585,13 @@ impl Ui {
             });
             // What its chat's last turn did (the same note as the chat's Activity tab).
             if let Some(r) = snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).and_then(|t| t.session.as_ref()).and_then(|sid| snap.sessions.iter().find(|s| s.session_id == *sid)).and_then(|s| s.recap.as_deref()) {
-                ui.add_space(6.0);
-                ui.label(RichText::new("ITS CHAT'S LAST TURN").size(10.5).color(DIM2));
-                ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap());
+                ui.add_space(4.0);
+                crate::look::fold(ui, ui.scope_id().with("fold_turn"), "Its chat's last turn", r, true, |ui| { ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap()); });
             }
             // The wrap-up of the step's stage, once the whole stage is finished (a note for the user; it isn't in BOARD.md).
             if let Some(w) = snap.boards.get(&p.path).and_then(|b| b.stage_of(st.id).map(|i| crate::board::stage_key(b, i))).and_then(|k| snap.board_auto.wraps.get(&p.path).and_then(|m| m.get(&k))) {
-                ui.add_space(6.0);
-                ui.label(RichText::new("STAGE WRAP-UP").size(10.5).color(DIM2));
-                ui.add(egui::Label::new(RichText::new(w).size(12.5).color(TEXT)).wrap());
+                ui.add_space(4.0);
+                crate::look::fold(ui, ui.scope_id().with("fold_wrap"), "Stage wrap-up", w, true, |ui| { ui.add(egui::Label::new(RichText::new(w).size(12.5).color(TEXT)).wrap()); });
             }
             if let Some(g) = snap.board_auto.checks.get(&p.path).and_then(|m| m.get(&st.id)) {
                 use crate::board::CheckPhase as P;
@@ -624,7 +622,10 @@ impl Ui {
                         let what = match &r.outcome { crate::gate::Outcome::Exited(0) => "exit 0".to_string(), crate::gate::Outcome::Exited(c) => format!("exit {c}"), crate::gate::Outcome::TimedOut => "timed out".to_string(), crate::gate::Outcome::NotStarted(e) => format!("could not start: {e}") };
                         ui.label(RichText::new(format!("Last run: {what}")).size(12.0).color(DIM));
                         if !r.tail.trim().is_empty() {
-                            egui::ScrollArea::vertical().id_salt(("board_chk", &p.path, st.id)).max_height(130.0).show(ui, |ui| { ui.add(egui::Label::new(RichText::new(r.tail.trim_end()).size(11.5).monospace().color(DIM)).wrap()); });
+                            let last = r.tail.trim_end().lines().last().unwrap_or("");
+                            crate::look::fold(ui, ui.scope_id().with("fold_chk"), "Check output", last, failed, |ui| {
+                                egui::ScrollArea::vertical().id_salt(("board_chk", &p.path, st.id)).max_height(130.0).show(ui, |ui| { ui.add(egui::Label::new(RichText::new(r.tail.trim_end()).size(11.5).monospace().color(DIM)).wrap()); });
+                            });
                         }
                     }
                     ui.add_space(4.0);
@@ -646,9 +647,13 @@ impl Ui {
                     });
                 });
             }
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             if st.body.is_empty() { ui.label(RichText::new("No prompt written for this step.").size(12.5).color(DIM2)); }
-            else { CommonMarkViewer::new().show(ui, &mut self.md, &st.body); }
+            else {
+                // Open while the step hasn't started (it's what will be sent); folded once a chat is on it or it's done.
+                let md = &mut self.md;
+                crate::look::fold(ui, ui.scope_id().with("fold_prompt"), "Step prompt", &st.body, matches!(ts, T::Ready | T::Waiting), |ui| { CommonMarkViewer::new().show(ui, md, &st.body); });
+            }
         });
         });
     }
