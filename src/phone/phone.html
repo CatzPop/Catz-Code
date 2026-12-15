@@ -124,6 +124,11 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .cr { flex:0 0 auto; max-width:58%; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--c); }
 .cr.age { color:var(--faint); flex:none; }
 .cb { flex:none; font-size:11.5px; font-weight:700; color:var(--you); } .cb.lk { color:var(--gold); }
+/* the PC row: "156k tokens · Opus 5.5" right after the name (cut from its end), a green dot for a finished chat not looked at yet */
+.cl1.inf .cname { flex:0 1 auto; } .rinfo { flex:1 1 0; min-width:0; font-size:11.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.udot { width:8px; height:8px; border-radius:50%; background:var(--ok); flex:none; } .crow.unseen .cname { color:var(--text); }
+.pnew { color:var(--ok); font-size:12.5px; font-weight:700; flex:none; }
+.qcap { display:flex; align-items:center; gap:7px; margin:12px 4px 4px 4px; font-size:11px; letter-spacing:.07em; text-transform:uppercase; color:var(--dim); font-weight:650; cursor:pointer; } .qcap .n { color:var(--faint); }
 .cl2 { margin:1px 0 0 17px; font-size:12px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .cl2.mono { font-family:var(--mono); font-size:11.5px; } .cl2.why { color:var(--dim); white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 .ask { margin:7px 0 2px 17px; } .ask pre { font:12px var(--mono); background:rgba(0,0,0,.35); border-radius:7px; padding:7px 9px; margin:0 0 7px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:84px; overflow:hidden; }
 .ask .row { margin-top:0; }
@@ -145,6 +150,18 @@ button.chip { cursor:pointer; }
 .tabs { display:flex; gap:2px; padding:6px 8px 7px; overflow-x:auto; scrollbar-width:none; } .tabs::-webkit-scrollbar { display:none; }
 .tabs button { flex:none; border:0; background:none; color:var(--dim); font-size:13.5px; font-weight:600; padding:5px 11px; border-radius:8px; white-space:nowrap; }
 .tabs button.on { background:var(--panel3); color:var(--text); } .tabs button i { font-style:normal; color:var(--faint); font-weight:600; margin-left:5px; font-size:12px; } .tabs button i.run { color:var(--busy); }
+.tabs .hline { margin-left:auto; flex:none; align-self:center; padding:0 4px 0 10px; font-size:12px; color:var(--faint); white-space:nowrap; }
+.tabs button.x { color:var(--faint); padding:5px 8px; }
+#bar .info2 { font-size:12px; color:var(--dim); white-space:nowrap; flex:none; }
+/* Code tab: files list + editor-style diff (code_view on the PC) */
+.cfile { display:flex; align-items:center; gap:8px; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:var(--panel); margin-bottom:5px; cursor:pointer; font-size:13px; }
+.cfile.on { border-color:rgba(230,191,94,.65); background:rgba(230,191,94,.07); } .cfile .p { flex:1; min-width:0; font-family:var(--mono); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; }
+.cfile .a { color:var(--ok); font-weight:700; font-size:12px; } .cfile .r { color:var(--bad); font-weight:700; font-size:12px; } .cfile .run { color:var(--busy); font-size:12px; }
+.cedit { margin:12px 0 4px; font-size:12px; color:var(--dim); } .cedit b { color:var(--text); font-weight:650; } .cedit .bad { color:var(--bad); }
+.diff { font:12px/1.5 var(--mono); background:rgba(0,0,0,.35); border:1px solid var(--line); border-radius:8px; overflow-x:auto; margin-bottom:6px; }
+.diff div { display:flex; white-space:pre; min-width:max-content; } .diff .ln { flex:none; width:38px; padding-right:6px; text-align:right; color:var(--faint); user-select:none; }
+.diff .ad { background:rgba(67,209,142,.12); } .diff .rm { background:rgba(255,93,93,.12); } .diff .gap { color:var(--faint); padding:2px 8px; }
+.followb { border:1px solid var(--line); background:var(--panel2); color:var(--dim); border-radius:12px; font-size:12px; padding:3px 10px; margin-bottom:8px; } .followb.on { color:var(--ok); background:rgba(67,209,142,.12); }
 
 /* chat feed */
 .msg { margin:10px 0; display:flex; }
@@ -478,6 +495,9 @@ function age(ts) {
   const m = Math.max(0, (Date.now() - ts) / 60000);
   return m < 1 ? "now" : m < 60 ? Math.floor(m) + "m" : m < 1440 ? Math.floor(m / 60) + "h" : Math.floor(m / 1440) + "d";
 }
+// The PC's token count (home_layout::tokens_label: 950, 212k, 1.5M) and "212k tokens · Opus 5.5" (home_inspector::head_info).
+function tokLabel(n) { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.floor(n / 1e3) + "k" : String(n); }
+function headInfo(tokens, model) { const v = []; if (tokens > 0) v.push(tokLabel(tokens) + " tokens"); if (model) v.push(model); return v.join(" · "); }
 // The words on the right of a row, as the PC writes them: [text, more] ("needs a decision", "which layout").
 function waitWords(s) {
   if (failedOf(s)) return ["stopped early", ""];
@@ -490,13 +510,16 @@ function waitWords(s) {
 function row(s, sel, opt) {
   opt = opt || {};
   const st = statusOf(s), failed = failedOf(s);
-  const c = el("div", "crow s-" + st + (failed ? " failed" : "") + (sel ? " sel" : "") + (opt.flat ? " flat" : " br")), b = el("div", "cin"), l1 = el("div", "cl1");
+  const c = el("div", "crow s-" + st + (failed ? " failed" : "") + (sel ? " sel" : "") + (s.unseen ? " unseen" : "") + (opt.flat ? " flat" : " br")), b = el("div", "cin"), l1 = el("div", "cl1");
   l1.append(el("span", "cdot"), el("span", "cname", s.name));
+  const info = headInfo(s.tokens, s.model); if (info) { l1.classList.add("inf"); l1.append(el("span", "rinfo", info)); }
   if (peersOf(s.id).length) { const k = el("span", "cb lk", "⇄"); k.title = "Talking with " + peersOf(s.id).map(p => p.name).join(", "); l1.append(k); }
   if (s.credit) { const k = el("span", "cb lk", "◆"); k.title = "Runs on API credit"; l1.append(k); }
   if (s.uncommitted) { const k = el("span", "cb", "●" + s.uncommitted); k.title = s.uncommitted + " changed file" + (s.uncommitted > 1 ? "s" : "") + " not committed yet"; l1.append(k); }
   const [word, more] = waitWords(s);
-  if (word) l1.append(el("span", "cr", word)); else if (st !== "work") l1.append(el("span", "cr age", age(s.ts)));
+  if (word) l1.append(el("span", "cr", word));
+  else if (s.unseen) { const d = el("span", "udot"); d.title = "Finished since you last looked"; l1.append(d); }
+  else if (!info && st !== "work") l1.append(el("span", "cr age", age(s.ts)));
   b.append(l1);
   if (opt.where) b.append(el("div", "cl2", s.project + (s.topic ? " › " + areaLabel(s.topic) : "")));
   const a = s.ask && !answered.has(s.ask.request) ? s.ask : null;
@@ -526,10 +549,13 @@ function row(s, sel, opt) {
 let meterSig = "";
 function headMeter() {
   const u = (state && state.usage) || {}, l = u.five, m = $("hmeter");
-  const sig = l ? Math.round(l.pct) + "|" + !!l.stale + "|" + Math.round((evenPace(l, FIVE_H) || 0) * 50) : "-";
+  // Wide screens get the PC's three meters (5h · Week · Fable); a phone keeps the 5-hour one.
+  const more = wide() ? [["Week", u.week, WEEK], ["Fable", u.fable, WEEK]].filter(x => x[1]) : [];
+  const sig = (l ? Math.round(l.pct) + "|" + !!l.stale + "|" + Math.round((evenPace(l, FIVE_H) || 0) * 50) : "-") + more.map(x => "|" + x[0] + Math.round(x[1].pct)).join("");
   if (sig === meterSig) return; meterSig = sig;
   m.replaceChildren(); if (!l) return;
   m.append(document.createTextNode("5h"), limBar(l, FIVE_H), el("b", null, Math.round(l.pct) + "%"));
+  for (const [n, x, win] of more) { const s = el("span"); s.style.marginLeft = "10px"; m.append(s, document.createTextNode(n), limBar(x, win), el("b", null, Math.round(x.pct) + "%")); }
   m.title = "5-hour limit " + Math.round(l.pct) + "%" + (l.stale ? " (window reset)" : l.resets ? ", resets " + until(l.resets) : "") + (u.week ? " · weekly " + Math.round(u.week.pct) + "%" : "");
 }
 // Full-text search of chat contents (/api/search): debounced; the hits show under the name matches.
@@ -586,20 +612,27 @@ function chatsTab(top, body, r) {
     if (!ss.length && !filtering) m.append(el("div", "empty", "No chats yet. Tap + to start one."));
   } else {
     // Every project with its areas and chats, in the PC's order; projects with nothing to show sit at the end.
-    const groups = state.projects.map(p => ({ name: p.name, path: p.path, key: pkey(p.path), git: p.git, list: [] }));
+    const groups = state.projects.map(p => ({ name: p.name, path: p.path, key: pkey(p.path), git: p.git, used: p.used, list: [] }));
     const byKey = {}; groups.forEach(g => { byKey[g.key] = g; });
-    for (const s of ss) { const k = s.ppath ? pkey(s.ppath) : "name:" + s.project; let g = byKey[k]; if (!g) { g = { name: s.project, path: null, key: k, list: [] }; byKey[k] = g; groups.push(g); } g.list.push(s); }
+    // Chats outside every project share one "Other" group, as on the PC.
+    for (const s of ss) { const k = s.ppath ? pkey(s.ppath) : "other:"; let g = byKey[k]; if (!g) { g = { name: "Other", path: null, key: k, list: [] }; byKey[k] = g; groups.push(g); } g.list.push(s); }
     // Closed chats: the newest few of a project, the rest behind a button (there can be hundreds).
     for (const g of groups) { const cl = g.list.filter(s => s.level === "closed"); if (cl.length > 5 && !expanded["closed|" + g.key]) { const keep = new Set(cl.sort((a, b) => b.ts - a.ts).slice(0, 5)); g.hidden = cl.length - 5; g.list = g.list.filter(s => s.level !== "closed" || keep.has(s)); } }
-    const full = groups.filter(g => g.list.length), idle = filtering ? [] : groups.filter(g => !g.list.length);
+    // Projects with no chats: under a "No chats · N" caption that folds them away, the last used first (the PC's quiet rows).
+    const full = groups.filter(g => g.list.length), idle = filtering ? [] : groups.filter(g => !g.list.length).sort((a, b) => (b.used || 0) - (a.used || 0));
     for (const g of full.concat(idle)) {
+      if (g === idle[0]) { const q = el("div", "qcap"); q.append(el("span", null, "No chats"), el("span", "n", "· " + idle.length), el("span", "n", prefs.quietFolded ? "▸" : "▾")); q.onclick = () => { prefs.quietFolded = !prefs.quietFolded; savePrefs(); renderTab(true); }; m.append(q); }
+      if (!g.list.length && prefs.quietFolded) continue;
       const cnt = { need: 0, work: 0, wait: 0, done: 0, closed: 0 }; g.list.forEach(s => { cnt[statusOf(s)]++; });
       const top1 = ["need", "work", "wait", "done"].find(k => cnt[k]);
       const isOpen = filtering || !prefs.fold[g.key];
       const box = el("div", "pbox" + (g.list.length ? "" : " idle")), ph = el("div", "phead" + (cnt.need ? " need" : "") + (g.list.length ? "" : " idle"));
       const dot = el("span", "pdot"); if (top1) dot.style.background = SCOL[top1]; ph.append(dot, el("span", "pname", g.name));
       const pc = el("span", "pcnt"); for (const k of ["need", "work", "wait", "done"]) if (cnt[k]) { const n = el("span", null, String(cnt[k])); n.style.color = SCOL[k]; n.title = cnt[k] + " " + HEADS[k]; pc.append(n); }
-      if (!isOpen && g.list.length) pc.append(el("span", null, "▸")); ph.append(pc, el("span", "pfill"));
+      const nNew = g.list.filter(s => s.unseen).length;
+      if (!isOpen && g.list.length) pc.append(el("span", null, "▸")); ph.append(pc);
+      if (nNew) { const k = el("span", "pnew", nNew + " new"); k.title = nNew + " finished chat" + (nNew > 1 ? "s" : "") + " you haven't looked at yet"; ph.append(k); }
+      ph.append(el("span", "pfill"));
       const gt = g.git;
       if (gt) {
         if (gt.conflicts) { const k = el("span", "gb cf", "!" + gt.conflicts); k.title = gt.conflicts + " file" + (gt.conflicts > 1 ? "s" : "") + " with merge conflicts"; ph.append(k); }
@@ -618,6 +651,8 @@ function chatsTab(top, body, r) {
       const kids = el("div", "kids"), areas = areasOf(g.path), known = new Set(areas.map(a => a.path)), by = {};
       for (const s of g.list) { const a = known.has(s.topic || "") ? s.topic : ""; (by[a] = by[a] || []).push(s); }
       const loose = (by[""] || []).sort(order);
+      // A project whose chats all sit in one area gets no caption (the PC's rule): its chats hang straight off the project.
+      if (Object.keys(by).length === 1) { g.list.slice().sort(order).forEach(s => kids.append(row(s, s.id === cur))); if (g.hidden) kids.append(moreBtn(g.hidden, "closed|" + g.key)); box.append(kids); continue; }
       loose.filter(s => s.level !== "closed").forEach(s => kids.append(row(s, s.id === cur)));
       for (const a of areas) {
         const list = by[a.path]; if (!list) continue;
@@ -784,6 +819,10 @@ function chatSheet() {
       const areas = [{ v: "", l: "No area" }].concat(areasOf(h.ppath).map(a => ({ v: a.path, l: "  ".repeat(a.depth) + a.name })));
       b.append(selects(areas, h.topic || "", v => act("/api/area", { id: h.id, project: h.ppath, area: v }, "Moved", () => { feedKey = ""; })));
     }
+    b.append(lbl("More views"));
+    const vs = el("div", "row"); vs.style.flexWrap = "wrap";
+    for (const [k, l] of [["activity", "Activity"], ["plan", "Plan"], ["console", "Command output"]]) { const v = el("button", "btn sm" + (chatView === k ? " pri" : ""), l); v.onclick = () => { closeSheet(); setChatView(k); }; vs.append(v); }
+    b.append(vs);
     const ch = h.changes;
     if (ch && ch.touched.length) b.append(actBtn("Changed files · " + (ch.touched.length + (ch.more || 0)), ch.outOfScope.length ? ch.outOfScope.length + " outside the step's files" : "Files this chat touched", changesSheet));
     b.append(lbl("Talking with"));
@@ -1010,8 +1049,10 @@ function markdown(text) {
 
 // ---------- chat ----------
 function nearBottom() { return window.innerHeight + window.scrollY >= document.body.scrollHeight - 160; }
-// The open chat's tabs, as on the PC: Chat · Activity · Commands · Console · Plan (the Terminal tab needs the PC).
-const TABS = [["chat", "Chat"], ["activity", "Activity"], ["commands", "Commands"], ["console", "Console"], ["plan", "Plan"]];
+// The open chat's tabs, as on the PC: Chat · Code · Console (the command log; the Terminal tab needs the PC).
+// Activity, Plan and the per-command output cards are phone extras, opened from the ⋯ sheet; one of them open shows as a fourth tab with ✕.
+const TABS = [["chat", "Chat"], ["code", "Code"], ["commands", "Console"]];
+const EXTRA = { activity: "Activity", plan: "Plan", console: "Output" };
 let viewSig = "";
 function setChatView(v) { chatView = v; barSig = ""; conSig = ""; viewSig = ""; feedKey = ""; $("main").replaceChildren(); $("jump").style.display = "none"; window.scrollTo(0, 0); tick(); }
 const cap = (t) => t ? t[0].toUpperCase() + t.slice(1) : t;
@@ -1019,15 +1060,15 @@ function renderBar(f) {
   const h = f.head, bar = $("bar");
   const con = state ? ((state.console || {})[h.id] || [])[0] : null, running = !!con && con.state === "running";
   const st = statusOf(h), failed = failedOf(h);
-  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.model, h.ctx, h.branch, h.stopped, h.topic, h.status, h.wait, h.credit, h.cmds, chatView, running, h.changes ? [h.changes.touched.length, h.changes.outOfScope.length] : 0]);
+  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.model, h.tokens, h.headLine, h.ctx, h.branch, h.stopped, h.topic, h.status, h.wait, h.credit, h.cmds, chatView, running, h.changes ? [h.changes.touched.length, h.changes.outOfScope.length] : 0]);
   bar.className = "on"; if (sig === barSig) return; barSig = sig;
   bar.replaceChildren();
   const top = el("div", "st"), chips = el("div", "chipsx");
   let txt = failed ? "Stopped early" : h.wait && h.wait.line ? cap(h.wait.line.split(" · ")[0]) : h.level === "you" ? "Needs your answer" : (h.label || LABEL[h.level] || "");
   if (h.level === "busy" && h.agents) txt += " · " + h.agents + " agent" + (h.agents > 1 ? "s" : "");
   const pill = el("span", "spill", txt); pill.style.setProperty("--c", failed ? "var(--bad)" : SCOL[st]); pill.title = h.wait && h.wait.line ? h.wait.line : txt; chips.append(pill);
+  const info = headInfo(h.tokens, h.model); if (info) chips.append(el("span", "info2", info)); // the PC's "59k tokens · Opus 5.5" beside the title
   if (h.branch) chips.append(el("span", "chip br", "branch: " + h.branch));
-  if (h.model) chips.append(el("span", "chip", h.model));
   if (h.credit) { const c = el("span", "chip gold", "◆ API credit"); c.title = "Billed to your API key, not your plan"; chips.append(c); }
   if (h.topic) chips.append(el("span", "chip", areaLabel(h.topic)));
   if (h.ctx != null) { const c = el("span", "chip", "Context " + Math.round(h.ctx) + "%"), mt = el("span", "meter"), i = el("i"); i.style.width = Math.min(100, h.ctx) + "%"; i.style.background = pctColor(h.ctx); mt.append(i); c.append(mt); chips.append(c); }
@@ -1037,10 +1078,11 @@ function renderBar(f) {
   const tabs = el("div", "tabs");
   for (const [k, l] of TABS) {
     const b = el("button", chatView === k ? "on" : null, l);
-    if (k === "commands" && h.cmds) b.append(el("i", null, String(h.cmds)));
-    if (k === "console" && running) b.append(el("i", "run", "●"));
+    if (k === "commands" && running) b.append(el("i", "run", "●"));
     b.onclick = () => { if (chatView !== k) setChatView(k); }; tabs.append(b);
   }
+  if (EXTRA[chatView]) { const b = el("button", "on", EXTRA[chatView]), x = el("button", "x", "✕"); x.title = "Close " + EXTRA[chatView]; x.onclick = () => setChatView("chat"); tabs.append(b, x); }
+  if (h.headLine) { const t = el("span", "hline", h.headLine); tabs.append(t); }
   bar.append(tabs);
 }
 function subView(h, cls) {
@@ -1105,6 +1147,44 @@ function renderCommands(c, h) {
   const p = el("div", "cmdl"); p.append(el("span", "pr", "$ "), el("span", "curs")); t.append(p);
   if (!c.entries.length) t.append(el("div", "st", "No shell commands in this chat yet."));
   if (stick) window.scrollTo(0, document.body.scrollHeight);
+}
+// Code: every file the chat wrote or edited (newest first) and the picked file's edits as a diff, as on the PC's Code tab.
+// It follows the file Claude works on until you tap one (codePick), like the PC's "Following Claude".
+const codePick = {};
+function renderCode(c, h) {
+  const first = !$("main").querySelector(".codew"), w = subView(h, "codew");
+  const sig = JSON.stringify([c.key, c.file, codePick[h.id] || "", c.files.length]); if (sig === conSig && !first) return; conSig = sig;
+  const keep = window.scrollY; w.replaceChildren();
+  if (!c.files.length) { w.append(el("div", "empty", "No code changes in this chat yet. Files Claude writes or edits show up here.")); return; }
+  const follow = !codePick[h.id], fb = el("button", "followb" + (follow ? " on" : ""), follow ? "● Following Claude" : "Follow Claude");
+  fb.onclick = () => { delete codePick[h.id]; conSig = ""; tick(); }; w.append(fb);
+  for (const f of c.files) {
+    const r = el("div", "cfile" + (f.path === c.file ? " on" : "")), p = el("span", "p"); p.append(document.createTextNode("‎" + f.short)); r.append(p);
+    if (f.running) r.append(el("span", "run", "writing…"));
+    if (f.added) r.append(el("span", "a", "+" + f.added)); if (f.removed) r.append(el("span", "r", "−" + f.removed));
+    if (f.failed) { const x = el("span", "r", "✕" + f.failed); x.title = f.failed + " failed edit" + (f.failed > 1 ? "s" : ""); r.append(x); }
+    r.onclick = () => { codePick[h.id] = f.path; conSig = ""; tick(); }; w.append(r);
+  }
+  for (const e of c.edits) {
+    const t = el("div", "cedit"); t.append(el("b", null, e.created ? "Created" : e.tool === "Write" ? "Wrote" : "Edited"), document.createTextNode(" · +" + e.added + " −" + e.removed + (e.secs != null ? " · " + e.secs.toFixed(1) + " s" : "") + (e.ts ? " · " + ago(e.ts) : "")));
+    if (e.state === "running") t.append(el("span", "run", " · running")); if (e.state === "failed") t.append(el("span", "bad", " · failed" + (e.error ? ": " + e.error : "")));
+    w.append(t);
+    if (!e.hunks.length) continue;
+    const d = el("div", "diff");
+    e.hunks.forEach((hk, i) => {
+      if (i) d.append(el("div", "gap", "⋯"));
+      let o = hk.old, n = hk.new;
+      for (const l of hk.lines) {
+        const k = l[0], r = el("div", k === "+" ? "ad" : k === "-" ? "rm" : null);
+        r.append(el("span", "ln", k === "+" ? "" : o ? String(o) : ""), el("span", "ln", k === "-" ? "" : n ? String(n) : ""), document.createTextNode((k === "+" || k === "-" ? k : " ") + " " + l.slice(1)));
+        if (k !== "+" && o) o++; if (k !== "-" && n) n++; d.append(r);
+      }
+      if (hk.more) d.append(el("div", "gap", "… " + hk.more + " more lines (open the Code tab on the PC)"));
+    });
+    w.append(d);
+    if (e.cut) w.append(el("div", "none", e.cut + " more lines left out"));
+  }
+  window.scrollTo(0, keep);
 }
 // Console: one card per command, running ones first, with the end of its output.
 function renderConsole(c, h) {
@@ -1450,6 +1530,12 @@ async function runTick() {
         if (v === "activity" || v === "plan") { // these also read the state (links, plan parts)
           if (Date.now() - stateAt > 2800) { try { await loadState(); } catch (e) {} if (stale() || chatView !== v) return 0; }
           if (v === "activity") renderActivity(f.head); else renderPlan(f.head);
+          return document.hidden ? 15000 : 2000;
+        }
+        if (v === "code") {
+          let c = null; try { c = await api("/api/code?id=" + encodeURIComponent(f.head.id) + (codePick[f.head.id] ? "&file=" + encodeURIComponent(codePick[f.head.id]) : "")); } catch (e) { c = null; }
+          if (stale() || chatView !== v) return 0;
+          if (c) renderCode(c, f.head);
           return document.hidden ? 15000 : 2000;
         }
         let c = null; try { c = await api("/api/console?id=" + encodeURIComponent(f.head.id)); } catch (e) { c = { entries: [] }; }

@@ -39,6 +39,11 @@ impl Seen {
             dirty: None,
         }
     }
+    /// Read only (the phone): never creates, moves or writes the file; None when there is none or it can't be read.
+    pub fn peek() -> Option<Self> {
+        let v = read_json(&Self::file())?;
+        Some(Seen { at: v["at"].as_object().into_iter().flatten().filter_map(|(k, t)| t.as_f64().map(|t| (k.clone(), t))).collect(), since: v["since"].as_f64().unwrap_or_else(now_ms), dirty: None })
+    }
     /// Only for `--shot` / demo: everything finished counts, nothing is ever written.
     pub fn demo() -> Self { Seen::default() }
     fn save(&self) {
