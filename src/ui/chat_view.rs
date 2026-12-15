@@ -562,7 +562,7 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) 
 }
 
 /// "45s", "12m", "3h 05m", "2d 4h".
-pub(super) fn fmt_dur(secs: f64) -> String {
+pub(crate) fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s < 60 { format!("{s}s") } else if s < 3600 { format!("{}m", s / 60) } else if s < 86400 { format!("{}h {:02}m", s / 3600, s % 3600 / 60) } else { format!("{}d {}h", s / 86400, s % 86400 / 3600) }
 }

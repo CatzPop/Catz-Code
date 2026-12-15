@@ -218,8 +218,19 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "facts": sv.map(|s| s.recap.iter().map(|r| json!(["Last turn", cut(r, 480)])).chain(crate::home_inspector::facts(s, s.level == Level::Failed || snap.stopped_early.contains(&id), now_ms()).into_iter().map(|(k, v)| json!([k, cut(&v, 300)]))).collect::<Vec<_>>()),
         "lastAction": snap.last_action.get(&id).filter(|a| !a.is_empty()).cloned().or_else(|| sv.and_then(|s| s.last_activity.clone())).map(|a| cut(&a, 300)),
         "cmds": snap.console.get(&id).map_or(0, |v| v.len()),
-        // The PC header's short facts right of the tabs ("3 cmds · 1k out · 49% ctx").
-        "headLine": sv.map(|s| crate::home_inspector::head_line(s, snap.console.get(&id).map_or(0, |v| v.len()))),
+        // The open chat's header facts right of the tabs, as `ui/chat_view.rs` writes them ("7m · 23 cmds · 8 files · 21k out").
+        "headLine": sv.map(|s| {
+            let st = b.phone_stats(&id);
+            let plus = if st.partial { "+" } else { "" };
+            let start = if s.started_at > 0.0 { s.started_at } else { st.first_ts };
+            let end = if chat.as_ref().is_some_and(|c| c.busy) || s.level == Level::Busy { now_ms() } else { s.last_ts.max(start) };
+            let mut v = Vec::new();
+            if start > 0.0 { v.push(crate::ui::chat_view::fmt_dur((end - start) / 1000.0)); }
+            if st.commands > 0 { v.push(format!("{}{plus} cmds", st.commands)); }
+            if st.files_changed > 0 { v.push(format!("{}{plus} files", st.files_changed)); }
+            if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", crate::util::fmt_tokens(o))); }
+            crate::home_inspector::join_facts(&v)
+        }),
         "subagents": (if sv.is_some_and(|s| s.live) { b.phone_subagents(&id, true) } else { Vec::new() }).iter().take(30).map(|a| json!({ "what": cut(&a.description, 160), "state": a.state, "model": a.model.as_deref().map(pretty_model), "doing": a.last_activity.as_deref().map(|t| cut(t, 160)), "type": a.agent_type })).collect::<Vec<_>>() });
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
