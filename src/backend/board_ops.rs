@@ -105,15 +105,16 @@ impl Backend {
     /// One look at every board (`board::auto_step`): what to show, which steps to start (with mode and model) and which to continue.
     /// Called from the state thread; decides only, the caller hands the work to the job worker.
     #[allow(clippy::type_complexity)]
-    pub(super) fn board_auto_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, chats: &HashMap<String, HashMap<u32, (String, crate::board::ChatState)>>, sessions: &[SessionView], limits: &crate::usage::Limits, now: f64)
+    pub(super) fn board_auto_tick(&self, boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, chats: &HashMap<String, HashMap<u32, (String, crate::board::ChatState)>>, sessions: &[SessionView], limits: &crate::usage::Limits, now: f64, hold: bool)
         -> (BoardAuto, Vec<(String, Vec<(u32, Option<String>, Option<String>)>)>, Vec<(String, u32)>, Vec<GateWork>) {
         let (mut starts, mut continues, mut gate_work) = (vec![], vec![], vec![]);
         let pause = limits_pause(limits);
         let over = now < self.board_override.load(Ordering::Relaxed) as f64;
         let on = self.board_auto.lock().unwrap().clone();
         let mut view = BoardAuto { on: on.keys().cloned().collect(), pause: pause.filter(|_| !over), ..Default::default() };
-        // A read-only copy (`--shot`) shows the toggle and the pause, and decides nothing.
-        if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) {
+        // A read-only copy (`--shot`) shows the toggle and the pause, and decides nothing. Nor does the held first look after a start
+        // (`build_state(true)`): its work is never carried out, so a run it started would hold the check slot for good.
+        if hold || PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) {
             view.checks = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty()).map(|(k, m)| (k.clone(), m.gates.clone())).collect();
             return (view, starts, continues, gate_work);
         }
@@ -124,6 +125,8 @@ impl Backend {
         let (mut gates_changed, mut queue_changed) = (false, false);
         // Shared runs that are well past their usual time (told once): (project, minutes so far, usual seconds).
         let mut slow: Vec<(String, u64, u32)> = vec![];
+        // Shared runs that never reported back (`reclaim_lost_run`): (project, their steps).
+        let mut lost: Vec<(String, Vec<u32>)> = vec![];
         // Stages that just finished: (project, stage index), for their wrap-up notes.
         let mut wrap_asks: Vec<(String, usize)> = vec![];
         for (path, b) in boards {
@@ -170,6 +173,8 @@ impl Backend {
                 }
                 // Checks a restart cut short go back in the queue; then the next run, when none is under way.
                 m.requeue_restarted(|id| b.check_for(id).is_some(), &states, now);
+                let gone = m.reclaim_lost_run(now);
+                if !gone.is_empty() { lost.push((path.clone(), gone)); }
                 let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
                 if let Some(run) = m.next_run_when_clear(b, &states, limit, now) { gate_work.push(GateWork::Run { project: path.clone(), run }); }
                 // Why the queue stands still, when it does: the steps that are fixing a failed check in the project folder.
@@ -201,6 +206,11 @@ impl Backend {
             let usual = if usual < 60 { "under a minute".to_string() } else { format!("about {} min", usual / 60) };
             self.toast(format!("{name}: the board's check has run {mins} min (usually {usual}); \"Stop check\" on the board stops it"), true);
         }
+        for (path, ids) in &lost {
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+            self.toast(format!("{name}: the board's check for step {} never reported back; \"Re-run check\" runs it again", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")), true);
+        }
+        gates_changed |= !lost.is_empty();
         if gates_changed { self.board_checks_save(); }
         if queue_changed { self.board_auto_save(); }
         // A wrap-up note for each stage that just finished (helpers on), from the notes on how its steps' chats ended; then what there is to show.

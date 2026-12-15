@@ -735,7 +735,7 @@ impl Backend {
             .map(|s| (st.id, (s.session_id.clone(), board_chat_state(board_levels.get(&s.session_id).copied().unwrap_or(s.level), limit_stopped.contains(&s.session_id)))))).collect())).collect();
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
         let limits = plan_limits();
-        let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now);
+        let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold);
         let history = self.history.lock().unwrap().clone();
         let agents = boards.keys().map(|p| (p.clone(), crate::board::agents(p))).collect();
         let topics = self.topics.lock().unwrap().clone();
