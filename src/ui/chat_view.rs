@@ -32,7 +32,7 @@ impl Ui {
         // Header: two compact rows shared with the inspector (`home_inspector::chat_head`), then the controls.
         egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
             let (mut chips, st) = (Vec::new(), if ready_feed { feed.stats.clone() } else { Default::default() });
-            if let Some(m) = feed.model.as_ref().filter(|_| ready_feed) { chips.push((pretty_model(m), ACCENT2)); }
+            let info = crate::home_inspector::head_info(s.as_ref().and_then(|s| s.tokens_total), feed.model.as_deref().filter(|_| ready_feed).or(s.as_ref().and_then(|s| s.model.as_deref())));
             if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()).filter(|_| ui.available_width() > 900.0) { chips.push((format!("branch: {b}"), ACCENT2)); }
             if let Some(s) = &s { chips.push((s.label.clone(), level_color(s.level))); }
             // Time, commands, files changed, tokens out today: the old stat tiles, as one short line.
@@ -47,7 +47,7 @@ impl Ui {
                 if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", fmt_tokens(o))); }
                 crate::home_inspector::join_facts(&v)
             }).unwrap_or_default();
-            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, place: "", chips, facts, ctl: Some(self.pane_moves), float: self.pane_float, grab: !self.pane_float && !self.pane_solo };
+            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, info, place: "", chips, facts, ctl: Some(self.pane_moves), float: self.pane_float, grab: !self.pane_float && !self.pane_solo };
             let out = crate::home_inspector::chat_head(ui, &head, active, |ui| {
                 // The permission mode, short; the full names are in its list.
                 if let Some(c) = &chat {

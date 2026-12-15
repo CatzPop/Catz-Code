@@ -187,11 +187,19 @@ pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_em
 // ---------- the compact chat header (also drawn by the chat panel, `ui/chat_view.rs`; spec: mockups/ui-compact.html design 3)
 /// Row 1: dot, title, place, chips, ✕. Row 2: the tabs on the left, `right` and the short facts on the right.
 /// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
-pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
+pub struct Head<'a> { pub dot: Color32, pub title: &'a str, /** "1.2M tokens · Opus 4.7" right of the title; cut from its end (model first) when the pane is narrow */ pub info: String, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
 /// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `ctl`: the pane's own controls (move, close, pop out, drag).
 /// `tab_grab`: a tab's label is held down (the start of a possible drag; Some(None) = "Chat", which is the pane itself).
 #[derive(Default)]
 pub struct HeadOut { pub tab: Option<Option<Tab>>, pub ctl: crate::home::Ctl, pub tab_grab: Option<Option<Tab>> }
+
+/// The header's "1.2M tokens · Opus 4.7" (either part left out when unknown).
+pub fn head_info(tokens: Option<u64>, model: Option<&str>) -> String {
+    let mut v = Vec::new();
+    if let Some(t) = tokens.filter(|t| *t > 0) { v.push(format!("{} tokens", tokens_label(t))); }
+    if let Some(m) = model.filter(|m| !m.is_empty()) { v.push(crate::util::pretty_model(m)); }
+    v.join("  ·  ")
+}
 
 fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, TEXT).size().x }
 
@@ -210,7 +218,13 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl F
             let room = (ui.available_width() - chips_w - if h.ctl.is_some() { 126.0 } else { 0.0 }).max(80.0);
             let tw = text_w(ui, h.title, look::bold(15.0)) + 4.0;
             ui.scope(|ui| { ui.set_max_width(room.min(tw)); let t = egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate(); drag |= if grip { ui.add(t.selectable(false).sense(egui::Sense::drag())).is_pointer_button_down_on() } else { ui.add(t); false }; });
-            let left = room - tw;
+            let mut left = room - tw;
+            // Tokens, then the model: squished like the title, so a narrow pane cuts the model first, then the tokens.
+            if !h.info.is_empty() && left > 30.0 {
+                let iw = text_w(ui, &h.info, egui::FontId::proportional(12.0)) + 4.0;
+                ui.scope(|ui| { ui.set_max_width((left - 8.0).min(iw)); ui.add(egui::Label::new(RichText::new(&h.info).size(12.0).color(DIM)).truncate()).on_hover_text(&h.info); });
+                left -= iw + ui.spacing().item_spacing.x;
+            }
             if !h.place.is_empty() && left > 110.0 { ui.scope(|ui| { ui.set_max_width(left - 8.0); ui.add(egui::Label::new(RichText::new(h.place).size(12.0).color(DIM)).truncate()); }); }
             // In a narrow pane the chips that don't fit are left out (they never run under the pane's buttons).
             let keep = if h.ctl.is_some() { 126.0 } else { 0.0 };
@@ -252,9 +266,8 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     let sc = status_color(status_of(s), failed);
     let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
     let mut chips = Vec::new();
-    if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { chips.push((crate::util::pretty_model(m), crate::ui::ACCENT2)); }
     chips.push((if failed { "Stopped early".to_string() } else { s.label.clone() }, sc));
-    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false, grab: true };
+    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, info: head_info(s.tokens_total, s.model.as_deref()), place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false, grab: true };
     let o = chat_head(ui, &head, Some(st.tab), |_| {});
     if let Some(t) = o.tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
     // A tab's label held down: the start of a possible drag (dropped, the tab opens as a pane).
