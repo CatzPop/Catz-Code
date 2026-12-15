@@ -29,13 +29,13 @@ pub fn generate(path: &str, name: &str, kind: usize, desc: &str, model: &str) ->
     let (klabel, _, rule) = KINDS[kind.min(KINDS.len() - 1)];
     let desc = if desc.trim().is_empty() { "(describe the project here)".to_string() } else { desc.trim().to_string() };
     let claude = format!(
-        "# {name}\n{desc}\n\nType: {klabel}. {rule}\n\n## Working rules\n- Read the code you will change before editing it. Minimal diffs; no drive-by refactors.\n- Multi-session work goes on `BOARD.md` (see it for the format). \"do step N\" means read that step and do it.\n- Label unverified claims as guesses; run it before saying it works.\n- Commit after each finished task.\n\n## Layout\n(fill in: main folders and files, how to build / run / test)\n\n## Gotchas\n(fill in as they come up)\n"
+        "# {name}\n{desc}\n\nType: {klabel}. {rule}\n\n## Never without the user's word\n(fill in: actions that need a yes first: deploys, pushes, deleting data)\n\n## Commands\n(fill in: how to build, run and test)\n\n## Done check\n(fill in: what to run and look at before calling a task done)\n\n## Where to look\n(fill in: main folders and files, where state and docs live)\n\n## Decisions (dated; the user's choices)\n(fill in: yyyy-mm-dd: what the user chose and why)\n\n## Gotchas\n(fill in as they come up)\n"
     );
     put(root, "CLAUDE.md", &claude, &mut made);
     // On the board the description is one plain line: a line of it starting with # would read as a stage or step heading.
     let board_desc = desc.lines().map(|l| l.trim().trim_start_matches('#').trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
     let board_name = name.lines().next().unwrap_or("").trim();
-    put(root, "BOARD.md", &format!("# Board: {board_name}\n{board_desc}\n\n# Stage 1: Get started\n## [ ] 1. Fill in CLAUDE.md\nRead the project folder, then fill in the Layout and Gotchas sections of CLAUDE.md (how to build / run / test). Done when a fresh session could start work from CLAUDE.md alone.\nArea: General\n"), &mut made);
+    put(root, "BOARD.md", &format!("# Board: {board_name}\n{board_desc}\n\n# Stage 1: Get started\n## [ ] 1. Fill in CLAUDE.md\nRead the project folder, then fill in the Commands, Done check, Where to look and Gotchas sections of CLAUDE.md. Done when a fresh session could start work from CLAUDE.md alone.\nArea: General\n"), &mut made);
     put(root, ".claude/rules/README.md", "# Rules\nOne small `.md` per area (e.g. `ui.md`, `data.md`) with the rules that only matter there. Keep each to a few lines.\n", &mut made);
     put(root, ".claude/skills/codebase-map/SKILL.md", &format!("---\nname: codebase-map\ndescription: Architecture, key files and naming conventions of {name}. Use before exploring the code.\n---\n\n# Codebase map\n(fill in: how data flows, which file does what, naming)\n"), &mut made);
     if !model.is_empty() { put(root, ".claude/settings.json", &format!("{{\n  \"model\": {}\n}}\n", serde_json::Value::from(model)), &mut made); }
@@ -55,6 +55,13 @@ mod tests {
         std::fs::write(d.join("CLAUDE.md"), "mine").unwrap();
         assert!(super::generate(&p, "Demo", 1, "", "").is_empty());
         assert_eq!(std::fs::read_to_string(d.join("CLAUDE.md")).unwrap(), "mine");
+        // The template has the bare-bones sections and no old "Working rules" block.
+        let d3 = d.join("three");
+        super::generate(&d3.to_string_lossy(), "Demo", 0, "x", "");
+        let c = std::fs::read_to_string(d3.join("CLAUDE.md")).unwrap();
+        assert!(c.starts_with("# Demo\nx\n\nType: Software / app.") && !c.contains("Working rules") && !c.contains("drive-by"), "{c}");
+        let heads: Vec<&str> = c.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(heads, ["## Never without the user's word", "## Commands", "## Done check", "## Where to look", "## Decisions (dated; the user's choices)", "## Gotchas"]);
         // A description with heading-like lines still makes a valid board whose step has an area.
         let d2 = d.join("two");
         super::generate(&d2.to_string_lossy(), "Demo", 0, "line one\n# Stage One\n## [ ] 9. x", "");

@@ -208,7 +208,8 @@ On a board where work has started, a new step may join only a stage whose steps 
 pub fn system_note() -> String {
     format!("This dashboard keeps a task board per project for work that spans several sessions. {FORMAT}\n\
 When the user says something like \"do step 3\" or \"work on board step 3\", read that step in BOARD.md and do it as if its text were their prompt: \
-change its heading to [~] when you start. [x] = the work this step still owns is done and verified. Any leftover work is a new step, and that new step now owns it. \
+change its heading to [~] when you start. [x] = the work this step still owns is done and verified. \
+The step's prompt says who marks it [x]: if it says the dashboard does, leave the heading alone; otherwise change it to [x] yourself when the work is verified. Any leftover work is a new step, and that new step now owns it. \
 When asked to plan work that will take several sessions, write the steps to the board instead of giving prompts to paste. {UNFINISHED}")
 }
 
@@ -252,6 +253,15 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_lets_the_step_prompt_decide_who_marks_done() {
+        let n = system_note();
+        eprintln!("system_note bytes: {}", n.len());
+        assert!(n.contains("The step's prompt says who marks it [x]") && n.contains("if it says the dashboard does, leave the heading alone"));
+        // The can't-finish split rule and the `<state>`-free board format stay as they were.
+        assert!(n.ends_with(UNFINISHED) && n.contains(FORMAT) && !n.contains("<state>"));
+    }
 
     const SAMPLE: &str = "# Board: Space game\nA small shooter.\n\n## [x] 1. Set up the project\nMake a window.\n\n## [~] 2) Player ship\nMove with WASD.\nShoot.\n## [ ] 3: Enemies\n";
 
