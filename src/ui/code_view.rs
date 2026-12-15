@@ -1,4 +1,4 @@
-//! The Code tab of a chat: every file it wrote or edited (left), and the picked file's changes as an editor-style diff (right),
+//! The Code tab of a chat: every file it wrote or edited (tabs on top), and the picked file's changes as an editor-style diff (below),
 //! oldest edit at the top, the newest at the bottom; while Claude writes, the code streams in at the end. Data: `Snapshot.code`
 //! (`code.rs`, from the transcript) + the live tool call (`Backend::live_code`, passed in as `live`). Draws only, no IO.
 use super::*;
@@ -52,7 +52,6 @@ impl CodeUi {
 }
 
 const ROW: f32 = 18.0;
-const LIST_W: f32 = 250.0;
 
 fn key(p: &str) -> String { p.replace('\\', "/").to_lowercase() }
 
@@ -84,42 +83,45 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let picked = st.pick.get(chat).filter(|p| files.iter().any(|f| key(&f.path) == **p)).cloned();
     let follow = picked.is_none();
     let cur = picked.clone().unwrap_or_else(|| key(&files[0].path));
-    let h = ui.available_height();
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        // ---- the file list
-        let lw = LIST_W.min(ui.available_width() * 0.38).max(150.0);
-        ui.allocate_ui_with_layout(Vec2::new(lw, h), Layout::top_down(Align::Min), |ui| {
-            ui.set_width(lw);
-            ui.horizontal(|ui| {
-                let (t, c) = if follow { ("● Following Claude", OK) } else { ("Follow Claude", DIM) };
-                if ui.add(egui::Button::new(RichText::new(t).size(12.0).color(c)).fill(if follow { alpha(OK, 0.12) } else { PANEL2 }).corner_radius(10))
-                    .on_hover_text("Show the file Claude is working on, and switch along when it moves to another").clicked() { st.pick.remove(chat); }
-            });
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().id_salt(("code-files", chat)).auto_shrink([false, false]).show(ui, |ui| {
-                for f in &files {
-                    let on = key(&f.path) == cur;
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(lw - 6.0, 34.0), Sense::click());
-                    let p = ui.painter();
-                    if on { p.rect_filled(r, 6.0, PANEL3); } else if resp.hovered() { p.rect_filled(r, 6.0, PANEL2); }
-                    let short = crate::code::short_path(&f.path, cwd);
-                    let (dir, name) = short.rsplit_once('/').map_or((String::new(), short.clone()), |(d, n)| (d.to_string(), n.to_string()));
-                    let mut x = r.left() + 8.0;
-                    if f.running { if (animate(ui, r) * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(x + 3.0, r.top() + 11.0), 3.5, BUSY); } x += 12.0; }
-                    let tw = r.right() - 6.0 - x;
-                    let fit = |t: &str, f: egui::FontId, c: Color32| { let mut j = egui::text::LayoutJob::single_section(t.to_string(), egui::TextFormat { font_id: f, color: c, ..Default::default() }); j.wrap = egui::text::TextWrapping { max_width: tw.max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') }; ui.fonts_mut(|fo| fo.layout_job(j)) };
-                    p.galley(egui::pos2(x, r.top() + 3.0), fit(&name, egui::FontId::monospace(12.5), if on { TEXT } else { DIM }), TEXT);
-                    let mut meta = vec![];
-                    if f.added > 0 || f.removed > 0 { meta.push(format!("+{} −{}", f.added, f.removed)); }
-                    if f.edits.len() > 1 { meta.push(format!("{} edits", f.edits.len())); }
-                    if f.failed > 0 { meta.push(format!("{} failed", f.failed)); }
-                    if !dir.is_empty() { meta.push(dir); }
-                    p.galley(egui::pos2(x, r.top() + 19.0), fit(&meta.join("  ·  "), egui::FontId::proportional(10.5), DIM2), DIM2);
-                    if resp.on_hover_text(&f.path).clicked() { st.pick.insert(chat.to_string(), key(&f.path)); }
-                }
+    ui.vertical(|ui| {
+        // ---- the files as tabs above the diff (newest first, scrolls sideways when they don't fit)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (t, c) = if follow { ("● Following Claude", OK) } else { ("Follow Claude", DIM) };
+            if ui.add(egui::Button::new(RichText::new(t).size(12.0).color(c)).fill(if follow { alpha(OK, 0.12) } else { PANEL2 }).corner_radius(10).min_size(Vec2::new(0.0, 26.0)))
+                .on_hover_text("Show the file Claude is working on, and switch along when it moves to another").clicked() { st.pick.remove(chat); }
+            ui.add_space(4.0);
+            egui::ScrollArea::horizontal().id_salt(("code-files", chat)).auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for f in &files {
+                        let on = key(&f.path) == cur;
+                        let short = crate::code::short_path(&f.path, cwd);
+                        let name = short.rsplit_once('/').map_or(short.as_str(), |(_, n)| n);
+                        let ng = ui.painter().layout_no_wrap(name.chars().take(40).collect(), egui::FontId::monospace(12.5), if on { TEXT } else { DIM });
+                        let stats: Vec<(String, Color32)> = [(f.added > 0).then(|| (format!("+{}", f.added), OK)), (f.removed > 0).then(|| (format!("−{}", f.removed), BAD)), (f.failed > 0).then(|| (format!("✕{}", f.failed), BAD))].into_iter().flatten().collect();
+                        let sg: Vec<_> = stats.iter().map(|(s, c)| ui.painter().layout_no_wrap(s.clone(), egui::FontId::monospace(10.5), alpha(*c, if on { 1.0 } else { 0.7 }))).collect();
+                        let dot = if f.running { 12.0 } else { 0.0 };
+                        let w = 10.0 + dot + ng.size().x + sg.iter().map(|g| 5.0 + g.size().x).sum::<f32>() + 10.0;
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+                        let p = ui.painter();
+                        if on { p.rect_filled(r, 6.0, PANEL3); p.hline(r.x_range().shrink(6.0), r.bottom() - 1.0, Stroke::new(2.0, ACCENT)); } else if resp.hovered() { p.rect_filled(r, 6.0, PANEL2); }
+                        let y = r.center().y;
+                        let mut x = r.left() + 10.0;
+                        if f.running { if (animate(ui, r) * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(x + 3.0, y), 3.5, BUSY); } x += dot; }
+                        p.galley(egui::pos2(x, y - ng.size().y / 2.0), ng.clone(), TEXT);
+                        x += ng.size().x;
+                        for g in sg { x += 5.0; p.galley(egui::pos2(x, y - g.size().y / 2.0 + 1.0), g.clone(), TEXT); x += g.size().x; }
+                        let mut tip = f.path.clone();
+                        if f.edits.len() > 1 { tip.push_str(&format!("\n{} edits", f.edits.len())); }
+                        if f.failed > 0 { tip.push_str(&format!("\n{} failed", f.failed)); }
+                        if resp.on_hover_text(tip).clicked() { st.pick.insert(chat.to_string(), key(&f.path)); }
+                    }
+                });
             });
         });
+        ui.add_space(6.0);
+        let h = ui.available_height();
         // ---- the picked file's changes
         let Some(file) = files.iter().find(|f| key(&f.path) == cur) else { return };
         let mut rows: Vec<Row> = vec![];
