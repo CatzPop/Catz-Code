@@ -838,13 +838,14 @@ impl Backend {
         let subagents = self.transcripts.lock().unwrap().subagents(&id, live, true);
         let cv = chat.as_ref().map(|c| { let g = c.lock().unwrap(); ChatView {
             alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(),
-            tool_secs: g.tool_times.iter().filter(|t| t.2 > 0.0).map(|t| (t.0.clone(), (t.2 - t.1) / 1000.0)).collect(), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
+            tool_secs: g.tool_times.iter().filter(|t| t.2 > 0.0).map(|t| (t.0.clone(), (t.2 - t.1) / 1000.0)).collect(),
+            turn_tokens: Some(g.turn_tokens).filter(|t| t.open && g.busy).map(|t| (t.output(), t.context)), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));
         let key = format!("{id}|{}|{}|{:?}|{}|{}",
             sum.as_ref().map_or(0.0, |s| s.mtime), sum.as_ref().map_or(0, |s| s.feed.len()),
-            cv.as_ref().map(|c| (c.alive, c.busy, c.draft.len(), c.pending.len(), c.error.clone(), c.queued, c.credit, c.tool_secs.len())),
+            cv.as_ref().map(|c| (c.alive, c.busy, c.draft.len(), c.pending.len(), c.error.clone(), c.queued, c.credit, c.tool_secs.len(), c.turn_tokens)),
             subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default());
         let mut fk = self.feed_key.lock().unwrap();
         if fk.get(&id) == Some(&key) { return key; }
