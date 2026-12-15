@@ -17,6 +17,8 @@ pub struct Status {
     pub files: Vec<String>,
     /// Files with merge conflicts (also in `files`).
     pub conflicts: u32,
+    /// How many of `files` are untracked (they don't stop a branch switch).
+    pub untracked: u32,
     /// When the remote was last fetched (ms since the epoch, from FETCH_HEAD; 0 = never / unknown).
     pub fetched: u64,
     /// The project folder inside the repo ("" = the repo root; else lower case, ending in `/`).
@@ -48,7 +50,7 @@ pub fn parse(out: &str) -> Status {
         else if let Some(ab) = rec.strip_prefix("# branch.ab ") {
             for p in ab.split(' ') { if let Some(n) = p.strip_prefix('+') { s.ahead = n.parse().unwrap_or(0); } else if let Some(n) = p.strip_prefix('-') { s.behind = n.parse().unwrap_or(0); } }
         }
-        else if let Some(p) = rec.strip_prefix("? ") { s.files.push(norm(p)); }
+        else if let Some(p) = rec.strip_prefix("? ") { s.files.push(norm(p)); s.untracked += 1; }
         else if rec.starts_with("1 ") { if let Some(p) = rec.splitn(9, ' ').nth(8) { s.files.push(norm(p)); } }
         else if rec.starts_with("2 ") { if let Some(p) = rec.splitn(10, ' ').nth(9) { s.files.push(norm(p)); } it.next(); } // a rename: the old path is the next record
         else if rec.starts_with("u ") { s.conflicts += 1; if let Some(p) = rec.splitn(11, ' ').nth(10) { s.files.push(norm(p)); } }
@@ -224,6 +226,122 @@ pub fn merge(dir: &str) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) => { let mut a = git(dir, false); a.args(["merge", "--abort"]); let _ = run(a, 30); Err(format!("Merge has conflicts and was undone; merge it by hand or ask a chat. {}", e.lines().next().unwrap_or(""))) }
     }
+}
+
+/// One branch for the Git pane's branch menu and merge card. `remote` = only on the remote (`origin/x`, no local branch of that name);
+/// `at` = its newest commit (ms since the epoch); `upstream` = a local branch that tracks a remote one (so it can be pushed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branch { pub name: String, pub remote: bool, pub at: u64, pub current: bool, pub upstream: bool }
+
+/// Parse `git for-each-ref --format=BRANCH_FORMAT refs/heads refs/remotes`: local branches (current first, then newest first), then the
+/// remote branches no local one has the name of or tracks (newest first). `origin/HEAD` is left out. Pure.
+pub fn parse_branches(out: &str) -> Vec<Branch> {
+    let (mut local, mut remote, mut tracked) = (vec![], vec![], std::collections::HashSet::new());
+    for l in out.lines() {
+        let f: Vec<&str> = l.split('\x1f').collect();
+        if f.len() < 5 || f[0].ends_with("/HEAD") { continue; }
+        let at = f[2].trim().parse::<u64>().unwrap_or(0) * 1000;
+        if f[0].starts_with("refs/heads/") {
+            if !f[4].is_empty() { tracked.insert(f[4].to_string()); }
+            local.push(Branch { name: f[1].into(), remote: false, at, current: f[3] == "*", upstream: !f[4].is_empty() });
+        } else if f[0].starts_with("refs/remotes/") { remote.push(Branch { name: f[1].into(), remote: true, at, current: false, upstream: false }); }
+    }
+    let names: std::collections::HashSet<String> = local.iter().map(|b| b.name.clone()).collect();
+    remote.retain(|b| !tracked.contains(&b.name) && !b.name.split_once('/').is_some_and(|(_, n)| names.contains(n)));
+    local.sort_by(|a, b| b.current.cmp(&a.current).then(b.at.cmp(&a.at)));
+    remote.sort_by(|a, b| b.at.cmp(&a.at));
+    local.extend(remote);
+    local
+}
+const BRANCH_FORMAT: &str = "%(refname)%1f%(refname:short)%1f%(committerdate:unix)%1f%(HEAD)%1f%(upstream:short)";
+
+/// Every branch of the repo (see `parse_branches`). Reads only.
+pub fn branches(dir: &str) -> Vec<Branch> {
+    let mut c = git(dir, true);
+    c.args(["--no-optional-locks", "for-each-ref", &format!("--format={BRANCH_FORMAT}"), "refs/heads", "refs/remotes"]);
+    run(c, 20).map(|o| parse_branches(&o)).unwrap_or_default()
+}
+
+/// Changes to tracked files (staged or not); untracked files don't count. None = git failed.
+fn tracked_changes(dir: &str) -> Option<usize> {
+    let mut c = git(dir, true); c.args(["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]);
+    run(c, 20).ok().map(|o| o.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+/// Switch the project to another branch. `name` from `Branch.name`: a remote-only one (`origin/x`) becomes a local branch `x` that tracks it.
+/// Refused while tracked files have changes (they would move along, or block halfway).
+pub fn switch(dir: &str, name: &str, remote: bool) -> Result<(), String> {
+    match tracked_changes(dir) { Some(0) => {} Some(n) => return Err(format!("{n} changed file(s) aren't committed; commit them first, then switch")), None => return Err("git couldn't read the folder's state".into()) }
+    let mut c = git(dir, false);
+    if remote { c.args(["switch", "--track", name]); } else { c.args(["switch", name]); }
+    run(c, 60).map(|_| ())
+}
+
+/// Start a new branch at the current commit and switch to it; changes that aren't committed stay as they are.
+pub fn new_branch(dir: &str, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    let mut k = git(dir, true); k.args(["check-ref-format", "--branch", name]);
+    if name.is_empty() || name.starts_with('-') || run(k, 10).is_err() { return Err(format!("\"{name}\" can't be a branch name")); }
+    let mut c = git(dir, false); c.args(["switch", "-c", name]);
+    run(c, 30).map(|_| ())
+}
+
+/// What merging `from` into `into` would bring: how many commits, the newest subjects (up to `n`), and the files that would conflict
+/// (`None` = git couldn't tell, e.g. a git older than 2.38). Reads only (merge-tree writes objects, never a branch or the working tree).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergePreview { pub count: usize, pub subjects: Vec<String>, pub conflicts: Option<Vec<String>> }
+pub fn merge_preview(dir: &str, from: &str, into: &str, n: usize) -> Result<MergePreview, String> {
+    let range = format!("{into}..{from}");
+    let mut c = git(dir, true); c.args(["--no-optional-locks", "rev-list", "--count", &range]);
+    let count = run(c, 20)?.trim().parse::<usize>().unwrap_or(0);
+    let mut l = git(dir, true); l.args(["--no-optional-locks", "log", &format!("-{n}"), "--format=%s", &range]);
+    let subjects = run(l, 20).map(|o| o.lines().map(String::from).collect()).unwrap_or_default();
+    let conflicts = if count == 0 { Some(vec![]) } else {
+        let mut m = git(dir, true); m.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", into, from]);
+        match crate::util::run_timeout(c_take(&mut m), None, 60) {
+            Some((true, _, _)) => Some(vec![]),
+            // Exit 1 with nothing on stderr = conflicts: the tree's id, then the conflicted files. Anything else = can't tell.
+            Some((false, out, err)) if err.iter().all(u8::is_ascii_whitespace) => {
+                let out = String::from_utf8_lossy(&out);
+                let mut it = out.lines();
+                if it.next().is_some_and(|h| h.len() >= 40 && h.chars().all(|c| c.is_ascii_hexdigit())) { let mut v: Vec<String> = it.take_while(|x| !x.is_empty()).map(String::from).collect(); v.dedup(); Some(v) } else { None }
+            }
+            _ => None,
+        }
+    };
+    Ok(MergePreview { count, subjects, conflicts })
+}
+
+/// Merge branch `from` into branch `into` (a merge commit, or a fast-forward), then push `into` when asked. `current` = the branch the
+/// project is on: `into` == `current` merges right in the project folder; any other `into` is merged in a side copy (a temporary git
+/// worktree), so the project folder and the files chats are editing don't move. A conflict undoes the merge. Ok = what happened.
+pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after: bool) -> Result<String, String> {
+    if from == into { return Err("Pick two different branches".into()); }
+    let conflict = |e: &str| format!("Merging {from} into {into} has conflicts, so it was undone; merge it by hand or ask a chat. {}", e.lines().next().unwrap_or(""));
+    let tail = |work: &str| -> String {
+        if !push_after { return format!("Merged {from} into {into}"); }
+        let mut p = git(work, false); p.arg("push");
+        match run(p, 180) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but the push failed: {}", e.lines().next().unwrap_or("")) }
+    };
+    if into == current {
+        let mut c = git(dir, false); c.args(["merge", "--no-edit", from]);
+        return match run(c, 120) { Ok(_) => Ok(tail(dir)), Err(e) => { let mut a = git(dir, false); a.args(["merge", "--abort"]); let _ = run(a, 30); Err(conflict(&e)) } };
+    }
+    let tmp = std::env::temp_dir().join(format!("catz-merge-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+    let t = tmp.to_string_lossy().into_owned();
+    let mut w = git(dir, false); w.args(["worktree", "add", "--quiet", &t, into]);
+    if let Err(e) = run(w, 300) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(if e.contains("already") { format!("{into} is open in another folder (a worktree), so it can't be merged into from here") } else { format!("Couldn't make a side copy of {into}: {}", e.lines().next().unwrap_or("")) });
+    }
+    let mut c = git(&t, false); c.args(["merge", "--no-edit", from]);
+    let r = match run(c, 120) { Ok(_) => Ok(tail(&t)), Err(e) => { let mut a = git(&t, false); a.args(["merge", "--abort"]); let _ = run(a, 30); Err(conflict(&e)) } };
+    // The side copy is ours alone: remove it (forced only if git still finds something in it), then forget it.
+    let mut rm = git(dir, false); rm.args(["worktree", "remove", &t]);
+    if run(rm, 60).is_err() { let mut f = git(dir, false); f.args(["worktree", "remove", "--force", &t]); let _ = run(f, 60); }
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut pr = git(dir, true); pr.args(["worktree", "prune"]); let _ = run(pr, 30);
+    r
 }
 
 /// One commit of the Git pane's History tab. `at` = commit time (ms since the epoch); `pushed` = the branch's remote has it
@@ -438,6 +556,68 @@ mod tests {
         // a project that is a sub-folder of its repo
         std::fs::create_dir_all(base.join("one/Sub")).unwrap();
         assert_eq!(locate(&p("one/Sub")).unwrap().prefix, "sub/");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_branches() {
+        let out = "refs/heads/main\x1fmain\x1f100\x1f \x1forigin/main\nrefs/heads/feat\x1ffeat\x1f300\x1f*\x1f\nrefs/heads/old\x1fold\x1f50\x1f \x1f\nrefs/remotes/origin/HEAD\x1forigin\x1f100\x1f \x1f\nrefs/remotes/origin/main\x1forigin/main\x1f100\x1f \x1f\nrefs/remotes/origin/old\x1forigin/old\x1f40\x1f \x1f\nrefs/remotes/origin/release\x1forigin/release\x1f200\x1f \x1f\n";
+        let b = parse_branches(out);
+        assert_eq!(b.iter().map(|x| (x.name.as_str(), x.remote, x.current, x.upstream)).collect::<Vec<_>>(), [("feat", false, true, false), ("main", false, false, true), ("old", false, false, false), ("origin/release", true, false, false)]);
+        assert_eq!(b[0].at, 300_000);
+    }
+
+    /// Real git in a temp folder: list branches, switch (refused with changes), new branch, preview and merge into another branch in a side copy.
+    #[test]
+    fn branches_switch_and_merge_into() {
+        let base = std::env::temp_dir().join(format!("catz-git-branch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let p = |n: &str| base.join(n).to_string_lossy().into_owned();
+        let b = p("");
+        let g = |dir: &str, args: &[&str]| { let mut c = git(dir, true); c.args(args); run(c, 60).unwrap_or_else(|e| panic!("git {args:?}: {e}")) };
+        if run({ let mut c = git(&b, true); c.arg("--version"); c }, 10).is_err() { return; }
+        g(&b, &["init", "--bare", "-b", "main", "remote.git"]);
+        g(&b, &["clone", "remote.git", "one"]);
+        let one = p("one");
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] { g(&one, &["config", k, v]); }
+        let repo = locate(&one).unwrap();
+        std::fs::write(base.join("one/a.txt"), "1\n").unwrap(); commit_all(&one, "first").unwrap();
+        g(&one, &["push", "-u", "origin", "main"]);
+        // a branch with two commits; the folder stays on it
+        new_branch(&one, "feat").unwrap();
+        assert!(new_branch(&one, "bad name..").is_err());
+        std::fs::write(base.join("one/b.txt"), "b\n").unwrap(); commit_all(&one, "feat 1").unwrap();
+        std::fs::write(base.join("one/c.txt"), "c\n").unwrap(); commit_all(&one, "feat 2").unwrap();
+        let br = branches(&one);
+        assert_eq!(br.iter().map(|x| (x.name.as_str(), x.current, x.upstream)).collect::<Vec<_>>(), [("feat", true, false), ("main", false, true)], "{br:?}");
+        let pv = merge_preview(&one, "feat", "main", 10).unwrap();
+        assert_eq!((pv.count, pv.subjects.clone()), (2, vec!["feat 2".to_string(), "feat 1".to_string()]));
+        assert!(pv.conflicts.as_ref().is_none_or(|c| c.is_empty()), "{pv:?}");
+        // merge feat into main in a side copy: the folder stays on feat with its uncommitted change, main moves and is pushed
+        std::fs::write(base.join("one/a.txt"), "dirty\n").unwrap();
+        let msg = merge_branch(&one, "feat", "main", "feat", true).unwrap();
+        assert!(msg.contains("pushed"), "{msg}");
+        let s = status(&one, &repo).unwrap();
+        assert_eq!((s.branch.as_str(), s.changed()), ("feat", 1));
+        assert_eq!(merge_preview(&one, "feat", "main", 10).unwrap().count, 0);
+        assert_eq!(g(&b, &["--git-dir", &p("remote.git"), "log", "-1", "--format=%s", "main"]).trim(), "feat 2");
+        assert!(!g(&one, &["worktree", "list"]).contains("catz-merge"), "the side copy is gone");
+        // switching is refused while a tracked file has changes, works once it is clean
+        assert!(switch(&one, "main", false).is_err());
+        g(&one, &["checkout", "--", "a.txt"]);
+        switch(&one, "main", false).unwrap();
+        assert_eq!(status(&one, &repo).unwrap().branch, "main");
+        // a conflict: preview names the file, the merge is undone and main is where it was
+        g(&one, &["switch", "feat"]);
+        std::fs::write(base.join("one/a.txt"), "feat\n").unwrap(); commit_all(&one, "feat a").unwrap();
+        g(&one, &["switch", "main"]);
+        std::fs::write(base.join("one/a.txt"), "main\n").unwrap(); commit_all(&one, "main a").unwrap();
+        if let Some(c) = merge_preview(&one, "feat", "main", 10).unwrap().conflicts { assert_eq!(c, ["a.txt"]); }
+        let head = g(&one, &["rev-parse", "main"]);
+        assert!(merge_branch(&one, "feat", "main", "main", false).unwrap_err().contains("undone"));
+        assert_eq!(g(&one, &["rev-parse", "main"]), head);
+        assert_eq!(status(&one, &repo).unwrap().changed(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,5 +1,7 @@
 // Git pane (spec `mockups/git-menu-2.html` #9): a timeline on the left and a checklist on the right.
-// Left: repository drop-down, the branch (read only) and one sync button that is whatever comes next (Fetch / Pull / Push / Merge), then the
+// Left: repository drop-down, the branch drop-down (switch / new branch; locked while chats work or tracked files aren't committed),
+// "Merge…" (a card under the header: pick from / into, see what goes in and whether it conflicts; another branch is merged in a side copy)
+// and one sync button that is whatever comes next (Fetch / Pull / Push / Merge), then the
 // branch as a timeline: the top stop is what isn't committed yet (chips per chat), then the commits only on this PC (Undo on the newest),
 // the "On GitHub up to here" line with the sync button, then older commits. Clicking a commit shows its message and patch on the right.
 // Right, for the uncommitted stop: 1 Pick what goes in (files ticked under the chat that made them, a file's diff opens right under it),
@@ -35,6 +37,10 @@ pub struct GitUi {
     narrow_diff: bool,
     /// The picked file's diff is folded away (a second click on the open file).
     fold: bool,
+    /// The branch menu's search / new-branch box.
+    branch_q: String,
+    /// The merge card is open: (project, from, into).
+    merge: Option<(String, String, String)>,
     /// The parsed diff last drawn: (text pointer, rows).
     rows: Option<(usize, Arc<Vec<DRow>>)>,
 }
@@ -171,6 +177,68 @@ fn indented<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 const FILE_H: f32 = 26.0;
 const ROW: f32 = 19.0;
 
+/// The merge card under the Git pane's header: "Merge [from ▾] into [into ▾] ⇄", what goes in (commits, conflicts, read on a thread),
+/// where it happens, then Cancel / Merge / Merge and push. Some(op) = a merge was asked for. `lock` = why the project folder can't move
+/// (only matters when `into` is the current branch: that merge happens right in the folder).
+#[allow(clippy::too_many_arguments)]
+fn merge_card(ui: &mut egui::Ui, me: &mut Ui, demo: bool, project: &str, st: &Status, branches: &[crate::git::Branch], from: &str, into: &str, lock: Option<&str>, idle: bool, salt: egui::Id) -> Option<GitOp> {
+    let mut out = None;
+    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(8).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let (mut f, mut i) = (from.to_string(), into.to_string());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Merge").font(semibold(13.0)).color(TEXT));
+            egui::ComboBox::from_id_salt(salt.with("merge_from")).selected_text(RichText::new(&f).size(12.5)).width(110.0).show_ui(ui, |ui| {
+                for b in branches.iter().filter(|b| b.name != i) { ui.selectable_value(&mut f, b.name.clone(), RichText::new(&b.name).size(12.5)); }
+            });
+            ui.label(RichText::new("into").size(12.5).color(DIM));
+            egui::ComboBox::from_id_salt(salt.with("merge_into")).selected_text(RichText::new(&i).size(12.5)).width(110.0).show_ui(ui, |ui| {
+                for b in branches.iter().filter(|b| !b.remote && b.name != f) { ui.selectable_value(&mut i, b.name.clone(), RichText::new(&b.name).size(12.5)); }
+            });
+            let can_swap = branches.iter().any(|b| b.name == f && !b.remote);
+            if ui.add_enabled(can_swap, egui::Button::new(RichText::new("⇄").size(13.0)).frame(false)).on_hover_text("Swap: merge the other way").on_disabled_hover_text("A branch that is only on GitHub can't be merged into").clicked() { std::mem::swap(&mut f, &mut i); }
+        });
+        if f != from || i != into { me.git.merge = Some((project.to_string(), f.clone(), i.clone())); }
+        ui.add_space(8.0);
+        let pv: Option<Arc<Result<crate::git::MergePreview, String>>> = if f.is_empty() || i.is_empty() || f == i { None }
+            else if demo { Some(Arc::new(Ok(crate::ui::demo::demo_git_preview()))) } else { me.b.git_merge_preview(project, &f, &i, st) };
+        let here = i == st.branch;
+        let mut ok = false;
+        match pv.as_deref() {
+            _ if f.is_empty() || i.is_empty() || f == i => { ui.label(RichText::new("Pick two different branches.").size(12.5).color(DIM)); }
+            None => { ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("Checking what goes in…").size(12.5).color(DIM)); }); }
+            Some(Err(e)) => { ui.label(RichText::new(format!("git: {e}")).size(12.0).color(BAD)); }
+            Some(Ok(p)) if p.count == 0 => { ui.label(RichText::new(format!("Nothing to merge: {i} already has everything in {f}.")).size(12.5).color(DIM)); }
+            Some(Ok(p)) => {
+                let n = plural(p.count, "commit");
+                match &p.conflicts {
+                    Some(c) if !c.is_empty() => { ui.label(RichText::new(format!("{n} would go in, but {} would conflict: {}", plural(c.len(), "file"), c.iter().take(4).cloned().collect::<Vec<_>>().join(", "))).size(12.5).color(BAD)); }
+                    Some(_) => { ui.label(RichText::new(format!("✓ {n} go in · no conflicts")).size(12.5).color(OK)); ok = true; }
+                    None => { ui.label(RichText::new(format!("{n} go in (git can't check conflicts first; a conflict undoes it)")).size(12.5).color(DIM)); ok = true; }
+                }
+                ui.add_space(4.0);
+                for s in &p.subjects { ui.add(egui::Label::new(RichText::new(format!("•  {s}")).size(12.0).color(DIM)).truncate()); }
+                if p.count > p.subjects.len() { ui.label(RichText::new(format!("   and {} more", p.count - p.subjects.len())).size(11.5).color(DIM2)); }
+            }
+        }
+        ui.add_space(8.0);
+        let note = if here { format!("Merges right here in the project folder, on {i}. A conflict undoes it.") } else { format!("Done in a side copy (git worktree): you stay on {}, and the files your chats are editing don't move. A conflict undoes it.", st.branch) };
+        ui.label(RichText::new(note).size(11.5).color(DIM2));
+        let blocked = if here { lock } else { None };
+        if let Some(why) = blocked { ui.label(RichText::new(why.replace("Switch", "Merge")).size(11.5).color(YOU)); }
+        ui.add_space(8.0);
+        let can = ok && idle && blocked.is_none();
+        let pushable = branches.iter().any(|b| b.name == i && b.upstream);
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+            if pushable && ui.add_enabled_ui(can, |ui| button(ui, "Merge and push", Btn::Primary, true).on_hover_text(format!("Merge, then send {i} to GitHub (never forced)"))).inner.clicked() { out = Some(GitOp::MergeInto { from: f.clone(), into: i.clone(), push: true }); }
+            if ui.add_enabled_ui(can, |ui| button(ui, "Merge", if pushable { Btn::Normal } else { Btn::Primary }, true)).inner.clicked() { out = Some(GitOp::MergeInto { from: f.clone(), into: i.clone(), push: false }); }
+            if button(ui, "Cancel", Btn::Ghost, true).clicked() { me.git.merge = None; }
+        });
+    });
+    out
+}
+
 impl Ui {
     /// The project a Git pane shows: `p` when it is a repo, else the first repo that needs something, else the first repo.
     pub(super) fn git_project(&self, snap: &Snapshot, p: &str) -> String {
@@ -237,6 +305,17 @@ impl Ui {
         if untouched && self.git.committing.is_none() && self.git.draft_from.is_none() { self.git.msg = sug.0.clone(); self.git.desc = sug.1.clone(); self.git.auto = Some(sug.clone()); }
         let auto_on = self.git.auto.as_ref().is_some_and(|(m, d)| *m == self.git.msg && *d == self.git.desc && !m.is_empty());
 
+        // Branches (menu + merge card), and why switching is locked: chats working in the project folder, tracked files not committed.
+        let branches: Arc<Vec<crate::git::Branch>> = if demo { Arc::new(crate::ui::demo::demo_git_branches(now)) } else { self.b.git_branches(&project, &st).unwrap_or_default() };
+        if self.demo.as_deref() == Some("git-merge") && self.git.merge.is_none() { self.git.merge = Some((project.clone(), "master".into(), "release".into())); }
+        let busy_chats = snap.sessions.iter().filter(|s| s.level == Level::Busy && project_key(&snap.projects, &s.cwd).as_deref() == Some(project.as_str()) && chat_worktree(&project, &s.cwd, s.board_step).is_none()).count();
+        let tracked = st.changed().saturating_sub(st.untracked as usize);
+        let lock: Option<String> = match (busy_chats, tracked) {
+            (0, 0) => None,
+            (c, 0) => Some(format!("{} working in this project. Switch once {} finished.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if c == 1 { "it has" } else { "they have" })),
+            (0, k) => Some(format!("{} committed. Commit first, then switch.", if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),
+            (c, k) => Some(format!("{} working in this project and {} committed. Switch once they finish, and commit first.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),
+        };
         let mut op: Option<GitOp> = None;
         let mut go: Option<String> = None;
         let msg_ok = !self.git.msg.trim().is_empty();
@@ -284,13 +363,72 @@ impl Ui {
                         }
                     });
                     if rr.hovered() { rr.on_hover_text("Pick another repository"); }
-                    // Branch: read only (switching branches under running chats would pull the floor from under them).
-                    ui.add(egui::Label::new(RichText::new(format!("on {}", st.branch)).size(12.5).color(DIM)).truncate()).on_hover_text(if st.upstream { "The branch the project is on. Chats work on it too, so it is switched in a terminal or by a chat, not here" } else { "The branch the project is on. It tracks no remote branch, so there is nothing to push to or pull from" });
+                    // Branch: a drop-down to switch or start a branch. Switching is locked while chats work here or tracked files aren't committed
+                    // (it would move the files under them); a new branch keeps everything as it is, so it is always offered.
+                    ui.label(RichText::new("on").size(12.5).color(DIM));
+                    let br = ui.add(egui::Button::new(RichText::new(format!("{}     ", st.branch)).size(12.5).color(TEXT)).fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).min_size(Vec2::new(0.0, 26.0)));
+                    let bopen = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&br));
+                    caret(ui.painter(), egui::pos2(br.rect.right() - 11.0, br.rect.center().y), DIM, bopen);
+                    egui::Popup::menu(&br).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        ui.set_min_width(300.0); ui.set_max_width(380.0);
+                        if let Some(why) = &lock {
+                            egui::Frame::new().fill(Color32::from_rgb(0x2a, 0x22, 0x10)).stroke(Stroke::new(1.0, Color32::from_rgb(0x5a, 0x46, 0x14))).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(why).size(12.0).color(YOU));
+                            });
+                            ui.add_space(4.0);
+                        }
+                        let q = ui.add(egui::TextEdit::singleline(&mut me.git.branch_q).hint_text("Find or make a branch…").desired_width(f32::INFINITY));
+                        let enter = q.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let ql = me.git.branch_q.trim().to_lowercase();
+                        let hits: Vec<&crate::git::Branch> = branches.iter().filter(|b| ql.is_empty() || b.name.to_lowercase().contains(&ql)).collect();
+                        let mut pick: Option<(String, bool)> = None;
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for remote in [false, true] {
+                                let part: Vec<&&crate::git::Branch> = hits.iter().filter(|b| b.remote == remote).collect();
+                                if part.is_empty() { continue; }
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(if remote { "ONLY ON GITHUB" } else { "ON THIS PC" }).size(10.5).color(DIM2));
+                                for b in part {
+                                    let mut job = LayoutJob::default();
+                                    let f = |c: Color32, size: f32| TextFormat { font_id: egui::FontId::proportional(size), color: c, ..Default::default() };
+                                    job.append(if b.current { "✓  " } else { "    " }, 0.0, f(OK, 13.0));
+                                    job.append(&b.name, 0.0, f(TEXT, 13.0));
+                                    job.append(&format!("   {}", crate::git::ago(now, b.at)), 0.0, f(DIM2, 11.0));
+                                    let tip = if b.current { "The branch the project is on" } else if remote { "Make a local branch of it and switch to it" } else { "Switch the project to this branch" };
+                                    let r = ui.add_enabled(b.current || lock.is_none(), egui::Button::new(job).selected(b.current).min_size(Vec2::new(ui.available_width(), 26.0))).on_hover_text(tip);
+                                    if r.clicked() && !b.current { pick = Some((b.name.clone(), b.remote)); }
+                                }
+                            }
+                        });
+                        ui.separator();
+                        let name = me.git.branch_q.trim().to_string();
+                        let exists = branches.iter().any(|b| b.name == name || (b.remote && b.name.split_once('/').is_some_and(|x| x.1 == name)));
+                        if !name.is_empty() && !exists {
+                            if ui.add_enabled(idle, egui::Button::new(RichText::new(format!("+  New branch \"{name}\" from {}", st.branch)).size(12.5)).min_size(Vec2::new(ui.available_width(), 26.0))).on_hover_text("Start a branch at the current commit and switch to it; changes that aren't committed stay as they are").clicked() || (enter && idle) { op = Some(GitOp::NewBranch(name.clone())); me.git.branch_q.clear(); ui.close(); }
+                        } else {
+                            ui.label(RichText::new(format!("Type a new name above to start a branch from {}", st.branch)).size(11.5).color(DIM2));
+                            if enter && lock.is_none() && idle && let [only] = hits.as_slice() && !only.current { pick = Some((only.name.clone(), only.remote)); }
+                        }
+                        if let Some((n, remote)) = pick && idle { op = Some(GitOp::Switch(n, remote)); me.git.branch_q.clear(); ui.close(); }
+                    });
+                    br.on_hover_text(if st.upstream { "The branch the project is on: click to switch or start one" } else { "The branch the project is on (it tracks no remote branch): click to switch or start one" });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if busy.is_some() { ui.spinner(); }
                         let tip = if st.upstream { "Ask GitHub what's new (changes nothing here)" } else { "This branch tracks no remote branch: nothing to fetch" };
                         let r = ui.add_enabled_ui(st.upstream && idle, |ui| button(ui, "Fetch", Btn::Normal, true).on_hover_text(tip).on_disabled_hover_text(tip)).inner;
                         if r.clicked() { op = Some(GitOp::Fetch); }
+                        // Merge…: opens the merge card under the header (from = this branch, into = main/master or the newest other one).
+                        let others: Vec<&crate::git::Branch> = branches.iter().filter(|b| !b.remote && !b.current).collect();
+                        let mtip = if branches.len() < 2 { "This repository has only one branch" } else { "Merge one branch into another" };
+                        let open = me.git.merge.as_ref().is_some_and(|m| m.0 == project);
+                        let r = ui.add_enabled_ui(branches.len() >= 2, |ui| button(ui, "Merge…", if open { Btn::Primary } else { Btn::Normal }, true).on_hover_text(mtip).on_disabled_hover_text(mtip)).inner;
+                        if r.clicked() {
+                            me.git.merge = if open { None } else {
+                                let into = others.iter().find(|b| matches!(b.name.as_str(), "main" | "master" | "develop")).or(others.first()).map(|b| b.name.clone());
+                                Some(match into { Some(i) => (project.clone(), st.branch.clone(), i), None => (project.clone(), branches.iter().find(|b| b.remote).map(|b| b.name.clone()).unwrap_or_default(), st.branch.clone()) })
+                            };
+                        }
                     });
                 });
                 ui.horizontal(|ui| {
@@ -298,6 +436,10 @@ impl Ui {
                     // A conflict is the one thing louder than the rest.
                     if st.conflicts > 0 { ui.label(RichText::new(format!("· {} with conflicts", plural(st.conflicts as usize, "file"))).size(11.5).color(BAD)); }
                 });
+                if let Some((_, from, into)) = me.git.merge.clone().filter(|m| m.0 == project) {
+                    ui.add_space(8.0);
+                    if let Some(m) = merge_card(ui, me, demo, &project, &st, &branches, &from, &into, lock.as_deref(), idle, salt) { op = Some(m); me.git.merge = None; }
+                }
             });
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, LINE2));
 
