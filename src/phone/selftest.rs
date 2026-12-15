@@ -81,6 +81,17 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     check("form-style POST refused", st.contains("415"), st);
     let (st, _) = post("/api/send", Some(&t), j, "{}", Some(10 * 1024 * 1024));
     check("oversized body refused", st.contains("413"), st);
+    // Uploads: own bigger cap, key needed, nothing saved in a no-tokens run, and a send can only name files in the uploads folder.
+    let (st, _) = post("/api/upload", None, j, r#"{"name":"a.txt","data":"aGk="}"#, None);
+    check("upload without key refused", st.contains("403"), st);
+    let (st, _) = post("/api/upload", Some(&t), j, "{}", Some(40 * 1024 * 1024));
+    check("oversized upload refused", st.contains("413"), st);
+    let (st, e) = post("/api/upload", Some(&t), j, r#"{"name":"a.txt","data":"aGk="}"#, None);
+    check("upload refused in a no-tokens run", st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
+    for f in [r#""../phone.json""#, r#""..\\phone.json""#, r#""nope-file.png""#, "5"] {
+        let (st, e) = post("/api/send", Some(&t), j, &format!(r#"{{"text":"hi","files":[{f}],"project":"C:\\Windows"}}"#), None);
+        check(&format!("send with file {f} refused"), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("gone")), format!("{st} · {}", e["error"]));
+    }
     let (st, e) = post("/api/send", Some(&t), j, r#"{"text":"hi","project":"C:\\Windows"}"#, None);
     check("folder that isn't a project refused", st.contains("400"), format!("{st} · {}", e["error"]));
     let (st, e) = post("/api/send", Some(&t), j, r#"{"text":"   ","project":"C:\\Windows"}"#, None);
@@ -217,7 +228,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::remove_file(dir.join("phone-test.txt"));
         // Starting the chat goes through Backend::phone_send (the temp folder isn't a saved project, so not via POST).
-        let r = b2.phone_send(None, "Use the Write tool to create a file named phone-test.txt in the current folder containing the word hi. Then reply with just the word done.",
+        let r = b2.phone_send(None, "Use the Write tool to create a file named phone-test.txt in the current folder containing the word hi. Then reply with just the word done.", vec![],
             Some(&dir.to_string_lossy()), Some("default".into()), Some("haiku".into()));
         check("live: new chat started", r.is_ok(), format!("{r:?}"));
         let mut id = r.unwrap_or_default();

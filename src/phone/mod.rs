@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 mod post;
 mod read;
 mod selftest;
+mod upload;
 use post::*;
 use read::*;
 pub use selftest::selftest;
@@ -193,9 +194,9 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
     let Ok(peer) = s.peer_addr() else { return };
     if !lan_peer(peer.ip()) { return; }
     let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
-    let deadline = Instant::now() + READ_DEADLINE;
+    let mut deadline = Instant::now() + READ_DEADLINE;
     // One read, never past the overall deadline (each read waits at most 5 s); None = closed, error or out of time.
-    let read_some = |s: &mut TcpStream, chunk: &mut [u8]| -> Option<usize> {
+    let read_some = |s: &mut TcpStream, chunk: &mut [u8], deadline: Instant| -> Option<usize> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() { return None; }
         let _ = s.set_read_timeout(Some(left.min(Duration::from_secs(5)).max(Duration::from_millis(1))));
@@ -205,7 +206,7 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
         if buf.len() > 8192 { return; }
-        let Some(n) = read_some(&mut s, &mut chunk) else { return };
+        let Some(n) = read_some(&mut s, &mut chunk, deadline) else { return };
         buf.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
     }
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
@@ -218,11 +219,19 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         if !header("x-token").is_some_and(|h| ct_eq(&h, token)) { return respond(&mut s, "403 Forbidden", "application/json", br#"{"error":"bad key"}"#); }
         if !header("content-type").is_some_and(|c| c.to_ascii_lowercase().starts_with("application/json")) { return respond(&mut s, "415 Unsupported Media Type", "application/json", br#"{"error":"json only"}"#); }
         let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) else { return respond(&mut s, "411 Length Required", "application/json", br#"{"error":"length"}"#) };
-        if len > MAX_BODY { return respond(&mut s, "413 Payload Too Large", "application/json", br#"{"error":"Message is too long"}"#); }
+        // Only uploads may be big (and slow); every other POST keeps the 64 KB cap and the 10 s deadline.
+        let is_upload = path == "/api/upload";
+        if len > if is_upload { upload::MAX_UPLOAD_BODY } else { MAX_BODY } {
+            return respond(&mut s, "413 Payload Too Large", "application/json", if is_upload { br#"{"error":"That file is too big (18 MB at most)"}"# } else { br#"{"error":"Message is too long"}"# });
+        }
+        if is_upload { deadline = Instant::now() + upload::UPLOAD_DEADLINE; }
         let mut body = buf.get(split + 4..).unwrap_or(&[]).to_vec();
+        body.reserve(len.saturating_sub(body.len()));
+        let mut big = vec![0u8; if is_upload { 64 * 1024 } else { 0 }];
         while body.len() < len {
-            let Some(n) = read_some(&mut s, &mut chunk) else { return };
-            body.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+            let c: &mut [u8] = if is_upload { &mut big } else { &mut chunk };
+            let Some(n) = read_some(&mut s, c, deadline) else { return };
+            body.extend_from_slice(c.get(..n).unwrap_or(&[]));
         }
         body.truncate(len);
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -230,7 +239,7 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         let r = match path { "/api/send" => post_send(b, &v), "/api/answer" => post_answer(b, &v), "/api/stop" => post_stop(b, &v),
             "/api/mode" => post_mode(b, &v), "/api/model" => post_model(b, &v), "/api/close" => post_close(b, &v), "/api/board" => post_board(b, &v), "/api/restart" => post_restart(),
             "/api/delete" => post_delete(b, &v), "/api/effort" => post_effort(b, &v), "/api/stopall" => post_stopall(b), "/api/area" => post_area(b, &v),
-            "/api/topic" => post_topic(b, &v), "/api/link" => post_link(b, &v), "/api/plan" => post_plan(b, &v), "/api/alerts" => post_alerts(&v), _ => Err((404, "not found".into())) };
+            "/api/topic" => post_topic(b, &v), "/api/link" => post_link(b, &v), "/api/plan" => post_plan(b, &v), "/api/alerts" => post_alerts(&v), "/api/upload" => upload::post_upload(&v), _ => Err((404, "not found".into())) };
         return match r {
             Ok(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),
             Err((code, e)) => respond(&mut s, if code == 404 { "404 Not Found" } else { "400 Bad Request" }, "application/json", json!({ "error": e }).to_string().as_bytes()),

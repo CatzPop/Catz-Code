@@ -229,6 +229,13 @@ button.chip { cursor:pointer; }
 .pchip { flex:none; max-width:70vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:5px 11px; font-size:13px; color:var(--dim); }
 .cinfo { font-size:12px; color:var(--faint); margin:0 4px 6px; display:none; }
 .cinfo.err { color:var(--bad); }
+.attb { border:1px solid var(--line2); width:42px; height:42px; border-radius:12px; background:var(--panel); color:var(--dim); font-size:19px; flex:none; }
+#atts { display:none; gap:8px; overflow-x:auto; margin:0 0 7px; padding:2px 0; scrollbar-width:none; }
+.att { position:relative; flex:none; height:56px; min-width:56px; max-width:150px; border:1px solid var(--line2); border-radius:9px; background:var(--panel); overflow:hidden; display:flex; align-items:center; }
+.att img { height:56px; width:56px; object-fit:cover; display:block; }
+.att .an { font-size:12px; color:var(--dim); padding:0 26px 0 9px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.att.up { opacity:.5; } .att.up::after { content:"…"; position:absolute; left:0; right:0; bottom:2px; text-align:center; font-weight:800; }
+.att .ax { position:absolute; top:3px; right:3px; width:20px; height:20px; border-radius:10px; border:0; background:rgba(0,0,0,.7); color:#fff; font-size:11px; line-height:20px; padding:0; }
 .blocked { font-size:13.5px; color:var(--dim); padding:6px 4px; }
 .blocked a { color:var(--busy); font-weight:600; }
 
@@ -314,7 +321,10 @@ button.chip { cursor:pointer; }
   <div id="pchips"></div>
   <div class="cinfo" id="cinfo"></div>
   <div id="blocked" class="blocked" style="display:none"></div>
+  <div id="atts"></div>
   <div class="comp" id="comp">
+    <button class="attb" id="attb" aria-label="Attach files or screenshots" title="Attach files or screenshots">📎</button>
+    <input type="file" id="attf" multiple hidden>
     <textarea id="box" rows="1" placeholder="Message Claude…" enterkeyhint="send"></textarea>
     <button class="stopc" id="stop" aria-label="Stop" title="Stop Claude"></button>
     <button class="send" id="send" aria-label="Send">↑</button>
@@ -1276,12 +1286,13 @@ function showDock(on, kind) {
   const r = route(); const key = r.v === "new" ? "new" : r.id;
   if (dockFor !== key) { // switching chats: swap in that chat's draft
     if (dockFor !== null) drafts[dockFor] = $("box").value;
-    $("box").value = drafts[key] || ""; dockFor = key; autosize();
+    $("box").value = drafts[key] || ""; dockFor = key; autosize(); renderAtts();
     if (kind === "new") { pendKey = null; $("pend").replaceChildren(); }
   }
   const h = kind === "chat" ? head : null;
   const blocked = h && h.canSend === false;
   $("comp").style.display = blocked ? "none" : "flex";
+  if (blocked) $("atts").style.display = "none"; else if ((atts[dockFor] || []).length) $("atts").style.display = "flex";
   const bl = $("blocked"); bl.style.display = blocked ? "block" : "none";
   if (blocked) {
     bl.replaceChildren(document.createTextNode("This chat is open in a terminal on your PC, so you can't type to it from here. "));
@@ -1320,19 +1331,80 @@ function promptChips(kind) {
 }
 function autosize() { const b = $("box"); b.style.height = "auto"; b.style.height = Math.min(b.scrollHeight + 2, window.innerHeight * 0.4) + "px"; }
 $("box").addEventListener("input", () => { autosize(); if (dockFor) drafts[dockFor] = $("box").value; });
+// ---------- attachments (📎): each file uploads to the PC at once; the message then names them by id ----------
+const atts = {}; // dock key -> [{ file (id once uploaded), name, image, url (thumb), up (still uploading) }]
+const MAX_SIDE = 1568, MAX_BYTES = 18 * 1024 * 1024;
+function renderAtts() {
+  const box = $("atts"); const list = atts[dockFor] || [];
+  box.replaceChildren();
+  for (const a of list) {
+    const c = el("div", "att" + (a.up ? " up" : ""));
+    if (a.url) { const i = el("img"); i.src = a.url; i.alt = a.name; c.append(i); } else c.append(el("span", "an", "📄 " + a.name));
+    c.title = a.name;
+    const x = el("button", "ax", "✕"); x.setAttribute("aria-label", "Remove " + a.name);
+    x.onclick = () => { const l = atts[dockFor] || []; const k = l.indexOf(a); if (k >= 0) l.splice(k, 1); if (a.url) URL.revokeObjectURL(a.url); renderAtts(); };
+    c.append(x); box.append(c);
+  }
+  box.style.display = list.length && $("comp").style.display !== "none" ? "flex" : "none";
+  setFootPad();
+}
+// Photos and screenshots are made small on the phone first (the PC would shrink them to 1568 px anyway), which also turns HEIC into JPEG.
+async function shrink(f) {
+  if (!f.type.startsWith("image/")) return { blob: f, name: f.name || "file", image: false };
+  let bmp; try { bmp = await createImageBitmap(f); } catch (e) { return { blob: f, name: f.name || "file", image: false }; }
+  const base = (f.name || "image").replace(/\.[^.]*$/, "") || "image";
+  const plain = /^image\/(png|jpeg|gif|webp)$/.test(f.type);
+  if (plain && Math.max(bmp.width, bmp.height) <= MAX_SIDE && f.size <= 3 * 1024 * 1024) { bmp.close && bmp.close(); return { blob: f, name: f.name || base + "." + f.type.slice(6), image: true }; }
+  const s = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement("canvas"); cv.width = Math.max(1, Math.round(bmp.width * s)); cv.height = Math.max(1, Math.round(bmp.height * s));
+  const g = cv.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(bmp, 0, 0, cv.width, cv.height); bmp.close && bmp.close();
+  const toBlob = (type, q) => new Promise(res => cv.toBlob(res, type, q));
+  // Screenshots stay PNG (sharp text) unless that comes out big; photos go JPEG.
+  let blob = f.type === "image/png" ? await toBlob("image/png") : null, ext = "png";
+  if (!blob || blob.size > 1.5 * 1024 * 1024) { blob = await toBlob("image/jpeg", 0.88); ext = "jpg"; }
+  if (!blob) return { blob: f, name: f.name || "file", image: false };
+  return { blob, name: base + "." + ext, image: true };
+}
+const b64 = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = () => rej(new Error("Couldn't read that file")); r.readAsDataURL(blob); });
+async function addFiles(files) {
+  const key = dockFor; if (key == null) return;
+  for (const f of files) {
+    const list = atts[key] = atts[key] || [];
+    if (list.length >= 10) { toast("10 files at most per message"); break; }
+    const a = { file: null, name: f.name || "file", image: false, url: null, up: true };
+    list.push(a); renderAtts();
+    try {
+      const s = await shrink(f);
+      if (s.blob.size > MAX_BYTES) throw new Error(a.name + " is too big (18 MB at most)");
+      if (s.image) a.url = URL.createObjectURL(s.blob);
+      a.name = s.name; a.image = s.image; if (dockFor === key) renderAtts();
+      const r = await post("/api/upload", { name: s.name, data: await b64(s.blob) });
+      a.file = r.file; a.up = false;
+    } catch (e) { toast(e.message); const k = list.indexOf(a); if (k >= 0) list.splice(k, 1); if (a.url) URL.revokeObjectURL(a.url); }
+    if (dockFor === key) renderAtts();
+  }
+}
+$("attb").onclick = () => $("attf").click();
+$("attf").onchange = () => { const fs = Array.from($("attf").files || []); $("attf").value = ""; if (fs.length) addFiles(fs); };
+$("box").addEventListener("paste", (e) => { const fs = Array.from((e.clipboardData && e.clipboardData.files) || []); if (fs.length) { e.preventDefault(); addFiles(fs); } });
+
 async function send() {
-  const text = $("box").value; if (!text.trim() || sending) return;
+  const text = $("box").value; const key = dockFor; const list = atts[key] || [];
+  if ((!text.trim() && !list.length) || sending) return;
+  if (list.some(a => a.up)) { toast("Still uploading, one moment"); return; }
+  const files = list.map(a => a.file);
+  const clearAtts = () => { for (const a of list) if (a.url) URL.revokeObjectURL(a.url); delete atts[key]; renderAtts(); };
   const r = route(); sending = true; $("send").disabled = true;
   try {
     let res;
     if (r.v === "new") {
-      res = await post("/api/send", { text, project: $("np") ? $("np").value : "", model: $("nm") ? $("nm").value : "", mode: $("nd") ? $("nd").value : "auto", area: $("na") ? $("na").value : "" });
-      newArea = "";
+      res = await post("/api/send", { text, files, project: $("np") ? $("np").value : "", model: $("nm") ? $("nm").value : "", mode: $("nd") ? $("nd").value : "auto", area: $("na") ? $("na").value : "" });
+      newArea = ""; clearAtts();
       drafts.new = ""; $("box").value = ""; autosize();
       sentEcho = { id: res.id, text, at: Date.now() }; graceUntil = Date.now() + 30000;
       dockFor = res.id; location.hash = "#" + encodeURIComponent(res.id);
     } else {
-      res = await post("/api/send", { id: r.id, text });
+      res = await post("/api/send", { id: r.id, text, files }); clearAtts();
       drafts[r.id] = ""; $("box").value = ""; autosize();
       sentEcho = { id: res.id || r.id, text, at: Date.now() }; graceUntil = Date.now() + 15000;
       if (res.id && res.id !== r.id) { dockFor = res.id; location.hash = "#" + encodeURIComponent(res.id); }

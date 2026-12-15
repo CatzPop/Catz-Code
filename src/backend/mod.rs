@@ -629,12 +629,12 @@ impl Backend {
 
     /// Phone send: same path as the composer, but run on the action worker (so it can't race a PC send)
     /// and the result comes back to the caller instead of a PC toast. A phone-started chat doesn't open on the PC.
-    pub fn phone_send(&self, session_id: Option<&str>, text: &str, cwd: Option<&str>, mode: Option<String>, model: Option<String>) -> Result<String, String> {
+    pub fn phone_send(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>) -> Result<String, String> {
         // No-tokens runs (--phone-selftest, --shot) never start or reply to a chat, except `--phone-selftest live`.
         if PASSIVE.load(Ordering::Relaxed) && !PHONE_LIVE.load(Ordering::Relaxed) { return Err("Sending is off in a no-tokens run".into()); }
         let (tx, rx) = channel();
         let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
-        self.job(move |b| { let r = b.chat_send_now(sid.as_deref(), &text, &[], cwd.as_deref(), mode, model, vec![], None, false); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); (b.repaint)(); });
+        self.job(move |b| { let r = b.chat_send_now(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, false); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); (b.repaint)(); });
         rx.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| Err("The dashboard took too long to start the chat".into()))
     }
 
