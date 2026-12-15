@@ -227,6 +227,9 @@ impl Ui {
         }
 
         // Feed
+        let live_file = cx.st.code_live.get(id).filter(|l| working && crate::ui::code_view::writes_file(l)).cloned();
+        if live_file.is_none() && !cx.st.code_live.contains_key(id) { cx.st.code.forget_typed(id); }
+        let cwd = s.as_ref().map(|s| s.cwd.clone()).unwrap_or_default();
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 10, top: 4, bottom: 0 })).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(("feed", id)).stick_to_bottom(true).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                 ui.set_width(ui.available_width() - 8.0);
@@ -281,11 +284,18 @@ impl Ui {
                 ui.data_mut(|d| match span { Some(s) => { d.insert_temp(sel_key, s); } None => { d.remove::<(usize, usize)>(sel_key); } });
                 let draft = chat.as_ref().map(|c| c.draft.clone()).filter(|d| !d.is_empty());
                 let asking = chat.as_ref().is_some_and(|c| !c.pending.is_empty());
-                let shown = draft.is_some();
+                let mut shown = draft.is_some();
                 if let Some(d) = draft {
                     ui.add_space(8.0);
                     self.claude_text(ui, &d, maxw);
                     nodes.push(None);
+                }
+                // The file Claude is writing right now, typed out as it streams (the same view as the Code tab's end).
+                if let Some(l) = live_file.as_ref() {
+                    ui.add_space(8.0);
+                    crate::ui::code_view::live_box(ui, &mut cx.st.code, id, &cwd, l, (maxw - 8.0).min(MSG_COL + 160.0));
+                    nodes.push(None);
+                    shown = true;
                 }
                 if !shown && working && !asking {
                     ui.add_space(8.0);
