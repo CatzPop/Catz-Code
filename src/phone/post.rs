@@ -37,18 +37,26 @@ pub(super) type PostResult = Result<Value, (u16, String)>;
 pub(super) fn bad(e: impl Into<String>) -> (u16, String) { (400, e.into()) }
 pub(super) fn gone() -> (u16, String) { (404, "That chat isn't on the dashboard any more".into()) }
 
-/// {id?, text, project?, mode?, model?}: reply to a chat (id), or start a new one in one of the dashboard's projects.
+/// {id?, text, files?, project?, mode?, model?}: reply to a chat (id), or start a new one in one of the dashboard's projects.
+/// `files` = ids from `/api/upload`.
 pub(super) fn post_send(b: &Backend, v: &Value) -> PostResult {
     let text = vstr(v, "text").unwrap_or("").trim();
-    if text.is_empty() { return Err(bad("Type a message first")); }
+    let has_files = v.get("files").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    if text.is_empty() && !has_files { return Err(bad("Type a message first")); }
     if text.len() > 32 * 1024 { return Err(bad("Message is too long")); }
+    // Checked before anything else so a bad id fails the same way in every run; images are decoded only at the end.
+    if let Some(a) = v.get("files").and_then(Value::as_array) {
+        if a.len() > super::upload::MAX_FILES { return Err(bad(format!("Attach at most {} files", super::upload::MAX_FILES))); }
+        if a.iter().any(|f| f.as_str().and_then(super::upload::path_of).is_none()) { return Err(bad("An attached file is gone, attach it again")); }
+    }
     if let Some(id) = vstr(v, "id").filter(|s| !s.is_empty()) {
         let id = resolve(b, id).ok_or_else(gone)?;
         let snap = b.snapshot.read().unwrap().clone();
         if snap.sessions.iter().find(|s| s.session_id == id).is_some_and(|sv| !can_send(sv)) {
             return Err(bad("This one is open in a terminal on the PC. Reply there, or use the Claude app link."));
         }
-        let id = b.phone_send(Some(&id), text, None, None, None).map_err(bad)?;
+        let (images, text) = super::upload::take(v, text)?;
+        let id = b.phone_send(Some(&id), &text, images, None, None, None).map_err(bad)?;
         return Ok(json!({ "id": id }));
     }
     let want = vstr(v, "project").unwrap_or("");
@@ -61,7 +69,8 @@ pub(super) fn post_send(b: &Backend, v: &Value) -> PostResult {
     let model = Some(model.to_string()).filter(|m| !m.is_empty());
     let area = crate::topics::normalize(vstr(v, "area").unwrap_or(""));
     if !area.is_empty() && !snap.topics.exists(&proj.path, &area) { return Err(bad("That area doesn't exist")); }
-    let id = b.phone_send(None, text, Some(&proj.path), Some(mode.to_string()), model).map_err(bad)?;
+    let (images, text) = super::upload::take(v, text)?;
+    let id = b.phone_send(None, &text, images, Some(&proj.path), Some(mode.to_string()), model).map_err(bad)?;
     if !area.is_empty() { b.chat_set_topic(&id, &proj.path, &area); }
     Ok(json!({ "id": id }))
 }
