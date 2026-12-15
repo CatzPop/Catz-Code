@@ -209,6 +209,12 @@ impl Backend {
         for (path, ids) in &lost {
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
             self.toast(format!("{name}: the board's check for step {} never reported back; \"Re-run check\" runs it again", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")), true);
+            // As after "Stop check": a step its chat had ticked off is open again, its work unproven, so nothing after it starts.
+            let (path, ids) = (path.clone(), ids.clone());
+            self.job(move |b| {
+                let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(&path)).unwrap_or_default());
+                for id in ids { if board.step(id).is_some_and(|s| s.status == crate::board::Status::Done) { if let Err(e) = crate::board::set_status(&path, id, crate::board::Status::Working) { b.toast(e, true); } } }
+            });
         }
         gates_changed |= !lost.is_empty();
         if gates_changed { self.board_checks_save(); }
