@@ -118,7 +118,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, size: f32) {
                 let mut job = LayoutJob::default();
                 for (t, s) in spans {
                     let font = if s.code { mono(fsize - 1.5) } else if s.bold || *head > 0 { semibold(fsize) } else { egui::FontId::proportional(fsize) };
-                    let color = if s.link { BUSY } else if s.code { Color32::from_rgb(0xf0, 0xb8, 0x9a) } else if *quote { DIM } else { TEXT };
+                    let color = if s.link { BUSY } else if s.code { Color32::from_rgb(0xf0, 0xb8, 0x9a) } else if *quote { *DIM } else { *TEXT };
                     let mut f = TextFormat { font_id: font, color, italics: s.italic, ..Default::default() };
                     if s.code { f.background = white(0.07); }
                     if s.link { f.underline = Stroke::new(1.0, alpha(BUSY, 0.6)); }
@@ -128,7 +128,7 @@ pub fn show(ui: &mut egui::Ui, text: &str, size: f32) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if *depth > 0 { ui.add_space(*depth as f32 * 18.0); }
-                    if *quote { let (r, _) = ui.allocate_exact_size(Vec2::new(3.0, fsize * 1.3), Sense::hover()); ui.painter().rect_filled(r, 1.0, alpha(DIM, 0.5)); }
+                    if *quote { let (r, _) = ui.allocate_exact_size(Vec2::new(3.0, fsize * 1.3), Sense::hover()); ui.painter().rect_filled(r, 1.0, alpha(*DIM, 0.5)); }
                     if !mark.is_empty() { ui.add(egui::Label::new(RichText::new(mark).font(egui::FontId::proportional(fsize)).color(DIM)).selectable(true)); }
                     job.wrap.max_width = ui.available_width();
                     let galley = if links.is_empty() { None } else { Some(ui.painter().layout_job(job.clone())) };

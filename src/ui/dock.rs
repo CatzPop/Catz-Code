@@ -78,12 +78,12 @@ impl Ui {
         let text = if d.outside && d.what != Held::Pane(Pane::Side) { format!("{title}  ·  release to pop out") } else { title };
         let win = ctx.content_rect();
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("dock_drag_ghost")));
-        let g = p.layout_no_wrap(text, semibold(12.5), TEXT);
+        let g = p.layout_no_wrap(text, semibold(12.5), *TEXT);
         let r = egui::Rect::from_min_size(pos + Vec2::new(14.0, 16.0), g.size() + Vec2::new(20.0, 12.0));
         // kept inside the window, so it is readable at the right and bottom edges too
         let r = r.translate(Vec2::new((win.right() - 4.0 - r.right()).min(0.0), (win.bottom() - 4.0 - r.bottom()).min(0.0)));
         p.rect(r, 7.0, PANEL3, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
-        p.galley(r.min + Vec2::new(10.0, 6.0), g, TEXT);
+        p.galley(r.min + Vec2::new(10.0, 6.0), g, *TEXT);
     }
 
     /// The button came up: the one moment the layout changes. `drop`: the place under the pointer (None = none). `docked`: the dock
@@ -150,7 +150,7 @@ impl Ui {
         if released { self.finish_drag(drop, true); return; }
         if let Some(dr) = drop {
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("dock_drop")));
-            p.rect(dr.rect.shrink(2.0), 6.0, alpha(ACCENT, 0.20), Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+            p.rect(dr.rect.shrink(2.0), 6.0, alpha(*ACCENT, 0.20), Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
         }
     }
 
@@ -162,7 +162,7 @@ impl Ui {
         for (k, t) in s.tabs.iter().enumerate() {
             let Pane::Slot(i) = *t else { continue };
             let (on, title) = (k == s.active, self.view_title(snap, i));
-            let g = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(12.5), TEXT);
+            let g = ui.painter().layout_no_wrap(title.clone(), egui::FontId::proportional(12.5), *TEXT);
             let r = egui::Rect::from_min_size(egui::pos2(x, s.rect.top() + 3.0), Vec2::new((g.size().x + 40.0).min(room).min(260.0), s.rect.height() - 3.0));
             x = r.right() + 2.0;
             let id = ui.id().with(("dock_tab", i));
@@ -173,7 +173,7 @@ impl Ui {
             let round = egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
             if on { p.rect_filled(r, round, PANEL2); } else if tab.hovered() { p.rect_filled(r, round, crate::look::white(0.04)); }
             let fg = if on || tab.hovered() { TEXT } else { DIM };
-            p.with_clip_rect(egui::Rect::from_min_max(r.min, egui::pos2(xr.rect.left() - 2.0, r.bottom()))).galley_with_override_text_color(egui::pos2(r.left() + 10.0, r.center().y - g.size().y * 0.5), g, fg);
+            p.with_clip_rect(egui::Rect::from_min_max(r.min, egui::pos2(xr.rect.left() - 2.0, r.bottom()))).galley_with_override_text_color(egui::pos2(r.left() + 10.0, r.center().y - g.size().y * 0.5), g, *fg);
             if xr.hovered() { p.rect_filled(xr.rect, 4.0, crate::look::white(0.08)); }
             let (c, xc) = (xr.rect.center(), Stroke::new(1.2, if xr.hovered() { TEXT } else { DIM }));
             p.line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], xc);
@@ -200,7 +200,7 @@ impl Ui {
                 let mut redock = false;
                 ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("catz_float", i)), builder, |ctx, _| {
                     crate::look::init_box_heights(ctx, &self.prefs.box_h);
-                    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ctx, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::new().fill(*BG)).show(ctx, |ui| {
                         self.pane_float = true;
                         ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx));
                         self.pane_float = false;

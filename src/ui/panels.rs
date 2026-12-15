@@ -24,7 +24,7 @@ impl Ui {
                     ui.set_width(w);
                     if self.starting {
                         // The send is in flight; take_select switches to the new chat, a failure puts the text back.
-                        egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(12)).show(ui, |ui| {
+                        egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(12)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| { avatar(ui, 22.0, true); ui.label(RichText::new("Claude is starting").font(semibold(13.0)).color(DIM)); dots(ui); });
                         });
@@ -92,7 +92,7 @@ impl Ui {
                 ui.label(RichText::new(format!("What are we working on in {pname}?")).font(semibold(24.0)).color(TEXT));
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    let text_w = ui.painter().layout_no_wrap(format!("Claude works in {project}"), egui::FontId::proportional(12.5), DIM).size().x + 12.0;
+                    let text_w = ui.painter().layout_no_wrap(format!("Claude works in {project}"), egui::FontId::proportional(12.5), *DIM).size().x + 12.0;
                     ui.add_space(((ui.available_width() - text_w) / 2.0).max(0.0));
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(RichText::new("Claude works in").size(12.5).color(DIM));
@@ -105,7 +105,7 @@ impl Ui {
                 ui.add_space(18.0);
                 // Suggestion pills, two centred rows.
                 for row in SUGGEST.chunks(2) {
-                    let widths: f32 = row.iter().map(|s| ui.painter().layout_no_wrap(s.to_string(), egui::FontId::proportional(12.5), DIM).size().x + 26.0).sum::<f32>() + 8.0;
+                    let widths: f32 = row.iter().map(|s| ui.painter().layout_no_wrap(s.to_string(), egui::FontId::proportional(12.5), *DIM).size().x + 26.0).sum::<f32>() + 8.0;
                     ui.horizontal(|ui| {
                         ui.add_space(((ui.available_width() - widths) / 2.0).max(0.0));
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -178,8 +178,8 @@ impl Ui {
                     let w = total(bars);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
-                        caps(ui, &format!("{label} · {} {per}", if all { "all tokens" } else { "output tokens" }), DIM);
-                        for (name, v, col) in [("Output", fmt_tokens(w.output), ACCENT2), ("Input", fmt_tokens(w.input), BUSY), ("Cache write", fmt_tokens(w.cache_write), PINK), ("Cache read", fmt_tokens(w.cache_read), CYAN), ("Requests", w.requests.to_string(), DIM)] {
+                        caps(ui, &format!("{label} · {} {per}", if all { "all tokens" } else { "output tokens" }), *DIM);
+                        for (name, v, col) in [("Output", fmt_tokens(w.output), *ACCENT2), ("Input", fmt_tokens(w.input), BUSY), ("Cache write", fmt_tokens(w.cache_write), PINK), ("Cache read", fmt_tokens(w.cache_read), CYAN), ("Requests", w.requests.to_string(), *DIM)] {
                             ui.label(RichText::new(format!("{name} {v}")).size(11.5).color(col));
                         }
                     });

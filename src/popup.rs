@@ -61,9 +61,9 @@ impl Popups {
             let moving = self.items.iter().any(|p| p.level == Level::You || p.at.elapsed() < Duration::from_millis(400)
                 || p.at.elapsed().saturating_sub(p.hover_spent) + Duration::from_millis(400) > p.life);
             ctx.request_repaint_after(Duration::from_millis(if moving { 33 } else { 120 }));
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(crate::ui::BG)).show(ctx, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(*crate::ui::BG)).show(ctx, |ui| {
                 let full = ui.max_rect();
-                radial_glow(ui.painter(), full.right_bottom(), Vec2::new(260.0, 200.0), crate::ui::ACCENT, 0.10);
+                radial_glow(ui.painter(), full.right_bottom(), Vec2::new(260.0, 200.0), *crate::ui::ACCENT, 0.10);
                 let mut y = full.top() + PAD;
                 let mut close = None;
                 for (i, p) in self.items.iter_mut().enumerate() {
@@ -106,7 +106,7 @@ fn card(ui: &mut egui::Ui, rect: Rect, p: &mut Pop, dt: Duration) -> Option<bool
     let pt = ui.painter();
     let r = 14.0;
 
-    gradient_rrect(pt, rect, r, alpha(PANEL2, a), alpha(PANEL, a));
+    gradient_rrect(pt, rect, r, alpha(*PANEL2, a), alpha(*PANEL, a));
     radial_glow(pt, rect.left_center() + Vec2::new(30.0, 0.0), Vec2::new(120.0, 70.0), c1, 0.16 * a);
     pt.rect_stroke(rect, r, Stroke::new(1.0, if hovered { alpha(c1, 0.55 * a) } else { alpha(LINE2, a * 2.0) }), egui::StrokeKind::Inside);
 
@@ -131,15 +131,15 @@ fn card(ui: &mut egui::Ui, rect: Rect, p: &mut Pop, dt: Duration) -> Option<bool
     let label = match p.level { Level::You => "NEEDS YOU", Level::Failed => "STOPPED EARLY", _ => "FINISHED" };
     pt.text(Pos2::new(x, rect.top() + 13.0), egui::Align2::LEFT_TOP, label, bold(10.5), alpha(c1, a));
     let name = ui.fonts_mut(|f| fit(f, &p.name, semibold(15.0), maxw));
-    pt.text(Pos2::new(x, rect.top() + 28.0), egui::Align2::LEFT_TOP, name, semibold(15.0), alpha(TEXT, a));
+    pt.text(Pos2::new(x, rect.top() + 28.0), egui::Align2::LEFT_TOP, name, semibold(15.0), alpha(*TEXT, a));
     let sub = if p.project.is_empty() { "Click to open".to_string() } else { format!("{}  ·  click to open", p.project) };
     let sub = ui.fonts_mut(|f| fit(f, &sub, egui::FontId::proportional(12.0), maxw));
-    pt.text(Pos2::new(x, rect.top() + 50.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(12.0), alpha(DIM, a));
+    pt.text(Pos2::new(x, rect.top() + 50.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(12.0), alpha(*DIM, a));
 
     // Close button.
     let xc = close_rect.center();
     if close.hovered() { pt.circle_filled(xc, 10.0, white(0.08 * a)); }
-    let xs = Stroke::new(1.6, alpha(if close.hovered() { TEXT } else { DIM }, a));
+    let xs = Stroke::new(1.6, alpha(if close.hovered() { *TEXT } else { *DIM }, a));
     pt.line_segment([xc + Vec2::new(-4.0, -4.0), xc + Vec2::new(4.0, 4.0)], xs);
     pt.line_segment([xc + Vec2::new(-4.0, 4.0), xc + Vec2::new(4.0, -4.0)], xs);
 

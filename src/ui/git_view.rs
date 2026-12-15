@@ -118,7 +118,7 @@ fn path_job(path: &str, size: f32, bright: Color32, w: f32, ui: &egui::Ui) -> Ar
     let bare = path.trim_end_matches('/');
     let (dir, name) = bare.rsplit_once('/').map_or(("", bare), |(d, n)| (d, n));
     let name = if path.ends_with('/') { format!("{name}/") } else { name.to_string() };
-    let mk = |dir: &str| { let mut j = LayoutJob::default(); let f = |c| TextFormat { font_id: egui::FontId::proportional(size), color: c, ..Default::default() }; if !dir.is_empty() { j.append(&format!("{dir}/"), 0.0, f(DIM)); } j.append(&name, 0.0, f(bright)); ui.fonts_mut(|fo| fo.layout_job(j)) };
+    let mk = |dir: &str| { let mut j = LayoutJob::default(); let f = |c| TextFormat { font_id: egui::FontId::proportional(size), color: c, ..Default::default() }; if !dir.is_empty() { j.append(&format!("{dir}/"), 0.0, f(*DIM)); } j.append(&name, 0.0, f(bright)); ui.fonts_mut(|fo| fo.layout_job(j)) };
     let g = mk(dir);
     if g.size().x <= w || dir.is_empty() { return g; }
     let chars: Vec<char> = dir.chars().collect();
@@ -162,7 +162,7 @@ const ROW: f32 = 19.0;
 #[allow(clippy::too_many_arguments)]
 fn merge_card(ui: &mut egui::Ui, me: &mut Ui, demo: bool, project: &str, st: &Status, branches: &[crate::git::Branch], from: &str, into: &str, lock: Option<&str>, idle: bool, salt: egui::Id) -> Option<GitOp> {
     let mut out = None;
-    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(8).inner_margin(12).show(ui, |ui| {
+    egui::Frame::new().fill(*PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(8).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let (mut f, mut i) = (from.to_string(), into.to_string());
         ui.horizontal_wrapped(|ui| {
@@ -299,7 +299,7 @@ impl Ui {
         let mut go: Option<String> = None;
         let msg_ok = !self.git.msg.trim().is_empty();
         let salt = ui.scope_id().with(("git", &project));
-        let gcol = |ci: Option<usize>| ci.map_or(DIM, |i| GROUP_COLS[i % GROUP_COLS.len()]);
+        let gcol = |ci: Option<usize>| ci.map_or(*DIM, |i| GROUP_COLS[i % GROUP_COLS.len()]);
 
         // The next sync step: one button that is whatever comes next (Fetch / Pull / Push / Merge).
         let dv = st.diverged();
@@ -322,7 +322,7 @@ impl Ui {
                     // Repository: the drop-down lists every repo with what it needs.
                     let rr = ui.add(egui::Button::new(RichText::new(format!("{name}     ")).font(semibold(13.0)).color(TEXT)).fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).min_size(Vec2::new(0.0, 28.0)));
                     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&rr));
-                    caret(ui.painter(), egui::pos2(rr.rect.right() - 12.0, rr.rect.center().y), DIM, open);
+                    caret(ui.painter(), egui::pos2(rr.rect.right() - 12.0, rr.rect.center().y), *DIM, open);
                     egui::Popup::menu(&rr).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                         ui.set_min_width(260.0);
                         ui.label(RichText::new("Repositories").size(11.0).color(DIM));
@@ -330,7 +330,7 @@ impl Ui {
                             let Some(g) = snap.git.get(&x.path) else { continue };
                             let mut job = LayoutJob::default();
                             let f = |c: Color32, size: f32| TextFormat { font_id: egui::FontId::proportional(size), color: c, ..Default::default() };
-                            job.append(&x.name, 0.0, f(TEXT, 13.0));
+                            job.append(&x.name, 0.0, f(*TEXT, 13.0));
                             if g.changed() > 0 { job.append(&format!("   ±{}", g.changed()), 0.0, f(GIT_CHANGED, 11.5)); }
                             if g.ahead > 0 { job.append(&format!("   ↑{}", g.ahead), 0.0, f(GIT_PUSH, 11.5)); }
                             if g.behind > 0 { job.append(&format!("   ↓{}", g.behind), 0.0, f(GIT_PULL, 11.5)); }
@@ -343,7 +343,7 @@ impl Ui {
                     ui.label(RichText::new("on").size(12.5).color(DIM));
                     let br = ui.add(egui::Button::new(RichText::new(format!("{}     ", st.branch)).size(12.5).color(TEXT)).fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).min_size(Vec2::new(0.0, 26.0)));
                     let bopen = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&br));
-                    caret(ui.painter(), egui::pos2(br.rect.right() - 11.0, br.rect.center().y), DIM, bopen);
+                    caret(ui.painter(), egui::pos2(br.rect.right() - 11.0, br.rect.center().y), *DIM, bopen);
                     egui::Popup::menu(&br).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                         ui.set_min_width(300.0); ui.set_max_width(380.0);
                         if let Some(why) = &lock {
@@ -368,8 +368,8 @@ impl Ui {
                                     let mut job = LayoutJob::default();
                                     let f = |c: Color32, size: f32| TextFormat { font_id: egui::FontId::proportional(size), color: c, ..Default::default() };
                                     job.append(if b.current { "✓  " } else { "    " }, 0.0, f(OK, 13.0));
-                                    job.append(&b.name, 0.0, f(TEXT, 13.0));
-                                    job.append(&format!("   {}", crate::git::ago(now, b.at)), 0.0, f(DIM2, 11.0));
+                                    job.append(&b.name, 0.0, f(*TEXT, 13.0));
+                                    job.append(&format!("   {}", crate::git::ago(now, b.at)), 0.0, f(*DIM2, 11.0));
                                     let tip = if b.current { "The branch the project is on" } else if remote { "Make a local branch of it and switch to it" } else { "Switch the project to this branch" };
                                     let r = ui.add_enabled(b.current || lock.is_none(), egui::Button::new(job).selected(b.current).min_size(Vec2::new(ui.available_width(), 26.0))).on_hover_text(tip);
                                     if r.clicked() && !b.current { pick = Some((b.name.clone(), b.remote)); }
@@ -416,8 +416,8 @@ impl Ui {
             // One sync line: where this branch stands against GitHub, with the next step's button when there is one.
             ui.add_space(8.0);
             let act = sync_act.clone().filter(|a| !matches!(a, GitOp::Fetch));
-            let (txt, col): (String, Color32) = if let Some(b) = busy { (b.to_string(), DIM) }
-                else if !st.upstream { ("No remote: this branch has nowhere to push to".into(), DIM2) }
+            let (txt, col): (String, Color32) = if let Some(b) = busy { (b.to_string(), *DIM) }
+                else if !st.upstream { ("No remote: this branch has nowhere to push to".into(), *DIM2) }
                 else if dv { (format!("GitHub and this PC both have new commits ({}↓ {}↑)", st.behind, st.ahead), YOU) }
                 else if st.behind > 0 { (format!("↓ {} new on GitHub", plural(st.behind as usize, "commit")), BUSY) }
                 else if st.ahead > 0 { (format!("↑ {} not on GitHub yet", plural(st.ahead as usize, "commit")), BUSY) }
@@ -454,7 +454,7 @@ impl Ui {
             egui::Panel::bottom(salt.with("commit")).show_separator_line(true).frame(egui::Frame::new().fill(Color32::from_rgb(7, 8, 11)).inner_margin(Margin::symmetric(12, 10))).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 let w = ui.available_width();
-                let boxed = |ui: &mut egui::Ui, te: egui::TextEdit| ui.add_enabled(idle, te.frame(egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).inner_margin(Margin::symmetric(8, 6))).desired_width(w - 16.0));
+                let boxed = |ui: &mut egui::Ui, te: egui::TextEdit| ui.add_enabled(idle, te.frame(egui::Frame::new().fill(*PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).inner_margin(Margin::symmetric(8, 6))).desired_width(w - 16.0));
                 let r = boxed(ui, egui::TextEdit::singleline(&mut me.git.msg).hint_text("Summary (required)").font(egui::FontId::proportional(13.0)));
                 if r.changed() { me.git.auto = None; }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -523,13 +523,13 @@ impl Ui {
                                 p.circle_filled(egui::pos2(x + 4.0, r.center().y), 4.0, gcol(g.chat));
                                 x += 14.0;
                                 let title = g.chat.map_or("Not from a chat".to_string(), chat_name);
-                                let tg = fit(ui, &title, semibold(13.0), TEXT, (r.right() - x - 200.0).max(60.0));
+                                let tg = fit(ui, &title, semibold(13.0), *TEXT, (r.right() - x - 200.0).max(60.0));
                                 let tw = tg.size().x;
-                                p.galley(egui::pos2(x, r.center().y - tg.size().y / 2.0), tg, TEXT);
+                                p.galley(egui::pos2(x, r.center().y - tg.size().y / 2.0), tg, *TEXT);
                                 x += tw + 8.0;
-                                let cnt = p.layout_no_wrap(plural(g.files.len(), "file"), egui::FontId::proportional(12.0), DIM2);
+                                let cnt = p.layout_no_wrap(plural(g.files.len(), "file"), egui::FontId::proportional(12.0), *DIM2);
                                 let cw = cnt.size().x;
-                                p.galley(egui::pos2(x, r.center().y - cnt.size().y / 2.0), cnt, DIM2);
+                                p.galley(egui::pos2(x, r.center().y - cnt.size().y / 2.0), cnt, *DIM2);
                                 x += cw + 8.0;
                                 if busy_chat {
                                     let wg = p.layout_no_wrap("working".into(), egui::FontId::proportional(11.0), BUSY);
@@ -541,7 +541,7 @@ impl Ui {
                                 let only_r = Rect::from_min_max(egui::pos2(r.right() - 74.0, r.top()), r.max);
                                 if g.files.len() < st.files.len() && (resp.hovered() || ui.rect_contains_pointer(only_r)) {
                                     let o = ui.interact(only_r, salt.with(("only", g.chat)), Sense::click());
-                                    ui.painter().text(egui::pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, "only these", egui::FontId::proportional(11.5), if o.hovered() { ACCENT2 } else { DIM });
+                                    ui.painter().text(egui::pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, "only these", egui::FontId::proportional(11.5), if o.hovered() { *ACCENT2 } else { *DIM });
                                     if o.on_hover_text("Tick only this chat's files (the summary follows)").clicked() {
                                         for (i, f) in st.files.iter().enumerate() { let k = tkey(&project, f); if g.files.contains(&i) { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
                                     }
@@ -562,15 +562,15 @@ impl Ui {
                                     let counts = if fi.add + fi.del > 0 { format!("+{}  −{}", fi.add, fi.del) } else { String::new() };
                                     let cw = if counts.is_empty() { 0.0 } else { 90.0 };
                                     let shown = f.strip_prefix(st.prefix.as_str()).unwrap_or(f);
-                                    let gal = path_job(shown, 12.5, if open { TEXT } else { alpha(TEXT, 0.9) }, r.right() - 24.0 - cw - x, ui);
-                                    ui.painter().galley(egui::pos2(x, r.center().y - gal.size().y / 2.0), gal, TEXT);
+                                    let gal = path_job(shown, 12.5, if open { *TEXT } else { alpha(*TEXT, 0.9) }, r.right() - 24.0 - cw - x, ui);
+                                    ui.painter().galley(egui::pos2(x, r.center().y - gal.size().y / 2.0), gal, *TEXT);
                                     if fi.add + fi.del > 0 {
                                         let xr = r.right() - 24.0;
                                         let dw = ui.painter().layout_no_wrap(format!("−{}", fi.del), egui::FontId::monospace(11.5), BAD).size().x;
                                         ui.painter().text(egui::pos2(xr, r.center().y), egui::Align2::RIGHT_CENTER, format!("−{}", fi.del), egui::FontId::monospace(11.5), BAD);
                                         ui.painter().text(egui::pos2(xr - dw - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, format!("+{}", fi.add), egui::FontId::monospace(11.5), OK);
                                     }
-                                    caret_side(ui.painter(), egui::pos2(r.right() - 10.0, r.center().y), DIM, open);
+                                    caret_side(ui.painter(), egui::pos2(r.right() - 10.0, r.center().y), *DIM, open);
                                     let tip = match fi.mark { 'A' => "added", 'D' => "deleted", '?' => "new, not tracked yet", _ => "modified" };
                                     if resp.on_hover_text(format!("{f}\n{tip}{}\nClick to {} its changes", if busy_chat { "\nits chat is still working" } else { "" }, if open { "hide" } else { "show" })).clicked() {
                                         me.git.pick = if open { None } else { Some((project.clone(), f.clone())) };
@@ -658,20 +658,20 @@ impl Ui {
                 let c = egui::pos2(rail, r.top() + 15.0);
                 if only_here { ui.painter().circle_filled(c, 5.5, BUSY); } else { ui.painter().circle_filled(c, 4.5, if open { TEXT } else { DIM2 }); }
                 let tw = row.width() - 28.0;
-                ui.painter().galley(egui::pos2(body_l + 2.0, r.top() + 6.0), fit(ui, &cm.subject, egui::FontId::proportional(12.5), if only_here || open { TEXT } else { alpha(TEXT, 0.75) }, tw), TEXT);
+                ui.painter().galley(egui::pos2(body_l + 2.0, r.top() + 6.0), fit(ui, &cm.subject, egui::FontId::proportional(12.5), if only_here || open { *TEXT } else { alpha(*TEXT, 0.75) }, tw), *TEXT);
                 let mut job = LayoutJob::default();
                 let tf = |c: Color32| TextFormat { font_id: egui::FontId::proportional(11.5), color: c, ..Default::default() };
-                job.append(&crate::git::ago(now, cm.at), 0.0, tf(DIM2));
+                job.append(&crate::git::ago(now, cm.at), 0.0, tf(*DIM2));
                 if only_here { job.append("  ·  only on this PC", 0.0, tf(BUSY)); }
                 let sub = ui.fonts_mut(|f| f.layout_job(job));
-                ui.painter().galley(egui::pos2(body_l + 2.0, r.top() + 24.0), sub, DIM2);
-                caret_side(ui.painter(), egui::pos2(row.right() - 10.0, r.top() + 14.0), DIM, open);
+                ui.painter().galley(egui::pos2(body_l + 2.0, r.top() + 24.0), sub, *DIM2);
+                caret_side(ui.painter(), egui::pos2(row.right() - 10.0, r.top() + 14.0), *DIM, open);
                 if resp.on_hover_text(if open { "Click to hide its changes" } else { "Click to see what this commit changed" }).clicked() { self.git.commit = if open { None } else { Some((project.to_string(), cm.sha.clone())) }; }
                 // Undo: the newest commit, while it isn't pushed (registered after the row so it gets the click).
                 if i == 0 && undo_ok {
                     let ur = Rect::from_min_size(egui::pos2(row.right() - 70.0, r.top() + 20.0), Vec2::new(46.0, 20.0));
                     let u = ui.interact(ur, salt.with("undo"), Sense::click());
-                    ui.painter().text(egui::pos2(ur.right() - 4.0, ur.center().y), egui::Align2::RIGHT_CENTER, "Undo", egui::FontId::proportional(11.5), if u.hovered() && idle { ACCENT2 } else { DIM });
+                    ui.painter().text(egui::pos2(ur.right() - 4.0, ur.center().y), egui::Align2::RIGHT_CENTER, "Undo", egui::FontId::proportional(11.5), if u.hovered() && idle { *ACCENT2 } else { *DIM });
                     if u.on_hover_text("Undo this commit and put its changes back (only while it isn't pushed)").clicked() && idle { *op = Some(GitOp::Undo); }
                 }
                 if open {
@@ -680,7 +680,7 @@ impl Ui {
                     ui.horizontal(|ui| { ui.add_space(left - full.left() + 4.0); ui.vertical(|ui| {
                         ui.set_width(w - 8.0);
                         ui.label(RichText::new(format!("{} · {}", cm.author, cm.short)).size(11.5).color(DIM));
-                        if !cm.body.is_empty() { ui.add(egui::Label::new(RichText::new(&cm.body).size(12.0).color(alpha(TEXT, 0.85))).wrap()); }
+                        if !cm.body.is_empty() { ui.add(egui::Label::new(RichText::new(&cm.body).size(12.0).color(alpha(*TEXT, 0.85))).wrap()); }
                     }); });
                     let text = if demo { Some(Arc::new(crate::ui::demo::DEMO_DIFF.to_string())) } else { self.b.git_show(project, &cm.sha) };
                     let top = ui.cursor().top();
@@ -713,7 +713,7 @@ impl Ui {
                 ui.add_space(12.0);
                 let card = |ui: &mut egui::Ui, title: &str, sub: &str, btn: &str, primary: bool| -> bool {
                     let mut hit = false;
-                    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(8).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                    egui::Frame::new().fill(*PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(8).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                         ui.set_width(w - 30.0);
                         ui.horizontal(|ui| {
                             let bw = 30.0 + btn.chars().count() as f32 * 7.5;
@@ -758,15 +758,15 @@ fn diff_view(ui: &mut egui::Ui, rows: &[DRow], salt: impl std::hash::Hash + std:
             let y = r.center().y;
             let g = Rect::from_min_max(r.min, egui::pos2(r.left() + gutter, r.bottom()));
             match row {
-                DRow::File(path) => { p.rect_filled(r, 0.0, PANEL3); p.text(egui::pos2(r.left() + 12.0, y), egui::Align2::LEFT_CENTER, path, semibold(12.0), TEXT); }
+                DRow::File(path) => { p.rect_filled(r, 0.0, PANEL3); p.text(egui::pos2(r.left() + 12.0, y), egui::Align2::LEFT_CENTER, path, semibold(12.0), *TEXT); }
                 DRow::Hunk(t) => { p.rect_filled(r, 0.0, alpha(BUSY, 0.10)); p.rect_filled(g, 0.0, alpha(BUSY, 0.16)); p.text(egui::pos2(r.left() + gutter + 12.0, y), egui::Align2::LEFT_CENTER, t, font.clone(), alpha(BUSY, 0.9)); }
-                DRow::Note(t) => { p.text(egui::pos2(r.left() + 12.0, y), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(12.0), DIM); }
+                DRow::Note(t) => { p.text(egui::pos2(r.left() + 12.0, y), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(12.0), *DIM); }
                 DRow::Line { sign, old, new, text } => {
-                    let (bg, gbg, fg) = match sign { '+' => (alpha(OK, 0.13), alpha(OK, 0.22), TEXT), '-' => (alpha(BAD, 0.13), alpha(BAD, 0.22), TEXT), _ => (Color32::TRANSPARENT, PANEL, alpha(TEXT, 0.8)) };
+                    let (bg, gbg, fg) = match sign { '+' => (alpha(OK, 0.13), alpha(OK, 0.22), *TEXT), '-' => (alpha(BAD, 0.13), alpha(BAD, 0.22), *TEXT), _ => (Color32::TRANSPARENT, *PANEL, alpha(*TEXT, 0.8)) };
                     p.rect_filled(r, 0.0, bg);
                     p.rect_filled(g, 0.0, gbg);
-                    if let Some(n) = old { p.text(egui::pos2(r.left() + num_w - 8.0, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), DIM2); }
-                    if let Some(n) = new { p.text(egui::pos2(r.left() + gutter - 8.0, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), DIM2); }
+                    if let Some(n) = old { p.text(egui::pos2(r.left() + num_w - 8.0, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), *DIM2); }
+                    if let Some(n) = new { p.text(egui::pos2(r.left() + gutter - 8.0, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), *DIM2); }
                     if *sign != ' ' { p.text(egui::pos2(r.left() + gutter + 8.0, y), egui::Align2::LEFT_CENTER, sign.to_string(), font.clone(), if *sign == '+' { OK } else { BAD }); }
                     p.text(egui::pos2(r.left() + gutter + 22.0, y), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), fg);
                 }

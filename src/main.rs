@@ -43,6 +43,7 @@ mod term;
 mod termmcp;
 mod topics;
 mod transcript;
+mod theme;
 mod ui;
 mod update;
 mod history;
@@ -192,26 +193,7 @@ fn setup_style(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = ui::PANEL;
-    v.window_fill = ui::PANEL2;
-    v.extreme_bg_color = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64); // inputs: rgba(0,0,0,.25) like the web
-    v.faint_bg_color = ui::PANEL2;
-    v.code_bg_color = ui::PANEL3;
-    v.hyperlink_color = ui::BUSY;
-    v.selection.bg_fill = ui::ACCENT.gamma_multiply(0.45);
-    v.selection.stroke = egui::Stroke::new(1.0, ui::ACCENT);
-    v.override_text_color = Some(ui::TEXT);
-    v.window_corner_radius = egui::CornerRadius::same(12);
-    v.window_stroke = egui::Stroke::new(1.0, ui::LINE);
-    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = egui::CornerRadius::same(7);
-    }
-    v.widgets.inactive.weak_bg_fill = ui::PANEL3;
-    v.widgets.inactive.bg_fill = ui::PANEL3;
-    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0x2b, 0x31, 0x42);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, ui::LINE);
-    ctx.set_visuals(v);
+    theme::apply_visuals(ctx); // the theme from ui-prefs is set (and the visuals redone) when the UI loads its prefs
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -755,6 +737,8 @@ fn main() -> eframe::Result {
             // --side-scale <percent> / --side-w <px> (only with --shot): the sidebar's size for the picture (100..180 / 200 and up), whatever ui-prefs say.
             let num = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
             ui_state.set_side(num("--side-scale").map(|p| p / 100.0), num("--side-w"));
+            // --theme <key> (only with --shot): draw in that colour theme, whatever ui-prefs say.
+            if let Some(t) = args.iter().position(|a| a == "--theme").and_then(|i| args.get(i + 1)) { theme::select(theme::index_of(t)); }
             let mut view = args.iter().position(|a| a == "--view").and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| "overview".into());
             // --view home|home-<view> still work: every view is the home view now, "home-" is just dropped.
             if view == "home" { view = "overview".into(); } else if let Some(v) = view.strip_prefix("home-") { view = v.to_string(); }

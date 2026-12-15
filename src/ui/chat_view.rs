@@ -33,7 +33,7 @@ impl Ui {
         egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
             let (mut chips, st) = (Vec::new(), if ready_feed { feed.stats.clone() } else { Default::default() });
             let info = crate::home_inspector::head_info(s.as_ref().and_then(|s| s.tokens_total), feed.model.as_deref().filter(|_| ready_feed).or(s.as_ref().and_then(|s| s.model.as_deref())));
-            if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()).filter(|_| ui.available_width() > 900.0) { chips.push((format!("branch: {b}"), ACCENT2)); }
+            if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()).filter(|_| ui.available_width() > 900.0) { chips.push((format!("branch: {b}"), *ACCENT2)); }
             if let Some(s) = &s { chips.push((s.label.clone(), level_color(s.level))); }
             // Time, commands, files changed, tokens out today: the old stat tiles, as one short line.
             let facts = s.as_ref().map(|s| {
@@ -204,7 +204,7 @@ impl Ui {
                     ui.set_width(ui.available_width());
                     let running = feed.subagents.iter().filter(|a| a.state == "running").count();
                     let title = if running > 0 { format!("🤖 Subagents · {running} running · {} total", feed.subagents.len()) } else { format!("🤖 Subagents · {}", feed.subagents.len()) };
-                    let r = egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(if running > 0 { BUSY } else { DIM })).id_salt("agents_hdr").open(Some(self.agents_open)).show(ui, |ui| {
+                    let r = egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(if running > 0 { BUSY } else { *DIM })).id_salt("agents_hdr").open(Some(self.agents_open)).show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height((over_composer - 66.0).clamp(24.0, 160.0)).id_salt("agents_scroll").show(ui, |ui| {
                             for a in &feed.subagents {
                                 ui.horizontal(|ui| {
@@ -353,13 +353,13 @@ impl Ui {
                             let oid = egui::Id::unique(("opt", &p.request_id, qi, oi));
                             let hov = ui.ctx().read_response(oid).is_some_and(|r| r.hovered());
                             let mut fr = egui::Frame::new().fill(if on { alpha(YOU, 0.18) } else { white(if hov { 0.06 } else { 0.04 }) })
-                                .stroke(Stroke::new(1.0, if on { YOU } else if hov { alpha(ACCENT, 0.65) } else { LINE2 }))
+                                .stroke(Stroke::new(1.0, if on { YOU } else if hov { alpha(*ACCENT, 0.65) } else { LINE2 }))
                                 .corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(11, 5));
                             if on { fr = fr.shadow(Shadow { offset: [0, 0], blur: 0, spread: 1, color: YOU }); }
                             // Measure first so the option wraps to the next row as a whole (CSS .opt, max-width 260px).
                             let desc = vstr(o, "description");
-                            let lw = ui.painter().layout_no_wrap(label.to_string(), semibold(13.0), TEXT).size().x;
-                            let dw = desc.map_or(0.0, |d| ui.painter().layout_no_wrap(d.to_string(), egui::FontId::proportional(11.5), DIM).size().x);
+                            let lw = ui.painter().layout_no_wrap(label.to_string(), semibold(13.0), *TEXT).size().x;
+                            let dw = desc.map_or(0.0, |d| ui.painter().layout_no_wrap(d.to_string(), egui::FontId::proportional(11.5), *DIM).size().x);
                             let inner_w = lw.max(dw).min(238.0).ceil() + 1.0;
                             if oi > 0 && ui.available_width() < inner_w + 24.0 { ui.end_row(); }
                             let rect = fr.show(ui, |ui| {
@@ -500,7 +500,7 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(shift);
-        egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+        egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
             ui.set_width((w - 24.0 - shift).max(100.0));
             // The frame inherits the row's horizontal layout: stack the tag above the text.
             ui.vertical(|ui| {
@@ -520,22 +520,22 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Opt
     let p = ui.painter().clone();
     let f = egui::FontId::monospace(12.5);
     let mut x = rect.left() + 4.0;
-    let g = p.layout_no_wrap("⎿ ".into(), f.clone(), DIM2);
+    let g = p.layout_no_wrap("⎿ ".into(), f.clone(), *DIM2);
     let y = rect.center().y;
-    p.galley(egui::Pos2::new(x, y - g.size().y / 2.0), g.clone(), DIM2); x += g.size().x;
+    p.galley(egui::Pos2::new(x, y - g.size().y / 2.0), g.clone(), *DIM2); x += g.size().x;
     let vc = if !done && !working { alpha(col, 0.5) } else { col };
     let vg = p.layout_no_wrap(verb, f.clone(), vc);
     let vw = vg.size().x;
     p.galley(egui::Pos2::new(x, y - vg.size().y / 2.0), vg, vc); x += vw + 8.0;
     let detail = text.split_once(": ").map_or("", |t| t.1).replace('\n', " ");
-    let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat { font_id: f, color: if running { TEXT } else { DIM }, ..Default::default() });
+    let mut job = egui::text::LayoutJob::single_section(detail, egui::TextFormat { font_id: f, color: if running { *TEXT } else { *DIM }, ..Default::default() });
     // How long the tool ran (seen live by this dashboard only), right-aligned before the ✓.
-    let tg = secs.map(|s| p.layout_no_wrap(fmt_secs(s), egui::FontId::monospace(11.0), DIM2));
+    let tg = secs.map(|s| p.layout_no_wrap(fmt_secs(s), egui::FontId::monospace(11.0), *DIM2));
     let tw = tg.as_ref().map_or(0.0, |g| g.size().x + 8.0);
     job.wrap = egui::text::TextWrapping { max_width: (rect.right() - 24.0 - tw - x).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let dg = ui.fonts_mut(|fo| fo.layout_job(job));
-    p.galley(egui::Pos2::new(x, y - dg.size().y / 2.0), dg, DIM);
-    if let Some(g) = tg { p.galley(egui::Pos2::new(rect.right() - 20.0 - g.size().x, y - g.size().y / 2.0), g, DIM2); }
+    p.galley(egui::Pos2::new(x, y - dg.size().y / 2.0), dg, *DIM);
+    if let Some(g) = tg { p.galley(egui::Pos2::new(rect.right() - 20.0 - g.size().x, y - g.size().y / 2.0), g, *DIM2); }
     let r = egui::Pos2::new(rect.right() - 10.0, y);
     if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", egui::FontId::proportional(12.0), OK); }
     else if running { if (animate(ui, rect) * 2.0) as i64 % 2 == 0 { p.circle_filled(r, 3.0, TERM_ACC); } }
@@ -582,11 +582,11 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) 
         cut = format!("{}\n\n… {} more characters not shown here (the whole prompt was sent)", &text[..e], text.chars().count() - text[..e].chars().count());
         cut.as_str()
     } else { text };
-    let w = if text.len() > 600 { wrap } else { (ui.painter().layout(text.to_string(), font.clone(), TEXT, wrap).size().x.ceil() + 1.0).min(wrap) };
+    let w = if text.len() > 600 { wrap } else { (ui.painter().layout(text.to_string(), font.clone(), *TEXT, wrap).size().x.ceil() + 1.0).min(wrap) };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space((col - w - px * 2.0).max(0.0));
-        egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(px as i8, py as i8)).show(ui, |ui| {
+        egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(px as i8, py as i8)).show(ui, |ui| {
             ui.set_width(w);
             ui.add(egui::Label::new(RichText::new(text).font(font).color(TEXT)).wrap().selectable(true));
         });
@@ -611,7 +611,7 @@ pub(super) fn now_card(ui: &mut egui::Ui, current: Option<&str>, since: Option<f
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
         let av = avatar(ui, 28.0, true);
-        orbiters(ui, av.center(), 21.0, [BUSY, MAYBE, ACCENT2]);
+        orbiters(ui, av.center(), 21.0, [BUSY, MAYBE, *ACCENT2]);
         let r = egui::Frame::new().fill(alpha(BUSY, 0.08)).stroke(Stroke::new(1.0, alpha(BUSY, 0.5))).corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::symmetric(14, 10)).shadow(Shadow { offset: [0, 0], blur: 28, spread: 0, color: alpha(BUSY, 0.22) })
             .show(ui, |ui| ui.vertical(|ui| {
@@ -655,12 +655,12 @@ pub(super) fn icon_box(ui: &mut egui::Ui, tool: &str) {
 
 /// Rounded suggestion pill on the new-chat screen (CSS .suggest button).
 pub(super) fn suggestion(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(12.5), DIM);
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(12.5), *DIM);
     let (rect, resp) = ui.allocate_exact_size(g.size() + Vec2::new(26.0, 10.0), Sense::click());
     let h = resp.hovered();
     let rect = if h { rect.translate(Vec2::new(0.0, -1.0)) } else { rect };
-    ui.painter().rect(rect, rect.height() / 2.0, white(if h { 0.06 } else { 0.04 }), Stroke::new(1.0, if h { alpha(ACCENT, 0.65) } else { LINE2 }), egui::StrokeKind::Inside);
-    ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, if h { TEXT } else { DIM });
+    ui.painter().rect(rect, rect.height() / 2.0, white(if h { 0.06 } else { 0.04 }), Stroke::new(1.0, if h { alpha(*ACCENT, 0.65) } else { LINE2 }), egui::StrokeKind::Inside);
+    ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, if h { *TEXT } else { *DIM });
     if h { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     resp
 }
@@ -678,10 +678,10 @@ pub(super) fn sparkline(ui: &mut egui::Ui, hourly: &[u64; 24]) {
         let x = rect.left() + i as f32 * (w + gap);
         let bar = egui::Rect::from_min_max(egui::pos2(x, rect.bottom() - h), egui::pos2(x + w, rect.bottom()));
         let a = if i == 23 { 1.0 } else { 0.8 };
-        if i == 23 { p.rect_filled(bar.expand(2.0), 3.0, alpha(ACCENT2, 0.25)); }
+        if i == 23 { p.rect_filled(bar.expand(2.0), 3.0, alpha(*ACCENT2, 0.25)); }
         let mut m = egui::Mesh::default();
-        m.colored_vertex(bar.left_top(), alpha(ACCENT2, a)); m.colored_vertex(bar.right_top(), alpha(ACCENT2, a));
-        m.colored_vertex(bar.right_bottom(), alpha(ACCENT, a)); m.colored_vertex(bar.left_bottom(), alpha(ACCENT, a));
+        m.colored_vertex(bar.left_top(), alpha(*ACCENT2, a)); m.colored_vertex(bar.right_top(), alpha(*ACCENT2, a));
+        m.colored_vertex(bar.right_bottom(), alpha(*ACCENT, a)); m.colored_vertex(bar.left_bottom(), alpha(*ACCENT, a));
         m.add_triangle(0, 1, 2); m.add_triangle(0, 2, 3);
         p.add(egui::Shape::mesh(m));
     }

@@ -90,8 +90,8 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         // ---- the files as tabs above the diff (newest first, scrolls sideways when they don't fit)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let (t, c) = if follow { ("● Following Claude", OK) } else { ("Follow Claude", DIM) };
-            if ui.add(egui::Button::new(RichText::new(t).size(12.0).color(c)).fill(if follow { alpha(OK, 0.12) } else { PANEL2 }).corner_radius(10).min_size(Vec2::new(0.0, 26.0)))
+            let (t, c) = if follow { ("● Following Claude", OK) } else { ("Follow Claude", *DIM) };
+            if ui.add(egui::Button::new(RichText::new(t).size(12.0).color(c)).fill(if follow { alpha(OK, 0.12) } else { *PANEL2 }).corner_radius(10).min_size(Vec2::new(0.0, 26.0)))
                 .on_hover_text("Show the file Claude is working on, and switch along when it moves to another").clicked() { st.pick.remove(chat); }
             ui.add_space(4.0);
             egui::ScrollArea::horizontal().id_salt(("code-files", chat)).auto_shrink([false, true]).show(ui, |ui| {
@@ -101,7 +101,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                         let on = key(&f.path) == cur;
                         let short = crate::code::short_path(&f.path, cwd);
                         let name = short.rsplit_once('/').map_or(short.as_str(), |(_, n)| n);
-                        let ng = ui.painter().layout_no_wrap(name.chars().take(40).collect(), egui::FontId::monospace(12.5), if on { TEXT } else { DIM });
+                        let ng = ui.painter().layout_no_wrap(name.chars().take(40).collect(), egui::FontId::monospace(12.5), if on { *TEXT } else { *DIM });
                         let stats: Vec<(String, Color32)> = [(f.added > 0).then(|| (format!("+{}", f.added), OK)), (f.removed > 0).then(|| (format!("−{}", f.removed), BAD)), (f.failed > 0).then(|| (format!("✕{}", f.failed), BAD))].into_iter().flatten().collect();
                         let sg: Vec<_> = stats.iter().map(|(s, c)| ui.painter().layout_no_wrap(s.clone(), egui::FontId::monospace(10.5), alpha(*c, if on { 1.0 } else { 0.7 }))).collect();
                         let dot = if f.running { 12.0 } else { 0.0 };
@@ -112,9 +112,9 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                         let y = r.center().y;
                         let mut x = r.left() + 10.0;
                         if f.running { if (animate(ui, r) * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(x + 3.0, y), 3.5, BUSY); } x += dot; }
-                        p.galley(egui::pos2(x, y - ng.size().y / 2.0), ng.clone(), TEXT);
+                        p.galley(egui::pos2(x, y - ng.size().y / 2.0), ng.clone(), *TEXT);
                         x += ng.size().x;
-                        for g in sg { x += 5.0; p.galley(egui::pos2(x, y - g.size().y / 2.0 + 1.0), g.clone(), TEXT); x += g.size().x; }
+                        for g in sg { x += 5.0; p.galley(egui::pos2(x, y - g.size().y / 2.0 + 1.0), g.clone(), *TEXT); x += g.size().x; }
                         let mut tip = f.path.clone();
                         if f.edits.len() > 1 { tip.push_str(&format!("\n{} edits", f.edits.len())); }
                         if f.failed > 0 { tip.push_str(&format!("\n{} failed", f.failed)); }
@@ -159,7 +159,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         let rw = ui.available_width();
         ui.allocate_ui_with_layout(Vec2::new(rw, h), Layout::top_down(Align::Min), |ui| {
             ui.set_width(rw);
-            egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(8)).show(ui, |ui| {
+            egui::Frame::new().fill(*PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(8)).show(ui, |ui| {
                 ui.set_width(rw - 2.0);
                 ui.set_height(h - 4.0);
                 // File header.
@@ -183,7 +183,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                         let (r, _) = ui.allocate_exact_size(Vec2::new(inner, ROW), Sense::hover());
                         let p = ui.painter();
                         let y = r.center().y;
-                        let num = |v: Option<usize>, x: f32| if let Some(n) = v { p.text(egui::pos2(r.left() + x, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), DIM2); };
+                        let num = |v: Option<usize>, x: f32| if let Some(n) = v { p.text(egui::pos2(r.left() + x, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), *DIM2); };
                         let code = |sign: char, text: &str, tint: Option<Color32>, cursor: bool| code_line(p, r, &font, gutter, sign, text, tint, cursor && (t * 2.0) as i64 % 2 == 0);
                         match row {
                             Row::Head(e) => {
@@ -195,7 +195,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                                 if let Some(sec) = e.secs() { s.push_str(&format!("  ·  took {}", if sec < 10.0 { format!("{sec:.1}s") } else { fmt_dur(sec) })); }
                                 if e.state == State::Failed { s.push_str(&format!("  ·  failed: {}", e.error)); } else { s.push_str(&format!("  ·  +{a} −{d}")); }
                                 p.text(egui::pos2(r.left() + 10.0, y), egui::Align2::LEFT_CENTER, mark, egui::FontId::proportional(11.5), mc);
-                                p.text(egui::pos2(r.left() + 26.0, y), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(11.5), if e.state == State::Failed { BAD } else { DIM });
+                                p.text(egui::pos2(r.left() + 26.0, y), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(11.5), if e.state == State::Failed { BAD } else { *DIM });
                             }
                             Row::Line { text, old, new } => {
                                 let sign = text.chars().next().unwrap_or(' ');
@@ -204,14 +204,14 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                                 let tint = match sign { '-' => Some(alpha(BAD, 0.12)), '+' => Some(alpha(OK, 0.10)), _ => None };
                                 code(sign, body, tint, false);
                             }
-                            Row::Gap => { p.text(egui::pos2(r.left() + 60.0, y), egui::Align2::CENTER_CENTER, "⋯", font.clone(), DIM2); }
-                            Row::Cut(n) => { p.text(egui::pos2(r.left() + gutter, y), egui::Align2::LEFT_CENTER, format!("… {n} more lines not shown"), font.clone(), DIM2); }
+                            Row::Gap => { p.text(egui::pos2(r.left() + 60.0, y), egui::Align2::CENTER_CENTER, "⋯", font.clone(), *DIM2); }
+                            Row::Cut(n) => { p.text(egui::pos2(r.left() + gutter, y), egui::Align2::LEFT_CENTER, format!("… {n} more lines not shown"), font.clone(), *DIM2); }
                             Row::LiveHead(l) => {
                                 p.rect_filled(r, 0.0, alpha(BUSY, 0.14));
                                 let secs = ((now_ms() - l.written.unwrap_or(l.started)) / 1000.0).max(0.0);
                                 let verb = match (l.name.as_str(), l.written.is_none()) { ("Write", true) => "Writing", (_, true) => "Editing", _ => "Saving" };
                                 if (t * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(r.left() + 13.0, y), 3.5, BUSY); }
-                                p.text(egui::pos2(r.left() + 26.0, y), egui::Align2::LEFT_CENTER, format!("{verb} now  ·  {} lines  ·  {}", l.lines, fmt_dur(secs)), egui::FontId::proportional(11.5), TEXT);
+                                p.text(egui::pos2(r.left() + 26.0, y), egui::Align2::LEFT_CENTER, format!("{verb} now  ·  {} lines  ·  {}", l.lines, fmt_dur(secs)), egui::FontId::proportional(11.5), *TEXT);
                             }
                             Row::LiveLine { text, sign, new, last } => {
                                 num(*new, 80.0);
@@ -230,7 +230,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
 #[allow(clippy::too_many_arguments)]
 fn code_line(p: &egui::Painter, r: egui::Rect, font: &egui::FontId, gutter: f32, sign: char, text: &str, tint: Option<Color32>, cursor: bool) {
     let y = r.center().y;
-    let (fg, sc) = match sign { '-' => (Color32::from_rgb(0xf0, 0xc0, 0xc0), BAD), '+' => (TEXT, OK), _ => (DIM, DIM2) };
+    let (fg, sc) = match sign { '-' => (Color32::from_rgb(0xf0, 0xc0, 0xc0), BAD), '+' => (*TEXT, OK), _ => (*DIM, *DIM2) };
     if let Some(c) = tint { p.rect_filled(r, 0.0, c); }
     p.text(egui::pos2(r.left() + gutter, y), egui::Align2::LEFT_CENTER, sign.to_string(), font.clone(), sc);
     let g = p.layout_no_wrap(text.replace('\t', "    "), font.clone(), fg);
@@ -266,12 +266,12 @@ pub fn live_box(ui: &mut egui::Ui, st: &mut CodeUi, chat: &str, cwd: &str, l: &c
     let secs = ((now_ms() - v.written.unwrap_or(v.started)) / 1000.0).max(0.0);
     let verb = match (v.name.as_str(), v.written.is_none()) { ("Write", true) => "Writing", (_, true) => "Editing", _ => "Saving" };
     let path = crate::code::short_path(v.path.as_deref().unwrap_or(""), cwd);
-    p.text(egui::pos2(head.left() + 24.0, y), egui::Align2::LEFT_CENTER, format!("{verb} {path}  ·  {} lines  ·  {}", v.lines, fmt_dur(secs)), egui::FontId::proportional(11.5), TEXT);
+    p.text(egui::pos2(head.left() + 24.0, y), egui::Align2::LEFT_CENTER, format!("{verb} {path}  ·  {} lines  ·  {}", v.lines, fmt_dur(secs)), egui::FontId::proportional(11.5), *TEXT);
     let font = egui::FontId::monospace(12.0);
     let gutter = 44.0;
     for (i, (sign, text, num, last)) in rows.iter().enumerate() {
         let r = egui::Rect::from_min_size(egui::pos2(rect.left() + 1.0, head.bottom() + 2.0 + i as f32 * ROW), Vec2::new(w - 2.0, ROW));
-        if let Some(n) = num { p.text(egui::pos2(r.left() + 36.0, r.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), DIM2); }
+        if let Some(n) = num { p.text(egui::pos2(r.left() + 36.0, r.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), *DIM2); }
         code_line(&p, r, &font, gutter, *sign, text, Some(if *sign == '-' { alpha(BAD, 0.12) } else { alpha(OK, 0.10) }), *last && (t * 2.0) as i64 % 2 == 0);
     }
 }

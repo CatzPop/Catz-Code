@@ -178,13 +178,13 @@ impl Ui {
             for (i, (p, dir)) in paths.iter().enumerate() {
                 let mut name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
                 if name.chars().count() > 36 { name = format!("{}…", name.chars().take(35).collect::<String>()); }
-                let galley = ui.painter().layout_no_wrap(name, egui::FontId::proportional(12.5), TEXT);
+                let galley = ui.painter().layout_no_wrap(name, egui::FontId::proportional(12.5), *TEXT);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 56.0, 30.0), Sense::hover());
                 ui.painter().rect_filled(rect, CornerRadius::same(8), white(0.04));
                 ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
                 let ic = egui::pos2(rect.left() + 15.0, rect.center().y);
-                if *dir { crate::look::folder_icon(ui.painter(), ic, DIM) } else { crate::look::tool_icon(ui.painter(), ic, "Read", DIM) }
-                ui.painter().galley(egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+                if *dir { crate::look::folder_icon(ui.painter(), ic, *DIM) } else { crate::look::tool_icon(ui.painter(), ic, "Read", *DIM) }
+                ui.painter().galley(egui::pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, *TEXT);
                 resp.on_hover_text(format!("{} {}", if *dir { "Folder" } else { "File" }, p.display()));
                 let c = egui::pos2(rect.right() - 14.0, rect.center().y);
                 let xr = ui.interact(egui::Rect::from_center_size(c, Vec2::splat(20.0)), egui::Id::unique(("att_px", key, i)), Sense::click());

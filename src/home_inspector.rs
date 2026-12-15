@@ -201,7 +201,7 @@ pub fn head_info(tokens: Option<u64>, model: Option<&str>) -> String {
     v.join("  ·  ")
 }
 
-fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, TEXT).size().x }
+fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, *TEXT).size().x }
 
 /// `active`: the selected tab; None = "Chat" (the chat panel itself).
 pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl FnOnce(&mut egui::Ui)) -> HeadOut {
@@ -274,14 +274,14 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     if let Some(Some(tab)) = o.tab_grab { out.push(HomeAction::TearTab { chat: s.session_id.clone(), tab }); }
 }
 
-fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => DIM2 } }
-fn status_color(s: Status, failed: bool) -> Color32 { if failed { return BAD; } match s { Status::Need => YOU, Status::Work => BUSY, Status::Wait => look::CYAN, Status::Done => OK, Status::Planned => DIM2 } }
+fn tone_color(t: Tone) -> Color32 { match t { Tone::Run => BUSY, Tone::Ok => OK, Tone::Bad => BAD, Tone::Dim => *DIM2 } }
+fn status_color(s: Status, failed: bool) -> Color32 { if failed { return BAD; } match s { Status::Need => YOU, Status::Work => BUSY, Status::Wait => look::CYAN, Status::Done => OK, Status::Planned => *DIM2 } }
 
 // ---------- painting
-fn section(ui: &mut egui::Ui, text: &str) { ui.add_space(8.0); look::caps(ui, text, DIM2); ui.add_space(2.0); }
+fn section(ui: &mut egui::Ui, text: &str) { ui.add_space(8.0); look::caps(ui, text, *DIM2); ui.add_space(2.0); }
 
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(PANEL2).stroke(Stroke::new(1.0, look::white(0.06))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui); });
+    egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, look::white(0.06))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui); });
 }
 
 /// Draw the panel; returns what the user did this frame (state-only actions are NOT applied here, the caller runs `HomeState::apply`).
@@ -393,7 +393,7 @@ fn start_screen(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, l: &Layo
     ui.label(RichText::new("Overview").font(look::bold(16.0)).color(TEXT));
     ui.label(RichText::new("Pick a chat, area or project to see what it is doing.").size(12.0).color(DIM));
     ui.add_space(8.0);
-    let tiles = [("Working", work.to_string(), BUSY), ("Waiting", wait.to_string(), look::CYAN), ("Need you", need.to_string(), YOU), ("Done", done.to_string(), OK), ("Tokens out today", tokens_label(snap.usage.today.output), TEXT)];
+    let tiles = [("Working", work.to_string(), BUSY), ("Waiting", wait.to_string(), look::CYAN), ("Need you", need.to_string(), YOU), ("Done", done.to_string(), OK), ("Tokens out today", tokens_label(snap.usage.today.output), *TEXT)];
     ui.columns(tiles.len(), |cols| { for (c, (label, val, color)) in cols.iter_mut().zip(tiles) { card(c, |ui| { ui.label(RichText::new(val).font(look::bold(18.0)).color(color)); ui.label(RichText::new(label).size(11.0).color(DIM2)); }); } });
     search_box(ui, snap, st, now_ms == crate::home_demo::NOW, out);
     if !failed.is_empty() {
@@ -468,14 +468,14 @@ fn tab_activity(ui: &mut egui::Ui, snap: &Snapshot, st: &HomeState, l: &Layout, 
             let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) else { return };
             let failed = l.chat(id).is_some_and(|c| c.failed);
             if let Some(a) = snap.last_action.get(id).filter(|a| !a.is_empty()).or(s.last_activity.as_ref()) {
-                egui::Frame::new().fill(PANEL2).corner_radius(7).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                egui::Frame::new().fill(*PANEL2).corner_radius(7).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| { look::caps(ui, "Last action", DIM2); ui.add(egui::Label::new(RichText::new(a).monospace().size(12.5).color(TEXT)).truncate()).on_hover_text(a); });
+                    ui.horizontal(|ui| { look::caps(ui, "Last action", *DIM2); ui.add(egui::Label::new(RichText::new(a).monospace().size(12.5).color(TEXT)).truncate()).on_hover_text(a); });
                 });
                 ui.add_space(8.0);
             }
             if let Some(r) = s.recap.as_deref() {
-                look::caps(ui, "Last turn", DIM2);
+                look::caps(ui, "Last turn", *DIM2);
                 ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap());
                 ui.add_space(8.0);
             }
@@ -514,7 +514,7 @@ fn fact_grid(ui: &mut egui::Ui, facts: &[(&str, String)], status: Color32) {
                 ui.allocate_ui_with_layout(egui::vec2(widths[k], 34.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.add(egui::Label::new(RichText::new(*label).size(11.0).color(DIM2)).truncate());
-                    ui.add(egui::Label::new(RichText::new(value).size(12.5).color(if *label == "Status" { status } else { TEXT })).truncate()).on_hover_text(value);
+                    ui.add(egui::Label::new(RichText::new(value).size(12.5).color(if *label == "Status" { status } else { *TEXT })).truncate()).on_hover_text(value);
                 });
             }
         });
@@ -530,7 +530,7 @@ fn changed_files(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, st: &HomeState,
     let shown = |oos: bool| st.diff.as_ref().is_some_and(|(id, o)| id == chat && *o == oos);
     for p in c.touched.iter().take(40) {
         let oos = c.out_of_scope.contains(p);
-        let col = if oos { YOU } else { TEXT };
+        let col = if oos { YOU } else { *TEXT };
         let r = ui.add(egui::Label::new(RichText::new(format!("{}{p}", if oos { "⚠ " } else { "" })).monospace().size(12.0).color(col)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if oos { "Outside this step's Files: line. Click for its diff." } else { "Click for the diff" });
         if r.clicked() { out.push(HomeAction::ShowDiff { chat: chat.to_string(), out_of_scope: oos }); }
     }
@@ -547,7 +547,7 @@ fn changed_files(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, st: &HomeState,
                 card(ui, |ui| {
                     egui::ScrollArea::both().id_salt("changes-diff").max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, ln) in t.lines().take(600).enumerate() {
-                            let col = if ln.starts_with("+++") || ln.starts_with("---") || ln.starts_with("diff ") { DIM } else if ln.starts_with('+') { OK } else if ln.starts_with('-') { BAD } else if ln.starts_with("@@") { BUSY } else { DIM };
+                            let col = if ln.starts_with("+++") || ln.starts_with("---") || ln.starts_with("diff ") { *DIM } else if ln.starts_with('+') { OK } else if ln.starts_with('-') { BAD } else if ln.starts_with("@@") { BUSY } else { *DIM };
                             ui.push_id(i, |ui| ui.add(egui::Label::new(RichText::new(ln).monospace().size(11.0).color(col)).extend()));
                         }
                     });
@@ -581,7 +581,7 @@ fn tab_commands(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, title: &str, dir
                     LogKind::Prompt => job.append(&l.text, 0.0, fmt(green)),
                     LogKind::Out => job.append(&l.text, 0.0, fmt(FG)),
                     LogKind::Gap => job.append(" ", 0.0, fmt(FG)),
-                    LogKind::Status(t) => job.append(&l.text, 0.0, fmt(match t { Tone::Run => idx_rgb(3), Tone::Bad => idx_rgb(1), Tone::Ok | Tone::Dim => DIM2 })),
+                    LogKind::Status(t) => job.append(&l.text, 0.0, fmt(match t { Tone::Run => idx_rgb(3), Tone::Bad => idx_rgb(1), Tone::Ok | Tone::Dim => *DIM2 })),
                 }
                 ui.push_id(i, |ui| ui.horizontal(|ui| {
                     ui.add(egui::Label::new(job).extend());
@@ -609,7 +609,7 @@ fn tab_console(ui: &mut egui::Ui, snap: &Snapshot, sub: &Subject) {
             });
             ui.add(egui::Label::new(RichText::new(&r.command).monospace().size(12.0).color(TEXT)).truncate());
             if !r.tail.is_empty() {
-                egui::Frame::new().fill(PANEL3).corner_radius(5).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+                egui::Frame::new().fill(*PANEL3).corner_radius(5).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for t in &r.tail { ui.add(egui::Label::new(RichText::new(t).monospace().size(11.0).color(DIM)).truncate()); }
                 });
@@ -626,7 +626,7 @@ fn tab_plan(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, sub: &Subjec
     if rows.is_empty() { ui.label(RichText::new("No parts planned for this area yet.").color(DIM)); }
     for r in &rows {
         ui.push_id(("home-part", r.id), |ui| ui.horizontal(|ui| {
-            let (glyph, col) = match r.state { PartState::Todo => ("○", DIM2), PartState::Doing => ("◐", BUSY), PartState::Done => ("●", OK) };
+            let (glyph, col) = match r.state { PartState::Todo => ("○", *DIM2), PartState::Doing => ("◐", BUSY), PartState::Done => ("●", OK) };
             ui.label(RichText::new(glyph).color(col));
             ui.label(RichText::new(&r.title).size(13.0).color(if r.state == PartState::Done { DIM } else { TEXT }));
             if let Some(c) = &r.chat { ui.label(RichText::new(c).size(11.0).color(DIM2)); }
@@ -649,13 +649,13 @@ fn tab_plan(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, sub: &Subjec
 fn talking_with(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, out: &mut Vec<HomeAction>) {
     ui.add_space(8.0);
     let rows = talking_rows(snap, chat);
-    if rows.is_empty() { ui.horizontal(|ui| { look::caps(ui, "Talking with", DIM2); ui.label(RichText::new("Not linked. Drag from the dot on a chat's left edge onto another chat.").size(12.0).color(DIM2)); }); return; }
+    if rows.is_empty() { ui.horizontal(|ui| { look::caps(ui, "Talking with", *DIM2); ui.label(RichText::new("Not linked. Drag from the dot on a chat's left edge onto another chat.").size(12.0).color(DIM2)); }); return; }
     for r in &rows {
         ui.push_id(("home-talk", &r.peer), |ui| ui.horizontal(|ui| {
-            look::caps(ui, "Talking with", DIM2);
+            look::caps(ui, "Talking with", *DIM2);
             if ui.add(egui::Label::new(RichText::new(&r.title).size(13.0).color(TEXT)).sense(egui::Sense::click())).clicked() { out.push(HomeAction::SelectChat(r.peer.clone())); }
             let left = if r.budget == 0 { "limit reached".to_string() } else { format!("{}/{} left", r.budget, r.max_budget) };
-            ui.label(RichText::new(if r.queued > 0 { format!("{left} · {} queued", r.queued) } else { left }).size(11.0).color(if r.budget == 0 { BAD } else { DIM2 })).on_hover_text("When you write to either chat, the message budget resets.");
+            ui.label(RichText::new(if r.queued > 0 { format!("{left} · {} queued", r.queued) } else { left }).size(11.0).color(if r.budget == 0 { BAD } else { *DIM2 })).on_hover_text("When you write to either chat, the message budget resets.");
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { if look::tiny_button(ui, "Unlink").clicked() { out.push(HomeAction::RemoveLink { a: chat.to_string(), b: r.peer.clone() }); } });
         }));
     }
@@ -671,7 +671,7 @@ fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, l: &Layout, chat: &str, out:
     let mut send = None;
     // One row: label, the box, Send. The saved prompts are chips under it.
     ui.horizontal(|ui| {
-        look::caps(ui, "Reply", DIM2);
+        look::caps(ui, "Reply", *DIM2);
         let w = (ui.available_width() - 160.0).max(120.0);
         let text = st.drafts.entry(key.clone()).or_default();
         let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-reply", chat)).desired_rows(1).desired_width(w).min_size(egui::vec2(0.0, h)).hint_text("Message this chat…"));

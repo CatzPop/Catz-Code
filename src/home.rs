@@ -91,7 +91,7 @@ pub fn drag_grip(ui: &mut egui::Ui) -> bool {
     let resp = resp.on_hover_text("Drag to move this pane: drop it on a pane's edge to split it, on its middle to make tabs, outside the window to pop it out");
     let hot = resp.hovered() || resp.is_pointer_button_down_on();
     if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::Grab); }
-    let col = if hot { TEXT } else { look::alpha(crate::ui::DIM, 0.6) };
+    let col = if hot { *TEXT } else { look::alpha(*crate::ui::DIM, 0.6) };
     for (ix, iy) in [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)] { ui.painter().circle_filled(rect.center() + egui::vec2(-2.5 + 5.0 * ix as f32, -5.0 + 5.0 * iy as f32), 1.3, col); }
     resp.is_pointer_button_down_on()
 }

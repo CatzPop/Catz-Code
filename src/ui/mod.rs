@@ -34,22 +34,30 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
 // ---------- palette ----------
-pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x12);
+// Themed colours are `Tone`s (their value comes from the theme picked in Settings, `crate::theme`); the black ground and the
+// white-alpha lines are the same in every theme.
+use crate::theme::{self, Tone};
+pub const BG: Tone = Tone(theme::BG);
 /// The ground of every pane and tab: plain black (user, 2026-12-13: no star field or colour wash behind any tab).
 pub const PANE_FILL: Color32 = Color32::BLACK;
 pub const HEAD_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 90);
 /// The darker well a terminal or a command log sits in: see-through, so the pane's ground shows in it too.
 pub const WELL_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 120);
-pub const PANEL: Color32 = Color32::from_rgb(0x14, 0x17, 0x1f);
-pub const PANEL2: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2a);
-pub const PANEL3: Color32 = Color32::from_rgb(0x22, 0x27, 0x35);
+pub const PANEL: Tone = Tone(theme::PANEL);
+pub const PANEL2: Tone = Tone(theme::PANEL2);
+pub const PANEL3: Tone = Tone(theme::PANEL3);
+/// egui's hovered widget fill.
+pub const HOVER: Tone = Tone(theme::HOVER);
 pub const LINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18); // rgba(255,255,255,.07)
 pub const LINE2: Color32 = Color32::from_rgba_premultiplied(33, 33, 33, 33); // rgba(255,255,255,.13)
-pub const TEXT: Color32 = Color32::from_rgb(0xec, 0xee, 0xf3);
-pub const DIM: Color32 = Color32::from_rgb(0x8b, 0x93, 0xa7);
-pub const DIM2: Color32 = Color32::from_rgb(0x64, 0x6c, 0x80);
-pub const ACCENT: Color32 = Color32::from_rgb(0xe0, 0x7a, 0x55);
-pub const ACCENT2: Color32 = Color32::from_rgb(0xf3, 0xa3, 0x5c);
+pub const TEXT: Tone = Tone(theme::TEXT);
+pub const DIM: Tone = Tone(theme::DIM);
+pub const DIM2: Tone = Tone(theme::DIM2);
+pub const ACCENT: Tone = Tone(theme::ACCENT);
+pub const ACCENT2: Tone = Tone(theme::ACCENT2);
+/// Dark text on the accent (primary buttons, chips that are on).
+pub const ON_ACCENT: Tone = Tone(theme::ON_ACCENT);
+// Status colours keep their hue in every theme, so they read the same everywhere.
 pub const YOU: Color32 = Color32::from_rgb(0xf5, 0xb9, 0x42);
 pub const BUSY: Color32 = Color32::from_rgb(0x5a, 0xa9, 0xff);
 pub const DONE: Color32 = Color32::from_rgb(0x5c, 0x64, 0x76);
@@ -99,7 +107,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// Public mode: the home view shows demo data instead of the real projects and chats.
     pub public: bool,
     /// Sidebar: the projects with no chats folded away (`quietFolded`).
-    pub quiet_folded: bool }
+    pub quiet_folded: bool,
+    /// Colour theme (`crate::theme::THEMES` key; "" = the default).
+    pub theme: String }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -118,13 +128,14 @@ impl Prefs {
             panes: panes::Panes::from_prefs(&v),
             public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
             quiet_folded: v["quietFolded"].as_bool().unwrap_or(false),
+            theme: vstr(&v, "theme").unwrap_or("").into(),
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme }));
     }
 }
 
@@ -266,16 +277,16 @@ fn meter_tile(ui: &mut egui::Ui, plain: bool, add: impl FnOnce(&mut egui::Ui)) -
 /// Big number with a small unit after it (CSS .meter .mv).
 fn big_value(ui: &mut egui::Ui, value: &str, unit: &str, size: f32) {
     let mut job = egui::text::LayoutJob::default();
-    job.append(value, 0.0, egui::TextFormat { font_id: bold(size), color: TEXT, valign: Align::BOTTOM, ..Default::default() });
-    job.append(unit, 1.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: DIM, valign: Align::BOTTOM, ..Default::default() });
+    job.append(value, 0.0, egui::TextFormat { font_id: bold(size), color: *TEXT, valign: Align::BOTTOM, ..Default::default() });
+    job.append(unit, 1.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: *DIM, valign: Align::BOTTOM, ..Default::default() });
     ui.add(egui::Label::new(job).selectable(false));
 }
 
 /// Rounded input box with the web's focus ring (CSS input:focus / .inputbox:focus-within).
 pub(crate) fn input_frame(focused: bool, radius: u8, margin: Margin) -> egui::Frame {
     let f = egui::Frame::new().fill(Color32::from_rgb(0x0b, 0x0c, 0x11)).corner_radius(CornerRadius::same(radius)).inner_margin(margin)
-        .stroke(Stroke::new(1.0, if focused { alpha(ACCENT, 0.7) } else { LINE2 }));
-    if focused { f.shadow(Shadow { offset: [0, 0], blur: 0, spread: 3, color: alpha(ACCENT, 0.14) }) } else { f }
+        .stroke(Stroke::new(1.0, if focused { alpha(*ACCENT, 0.7) } else { LINE2 }));
+    if focused { f.shadow(Shadow { offset: [0, 0], blur: 0, spread: 3, color: alpha(*ACCENT, 0.14) }) } else { f }
 }
 
 impl Ui {
@@ -286,6 +297,7 @@ impl Ui {
     }
     pub fn new(b: Arc<Backend>) -> Self {
         let prefs = Prefs::load();
+        theme::select(theme::index_of(&prefs.theme));
         let prefs_scale = prefs.side_scale;
         let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w; home.state().quiet_folded = prefs.quiet_folded;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
@@ -414,6 +426,7 @@ impl Ui {
             let docked = self.panes.docked().len();
             self.cur_pane = self.panes.last;
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
+            theme::sync(ui.ctx());
             let mut home = std::mem::take(&mut self.home);
             if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
             if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT
@@ -839,7 +852,7 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
         match &lim.fable {
             Some(l) => limit_tile(ui, "Fable · weekly", l, WEEK_MS, &mut refresh, fable_tip, None),
             None => {
-                let (msg, col) = match &snap.fable_error { Some(e) => (cut(e, 60), BAD), None if checking => ("Checking…".to_string(), DIM), None => ("Not read yet".to_string(), DIM) };
+                let (msg, col) = match &snap.fable_error { Some(e) => (cut(e, 60), BAD), None if checking => ("Checking…".to_string(), *DIM), None => ("Not read yet".to_string(), *DIM) };
                 meter_tile(ui, true, |ui| { ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; ui.label(RichText::new("Fable · weekly").size(11.5).color(DIM)); refresh(ui); });
