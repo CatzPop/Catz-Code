@@ -55,6 +55,12 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let (st, body) = get(&format!("/api/code?t={t}&id={id}"));
         let c: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         check("code tab lists files and the picked file's edits", st.contains("200") && c["files"].is_array() && c["edits"].is_array() && c["key"].is_string(), format!("{st} · {} files", c["files"].as_array().map_or(0, |a| a.len())));
+        if let Some(p) = c["files"].as_array().and_then(|a| a.last()).and_then(|f| f["path"].as_str()) {
+            let enc: String = p.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            let (_, body) = get(&format!("/api/code?t={t}&id={id}&file={enc}"));
+            let c2: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            check("code tab answers with the file asked for", c2["file"].as_str() == Some(p), format!("{p} -> {}", c2["file"]));
+        }
         let (st, _) = get(&format!("/api/code?t={t}&id=..%2Fnope"));
         check("code for unknown chat refused", st.contains("404"), st);
         let (st, _) = get(&format!("/api/code?t=wrongtoken0000000&id={id}"));

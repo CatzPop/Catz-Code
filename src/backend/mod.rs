@@ -615,6 +615,8 @@ impl Backend {
         self.visible.load(Ordering::Relaxed) || now_ms() - (self.phone_seen.load(Ordering::Relaxed) as f64) < 60_000.0
     }
 
+    /// What a chat did over its whole session (the PC header's facts), for the phone. Incremental, like the PC's.
+    pub fn phone_stats(&self, id: &str) -> crate::transcript::Stats { self.transcripts.lock().unwrap().stats(id) }
     /// Feed for the phone page: read straight from the transcript, without touching which chat the PC has open.
     /// Same cache key as `build_feed`, so it's cheap. Returns (summary, chat busy, pending approvals).
     pub fn phone_feed(&self, id: &str) -> (Option<Arc<Summary>>, Option<PhoneChat>) {

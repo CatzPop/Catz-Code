@@ -2,7 +2,7 @@
 // Painting primitives live in look.rs.
 
 mod board_view;
-mod chat_view;
+pub(crate) mod chat_view;
 pub mod code_view;
 mod composer;
 mod demo;

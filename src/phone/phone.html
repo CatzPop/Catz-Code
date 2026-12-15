@@ -263,8 +263,8 @@ button.chip { cursor:pointer; }
 .tile .bar { position:relative; height:6px; border-radius:3px; background:var(--panel3); margin:9px 0 8px; } .tile .bar i { display:block; height:100%; border-radius:3px; }
 .bar .pace { position:absolute; top:-3px; bottom:-3px; width:2px; margin-left:-1px; background:#fff; border-radius:1px; }
 .rng { display:flex; gap:6px; margin:0 0 8px; overflow-x:auto; scrollbar-width:none; } .rng::-webkit-scrollbar { display:none; }
-.chart { display:flex; align-items:flex-end; gap:3px; height:96px; background:var(--panel); border:1px solid var(--line); border-radius:11px; padding:10px; cursor:pointer; } .chart i { flex:1; background:var(--busy); border-radius:2px 2px 0 0; min-height:2px; opacity:.85; }
-.chart i.sel { background:var(--accent2); opacity:1; }
+.chart { display:flex; align-items:flex-end; gap:3px; height:96px; background:var(--panel); border:1px solid var(--line); border-radius:11px; padding:10px; cursor:pointer; } .chart i { flex:1; background:var(--accent2); border-radius:2px 2px 0 0; min-height:2px; opacity:.6; }
+.chart i.sel { background:var(--accent2); opacity:1; outline:1px solid #fff3; }
 .chartx { display:flex; justify-content:space-between; font-size:11px; color:var(--faint); margin:3px 6px 0; }
 
 /* board */
@@ -647,20 +647,20 @@ function chatsTab(top, body, r) {
       ph.onclick = () => { if (!g.list.length) { if (g.path) projectSheet(g.path); return; } prefs.fold[g.key] = isOpen; savePrefs(); renderTab(true); };
       box.append(ph); m.append(box);
       if (!isOpen || !g.list.length) continue;
-      // Chats with no area hang straight off the project; then each area with its chats.
-      const kids = el("div", "kids"), areas = areasOf(g.path), known = new Set(areas.map(a => a.path)), by = {};
-      for (const s of g.list) { const a = known.has(s.topic || "") ? s.topic : ""; (by[a] = by[a] || []).push(s); }
-      const loose = (by[""] || []).sort(order);
-      // A project whose chats all sit in one area gets no caption (the PC's rule): its chats hang straight off the project.
-      if (Object.keys(by).length === 1) { g.list.slice().sort(order).forEach(s => kids.append(row(s, s.id === cur))); if (g.hidden) kids.append(moreBtn(g.hidden, "closed|" + g.key)); box.append(kids); continue; }
-      loose.filter(s => s.level !== "closed").forEach(s => kids.append(row(s, s.id === cur)));
-      for (const a of areas) {
-        const list = by[a.path]; if (!list) continue;
+      // The PC's rule (home_layout::tree): chats group by their top area; areas in topic order, then areas only chats know, then the unfiled ones last.
+      // An area with no chats still shows when it is a real one (only with closed chats shown and no filter). Captions only when more than one group shows.
+      const kids = el("div", "kids"), rootOf = (t) => String(t || "").split("/").map(x => x.trim()).filter(Boolean)[0] || "", same = (a, b) => a.toLowerCase() === b.toLowerCase();
+      const names = areasOf(g.path).filter(a => !a.depth).map(a => a.name);
+      for (const s of g.list) { const a = rootOf(s.topic); if (a && !names.some(x => same(x, a))) names.push(a); }
+      names.push("");
+      const shown = names.map(a => [a, g.list.filter(s => same(rootOf(s.topic), a)).sort(order)]).filter(([a, l]) => l.length || (a && !filtering && prefs.closed)); // hiding closed chats narrows the tree, as the PC's hide-done does
+      const multi = shown.length > 1;
+      for (const [a, list] of shown) {
+        if (!multi && list.length) { list.forEach(s => kids.append(row(s, s.id === cur))); continue; }
         const ab = el("div", "ablock"), ah = el("div", "ahead"), ak = el("div", "akids");
-        ah.append(el("span", null, areaLabel(a.path)), el("span", "n", String(list.length))); ah.onclick = () => areaSheet(g.path, a.path);
-        list.sort(order).forEach(s => ak.append(row(s, s.id === cur))); ab.append(ah, ak); kids.append(ab);
+        ah.append(el("span", null, a ? areaLabel(a) : "Unfiled"), el("span", "n", String(list.length))); if (a) ah.onclick = () => areaSheet(g.path, a);
+        list.forEach(s => ak.append(row(s, s.id === cur))); ab.append(ah, ak); kids.append(ab);
       }
-      loose.filter(s => s.level === "closed").forEach(s => kids.append(row(s, s.id === cur))); // closed chats with no area: after the areas
       if (g.hidden) kids.append(moreBtn(g.hidden, "closed|" + g.key));
       box.append(kids);
     }
@@ -1136,15 +1136,18 @@ function renderCommands(c, h) {
   const stick = first || nearBottom();
   w.replaceChildren(); const t = el("div", "term"); w.append(t);
   t.append(el("div", "ttl", (h.name || "Chat") + " · commands this chat ran (read-only)"));
+  // The PC's prompt is the project's name; every finished command ends with "[exit N]".
+  const sv = state ? state.sessions.find(x => x.id === h.id) : null, prompt = (sv && sv.project ? sv.project + " " : "") + "$ ";
   for (const e of c.entries) {
-    const l = el("div", "cmdl"); l.append(el("span", "pr", "$ "), document.createTextNode(e.command)); t.append(l);
+    const l = el("div", "cmdl"); l.append(el("span", "pr", prompt), document.createTextNode(e.command)); t.append(l);
     const tail = (e.tail || "").trimEnd(); if (tail) t.append(el("div", null, tail));
     const bad = e.state === "failed" || (e.state === "exited" && e.code);
     if (e.state === "running") t.append(el("div", "st run", "running…" + (e.background ? " (background)" : "")));
-    else if (bad) t.append(el("div", "st bad", e.code != null ? "exit " + e.code : "failed"));
-    else if (e.state === "killed") t.append(el("div", "st", "stopped"));
+    else if (bad) t.append(el("div", "st bad", e.code != null ? "[exit " + e.code + "]" : "[failed]"));
+    else if (e.state === "killed") t.append(el("div", "st", "[stopped]"));
+    else t.append(el("div", "st", "[exit 0]"));
   }
-  const p = el("div", "cmdl"); p.append(el("span", "pr", "$ "), el("span", "curs")); t.append(p);
+  const p = el("div", "cmdl"); p.append(el("span", "pr", prompt), el("span", "curs")); t.append(p);
   if (!c.entries.length) t.append(el("div", "st", "No shell commands in this chat yet."));
   if (stick) window.scrollTo(0, document.body.scrollHeight);
 }
