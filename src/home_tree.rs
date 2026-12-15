@@ -451,7 +451,13 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let nx = r.min.x + 19.0 * k;
             let (wait, wc) = row_wait(cb);
             if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, FontId::proportional(10.0 * k), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 6.0 * k; }
-            line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(TEXT, 0.62) } else { TEXT }, (right - nx).max(20.0 * k));
+            let tw = line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(TEXT, 0.62) } else { TEXT }, (right - nx).max(20.0 * k));
+            // tokens, then the model, right of the name: cut from the end (model first) when the row is narrow; the name keeps its room
+            let ix = nx + tw + 7.0 * k;
+            if right - ix > 24.0 * k {
+                let info = crate::home_inspector::head_info(cb.tokens, cb.model.as_deref());
+                if !info.is_empty() { line(&p, ix, cy, &info, FontId::proportional(10.0 * k), DIM, right - ix - 4.0 * k); }
+            }
         } else {
             let fill = if cb.failed { alpha(c, 0.07) } else { match cb.status { Status::Need => alpha(c, 0.07), Status::Work => alpha(c, 0.05), _ => alpha(c, 0.03) } };
             if cb.selected { crate::look::radial_glow(&p, r.center(), vec2(r.width() * 0.7, r.height() * 1.4), c, 0.10); }
