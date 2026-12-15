@@ -393,7 +393,7 @@ impl Ui {
                 let pts: Vec<Pos2> = e.path.iter().map(|q| *q + o).collect();
                 match fs {
                     T::Done => { painter.add(Shape::line(pts.clone(), stroke)); }
-                    T::Running => { moving = true; painter.extend(Shape::dashed_line_with_offset(&pts, stroke, &[9.0], &[6.0], (-t * 22.0).rem_euclid(15.0))); }
+                    T::Running => { moving = true; painter.extend(Shape::dashed_line_with_offset(&pts, stroke, &[9.0], &[6.0], (t * 22.0).rem_euclid(15.0))); }
                     _ => { painter.extend(Shape::dashed_line(&pts, stroke, 3.0, 7.0)); }
                 }
                 // Arrow head just outside the ring of the step this line unlocks.
