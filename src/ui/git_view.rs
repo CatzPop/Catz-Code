@@ -1,15 +1,16 @@
-// Git pane, laid out like GitHub Desktop: a header of three cells (current repository with a drop-down, current branch, one sync button
-// that is whatever comes next: Fetch / Pull / Push / Merge), a left column with Changes | History tabs (changed files with a tick each,
-// grouped under the chat that made them; Summary + Description + "Commit N files to <branch>" pinned at its bottom, the last commit with
-// Undo under it), and the picked file's or commit's diff with old/new line numbers on the right. It keeps up by itself: the open pane
-// re-reads its repo every few seconds (`Backend::git_watch`), fills the summary and description from the chats that made the ticked
-// changes (until you type), marks files a chat is still working on and warns before you commit them.
-// Opened from a project's git badge in the sidebar (`Sel::Git`). Draws only: git runs on backend threads (`backend/gitops.rs`).
+// Git pane (spec `mockups/git-menu-2.html` #9): a timeline on the left and a checklist on the right.
+// Left: repository drop-down, the branch (read only) and one sync button that is whatever comes next (Fetch / Pull / Push / Merge), then the
+// branch as a timeline: the top stop is what isn't committed yet (chips per chat), then the commits only on this PC (Undo on the newest),
+// the "On GitHub up to here" line with the sync button, then older commits. Clicking a commit shows its message and patch on the right.
+// Right, for the uncommitted stop: 1 Pick what goes in (files ticked under the chat that made them, a file's diff opens right under it),
+// 2 Say what it is (summary + description, filled from the chats until you type, Draft), 3 Commit (and Push when that is next).
+// The open pane re-reads its repo every few seconds (`Backend::git_watch`). Opened from a project's git badge in the sidebar (`Sel::Git`).
+// Draws only: git runs on backend threads (`backend/gitops.rs`).
 use super::*;
 use crate::git::{Commit, FileInfo, Status};
 use crate::home_tree::{GIT_CHANGED, GIT_PULL, GIT_PUSH};
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Rect, Response};
+use egui::Rect;
 
 #[derive(Default)]
 pub struct GitUi {
@@ -30,8 +31,10 @@ pub struct GitUi {
     history: bool,
     /// The commit picked in History: (project, sha).
     commit: Option<(String, String)>,
-    /// Narrow pane: the diff is shown in place of the list.
+    /// Narrow pane: the right side is shown in place of the timeline.
     narrow_diff: bool,
+    /// The picked file's diff is folded away (a second click on the open file).
+    fold: bool,
     /// The parsed diff last drawn: (text pointer, rows).
     rows: Option<(usize, Arc<Vec<DRow>>)>,
 }
@@ -132,7 +135,39 @@ fn suggest(chats: &[(String, Option<String>, usize)]) -> (String, String) {
     }
 }
 
-const HEAD_H: f32 = 50.0;
+/// Colours of the chats' groups (chips on the timeline, dots in the checklist); files from no chat are grey.
+const GROUP_COLS: [Color32; 5] = [BUSY, OK, MAYBE, CYAN, PINK];
+/// ▸ closed, ▾ open.
+fn caret_side(p: &egui::Painter, c: egui::Pos2, col: Color32, open: bool) {
+    if open { return caret(p, c, col, false); }
+    let (a, b) = (4.0, 2.5);
+    p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(-b, -a), c + Vec2::new(-b, a), c + Vec2::new(b, 0.0)], col, Stroke::NONE));
+}
+/// A checklist step's title: a numbered dot, the title, a dim note.
+fn step_head(ui: &mut egui::Ui, n: usize, title: &str, sub: &str) {
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    let p = ui.painter();
+    let c = egui::pos2(r.left() + 10.0, r.center().y);
+    p.circle_filled(c, 10.0, PANEL3);
+    p.text(c, egui::Align2::CENTER_CENTER, n.to_string(), semibold(11.0), TEXT);
+    let g = p.layout_no_wrap(title.to_string(), semibold(14.0), TEXT);
+    let x = r.left() + 28.0 + g.size().x + 10.0;
+    p.galley(egui::pos2(r.left() + 28.0, r.center().y - g.size().y / 2.0), g, TEXT);
+    if !sub.is_empty() { let s = fit(ui, sub, egui::FontId::proportional(12.0), DIM, r.right() - x); ui.painter().galley(egui::pos2(x, r.center().y - s.size().y / 2.0), s, DIM); }
+    ui.add_space(4.0);
+}
+/// A step's body, indented under its number with a thin line on the left.
+fn indented<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let top = ui.cursor().top();
+    let x = ui.max_rect().left() + 10.0;
+    let out = ui.horizontal_top(|ui| { ui.add_space(21.0); ui.vertical(add).inner }).inner;
+    let bottom = ui.cursor().top();
+    ui.painter().vline(x, top..=bottom - 2.0, Stroke::new(1.0, LINE2));
+    ui.add_space(12.0);
+    out
+}
+
 const FILE_H: f32 = 26.0;
 const ROW: f32 = 19.0;
 
@@ -206,233 +241,341 @@ impl Ui {
         let mut go: Option<String> = None;
         let msg_ok = !self.git.msg.trim().is_empty();
         let salt = ui.scope_id().with(("git", &project));
+        let gcol = |ci: Option<usize>| ci.map_or(DIM, |i| GROUP_COLS[i % GROUP_COLS.len()]);
 
-        // ---- header: repository ▾ | branch | the next sync step
-        egui::Panel::top(salt.with("head")).show_separator_line(false).frame(egui::Frame::new()).exact_size(HEAD_H).show(ui, |ui| {
-            let full = ui.max_rect();
-            let w = full.width();
-            let (wr, wb) = if w < 520.0 { (w * 0.40, w * 0.28) } else { ((w * 0.27).min(300.0), (w * 0.24).min(240.0)) };
-            let r_repo = Rect::from_min_size(full.min, Vec2::new(wr, HEAD_H));
-            let r_branch = Rect::from_min_size(egui::pos2(r_repo.right(), full.top()), Vec2::new(wb, HEAD_H));
-            let r_sync = Rect::from_min_size(egui::pos2(r_branch.right(), full.top()), Vec2::new((w * 0.30).clamp(150.0, 280.0).min(full.right() - r_branch.right()), HEAD_H));
-            let p = ui.painter().clone();
-            p.hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, LINE2));
-            let cell = |ui: &mut egui::Ui, r: Rect, id: &str, label: &str, value: &str, sense: Sense| -> Response {
-                let resp = ui.interact(r, salt.with(id), sense);
-                if resp.hovered() && sense.senses_click() { p.rect_filled(r, 0.0, PANEL2); }
-                p.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, LINE2));
-                p.galley(egui::pos2(r.left() + 14.0, r.top() + 8.0), fit(ui, label, egui::FontId::proportional(11.0), DIM, r.width() - 40.0), DIM);
-                p.galley(egui::pos2(r.left() + 14.0, r.top() + 24.0), fit(ui, value, semibold(13.5), TEXT, r.width() - 40.0), TEXT);
-                resp
-            };
-            // Repository: the drop-down lists every repo with what it needs.
-            let rr = cell(ui, r_repo, "repo", "Current repository", &name, Sense::click());
-            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&rr));
-            caret(&p, egui::pos2(r_repo.right() - 16.0, r_repo.center().y), DIM, open);
-            egui::Popup::menu(&rr).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                ui.set_min_width(r_repo.width().max(260.0));
-                ui.label(RichText::new("Repositories").size(11.0).color(DIM));
-                for x in &snap.projects {
-                    let Some(g) = snap.git.get(&x.path) else { continue };
-                    let mut job = LayoutJob::default();
-                    let f = |c: Color32, size: f32| TextFormat { font_id: egui::FontId::proportional(size), color: c, ..Default::default() };
-                    job.append(&x.name, 0.0, f(TEXT, 13.0));
-                    if g.changed() > 0 { job.append(&format!("   ±{}", g.changed()), 0.0, f(GIT_CHANGED, 11.5)); }
-                    if g.ahead > 0 { job.append(&format!("   ↑{}", g.ahead), 0.0, f(GIT_PUSH, 11.5)); }
-                    if g.behind > 0 { job.append(&format!("   ↓{}", g.behind), 0.0, f(GIT_PULL, 11.5)); }
-                    if ui.add(egui::Button::new(job).selected(x.path == project).min_size(Vec2::new(ui.available_width(), 26.0))).clicked() { go = Some(x.path.clone()); ui.close(); }
-                }
-            });
-            if rr.hovered() { rr.on_hover_text("Pick another repository"); }
-            // Branch: read only (switching branches under running chats would pull the floor from under them).
-            let br = cell(ui, r_branch, "branch", "Current branch", &st.branch, Sense::hover());
-            br.on_hover_text(if st.upstream { "The branch the project is on. Chats work on it too, so it is switched in a terminal or by a chat, not here" } else { "The branch the project is on. It tracks no remote branch, so there is nothing to push to or pull from" });
-            // Sync: one button that is whatever comes next.
-            let dv = st.diverged();
-            let fetched = format!("Last fetched {}", crate::git::ago(now, st.fetched));
-            let (label, sub, act, tip): (String, String, Option<GitOp>, &str) = if let Some(b) = busy { (b.trim_end_matches('…').to_string() + "…", String::new(), None, "Working on it") }
-                else if !st.upstream { ("No remote".into(), "Nothing to push to".into(), None, "This branch tracks no remote branch") }
-                else if dv && st.changed() > 0 { ("Merge".into(), "Commit your changes first".into(), None, "Both sides have new commits: commit your changes, then merge the remote's in") }
-                else if dv { (format!("Merge {}↓ {}↑", st.behind, st.ahead), "Both sides have new commits".into(), Some(GitOp::Merge), "Merge the remote's commits into yours (undone if they conflict), then push") }
-                else if st.behind > 0 { (format!("Pull {}↓", st.behind), fetched.clone(), Some(GitOp::Pull), "Fetch, then move the branch forward to the remote's") }
-                else if st.ahead > 0 { (format!("Push {}↑", st.ahead), fetched.clone(), Some(GitOp::Push), "Send your commits to the remote (never forced)") }
-                else { ("Fetch".into(), fetched.clone(), Some(GitOp::Fetch), "Ask the remote what's new (changes nothing here)") };
-            let sr = cell(ui, r_sync, "sync", &sub, &label, if act.is_some() { Sense::click() } else { Sense::hover() });
-            if busy.is_some() { egui::Spinner::new().size(14.0).color(DIM).paint_at(ui, Rect::from_center_size(egui::pos2(r_sync.right() - 18.0, r_sync.center().y), Vec2::splat(14.0))); }
-            else if act.is_some() { let c = egui::pos2(r_sync.right() - 18.0, r_sync.center().y); p.circle_stroke(c, 7.0, Stroke::new(1.3, ACCENT2)); caret(&p, c, ACCENT2, !matches!(act, Some(GitOp::Pull | GitOp::Merge))); }
-            if sr.on_hover_text(tip).clicked() { if let Some(a) = act { op = Some(a); } }
-            // A conflict is the one thing louder than the rest.
-            if st.conflicts > 0 && full.right() - r_sync.right() > 80.0 { p.text(egui::pos2(r_sync.right() + 12.0, full.center().y), egui::Align2::LEFT_CENTER, format!("{} with conflicts", plural(st.conflicts as usize, "file")), egui::FontId::proportional(12.0), BAD); }
-        });
+        // The next sync step: one button that is whatever comes next (Fetch / Pull / Push / Merge).
+        let dv = st.diverged();
+        let fetched = format!("fetched {}", crate::git::ago(now, st.fetched));
+        let (sync_label, sync_sub, sync_act, sync_tip): (String, String, Option<GitOp>, &str) = if let Some(b) = busy { (b.trim_end_matches('…').to_string() + "…", String::new(), None, "Working on it") }
+            else if !st.upstream { ("No remote".into(), "nothing to push to".into(), None, "This branch tracks no remote branch") }
+            else if dv && st.changed() > 0 { ("Merge".into(), "commit your changes first".into(), None, "Both sides have new commits: commit your changes, then merge the remote's in") }
+            else if dv { (format!("Merge {}↓ {}↑", st.behind, st.ahead), "both sides have new commits".into(), Some(GitOp::Merge), "Merge the remote's commits into yours (undone if they conflict), then push") }
+            else if st.behind > 0 { (format!("Pull {}↓", st.behind), fetched.clone(), Some(GitOp::Pull), "Fetch, then move the branch forward to the remote's") }
+            else if st.ahead > 0 { (format!("Push {}↑", st.ahead), fetched.clone(), Some(GitOp::Push), "Send your commits to the remote (never forced)") }
+            else { ("Fetch".into(), fetched.clone(), Some(GitOp::Fetch), "Ask the remote what's new (changes nothing here)") };
 
         let narrow = ui.available_width() < 600.0;
-        let list_w = (ui.available_width() * 0.34).clamp(240.0, 360.0);
-        let mut show_list = !narrow || !self.git.narrow_diff;
-        let mut show_diff = !narrow || self.git.narrow_diff;
-        if narrow && self.git.history && self.git.commit.is_none() { show_list = true; show_diff = false; }
+        let left_w = (ui.available_width() * 0.34).clamp(280.0, 420.0);
+        let mut show_left = !narrow || !self.git.narrow_diff;
+        let mut show_right = !narrow || self.git.narrow_diff;
+        if narrow && self.git.history && self.git.commit.is_none() { show_left = true; show_right = false; }
 
-        // ---- left column: Changes | History, the list, the commit box
-        let mut list = |me: &mut Self, ui: &mut egui::Ui| {
-            // Tabs.
-            let (tr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-            let half = tr.width() / 2.0;
-            for (i, t) in [format!("Changes  {}", st.changed()), "History".to_string()].iter().enumerate() {
-                let r = Rect::from_min_size(egui::pos2(tr.left() + half * i as f32, tr.top()), Vec2::new(half, tr.height()));
-                let on = me.git.history == (i == 1);
-                let resp = ui.interact(r, salt.with(("tab", i)), Sense::click());
-                if resp.hovered() && !on { ui.painter().rect_filled(r, 0.0, PANEL); }
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t, if on { semibold(13.0) } else { egui::FontId::proportional(13.0) }, if on { TEXT } else { DIM });
-                if on { ui.painter().hline(r.x_range().shrink(6.0), r.bottom() - 1.5, Stroke::new(2.0, ACCENT)); }
-                if resp.clicked() { me.git.history = i == 1; me.git.narrow_diff = false; }
-            }
-            ui.painter().hline(tr.x_range(), tr.bottom() - 0.5, Stroke::new(1.0, LINE2));
-
-            if me.git.history {
-                let Some(log) = &log else { ui.add_space(12.0); ui.horizontal(|ui| { ui.add_space(12.0); ui.spinner(); ui.label(RichText::new("Reading history…").size(12.0).color(DIM)); }); return };
-                if log.is_empty() { ui.add_space(12.0); ui.label(RichText::new("   No commits yet.").size(12.5).color(DIM)); return; }
-                egui::ScrollArea::vertical().id_salt(salt.with("hist")).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for c in log.iter() {
-                        let on = me.git.commit.as_ref().is_some_and(|(_, s)| *s == c.sha);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
-                        let p = ui.painter();
-                        if on { p.rect_filled(r, 0.0, alpha(BUSY, 0.22)); } else if resp.hovered() { p.rect_filled(r, 0.0, PANEL); }
-                        p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, LINE));
-                        let right = if c.pushed { 12.0 } else { 34.0 };
-                        p.galley(egui::pos2(r.left() + 12.0, r.top() + 7.0), fit(ui, &c.subject, semibold(12.5), TEXT, r.width() - 12.0 - right), TEXT);
-                        p.galley(egui::pos2(r.left() + 12.0, r.top() + 26.0), fit(ui, &format!("{} · {}", c.author, crate::git::ago(now, c.at)), egui::FontId::proportional(11.5), DIM, r.width() - 24.0), DIM);
-                        if !c.pushed && st.upstream { let cc = egui::pos2(r.right() - 18.0, r.top() + 15.0); caret(p, cc, GIT_PUSH, true); }
-                        let resp = if !c.pushed && st.upstream { resp.on_hover_text("Not pushed yet") } else { resp };
-                        if resp.clicked() { me.git.commit = Some((project.clone(), c.sha.clone())); me.git.narrow_diff = true; }
-                    }
-                });
-                return;
-            }
-
-            // Commit box, pinned at the bottom of the column.
-            egui::Panel::bottom(salt.with("commit")).show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 8 })).show(ui, |ui| {
-                ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top() - 10.0, Stroke::new(1.0, LINE2));
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let n = ticked_all.len();
-                let w = ui.available_width();
-                let boxed = |ui: &mut egui::Ui, te: egui::TextEdit| ui.add_enabled(idle, te.frame(egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).inner_margin(Margin::symmetric(8, 6))).desired_width(w - 16.0));
-                let r = boxed(ui, egui::TextEdit::singleline(&mut me.git.msg).hint_text("Summary (required)").font(egui::FontId::proportional(13.0)));
-                if r.changed() { me.git.auto = None; }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let d = boxed(ui, egui::TextEdit::multiline(&mut me.git.desc).hint_text("Description").desired_rows(3).font(egui::FontId::proportional(12.5)));
-                if d.changed() { me.git.auto = None; }
+        // ---- left: repository ▾ · branch · sync, then the timeline (not committed > only here > on GitHub > older)
+        let mut left = |me: &mut Self, ui: &mut egui::Ui| {
+            egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 8 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    // "Draft": a summary written from the ticked files' diff (one small call on the API key); only offered when the helpers are on.
-                    if demo || me.b.extras_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                        let drafting = me.b.git_draft_busy(&project);
-                        if let Some(d) = me.b.git_draft_take(&project) {
-                            if me.git.draft_from.take().is_some_and(|was| was == me.git.msg) { me.git.msg = d; me.git.auto = None; } else { me.b.toast(format!("Draft (not put in, you typed meanwhile): {d}"), false); }
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    // Repository: the drop-down lists every repo with what it needs.
+                    let rr = ui.add(egui::Button::new(RichText::new(format!("{name}     ")).font(semibold(13.0)).color(TEXT)).fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).min_size(Vec2::new(0.0, 28.0)));
+                    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&rr));
+                    caret(ui.painter(), egui::pos2(rr.rect.right() - 12.0, rr.rect.center().y), DIM, open);
+                    egui::Popup::menu(&rr).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        ui.set_min_width(260.0);
+                        ui.label(RichText::new("Repositories").size(11.0).color(DIM));
+                        for x in &snap.projects {
+                            let Some(g) = snap.git.get(&x.path) else { continue };
+                            let mut job = LayoutJob::default();
+                            let f = |c: Color32, size: f32| TextFormat { font_id: egui::FontId::proportional(size), color: c, ..Default::default() };
+                            job.append(&x.name, 0.0, f(TEXT, 13.0));
+                            if g.changed() > 0 { job.append(&format!("   ±{}", g.changed()), 0.0, f(GIT_CHANGED, 11.5)); }
+                            if g.ahead > 0 { job.append(&format!("   ↑{}", g.ahead), 0.0, f(GIT_PUSH, 11.5)); }
+                            if g.behind > 0 { job.append(&format!("   ↓{}", g.behind), 0.0, f(GIT_PULL, 11.5)); }
+                            if ui.add(egui::Button::new(job).selected(x.path == project).min_size(Vec2::new(ui.available_width(), 26.0))).clicked() { go = Some(x.path.clone()); ui.close(); }
                         }
-                        if drafting { ui.ctx().request_repaint_after(Duration::from_millis(300)); }
-                        if ui.add_enabled_ui(idle && n > 0 && !drafting, |ui| button(ui, if drafting { "Drafting…" } else { "✦ Draft" }, Btn::Ghost, true).on_hover_text("Write the summary from the ticked files' changes (one small call on your API key). You can edit it before committing").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else { "One moment" })).inner.clicked() {
-                            me.git.draft_from = Some(me.git.msg.clone());
-                            me.b.git_draft(&project, ticked_all.clone());
-                        }
-                    }
-                    if auto_on { ui.add(egui::Label::new(RichText::new("Filled in from the chats; edit freely").size(11.0).color(DIM2)).truncate()); }
-                });
-                // A chat still working on files you're about to commit: say so before the click, not after.
-                if !still.is_empty() {
-                    let t = still.iter().map(|(c, k)| format!("{c} ({})", plural(*k, "file"))).collect::<Vec<_>>().join(", ");
-                    ui.add(egui::Label::new(RichText::new(format!("Still working: {t}")).size(11.5).color(YOU)).wrap()).on_hover_text("These chats are busy and may change these files again after you commit. Untick them or wait until they finish");
-                }
-                let label = format!("Commit {} to {}", plural(n, "file"), st.branch);
-                let ok = idle && n > 0 && msg_ok;
-                let clicked = ui.add_enabled_ui(ok, |ui| ui.add_sized(Vec2::new(w, 32.0), egui::Button::new(RichText::new(&label).font(semibold(13.0)).color(if ok { Color32::WHITE } else { DIM })).fill(if ok { ACCENT } else { PANEL2 }).corner_radius(6))
-                    .on_hover_text("Commits the ticked files only; the rest stays as it is").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else if !idle { "One moment" } else { "Type a summary first" })).inner.clicked();
-                if ok && (clicked || enter) { op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), ticked_all.clone(), st.files.len())); }
-                // The last commit, while it can still be undone (not pushed).
-                if let Some(c) = log.as_ref().and_then(|l| l.first()).filter(|c| !c.pushed && c.parents == 1) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let bw = 54.0;
-                        ui.allocate_ui_with_layout(Vec2::new(ui.available_width() - bw - 6.0, 30.0), Layout::top_down(Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(RichText::new(format!("Committed {}", crate::git::ago(now, c.at))).size(11.0).color(DIM));
-                            ui.add(egui::Label::new(RichText::new(&c.subject).size(12.0).color(TEXT)).truncate());
-                        });
-                        if ui.add_enabled_ui(idle, |ui| button(ui, "Undo", Btn::Normal, true).on_hover_text("Undo this commit and put its changes back in the list (only while it isn't pushed)")).inner.clicked() { op = Some(GitOp::Undo); }
                     });
-                }
+                    if rr.hovered() { rr.on_hover_text("Pick another repository"); }
+                    // Branch: read only (switching branches under running chats would pull the floor from under them).
+                    ui.add(egui::Label::new(RichText::new(format!("on {}", st.branch)).size(12.5).color(DIM)).truncate()).on_hover_text(if st.upstream { "The branch the project is on. Chats work on it too, so it is switched in a terminal or by a chat, not here" } else { "The branch the project is on. It tracks no remote branch, so there is nothing to push to or pull from" });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if busy.is_some() { ui.spinner(); }
+                        let tip = if st.upstream { "Ask GitHub what's new (changes nothing here)" } else { "This branch tracks no remote branch: nothing to fetch" };
+                        let r = ui.add_enabled_ui(st.upstream && idle, |ui| button(ui, "Fetch", Btn::Normal, true).on_hover_text(tip).on_disabled_hover_text(tip)).inner;
+                        if r.clicked() { op = Some(GitOp::Fetch); }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if busy.is_some() { sync_label.as_str() } else if st.upstream { fetched.as_str() } else { "no remote: nothing to push to" }).size(11.5).color(DIM2));
+                    // A conflict is the one thing louder than the rest.
+                    if st.conflicts > 0 { ui.label(RichText::new(format!("· {} with conflicts", plural(st.conflicts as usize, "file"))).size(11.5).color(BAD)); }
+                });
             });
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, LINE2));
 
-            // "N changed files" with the tick for all of them.
-            if st.files.is_empty() { ui.add_space(14.0); ui.label(RichText::new("   No local changes").size(12.5).color(DIM)); return; }
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                let mut all = ticked_all.len() == st.files.len();
-                if ui.checkbox(&mut all, RichText::new(format!("{} changed", plural(st.files.len(), "file"))).size(12.5).color(TEXT)).on_hover_text("Tick or untick every file").changed() {
-                    for f in &st.files { let k = tkey(&project, f); if all { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
-                }
-            });
-            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top() + 2.0, Stroke::new(1.0, LINE2));
-            ui.add_space(4.0);
-            let headers = groups.len() > 1 || groups.iter().any(|g| g.chat.is_some());
-            egui::ScrollArea::vertical().id_salt(salt.with("files")).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(salt.with("tl")).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for g in &groups {
-                    let busy_chat = g.chat.is_some_and(working);
-                    if headers {
-                        // The chat that made these: a thin caption; "only these" ticks just this group.
-                        let title = g.chat.map_or("Not from a chat".to_string(), chat_name);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-                        let p = ui.painter();
-                        let mut x = r.left() + 12.0;
-                        if busy_chat { if (animate(ui, r) * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(x + 3.0, r.center().y), 3.5, BUSY); } x += 12.0; }
-                        let state = if busy_chat { "  working" } else { "" };
-                        let mut job = LayoutJob::default();
-                        job.append(&title.to_uppercase(), 0.0, TextFormat { font_id: semibold(10.5), color: DIM, ..Default::default() });
-                        job.append(state, 0.0, TextFormat { font_id: egui::FontId::proportional(10.5), color: BUSY, ..Default::default() });
-                        job.wrap = egui::text::TextWrapping { max_width: (r.right() - x - 80.0).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-                        let gal = ui.fonts_mut(|f| f.layout_job(job));
-                        p.galley(egui::pos2(x, r.center().y - gal.size().y / 2.0), gal, DIM);
-                        let only_r = Rect::from_min_max(egui::pos2(r.right() - 74.0, r.top()), r.max);
-                        let solo = g.files.len() < st.files.len();
-                        if solo && resp.hovered() || solo && ui.rect_contains_pointer(only_r) {
-                            let o = ui.interact(only_r, salt.with(("only", g.chat)), Sense::click());
-                            ui.painter().text(egui::pos2(r.right() - 12.0, r.center().y), egui::Align2::RIGHT_CENTER, "only these", egui::FontId::proportional(11.5), if o.hovered() { ACCENT2 } else { DIM });
-                            if o.on_hover_text("Tick only this chat's files (the summary follows)").clicked() {
-                                for (i, f) in st.files.iter().enumerate() { let k = tkey(&project, f); if g.files.contains(&i) { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
-                            }
+                ui.add_space(10.0);
+                let full = ui.max_rect();
+                let rail = full.left() + 22.0;
+                let body_l = rail + 16.0;
+                let body_w = (full.right() - 10.0 - body_l).max(80.0);
+                let seg = |ui: &egui::Ui, r: Rect, col: Color32| ui.painter().vline(rail, r.y_range(), Stroke::new(2.0, col));
+
+                // Stop 1: what isn't committed yet. Clicking it shows the checklist on the right.
+                let on = !me.git.history;
+                let top = ui.cursor().top();
+                let card = ui.horizontal(|ui| {
+                    ui.add_space(body_l - full.left());
+                    egui::Frame::new().fill(if on { PANEL2 } else { PANEL }).stroke(Stroke::new(1.0, if on { alpha(YOU, 0.45) } else { LINE2 })).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.set_width((body_w - 32.0).max(60.0));
+                        ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if st.files.is_empty() { "No changes" } else { "Not committed" }).font(semibold(13.5)).color(TEXT));
+                            if !st.files.is_empty() { pill(ui, &plural(st.files.len(), "file"), YOU, true); }
+                        });
+                        if st.files.is_empty() { ui.label(RichText::new("Nothing is waiting to be committed").size(12.0).color(DIM)); return; }
+                        if groups.iter().any(|g| g.chat.is_some()) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                                for g in &groups {
+                                    let t = match g.chat { Some(ci) => { let n = chat_name(ci); let n: String = if n.chars().count() > 18 { n.chars().take(17).chain(std::iter::once('…')).collect() } else { n }; format!("{n} {}", g.files.len()) } None => format!("other {}", g.files.len()) };
+                                    pill(ui, &t, gcol(g.chat), g.chat.is_some());
+                                }
+                            });
+                        }
+                        if !me.git.msg.trim().is_empty() { ui.add(egui::Label::new(RichText::new(me.git.msg.trim()).size(12.0).color(DIM)).truncate()); }
+                        if !still.is_empty() { ui.label(RichText::new(format!("{} still working", plural(still.len(), "chat"))).size(11.5).color(YOU)); }
+                        });
+                    });
+                }).response.rect;
+                let card = Rect::from_min_max(egui::pos2(body_l, card.top()), card.max);
+                let cr = ui.interact(card, salt.with("stop-nc"), Sense::click());
+                if cr.hovered() && !on { ui.painter().rect_stroke(card, 8.0, Stroke::new(1.0, alpha(YOU, 0.3)), egui::StrokeKind::Inside); }
+                if cr.on_hover_text("The changes not committed yet: pick files and commit them on the right").clicked() { me.git.history = false; me.git.narrow_diff = true; }
+                ui.add_space(8.0);
+                let unpushed_col = BUSY;
+                seg(ui, Rect::from_min_max(egui::pos2(rail, top + 14.0), egui::pos2(rail, ui.cursor().top())), alpha(YOU, 0.7));
+                let c = egui::pos2(rail, top + 14.0);
+                ui.painter().circle_filled(c, 7.0, PANE_FILL);
+                ui.painter().circle_stroke(c, 6.0, Stroke::new(2.0, YOU));
+
+                let Some(log) = &log else { ui.horizontal(|ui| { ui.add_space(body_l - full.left()); ui.spinner(); ui.label(RichText::new("Reading history…").size(12.0).color(DIM)); }); return };
+                if log.is_empty() { ui.horizontal(|ui| { ui.add_space(body_l - full.left()); ui.label(RichText::new("No commits yet").size(12.0).color(DIM)); }); return; }
+                let undo_ok = log.first().is_some_and(|c| !c.pushed && c.parents == 1);
+                let mut github_drawn = !st.upstream;
+                for (i, cm) in log.iter().map(Some).chain(std::iter::once(None)).enumerate() {
+                    // The line where GitHub's copy of the branch is: everything below it is on GitHub too.
+                    if !github_drawn && cm.is_none_or(|c| c.pushed) {
+                        github_drawn = true;
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(full.width(), 32.0), Sense::hover());
+                        seg(ui, Rect::from_min_max(egui::pos2(rail, r.top()), egui::pos2(rail, r.center().y)), alpha(unpushed_col, 0.6));
+                        seg(ui, Rect::from_min_max(egui::pos2(rail, r.center().y), egui::pos2(rail, r.bottom())), LINE2);
+                        ui.painter().hline(rail - 8.0..=rail + 8.0, r.center().y, Stroke::new(2.0, OK));
+                        let t = if st.behind > 0 { format!("GitHub has {} more", st.behind) } else { "On GitHub up to here".to_string() };
+                        let g = ui.painter().layout_no_wrap(t, semibold(11.0), OK);
+                        let pr = Rect::from_min_size(egui::pos2(body_l, r.center().y - 10.0), Vec2::new(g.size().x + 16.0, 20.0));
+                        ui.painter().rect_filled(pr, 6.0, alpha(OK, 0.12));
+                        ui.painter().galley(egui::pos2(pr.left() + 8.0, pr.center().y - g.size().y / 2.0), g, OK);
+                        let act = sync_act.clone().filter(|a| !matches!(a, GitOp::Fetch));
+                        let bw = if act.is_some() { 30.0 + sync_label.chars().count() as f32 * 7.0 } else { 0.0 };
+                        ui.painter().hline(pr.right() + 6.0..=r.right() - 14.0 - bw, r.center().y, Stroke::new(1.0, alpha(OK, 0.35)));
+                        if act.is_none() && st.upstream && (st.behind > 0 || st.ahead > 0) { ui.painter().text(egui::pos2(r.right() - 12.0, r.center().y), egui::Align2::RIGHT_CENTER, &sync_sub, egui::FontId::proportional(11.5), DIM); }
+                        if let Some(a) = act {
+                            let br = Rect::from_min_max(egui::pos2(r.right() - 10.0 - bw, r.top() + 4.0), egui::pos2(r.right() - 10.0, r.bottom() - 4.0));
+                            let b = ui.put(br, egui::Button::new(RichText::new(&sync_label).font(semibold(12.0)).color(Color32::WHITE)).fill(ACCENT).corner_radius(6));
+                            if b.on_hover_text(sync_tip).clicked() && idle { op = Some(a); }
                         }
                     }
-                    for &i in &g.files {
-                        let f = &st.files[i];
-                        let fi = info.get(f).cloned().unwrap_or(FileInfo { mark: '?', ..Default::default() });
-                        let picked = me.git.pick.as_ref().is_some_and(|(p, x)| *p == project && x == f);
-                        let k = tkey(&project, f);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), FILE_H), Sense::click());
-                        if picked { ui.painter().rect_filled(r, 0.0, alpha(BUSY, 0.22)); } else if resp.hovered() { ui.painter().rect_filled(r, 0.0, PANEL); }
-                        let mut on = !me.git.unticked.contains(&k);
-                        let cb = Rect::from_min_size(egui::pos2(r.left() + 10.0, r.top()), Vec2::new(22.0, FILE_H));
-                        if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() { if on { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k.clone()); } }
-                        let mut x = cb.right() + 4.0;
-                        if busy_chat { if (animate(ui, r) * 2.0) as i64 % 2 == 0 { ui.painter().circle_filled(egui::pos2(x + 3.0, r.center().y), 3.0, BUSY); } x += 10.0; }
-                        let shown = f.strip_prefix(st.prefix.as_str()).unwrap_or(f);
-                        let gal = path_job(shown, 12.5, if picked { TEXT } else { alpha(TEXT, 0.9) }, r.right() - 30.0 - x, ui);
-                        ui.painter().galley(egui::pos2(x, r.center().y - gal.size().y / 2.0), gal, TEXT);
-                        mark_icon(ui.painter(), egui::pos2(r.right() - 16.0, r.center().y), fi.mark);
-                        let tip = match fi.mark { 'A' => "added", 'D' => "deleted", '?' => "new, not tracked yet", _ => "modified" };
-                        let counts = if fi.add + fi.del > 0 { format!("  +{} −{}", fi.add, fi.del) } else { String::new() };
-                        if resp.on_hover_text(format!("{f}\n{tip}{counts}{}", if busy_chat { "\nits chat is still working" } else { "" })).clicked() { me.git.pick = Some((project.clone(), f.clone())); me.git.narrow_diff = true; }
+                    let Some(cm) = cm else { break };
+                    let only_here = !cm.pushed;
+                    let picked = me.git.history && me.git.commit.as_ref().is_some_and(|(_, s)| *s == cm.sha);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(full.width(), 44.0), Sense::click());
+                    let rail_col = if only_here { alpha(unpushed_col, 0.6) } else { LINE2 };
+                    seg(ui, r, rail_col);
+                    let row = Rect::from_min_max(egui::pos2(body_l - 4.0, r.top() + 2.0), egui::pos2(r.right() - 8.0, r.bottom() - 2.0));
+                    if picked { ui.painter().rect_filled(row, 6.0, alpha(BUSY, 0.18)); } else if resp.hovered() { ui.painter().rect_filled(row, 6.0, PANEL); }
+                    let c = egui::pos2(rail, r.top() + 15.0);
+                    if only_here { ui.painter().circle_filled(c, 5.5, unpushed_col); } else { ui.painter().circle_filled(c, 4.5, if picked { TEXT } else { DIM2 }); }
+                    let undo_here = i == 0 && undo_ok;
+                    let tw = row.width() - 12.0;
+                    ui.painter().galley(egui::pos2(body_l + 2.0, r.top() + 6.0), fit(ui, &cm.subject, egui::FontId::proportional(12.5), if only_here || picked { TEXT } else { alpha(TEXT, 0.7) }, tw), TEXT);
+                    let mut job = LayoutJob::default();
+                    let tf = |c: Color32| TextFormat { font_id: egui::FontId::proportional(11.5), color: c, ..Default::default() };
+                    job.append(&crate::git::ago(now, cm.at), 0.0, tf(DIM2));
+                    if only_here && st.upstream { job.append("  ·  only here", 0.0, tf(BUSY)); }
+                    let sub = ui.fonts_mut(|f| f.layout_job(job));
+                    ui.painter().galley(egui::pos2(body_l + 2.0, r.top() + 24.0), sub, DIM2);
+                    let resp = if only_here && st.upstream { resp.on_hover_text("This commit is only on this PC until it's pushed") } else { resp };
+                    if resp.clicked() { me.git.history = true; me.git.commit = Some((project.clone(), cm.sha.clone())); me.git.narrow_diff = true; }
+                    // Undo: the newest commit, while it isn't pushed (registered after the row so it gets the click).
+                    if undo_here {
+                        let ur = Rect::from_min_size(egui::pos2(row.right() - 52.0, r.top() + 20.0), Vec2::new(46.0, 20.0));
+                        let u = ui.interact(ur, salt.with("undo"), Sense::click());
+                        ui.painter().text(egui::pos2(ur.right() - 4.0, ur.center().y), egui::Align2::RIGHT_CENTER, "Undo", egui::FontId::proportional(11.5), if u.hovered() && idle { ACCENT2 } else { DIM });
+                        if u.on_hover_text("Undo this commit and put its changes back (only while it isn't pushed)").clicked() && idle { op = Some(GitOp::Undo); }
                     }
                 }
+                ui.add_space(12.0);
             });
         };
-        if show_list && !narrow {
-            egui::Panel::left(salt.with("list")).resizable(true).default_size(list_w).size_range(220.0..=480.0).show_separator_line(true).frame(egui::Frame::new()).show(ui, |ui| list(self, ui));
-        } else if show_list {
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| list(self, ui));
-            show_diff = false;
+        if show_left && !narrow {
+            egui::Panel::left(salt.with("list")).resizable(true).default_size(left_w).size_range(260.0..=520.0).show_separator_line(true).frame(egui::Frame::new()).show(ui, |ui| left(self, ui));
+        } else if show_left {
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| left(self, ui));
+            show_right = false;
         }
-        if show_diff {
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.git_right(ui, snap, &project, &st, info, log.as_deref(), narrow, demo, now, &mut op, &chats));
+
+        // ---- right: the picked commit, or the checklist for what isn't committed (1 pick, 2 say, 3 save)
+        if show_right && (self.git.history || st.files.is_empty()) {
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.git_right(ui, snap, &project, &st, log.as_deref(), narrow, demo, now, &mut op, &chats));
+        } else if show_right {
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                if narrow { ui.horizontal(|ui| { ui.add_space(6.0); if ui.add(egui::Button::new(RichText::new("‹ Timeline").size(12.5).color(DIM)).frame(false)).clicked() { self.git.narrow_diff = false; } }); }
+                egui::ScrollArea::vertical().id_salt(salt.with("check")).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 14, bottom: 20 }).show(ui, |ui| {
+                        let me = &mut *self;
+                        let n = ticked_all.len();
+                        let chat_count = groups.iter().filter(|g| g.chat.is_some()).count();
+                        // 1. Pick what goes in: files under the chat that made them; a click opens the file's diff under it.
+                        let sub = if chat_count > 0 { format!("{} · {}", plural(st.files.len(), "file"), plural(chat_count, "chat")) } else { plural(st.files.len(), "file") };
+                        step_head(ui, 1, "Pick what goes in", &sub);
+                        indented(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let w = ui.available_width();
+                            let mut all = n == st.files.len();
+                            ui.horizontal(|ui| { let all_label = if all { "All ticked" } else { "Tick all" }; if ui.checkbox(&mut all, RichText::new(all_label).size(12.0).color(DIM)).on_hover_text("Tick or untick every file").changed() {
+                                for f in &st.files { let k = tkey(&project, f); if all { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
+                            } });
+                            ui.add_space(4.0);
+                            for g in &groups {
+                                let busy_chat = g.chat.is_some_and(working);
+                                // The chat's row: its tick ticks all its files.
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+                                let gt = g.files.iter().filter(|&&i| !me.git.unticked.contains(&tkey(&project, &st.files[i]))).count();
+                                let mut gon = gt == g.files.len();
+                                let cb = Rect::from_min_size(r.min, Vec2::new(22.0, r.height()));
+                                if ui.put(cb, egui::Checkbox::without_text(&mut gon)).on_hover_text("Tick or untick this chat's files").changed() {
+                                    for &i in &g.files { let k = tkey(&project, &st.files[i]); if gon { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
+                                }
+                                let p = ui.painter();
+                                let mut x = cb.right() + 6.0;
+                                p.circle_filled(egui::pos2(x + 4.0, r.center().y), 4.0, gcol(g.chat));
+                                x += 14.0;
+                                let title = g.chat.map_or("Not from a chat".to_string(), chat_name);
+                                let tg = fit(ui, &title, semibold(13.0), TEXT, (r.right() - x - 200.0).max(60.0));
+                                let tw = tg.size().x;
+                                p.galley(egui::pos2(x, r.center().y - tg.size().y / 2.0), tg, TEXT);
+                                x += tw + 8.0;
+                                let cnt = p.layout_no_wrap(plural(g.files.len(), "file"), egui::FontId::proportional(12.0), DIM2);
+                                let cw = cnt.size().x;
+                                p.galley(egui::pos2(x, r.center().y - cnt.size().y / 2.0), cnt, DIM2);
+                                x += cw + 8.0;
+                                if busy_chat {
+                                    let wg = p.layout_no_wrap("working".into(), egui::FontId::proportional(11.0), BUSY);
+                                    let wr = Rect::from_min_size(egui::pos2(x, r.center().y - 9.0), Vec2::new(wg.size().x + 12.0, 18.0));
+                                    p.rect_stroke(wr, 5.0, Stroke::new(1.0, alpha(BUSY, 0.5)), egui::StrokeKind::Inside);
+                                    p.galley(egui::pos2(wr.left() + 6.0, wr.center().y - wg.size().y / 2.0), wg, BUSY);
+                                }
+                                // "only these" ticks just this group.
+                                let only_r = Rect::from_min_max(egui::pos2(r.right() - 74.0, r.top()), r.max);
+                                if g.files.len() < st.files.len() && (resp.hovered() || ui.rect_contains_pointer(only_r)) {
+                                    let o = ui.interact(only_r, salt.with(("only", g.chat)), Sense::click());
+                                    ui.painter().text(egui::pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, "only these", egui::FontId::proportional(11.5), if o.hovered() { ACCENT2 } else { DIM });
+                                    if o.on_hover_text("Tick only this chat's files (the summary follows)").clicked() {
+                                        for (i, f) in st.files.iter().enumerate() { let k = tkey(&project, f); if g.files.contains(&i) { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
+                                    }
+                                }
+                                for &i in &g.files {
+                                    let f = &st.files[i];
+                                    let fi = info.get(f).cloned().unwrap_or(FileInfo { mark: '?', ..Default::default() });
+                                    let open = !me.git.fold && me.git.pick.as_ref().is_some_and(|(p, x)| *p == project && x == f);
+                                    let k = tkey(&project, f);
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, FILE_H), Sense::click());
+                                    let row = Rect::from_min_max(egui::pos2(r.left() + 22.0, r.top()), r.max);
+                                    if open { ui.painter().rect_filled(row, 5.0, PANEL2); } else if resp.hovered() { ui.painter().rect_filled(row, 5.0, PANEL); }
+                                    let mut on = !me.git.unticked.contains(&k);
+                                    let cb = Rect::from_min_size(egui::pos2(row.left() + 4.0, r.top()), Vec2::new(22.0, FILE_H));
+                                    if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() { if on { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k.clone()); } }
+                                    mark_icon(ui.painter(), egui::pos2(cb.right() + 9.0, r.center().y), fi.mark);
+                                    let x = cb.right() + 22.0;
+                                    let counts = if fi.add + fi.del > 0 { format!("+{}  −{}", fi.add, fi.del) } else { String::new() };
+                                    let cw = if counts.is_empty() { 0.0 } else { 90.0 };
+                                    let shown = f.strip_prefix(st.prefix.as_str()).unwrap_or(f);
+                                    let gal = path_job(shown, 12.5, if open { TEXT } else { alpha(TEXT, 0.9) }, r.right() - 24.0 - cw - x, ui);
+                                    ui.painter().galley(egui::pos2(x, r.center().y - gal.size().y / 2.0), gal, TEXT);
+                                    if fi.add + fi.del > 0 {
+                                        let xr = r.right() - 24.0;
+                                        let dw = ui.painter().layout_no_wrap(format!("−{}", fi.del), egui::FontId::monospace(11.5), BAD).size().x;
+                                        ui.painter().text(egui::pos2(xr, r.center().y), egui::Align2::RIGHT_CENTER, format!("−{}", fi.del), egui::FontId::monospace(11.5), BAD);
+                                        ui.painter().text(egui::pos2(xr - dw - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, format!("+{}", fi.add), egui::FontId::monospace(11.5), OK);
+                                    }
+                                    caret_side(ui.painter(), egui::pos2(r.right() - 10.0, r.center().y), DIM, open);
+                                    let tip = match fi.mark { 'A' => "added", 'D' => "deleted", '?' => "new, not tracked yet", _ => "modified" };
+                                    if resp.on_hover_text(format!("{f}\n{tip}{}\nClick to {} its changes", if busy_chat { "\nits chat is still working" } else { "" }, if open { "hide" } else { "show" })).clicked() {
+                                        if open { me.git.fold = true; } else { me.git.pick = Some((project.clone(), f.clone())); me.git.fold = false; }
+                                    }
+                                    // The open file's diff, right under it.
+                                    if open {
+                                        let text = if demo { Some(Arc::new(crate::ui::demo::DEMO_DIFF.to_string())) } else { me.b.git_file_diff(&project, f, &st) };
+                                        ui.add_space(2.0);
+                                        match text {
+                                            None => { ui.horizontal(|ui| { ui.add_space(30.0); ui.spinner(); ui.label(RichText::new("Reading the diff…").size(12.0).color(DIM)); }); }
+                                            Some(text) => {
+                                                let rows = me.diff_rows_for(&text, true);
+                                                let h = (rows.len() as f32 * ROW + 4.0).clamp(ROW + 4.0, 420.0);
+                                                let dr = Rect::from_min_size(egui::pos2(r.left() + 22.0, ui.cursor().top()), Vec2::new(w - 22.0, h));
+                                                ui.allocate_rect(dr, Sense::hover());
+                                                ui.painter().rect_filled(dr, 6.0, Color32::from_rgb(5, 6, 10));
+                                                ui.scope_builder(egui::UiBuilder::new().max_rect(dr.shrink(1.0)), |ui| { ui.set_clip_rect(dr.shrink(1.0)); diff_view(ui, &rows, ("git-inline", &project, f)); });
+                                                ui.painter().rect_stroke(dr, 6.0, Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            }
+                        });
+
+                        // 2. Say what it is: summary + description, filled from the chats until you type.
+                        step_head(ui, 2, "Say what it is", if auto_on { "drafted from the chats, edit freely" } else { "" });
+                        indented(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let w = ui.available_width();
+                            let boxed = |ui: &mut egui::Ui, te: egui::TextEdit| ui.add_enabled(idle, te.frame(egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(6).inner_margin(Margin::symmetric(8, 6))).desired_width(w - 16.0));
+                            let r = boxed(ui, egui::TextEdit::singleline(&mut me.git.msg).hint_text("Summary (required)").font(egui::FontId::proportional(13.0)));
+                            if r.changed() { me.git.auto = None; }
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let d = boxed(ui, egui::TextEdit::multiline(&mut me.git.desc).hint_text("Description").desired_rows(3).font(egui::FontId::proportional(12.5)));
+                            if d.changed() { me.git.auto = None; }
+                            // "Draft": a summary written from the ticked files' diff (one small call on the API key); only offered when the helpers are on.
+                            if demo || me.b.extras_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                let drafting = me.b.git_draft_busy(&project);
+                                if let Some(d) = me.b.git_draft_take(&project) {
+                                    if me.git.draft_from.take().is_some_and(|was| was == me.git.msg) { me.git.msg = d; me.git.auto = None; } else { me.b.toast(format!("Draft (not put in, you typed meanwhile): {d}"), false); }
+                                }
+                                if drafting { ui.ctx().request_repaint_after(Duration::from_millis(300)); }
+                                if ui.add_enabled_ui(idle && n > 0 && !drafting, |ui| button(ui, if drafting { "Drafting…" } else { "✦ Draft" }, Btn::Ghost, true).on_hover_text("Write the summary from the ticked files' changes (one small call on your API key). You can edit it before committing").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else { "One moment" })).inner.clicked() {
+                                    me.git.draft_from = Some(me.git.msg.clone());
+                                    me.b.git_draft(&project, ticked_all.clone());
+                                }
+                            }
+                            // A chat still working on files you're about to commit: say so before the click, not after.
+                            if !still.is_empty() {
+                                let t = still.iter().map(|(c, k)| format!("{c} ({})", plural(*k, "file"))).collect::<Vec<_>>().join(", ");
+                                ui.add(egui::Label::new(RichText::new(format!("Still working: {t}. Their files may change after you commit.")).size(11.5).color(YOU)).wrap()).on_hover_text("These chats are busy and may change these files again after you commit. Untick them or wait until they finish");
+                            }
+                            if enter && idle && n > 0 && msg_ok { op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), ticked_all.clone(), st.files.len())); }
+                        });
+
+                        // 3. Save and send.
+                        step_head(ui, 3, if matches!(sync_act, Some(GitOp::Push)) { "Save and send" } else { "Save" }, "");
+                        ui.horizontal(|ui| {
+                            ui.add_space(29.0);
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let label = format!("Commit {} to {}", plural(n, "file"), st.branch);
+                            let ok = idle && n > 0 && msg_ok;
+                            let bw = (ui.painter().layout_no_wrap(label.clone(), semibold(13.0), TEXT).size().x + 40.0).max(180.0);
+                            let clicked = ui.add_enabled_ui(ok, |ui| ui.add_sized(Vec2::new(bw, 32.0), egui::Button::new(RichText::new(&label).font(semibold(13.0)).color(if ok { Color32::WHITE } else { DIM })).fill(if ok { ACCENT } else { PANEL2 }).corner_radius(6))
+                                .on_hover_text("Commits the ticked files only; the rest stays as it is").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else if !idle { "One moment" } else { "Type a summary first" })).inner.clicked();
+                            if ok && clicked { op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), ticked_all.clone(), st.files.len())); }
+                            if let Some(GitOp::Push) = sync_act {
+                                ui.label(RichText::new("then").size(12.5).color(DIM));
+                                if ui.add_enabled_ui(idle, |ui| ui.add_sized(Vec2::new(110.0, 32.0), egui::Button::new(RichText::new(&sync_label).size(13.0).color(TEXT)).fill(PANEL2).stroke(Stroke::new(1.0, LINE2)).corner_radius(6)).on_hover_text(sync_tip)).inner.clicked() { op = Some(GitOp::Push); }
+                            }
+                        });
+                    });
+                });
+            });
         }
 
         if let Some(p) = go { self.git.narrow_diff = false; self.select(Sel::Git(p)); }
@@ -442,49 +585,29 @@ impl Ui {
         }
     }
 
-    /// The right side: the picked file's diff (Changes), the picked commit (History), or what to do next when nothing is changed.
+    /// A diff's rows, parsed once per text (`one_file`: no file row, the path is already shown above it).
+    fn diff_rows_for(&mut self, text: &Arc<String>, one_file: bool) -> Arc<Vec<DRow>> {
+        let key = Arc::as_ptr(text) as usize;
+        match &self.git.rows { Some((k, r)) if *k == key => r.clone(), _ => { let r: Arc<Vec<DRow>> = Arc::new(diff_rows(text).into_iter().filter(|r| !(one_file && matches!(r, DRow::File(_)))).collect()); self.git.rows = Some((key, r.clone())); r } }
+    }
+
+    /// The right side for a picked commit (its message and patch), or what to do next when nothing is changed.
     #[allow(clippy::too_many_arguments)]
-    fn git_right(&mut self, ui: &mut egui::Ui, snap: &Snapshot, project: &str, st: &Status, info: &HashMap<String, FileInfo>, log: Option<&Vec<Commit>>, narrow: bool, demo: bool, now: f64, op: &mut Option<GitOp>, chats: &[(&SessionView, &[String])]) {
+    fn git_right(&mut self, ui: &mut egui::Ui, snap: &Snapshot, project: &str, st: &Status, log: Option<&Vec<Commit>>, narrow: bool, demo: bool, now: f64, op: &mut Option<GitOp>, chats: &[(&SessionView, &[String])]) {
         if narrow {
-            ui.horizontal(|ui| { ui.add_space(6.0); if ui.add(egui::Button::new(RichText::new(if self.git.history { "‹ History" } else { "‹ Changes" }).size(12.5).color(DIM)).frame(false)).clicked() { self.git.narrow_diff = false; } });
+            ui.horizontal(|ui| { ui.add_space(6.0); if ui.add(egui::Button::new(RichText::new("‹ Timeline").size(12.5).color(DIM)).frame(false)).clicked() { self.git.narrow_diff = false; } });
         }
-        let text: Option<Arc<String>>;
-        if self.git.history {
-            let Some(c) = log.and_then(|l| l.iter().find(|c| self.git.commit.as_ref().is_some_and(|(_, s)| *s == c.sha))) else { return };
-            egui::Frame::new().inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 10 }).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(&c.subject).font(semibold(14.5)).color(TEXT)).wrap());
-                ui.label(RichText::new(format!("{} · {} · {}{}", c.author, c.short, crate::git::ago(now, c.at), if !c.pushed && st.upstream { " · not pushed" } else { "" })).size(11.5).color(DIM));
-                if !c.body.is_empty() { ui.add_space(4.0); ui.add(egui::Label::new(RichText::new(&c.body).size(12.0).color(alpha(TEXT, 0.85))).wrap()); }
-            });
-            text = if demo { Some(Arc::new(crate::ui::demo::DEMO_DIFF.to_string())) } else { self.b.git_show(project, &c.sha) };
-        } else if st.files.is_empty() {
-            self.git_nothing(ui, snap, project, st, now, op, chats);
-            return;
-        } else {
-            let Some((_, pick)) = self.git.pick.clone() else { return };
-            let fi = info.get(&pick).cloned().unwrap_or_default();
-            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-            ui.painter().rect_filled(r, 0.0, PANEL);
-            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, LINE2));
-            let shown = pick.strip_prefix(st.prefix.as_str()).unwrap_or(&pick).to_string();
-            let counts = if fi.add + fi.del > 0 { format!("+{}  −{}", fi.add, fi.del) } else { String::new() };
-            let cw = ui.painter().layout_no_wrap(counts.clone(), egui::FontId::monospace(11.5), DIM).size().x;
-            let gal = path_job(&shown, 13.0, TEXT, r.width() - cw - 40.0, ui);
-            ui.painter().galley(egui::pos2(r.left() + 14.0, r.center().y - gal.size().y / 2.0), gal, TEXT);
-            if fi.add > 0 || fi.del > 0 {
-                let x = r.right() - 14.0;
-                let dw = ui.painter().layout_no_wrap(format!("−{}", fi.del), egui::FontId::monospace(11.5), BAD).size().x;
-                ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::RIGHT_CENTER, format!("−{}", fi.del), egui::FontId::monospace(11.5), BAD);
-                ui.painter().text(egui::pos2(x - dw - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, format!("+{}", fi.add), egui::FontId::monospace(11.5), OK);
-            }
-            text = if demo { Some(Arc::new(crate::ui::demo::DEMO_DIFF.to_string())) } else { self.b.git_file_diff(project, &pick, st) };
-        }
+        if !self.git.history { self.git_nothing(ui, snap, project, st, now, op, chats); return; }
+        let Some(c) = log.and_then(|l| l.iter().find(|c| self.git.commit.as_ref().is_some_and(|(_, s)| *s == c.sha))) else { return };
+        egui::Frame::new().inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 10 }).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(&c.subject).font(semibold(14.5)).color(TEXT)).wrap());
+            ui.label(RichText::new(format!("{} · {} · {}{}", c.author, c.short, crate::git::ago(now, c.at), if !c.pushed && st.upstream { " · only on this PC, not pushed" } else { "" })).size(11.5).color(DIM));
+            if !c.body.is_empty() { ui.add_space(4.0); ui.add(egui::Label::new(RichText::new(&c.body).size(12.0).color(alpha(TEXT, 0.85))).wrap()); }
+        });
+        let text = if demo { Some(Arc::new(crate::ui::demo::DEMO_DIFF.to_string())) } else { self.b.git_show(project, &c.sha) };
         let Some(text) = text else { ui.horizontal(|ui| { ui.add_space(14.0); ui.spinner(); ui.label(RichText::new("Reading the diff…").size(12.0).color(DIM)); }); return };
-        let key = Arc::as_ptr(&text) as usize;
-        // One file's diff already has its path in the header above: no file row for it.
-        let one_file = !self.git.history;
-        let rows = match &self.git.rows { Some((k, r)) if *k == key => r.clone(), _ => { let r: Arc<Vec<DRow>> = Arc::new(diff_rows(&text).into_iter().filter(|r| !(one_file && matches!(r, DRow::File(_)))).collect()); self.git.rows = Some((key, r.clone())); r } };
-        diff_view(ui, &rows, ("git-diff", project, key));
+        let rows = self.diff_rows_for(&text, false);
+        diff_view(ui, &rows, ("git-diff", project, Arc::as_ptr(&text) as usize));
     }
 
     /// Nothing to commit: like GitHub Desktop's "No local changes", the next useful steps as cards.
