@@ -83,11 +83,10 @@ pub(super) fn wrap_id(project: &str, b: &crate::board::Board, i: usize) -> Strin
     format!("{project}|{}|{:x}", crate::board::stage_key(b, i), reply_key(&titles))
 }
 
-/// What the plan limits mean for the boards. A limit that just reset (stale) holds nothing.
-pub(super) fn limits_pause(l: &crate::usage::Limits) -> Option<crate::board::Pause> {
-    let w = |x: &Option<crate::usage::Limit>| x.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
-    crate::board::pause(w(&l.five_hour), w(&l.seven_day))
-}
+/// What the plan limits mean for the boards: nothing. The 90% start pause was turned off (user, 2026-12-15): board steps always start;
+/// a chat that really hits a limit still stops and is continued after the reset. To bring it back:
+/// `crate::board::pause(w(&l.five_hour), w(&l.seven_day))` with `w` = the non-stale `(pct, resets_at)` of a limit.
+pub(super) fn limits_pause(_l: &crate::usage::Limits) -> Option<crate::board::Pause> { None }
 /// Chats of `project` (in the project or their step's worktree) started for a step that's no longer on its board stop counting
 /// as that step's chats, so a later step with the same number starts clean. Also catches boards cleared before this existed.
 pub(super) fn board_detach(b: &Backend, project: &str) {
