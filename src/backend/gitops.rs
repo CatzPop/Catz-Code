@@ -7,7 +7,9 @@ use crate::git;
 
 /// What the Git pane's buttons ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change with this message */ Commit(String), /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>), /** undo the last commit, keep its changes (never a pushed one) */ Undo }
+pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change with this message */ Commit(String), /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>), /** undo the last commit, keep its changes (never a pushed one) */ Undo,
+    /** switch to this branch (`git::Branch.name`; `remote` = only on the remote, becomes a local one) */ Switch(String, bool), /** start a new branch here and switch to it */ NewBranch(String),
+    /** merge branch `from` into `into` (in a side copy unless `into` is the current branch), push `into` after when `push` */ MergeInto { from: String, into: String, push: bool } }
 
 /// What the Git pane shows beyond `git::Status`: per changed file its mark and line counts. `sig` = the status it was made for.
 #[derive(Clone, Debug)]
@@ -25,6 +27,9 @@ static LOGS: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<V
 static SHOWS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<Arc<String>>>>> = std::sync::LazyLock::new(Default::default);
 /// When the open Git pane last asked for a fresh status of its project (so the counts are seconds old, not the tick's 10-30 s).
 static WATCHED: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> = std::sync::LazyLock::new(Default::default);
+/** The branch menu's branches per project (status sig, read time) and the merge card's previews ((project, from, into) -> sig, preview or error). */
+static BRANCHES: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Branch>>)>>>> = std::sync::LazyLock::new(Default::default);
+static PREVIEWS: std::sync::LazyLock<Mutex<HashMap<(String, String, String), Slot<(u64, Instant, Arc<Result<git::MergePreview, String>>)>>>> = std::sync::LazyLock::new(Default::default);
 const WATCH_EVERY: Duration = Duration::from_secs(3);
 const LOG_LEN: usize = 60;
 /// How long what the pane shows may be before it is read again (a file edited again changes no status, only its diff).
@@ -175,6 +180,52 @@ impl Backend {
         have
     }
 
+    /// The project's branches for the branch menu and merge card (None until the first read). Re-read when the status changed or after 15 s.
+    pub fn git_branches(&self, project: &str, st: &git::Status) -> Option<Arc<Vec<git::Branch>>> {
+        let sig = status_sig(st);
+        let (have, start) = {
+            let mut m = BRANCHES.lock().unwrap();
+            let slot = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false });
+            let stale = slot.value.as_ref().is_none_or(|(s, at, _)| *s != sig || at.elapsed() > Duration::from_secs(15));
+            let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
+            if start { slot.busy = true; }
+            (slot.value.as_ref().map(|v| v.2.clone()), start)
+        };
+        if start {
+            let (me, p) = (self.arc(), project.to_string());
+            std::thread::spawn(move || {
+                let v = git::branches(&p);
+                BRANCHES.lock().unwrap().insert(p, Slot { value: Some((sig, Instant::now(), Arc::new(v))), busy: false });
+                (me.repaint)();
+            });
+        }
+        have
+    }
+
+    /// What merging `from` into `into` would bring (the merge card), read on a thread; re-read when the status changed or after 15 s.
+    pub fn git_merge_preview(&self, project: &str, from: &str, into: &str, st: &git::Status) -> Option<Arc<Result<git::MergePreview, String>>> {
+        let sig = status_sig(st);
+        let key = (project.to_string(), from.to_string(), into.to_string());
+        let (have, start) = {
+            let mut m = PREVIEWS.lock().unwrap();
+            if m.len() > 12 && !m.contains_key(&key) { m.clear(); }
+            let slot = m.entry(key.clone()).or_insert(Slot { value: None, busy: false });
+            let stale = slot.value.as_ref().is_none_or(|(s, at, _)| *s != sig || at.elapsed() > Duration::from_secs(15));
+            let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
+            if start { slot.busy = true; }
+            (slot.value.as_ref().map(|v| v.2.clone()), start)
+        };
+        if start {
+            let me = self.arc();
+            std::thread::spawn(move || {
+                let r = git::merge_preview(&key.0, &key.1, &key.2, 8);
+                PREVIEWS.lock().unwrap().insert(key, Slot { value: Some((sig, Instant::now(), Arc::new(r))), busy: false });
+                (me.repaint)();
+            });
+        }
+        have
+    }
+
     /// The patch of one commit (read once on a thread; a commit never changes).
     pub fn git_show(&self, project: &str, sha: &str) -> Option<Arc<String>> {
         let key = (project.to_string(), sha.to_string());
@@ -222,7 +273,7 @@ impl Backend {
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) => "Committing…", GitOp::Undo => "Undoing…" };
+        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
         (self.repaint)();
         let (me, p) = (self.arc(), project.to_string());
@@ -234,6 +285,9 @@ impl Backend {
                 GitOp::Merge => git::merge(&p).map(|_| "Merged".into()),
                 GitOp::Commit(msg) => git::commit_all(&p, msg).map(|l| format!("Committed {l}")),
                 GitOp::CommitPaths(msg, paths) => git::commit_paths(&p, msg, paths).map(|l| format!("Committed {l}")),
+                GitOp::Switch(name, remote) => git::switch(&p, name, *remote).map(|_| format!("Switched to {}", if *remote { name.split_once('/').map_or(name.as_str(), |x| x.1) } else { name })),
+                GitOp::NewBranch(name) => git::new_branch(&p, name).map(|_| format!("Made branch {} and switched to it", name.trim())),
+                GitOp::MergeInto { from, into, push } => { let cur = me.git_out.lock().unwrap().1.get(&p).map(|s| s.branch.clone()).unwrap_or_default(); git::merge_branch(&p, from, into, &cur, *push) }
                 GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(&p).is_none_or(|s| s.upstream); git::undo_last(&p, up).map(|s| format!("Undid \"{s}\"; its changes are back in the list")) }
             };
             me.git_busy.lock().unwrap().remove(&p);

@@ -280,6 +280,16 @@ pub(super) fn demo_git(snap: &mut Snapshot) {
     *snap = d;
 }
 
+/// The demo repo's branches (branch menu, merge card).
+pub(crate) fn demo_git_branches(now: f64) -> Vec<crate::git::Branch> {
+    let b = |name: &str, remote: bool, h: f64, current: bool, upstream: bool| crate::git::Branch { name: name.into(), remote, at: (now - h * 3_600_000.0) as u64, current, upstream };
+    vec![b("master", false, 0.2, true, true), b("release", false, 50.0, false, true), b("feature/erosion", false, 72.0, false, false), b("fix/wall-jump", false, 170.0, false, false), b("origin/ui-rework", true, 120.0, false, false)]
+}
+/// What the demo's merge card shows.
+pub(crate) fn demo_git_preview() -> crate::git::MergePreview {
+    crate::git::MergePreview { count: 4, subjects: ["feat(world): erosion stops after MAX_STEPS", "fix(player): wall jump keeps its height on slopes", "feat(ui): inventory grid with drag and drop", "chore: bump noise to 0.9"].iter().map(|s| s.to_string()).collect(), conflicts: Some(vec![]) }
+}
+
 /// Marks and line counts for the demo's changed files (what the backend reads from git for a real repo).
 pub(crate) fn demo_git_info(files: &[String]) -> HashMap<String, crate::git::FileInfo> {
     files.iter().enumerate().map(|(i, f)| {
