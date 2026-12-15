@@ -30,6 +30,9 @@ fn cut_tail(code: &str, hide: usize) -> &str {
 }
 
 impl CodeUi {
+    /// Drop a chat's typing state once its live call is gone (the next call types from the start).
+    pub fn forget_typed(&mut self, chat: &str) { self.typed.remove(chat); }
+
     /// The live call as far as it has been typed out (a copy with the untyped tail cut off). Asks for frames until it has caught up.
     fn typed(&mut self, ui: &egui::Ui, chat: &str, l: &crate::chat::LiveView) -> crate::chat::LiveView {
         let now = ui.input(|i| i.time);
@@ -70,7 +73,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let edits: &[Edit] = snap.code.get(chat).map_or(&none[..], |e| &e[..]);
     let mut files = crate::code::files(edits);
     // The file being written right now, before the transcript has the call: at the top of the list.
-    let live = live.filter(|l| l.path.is_some() && matches!(l.name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit"));
+    let live = live.filter(|l| writes_file(l));
     if live.is_none() { st.typed.remove(chat); }
     let typed = live.map(|l| st.typed(ui, chat, l));
     let live = typed.as_ref();
@@ -181,15 +184,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                         let p = ui.painter();
                         let y = r.center().y;
                         let num = |v: Option<usize>, x: f32| if let Some(n) = v { p.text(egui::pos2(r.left() + x, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), DIM2); };
-                        let code = |sign: char, text: &str, tint: Option<Color32>, cursor: bool| {
-                            let (fg, sc) = match sign { '-' => (Color32::from_rgb(0xf0, 0xc0, 0xc0), BAD), '+' => (TEXT, OK), _ => (DIM, DIM2) };
-                            if let Some(c) = tint { p.rect_filled(r, 0.0, c); }
-                            p.text(egui::pos2(r.left() + gutter, y), egui::Align2::LEFT_CENTER, sign.to_string(), font.clone(), sc);
-                            let g = p.layout_no_wrap(text.replace('\t', "    "), font.clone(), fg);
-                            let x = r.left() + gutter + 16.0;
-                            p.galley(egui::pos2(x, y - g.size().y / 2.0), g.clone(), fg);
-                            if cursor && (t * 2.0) as i64 % 2 == 0 { p.rect_filled(egui::Rect::from_min_size(egui::pos2(x + g.size().x + 1.0, y - 7.0), Vec2::new(7.0, 14.0)), 0.0, ACCENT); }
-                        };
+                        let code = |sign: char, text: &str, tint: Option<Color32>, cursor: bool| code_line(p, r, &font, gutter, sign, text, tint, cursor && (t * 2.0) as i64 % 2 == 0);
                         match row {
                             Row::Head(e) => {
                                 p.rect_filled(r, 0.0, PANEL2);
@@ -229,6 +224,56 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
             });
         });
     });
+}
+
+/// One editor line of a diff in row `r`: tint, sign at `gutter`, the code after it, and the typing cursor when `cursor`.
+#[allow(clippy::too_many_arguments)]
+fn code_line(p: &egui::Painter, r: egui::Rect, font: &egui::FontId, gutter: f32, sign: char, text: &str, tint: Option<Color32>, cursor: bool) {
+    let y = r.center().y;
+    let (fg, sc) = match sign { '-' => (Color32::from_rgb(0xf0, 0xc0, 0xc0), BAD), '+' => (TEXT, OK), _ => (DIM, DIM2) };
+    if let Some(c) = tint { p.rect_filled(r, 0.0, c); }
+    p.text(egui::pos2(r.left() + gutter, y), egui::Align2::LEFT_CENTER, sign.to_string(), font.clone(), sc);
+    let g = p.layout_no_wrap(text.replace('\t', "    "), font.clone(), fg);
+    let x = r.left() + gutter + 16.0;
+    p.galley(egui::pos2(x, y - g.size().y / 2.0), g.clone(), fg);
+    if cursor { p.rect_filled(egui::Rect::from_min_size(egui::pos2(x + g.size().x + 1.0, y - 7.0), Vec2::new(7.0, 14.0)), 0.0, ACCENT); }
+}
+
+/// Lines of the live call the chat feed shows (the newest; the Code tab has all of it).
+const FEED_LINES: usize = 14;
+
+/// Whether a live call writes a file (what the Code tab and the chat feed stream).
+pub fn writes_file(l: &crate::chat::LiveView) -> bool { l.path.is_some() && matches!(l.name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit") }
+
+/// The file Claude is writing right now, typed out in a small editor box at the end of the chat feed (the same typing as the
+/// Code tab, sharing its state): a header line, then the newest `FEED_LINES` lines with the cursor at the end.
+pub fn live_box(ui: &mut egui::Ui, st: &mut CodeUi, chat: &str, cwd: &str, l: &crate::chat::LiveView, w: f32) {
+    let v = st.typed(ui, chat, l);
+    let numbered = matches!(v.name.as_str(), "Write" | "NotebookEdit");
+    let mut rows: Vec<(char, &str, Option<usize>, bool)> = vec![];
+    if let Some(old) = &v.old { for t in old.split('\n') { rows.push(('-', t, None, false)); } }
+    let n = v.code.split('\n').count();
+    for (j, t) in v.code.split('\n').enumerate() { rows.push(('+', t, numbered.then_some(v.first + j), j + 1 == n && v.written.is_none())); }
+    let rows = &rows[rows.len().saturating_sub(FEED_LINES)..];
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, ROW * (rows.len() + 1) as f32 + 8.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let t = animate(ui, rect);
+    p.rect(rect, 8.0, PANEL, Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
+    let head = egui::Rect::from_min_size(rect.min + Vec2::new(1.0, 1.0), Vec2::new(w - 2.0, ROW + 3.0));
+    p.rect_filled(head, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, alpha(BUSY, 0.14));
+    let y = head.center().y;
+    if (t * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(head.left() + 12.0, y), 3.5, BUSY); }
+    let secs = ((now_ms() - v.written.unwrap_or(v.started)) / 1000.0).max(0.0);
+    let verb = match (v.name.as_str(), v.written.is_none()) { ("Write", true) => "Writing", (_, true) => "Editing", _ => "Saving" };
+    let path = crate::code::short_path(v.path.as_deref().unwrap_or(""), cwd);
+    p.text(egui::pos2(head.left() + 24.0, y), egui::Align2::LEFT_CENTER, format!("{verb} {path}  ·  {} lines  ·  {}", v.lines, fmt_dur(secs)), egui::FontId::proportional(11.5), TEXT);
+    let font = egui::FontId::monospace(12.0);
+    let gutter = 44.0;
+    for (i, (sign, text, num, last)) in rows.iter().enumerate() {
+        let r = egui::Rect::from_min_size(egui::pos2(rect.left() + 1.0, head.bottom() + 2.0 + i as f32 * ROW), Vec2::new(w - 2.0, ROW));
+        if let Some(n) = num { p.text(egui::pos2(r.left() + 36.0, r.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), DIM2); }
+        code_line(&p, r, &font, gutter, *sign, text, Some(if *sign == '-' { alpha(BAD, 0.12) } else { alpha(OK, 0.10) }), *last && (t * 2.0) as i64 % 2 == 0);
+    }
 }
 
 #[cfg(test)]
