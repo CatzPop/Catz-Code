@@ -564,10 +564,11 @@ pub fn lock_icon(ui: &mut egui::Ui, color: Color32) {
 }
 
 /// Board tab: project colour dot · name · done/total · badge (count of tasks that need you, or are running). `on` = the board being shown.
-pub fn board_tab(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, total: usize, on: bool, badge: Option<(usize, Color32)>) -> Response {
+/// `caret`: a small ▾ at the end (the tab opens the board switcher).
+pub fn board_tab(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, total: usize, on: bool, badge: Option<(usize, Color32)>, caret: bool) -> Response {
     let g = ui.painter().layout_no_wrap(name.to_string(), if on { semibold(13.0) } else { FontId::proportional(13.0) }, TEXT);
     let cg = ui.painter().layout_no_wrap(format!("{done}/{total}"), FontId::proportional(11.5), DIM2);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0 + 8.0 + 8.0 + g.size().x + 8.0 + cg.size().x + if badge.is_some() { 24.0 } else { 0.0 } + 12.0, 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0 + 8.0 + 8.0 + g.size().x + 8.0 + cg.size().x + if badge.is_some() { 24.0 } else { 0.0 } + if caret { 16.0 } else { 0.0 } + 12.0, 34.0), Sense::click());
     let p = ui.painter();
     let hov = resp.hovered();
     p.rect(rect, 17.0, if on { alpha(color, 0.2) } else if hov { white(0.04) } else { Color32::TRANSPARENT }, Stroke::new(if on { 1.5 } else { 1.0 }, if on { color } else if hov { LINE2 } else { LINE }), egui::StrokeKind::Inside);
@@ -581,6 +582,10 @@ pub fn board_tab(ui: &mut egui::Ui, name: &str, color: Color32, done: usize, tot
         let r = egui::Rect::from_min_size(Pos2::new(bx, y - 8.5), Vec2::new(17.0, 17.0));
         p.rect_filled(r, 8.5, col);
         p.text(r.center(), egui::Align2::CENTER_CENTER, n.min(99).to_string(), bold(10.5), Color32::from_rgb(0x14, 0x10, 0x06));
+    }
+    if caret {
+        let c = Pos2::new(rect.right() - 17.0, y + 1.0);
+        p.add(egui::Shape::convex_polygon(vec![Pos2::new(c.x - 4.0, c.y - 2.5), Pos2::new(c.x + 4.0, c.y - 2.5), Pos2::new(c.x, c.y + 2.5)], if hov { TEXT } else { DIM }, Stroke::NONE));
     }
     if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
     resp
