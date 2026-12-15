@@ -123,8 +123,13 @@ impl Ui {
         let area = ui.ctx().content_rect().size();
         // One fixed size for every tab: switching tabs never resizes or moves the window (a longer tab scrolls).
         let (w, h) = (460.0_f32.min(area.x - 60.0).max(240.0), 500.0_f32.min(area.y - 150.0).max(120.0));
-        egui::Window::new(RichText::new("Settings").font(semibold(15.0))).id(egui::Id::unique("settings_win")).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+        // Own title row instead of egui's title bar: its close cross is a ~14 px target; ours is a full-size button.
+        egui::Window::new("Settings").id(egui::Id::unique("settings_win")).title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
             ui.set_width(w);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").font(semibold(15.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if button(ui, "✕", Btn::Ghost, false).on_hover_text("Close").clicked() { open = false; } });
+            });
             ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; for (i, n) in ["General", "Phone", "API key"].into_iter().enumerate() { if seg_item(ui, n, tab == i, None).clicked() { tab = i; } } });
             ui.separator();
             egui::ScrollArea::vertical().id_salt(("settings_scroll", tab)).auto_shrink([false, false]).max_height(h).min_scrolled_height(h).show(ui, |ui| {
