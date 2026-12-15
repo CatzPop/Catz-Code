@@ -200,7 +200,7 @@ Each step must fit in one session.
 
 Stages are how the board saves time: every step of a stage starts at the same moment, each in its own chat, and the next stage starts by itself when all of them are done. A board of one-step stages runs one chat at a time and wastes that. So plan for width, not a list in order:
 1. Cut the work into steps that each own their files (by module, screen, system or asset). If two steps would edit the same file, merge them or move the shared part into its own earlier step.
-2. Put every step in the EARLIEST stage it can run in. It goes in a later stage only when it needs the finished result of an earlier step, or edits a file a step of that stage also edits. Being later in the plan, or a different topic, is not a reason.
+2. Put every step in the earliest stage that hasn't started yet and that it can run in. It goes in a later stage only when it needs the finished result of an earlier step, or edits a file a step of that stage also edits. Being later in the plan, or a different topic, is not a reason.
 3. Give each step its exact `Files:` line, and `Needs:` only for the steps whose result it really uses, not the whole stage before it. Use as few stages as you can. A stage with one step is right only when that step really waits on the stage before it or the rest waits on it; say in its text what it waits on.
 On a board where work has started, a new step may join only a stage whose steps are all still [ ]; otherwise it goes in a new stage after it (the board never starts a step added to a stage that already began). A stage heading is a line starting `# Stage` (one #, never `## [`). A board without stage headings runs its steps strictly in order, one at a time.";
 
@@ -208,7 +208,7 @@ On a board where work has started, a new step may join only a stage whose steps 
 pub fn system_note() -> String {
     format!("This dashboard keeps a task board per project for work that spans several sessions. {FORMAT}\n\
 When the user says something like \"do step 3\" or \"work on board step 3\", read that step in BOARD.md and do it as if its text were their prompt: \
-change its heading to [~] when you start and to [x] only when it's finished and verified. \
+change its heading to [~] when you start. [x] = the work this step still owns is done and verified. Any leftover work is a new step, and that new step now owns it. \
 When asked to plan work that will take several sessions, write the steps to the board instead of giving prompts to paste. {UNFINISHED}")
 }
 
