@@ -98,11 +98,13 @@ pub fn partial_str(json: &str, key: &str) -> Option<String> {
 impl LiveTool {
     /// None = nothing worth showing for this tool (yet).
     pub fn view(&self) -> Option<LiveView> {
-        let code = live_field(&self.name).iter().find_map(|k| partial_str(&self.json, k))?;
+        let edit = self.name == "Edit" || self.name == "MultiEdit";
+        // An Edit shows the text it replaces while that streams, before the new text starts.
+        let code = live_field(&self.name).iter().find_map(|k| partial_str(&self.json, k)).or_else(|| (edit && partial_str(&self.json, "old_string").is_some()).then(String::new))?;
         let all: Vec<&str> = code.split('\n').collect();
         let lines = all.len();
         let first = lines.saturating_sub(LIVE_LINES);
-        let old = if self.name == "Edit" || self.name == "MultiEdit" { partial_str(&self.json, "old_string").map(|o| o.split('\n').take(6).collect::<Vec<_>>().join("\n")) } else { None };
+        let old = if edit { partial_str(&self.json, "old_string").map(|o| o.split('\n').take(6).collect::<Vec<_>>().join("\n")) } else { None };
         let path = partial_str(&self.json, "file_path").or_else(|| partial_str(&self.json, "notebook_path")).filter(|p| !p.is_empty());
         Some(LiveView { id: self.id.clone(), name: self.name.clone(), path, code: all[first..].join("\n"), first: first + 1, lines, old, started: self.started, written: self.written })
     }
@@ -913,5 +915,14 @@ mod tests {
         let v = t.view().unwrap();
         assert_eq!((v.first, v.lines, v.code.lines().count()), (n - LIVE_LINES + 1, n, LIVE_LINES));
         assert!(v.code.ends_with(&format!("line {n}")));
+    }
+
+    #[test]
+    fn live_edit_shows_the_old_text_before_the_new_starts() {
+        let t = LiveTool { name: "Edit".into(), json: r#"{"file_path":"a.rs","old_string":"let x = 1;\nlet y"#.into(), ..Default::default() };
+        let v = t.view().expect("an Edit is shown while its old text streams");
+        assert_eq!((v.code.as_str(), v.old.as_deref(), v.path.as_deref()), ("", Some("let x = 1;\nlet y"), Some("a.rs")));
+        let t = LiveTool { name: "Edit".into(), json: r#"{"file_path":"a.rs","old_str"#.into(), ..Default::default() };
+        assert!(t.view().is_none(), "nothing to show yet");
     }
 }

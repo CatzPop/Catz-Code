@@ -823,6 +823,7 @@ impl Backend {
     /// Feeds of the chats open in the panes (rebuilt when their change key moved); feeds of chats no longer open are dropped.
     /// Returns the keys joined, so the UI only repaints when something moved.
     pub(super) fn build_feed(&self) -> String {
+        let _one = self.feed_lock.lock().unwrap();
         let ids = self.selected.lock().unwrap().clone();
         self.feeds.write().unwrap().retain(|k, _| ids.contains(k));
         self.feed_key.lock().unwrap().retain(|k, _| ids.contains(k));
