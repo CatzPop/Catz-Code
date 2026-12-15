@@ -9,7 +9,8 @@ use crate::git;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change with this message */ Commit(String), /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>), /** undo the last commit, keep its changes (never a pushed one) */ Undo,
     /** switch to this branch (`git::Branch.name`; `remote` = only on the remote, becomes a local one) */ Switch(String, bool), /** start a new branch here and switch to it */ NewBranch(String),
-    /** merge branch `from` into `into` (in a side copy unless `into` is the current branch), push `into` after when `push` */ MergeInto { from: String, into: String, push: bool } }
+    /** merge branch `from` into `into` (in a side copy unless `into` is the current branch), push `into` after when `push` */ MergeInto { from: String, into: String, push: bool },
+    /** this commit (`Commit` / `CommitPaths`), then push when it worked */ CommitPush(Box<GitOp>) }
 
 /// What the Git pane shows beyond `git::Status`: per changed file its mark and line counts. `sig` = the status it was made for.
 #[derive(Clone, Debug)]
@@ -273,27 +274,33 @@ impl Backend {
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
+        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
         (self.repaint)();
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
-            let r: Result<String, String> = match &op {
-                GitOp::Fetch => git::fetch(&p, false).map(|_| "Fetched".into()),
-                GitOp::Push => git::push(&p).map(|_| "Pushed".into()),
-                GitOp::Pull => git::pull(&p).map(|_| "Pulled".into()),
-                GitOp::Merge => git::merge(&p).map(|_| "Merged".into()),
-                GitOp::Commit(msg) => git::commit_all(&p, msg).map(|l| format!("Committed {l}")),
-                GitOp::CommitPaths(msg, paths) => git::commit_paths(&p, msg, paths).map(|l| format!("Committed {l}")),
-                GitOp::Switch(name, remote) => git::switch(&p, name, *remote).map(|_| format!("Switched to {}", if *remote { name.split_once('/').map_or(name.as_str(), |x| x.1) } else { name })),
-                GitOp::NewBranch(name) => git::new_branch(&p, name).map(|_| format!("Made branch {} and switched to it", name.trim())),
-                GitOp::MergeInto { from, into, push } => { let cur = me.git_out.lock().unwrap().1.get(&p).map(|s| s.branch.clone()).unwrap_or_default(); git::merge_branch(&p, from, into, &cur, *push) }
-                GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(&p).is_none_or(|s| s.upstream); git::undo_last(&p, up).map(|s| format!("Undid \"{s}\"; its changes are back in the list")) }
-            };
+            let r = git_exec(&me, &p, &op);
             me.git_busy.lock().unwrap().remove(&p);
             me.git_refresh(&p);
             match r { Ok(t) => me.toast(clip(&t, 120), false), Err(e) => me.toast(clip(&format!("git: {e}"), 300), true) }
         });
+    }
+}
+
+/// Run one of the Git pane's actions (on a backend thread). Ok = the toast's text.
+fn git_exec(me: &Backend, p: &str, op: &GitOp) -> Result<String, String> {
+    match op {
+        GitOp::Fetch => git::fetch(p, false).map(|_| "Fetched".into()),
+        GitOp::Push => git::push(p).map(|_| "Pushed".into()),
+        GitOp::Pull => git::pull(p).map(|_| "Pulled".into()),
+        GitOp::Merge => git::merge(p).map(|_| "Merged".into()),
+        GitOp::Commit(msg) => git::commit_all(p, msg).map(|l| format!("Committed {l}")),
+        GitOp::CommitPaths(msg, paths) => git::commit_paths(p, msg, paths).map(|l| format!("Committed {l}")),
+        GitOp::CommitPush(c) => { let done = git_exec(me, p, c)?; git::push(p).map(|_| format!("{done} and pushed it")).map_err(|e| format!("{done}, but the push failed: {}", e.lines().next().unwrap_or(""))) }
+        GitOp::Switch(name, remote) => git::switch(p, name, *remote).map(|_| format!("Switched to {}", if *remote { name.split_once('/').map_or(name.as_str(), |x| x.1) } else { name })),
+        GitOp::NewBranch(name) => git::new_branch(p, name).map(|_| format!("Made branch {} and switched to it", name.trim())),
+        GitOp::MergeInto { from, into, push } => { let cur = me.git_out.lock().unwrap().1.get(p).map(|s| s.branch.clone()).unwrap_or_default(); git::merge_branch(p, from, into, &cur, *push) }
+        GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(p).is_none_or(|s| s.upstream); git::undo_last(p, up).map(|s| format!("Undid \"{s}\"; its changes are back in the list")) }
     }
 }
 
