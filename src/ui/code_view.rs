@@ -4,9 +4,52 @@
 use super::*;
 use crate::code::{Edit, FileSum, State};
 
-/// View state kept between frames: the file the user picked per chat (None = follow the file Claude works on).
+/// View state kept between frames: the file the user picked per chat (None = follow the file Claude works on),
+/// and how far the live call has been typed out per chat.
 #[derive(Clone, Debug, Default)]
-pub struct CodeUi { pub pick: HashMap<String, String> }
+pub struct CodeUi { pub pick: HashMap<String, String>, typed: HashMap<String, Typed> }
+
+/// The live call typed out character by character: (tool_use id, characters shown, last frame's time in s).
+#[derive(Clone, Debug, Default)]
+struct Typed { id: String, shown: f64, t: f64 }
+
+/// Typing speed floor (characters a second) and how far behind Claude the typing may fall (s): it speeds up to stay within that.
+const TYPE_CPS: f64 = 90.0;
+const TYPE_LAG: f64 = 0.35;
+
+/// Characters shown after `dt` seconds, typing toward `total` (pure).
+fn type_step(shown: f64, total: usize, dt: f64) -> f64 {
+    let left = (total as f64 - shown).max(0.0);
+    (shown + (left / TYPE_LAG).max(TYPE_CPS) * dt.max(0.0)).min(total as f64)
+}
+
+/// `code` without its last `hide` characters.
+fn cut_tail(code: &str, hide: usize) -> &str {
+    if hide == 0 { return code; }
+    match code.char_indices().rev().nth(hide - 1) { Some((i, _)) => &code[..i], None => "" }
+}
+
+impl CodeUi {
+    /// The live call as far as it has been typed out (a copy with the untyped tail cut off). Asks for frames until it has caught up.
+    fn typed(&mut self, ui: &egui::Ui, chat: &str, l: &crate::chat::LiveView) -> crate::chat::LiveView {
+        let now = ui.input(|i| i.time);
+        let t = self.typed.entry(chat.to_string()).or_default();
+        // A new call (or MultiEdit's next edit, shorter than what was shown): type from the start, unless the tab opened on a call
+        // already well under way, which shows as it is.
+        if t.id != l.id || t.shown > l.total as f64 { *t = Typed { id: l.id.clone(), shown: if t.id != l.id && l.total > 400 { l.total as f64 } else { 0.0 }, t: now }; }
+        t.shown = type_step(t.shown, l.total, now - t.t);
+        t.t = now;
+        let hide = l.total - (t.shown as usize).min(l.total);
+        let mut v = l.clone();
+        if hide > 0 {
+            v.code = cut_tail(&l.code, hide).to_string();
+            v.lines = l.lines - l.code.matches('\n').count() + v.code.matches('\n').count();
+            v.written = None; // still typing: the cursor stays
+            ui.ctx().request_repaint();
+        }
+        v
+    }
+}
 
 const ROW: f32 = 18.0;
 const LIST_W: f32 = 250.0;
@@ -29,6 +72,9 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let mut files = crate::code::files(edits);
     // The file being written right now, before the transcript has the call: at the top of the list.
     let live = live.filter(|l| l.path.is_some() && matches!(l.name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit"));
+    if live.is_none() { st.typed.remove(chat); }
+    let typed = live.map(|l| st.typed(ui, chat, l));
+    let live = typed.as_ref();
     if let Some(l) = live { let p = l.path.clone().unwrap_or_default(); if let Some(i) = files.iter().position(|f| key(&f.path) == key(&p)) { let f = files.remove(i); files.insert(0, FileSum { running: true, ..f }); } else { files.insert(0, FileSum { path: p, running: true, ..Default::default() }); } }
     if files.is_empty() {
         ui.add_space(6.0);
@@ -181,4 +227,21 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_keeps_up_and_cuts_on_char_boundaries() {
+        // A small backlog types at the floor speed; a big one catches up within the lag.
+        assert!((type_step(0.0, 10, 0.05) - TYPE_CPS * 0.05).abs() < 1e-9);
+        assert!(type_step(0.0, 1000, TYPE_LAG) >= 1000.0 * 0.99);
+        assert_eq!(type_step(5.0, 10, 10.0), 10.0, "never past what was written");
+        assert_eq!(type_step(5.0, 10, -1.0), 5.0);
+        assert_eq!(cut_tail("ab\néz", 0), "ab\néz");
+        assert_eq!(cut_tail("ab\néz", 2), "ab\n");
+        assert_eq!(cut_tail("ab\néz", 9), "");
+    }
 }
