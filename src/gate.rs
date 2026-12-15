@@ -375,7 +375,8 @@ pub enum Triage {
 /// A step its chat already ticked off goes back to "in progress" when the gate stops on it for the user with the work unproven: the reviewer
 /// asked for a look, or its check failed and wasn't sent back for a fix (a flaky failure that came twice). Else the next stage would start on it.
 pub fn reopens(action: &Action, verdict: Option<&Verdict>, triage: Option<&Triage>, check_failed: bool) -> bool {
-    matches!(action, Action::Pause { .. }) && (matches!(verdict, Some(Verdict::Review(_) | Verdict::Doubt(_))) || (check_failed && matches!(triage, Some(Triage::Flaky(_)))))
+    // (A doubt that goes back to the chat reopens too: the message may be held by the plan limit, and the step must not stay ticked meanwhile.)
+    matches!(action, Action::Ask { .. }) || matches!(action, Action::Pause { .. }) && (matches!(verdict, Some(Verdict::Review(_) | Verdict::Doubt(_))) || (check_failed && matches!(triage, Some(Triage::Flaky(_)))))
 }
 
 /// A failure that looks like no code's fault is run again this many times (per fix round) before the step waits for the user.
@@ -520,7 +521,7 @@ mod tests {
         // The first doubt is the chat's to answer, at any effort and with every fix round used: it costs neither.
         let act = with(&a, Some(&ok));
         assert!(matches!(&act, Action::Ask { prompt } if prompt.contains("never says the tiers were done")), "{act:?}");
-        assert!(!reopens(&act, Some(&doubt), None, false));
+        assert!(reopens(&act, Some(&doubt), None, false));
         a.apply(&act);
         assert_eq!((a.asks, a.fixes, a.effort.as_deref()), (1, MAX_FIX_ROUNDS, Some("xhigh")));
         // Still there after the chat's answer: the step waits for the user, worded as a review, and opens again.
