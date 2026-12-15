@@ -1,7 +1,7 @@
 // Phone view: a small web page on the home Wi-Fi to run the dashboard from a phone: see every project and chat live,
 // start new chats, type to existing ones, answer permission prompts and questions, and stop a turn.
 // It runs inside the dashboard process, so it stops when the dashboard quits (the X button only hides to the tray).
-// Safety: only LAN/loopback peers, a random token on every request (POSTs must send it in an X-Token header with a
+// Safety: only LAN/loopback/Tailscale peers, a random token on every request (POSTs must send it in an X-Token header with a
 // JSON body, which a cross-site page can't do without a CORS preflight we never answer), only ids in the current
 // snapshot, folders only from the dashboard's project list, modes/models only from the UI's lists, small bodies.
 // Release builds use panic = "abort", so nothing here may panic on request data: no unwrap/indexing on input.
@@ -84,7 +84,19 @@ pub fn lan_ip() -> Option<Ipv4Addr> {
     match s.local_addr().ok()?.ip() { IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip), _ => None }
 }
 
+/// Tailscale's private-network ranges: 100.64.0.0/10 (IPv4) and fd7a:115c:a1e0::/48 (IPv6). Only your own signed-in devices get these.
+fn tailscale_v4(v: Ipv4Addr) -> bool { let o = v.octets(); o[0] == 100 && (o[1] & 0xC0) == 64 }
+fn tailscale_v6(v: std::net::Ipv6Addr) -> bool { let s = v.segments(); s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0 }
+
+/// This PC's Tailscale address, if Tailscale is up (routes to its 100.100.100.100 service address go out the Tailscale interface).
+pub fn tailscale_ip() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("100.100.100.100:53").ok()?;
+    match s.local_addr().ok()?.ip() { IpAddr::V4(ip) if tailscale_v4(ip) => Some(ip), _ => None }
+}
+
 pub fn phone_url(port: u16, token: &str) -> Option<String> { lan_ip().map(|ip| format!("http://{ip}:{port}/?t={token}")) }
+pub fn tailscale_url(port: u16, token: &str) -> Option<String> { tailscale_ip().map(|ip| format!("http://{ip}:{port}/?t={token}")) }
 pub fn pair_url(port: u16, token: &str) -> String { format!("http://127.0.0.1:{port}/pair?t={token}") }
 
 /// Open the QR-code page in the PC's browser.
@@ -100,8 +112,18 @@ pub fn open_pair_page(port: u16) {
 
 fn lan_peer(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
-        IpAddr::V6(v) => v.is_loopback() || v.to_ipv4_mapped().is_some_and(|m| m.is_loopback() || m.is_private() || m.is_link_local()),
+        IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local() || tailscale_v4(v),
+        IpAddr::V6(v) => v.is_loopback() || tailscale_v6(v) || v.to_ipv4_mapped().is_some_and(|m| m.is_loopback() || m.is_private() || m.is_link_local() || tailscale_v4(m)),
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    #[test]
+    fn lan_and_tailscale_peers_only() {
+        for ok in ["127.0.0.1", "192.168.1.5", "10.0.0.2", "100.64.0.1", "100.101.102.103", "100.127.255.255", "fd7a:115c:a1e0::1", "::ffff:100.80.1.2"] { assert!(lan_peer(ok.parse().unwrap()), "{ok}"); }
+        for bad in ["8.8.8.8", "100.63.255.255", "100.128.0.1", "2001:db8::1", "fd7a:115c:a1e1::1"] { assert!(!lan_peer(bad.parse().unwrap()), "{bad}"); }
     }
 }
 
@@ -299,6 +321,11 @@ fn pair_page(token: &str) -> String {
 <p class="small">Tip: once it opens, use your browser's <b>Add to Home Screen</b> so it opens like an app.<br>If it won't load: when Windows asks, allow <b>Catz Code</b> on <b>private networks</b>, and make sure this Wi-Fi is set to <b>Private</b> in Windows settings.<br>The page stops working when you Quit the dashboard from the tray.</p>"#, qr_svg(&url)),
         None => "<p>This PC doesn't seem to be on a network right now, so there's no link for your phone.</p>".to_string(),
     };
+    let away = match tailscale_url(PORT, token) {
+        Some(url) => format!(r#"<h2>From anywhere (Tailscale)</h2><div class="qr">{}</div><p>Works on any network while <b>Tailscale</b> is on, on this PC and on your phone (same account).</p><p class="url">{url}</p>"#, qr_svg(&url)),
+        None => String::new(),
+    };
+    let body = format!("{body}{away}");
     format!(r#"<!doctype html><html><head><meta charset="utf-8"><title>Catz Code · Phone view</title><meta name="referrer" content="no-referrer">
 <style>body{{background:#0d0f14;color:#e6e8ee;font:16px/1.5 "Segoe UI",system-ui,sans-serif;display:flex;justify-content:center;padding:40px}}main{{max-width:520px;text-align:center}}
 h1{{font-weight:600;font-size:24px}}.qr{{background:#fff;display:inline-block;padding:12px;border-radius:16px;margin:12px 0}}.url{{font-family:Consolas,monospace;font-size:13px;color:#9aa3b5;word-break:break-all}}.small{{font-size:13px;color:#9aa3b5}}b{{color:#fff}}</style></head>

@@ -278,6 +278,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let (st, body) = get(&format!("/?t={t}"));
     check("toggle: start again serves the page", r.is_ok() && running() && st.contains("200") && body.contains("<html"), format!("{r:?} · {st}"));
     println!("phone link would be: {}", phone_url(PORT, "<key>").unwrap_or_else(|| "(no network)".into()));
+    println!("tailscale link would be: {}", tailscale_url(PORT, "<key>").unwrap_or_else(|| "(tailscale off)".into()));
     // PHONE_HOLD=<secs>: keep serving on 127.0.0.1 afterwards so the page can be looked at in a browser.
     if let Some(secs) = std::env::var("PHONE_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
         println!("serving http://127.0.0.1:{port}/?t={t} for {secs}s");
