@@ -297,14 +297,15 @@ impl Ui {
                     nodes.push(None);
                     shown = true;
                 }
-                if !shown && working && !asking {
+                // Stays under streaming text too, so the turn's time and tokens are always in view while it works.
+                if working && !asking {
                     ui.add_space(8.0);
                     let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User);
                     let since = turn.map(|i| feed.feed[i].ts).filter(|t| *t > 0.0);
                     // Steps this turn; unknown (0, hidden) when the turn started before the loaded part of the feed.
                     let steps = turn.map_or(0, |i| feed.feed[i + 1..].iter().filter(|f| f.kind == FeedKind::Tool).count());
                     let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone());
-                    term_now(ui, current.as_deref(), since, steps); nodes.push(None);
+                    term_now(ui, current.as_deref(), since, steps, chat.as_ref().and_then(|c| c.turn_tokens), shown); nodes.push(None);
                 }
                 let mut shapes = vec![];
                 for w in nodes.windows(2) { if let [Some((a, ca)), Some((b, cb))] = w { shapes.push(rail_segment(*a, *ca, *b, *cb, 0.0)); } }
@@ -545,12 +546,18 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Opt
 fn fmt_secs(s: f64) -> String { if s < 10.0 { format!("{s:.1}s") } else { fmt_dur(s) } }
 
 /// Terminal look: the working line at the end of the feed, `● Verb… (12s · 3 steps)` with a blinking block.
-fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize) {
+/// The "working" line at the end of the feed: time, steps and tokens of the turn under way. `quiet` = text or a file is
+/// streaming above it, so no "thinking it through" under it.
+fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize, tokens: Option<(u64, u64)>, quiet: bool) {
     let t = animate(ui, ui.available_rect_before_wrap());
     let v = VERBS[(now_ms() / 5000.0) as usize % VERBS.len()];
     let mut meta = vec![];
     if let Some(s) = since { meta.push(fmt_dur((now_ms() - s) / 1000.0)); }
     if steps > 0 { meta.push(format!("{steps} step{}", if steps == 1 { "" } else { "s" })); }
+    if let Some((out, ctx)) = tokens {
+        meta.push(format!("↓ {} tokens", tok_short(out)));
+        if ctx > 0 { meta.push(format!("{} context", tok_short(ctx))); }
+    }
     let tail = if meta.is_empty() { String::new() } else { format!(" ({})", meta.join(" · ")) };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -558,7 +565,7 @@ fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps:
         if (t * 2.0) as i64 % 2 == 0 { ui.label(RichText::new(" █").family(egui::FontFamily::Monospace).size(12.5).color(TERM_ACC)); }
         else { ui.label(RichText::new("  ").family(egui::FontFamily::Monospace).size(12.5)); }
     });
-    if current.is_none() { ui.label(RichText::new("  ⎿ thinking it through").family(egui::FontFamily::Monospace).size(12.0).color(DIM2)); }
+    if current.is_none() && !quiet { ui.label(RichText::new("  ⎿ thinking it through").family(egui::FontFamily::Monospace).size(12.0).color(DIM2)); }
 }
 
 /// What the user said: a quiet bubble on the right of the reading column, as wide as its text, the time under it.
@@ -586,6 +593,11 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) 
     });
     ui.add_space(-1.0);
     ui.allocate_ui_with_layout(Vec2::new(col, 14.0), Layout::right_to_left(Align::Center), |ui| { ui.add_space(4.0); ui.label(RichText::new(when).size(11.0).color(DIM2)); });
+}
+
+/// "840", "1.8k", "48k", "1.2M": a live counter that still moves at small sizes.
+fn tok_short(n: u64) -> String {
+    if n < 1000 { n.to_string() } else if n < 10_000 { format!("{:.1}k", n as f64 / 1e3) } else if n < 1_000_000 { format!("{}k", n / 1000) } else { format!("{:.1}M", n as f64 / 1e6) }
 }
 
 /// "45s", "12m", "3h 05m", "2d 4h".

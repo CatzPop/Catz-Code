@@ -112,6 +112,33 @@ impl LiveTool {
     }
 }
 
+/// Tokens of the turn under way, from the main thread's stream (subagents not counted). Claude sends a message's real output
+/// count only when that message ends, so until then it is guessed from the streamed characters (~4 per token).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TurnTokens {
+    /// A turn is under way (first message_start after a result).
+    pub open: bool,
+    /// Output of this turn's finished API calls.
+    done_out: u64,
+    /// The current call: output reported at its start / end (None = not ended yet), characters streamed so far.
+    msg_out: u64,
+    msg_final: Option<u64>,
+    msg_chars: u64,
+    /// Context the latest call read (input + cache read + cache write).
+    pub context: u64,
+}
+
+impl TurnTokens {
+    pub fn output(&self) -> u64 { self.done_out + self.msg_final.unwrap_or(self.msg_out.max(self.msg_chars / 4)) }
+    fn message_start(&mut self, usage: &Value) {
+        if self.open { self.done_out = self.output(); } else { *self = TurnTokens { open: true, ..Default::default() }; }
+        let n = |k: &str| usage[k].as_u64().unwrap_or(0);
+        let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+        if ctx > 0 { self.context = ctx; }
+        (self.msg_out, self.msg_final, self.msg_chars) = (n("output_tokens"), None, 0);
+    }
+}
+
 pub struct Chat {
     pub session_id: String,
     pub cwd: String,
@@ -123,6 +150,8 @@ pub struct Chat {
     pub live_tool: Option<LiveTool>,
     /// Tool run times seen live: (tool_use id, input finished ms, result ms; 0 = still running). Not from replays (wrong clock), capped.
     pub tool_times: Vec<(String, f64, f64)>,
+    /// Tokens of the turn under way (kept after it ends until the next one starts).
+    pub turn_tokens: TurnTokens,
     pub pending: Vec<Pending>,
     pub queue: VecDeque<Value>,
     pub started_at: f64,
@@ -316,7 +345,7 @@ impl Chat {
     #[allow(clippy::too_many_arguments)]
     fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
         out: Option<Sender<ClientMsg>>, host_id: String, host_pid: u32) -> Chat {
-        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
+        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
             error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false }
     }
 
@@ -400,13 +429,16 @@ impl Chat {
                 let e = &m["event"];
                 match vstr(e, "type") {
                     // Claude also starts turns on its own (background agents/tasks reporting back), not only when you send.
-                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); } }
-                    Some("content_block_delta") if vstr(&e["delta"], "type") == Some("text_delta") => { self.draft.push_str(vstr(&e["delta"], "text").unwrap_or("")); }
+                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); } }
+                    Some("message_delta") => { if let Some(o) = e["usage"]["output_tokens"].as_u64() { self.turn_tokens.msg_final = Some(o); } }
+                    Some("content_block_delta") if vstr(&e["delta"], "type") == Some("text_delta") => { let t = vstr(&e["delta"], "text").unwrap_or(""); self.turn_tokens.msg_chars += t.chars().count() as u64; self.draft.push_str(t); }
+                    Some("content_block_delta") if vstr(&e["delta"], "type") == Some("thinking_delta") => { self.turn_tokens.msg_chars += vstr(&e["delta"], "thinking").map_or(0, |t| t.chars().count() as u64); }
                     Some("content_block_start") if vstr(&e["content_block"], "type") == Some("tool_use") => {
                         let b = &e["content_block"];
                         self.live_tool = Some(LiveTool { id: vstr(b, "id").unwrap_or("").into(), name: vstr(b, "name").unwrap_or("").into(), json: String::new(), started: now_ms(), written: None });
                     }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("input_json_delta") => {
+                        self.turn_tokens.msg_chars += vstr(&e["delta"], "partial_json").map_or(0, |t| t.chars().count() as u64);
                         if let Some(t) = self.live_tool.as_mut().filter(|t| t.written.is_none()) { t.json.push_str(vstr(&e["delta"], "partial_json").unwrap_or("")); }
                     }
                     Some("content_block_stop") => {
@@ -463,6 +495,7 @@ impl Chat {
             "rate_limit_event" if !replay => { let w = &m["rate_limit_info"]["unifiedWindows"]; if !w.is_null() { save_stream_limits(w); } }
             "result" => {
                 self.busy = false;
+                self.turn_tokens.open = false;
                 self.draft.clear();
                 self.live_tool = None;
                 // The turn is over, so nothing it asked can still be waiting.
@@ -907,6 +940,30 @@ mod tests {
         r.on_message(&ev(json!({ "type": "content_block_stop" })), true);
         assert!(r.tool_times.is_empty());
         assert!(r.live_tool.as_ref().is_some_and(|t| t.view().is_none()), "Read has nothing to watch");
+    }
+
+    #[test]
+    fn turn_tokens_count_live_then_reset_next_turn() {
+        let mut c = blank();
+        let ev = |e: Value| json!({ "type": "stream_event", "parent_tool_use_id": null, "event": e });
+        let start = |inp: u64, read: u64| ev(json!({ "type": "message_start", "message": { "usage": { "input_tokens": inp, "cache_read_input_tokens": read, "cache_creation_input_tokens": 0, "output_tokens": 1 } } }));
+        c.on_message(&start(10, 5000), false);
+        assert_eq!((c.turn_tokens.open, c.turn_tokens.context, c.turn_tokens.output()), (true, 5010, 1));
+        c.on_message(&ev(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "x".repeat(400) } })), false);
+        assert_eq!(c.turn_tokens.output(), 100, "guessed from characters while the call streams");
+        c.on_message(&ev(json!({ "type": "message_delta", "usage": { "output_tokens": 120 } })), false);
+        assert_eq!(c.turn_tokens.output(), 120, "the real count once the call ends");
+        // Second call of the same turn: adds up, context moves on.
+        c.on_message(&start(3, 5200), false);
+        c.on_message(&ev(json!({ "type": "content_block_delta", "delta": { "type": "input_json_delta", "partial_json": "y".repeat(40) } })), false);
+        assert_eq!((c.turn_tokens.context, c.turn_tokens.output()), (5203, 130));
+        // A subagent's stream is not counted.
+        c.on_message(&json!({ "type": "stream_event", "parent_tool_use_id": "t9", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "z".repeat(4000) } } }), false);
+        assert_eq!(c.turn_tokens.output(), 130);
+        c.on_message(&json!({ "type": "result", "subtype": "success", "is_error": false }), false);
+        assert!(!c.turn_tokens.open);
+        c.on_message(&start(1, 6000), false);
+        assert_eq!((c.turn_tokens.open, c.turn_tokens.context, c.turn_tokens.output()), (true, 6001, 1), "a new turn starts from zero");
     }
 
     #[test]

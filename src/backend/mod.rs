@@ -256,6 +256,8 @@ pub struct ChatView {
     pub draft: String,
     /// Finished tool calls seen live: tool_use id -> seconds it ran.
     pub tool_secs: HashMap<String, f64>,
+    /// The turn under way: (output tokens so far, context of the latest call). None = no turn under way.
+    pub turn_tokens: Option<(u64, u64)>,
     pub pending: Vec<Pending>,
     pub error: Option<String>,
     pub permission_mode: String,
