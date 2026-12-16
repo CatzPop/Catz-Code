@@ -205,6 +205,9 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     let id = v["step"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad("Missing step"))?;
     let step = bd.step(id).ok_or_else(|| bad("That step isn't on the board"))?;
     let state = snap.board_tasks.get(&key).and_then(|t| t.get(&id)).map(|t| t.state);
+    // Its chat finished and its check or review is under way: the dashboard finishes it, nothing to carry on with or resolve.
+    let pending = state.is_some_and(|s| crate::board::check_pending(s, snap.board_auto.checks.get(&key).and_then(|c| c.get(&id))));
+    if pending && (op == "retry" || op == "resolve") { return Err(bad("That step's check or review is under way; the dashboard ticks it off when it passes")); }
     match op {
         "start" => {
             if step.status != Status::Todo { return Err(bad("That step is already started or done")); }

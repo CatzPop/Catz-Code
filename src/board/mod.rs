@@ -383,6 +383,18 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_chat_whose_check_is_under_way_waits_on_nobody() {
+        use {CheckPhase as P, TaskState as T};
+        let at = |phase: P| StepCheck { phase, attempt: crate::gate::Attempt::new(None, None), retries: 0, command: String::new(), result: None, at: 0.0 };
+        for p in [P::Queued, P::Running, P::Reviewing, P::Fixing, P::Retrying, P::Waiting] { assert!(check_pending(T::Check, Some(&at(p.clone()))), "{p:?}"); }
+        // The reviewer stopped it for the user, its check is long passed (a stale gate), or it never had one: the user is wanted.
+        for p in [P::Paused("the reviewer says: x".into()), P::Passed] { assert!(!check_pending(T::Check, Some(&at(p.clone()))), "{p:?}"); }
+        assert!(!check_pending(T::Check, None));
+        // Only a finished chat: a running, failed or limit-hit one is shown as it is, whatever its old gate says.
+        for s in [T::Running, T::Failed, T::Paused, T::NeedsYou, T::Done] { assert!(!check_pending(s, Some(&at(P::Queued))), "{s:?}"); }
+    }
+
+    #[test]
     fn auto_decisions() { assert!(selftest()); }
 
     #[test]

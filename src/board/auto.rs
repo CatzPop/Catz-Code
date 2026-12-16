@@ -309,6 +309,15 @@ pub enum CheckPhase {
     Paused(String),
 }
 
+impl CheckPhase {
+    /// The dashboard still has the step in hand (its check waits or runs, the reviewer reads it, a fix or retry is on it).
+    pub fn pending(&self) -> bool { matches!(self, CheckPhase::Queued | CheckPhase::Running | CheckPhase::Reviewing | CheckPhase::Fixing | CheckPhase::Retrying | CheckPhase::Waiting) }
+}
+
+/// A step whose chat finished (`TaskState::Check`) while its check or review is still under way: it waits on the dashboard, not the user,
+/// so the board doesn't count it as needing the user or offer "Resolve" or "Carry on" on it (a tap there started duplicate chats).
+pub fn check_pending(state: TaskState, check: Option<&StepCheck>) -> bool { state == TaskState::Check && check.is_some_and(|c| c.phase.pending()) }
+
 /// Where a step stands with its check. `attempt` = the effort/model of the current try and the fix rounds used on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepCheck {

@@ -1,5 +1,8 @@
 use super::*;
 
+/// A second "Resolve" on the same step within this many seconds is a double tap: it starts no second chat.
+const RESOLVE_AGAIN_SECS: u64 = 120;
+
 /// What the gate hands to the job worker after a look at a board.
 pub(super) enum GateWork {
     /// Run this step's check, then decide.
@@ -686,8 +689,17 @@ impl Backend {
     /// `select` = open the new chat on the PC (false for the phone: it must not move the PC window's selection).
     pub fn board_resolve_sel(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>, select: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
+        // Its chat finished and its check or review is under way: the dashboard ticks it off itself (a resolve here only doubled the work).
+        let pending = { let snap = self.snapshot.read().unwrap(); snap.board_tasks.get(project).and_then(|t| t.get(&id)).is_some_and(|t| crate::board::check_pending(t.state, snap.board_auto.checks.get(project).and_then(|c| c.get(&id)))) };
+        if pending { self.toast(format!("Step {id}'s check or review is under way; the dashboard ticks it off when it passes"), false); return; }
+        // A second tap (PC, phone) soon after the first: one resolve chat per step (three were once started for one step within a minute).
+        // Looked at and recorded on the job worker, where taps run in order: only a chat that really started counts.
+        static LAST: std::sync::OnceLock<Mutex<HashMap<(String, u32), Instant>>> = std::sync::OnceLock::new();
         let project = project.to_string();
         self.job(move |b| {
+            let key = (project.clone(), id);
+            let recent = |t: &Instant| t.elapsed() < Duration::from_secs(RESOLVE_AGAIN_SECS);
+            if LAST.get_or_init(Default::default).lock().unwrap().get(&key).is_some_and(recent) { b.toast(format!("A resolve chat for step {id} was just started"), false); return; }
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
             let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
@@ -699,6 +711,7 @@ impl Backend {
                 step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, crate::board::UNFINISHED);
             match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), select) {
                 Ok(sid) => {
+                    { let mut last = LAST.get_or_init(Default::default).lock().unwrap(); last.retain(|_, t| recent(t)); last.insert(key, Instant::now()); }
                     chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
                     let remapped = b.phone_remap.lock().unwrap().get(&sid).cloned();
                     if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }

@@ -895,7 +895,7 @@ function boardTab(m) {
     b.stages.forEach((st, si) => {
       if (si) mt.append(el("span", "mln" + (b.stages[si - 1].done ? " done" : "")));
       const col = el("div", "mst" + (si === b.current ? " now" : "")); col.title = st.title || "Stage " + (si + 1);
-      for (const s of st.steps) { const k = (b.held || []).includes(s.id) ? "paused" : s.state; col.append(el("i", k + (k === "ready" || k === "waiting" ? "" : " fill"))); }
+      for (const s of st.steps) { const k = (b.held || []).includes(s.id) ? "paused" : s.pending ? "running" : s.state; col.append(el("i", k + (k === "ready" || k === "waiting" ? "" : " fill"))); }
       mt.append(col);
     });
     w.append(mt);
@@ -937,7 +937,7 @@ function boardTab(m) {
     if (b.stages.length > 1 || st.title) w.append(el("div", "stg" + (now ? " now" : ""), (st.title || "Stage " + (si + 1)) + (st.done ? " · done" : now ? " · now" : "")));
     for (const s of st.steps) {
       const key = b.path + "#" + s.id, held = (b.held || []).includes(s.id);
-      const wait = s.needs || [], c = el("div", "step" + (wait.length && s.status === "todo" ? " dim" : "")), top = el("div", "top"); top.append(el("span", "n", "#" + s.id), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.state), held ? "Waits for limit" : WORD[s.state] || s.state)); c.append(top);
+      const wait = s.needs || [], c = el("div", "step" + (wait.length && s.status === "todo" ? " dim" : "")), top = el("div", "top"); top.append(el("span", "n", "#" + s.id), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.pending ? "running" : s.state), held ? "Waits for limit" : s.pending ? "Checking" : WORD[s.state] || s.state)); c.append(top);
       if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + (s.waits ? s.waits.split(", ").map(w => /^\d/.test(w) ? "#" + w : w).join(", ") : wait.map(n => "#" + n).join(", "))));
       if (held) { const q = el("div", "sub", "Queued · starts " + (b.queueAt ? until(b.queueAt) + " (limit reset)" : "when the pause ends") + "  "); const qb = el("button", "btn sm", "Start now anyway"); qb.onclick = () => { qb.disabled = true; act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); }; q.append(qb); c.append(q); }
       if (s.worktree) { const wt = s.worktree, wl = el("div", "sub", "Worktree " + wt.branch + " · " + wt.merge + (wt.files.length ? " in " + wt.files.slice(0, 4).join(", ") : "")); if (wt.merge === "merge conflict" || wt.merge === "merge failed") wl.style.color = "var(--bad)"; c.append(wl); }
@@ -960,7 +960,7 @@ function boardTab(m) {
       if (s.state !== "ready") delete stepStarting[key]; else if (stepStarting[key] && Date.now() - stepStarting[key] >= 20000) delete stepStarting[key];
       if (s.state === "ready" && stepStarting[key]) { const go = el("button", "btn pri sm", "Starting…"); go.disabled = true; row.append(go); }
       else if (s.state === "ready" && !b.bad) { const go = el("button", "btn sm" + (ready.length === 1 ? " pri" : ""), "▶ Start"); go.onclick = async () => { go.disabled = true; go.textContent = "Starting…"; stepStarting[key] = Date.now(); try { await post("/api/board", Object.assign(bopt(), { step: s.id })); toast("Started step " + s.id, true); stepStarting[key] = Date.now(); setTimeout(() => { if (route().v === "tab") renderTab(true); }, 20500); stateAt = 0; setTimeout(tick, 1500); } catch (e) { delete stepStarting[key]; toast(e.message); go.disabled = false; go.textContent = "▶ Start"; } }; row.append(go); }
-      if (["failed", "check", "paused"].includes(s.state)) { const go = el("button", "btn pri sm", "Carry on"); go.title = "The same chat continues from where it stopped"; go.onclick = () => { go.disabled = true; act("/api/board", Object.assign(bopt(), { op: "retry", step: s.id }), "Carrying on with step " + s.id); }; row.append(go); }
+      if (["failed", "check", "paused"].includes(s.state) && !s.pending) { const go = el("button", "btn pri sm", "Carry on"); go.title = "The same chat continues from where it stopped"; go.onclick = () => { go.disabled = true; act("/api/board", Object.assign(bopt(), { op: "retry", step: s.id }), "Carrying on with step " + s.id); }; row.append(go); }
       if (s.session) { const op = el("button", "btn sm" + (s.state === "needsyou" ? " pri" : ""), s.state === "needsyou" ? "Answer in chat" : "Open chat"); op.onclick = () => { location.hash = "#" + encodeURIComponent(s.session); }; row.append(op); }
       if (toolOpen[key]) {
         c.append(el("div", "body", s.body || "(no details)"));
@@ -968,7 +968,7 @@ function boardTab(m) {
         if (!b.bad) {
           if (s.status !== "done") { const d = el("button", "btn sm", "Mark done"); d.onclick = () => { if (confirm("Mark step " + s.id + " as done?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "done" }), "Step " + s.id + " marked done"); }; row.append(d); }
           else { const d = el("button", "btn sm", "Mark to do"); d.onclick = () => { if (confirm("Put step " + s.id + " back to to-do?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "todo" }), "Step " + s.id + " is to do again"); }; row.append(d); }
-          if (s.status === "working") { const d = el("button", "btn sm", "Resolve"); d.title = "A new chat checks what's really finished and completes the rest"; d.onclick = () => { if (confirm("Start a new chat that checks step " + s.id + " and finishes it?")) act("/api/board", Object.assign(bopt(), { op: "resolve", step: s.id }), "Resolve chat started"); }; row.append(d); }
+          if (s.status === "working" && !s.pending) { const d = el("button", "btn sm", "Resolve"); d.title = "A new chat checks what's really finished and completes the rest"; d.onclick = () => { if (confirm("Start a new chat that checks step " + s.id + " and finishes it?")) act("/api/board", Object.assign(bopt(), { op: "resolve", step: s.id }), "Resolve chat started"); }; row.append(d); }
         }
       }
       if (row.children.length) c.append(row);
