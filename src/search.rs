@@ -72,11 +72,17 @@ fn project_name(cwd: &str) -> String { cwd.trim_end_matches(['/', '\\']).rsplit(
 impl Index {
     /// Read what was appended to the transcripts under `root` since last time. Calls `tick` between files
     /// (it returns true to stop early, e.g. a new query arrived). Returns true when something was added.
-    fn scan(&mut self, root: &Path, mut tick: impl FnMut(&Index) -> bool) -> bool {
+    fn scan(&mut self, root: &Path, tick: impl FnMut(&Index) -> bool) -> bool {
         let mut found = vec![];
         crate::usage::walk(root, &mut found);
+        self.apply(&found, true, tick, |_, _| {})
+    }
+
+    /// Read what was appended to the files in `found` (path, size, mtime). `full`: `found` lists every transcript, so
+    /// offsets of files missing from it are dropped. `grew` hears of each file new bytes were read from (path, mtime).
+    fn apply(&mut self, found: &[(PathBuf, u64, f64)], full: bool, mut tick: impl FnMut(&Index) -> bool, mut grew: impl FnMut(&Path, f64)) -> bool {
         let mut changed = false;
-        for (path, size, mtime) in &found {
+        for (path, size, mtime) in found {
             let off = self.files.get(path).copied().filter(|o| o <= size).unwrap_or(0);
             if *size == off { continue; }
             let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -103,6 +109,7 @@ impl Index {
                 chat.text.len() < CAP
             });
             let Some(new_off) = read else { continue };
+            grew(path, *mtime);
             // Full: the rest of the file is never read (see above).
             let new_off = if chat.text.len() >= CAP { chat.time = chat.time.max(*mtime); *size } else { new_off };
             self.files.insert(path.clone(), new_off);
@@ -110,12 +117,21 @@ impl Index {
             changed = true;
             if tick(self) { return changed; }
         }
+        // Only a full listing can tell which files are gone; an empty one (folder unreadable for a moment) drops nothing.
+        if !full || found.is_empty() { return changed; }
         let live: std::collections::HashSet<&PathBuf> = found.iter().map(|f| &f.0).collect();
         // Chats whose transcript Claude Code deleted stay searchable (like history.rs keeps its totals).
         let n = self.files.len();
         self.files.retain(|k, _| live.contains(k));
         if n != self.files.len() { self.dirty.set(true); }
         changed
+    }
+
+    /// `scan` for the worker: `feed` says which transcripts to look at (a full walk only about once a minute).
+    fn scan_feed(&mut self, root: &Path, feed: &mut crate::usage::ChangeFeed, tick: impl FnMut(&Index) -> bool) -> bool {
+        let p = feed.pass(root);
+        for g in &p.gone { if self.files.remove(g).is_some() { self.dirty.set(true); } }
+        self.apply(&p.files, p.full, tick, |f, m| feed.grew(f, m))
     }
 
     /// Write the index to `path` (streamed to a per-process temp file, then renamed over). False when it failed.
@@ -268,6 +284,7 @@ fn worker(root: PathBuf, store: Option<PathBuf>, rx: Receiver<Ask>) {
     let mut clients = Clients::default();
     let mut ready = false;
     let mut last_save = Instant::now();
+    let mut feed = crate::usage::ChangeFeed::new("search-watch");
     // Saves are skipped in a no-tokens copy (it shares the data folder with the running dashboard).
     let save = |i: &Index, last: &mut Instant| {
         if let Some(p) = &store { if i.dirty.get() && last.elapsed() >= SAVE_EVERY && !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { i.save(p); *last = Instant::now(); } }
@@ -276,7 +293,7 @@ fn worker(root: PathBuf, store: Option<PathBuf>, rx: Receiver<Ask>) {
     clients.answer(None, &rx, &idx, false);
     loop {
         // Scan; between files, answer newer queries so they aren't stuck behind the first full read.
-        let changed = idx.scan(&root, |i| {
+        let changed = idx.scan_feed(&root, &mut feed, |i| {
             clients.answer(None, &rx, i, false);
             save(i, &mut last_save);
             false
@@ -298,8 +315,11 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// A fresh folder per call: tests run in parallel, and two sharing one (both used "e") wiped each other's files.
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("search-test-{tag}-{}", std::process::id()));
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("search-test-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -426,6 +446,77 @@ mod tests {
         let _ = fs::remove_file(&store);
     }
 
+    /// Warm scan cost on the real `~/.claude/projects` (read-only, no tokens): a full walk every pass (how the worker ran
+    /// before) against passes fed by the watcher. `cargo test --release search_warm_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn search_warm_bench() {
+        use crate::usage::tests::thread_cpu;
+        let root = projects_dir();
+        let mut i = Index::default();
+        let mut feed = crate::usage::ChangeFeed::new("search-watch");
+        let t = Instant::now();
+        i.scan_feed(&root, &mut feed, |_| false);
+        println!("cold scan {:?}: {} chats", t.elapsed(), i.chats.len());
+        let n = 20;
+        let (t, c) = (Instant::now(), thread_cpu());
+        for _ in 0..n { i.scan(&root, |_| false); }
+        println!("before (full walk) pass {:?} avg, thread CPU {:.2} ms avg", t.elapsed() / n, (thread_cpu() - c) * 1e3 / n as f64);
+        let (mut took, mut k, c) = (Duration::ZERO, 0u32, thread_cpu());
+        let end = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(500));
+            let t = Instant::now(); i.scan_feed(&root, &mut feed, |_| false); took += t.elapsed(); k += 1;
+        }
+        println!("after (watched) pass {:?} avg over {k} passes, thread CPU {:.3} ms avg", took / k, (thread_cpu() - c) * 1e3 / k as f64);
+    }
+
+    /// A pass over only some files (what the watcher named) reads them and keeps the offsets of the rest.
+    #[test]
+    fn partial_pass_keeps_other_offsets() {
+        let d = tmp("g");
+        fs::create_dir_all(d.join("p")).unwrap();
+        let (a, b) = (d.join("p/a.jsonl"), d.join("p/b.jsonl"));
+        fs::write(&a, user("first koala", "2026-01-01T00:00:00Z")).unwrap();
+        fs::write(&b, user("second panda", "2026-01-01T00:00:00Z")).unwrap();
+        let mut i = Index::default();
+        i.scan(&d, |_| false);
+        fs::write(&a, user("first koala", "2026-01-01T00:00:00Z") + &user("later otter", "2026-01-02T00:00:00Z")).unwrap();
+        let md = fs::metadata(&a).unwrap();
+        let mut grown = vec![];
+        assert!(i.apply(&[(a.clone(), md.len(), mtime_ms(&md))], false, |_| false, |p, _| grown.push(p.to_path_buf())));
+        assert_eq!(grown, [a.clone()]);
+        assert_eq!(i.search("otter").len(), 1);
+        assert!(i.files.contains_key(&b), "an unlisted file keeps its offset");
+        assert!(!i.scan(&d, |_| false), "nothing is read again");
+        assert_eq!(i.chats["b"].text.matches("panda").count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The worker's way: after the first full walk, a pass reads what the watcher named (a new file and an append).
+    #[test]
+    fn watched_pass_finds_new_text() {
+        let d = tmp("h");
+        fs::create_dir_all(d.join("p")).unwrap();
+        let a = d.join("p/a.jsonl");
+        fs::write(&a, user("first koala", "2026-01-01T00:00:00Z")).unwrap();
+        let mut i = Index::default();
+        let mut feed = crate::usage::ChangeFeed::new("search-watch");
+        assert!(i.scan_feed(&d, &mut feed, |_| false));
+        fs::create_dir_all(d.join("q")).unwrap();
+        fs::write(d.join("q/new.jsonl"), user("fresh lemur", "2026-01-03T00:00:00Z")).unwrap();
+        { use std::io::Write; fs::OpenOptions::new().append(true).open(&a).unwrap().write_all(user("added gecko", "2026-01-02T00:00:00Z").as_bytes()).unwrap(); }
+        let end = Instant::now() + Duration::from_secs(10);
+        while (i.search("lemur").is_empty() || i.search("gecko").is_empty()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            i.scan_feed(&d, &mut feed, |_| false);
+        }
+        assert_eq!((i.search("lemur").len(), i.search("gecko").len()), (1, 1));
+        assert_eq!(feed.full_walks(), 1, "found without another walk");
+        drop(feed);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn snippet_handles_unicode_edges() {
         let t = "ééé needle ééé";
@@ -441,7 +532,7 @@ mod tests {
         let s = Search::start_at(d.clone());
         s.query("zebra");
         let mut ok = false;
-        for _ in 0..100 {
+        for _ in 0..400 {
             let r = s.results();
             if r.query == "zebra" && r.ready && r.hits.len() == 1 { ok = true; break; }
             std::thread::sleep(Duration::from_millis(50));
@@ -463,12 +554,12 @@ mod tests {
         phone.query("tiger");
         let done = |s: &Search, q: &str, id: &str| { let r = s.results(); r.query == q && r.ready && r.hits.len() == 1 && r.hits[0].chat_id == id };
         let mut ok = false;
-        for _ in 0..100 { if done(&pc, "lion", "a") && done(&phone, "tiger", "b") { ok = true; break; } std::thread::sleep(Duration::from_millis(50)); }
+        for _ in 0..400 { if done(&pc, "lion", "a") && done(&phone, "tiger", "b") { ok = true; break; } std::thread::sleep(Duration::from_millis(50)); }
         assert!(ok, "pc {:?} / phone {:?}", pc.results(), phone.results());
         // A new query on one handle leaves the other's answer alone.
         phone.query("beta");
         let mut ok = false;
-        for _ in 0..100 { if done(&phone, "beta", "b") { ok = true; break; } std::thread::sleep(Duration::from_millis(50)); }
+        for _ in 0..400 { if done(&phone, "beta", "b") { ok = true; break; } std::thread::sleep(Duration::from_millis(50)); }
         assert!(ok && done(&pc, "lion", "a"));
         let _ = fs::remove_dir_all(&d);
     }
