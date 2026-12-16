@@ -135,7 +135,9 @@ pub fn read_from(file: &Path, offset: u64, size: u64) -> Option<(String, u64)> {
     let mut buf = Vec::with_capacity((size - offset) as usize);
     f.take(size - offset).read_to_end(&mut buf).ok()?;
     let last_nl = buf.iter().rposition(|&c| c == b'\n')?;
-    let text = String::from_utf8_lossy(&buf[..last_nl]).into_owned();
+    buf.truncate(last_nl);
+    // Valid UTF-8 (the usual case) becomes the String in place: no second copy of a big read.
+    let text = String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Some((text, offset + last_nl as u64 + 1))
 }
 

@@ -101,7 +101,7 @@ pub fn tool_cat(text: &str) -> ToolCat {
 
 /// Running totals for a whole transcript, fed only the bytes appended since last time.
 #[derive(Default)]
-struct StatsAcc { offset: u64, seen: HashSet<String>, read: HashSet<String>, changed: HashSet<String>, st: Stats }
+struct StatsAcc { offset: u64, seen: HashSet<String>, read: HashSet<String>, changed: HashSet<String>, st: Stats, used: Option<std::time::Instant> }
 
 impl StatsAcc {
     fn add(&mut self, kind: FeedKind, text: &str, ts: f64, file: Option<&str>) {
@@ -167,7 +167,6 @@ impl StatsAcc {
 #[derive(Clone, Debug, Default)]
 pub struct Prompts {
     offset: u64,
-    rest: String,
     pub count: usize,
     pub first: Vec<String>,
     pub last: Vec<String>,
@@ -191,7 +190,8 @@ pub struct Subagent {
 #[derive(Default)]
 pub struct Transcripts {
     paths: HashMap<String, PathBuf>,
-    summaries: HashMap<(String, usize), (u64, f64, Arc<Summary>)>,
+    /// (size, mtime, summary, last asked for), by (session, limits).
+    summaries: HashMap<(String, usize), (u64, f64, Arc<Summary>, std::time::Instant)>,
     prompts: HashMap<PathBuf, Prompts>,
     sub_tails: HashMap<PathBuf, (f64, Option<String>, Option<String>)>,
     stats: HashMap<PathBuf, StatsAcc>,
@@ -244,9 +244,10 @@ impl Transcripts {
     pub fn summarize_ttl(&mut self, session_id: &str, max_items: usize, text_limit: usize, ttl: std::time::Duration) -> Option<Arc<Summary>> {
         let (file, size, mt) = self.locate(session_id, ttl)?;
         let key = (session_id.to_string(), max_items * 100_000 + text_limit);
-        if let Some((s, m, v)) = self.summaries.get(&key) { if *s == size && *m == mt { return Some(v.clone()); } }
+        let now = std::time::Instant::now();
+        if let Some((s, m, v, used)) = self.summaries.get_mut(&key) { if *s == size && *m == mt { *used = now; return Some(v.clone()); } }
         let v = Arc::new(summarize_file(&file, max_items, text_limit, mt));
-        self.summaries.insert(key, (size, mt, v.clone()));
+        self.summaries.insert(key, (size, mt, v.clone(), now));
         Some(v)
     }
 
@@ -263,9 +264,9 @@ impl Transcripts {
         let Ok(size) = fs::metadata(file).map(|m| m.len()) else { return r.clone() };
         if size < r.offset { *r = Prompts::default(); }
         if size == r.offset { return r.clone(); }
-        if let Some((text, new_off)) = read_from(file, r.offset, size) {
-            let text = std::mem::take(&mut r.rest) + &text;
-            r.offset = new_off;
+        // In pieces of at most 16 MB: a first look at a 150 MB transcript must not hold all of it at once.
+        let from = r.offset;
+        let read = read_lines_from(file, from, size, |text| {
             for l in text.split('\n') {
                 if !l.contains("\"type\":\"user\"") && !l.contains("-title\"") { continue; }
                 let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
@@ -285,7 +286,9 @@ impl Transcripts {
                     if r.last.len() > 6 { r.last.remove(0); }
                 }
             }
-        }
+            true
+        });
+        if let Some(off) = read { r.offset = off; }
         r.clone()
     }
 
@@ -351,24 +354,28 @@ impl Transcripts {
         let size = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         let acc = self.stats.entry(file.clone()).or_default();
         if size < acc.offset { *acc = StatsAcc::default(); } // rewritten
+        acc.used = Some(std::time::Instant::now());
         if size > acc.offset {
-            if let Some((text, off)) = read_from(&file, acc.offset, size) {
-                for l in text.split('\n') { if let Ok(v) = serde_json::from_str::<Value>(l) { acc.feed_line(&v); } }
-                acc.offset = off;
-            }
+            // In pieces of at most 16 MB (see `prompts`).
+            let from = acc.offset;
+            if let Some(off) = read_lines_from(&file, from, size, |text| { for l in text.split('\n') { if let Ok(v) = serde_json::from_str::<Value>(l) { acc.feed_line(&v); } } true }) { acc.offset = off; }
         }
         acc.st.clone()
     }
 
     /// `keep` = sessions whose summaries stay; `listed` = every session still listed (or open): the per-file caches
     /// (paths, prompts, stats, stat times, subagent tails) of any other session are dropped so a long run stays small.
+    /// The large summaries of an open chat's feed (and the phone's) and whole-session stats go once nobody asked for them a while
+    /// (the pane closed): asked again, they are read again.
     pub fn trim(&mut self, keep: &HashSet<String>, listed: &HashSet<String>) {
-        self.summaries.retain(|k, _| keep.contains(&k.0));
+        const BIG_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+        const STATS_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+        self.summaries.retain(|k, v| keep.contains(&k.0) && (k.1 % 100_000 <= 900 || v.3.elapsed() < BIG_IDLE));
         self.paths.retain(|k, _| listed.contains(k));
         let files: HashSet<&PathBuf> = self.paths.values().collect();
         let sub_dirs: HashSet<PathBuf> = files.iter().map(|f| f.with_extension("").join("subagents")).collect();
         self.prompts.retain(|f, _| files.contains(f));
-        self.stats.retain(|f, _| files.contains(f));
+        self.stats.retain(|f, a| files.contains(f) && a.used.is_none_or(|u| u.elapsed() < STATS_IDLE));
         self.stat_at.retain(|f, _| files.contains(f));
         self.sub_tails.retain(|jf, _| jf.parent().is_some_and(|p| sub_dirs.contains(p)));
     }
@@ -699,6 +706,28 @@ mod tests {
             let _ = fs::remove_file(&p);
             assert_eq!(s.asks_you, asks, "{tag}");
         }
+    }
+
+    /// `prompts` and `stats` read in pieces, then only what was appended; a half-written last line waits for its newline.
+    #[test]
+    fn prompts_and_stats_read_incrementally() {
+        let p = std::env::temp_dir().join(format!("catz-transcript-prompts-{}.jsonl", std::process::id()));
+        let user = |t: &str| format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{t}\"}}}}\n");
+        let tool = |id: &str| format!("{{\"type\":\"assistant\",\"message\":{{\"id\":\"m{id}\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Read\",\"input\":{{\"file_path\":\"C:\\\\a.rs\"}}}}]}}}}\n");
+        fs::write(&p, format!("{}{}{}{{\"type\":\"ai-title\",\"aiTitle\":\"Fix it\"}}\n{}{{\"type\":\"user\",\"mess", user("one"), tool("t1"), user("two"), user("three"))).unwrap();
+        let mut t = Transcripts::default();
+        t.paths.insert("s".into(), p.clone());
+        let r = t.prompts(&p);
+        assert_eq!((r.count, r.first.clone(), r.last.clone(), r.ai_title.as_deref()), (3, vec!["one".to_string(), "two".into()], vec!["one".to_string(), "two".into(), "three".into()], Some("Fix it")));
+        assert_eq!((t.stats("s").prompts, t.stats("s").reads), (3, 1));
+        let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        use std::io::Write;
+        write!(f, "age\":{{\"role\":\"user\",\"content\":\"four\"}}}}\n{}", tool("t2")).unwrap();
+        drop(f);
+        let r = t.prompts(&p);
+        assert_eq!((r.count, r.last.last().map(String::as_str)), (4, Some("four")));
+        assert_eq!((t.stats("s").prompts, t.stats("s").reads), (4, 2));
+        let _ = fs::remove_file(&p);
     }
 
     #[test]
