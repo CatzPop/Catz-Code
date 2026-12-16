@@ -365,17 +365,18 @@ impl Transcripts {
 
     /// `keep` = sessions whose summaries stay; `listed` = every session still listed (or open): the per-file caches
     /// (paths, prompts, stats, stat times, subagent tails) of any other session are dropped so a long run stays small.
-    /// The large summaries of an open chat's feed (and the phone's) and whole-session stats go once nobody asked for them a while
-    /// (the pane closed): asked again, they are read again.
-    pub fn trim(&mut self, keep: &HashSet<String>, listed: &HashSet<String>) {
+    /// `open` = chats open in a pane: everything of theirs stays. Of other chats, the large feed summaries (a closed pane's, the
+    /// phone's) and the whole-session stats go once nobody asked for them a while; asked again, they are read again.
+    pub fn trim(&mut self, keep: &HashSet<String>, listed: &HashSet<String>, open: &HashSet<String>) {
         const BIG_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
         const STATS_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
-        self.summaries.retain(|k, v| keep.contains(&k.0) && (k.1 % 100_000 <= 900 || v.3.elapsed() < BIG_IDLE));
+        self.summaries.retain(|k, v| keep.contains(&k.0) && (k.1 % 100_000 <= 900 || open.contains(&k.0) || v.3.elapsed() < BIG_IDLE));
         self.paths.retain(|k, _| listed.contains(k));
         let files: HashSet<&PathBuf> = self.paths.values().collect();
+        let open_files: HashSet<&PathBuf> = open.iter().filter_map(|id| self.paths.get(id)).collect();
         let sub_dirs: HashSet<PathBuf> = files.iter().map(|f| f.with_extension("").join("subagents")).collect();
         self.prompts.retain(|f, _| files.contains(f));
-        self.stats.retain(|f, a| files.contains(f) && a.used.is_none_or(|u| u.elapsed() < STATS_IDLE));
+        self.stats.retain(|f, a| files.contains(f) && (open_files.contains(f) || a.used.is_none_or(|u| u.elapsed() < STATS_IDLE)));
         self.stat_at.retain(|f, _| files.contains(f));
         self.sub_tails.retain(|jf, _| jf.parent().is_some_and(|p| sub_dirs.contains(p)));
     }
@@ -727,6 +728,16 @@ mod tests {
         let r = t.prompts(&p);
         assert_eq!((r.count, r.last.last().map(String::as_str)), (4, Some("four")));
         assert_eq!((t.stats("s").prompts, t.stats("s").reads), (4, 2));
+        // Idle stats and big summaries stay while the chat is open in a pane, and go once it isn't.
+        t.summarize("s", 400, 6000);
+        let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(900)).unwrap();
+        t.stats.get_mut(&p).unwrap().used = Some(long_ago);
+        for v in t.summaries.values_mut() { v.3 = long_ago; }
+        let ids: HashSet<String> = ["s".to_string()].into();
+        t.trim(&ids, &ids, &ids);
+        assert!(t.stats.contains_key(&p) && t.summaries.len() == 1, "open");
+        t.trim(&ids, &ids, &HashSet::new());
+        assert!(!t.stats.contains_key(&p) && t.summaries.is_empty(), "closed");
         let _ = fs::remove_file(&p);
     }
 
