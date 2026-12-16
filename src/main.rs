@@ -239,20 +239,71 @@ struct App {
     /// Tray "Restart" item; its label says when a new build is waiting.
     restart_item: Option<Arc<UiThread<MenuItem>>>,
     update_shown: bool,
+    /// `CATZ_PROF=1`: every 10 s, the frames painted, what asked for them and the UI thread's CPU go to the log.
+    frame_log: Option<FrameLog>,
 }
 
 /// `--shot <file.png> [--view home|new|first|board|usage|<id>] [--demo [perm|ask]]`: a read-only second copy (no tray, no single-instance check,
 /// no token spending) that renders the real UI, saves one screenshot and exits. For checking the look without
 /// touching the running app or sending any input.
 /// `resize`: `--resize WxH` resizes the window ~1 s after launch (like maximizing), to check the layout follows.
-struct Shot { path: String, view: String, started: std::time::Instant, asked: bool, done: Arc<AtomicBool>, resize: Option<[f32; 2]> }
+struct Shot { path: String, view: String, started: std::time::Instant, asked: bool, done: Arc<AtomicBool>, resize: Option<[f32; 2]>, frames: Option<FrameLog> }
+
+/// Backend `repaint` calls so far (`FrameLog` prints how many came in each 10 s).
+static POKES: AtomicUsize = AtomicUsize::new(0);
+
+/// `CATZ_SHOT_HOLD`, or `CATZ_PROF` in the real app: what the window paints. Frames, what asked for them (egui's repaint causes) and the UI thread's CPU, to stderr every 10 s.
+struct FrameLog { since: std::time::Instant, last: std::time::Instant, quick: u32, pokes0: usize, frames: u32, causes: std::collections::BTreeMap<String, u32>, cpu0: f64, all_frames: u32, all_since: std::time::Instant, all_cpu0: f64 }
+
+/// CPU seconds (kernel + user) the calling thread has used.
+fn thread_cpu() -> f64 {
+    #[cfg(windows)] unsafe {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentThread, GetThreadTimes}};
+        let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+        if GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) == 0 { return 0.0; }
+        let s = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
+        s(k) + s(u)
+    }
+    #[cfg(not(windows))] { 0.0 }
+}
+
+impl FrameLog {
+    fn new() -> Self { let (now, cpu) = (std::time::Instant::now(), thread_cpu()); look::SHOT_CALM.store(std::env::var_os("CATZ_SHOT_CALM").is_some(), Ordering::Relaxed); Self { since: now, last: now, quick: 0, pokes0: POKES.load(Ordering::Relaxed), frames: 0, causes: Default::default(), cpu0: cpu, all_frames: 0, all_since: now, all_cpu0: cpu } }
+    fn frame(&mut self, ctx: &egui::Context) {
+        self.frames += 1;
+        self.all_frames += 1;
+        if std::mem::replace(&mut self.last, std::time::Instant::now()).elapsed() < std::time::Duration::from_millis(40) { self.quick += 1; }
+        for c in ctx.repaint_causes() { *self.causes.entry(format!("{}:{}", c.file.rsplit(['/', '\\']).next().unwrap_or(c.file), c.line)).or_default() += 1; }
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs >= 10.0 {
+            let cpu = thread_cpu();
+            let mut top: Vec<_> = std::mem::take(&mut self.causes).into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            let top: Vec<String> = top.iter().take(10).map(|(k, n)| format!("{k} x{n}")).collect();
+            let pokes = POKES.load(Ordering::Relaxed);
+            eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {}, ui thread {:.2}% of a core; causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, (cpu - self.cpu0) / secs * 100.0, top.join(", "));
+            (self.since, self.frames, self.quick, self.pokes0, self.cpu0) = (std::time::Instant::now(), 0, 0, pokes, cpu);
+        }
+    }
+    fn total(&self) { look::SHOT_CALM.store(false, Ordering::Relaxed); let secs = self.all_since.elapsed().as_secs_f64(); eprintln!("frames total: {} frames in {:.0}s = {:.2} fps, ui thread {:.2}% of a core", self.all_frames, secs, self.all_frames as f64 / secs, (thread_cpu() - self.all_cpu0) / secs * 100.0); }
+}
 
 impl Shot {
     fn tick(&mut self, ctx: &egui::Context, b: &Arc<Backend>, ui: &mut ui::Ui) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // CATZ_SHOT_HOLD=<secs>: keep the copy open that much longer before the picture (memory and CPU soak tests). While it holds,
+        // the copy stops forcing 10 fps, so it paints only what the UI itself asks for, and logs those frames (`FrameLog`).
+        let hold = std::env::var("CATZ_SHOT_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let t = self.started.elapsed().as_secs_f32();
+        if hold > 0.0 && t > 4.5 && t <= 4.5 + hold && (self.view == "overview" || !ui.panes.open().is_empty()) {
+            self.frames.get_or_insert_with(FrameLog::new).frame(ctx);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(4.5 + hold - t + 0.05));
+        } else {
+            if let Some(f) = self.frames.take() { f.total(); }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if self.done.load(Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
         let snap = b.snapshot.read().unwrap().clone();
-        let t = self.started.elapsed().as_secs_f32();
         if t > 1.0 { if let Some([w, h]) = self.resize.take() { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h))); } }
         if !snap.ready && t < 20.0 { return; }
         if ui.panes.open().is_empty() && self.view != "overview" && t > 0.5 {
@@ -294,8 +345,6 @@ impl Shot {
             Some((false, _)) => return,
             _ => {}
         }
-        // CATZ_SHOT_HOLD=<secs>: keep the copy painting that much longer before the picture (memory soak tests).
-        let hold = std::env::var("CATZ_SHOT_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         if t > 4.5 + hold && !self.asked {
             self.asked = true;
             let (path, done, ctx2) = (self.path.clone(), self.done.clone(), ctx.clone());
@@ -440,6 +489,7 @@ impl eframe::App for App {
         // ui() only runs while the window is shown (except the frame in which we just hid it).
         if std::mem::take(&mut self.just_hid) { } else { self.shown = true; }
         self.ui.draw(ui);
+        if let Some(f) = &mut self.frame_log { f.frame(ui.ctx()); }
         if let Some((_, _, done)) = &self.popups.shot { // --view popup: the popup window takes the picture
             if done.load(Ordering::SeqCst) { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
         } else if let Some(shot) = &mut self.shot { shot.tick(ui.ctx(), &self.b, &mut self.ui); }
@@ -746,7 +796,7 @@ fn main() -> eframe::Result {
         if let Some(gl) = &cc.gl { gl_driver_workaround(gl); }
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) { Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(), _ => 0 };
         set_taskbar_icon(hwnd);
-        let repaint = { let ctx = ctx.clone(); Arc::new(move || ctx.request_repaint()) as Arc<dyn Fn() + Send + Sync> };
+        let repaint = { let ctx = ctx.clone(); Arc::new(move || { POKES.fetch_add(1, Ordering::Relaxed); ctx.request_repaint() }) as Arc<dyn Fn() + Send + Sync> };
         let b = Backend::new(repaint);
         let quit = Arc::new(AtomicBool::new(false));
 
@@ -769,8 +819,8 @@ fn main() -> eframe::Result {
                 popups.push("demo-done".into(), "Restyle the dashboard notifications".into(), "dashboard-native".into(), Level::Ready);
                 popups.shot = Some((path.clone(), false, Arc::new(AtomicBool::new(false))));
             }
-            let shot = Shot { path, view, started: std::time::Instant::now(), asked: false, done: Arc::new(AtomicBool::new(false)), resize };
-            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false }));
+            let shot = Shot { path, view, started: std::time::Instant::now(), asked: false, done: Arc::new(AtomicBool::new(false)), resize, frames: None };
+            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
             Arc::new(move || { quit.store(true, Ordering::SeqCst); b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
@@ -857,7 +907,7 @@ fn main() -> eframe::Result {
         // --open <session-id>: start with that session open.
         if let Some(i) = args.iter().position(|a| a == "--open") { if let Some(id) = args.get(i + 1) { ui_state.select(ui::Sel::Session(id.clone())); } }
         if args.iter().any(|a| a == "--update-failed") { b.toast("The new build crashed when it started, so the dashboard went back to the previous one.", true); }
-        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false }))
+        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false, frame_log: std::env::var_os("CATZ_PROF").map(|_| FrameLog::new()) }))
     }));
     if RESTART.load(Ordering::SeqCst) { update::relaunch_after_exit(); }
     result

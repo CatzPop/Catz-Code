@@ -10,7 +10,6 @@ use crate::ui::{BAD, BUSY, DIM, DONE, MAYBE, OK, TEXT, YOU};
 use eframe::egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Galley, Key, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 use eframe::egui::text::LayoutJob;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Colour of the chat links and the drag line.
 pub const GOLD: Color32 = Color32::from_rgb(0xe6, 0xbf, 0x5e);
@@ -664,7 +663,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     // cancel: Esc, or the button is no longer down (focus lost, released elsewhere)
     if st.drag.is_some() && (ui.input(|i| i.key_pressed(Key::Escape)) || !ui.input(|i| i.pointer.any_down())) { st.drag_cancel(); }
 
-    if animate && ui.is_rect_visible(resp.rect) { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
+    if animate && ui.is_rect_visible(resp.rect) { crate::look::anim_repaint(ui.ctx()); }
     out
 }
 

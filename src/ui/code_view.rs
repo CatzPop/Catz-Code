@@ -111,7 +111,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                         if on { p.rect_filled(r, 6.0, PANEL3); p.hline(r.x_range().shrink(6.0), r.bottom() - 1.0, Stroke::new(2.0, ACCENT)); } else if resp.hovered() { p.rect_filled(r, 6.0, PANEL2); }
                         let y = r.center().y;
                         let mut x = r.left() + 10.0;
-                        if f.running { if (animate(ui, r) * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(x + 3.0, y), 3.5, BUSY); } x += dot; }
+                        if f.running { if blink(ui, r) { p.circle_filled(egui::pos2(x + 3.0, y), 3.5, BUSY); } x += dot; }
                         p.galley(egui::pos2(x, y - ng.size().y / 2.0), ng.clone(), *TEXT);
                         x += ng.size().x;
                         for g in sg { x += 5.0; p.galley(egui::pos2(x, y - g.size().y / 2.0 + 1.0), g.clone(), *TEXT); x += g.size().x; }
