@@ -16,16 +16,63 @@ struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache
     /** hash of the file's first `fp_len` bytes: a saved state is only trusted for a file that still starts the same */ fp_len: u32, fp: u64 }
 
 #[derive(Default)]
-pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<u64>, dirty: bool,
-    /** names the transcripts that changed, so a pass reads only those; None until the first scan or while it can't run */ watch: Option<Watcher>,
-    /** when the last full walk ran (the safety net, once a minute) */ last_full: Option<Instant>,
-    /** files that grew lately: stat'ed every pass too, in case a change notice comes late */ recent: HashMap<PathBuf, Instant>,
-    full_walks: u32 }
+pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<u64>, dirty: bool, feed: ChangeFeed }
 
 /// A full walk at least this often, whatever the watcher says.
 const FULL_EVERY: Duration = Duration::from_secs(60);
 /// A file that grew within this long is stat'ed every pass.
 const RECENT: Duration = Duration::from_secs(600);
+
+/// Which transcripts under a folder a pass should look at: all of them (a full walk) once a minute or when the watcher
+/// lost track, else only the ones the watcher named plus the ones that grew lately. Each user (usage, search) owns one.
+pub(crate) struct ChangeFeed { /** thread name of the watcher */ name: &'static str,
+    /** names the transcripts that changed, so a pass reads only those; None until the first pass or while it can't run */ watch: Option<Watcher>,
+    /** when the last full walk ran (the safety net, once a minute) */ last_full: Option<Instant>,
+    /** files that grew lately: stat'ed every pass too, in case a change notice comes late */ recent: HashMap<PathBuf, Instant>,
+    full_walks: u32 }
+
+impl Default for ChangeFeed { fn default() -> Self { ChangeFeed::new("usage-watch") } }
+
+/// What one pass should look at: `(path, size, mtime)` of each file; `full` = every transcript under the root is listed
+/// (a file missing from it is gone); `gone` = files named by the watcher that no longer exist (only when not `full`).
+pub(crate) struct Pass { pub files: Vec<(PathBuf, u64, f64)>, pub full: bool, pub gone: Vec<PathBuf> }
+
+impl ChangeFeed {
+    pub(crate) fn new(name: &'static str) -> ChangeFeed { ChangeFeed { name, watch: None, last_full: None, recent: HashMap::new(), full_walks: 0 } }
+
+    pub(crate) fn pass(&mut self, root: &Path) -> Pass {
+        let now = Instant::now();
+        if self.watch.as_ref().is_some_and(|w| w.root != root) { self.watch = None; }
+        if self.watch.is_none() { self.watch = Watcher::start(root, self.name); } // before the walk, so nothing written during it is missed
+        let named = match self.watch.as_ref().map(|w| w.take()) { Some(None) => { self.watch = Watcher::start(root, self.name); None } Some(x) => x, None => None };
+        let full = named.as_ref().is_none_or(|(_, all)| *all) || self.last_full.is_none_or(|t| now.duration_since(t) >= FULL_EVERY);
+        let (mut files, mut gone) = (vec![], vec![]);
+        if full {
+            walk(root, &mut files);
+            self.last_full = Some(now);
+            self.full_walks += 1;
+        } else {
+            let mut names = named.map(|(n, _)| n).unwrap_or_default();
+            self.recent.retain(|_, t| now.duration_since(*t) < RECENT);
+            names.extend(self.recent.keys().cloned());
+            for p in names {
+                match fs::metadata(&p) {
+                    Ok(md) if md.is_file() => files.push((p, md.len(), mtime_ms(&md))),
+                    Ok(_) => {}
+                    Err(_) => if !p.exists() { self.recent.remove(&p); gone.push(p); },
+                }
+            }
+        }
+        Pass { files, full, gone }
+    }
+
+    /// The caller read new bytes of `p` (last written at `mtime`, ms): if that was lately (or it ends in a half-written
+    /// line), stat it every pass for a while.
+    pub(crate) fn grew(&mut self, p: &Path, mtime: f64) { if now_ms() - mtime < RECENT.as_millis() as f64 { self.recent.insert(p.to_path_buf(), Instant::now()); } }
+
+    #[cfg(test)]
+    pub(crate) fn full_walks(&self) -> u32 { self.full_walks }
+}
 
 /// What the watcher thread saw since the last pass.
 #[derive(Default)]
@@ -39,7 +86,7 @@ impl Drop for DirHandle { fn drop(&mut self) { unsafe { windows_sys::Win32::Foun
 struct Watcher { root: PathBuf, changes: Arc<Mutex<Changes>>, stop: Arc<AtomicBool>, dir: Arc<DirHandle> }
 
 impl Watcher {
-    fn start(root: &Path) -> Option<Watcher> {
+    fn start(root: &Path, name: &str) -> Option<Watcher> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
         let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
@@ -48,7 +95,7 @@ impl Watcher {
         let dir = Arc::new(DirHandle(h as usize));
         let (changes, stop) = (Arc::new(Mutex::new(Changes::default())), Arc::new(AtomicBool::new(false)));
         let (d, c, s, r) = (dir.clone(), changes.clone(), stop.clone(), root.to_path_buf());
-        let ok = std::thread::Builder::new().name("usage-watch".into()).spawn(move || { watch_loop(&d, &c, &s, &r); c.lock().unwrap().dead = true; }).is_ok();
+        let ok = std::thread::Builder::new().name(name.into()).spawn(move || { watch_loop(&d, &c, &s, &r); c.lock().unwrap().dead = true; }).is_ok();
         ok.then(|| Watcher { root: root.to_path_buf(), changes, stop, dir })
     }
 
@@ -152,35 +199,15 @@ impl UsageScanner {
     fn scan_in(&mut self, root: &Path) {
         let wall = now_ms();
         let cutoff = wall - WEEK;
-        let now = Instant::now();
-        if self.watch.as_ref().is_some_and(|w| w.root != root) { self.watch = None; }
-        if self.watch.is_none() { self.watch = Watcher::start(root); } // before the walk, so nothing written during it is missed
-        let named = match self.watch.as_ref().map(|w| w.take()) { Some(None) => { self.watch = Watcher::start(root); None } Some(x) => x, None => None };
-        let full = named.as_ref().is_none_or(|(_, all)| *all) || self.last_full.is_none_or(|t| now.duration_since(t) >= FULL_EVERY);
-        let mut files = vec![];
-        if full {
-            walk(root, &mut files);
-            self.drop_gone(&files);
-            self.last_full = Some(now);
-            self.full_walks += 1;
-        } else {
-            let mut names = named.map(|(n, _)| n).unwrap_or_default();
-            self.recent.retain(|_, t| now.duration_since(*t) < RECENT);
-            names.extend(self.recent.keys().cloned());
-            for p in names {
-                match fs::metadata(&p) {
-                    Ok(md) if md.is_file() => files.push((p, md.len(), mtime_ms(&md))),
-                    Ok(_) => {}
-                    Err(_) => if !p.exists() { self.recent.remove(&p); if let Some(rec) = self.files.remove(&p) { for id in &rec.ids { self.seen.remove(id); } self.dirty = true; } },
-                }
-            }
-        }
+        let Pass { files, full, gone } = self.feed.pass(root);
+        if full { self.drop_gone(&files); }
+        for p in gone { if let Some(rec) = self.files.remove(&p) { for id in &rec.ids { self.seen.remove(id); } self.dirty = true; } }
         for (file, size, mtime) in files {
             if mtime < cutoff && !self.files.contains_key(&file) { continue; }
             let rec = self.files.entry(file.clone()).or_default();
             if size < rec.offset { for id in &rec.ids { self.seen.remove(id); } *rec = FileRec::default(); self.dirty = true; } // rewritten: count it again from the start
             if size == rec.offset { continue; }
-            if wall - mtime < RECENT.as_millis() as f64 { self.recent.insert(file.clone(), now); } // written lately (or ends in a half-written line): look at it every pass for a while
+            self.feed.grew(&file, mtime);
             let seen = &mut self.seen;
             let start = rec.offset;
             let Some(new_off) = read_lines_from(&file, start, size, |text| { for line in text.split('\n') {
@@ -461,7 +488,7 @@ pub fn session_status_line(session_id: &str) -> Option<StatusLine> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn five_hour_kept_when_status_line_omits_it() {
@@ -529,7 +556,7 @@ mod tests {
     }
 
     /// CPU seconds (kernel + user) of the calling thread.
-    fn thread_cpu() -> f64 {
+    pub(crate) fn thread_cpu() -> f64 {
         unsafe {
             use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentThread, GetThreadTimes}};
             let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -563,21 +590,21 @@ mod tests {
         println!("cold scan {:?}", t.elapsed());
         let n = 20;
         let (t, c) = (Instant::now(), thread_cpu());
-        for _ in 0..n { s.last_full = None; s.scan(); }
+        for _ in 0..n { s.feed.last_full = None; s.scan(); }
         println!("full-walk pass {:?} avg, thread CPU {:.2} ms avg", t.elapsed() / n, (thread_cpu() - c) * 1e3 / n as f64);
         // Incremental passes the way the app runs them, but every 0.5 s for 15 s; the rest of the process's CPU is the watcher thread.
-        let (walks, mut took, mut named) = (s.full_walks, Duration::ZERO, HashSet::new());
+        let (walks, mut took, mut named) = (s.feed.full_walks, Duration::ZERO, HashSet::new());
         let (c0, p0, mut k) = (thread_cpu(), process_cpu(), 0u32);
         let end = Instant::now() + Duration::from_secs(40);
         while Instant::now() < end {
             std::thread::sleep(Duration::from_millis(500));
-            if let Some(w) = &s.watch { named.extend(w.changes.lock().unwrap().files.iter().cloned()); }
+            if let Some(w) = &s.feed.watch { named.extend(w.changes.lock().unwrap().files.iter().cloned()); }
             let t = Instant::now(); s.scan(); took += t.elapsed(); k += 1;
         }
         let (tc, pc) = (thread_cpu() - c0, process_cpu() - p0);
         println!("incremental pass {:?} avg ({k} passes, {} full walks among them), scan thread CPU {:.3} ms avg, rest of the process {:.1} ms over 40 s",
-            took / k, s.full_walks - walks, tc * 1e3 / k as f64, (pc - tc) * 1e3);
-        println!("watcher named {} transcripts; growing lately: {}", named.len(), s.recent.len());
+            took / k, s.feed.full_walks - walks, tc * 1e3 / k as f64, (pc - tc) * 1e3);
+        println!("watcher named {} transcripts; growing lately: {}", named.len(), s.feed.recent.len());
         for p in named.iter().take(5) { println!("  {}", p.display()); }
     }
 
@@ -594,8 +621,8 @@ mod tests {
         fs::write(&gone, line("m5", "s3", 50)).unwrap();
         let mut s = UsageScanner::default();
         s.scan_in(&root);
-        assert!(s.watch.is_some(), "the watcher starts");
-        assert_eq!((s.full_walks, s.files.len()), (1, 3));
+        assert!(s.feed.watch.is_some(), "the watcher starts");
+        assert_eq!((s.feed.full_walks, s.files.len()), (1, 3));
         assert_eq!(s.summary().per_session_total.get("s3"), Some(&55));
         // Append, a new file in a new folder, a rewrite (shorter) and a delete.
         let c = root.join("proj-two").join("sub").join("c.jsonl");
@@ -608,14 +635,14 @@ mod tests {
         let mut got = HashSet::new();
         let end = Instant::now() + Duration::from_secs(10);
         while !want.is_subset(&got) && Instant::now() < end {
-            got.extend(s.watch.as_ref().unwrap().changes.lock().unwrap().files.iter().cloned());
+            got.extend(s.feed.watch.as_ref().unwrap().changes.lock().unwrap().files.iter().cloned());
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(want.is_subset(&got), "watcher named {got:?}");
         s.scan_in(&root);
-        assert_eq!(s.full_walks, 1, "read only the named files, no walk");
+        assert_eq!(s.feed.full_walks, 1, "read only the named files, no walk");
         let mut f = UsageScanner::default();
-        f.watch = Watcher::start(&root);
+        f.feed.watch = Watcher::start(&root, "usage-watch");
         f.scan_in(&root);
         let keys = |s: &UsageScanner| { let mut k: Vec<_> = s.files.keys().cloned().collect(); k.sort(); k };
         assert_eq!(keys(&s), keys(&f));
