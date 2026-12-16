@@ -731,8 +731,9 @@ impl Backend {
         }
         { // The open chat stays cached even when it isn't in the list.
             let mut listed: HashSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
-            listed.extend(self.selected.lock().unwrap().iter().cloned());
-            self.transcripts.lock().unwrap().trim(&looked, &listed);
+            let open: HashSet<String> = self.selected.lock().unwrap().iter().cloned().collect();
+            listed.extend(open.iter().cloned());
+            self.transcripts.lock().unwrap().trim(&looked, &listed, &open);
         }
         let f = self.fable.lock().unwrap().clone();
         let projects = load_projects();
