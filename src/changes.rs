@@ -6,23 +6,36 @@ use std::process::Command;
 /// Paths a chat touched, from transcript / stream-json lines (the same lines `console.rs` reads): `file_path` / `notebook_path` of
 /// Edit, Write, MultiEdit, NotebookEdit, plus a guess from Bash / PowerShell commands (`rm`, `mv`, `cp`, `sed -i`, `git mv|rm`, `Remove-Item`...).
 /// Paths inside `project` come out relative, lower case, with `/`; others stay absolute (same form). In first-seen order, no duplicates.
+#[cfg(test)] // the one-shot form of `add_touched`
 pub fn touched(lines: &[Value], project: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
+    for e in lines { add_touched(&mut out, e, project); }
+    out
+}
+
+/// [`touched`] one line at a time (a transcript that grows): adds the paths line `e` touched to `out`. True when one was new.
+pub fn add_touched(out: &mut Vec<String>, e: &Value, project: &str) -> bool {
+    if e["type"].as_str() != Some("assistant") { return false; }
+    let n = out.len();
     let mut add = |p: &str| { let p = norm(p, project); if !p.is_empty() && !out.contains(&p) { out.push(p); } };
-    for e in lines {
-        if e["type"].as_str() != Some("assistant") { continue; }
-        for c in e["message"]["content"].as_array().into_iter().flatten() {
-            if c["type"].as_str() != Some("tool_use") { continue; }
-            let inp = &c["input"];
-            match c["name"].as_str().unwrap_or("") {
-                "Edit" | "Write" | "MultiEdit" => if let Some(p) = inp["file_path"].as_str() { add(p); },
-                "NotebookEdit" => if let Some(p) = inp["notebook_path"].as_str() { add(p); },
-                "Bash" | "PowerShell" => for p in command_paths(inp["command"].as_str().unwrap_or("")) { add(&p); },
-                _ => {}
-            }
+    for c in e["message"]["content"].as_array().into_iter().flatten() {
+        if c["type"].as_str() != Some("tool_use") { continue; }
+        let inp = &c["input"];
+        match c["name"].as_str().unwrap_or("") {
+            "Edit" | "Write" | "MultiEdit" => if let Some(p) = inp["file_path"].as_str() { add(p); },
+            "NotebookEdit" => if let Some(p) = inp["notebook_path"].as_str() { add(p); },
+            "Bash" | "PowerShell" => for p in command_paths(inp["command"].as_str().unwrap_or("")) { add(&p); },
+            _ => {}
         }
     }
-    out
+    out.len() > n
+}
+
+/// [`add_touched`] over a JSONL text (whole lines); lines without a tool call are skipped before parsing. True when a path was new.
+pub fn add_touched_jsonl(out: &mut Vec<String>, text: &str, project: &str) -> bool {
+    let mut changed = false;
+    for l in text.lines().filter(|l| l.contains("\"tool_use\"")) { if let Ok(v) = serde_json::from_str::<Value>(l) { changed |= add_touched(out, &v, project); } }
+    changed
 }
 
 fn norm(p: &str, project: &str) -> String {

@@ -85,12 +85,47 @@ pub fn last_action_line(console: Option<&[crate::console::Entry]>, activity: Opt
     activity.filter(|a| !a.is_empty()).map(|a| clip(a, 120))
 }
 
+/// One chat's transcript as a panel tick (console, code, changes) has read it: which file, how far (None = not yet), what the
+/// parse depends on (`key`, e.g. the root paths are named from) and the panel's parse so far (`p`). Each pass reads only what the
+/// file gained, as `Transcripts::prompts` does.
+#[derive(Default)]
+pub(super) struct TailState<P> { path: PathBuf, key: String, offset: Option<u64>, pub p: P }
+
+impl<P: Default> TailState<P> {
+    /// Hand `feed` the complete lines added to `path` since the last call, in pieces. The first call starts at the last `first_max`
+    /// bytes (from a line start); another file or `key`, or a file that shrank, starts over with a fresh `p`. A last line still
+    /// being written waits for the next call. True when it started over.
+    pub(super) fn update(&mut self, path: &std::path::Path, key: &str, first_max: u64, mut feed: impl FnMut(&mut P, &str)) -> bool {
+        let Ok(len) = fs::metadata(path).map(|m| m.len()) else { return false };
+        let mut fresh = false;
+        if self.path != path || self.key != key || self.offset.is_some_and(|o| len < o) {
+            *self = TailState { path: path.to_path_buf(), key: key.to_string(), offset: None, p: P::default() };
+            fresh = true;
+        }
+        let (start, mut cut) = match self.offset { Some(o) => (o, false), None => { let s = len.saturating_sub(first_max); (s, s > 0) } };
+        if start >= len { return fresh; }
+        let p = &mut self.p;
+        let read = read_lines_from(path, start, len, |text| {
+            // A first read from inside the file starts mid-line: skip to the next line.
+            let text = if cut { cut = false; text.find('\n').map_or("", |i| &text[i + 1..]) } else { text };
+            feed(p, text);
+            true
+        });
+        if let Some(off) = read { self.offset = Some(off); }
+        fresh
+    }
+}
+
+/// The console tick's parse of one chat, and (for a chat whose process is gone) the copy with its running commands settled.
+#[derive(Default)]
+pub(super) struct ConsoleTail { pub parser: crate::console::Parser, pub dead: Option<Arc<Vec<crate::console::Entry>>> }
+
 /// Cheap fingerprint of the console map, to see whether anything a viewer could notice changed.
-pub fn console_sig(m: &HashMap<String, Vec<crate::console::Entry>>) -> u64 {
+pub fn console_sig(m: &HashMap<String, Arc<Vec<crate::console::Entry>>>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut ids: Vec<&String> = m.keys().collect(); ids.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for id in ids { id.hash(&mut h); for e in &m[id] { let b = e.output_tail.as_bytes(); (&e.tool_id, format!("{:?}", e.state), b.len(), &b[b.len().saturating_sub(256)..], e.live).hash(&mut h); } } // the end too: a tail at its size cap keeps its length while it changes
+    for id in ids { id.hash(&mut h); for e in m[id].iter() { let b = e.output_tail.as_bytes(); (&e.tool_id, format!("{:?}", e.state), b.len(), &b[b.len().saturating_sub(256)..], e.live).hash(&mut h); } } // the end too: a tail at its size cap keeps its length while it changes
     h.finish()
 }
 
@@ -242,67 +277,66 @@ impl Backend {
         self.snapshot.read().unwrap().sessions.iter().any(|s| s.session_id == id).then_some(false)
     }
 
-    /// Refresh `console_out` from the transcripts of live and recent chats. Own thread: reads files.
+    /// Refresh `console_out` from the transcripts of live and recent chats. Own thread: reads files (only what each transcript
+    /// gained since the last pass, see `TailState`).
     pub(super) fn console_tick(&self) {
         let snap = self.snapshot.read().unwrap().clone();
         let now = now_ms();
         let mut ids: Vec<(&String, f64, bool)> = snap.sessions.iter().filter(|s| s.live || s.last_ts > now - 6.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at), s.live)).collect();
         ids.sort_by(|a, b| b.1.total_cmp(&a.1));
         ids.truncate(30);
-        let mut out: HashMap<String, Vec<crate::console::Entry>> = HashMap::new();
+        // Taken out for the pass (no lock across IO); only this thread uses it.
+        let mut parsed = std::mem::take(&mut *self.console_parsed.lock().unwrap());
+        let mut out: HashMap<String, Arc<Vec<crate::console::Entry>>> = HashMap::new();
+        let mut kept: HashSet<String> = HashSet::new();
         for (id, _, live) in ids {
             if self.quitting.load(Ordering::Relaxed) { return; }
             let Some(path) = self.transcripts.lock().unwrap().find(id) else { continue };
-            let Ok(md) = fs::metadata(&path) else { continue };
-            let sig = (md.len(), mtime_ms(&md) as u64);
-            let cached = self.console_parsed.lock().unwrap().get(id).filter(|(s, _)| *s == sig).map(|(_, e)| e.clone());
-            let mut entries = match cached {
-                Some(e) => e,
-                None => {
-                    let Some(text) = crate::console::read_file_tail(&path, 3 * 1024 * 1024) else { continue };
-                    let mut e = crate::console::parse_jsonl(&text, crate::console::KEEP_LINES);
-                    crate::console::keep_recent(&mut e, crate::console::KEEP_FINISHED);
-                    self.console_parsed.lock().unwrap().insert(id.clone(), (sig, e.clone()));
-                    e
-                }
+            kept.insert(id.clone());
+            let st = parsed.entry(id.clone()).or_default();
+            let mut changed = false;
+            let fresh = st.update(&path, "", 3 * 1024 * 1024, |c: &mut ConsoleTail, text| { changed |= c.parser.feed_jsonl(text, crate::console::KEEP_LINES); });
+            changed |= fresh;
+            let c = &mut st.p;
+            if changed { c.parser.trim(crate::console::KEEP_FINISHED); }
+            changed |= c.parser.refresh_live(crate::console::KEEP_LINES);
+            // A chat whose process is gone shows its running commands as stopped: a copy, kept until something changes.
+            let entries = if live || !c.parser.entries.iter().any(|e| e.is_running()) { c.dead = None; c.parser.entries.clone() } else {
+                if changed || c.dead.is_none() { let mut v = (*c.parser.entries).clone(); crate::console::settle_dead(&mut v); c.dead = Some(Arc::new(v)); }
+                c.dead.clone().unwrap_or_default()
             };
-            if entries.is_empty() { continue; }
-            if !live { crate::console::settle_dead(&mut entries); }
-            crate::console::refresh_live(&mut entries, crate::console::KEEP_LINES);
-            out.insert(id.clone(), entries);
+            if !entries.is_empty() { out.insert(id.clone(), entries); }
         }
-        { let mut c = self.console_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }
+        parsed.retain(|k, _| kept.contains(k));
+        *self.console_parsed.lock().unwrap() = parsed;
         let sig = console_sig(&out);
         let changed = { let mut g = self.console_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
         if changed { self.poke(); }
     }
 
-    /// Refresh `code_out`: the code edits of live and recent (24 h) chats, from their transcripts. Own thread: reads files.
+    /// Refresh `code_out`: the code edits of live and recent (24 h) chats, from their transcripts. Own thread: reads files (only
+    /// what each transcript gained since the last pass).
     pub(super) fn code_tick(&self) {
         let snap = self.snapshot.read().unwrap().clone();
         let now = now_ms();
         let mut ids: Vec<(&String, f64)> = snap.sessions.iter().filter(|s| s.live || s.last_ts.max(s.started_at) > now - 24.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at))).collect();
         ids.sort_by(|a, b| b.1.total_cmp(&a.1));
         ids.truncate(24);
+        let mut parsed = std::mem::take(&mut *self.code_parsed.lock().unwrap());
         let mut out: HashMap<String, Arc<Vec<crate::code::Edit>>> = HashMap::new();
+        let mut kept: HashSet<String> = HashSet::new();
         for (id, _) in ids {
             if self.quitting.load(Ordering::Relaxed) { return; }
             let Some(path) = self.transcripts.lock().unwrap().find(id) else { continue };
-            let Ok(md) = fs::metadata(&path) else { continue };
-            let sig = (md.len(), mtime_ms(&md) as u64);
-            let cached = self.code_parsed.lock().unwrap().get(id).filter(|(s, _)| *s == sig).map(|(_, e)| e.clone());
-            let edits = match cached {
-                Some(e) => e,
-                None => {
-                    let Some(text) = crate::console::read_file_tail(&path, 8 * 1024 * 1024) else { continue };
-                    let e = Arc::new(crate::code::parse_jsonl(&text));
-                    self.code_parsed.lock().unwrap().insert(id.clone(), (sig, e.clone()));
-                    e
-                }
-            };
-            if !edits.is_empty() { out.insert(id.clone(), edits); }
+            kept.insert(id.clone());
+            let st = parsed.entry(id.clone()).or_default();
+            let mut changed = false;
+            st.update(&path, "", 8 * 1024 * 1024, |p: &mut crate::code::Parser, text| { changed |= p.feed_jsonl(text); });
+            if changed { st.p.trim(); }
+            if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); }
         }
-        { let mut c = self.code_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }
+        parsed.retain(|k, _| kept.contains(k));
+        *self.code_parsed.lock().unwrap() = parsed;
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -335,31 +369,25 @@ impl Backend {
         let mut chats: Vec<&SessionView> = snap.sessions.iter().filter(|s| s.live || s.last_ts.max(s.started_at) > now - 24.0 * 3600e3).collect();
         chats.sort_by(|a, b| b.last_ts.max(b.started_at).total_cmp(&a.last_ts.max(a.started_at)));
         chats.truncate(40);
+        let mut parsed = std::mem::take(&mut *self.changes_parsed.lock().unwrap());
         let mut out: HashMap<String, ChatChanges> = HashMap::new();
+        let mut kept: HashSet<String> = HashSet::new();
         for s in chats {
             if self.quitting.load(Ordering::Relaxed) { return; }
             let Some(path) = self.transcripts.lock().unwrap().find(&s.session_id) else { continue };
-            let Ok(md) = fs::metadata(&path) else { continue };
+            kept.insert(s.session_id.clone());
             let project = project_key(&snap.projects, &s.cwd).unwrap_or_else(|| s.cwd.clone());
             // A step's chat in its own git worktree names its files from there (as its `Files:` line does), not from the project folder.
             let root = if chat_worktree(&project, &s.cwd, s.board_step).is_some() { s.cwd.clone() } else { project.clone() };
-            let sig = (md.len(), mtime_ms(&md) as u64, root.clone());
-            let cached = self.changes_parsed.lock().unwrap().get(&s.session_id).filter(|(g, _)| *g == sig).map(|(_, t)| t.clone());
-            let touched = match cached {
-                Some(t) => t,
-                None => {
-                    let Some(text) = crate::console::read_file_tail(&path, 8 * 1024 * 1024) else { continue };
-                    let lines: Vec<Value> = text.lines().filter(|l| l.contains("\"tool_use\"")).filter_map(|l| serde_json::from_str(l).ok()).collect();
-                    let t = crate::changes::touched(&lines, &root);
-                    self.changes_parsed.lock().unwrap().insert(s.session_id.clone(), (sig, t.clone()));
-                    t
-                }
-            };
-            if touched.is_empty() { continue; }
+            let st = parsed.entry(s.session_id.clone()).or_default();
+            // Paths are named from the root: another root reads the transcript again.
+            st.update(&path, &root, 8 * 1024 * 1024, |touched: &mut Vec<String>, text| { crate::changes::add_touched_jsonl(touched, text, &root); });
+            if st.p.is_empty() { continue; }
             let files = s.board_step.filter(|_| !s.board_gone).and_then(|id| snap.boards.iter().find(|(p, _)| same_path(p, &project)).and_then(|(_, b)| b.steps.iter().find(|st| st.id == id)).and_then(|st| st.files.clone()));
-            out.insert(s.session_id.clone(), chat_changes(touched, files.as_deref()));
+            out.insert(s.session_id.clone(), chat_changes(st.p.clone(), files.as_deref()));
         }
-        { let mut c = self.changes_parsed.lock().unwrap(); c.retain(|k, _| out.contains_key(k)); }
+        parsed.retain(|k, _| kept.contains(k));
+        *self.changes_parsed.lock().unwrap() = parsed;
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut ids: Vec<&String> = out.keys().collect(); ids.sort();

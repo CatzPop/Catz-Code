@@ -120,7 +120,7 @@ pub struct Snapshot {
     /// Chat-to-chat links with the message budget left (`links.rs`).
     pub links: Vec<LinkView>,
     /// Shell commands each chat ran, by session id (`console.rs`; newest last, recent chats only).
-    pub console: Arc<HashMap<String, Vec<crate::console::Entry>>>,
+    pub console: Arc<HashMap<String, Arc<Vec<crate::console::Entry>>>>,
     /// Code changes each recent chat made (`code.rs`, the Code tab), by session id, oldest first.
     pub code: Arc<HashMap<String, Arc<Vec<crate::code::Edit>>>>,
     /// Topic tree per project path (`topics.rs`), and each chat's topic path (only chats that have one; already resolved to an existing topic).
@@ -374,18 +374,18 @@ pub struct Backend {
     topics: Mutex<Arc<crate::topics::Topics>>,
     plans: Mutex<Arc<crate::plan::Plans>>,
     /// Console entries per chat, refreshed by their own thread; (hash of what changed, entries).
-    console_out: Mutex<(u64, Arc<HashMap<String, Vec<crate::console::Entry>>>)>,
-    /// Parsed transcript tail per chat, reused while the file is unchanged: (len, mtime) -> entries.
-    console_parsed: Mutex<HashMap<String, ((u64, u64), Vec<crate::console::Entry>)>>,
-    /// Code edits per chat, refreshed by their own thread; (hash of what changed, edits), and the parse per transcript (len, mtime).
+    console_out: Mutex<(u64, Arc<HashMap<String, Arc<Vec<crate::console::Entry>>>>)>,
+    /// What the console tick has read of each chat's transcript (it reads only what was appended since); its entries are the ones in `console_out`.
+    console_parsed: Mutex<HashMap<String, TailState<ConsoleTail>>>,
+    /// Code edits per chat, refreshed by their own thread; (hash of what changed, edits), and what was read of each transcript (shares the edits).
     code_out: Mutex<(u64, Arc<HashMap<String, Arc<Vec<crate::code::Edit>>>>)>,
-    code_parsed: Mutex<HashMap<String, ((u64, u64), Arc<Vec<crate::code::Edit>>)>>,
+    code_parsed: Mutex<HashMap<String, TailState<crate::code::Parser>>>,
     /// The tool call each running chat is writing right now (`chat::LiveTool::view`), refreshed on every poke; the Code tab streams it.
     live_code: Mutex<Arc<HashMap<String, crate::chat::LiveView>>>,
     /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
     changes_out: Mutex<(u64, Arc<HashMap<String, ChatChanges>>)>,
-    /// Touched paths per chat, reused while its transcript is unchanged: (len, mtime, project) -> paths.
-    changes_parsed: Mutex<HashMap<String, ((u64, u64, String), Vec<String>)>>,
+    /// Touched paths per chat, read incrementally from its transcript (key: the root the paths are named from).
+    changes_parsed: Mutex<HashMap<String, TailState<Vec<String>>>>,
     /// Git state per project, refreshed by its own thread (`gitops.rs`); (hash of what changed, states).
     git_out: Mutex<(u64, Arc<HashMap<String, crate::git::Status>>)>,
     /// The repo each project folder is in (None = not a repo, asked again after a minute).
@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn console_sig_sees_same_length_output_change() {
         use crate::console::{Entry, Shell, State};
-        let m = |tail: &str| std::collections::HashMap::from([("c".to_string(), vec![Entry { tool_id: "t".into(), shell: Shell::Bash, command: "srv".into(), description: String::new(), background: true, task_id: None, output_file: None, state: State::Running, output_tail: tail.into(), live: true, ts_start: None, ts_end: None }])]);
+        let m = |tail: &str| std::collections::HashMap::from([("c".to_string(), std::sync::Arc::new(vec![Entry { tool_id: "t".into(), shell: Shell::Bash, command: "srv".into(), description: String::new(), background: true, task_id: None, output_file: None, state: State::Running, output_tail: tail.into(), live: true, ts_start: None, ts_end: None }]))]);
         assert_eq!(super::console_sig(&m("step 1")), super::console_sig(&m("step 1")));
         assert_ne!(super::console_sig(&m("step 1")), super::console_sig(&m("step 2")), "a tail at its size cap changes without growing");
     }
@@ -1124,6 +1124,90 @@ mod tests {
         assert_eq!(c.out_of_scope, vec!["src/b.rs".to_string()]);
         assert_eq!(c.touched, touched);
         assert_eq!(super::chat_changes(touched.clone(), Some(&[])).out_of_scope, touched, "Files: none = everything is out of scope");
+    }
+
+    /// The console, code and changes ticks read a transcript a piece at a time: fed at any byte split (mid-line too), they end up
+    /// where one parse of the whole file does; a shrunk file or another root starts over; a first look starts at a line inside the tail.
+    #[test]
+    fn panels_read_a_growing_transcript_incrementally() {
+        use serde_json::json;
+        use std::fs;
+        type P = (crate::console::Parser, crate::code::Parser, Vec<String>);
+        let feed = |st: &mut super::TailState<P>, path: &std::path::Path, root: &str, max: u64| {
+            st.update(path, root, max, |p: &mut P, text| { p.0.feed_jsonl(text, 5); p.1.feed_jsonl(text); crate::changes::add_touched_jsonl(&mut p.2, text, root); });
+            st.p.0.trim(crate::console::KEEP_FINISHED); st.p.1.trim();
+        };
+        let tu = |id: &str, name: &str, inp: serde_json::Value| json!({"type":"assistant","timestamp":"2026-12-16T10:00:00Z","message":{"id":format!("m{id}"),"content":[{"type":"tool_use","id":id,"name":name,"input":inp}]}}).to_string();
+        let tr = |id: &str, text: &str, sr: serde_json::Value| json!({"type":"user","timestamp":"2026-12-16T10:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":text}]},"toolUseResult":sr}).to_string();
+        let mut lines = vec![
+            tu("L", "Bash", json!({"command":"cargo build","description":"long one"})),
+            tu("e1", "Edit", json!({"file_path":"D:\\Proj\\src\\x.rs","old_string":"a","new_string":"b"})),
+            tr("e1", "ok", json!({"structuredPatch":[{"oldStart":3,"newStart":3,"lines":["-a","+b"]}]})),
+            tu("b", "Bash", json!({"command":"srv","run_in_background":true})),
+            tr("b", "Command running in background with ID: bt1. Output is being written to: C:\\nope\\bt1.output", json!({"backgroundTaskId":"bt1","stdout":""})),
+        ];
+        // More finished commands than the console keeps, so it trims while the long one is still open.
+        // M and b2 start mid-way and end after the trims: their results must still land on them (lookups follow the trim).
+        for i in 0..crate::console::KEEP_FINISHED + 6 {
+            if i == 20 { lines.push(tu("M", "Bash", json!({"command":"cargo test"}))); lines.push(tu("b2", "Bash", json!({"command":"srv2","run_in_background":true}))); lines.push(tr("b2", "Command running in background with ID: bt2. Output is being written to: C:\\nope\\bt2.output", json!({"backgroundTaskId":"bt2","stdout":""}))); }
+            lines.push(tu(&format!("c{i}"), "PowerShell", json!({"command":format!("rm out{i}.txt")}))); lines.push(tr(&format!("c{i}"), &format!("done {i}"), json!({"stdout":format!("done {i}"),"stderr":""})));
+        }
+        lines.push(tu("s1", "TaskStop", json!({"task_id":"bt1"})));
+        lines.push(tr("s1", "stopped", json!({})));
+        lines.push(tu("s2", "TaskStop", json!({"task_id":"bt2"})));
+        lines.push(tr("s2", "stopped", json!({})));
+        lines.push(tr("L", "Finished", json!({"stdout":"Finished","stderr":""})));
+        lines.push(tr("M", "Mdone", json!({"stdout":"Mdone","stderr":""})));
+        lines.push(tu("w1", "Write", json!({"file_path":"D:\\Proj\\new.rs","content":"fn main() {}\n"})));
+        lines.push(tr("w1", "ok", json!({"type":"create"})));
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let whole = |t: &str, root: &str| {
+            let mut c = crate::console::parse_jsonl(t, 5); crate::console::keep_recent(&mut c, crate::console::KEEP_FINISHED);
+            let v: Vec<serde_json::Value> = t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            (c, crate::code::parse_jsonl(t), crate::changes::touched(&v, root))
+        };
+        let got = |st: &super::TailState<P>| ((*st.p.0.entries).clone(), (*st.p.1.edits).clone(), st.p.2.clone());
+        let path = std::env::temp_dir().join(format!("catz-panels-incr-{}.jsonl", std::process::id()));
+        fs::write(&path, "").unwrap();
+        let mut st = super::TailState::<P>::default();
+        let (mut at, mut step) = (0, 1);
+        while at < text.len() {
+            let end = (at + step).min(text.len());
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            use std::io::Write;
+            f.write_all(&text.as_bytes()[at..end]).unwrap();
+            drop(f);
+            feed(&mut st, &path, "D:\\Proj", 1 << 20);
+            (at, step) = (end, step % 97 + 13);
+        }
+        let want = whole(&text, "D:\\Proj");
+        assert_eq!(got(&st), want);
+        let m = st.p.0.entries.iter().find(|e| e.tool_id == "M").unwrap();
+        assert_eq!((m.state, m.output_tail.as_str()), (crate::console::State::Exited(0), "Mdone"), "a result after a trim lands on its own entry");
+        assert_eq!(st.p.0.entries.iter().find(|e| e.tool_id == "b2").unwrap().state, crate::console::State::Killed, "a TaskStop after a trim finds its task");
+        assert!(!st.p.0.entries.iter().any(|e| e.tool_id == "L" || e.output_tail == "Finished"), "L ended last but was oldest: dropped, its result on no other entry");
+        assert_eq!(st.p.1.edits.len(), 2);
+        assert!(st.p.2.contains(&"src/x.rs".to_string()) && st.p.2.contains(&"new.rs".to_string()) && st.p.2.contains(&"out3.txt".to_string()), "{:?}", st.p.2);
+        // Nothing new: nothing is copied (the Arc is still the one handed out).
+        let before = st.p.1.edits.clone();
+        feed(&mut st, &path, "D:\\Proj", 1 << 20);
+        assert!(std::sync::Arc::ptr_eq(&before, &st.p.1.edits));
+        // Another root names the paths again from the start.
+        feed(&mut st, &path, "D:\\", 1 << 20);
+        assert!(st.p.2.contains(&"proj/src/x.rs".to_string()), "{:?}", st.p.2);
+        // The file shrank (rewritten): read again from the start.
+        let short: String = lines[..3].iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&path, &short).unwrap();
+        feed(&mut st, &path, "D:\\", 1 << 20);
+        assert_eq!(got(&st), whole(&short, "D:\\"));
+        // A first look at a big file starts at the first whole line of its tail.
+        fs::write(&path, &text).unwrap();
+        let mut st = super::TailState::<P>::default();
+        let max = (text.len() - text.find(&lines[lines.len() - 4]).unwrap() + 5) as u64;
+        feed(&mut st, &path, "D:\\Proj", max);
+        let tail: String = lines[lines.len() - 3..].iter().map(|l| format!("{l}\n")).collect();
+        assert_eq!(got(&st), whole(&tail, "D:\\Proj"));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

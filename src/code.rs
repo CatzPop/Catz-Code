@@ -108,12 +108,16 @@ fn wanted(line: &str) -> bool {
         || line.contains("\"tool_result\"")
 }
 
-/// The edits in transcript lines (file order), oldest first, at most `KEEP_EDITS`.
-pub fn parse_lines(lines: &[Value]) -> Vec<Edit> {
-    let mut out: Vec<Edit> = vec![];
-    let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for e in lines {
-        if e["isSidechain"].as_bool() == Some(true) { continue; }
+/// [`parse_lines`] a piece at a time, for a transcript that grows: each pass reads only what was appended. `edits` is shared
+/// (`Arc`): a piece without edit lines leaves it alone, and a change copies it only while someone else still holds the old one.
+#[derive(Default)]
+pub struct Parser { pub edits: std::sync::Arc<Vec<Edit>>, by_id: std::collections::HashMap<String, usize> }
+
+impl Parser {
+    /// One transcript line, in file order. True when an edit was added or changed.
+    pub fn feed(&mut self, e: &Value) -> bool {
+        if e["isSidechain"].as_bool() == Some(true) { return false; }
+        let mut changed = false;
         let ts = s(e, "timestamp").and_then(crate::util::parse_iso);
         let content = e["message"]["content"].as_array();
         match s(e, "type") {
@@ -122,17 +126,19 @@ pub fn parse_lines(lines: &[Value]) -> Vec<Edit> {
                 let name = s(c, "name").unwrap_or("");
                 if !is_edit_tool(name) { continue; }
                 let id = s(c, "id").unwrap_or("").to_string();
-                if id.is_empty() || by_id.contains_key(&id) { continue; }
+                if id.is_empty() || self.by_id.contains_key(&id) { continue; }
                 let inp = &c["input"];
                 let (hunks, cut) = from_input(name, inp);
                 let path = s(inp, "file_path").or_else(|| s(inp, "notebook_path")).unwrap_or("").to_string();
-                by_id.insert(id.clone(), out.len());
-                out.push(Edit { tool_id: id, tool: name.into(), path, hunks, created: false, cut, ts_start: ts, ts_end: None, state: State::Running, error: String::new() });
+                self.by_id.insert(id.clone(), self.edits.len());
+                std::sync::Arc::make_mut(&mut self.edits).push(Edit { tool_id: id, tool: name.into(), path, hunks, created: false, cut, ts_start: ts, ts_end: None, state: State::Running, error: String::new() });
+                changed = true;
             },
             Some("user") => for c in content.into_iter().flatten() {
                 if s(c, "type") != Some("tool_result") { continue; }
-                let Some(&i) = s(c, "tool_use_id").and_then(|id| by_id.get(id)) else { continue };
-                let ed = &mut out[i];
+                let Some(&i) = s(c, "tool_use_id").and_then(|id| self.by_id.get(id)) else { continue };
+                let ed = &mut std::sync::Arc::make_mut(&mut self.edits)[i];
+                changed = true;
                 ed.ts_end = ts;
                 if c["is_error"].as_bool() == Some(true) {
                     ed.state = State::Failed;
@@ -148,15 +154,40 @@ pub fn parse_lines(lines: &[Value]) -> Vec<Edit> {
             },
             _ => {}
         }
+        changed
     }
-    if out.len() > KEEP_EDITS { out.drain(..out.len() - KEEP_EDITS); }
-    out
+
+    /// Feed a transcript text (whole lines), skipping lines that can't hold an edit. True when an edit was added or changed.
+    pub fn feed_jsonl(&mut self, text: &str) -> bool {
+        let mut changed = false;
+        for l in text.lines().filter(|l| wanted(l)) { if let Ok(v) = serde_json::from_str::<Value>(l) { changed |= self.feed(&v); } }
+        changed
+    }
+
+    /// Keep the newest `KEEP_EDITS`, the lookup cut to match. True when something was dropped.
+    pub fn trim(&mut self) -> bool {
+        if self.edits.len() <= KEEP_EDITS { return false; }
+        let v = std::sync::Arc::make_mut(&mut self.edits);
+        v.drain(..v.len() - KEEP_EDITS);
+        self.by_id = self.edits.iter().enumerate().map(|(i, e)| (e.tool_id.clone(), i)).collect();
+        true
+    }
+
+    pub fn into_edits(mut self) -> Vec<Edit> { self.trim(); std::sync::Arc::try_unwrap(self.edits).unwrap_or_else(|a| (*a).clone()) }
+}
+
+/// The edits in transcript lines (file order), oldest first, at most `KEEP_EDITS`.
+pub fn parse_lines(lines: &[Value]) -> Vec<Edit> {
+    let mut p = Parser::default();
+    for e in lines { p.feed(e); }
+    p.into_edits()
 }
 
 /// Parse a transcript text, skipping lines that can't hold an edit.
 pub fn parse_jsonl(text: &str) -> Vec<Edit> {
-    let v: Vec<Value> = text.lines().filter(|l| wanted(l)).filter_map(|l| serde_json::from_str(l).ok()).collect();
-    parse_lines(&v)
+    let mut p = Parser::default();
+    p.feed_jsonl(text);
+    p.into_edits()
 }
 
 /// The files of `edits`, the one changed last first. Paths compare case-insensitively with either slash (Windows).
