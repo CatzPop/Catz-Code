@@ -258,18 +258,20 @@ impl Backend {
         let snap = self.snapshot.read().unwrap().clone();
         let big = snap.sessions.iter().filter_map(|s| self.transcripts.lock().unwrap().find(&s.session_id)).filter_map(|p| Some((fs::metadata(&p).ok()?.len(), p))).max();
         if let Some((len, src)) = big {
-            let bytes = fs::read(&src).unwrap_or_default();
-            let cut = bytes.len().saturating_sub(64 << 10);
+            // Its last 9 MB (enough for every tail), from a line start; the append is the whole lines of its last 64 KB.
+            let bytes = { use std::io::{Read, Seek}; let mut b = vec![]; if let Ok(mut f) = fs::File::open(&src) { let _ = f.seek(std::io::SeekFrom::Start(len.saturating_sub(9 << 20))); let _ = f.read_to_end(&mut b); } b };
+            let bytes = if len > 9 << 20 { bytes.iter().position(|&c| c == b'\n').map_or(&bytes[..0], |i| &bytes[i + 1..]) } else { &bytes[..] };
+            let cut = bytes[..bytes.len().saturating_sub(64 << 10)].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
             let tmp = std::env::temp_dir().join(format!("catz-bench-{}.jsonl", std::process::id()));
-            let _ = fs::write(&tmp, &bytes);
-            t(&format!("panels, tails re-read ({:.1} MB transcript)", len as f64 / 1048576.0), &|| {
+            let _ = fs::write(&tmp, bytes);
+            t(&format!("panels, tails re-read ({:.1} MB transcript, last {:.1} MB)", len as f64 / 1048576.0, bytes.len() as f64 / 1048576.0), &|| {
                 if let Some(x) = crate::console::read_file_tail(&tmp, 3 << 20) { crate::console::Parser::default().feed_jsonl(&x, crate::console::KEEP_LINES); }
                 if let Some(x) = crate::console::read_file_tail(&tmp, 8 << 20) { crate::code::Parser::default().feed_jsonl(&x); }
                 if let Some(x) = crate::console::read_file_tail(&tmp, 8 << 20) { crate::changes::add_touched_jsonl(&mut vec![], &x, "C:\\"); }
             });
             let mut spent = Duration::ZERO;
             for _ in 0..n {
-                let _ = fs::write(&tmp, &bytes[..cut]);
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&tmp) { let _ = f.set_len(cut as u64); }
                 let (mut a, mut b, mut c) = (TailState::<ConsoleTail>::default(), TailState::<crate::code::Parser>::default(), TailState::<Vec<String>>::default());
                 let pass = |a: &mut TailState<ConsoleTail>, b: &mut TailState<crate::code::Parser>, c: &mut TailState<Vec<String>>| {
                     a.update(&tmp, "", 3 << 20, |p: &mut ConsoleTail, x| { p.parser.feed_jsonl(x, crate::console::KEEP_LINES); });
@@ -282,7 +284,7 @@ impl Backend {
                 pass(&mut a, &mut b, &mut c);
                 spent += s.elapsed();
             }
-            println!("panels, 64 KB appended read: {:?} avg", spent / n);
+            println!("panels, {} KB appended read: {:?} avg", (bytes.len() - cut) >> 10, spent / n);
             let _ = fs::remove_file(&tmp);
         }
     }
