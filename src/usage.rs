@@ -155,7 +155,7 @@ impl UsageScanner {
         let now = Instant::now();
         if self.watch.as_ref().is_some_and(|w| w.root != root) { self.watch = None; }
         if self.watch.is_none() { self.watch = Watcher::start(root); } // before the walk, so nothing written during it is missed
-        let named = match self.watch.as_ref().map(|w| w.take()) { Some(None) => { self.watch = None; None } Some(x) => x, None => None };
+        let named = match self.watch.as_ref().map(|w| w.take()) { Some(None) => { self.watch = Watcher::start(root); None } Some(x) => x, None => None };
         let full = named.as_ref().is_none_or(|(_, all)| *all) || self.last_full.is_none_or(|t| now.duration_since(t) >= FULL_EVERY);
         let mut files = vec![];
         if full {
