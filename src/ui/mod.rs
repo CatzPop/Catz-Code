@@ -64,6 +64,8 @@ pub const DONE: Color32 = Color32::from_rgb(0x5c, 0x64, 0x76);
 pub const OK: Color32 = Color32::from_rgb(0x43, 0xd1, 0x8e);
 pub const BAD: Color32 = Color32::from_rgb(0xff, 0x5d, 0x5d);
 pub const MAYBE: Color32 = Color32::from_rgb(0xc7, 0x8b, 0xff);
+/// Peach for data and states that once used the accent (output tokens, a step under check, file edits): fixed, so it never matches a theme's accent.
+pub const PEACH: Color32 = Color32::from_rgb(0xf3, 0xa3, 0x5c);
 /// Dev board: each project's colour (stripe and progress bar), by its place in the project list.
 pub const PROJECT_COLORS: [Color32; 7] = [Color32::from_rgb(0xf5, 0x9e, 0x6c), BUSY, Color32::from_rgb(0x3d, 0xd6, 0xd0), MAYBE, YOU, OK, Color32::from_rgb(0xff, 0x7a, 0xb8)];
 
@@ -426,7 +428,7 @@ impl Ui {
             let docked = self.panes.docked().len();
             self.cur_pane = self.panes.last;
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
-            theme::sync(ui.ctx());
+            if theme::sync(ui.ctx()) { self.row_cache.clear(); } // feed rows cache their timeline node colour
             let mut home = std::mem::take(&mut self.home);
             if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
             if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT

@@ -545,7 +545,7 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32, tint: bool) -> Respon
 
 pub fn task_color(s: crate::board::TaskState) -> Color32 {
     use crate::board::TaskState as T;
-    match s { T::Done => OK, T::Running => BUSY, T::NeedsYou | T::Paused => YOU, T::Failed => BAD, T::Check => *ACCENT2, T::Ready => *TEXT, T::Waiting => *DIM2 }
+    match s { T::Done => OK, T::Running => BUSY, T::NeedsYou | T::Paused => YOU, T::Failed => BAD, T::Check => PEACH, T::Ready => *TEXT, T::Waiting => *DIM2 }
 }
 
 pub fn task_word(s: crate::board::TaskState) -> &'static str {
@@ -712,7 +712,7 @@ pub fn tool_style(text: &str) -> (Color32, String) {
     match crate::transcript::tool_cat(text) {
         ToolCat::Command => (OK, "Ran".into()),
         ToolCat::Read => (BUSY, "Read".into()),
-        ToolCat::Edit => (*ACCENT2, if name == "Write" { "Wrote" } else { "Edited" }.into()),
+        ToolCat::Edit => (PEACH, if name == "Write" { "Wrote" } else { "Edited" }.into()),
         ToolCat::Search => (CYAN, if name == "Glob" { "Listed" } else { "Searched" }.into()),
         ToolCat::Web => (MAYBE, if name == "WebSearch" { "Searched web" } else { "Fetched" }.into()),
         ToolCat::Agent => (PINK, "Sent agent".into()),

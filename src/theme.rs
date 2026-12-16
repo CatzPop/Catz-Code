@@ -34,8 +34,8 @@ pub static THEMES: [Theme; 7] = [
     theme("forest", "Forest", [0x090f0c, 0x111a15, 0x17231c, 0x1e2d25, 0x273a30], [0xe7f0ea, 0x8aa094, 0x617468], [0x4fbf87, 0x93dbb0, 0x05200f]),
     theme("grape", "Grape", [0x0d0a14, 0x17121f, 0x1f182a, 0x282036, 0x332944], [0xefeaf6, 0x9a8fb0, 0x6e6484], [0xa77bff, 0xd2aaff, 0x1b0b33]),
     theme("rose", "Rose", [0x120a0e, 0x1d1218, 0x26171f, 0x301d28, 0x3c2432], [0xf6eaef, 0xb08f9c, 0x846470], [0xe8698f, 0xf7a1b9, 0x2e0815]),
-    theme("tealgold", "Teal & gold", [0x071114, 0x0e1b1f, 0x13252a, 0x1a2f35, 0x223c44], [0xe6f1f1, 0x86a2a5, 0x5e7a7d], [0xe0b858, 0xf2d58f, 0x231904]),
-    theme("graphite", "Graphite", [0x0c0c0d, 0x161617, 0x1e1e20, 0x27272a, 0x323236], [0xededee, 0x96969c, 0x6a6a70], [0xc8ccd4, 0xeceef2, 0x131417]),
+    theme("tealgold", "Teal & gold", [0x071114, 0x0e1b1f, 0x13252a, 0x1a2f35, 0x223c44], [0xe6f1f1, 0x86a2a5, 0x5e7a7d], [0xc9a45c, 0xe3c98e, 0x231904]),
+    theme("graphite", "Graphite", [0x0c0c0d, 0x161617, 0x1e1e20, 0x27272a, 0x323236], [0xededee, 0x96969c, 0x6a6a70], [0x7d8799, 0xa4adbd, 0x0e1014]),
 ];
 
 static CUR: AtomicUsize = AtomicUsize::new(0);
@@ -47,10 +47,12 @@ pub fn current() -> usize { CUR.load(Relaxed).min(THEMES.len() - 1) }
 pub fn index_of(key: &str) -> usize { THEMES.iter().position(|t| t.key == key).unwrap_or(0) }
 /// Pick a theme; the palette changes at once, egui's own widgets on the next `sync`.
 pub fn select(i: usize) { CUR.store(i.min(THEMES.len() - 1), Relaxed); }
-/// Once a frame: restyle egui's widgets if the theme changed since they were last styled.
-pub fn sync(ctx: &egui::Context) {
+/// Once a frame: restyle egui's widgets if the theme changed since they were last styled. True = it changed (drop cached colours).
+pub fn sync(ctx: &egui::Context) -> bool {
     let c = current();
-    if APPLIED.swap(c, Relaxed) != c { apply_visuals(ctx); ctx.request_repaint(); }
+    let changed = APPLIED.swap(c, Relaxed) != c;
+    if changed { apply_visuals(ctx); ctx.request_repaint(); }
+    changed
 }
 
 /// egui's own widget colours (windows, inputs, selection, combo boxes) from the current theme.
