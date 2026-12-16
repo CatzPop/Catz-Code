@@ -19,7 +19,8 @@ impl Ui {
         // Badge: tasks waiting on the user (yellow), else the ones running (blue).
         let badge_of = |path: &str| snap.board_tasks.get(path).and_then(|t| {
             use crate::board::TaskState as T;
-            let you = t.values().filter(|x| matches!(x.state, T::NeedsYou | T::Failed | T::Check)).count();
+            let checks = snap.board_auto.checks.get(path);
+            let you = t.iter().filter(|(id, x)| matches!(x.state, T::NeedsYou | T::Failed | T::Check) && !crate::board::check_pending(x.state, checks.and_then(|c| c.get(*id)))).count();
             let run = t.values().filter(|x| x.state == T::Running).count();
             if you > 0 { Some((you, YOU)) } else if run > 0 { Some((run, BUSY)) } else { None }
         });
@@ -145,6 +146,8 @@ impl Ui {
         // Starts that wait for the limit pause to end.
         let held: &[u32] = auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let at_or_in = |ts: f64| { let w = crate::util::clock_or_in(ts); if w.starts_with("in ") { w } else { format!("at {w}") } };
+        // A finished chat whose check or review is still under way: waits on the dashboard, not the user.
+        let pending = |id: u32| crate::board::check_pending(state(id), auto.checks.get(&p.path).and_then(|c| c.get(&id)));
         let lead = b.current_stage().unwrap_or(n);
         let pick: Option<u32> = self.board_pick.get(&p.path).copied().filter(|id| b.step(*id).is_some())
             .or_else(|| b.steps.iter().map(|s| s.id).find(|id| state(*id) != T::Done).or(b.steps.first().map(|s| s.id)));
@@ -163,7 +166,7 @@ impl Ui {
                     Some(crate::board::CheckPhase::Reviewing) => "Its chat ended · the reviewer is reading it".into(),
                     Some(crate::board::CheckPhase::Queued) => "Its chat ended · its check waits its turn".into(),
                     Some(crate::board::CheckPhase::Running) => match run.filter(|r| r.steps.contains(&id)) { Some(r) => format!("Its chat ended · check running · {}", mins((now - r.started) / 1000.0)), None => "Its chat ended · check running".into() },
-                    _ => "Its chat ended without marking the step done".into() }, YOU),
+                    _ => "Its chat ended without marking the step done".into() }, if pending(id) { *DIM } else { YOU }),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, YOU),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), *DIM),
@@ -175,6 +178,7 @@ impl Ui {
                 T::Running => vec![("Open chat", Btn::Normal, Act::Open, "The chat working on this step")],
                 T::NeedsYou => vec![("Answer", Btn::Primary, Act::Open, "Open its chat: it's waiting for you")],
                 T::Failed => vec![("Retry", Btn::Primary, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "See what went wrong")],
+                T::Check if pending(id) => vec![("Open chat", Btn::Normal, Act::Open, "Its check or review is under way; the dashboard ticks the step off itself")],
                 T::Check => vec![("Review", Btn::Primary, Act::Open, "Open its chat and see how far it got")],
                 T::Paused => vec![("Continue", Btn::Primary, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "The chat that worked on this step")],
                 T::Ready => vec![("Start", Btn::Primary, Act::Start, "Open a new chat in this project that works on this step")],
@@ -187,7 +191,7 @@ impl Ui {
                     let mut w = format!("Worktree board/{id} · {m}"); if !files.is_empty() { w += &format!(" in {}", files.join(", ")); }
                     (if note.is_empty() { w } else { format!("{note} · {w}") }, if matches!(m, "merge conflict" | "merge failed") { BAD } else { note_col }) }
                 None => (note, note_col) };
-            if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) { acts.push(("Resolve", Btn::Normal, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
+            if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) && !pending(id) { acts.push(("Resolve", Btn::Normal, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
             acts.push(if ts == T::Done { ("Mark not done", Btn::Ghost, Act::Set(Status::Todo), "Put this step back to do") } else { ("Mark done", Btn::Ghost, Act::Set(Status::Done), "Tick this step off yourself") });
             acts.push(("Delete", Btn::Ghost, Act::Delete, "Take this step off the board (removes it from BOARD.md)"));
             (note, note_col, acts)
@@ -201,7 +205,8 @@ impl Ui {
         let pcol = PROJECT_COLORS[snap.projects.iter().position(|x| x.path == p.path).unwrap_or(0) % PROJECT_COLORS.len()];
         let (done, total) = (b.done(), b.steps.len());
         let count = |f: &dyn Fn(T) -> bool| b.steps.iter().filter(|s| f(state(s.id))).count();
-        let (run_n, you_n) = (count(&|t| t == T::Running), count(&|t| matches!(t, T::NeedsYou | T::Failed | T::Check)));
+        let run_n = count(&|t| t == T::Running);
+        let you_n = b.steps.iter().filter(|s| matches!(state(s.id), T::NeedsYou | T::Failed | T::Check) && !pending(s.id)).count();
         let (wide, show_path) = (ui.available_width() >= 900.0, ui.available_width() >= 1100.0);
         let file = crate::board::path_for(&p.path).to_string_lossy().to_string();
         let mut tool: Option<&str> = None;
@@ -360,6 +365,8 @@ impl Ui {
         use crate::board::TaskState as T;
         use egui::{pos2, vec2, Pos2, Shape};
         let held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
+        // A finished chat whose check or review is under way draws as running: it waits on the dashboard, not the user.
+        let pending = |id: u32| crate::board::check_pending(state(id), snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
         let g = crate::board_metro::Geom::default();
         let raw: Vec<(u32, Vec<u32>)> = b.steps.iter().map(|s| (s.id, b.needs(s.id))).collect();
         let part = |id: u32| match state(id) { T::Done => 0, T::Ready => 2, T::Waiting => 3, _ => 1 };
@@ -403,7 +410,7 @@ impl Ui {
                 let fs = state(e.from);
                 let lit_line = on(e.from) && on(e.to);
                 let strong = lit_pick.is_some() && lit_line;
-                let base = match fs { T::Done => OK, T::Running => BUSY, T::Ready => alpha(*TEXT, 0.7), s => task_color(s) };
+                let base = match fs { T::Done => OK, T::Running => BUSY, T::Check if pending(e.from) => BUSY, T::Ready => alpha(*TEXT, 0.7), s => task_color(s) };
                 let stroke = Stroke::new(if strong { 4.5 } else { 3.0 }, if lit_line { alpha(base, 0.85) } else { alpha(base, 0.12) });
                 let pts: Vec<Pos2> = e.path.iter().map(|q| *q + o).collect();
                 match fs {
@@ -429,7 +436,7 @@ impl Ui {
             for n in &m.nodes {
                 let Some(st) = b.step(n.id) else { continue };
                 let ts = state(n.id);
-                let col = task_color(ts);
+                let col = if pending(n.id) { BUSY } else { task_color(ts) };
                 let d = |c: Color32| if on(n.id) { c } else { alpha(c, 0.22) };
                 let c = n.center + o;
                 let r = ui.interact(n.hit.translate(o), ui.id().with(("metro", n.id)), Sense::click());
@@ -533,6 +540,7 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn board_detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, st: &crate::board::Step, ts: crate::board::TaskState, note: &str, note_col: Color32, acts: &[(&'static str, Btn, BoardAct, &'static str)], writable: bool, hit: &mut Option<(u32, BoardAct)>) {
         use {crate::board::TaskState as T, BoardAct as Act};
+        let pending = |id: u32| crate::board::check_pending(ts, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
         ui.add_space(6.0);
         egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, alpha(*ACCENT, 0.45))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 10)).outer_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -553,7 +561,7 @@ impl Ui {
                             ui.add(egui::Label::new(RichText::new(format!("{}. {}", st.id, st.title)).font(semibold(15.0)).color(TEXT)).wrap());
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting));
+                                if pending(st.id) { pill(ui, "checking", BUSY, true); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
                                 if !note.is_empty() { ui.label(RichText::new(note).size(12.5).color(note_col)); }
                                 let spent = snap.tokens.step_total(&p.path, st.id);
                                 if spent > 0 { ui.label(RichText::new(format!("{} tokens", crate::util::fmt_tokens(spent))).size(12.0).color(DIM2)); }
