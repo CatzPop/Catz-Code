@@ -281,8 +281,9 @@ pub fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut b = vec![];
     f.read_to_end(&mut b).ok()?;
-    let t = String::from_utf8_lossy(&b).into_owned();
-    Some(if start > 0 { t.split_once('\n').map(|x| x.1.to_string()).unwrap_or_default() } else { t })
+    // Cut to the first line start on the bytes, then make the String in place (valid UTF-8): one copy of the tail, not three.
+    if start > 0 { match b.iter().position(|&c| c == b'\n') { Some(i) => { b.drain(..=i); } None => return Some(String::new()) } }
+    Some(String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Fill the live output tail of running background entries from their output file (IO: call from a backend thread, never the UI).

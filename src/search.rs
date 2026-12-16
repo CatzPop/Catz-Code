@@ -204,30 +204,38 @@ fn snippet(text: &str, pos: usize, len: usize) -> String {
     format!("{}{}{}", if s > 0 { "…" } else { "" }, body, if e < text.len() { "…" } else { "" })
 }
 
-/// Handle to the search thread.
-pub struct Search { tx: Sender<String>, res: Arc<Mutex<Results>> }
+/// Handle to a search thread. Every handle has its own query and results; handles from `start` share one thread and one
+/// index (the PC and the phone used to load the index twice).
+pub struct Search { tx: Sender<Ask>, res: Arc<Mutex<Results>> }
+
+/// A query from one handle: its text and where that handle's answer goes.
+type Ask = (Arc<Mutex<Results>>, String);
 
 impl Search {
-    /// Start indexing `~/.claude/projects`, keeping the index in the data folder between runs.
-    pub fn start() -> Search { Search::start_with(projects_dir(), Some(data_dir().join(INDEX_FILE))) }
+    /// Index `~/.claude/projects`, keeping the index in the data folder between runs. The thread starts with the first handle.
+    pub fn start() -> Search {
+        static TX: std::sync::OnceLock<Mutex<Sender<Ask>>> = std::sync::OnceLock::new();
+        let tx = TX.get_or_init(|| Mutex::new(spawn(projects_dir(), Some(data_dir().join(INDEX_FILE))))).lock().unwrap().clone();
+        Search { tx, res: Arc::new(Mutex::new(Results::default())) }
+    }
 
     /// Index `root` without saving anything (tests).
     pub fn start_at(root: PathBuf) -> Search { Search::start_with(root, None) }
 
-    /// Index `root`; with `store`, load the saved index from there first and save it back while it changes.
-    pub fn start_with(root: PathBuf, store: Option<PathBuf>) -> Search {
-        let (tx, rx) = channel::<String>();
-        let res = Arc::new(Mutex::new(Results::default()));
-        let r2 = res.clone();
-        std::thread::Builder::new().name("search".into()).spawn(move || worker(root, store, rx, r2)).ok();
-        Search { tx, res }
-    }
+    /// Index `root` in a thread of its own; with `store`, load the saved index from there first and save it back while it changes.
+    pub fn start_with(root: PathBuf, store: Option<PathBuf>) -> Search { Search { tx: spawn(root, store), res: Arc::new(Mutex::new(Results::default())) } }
 
     /// Ask for a search; the answer shows up in `results()` shortly. An empty text clears the hits.
-    pub fn query(&self, text: &str) { let _ = self.tx.send(text.to_string()); }
+    pub fn query(&self, text: &str) { let _ = self.tx.send((self.res.clone(), text.to_string())); }
 
     /// The latest hits (a copy; the lock is only held for the clone).
     pub fn results(&self) -> Results { self.res.lock().map(|r| r.clone()).unwrap_or_default() }
+}
+
+fn spawn(root: PathBuf, store: Option<PathBuf>) -> Sender<Ask> {
+    let (tx, rx) = channel::<Ask>();
+    std::thread::Builder::new().name("search".into()).spawn(move || worker(root, store, rx)).ok();
+    tx
 }
 
 fn publish(res: &Arc<Mutex<Results>>, idx: &Index, q: &str, ready: bool) {
@@ -235,10 +243,29 @@ fn publish(res: &Arc<Mutex<Results>>, idx: &Index, q: &str, ready: bool) {
     if let Ok(mut r) = res.lock() { *r = Results { query: q.to_string(), hits, ready }; }
 }
 
-fn worker(root: PathBuf, store: Option<PathBuf>, rx: Receiver<String>, res: Arc<Mutex<Results>>) {
+/// The handles that asked, each with its latest query (one entry per handle).
+#[derive(Default)]
+struct Clients(Vec<(Arc<Mutex<Results>>, String)>);
+
+impl Clients {
+    /// Take `first` and every waiting query and answer each handle that asked (its newest query only).
+    fn answer(&mut self, first: Option<Ask>, rx: &Receiver<Ask>, idx: &Index, ready: bool) {
+        let mut asked: Vec<Arc<Mutex<Results>>> = vec![];
+        for (res, q) in first.into_iter().chain(rx.try_iter()) {
+            if !asked.iter().any(|a| Arc::ptr_eq(a, &res)) { asked.push(res.clone()); }
+            // A handle that was dropped (only the worker still holds its results) needs no answers.
+            self.0.retain(|(r, _)| Arc::strong_count(r) > 1 && !Arc::ptr_eq(r, &res));
+            self.0.push((res, q));
+        }
+        for (res, q) in &self.0 { if asked.iter().any(|a| Arc::ptr_eq(a, res)) { publish(res, idx, q, ready); } }
+    }
+    fn publish_all(&self, idx: &Index, ready: bool) { for (res, q) in &self.0 { publish(res, idx, q, ready); } }
+}
+
+fn worker(root: PathBuf, store: Option<PathBuf>, rx: Receiver<Ask>) {
     background_priority();
     let mut idx = store.as_deref().map(Index::load).unwrap_or_default();
-    let mut query = String::new();
+    let mut clients = Clients::default();
     let mut ready = false;
     let mut last_save = Instant::now();
     // Saves are skipped in a no-tokens copy (it shares the data folder with the running dashboard).
@@ -246,22 +273,20 @@ fn worker(root: PathBuf, store: Option<PathBuf>, rx: Receiver<String>, res: Arc<
         if let Some(p) = &store { if i.dirty.get() && last.elapsed() >= SAVE_EVERY && !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { i.save(p); *last = Instant::now(); } }
     };
     // A loaded index can answer a query at once, before the scan of what was appended.
-    if let Some(q) = rx.try_iter().last() { publish(&res, &idx, &q, false); query = q; }
+    clients.answer(None, &rx, &idx, false);
     loop {
-        // Scan; between files, pick up a newer query so it isn't stuck behind the first full read.
-        let mut pending: Option<String> = None;
+        // Scan; between files, answer newer queries so they aren't stuck behind the first full read.
         let changed = idx.scan(&root, |i| {
-            if let Some(q) = rx.try_iter().last() { publish(&res, i, &q, false); pending = Some(q); }
+            clients.answer(None, &rx, i, false);
             save(i, &mut last_save);
             false
         });
         save(&idx, &mut last_save);
-        if let Some(q) = pending { query = q; }
         let first = !ready;
         ready = true;
-        if changed || first { publish(&res, &idx, &query, true); }
+        if changed || first { clients.publish_all(&idx, true); }
         match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(q) => { let q = rx.try_iter().last().unwrap_or(q); query = q; publish(&res, &idx, &query, ready); }
+            Ok(ask) => clients.answer(Some(ask), &rx, &idx, ready),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -422,6 +447,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(ok, "thread should deliver hits");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Two handles on one thread (the PC and the phone): each keeps its own query and hits.
+    #[test]
+    fn handles_share_one_thread_with_their_own_results() {
+        let d = tmp("e");
+        fs::create_dir_all(d.join("p")).unwrap();
+        fs::write(d.join("p/a.jsonl"), user("alpha lion", "2026-01-01T00:00:00Z")).unwrap();
+        fs::write(d.join("p/b.jsonl"), user("beta tiger", "2026-01-02T00:00:00Z")).unwrap();
+        let pc = Search::start_at(d.clone());
+        let phone = Search { tx: pc.tx.clone(), res: Arc::new(Mutex::new(Results::default())) };
+        pc.query("lion");
+        phone.query("tiger");
+        let done = |s: &Search, q: &str, id: &str| { let r = s.results(); r.query == q && r.ready && r.hits.len() == 1 && r.hits[0].chat_id == id };
+        let mut ok = false;
+        for _ in 0..100 { if done(&pc, "lion", "a") && done(&phone, "tiger", "b") { ok = true; break; } std::thread::sleep(Duration::from_millis(50)); }
+        assert!(ok, "pc {:?} / phone {:?}", pc.results(), phone.results());
+        // A new query on one handle leaves the other's answer alone.
+        phone.query("beta");
+        let mut ok = false;
+        for _ in 0..100 { if done(&phone, "beta", "b") { ok = true; break; } std::thread::sleep(Duration::from_millis(50)); }
+        assert!(ok && done(&pc, "lion", "a"));
         let _ = fs::remove_dir_all(&d);
     }
 }
