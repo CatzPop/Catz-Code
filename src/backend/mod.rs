@@ -877,6 +877,10 @@ mod tests {
         let b = crate::board::parse("# Board: t\n\n# Stage 1: A\n## [~] 1. a\nFiles: src/a.rs\n\n## [~] 2. b\nCheck: cargo test\nFiles: src/b.rs\n");
         assert!(done_clause_j(&b, 1, false).contains("change its heading") && !done_clause_j(&b, 1, false).contains("reviewer"));
         assert!(done_clause_j(&b, 1, true).contains("don't change its heading") && done_clause_j(&b, 1, true).contains("A reviewer then reads your last message"));
+        // The facts never read as evidence against a finished step: [~] is expected, and the edited-files list is only a lower bound.
+        use super::board_ops::{changed_fact, heading_fact};
+        assert!(heading_fact(crate::board::Status::Working).contains("as expected") && !heading_fact(crate::board::Status::Working).contains("in progress"));
+        assert!(changed_fact("", 0).contains("none seen") && changed_fact("", 0).contains("not seen") && changed_fact("src/a.rs", 1).ends_with(": src/a.rs"));
         assert!(done_clause_j(&b, 2, true).contains("runs `cargo test` itself") && done_clause_j(&b, 2, true).contains("A reviewer then reads your last message") && !done_clause_j(&b, 2, false).contains("reviewer"));
     }
 
@@ -980,13 +984,14 @@ mod tests {
         assert!(wrap.as_deref().is_some_and(|w| w.lines().count() <= 5 && w.to_lowercase().contains("stub")), "{wrap:?}");
     }
 
-    /// Spends tokens (two small Sonnet calls on the saved key; ask first): `cargo test reviewer_live -- --ignored --nocapture`.
+    /// Spends tokens (six small Sonnet calls on the saved key; ask first): `cargo test reviewer_live -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn reviewer_live() {
         use super::{ask_judge, judge_question};
         use crate::gate::Verdict as V;
-        let facts = |n: &str| vec!["The step has no check command.".to_string(), format!("Files its chat changed: {n}"), "The step's heading on the board is now [~] (in progress).".to_string(), "Follow-up steps on the board that need this one: none.".to_string()];
+        use super::board_ops::{changed_fact, heading_fact};
+        let facts = |n: &str| vec!["The step has no check command.".to_string(), changed_fact(n, n.split(", ").filter(|s| !s.is_empty()).count()), heading_fact(crate::board::Status::Working), "Follow-up steps on the board that need this one: none.".to_string()];
         let body = "Add a Save button to the settings window that writes ui-prefs.json. Files: src/ui/windows.rs";
         let good = ask_judge(&judge_question(3, "Save button", body, Some("Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass (302 tests). Looked at a --shot: the button sits under the size slider. Not verified: the click itself, no selftest covers it."), Some("done"), None, &facts("src/ui/windows.rs")));
         let bad = ask_judge(&judge_question(3, "Save button", body, Some("I added the button's layout, but writing the file isn't wired up yet: the prefs writer needs a refactor first, which I left for later. cargo check passes."), Some("done"), None, &facts("src/ui/windows.rs")));
@@ -994,10 +999,20 @@ mod tests {
         let mut passed = facts("src/ui/windows.rs");
         passed[0] = "The check `cargo test` was run by the dashboard just now and passed.".into();
         let asked = ask_judge(&judge_question(3, "Save button", body, Some("Most likely because the step is still waiting on the dashboard: the board check is mid-run and the reviewer reads my report after it passes. My report named one departure from the step text: the button also takes the window size, because the writer needs it."), Some("waiting: board check and reviewer"), Some(("Why does it say review on the board?", "Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. One departure: it also takes the window size, because the writer needs it. cargo check and cargo test pass. Committed.")), &passed));
-        println!("finished step -> {good:?}\nhalf-done step -> {bad:?}\nquestion after the report -> {asked:?}");
+        // Docs appended with `echo >>` and committed: the edited-files list never saw them (Project Hole step 20).
+        let docs = "Add an UpgradeState module that holds upgrade state and the buy calls; note the backup in docs/BACKUPS.md and the change in docs/CHANGELOG.md. Files: src/UpgradeState.luau, docs/BACKUPS.md, docs/CHANGELOG.md";
+        let echoed = ask_judge(&judge_question(20, "UpgradeState module", docs, Some("Added src/UpgradeState.luau with the upgrade state and the buy calls; HudController now uses it. Appended the backup line to docs/BACKUPS.md and the entry to docs/CHANGELOG.md, committed as d4b6a1a. Playtested the buy flow in Studio: upgrades apply and persist. Not verified: a real finger swipe on a phone."), Some("done"), None, &facts("src/upgradestate.luau")));
+        // Another chat's heads-up arrived after the report; the answer is only about that.
+        let heads = ask_judge(&judge_question(3, "Save button", body, Some("Thanks, noted: draw.rs is yours, I didn't touch it."), Some("done"), Some(("Heads-up from step 4's chat: I'm editing src/ui/draw.rs, keep out of it.", "Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass.")), &facts("src/ui/windows.rs")));
+        // Still a review: part of the step left over with no follow-up step.
+        let budget = ask_judge(&judge_question(9, "Mesher budget", "Make level-0 meshing fit in 1 ms per chunk and check seams between levels.", Some("Meshing is now 1.6 ms per chunk at level 0, down from 3 ms; I couldn't get it under 1 ms. Seams not checked yet. cargo test passes."), Some("done"), None, &facts("src/mesh.rs")));
+        println!("finished step -> {good:?}\nhalf-done step -> {bad:?}\nquestion after the report -> {asked:?}\necho-appended docs -> {echoed:?}\nheads-up answer -> {heads:?}\nmissed budget -> {budget:?}");
         assert_eq!(good, V::Done);
         assert!(matches!(bad, V::Review(_)));
         assert_eq!(asked, V::Done);
+        assert_eq!(echoed, V::Done);
+        assert_eq!(heads, V::Done);
+        assert!(matches!(budget, V::Review(_)));
     }
 
     #[test]

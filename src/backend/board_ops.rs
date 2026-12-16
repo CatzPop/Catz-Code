@@ -60,6 +60,19 @@ pub(super) fn done_clause_j(board: &crate::board::Board, id: u32, judge: bool) -
     }
 }
 
+/// What the reviewer is told about the files a step's chat changed (`list` of `n` paths). The list comes from its Edit/Write calls and a guess
+/// at shell commands, so it is only a lower bound: an `echo >>`, a script, a subagent or an MCP tool (Roblox Studio) changes files it never sees.
+pub(super) fn changed_fact(list: &str, n: usize) -> String {
+    let note = "edits made through shell redirects, scripts, subagents or MCP tools are not seen, so a file missing here is no sign it wasn't changed";
+    if n == 0 { format!("Files its chat edited with its file tools: none seen ({note}).") } else { format!("Files its chat edited with its file tools at some point ({n}; an edit it undid later still counts; {note}): {list}") }
+}
+
+/// The step's heading, for the reviewer. With the reviewer on no chat ticks its own step off (`done_clause_j`): [~] is how a finished step looks.
+pub(super) fn heading_fact(s: crate::board::Status) -> String {
+    use crate::board::Status;
+    format!("The step's heading on the board is now {}.", match s { Status::Done => "[x] (its chat ticked it off itself)", Status::Working => "[~], as expected: chats are told to leave it, and the dashboard ticks the step off itself once this review says done", Status::Todo => "[ ] (to do)" })
+}
+
 /// What the reviewer is told about the files a step's chat changed outside the step's own (`out`, lower case): which of them belong to
 /// another step that isn't done (a collision with that step's work, worked out here from the `Files:` lines) and which belong to nobody.
 pub(super) fn scope_facts(board: &crate::board::Board, id: u32, out: &[String]) -> Vec<String> {
@@ -487,13 +500,14 @@ impl Backend {
         facts.push(if command.trim().is_empty() { "The step has no check command.".to_string() } else { format!("The check `{command}` was run by the dashboard just now and passed.") });
         if let Some(ch) = sid.as_ref().and_then(|s| snap.changes.get(s)) {
             let list = |v: &[String]| { let mut l = v.iter().take(30).cloned().collect::<Vec<_>>().join(", "); if v.len() > 30 { l += &format!(" and {} more", v.len() - 30); } l };
-            facts.push(if ch.touched.is_empty() { "Files its chat changed: none.".to_string() } else { format!("Files its chat changed ({}): {}", ch.touched.len(), list(&ch.touched)) });
+            facts.push(changed_fact(&list(&ch.touched), ch.touched.len()));
             facts.extend(scope_facts(&board, id, &ch.out_of_scope));
-        }
+        } else { facts.push(changed_fact("", 0)); }
         if let Some(f) = &step.files { facts.push(format!("The step's own files: {}", if f.is_empty() { "none (it edits no files)".to_string() } else { f.join(", ") })); }
         if let Some(n) = sid.as_ref().and_then(|s| snap.uncommitted.get(s)).filter(|n| **n > 0) { facts.push(format!("{n} of the files it changed are not committed yet.")); }
-        facts.push(format!("The step's heading on the board is now {}.", match step.status { Status::Done => "[x] (its chat ticked it off itself)", Status::Working => "[~] (in progress)", Status::Todo => "[ ] (to do)" }));
-        let follow: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status != Status::Done && s.needs.as_ref().is_some_and(|n| n.contains(&id))).map(|s| format!("{} ({})", s.id, s.title)).collect();
+        facts.push(heading_fact(step.status));
+        // A follow-up that is already finished still took the leftover work over.
+        let follow: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.needs.as_ref().is_some_and(|n| n.contains(&id))).map(|s| format!("{} ({}){}", s.id, s.title, if s.status == Status::Done { ", already done" } else { "" })).collect();
         facts.push(if follow.is_empty() { "Follow-up steps on the board that need this one: none.".to_string() } else { format!("Follow-up steps on the board that need this one: {}", follow.join("; ")) });
         if self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).is_some_and(|g| g.attempt.asks > 0) { facts.push("The reviewer objected to this step once before; its chat was asked to finish the step or explain, and the last message is its answer.".to_string()); }
         let told = sum.as_ref().and_then(|s| s.told.as_deref());
