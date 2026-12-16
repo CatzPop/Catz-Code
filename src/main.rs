@@ -168,6 +168,23 @@ fn set_taskbar_icon(hwnd: isize) {
     }
 }
 
+/// NVIDIA's OpenGL driver (seen on 621.01, RTX 4060 Ti) keeps a copy of every vertex/index upload in its own 1 GB arenas
+/// (header points into nvoglv64.dll): egui_glow re-uploads each mesh with glBufferData every frame, so the app grew
+/// ~25 MB/min, 15 GB after 9 h. Synchronous debug output stops it (off-screen copy at 10 fps: +14.8 MB/min -> flat; debug output
+/// alone: no change). Presumably because it turns off the driver's threaded optimization, which forum reports blame for this
+/// leak in drivers since ~572.83; not verified. Only on NVIDIA with KHR_debug / GL 4.3. `CATZ_GL=off` skips it.
+fn gl_driver_workaround(gl: &eframe::glow::Context) {
+    use eframe::glow::{self, HasContext};
+    if std::env::var("CATZ_GL").is_ok_and(|v| v == "off") { return; }
+    unsafe {
+        let vendor = gl.get_parameter_string(glow::VENDOR);
+        if !vendor.to_ascii_uppercase().contains("NVIDIA") || !gl.supports_debug() { return; }
+        gl.enable(glow::DEBUG_OUTPUT);
+        gl.enable(glow::DEBUG_OUTPUT_SYNCHRONOUS);
+        for _ in 0..8 { if gl.get_error() == glow::NO_ERROR { break; } } // leave no stale error for egui_glow's checks
+    }
+}
+
 fn setup_style(ctx: &egui::Context) {
     // Segoe UI for text, Cascadia for code; egui's bundled fonts stay as fallbacks (emoji, symbols).
     let mut fonts = egui::FontDefinitions::default();
@@ -277,7 +294,9 @@ impl Shot {
             Some((false, _)) => return,
             _ => {}
         }
-        if t > 4.5 && !self.asked {
+        // CATZ_SHOT_HOLD=<secs>: keep the copy painting that much longer before the picture (memory soak tests).
+        let hold = std::env::var("CATZ_SHOT_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        if t > 4.5 + hold && !self.asked {
             self.asked = true;
             let (path, done, ctx2) = (self.path.clone(), self.done.clone(), ctx.clone());
             ctx.request_screenshot(move |img| {
@@ -724,6 +743,7 @@ fn main() -> eframe::Result {
     let result = eframe::run_native("Catz Code", opts, Box::new(|cc| {
         let ctx = cc.egui_ctx.clone();
         setup_style(&ctx);
+        if let Some(gl) = &cc.gl { gl_driver_workaround(gl); }
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) { Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(), _ => 0 };
         set_taskbar_icon(hwnd);
         let repaint = { let ctx = ctx.clone(); Arc::new(move || ctx.request_repaint()) as Arc<dyn Fn() + Send + Sync> };
