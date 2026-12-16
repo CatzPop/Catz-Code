@@ -326,6 +326,8 @@ pub struct Backend {
     closed: Mutex<(Instant, Vec<Value>)>,
     titles: Mutex<Titles>,
     turn_states: Mutex<TurnStates>,
+    /// Unfiled chats whose area word match (`Topics::suggest`) found nothing, by a hash of what it read; forgotten every few minutes.
+    no_area_match: Mutex<(Instant, HashMap<String, u64>)>,
     /// The optional helpers' answers and their one queue (`backend/chats.rs` `Extras`).
     extras: Mutex<Extras>,
     fable: Mutex<(bool, Option<String>, f64)>, // running, error, last try
@@ -437,6 +439,7 @@ impl Backend {
             closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
             titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
             turn_states: Mutex::new(TurnStates::load()),
+            no_area_match: Mutex::new((Instant::now(), HashMap::new())),
             extras: Mutex::new(Extras::load()),
             fable: Mutex::new((false, None, 0.0)),
             logs: Mutex::new(None),
@@ -596,18 +599,25 @@ impl Backend {
             let mut last_full = Instant::now() - Duration::from_secs(10);
             let mut last_feed_key = String::new();
             let mut last_links = Instant::now();
+            // `CATZ_PROF`: every 10 s, how many full passes ran (poked / on the clock) and what the feed and link ticks cost.
+            let mut prof = (state::Prof::new(), 0u32, 0u32, Instant::now());
             loop {
                 let poked = rx.recv_timeout(Duration::from_millis(250)).is_ok();
                 while rx.try_recv().is_ok() {}
                 if b.quitting.load(Ordering::Relaxed) { return; }
-                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); b.links_tick(); b.areas_tick(); }
+                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); prof.0.time("links+areas", || { b.links_tick(); b.areas_tick(); }); }
                 let every = if b.fast_poll() { 1500 } else { 4000 };
                 if poked || last_full.elapsed() >= Duration::from_millis(every) {
-                    b.build_state(false);
+                    if poked { prof.1 += 1; } else { prof.2 += 1; }
+                    prof.0.time("build_state", || b.build_state(false));
                     last_full = Instant::now();
                 }
-                let key = b.build_feed();
+                let key = prof.0.time("build_feed", || b.build_feed());
                 if key != last_feed_key { last_feed_key = key; (b.repaint)(); }
+                if prof.3.elapsed() >= Duration::from_secs(10) {
+                    let p = std::mem::replace(&mut prof, (state::Prof::new(), 0, 0, Instant::now()));
+                    p.0.done("mainloop-10s", &format!("passes poked={} clock={}", p.1, p.2));
+                }
             }
         }); }
     }
@@ -788,6 +798,13 @@ mod tests {
         assert_eq!(project_key(&ps, "d:/A/b/src").as_deref(), Some("D:/a/b"));
         assert_eq!(project_key(&ps, "D:/ab"), None);
         assert_eq!(project_key(&ps, "E:/a"), None);
+        // Remembered answers follow the project list: a project added or removed is seen at once, asked twice gives the same.
+        let more = vec![Project { name: "E".into(), path: "E:/a".into() }];
+        assert_eq!(project_key(&more, "E:/a/x").as_deref(), Some("E:/a"));
+        assert_eq!(project_key(&ps, "E:/a/x"), None);
+        assert_eq!(project_key(&ps[..1], "d:/A/b/src").as_deref(), Some("D:/a"));
+        assert_eq!(project_key(&ps, "d:/A/b/src").as_deref(), Some("D:/a/b"));
+        assert_eq!(project_key(&ps, "d:/A/b/src").as_deref(), Some("D:/a/b"));
         assert_eq!(last_action_line(None, Some("Last: x")).as_deref(), Some("Last: x"));
         assert_eq!(last_action_line(None, Some("")), None);
     }
