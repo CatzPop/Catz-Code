@@ -239,7 +239,7 @@ struct App {
     /// Tray "Restart" item; its label says when a new build is waiting.
     restart_item: Option<Arc<UiThread<MenuItem>>>,
     update_shown: bool,
-    /// `CATZ_PROF=1`: every 10 s, the frames painted, what asked for them and the UI thread's CPU go to the log.
+    /// A `frames:` line in the log every 5 min the window is shown (10 s with `CATZ_PROF=1`). None in a `--shot` copy (its hold has its own).
     frame_log: Option<FrameLog>,
 }
 
@@ -252,8 +252,9 @@ struct Shot { path: String, view: String, started: std::time::Instant, asked: bo
 /// Backend `repaint` calls so far (`FrameLog` prints how many came in each 10 s).
 static POKES: AtomicUsize = AtomicUsize::new(0);
 
-/// `CATZ_SHOT_HOLD`, or `CATZ_PROF` in the real app: what the window paints. Frames, what asked for them (egui's repaint causes) and the UI thread's CPU, to stderr every 10 s.
-struct FrameLog { since: std::time::Instant, last: std::time::Instant, quick: u32, pokes0: usize, frames: u32, causes: std::collections::BTreeMap<String, u32>, cpu0: f64, all_frames: u32, all_since: std::time::Instant, all_cpu0: f64 }
+/// What the window paints: frames, what asked for them (egui's repaint causes, file:line), backend pokes and the UI thread's CPU,
+/// to stderr (the log) every `period` s of the window being shown. A `--shot` copy's hold (`CATZ_SHOT_HOLD`) and `CATZ_PROF`: 10 s; the real app: 5 min.
+struct FrameLog { period: f64, since: std::time::Instant, last: std::time::Instant, quick: u32, pokes0: usize, frames: u32, causes: std::collections::BTreeMap<(&'static str, u32), u32>, cpu0: f64, all_frames: u32, all_since: std::time::Instant, all_cpu0: f64 }
 
 /// CPU seconds (kernel + user) the calling thread has used.
 fn thread_cpu() -> f64 {
@@ -269,23 +270,25 @@ fn thread_cpu() -> f64 {
 }
 
 impl FrameLog {
-    fn new() -> Self { let (now, cpu) = (std::time::Instant::now(), thread_cpu()); look::SHOT_CALM.store(std::env::var_os("CATZ_SHOT_CALM").is_some(), Ordering::Relaxed); Self { since: now, last: now, quick: 0, pokes0: POKES.load(Ordering::Relaxed), frames: 0, causes: Default::default(), cpu0: cpu, all_frames: 0, all_since: now, all_cpu0: cpu } }
+    fn new(period: f64) -> Self { let (now, cpu) = (std::time::Instant::now(), thread_cpu()); look::SHOT_CALM.store(std::env::var_os("CATZ_SHOT_CALM").is_some(), Ordering::Relaxed); Self { period, since: now, last: now, quick: 0, pokes0: POKES.load(Ordering::Relaxed), frames: 0, causes: Default::default(), cpu0: cpu, all_frames: 0, all_since: now, all_cpu0: cpu } }
     fn frame(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         self.all_frames += 1;
         if std::mem::replace(&mut self.last, std::time::Instant::now()).elapsed() < std::time::Duration::from_millis(40) { self.quick += 1; }
-        for c in ctx.repaint_causes() { *self.causes.entry(format!("{}:{}", c.file.rsplit(['/', '\\']).next().unwrap_or(c.file), c.line)).or_default() += 1; }
+        for c in ctx.repaint_causes() { *self.causes.entry((c.file.rsplit(['/', '\\']).next().unwrap_or(c.file), c.line)).or_default() += 1; }
         let secs = self.since.elapsed().as_secs_f64();
-        if secs >= 10.0 {
+        if secs >= self.period {
             let cpu = thread_cpu();
             let mut top: Vec<_> = std::mem::take(&mut self.causes).into_iter().collect();
             top.sort_by(|a, b| b.1.cmp(&a.1));
-            let top: Vec<String> = top.iter().take(10).map(|(k, n)| format!("{k} x{n}")).collect();
+            let top: Vec<String> = top.iter().take(10).map(|((f, l), n)| format!("{f}:{l} x{n}")).collect();
             let pokes = POKES.load(Ordering::Relaxed);
             eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {}, ui thread {:.2}% of a core; causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, (cpu - self.cpu0) / secs * 100.0, top.join(", "));
             (self.since, self.frames, self.quick, self.pokes0, self.cpu0) = (std::time::Instant::now(), 0, 0, pokes, cpu);
         }
     }
+    /// The window is hidden: start the count again when it shows (hidden time has no frames and would only dilute the rate).
+    fn restart(&mut self) { if self.frames > 0 || self.since.elapsed().as_secs() > 1 { *self = Self { all_frames: self.all_frames, all_since: self.all_since, all_cpu0: self.all_cpu0, ..Self::new(self.period) }; } }
     fn total(&self) { look::SHOT_CALM.store(false, Ordering::Relaxed); let secs = self.all_since.elapsed().as_secs_f64(); eprintln!("frames total: {} frames in {:.0}s = {:.2} fps, ui thread {:.2}% of a core", self.all_frames, secs, self.all_frames as f64 / secs, (thread_cpu() - self.all_cpu0) / secs * 100.0); }
 }
 
@@ -296,7 +299,7 @@ impl Shot {
         let hold = std::env::var("CATZ_SHOT_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         let t = self.started.elapsed().as_secs_f32();
         if hold > 0.0 && t > 4.5 && t <= 4.5 + hold && (self.view == "overview" || !ui.panes.open().is_empty()) {
-            self.frames.get_or_insert_with(FrameLog::new).frame(ctx);
+            self.frames.get_or_insert_with(|| FrameLog::new(10.0)).frame(ctx);
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(4.5 + hold - t + 0.05));
         } else {
             if let Some(f) = self.frames.take() { f.total(); }
@@ -469,6 +472,7 @@ impl eframe::App for App {
         save_window_state(ctx);
         sync_zoom(ctx);
         let visible = ctx.input(|i| i.viewport().minimized != Some(true) && !i.viewport().close_requested()) && self.shown;
+        if !visible { if let Some(f) = &mut self.frame_log { f.restart(); } }
         self.b.visible.store(visible || !self.ui.panes.floats().is_empty(), Ordering::Relaxed); // a popped-out pane keeps the backend at its visible pace
         self.notify(ctx);
         self.show_popups(ctx);
@@ -907,7 +911,7 @@ fn main() -> eframe::Result {
         // --open <session-id>: start with that session open.
         if let Some(i) = args.iter().position(|a| a == "--open") { if let Some(id) = args.get(i + 1) { ui_state.select(ui::Sel::Session(id.clone())); } }
         if args.iter().any(|a| a == "--update-failed") { b.toast("The new build crashed when it started, so the dashboard went back to the previous one.", true); }
-        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false, frame_log: std::env::var_os("CATZ_PROF").map(|_| FrameLog::new()) }))
+        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false, frame_log: Some(FrameLog::new(if std::env::var_os("CATZ_PROF").is_some() { 10.0 } else { 300.0 })) }))
     }));
     if RESTART.load(Ordering::SeqCst) { update::relaunch_after_exit(); }
     result
