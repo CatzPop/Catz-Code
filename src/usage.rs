@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const WEEK: f64 = 7.0 * 24.0 * 3600e3;
 
@@ -13,7 +16,88 @@ struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache
     /** hash of the file's first `fp_len` bytes: a saved state is only trusted for a file that still starts the same */ fp_len: u32, fp: u64 }
 
 #[derive(Default)]
-pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<u64>, dirty: bool }
+pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<u64>, dirty: bool,
+    /** names the transcripts that changed, so a pass reads only those; None until the first scan or while it can't run */ watch: Option<Watcher>,
+    /** when the last full walk ran (the safety net, once a minute) */ last_full: Option<Instant>,
+    /** files that grew lately: stat'ed every pass too, in case a change notice comes late */ recent: HashMap<PathBuf, Instant>,
+    full_walks: u32 }
+
+/// A full walk at least this often, whatever the watcher says.
+const FULL_EVERY: Duration = Duration::from_secs(60);
+/// A file that grew within this long is stat'ed every pass.
+const RECENT: Duration = Duration::from_secs(600);
+
+/// What the watcher thread saw since the last pass.
+#[derive(Default)]
+struct Changes { files: HashSet<PathBuf>, /** lost track (buffer overflow, a folder renamed or removed): walk everything */ full: bool, /** the thread stopped */ dead: bool }
+
+/// A directory handle closed by whoever lets go of it last (the thread or the `Watcher`), so `CancelIoEx` never hits a reused handle.
+struct DirHandle(usize);
+impl Drop for DirHandle { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _); } } }
+
+/// ReadDirectoryChangesW over the whole projects tree on its own thread; it only collects names, the scan does the reading.
+struct Watcher { root: PathBuf, changes: Arc<Mutex<Changes>>, stop: Arc<AtomicBool>, dir: Arc<DirHandle> }
+
+impl Watcher {
+    fn start(root: &Path) -> Option<Watcher> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
+        let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        let h = unsafe { CreateFileW(wide.as_ptr(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
+        if h == INVALID_HANDLE_VALUE || h.is_null() { return None; }
+        let dir = Arc::new(DirHandle(h as usize));
+        let (changes, stop) = (Arc::new(Mutex::new(Changes::default())), Arc::new(AtomicBool::new(false)));
+        let (d, c, s, r) = (dir.clone(), changes.clone(), stop.clone(), root.to_path_buf());
+        let ok = std::thread::Builder::new().name("usage-watch".into()).spawn(move || { watch_loop(&d, &c, &s, &r); c.lock().unwrap().dead = true; }).is_ok();
+        ok.then(|| Watcher { root: root.to_path_buf(), changes, stop, dir })
+    }
+
+    /// The files named since the last call and whether a full walk is needed; None if the thread stopped.
+    fn take(&self) -> Option<(HashSet<PathBuf>, bool)> {
+        let mut c = self.changes.lock().unwrap();
+        if c.dead { return None; }
+        Some((std::mem::take(&mut c.files), std::mem::take(&mut c.full)))
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        unsafe { windows_sys::Win32::System::IO::CancelIoEx(self.dir.0 as _, std::ptr::null()); }
+    }
+}
+
+fn watch_loop(dir: &DirHandle, changes: &Mutex<Changes>, stop: &AtomicBool, root: &Path) {
+    use windows_sys::Win32::{Foundation::{GetLastError, ERROR_NOTIFY_ENUM_DIR}, Storage::FileSystem::*};
+    let mut buf = vec![0u32; 16 << 10]; // 64 KB, DWORD-aligned
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    loop {
+        let mut got = 0u32;
+        let ok = unsafe { ReadDirectoryChangesW(dir.0 as _, buf.as_mut_ptr().cast(), (buf.len() * 4) as u32, 1, filter, &mut got, std::ptr::null_mut(), None) };
+        if stop.load(Ordering::Relaxed) { return; }
+        if ok == 0 {
+            if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR { changes.lock().unwrap().full = true; continue; }
+            return;
+        }
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() * 4) };
+        let mut c = changes.lock().unwrap();
+        if got == 0 { c.full = true; continue; } // overflow: the names are lost
+        let rd = |i: usize| bytes.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let mut i = 0usize;
+        loop {
+            let (Some(next), Some(action), Some(len)) = (rd(i), rd(i + 4), rd(i + 8)) else { c.full = true; break };
+            let Some(name) = bytes.get(i + 12..i + 12 + len as usize) else { c.full = true; break };
+            let name: Vec<u16> = name.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let rel = PathBuf::from(String::from_utf16_lossy(&name));
+            if rel.extension().is_some_and(|x| x == "jsonl") { c.files.insert(root.join(rel)); }
+            // A folder renamed or removed takes its transcripts along without a notice for each: walk everything.
+            // (Folder names here have no dot; a new folder needs nothing, its files are named as they are written.)
+            else if action != FILE_ACTION_MODIFIED && action != FILE_ACTION_ADDED && rel.extension().is_none() { c.full = true; }
+            if next == 0 { break; }
+            i += next as usize;
+        }
+    }
+}
 
 const MAGIC: &[u8; 4] = b"CTU1";
 /// How many leading bytes of a transcript identify it across restarts.
@@ -61,16 +145,42 @@ pub(crate) fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, f64)>) {
 }
 
 impl UsageScanner {
-    pub fn scan(&mut self) {
-        let cutoff = now_ms() - WEEK;
+    pub fn scan(&mut self) { self.scan_in(&projects_dir()) }
+
+    /// One pass: a full walk of `root` once a minute (or when the watcher can't tell what changed), else only the files
+    /// the watcher named plus the ones that grew lately.
+    fn scan_in(&mut self, root: &Path) {
+        let wall = now_ms();
+        let cutoff = wall - WEEK;
+        let now = Instant::now();
+        if self.watch.as_ref().is_some_and(|w| w.root != root) { self.watch = None; }
+        if self.watch.is_none() { self.watch = Watcher::start(root); } // before the walk, so nothing written during it is missed
+        let named = match self.watch.as_ref().map(|w| w.take()) { Some(None) => { self.watch = None; None } Some(x) => x, None => None };
+        let full = named.as_ref().is_none_or(|(_, all)| *all) || self.last_full.is_none_or(|t| now.duration_since(t) >= FULL_EVERY);
         let mut files = vec![];
-        walk(&projects_dir(), &mut files);
-        self.drop_gone(&files);
+        if full {
+            walk(root, &mut files);
+            self.drop_gone(&files);
+            self.last_full = Some(now);
+            self.full_walks += 1;
+        } else {
+            let mut names = named.map(|(n, _)| n).unwrap_or_default();
+            self.recent.retain(|_, t| now.duration_since(*t) < RECENT);
+            names.extend(self.recent.keys().cloned());
+            for p in names {
+                match fs::metadata(&p) {
+                    Ok(md) if md.is_file() => files.push((p, md.len(), mtime_ms(&md))),
+                    Ok(_) => {}
+                    Err(_) => if !p.exists() { self.recent.remove(&p); if let Some(rec) = self.files.remove(&p) { for id in &rec.ids { self.seen.remove(id); } self.dirty = true; } },
+                }
+            }
+        }
         for (file, size, mtime) in files {
             if mtime < cutoff && !self.files.contains_key(&file) { continue; }
             let rec = self.files.entry(file.clone()).or_default();
             if size < rec.offset { for id in &rec.ids { self.seen.remove(id); } *rec = FileRec::default(); self.dirty = true; } // rewritten: count it again from the start
             if size == rec.offset { continue; }
+            if wall - mtime < RECENT.as_millis() as f64 { self.recent.insert(file.clone(), now); } // written lately (or ends in a half-written line): look at it every pass for a while
             let seen = &mut self.seen;
             let start = rec.offset;
             let Some(new_off) = read_lines_from(&file, start, size, |text| { for line in text.split('\n') {
@@ -416,6 +526,109 @@ mod tests {
         assert!(s.files.contains_key(&a) && s.files.contains_key(&c) && !s.files.contains_key(&b), "only the file that is really gone");
         assert!(s.seen.contains(&fnv("m1")) && !s.seen.contains(&fnv("m2")) && s.dirty);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CPU seconds (kernel + user) of the calling thread.
+    fn thread_cpu() -> f64 {
+        unsafe {
+            use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentThread, GetThreadTimes}};
+            let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+            if GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) == 0 { return 0.0; }
+            let s = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
+            s(k) + s(u)
+        }
+    }
+
+    /// CPU seconds (kernel + user) of the whole process.
+    fn process_cpu() -> f64 {
+        unsafe {
+            use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+            let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+            if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) == 0 { return 0.0; }
+            let s = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
+            s(k) + s(u)
+        }
+    }
+
+    /// Warm scan time and CPU on the real `~/.claude/projects` (read-only, no tokens):
+    /// `cargo test --release usage_warm_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn usage_warm_bench() {
+        let mut s = UsageScanner::default();
+        let t = Instant::now();
+        s.scan();
+        println!("cold scan {:?}", t.elapsed());
+        let n = 20;
+        let (t, c) = (Instant::now(), thread_cpu());
+        for _ in 0..n { s.last_full = None; s.scan(); }
+        println!("full-walk pass {:?} avg, thread CPU {:.2} ms avg", t.elapsed() / n, (thread_cpu() - c) * 1e3 / n as f64);
+        // Incremental passes the way the app runs them, but every 0.5 s for 15 s; the rest of the process's CPU is the watcher thread.
+        let (walks, mut took, mut named) = (s.full_walks, Duration::ZERO, HashSet::new());
+        let (c0, p0, mut k) = (thread_cpu(), process_cpu(), 0u32);
+        let end = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(500));
+            if let Some(w) = &s.watch { named.extend(w.changes.lock().unwrap().files.iter().cloned()); }
+            let t = Instant::now(); s.scan(); took += t.elapsed(); k += 1;
+        }
+        let (tc, pc) = (thread_cpu() - c0, process_cpu() - p0);
+        println!("incremental pass {:?} avg ({k} passes, {} full walks among them), scan thread CPU {:.3} ms avg, rest of the process {:.1} ms over 40 s",
+            took / k, s.full_walks - walks, tc * 1e3 / k as f64, (pc - tc) * 1e3);
+        println!("watcher named {} transcripts; growing lately: {}", named.len(), s.recent.len());
+        for p in named.iter().take(5) { println!("  {}", p.display()); }
+    }
+
+    /// Passes that read only what the watcher named end with the same totals as a full walk of the same folder.
+    #[test]
+    fn watched_pass_equals_full_walk() {
+        let root = std::env::temp_dir().join(format!("catz-usage-watch-{}-{}", std::process::id(), now_ms() as u64));
+        let p1 = root.join("proj-one");
+        fs::create_dir_all(&p1).unwrap();
+        let line = |id: &str, sid: &str, out: u64| format!("{{\"type\":\"assistant\",\"sessionId\":\"{sid}\",\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"message\":{{\"id\":\"{id}\",\"model\":\"claude-x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":{out},\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}}}}}}\n");
+        let (a, b, gone) = (p1.join("a.jsonl"), p1.join("b.jsonl"), p1.join("gone.jsonl"));
+        fs::write(&a, line("m1", "s1", 10) + &line("m2", "s1", 20)).unwrap();
+        fs::write(&b, line("m3", "s2", 30) + &line("m4", "s2", 40)).unwrap();
+        fs::write(&gone, line("m5", "s3", 50)).unwrap();
+        let mut s = UsageScanner::default();
+        s.scan_in(&root);
+        assert!(s.watch.is_some(), "the watcher starts");
+        assert_eq!((s.full_walks, s.files.len()), (1, 3));
+        assert_eq!(s.summary().per_session_total.get("s3"), Some(&55));
+        // Append, a new file in a new folder, a rewrite (shorter) and a delete.
+        let c = root.join("proj-two").join("sub").join("c.jsonl");
+        fs::create_dir_all(c.parent().unwrap()).unwrap();
+        { use std::io::Write; fs::OpenOptions::new().append(true).open(&a).unwrap().write_all(line("m6", "s1", 60).as_bytes()).unwrap(); }
+        fs::write(&c, line("m7", "s4", 70)).unwrap();
+        fs::write(&b, line("m8", "s2", 1)).unwrap();
+        fs::remove_file(&gone).unwrap();
+        let want: HashSet<PathBuf> = [a.clone(), b.clone(), c.clone(), gone.clone()].into();
+        let mut got = HashSet::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !want.is_subset(&got) && Instant::now() < end {
+            got.extend(s.watch.as_ref().unwrap().changes.lock().unwrap().files.iter().cloned());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(want.is_subset(&got), "watcher named {got:?}");
+        s.scan_in(&root);
+        assert_eq!(s.full_walks, 1, "read only the named files, no walk");
+        let mut f = UsageScanner::default();
+        f.watch = Watcher::start(&root);
+        f.scan_in(&root);
+        let keys = |s: &UsageScanner| { let mut k: Vec<_> = s.files.keys().cloned().collect(); k.sort(); k };
+        assert_eq!(keys(&s), keys(&f));
+        assert_eq!(keys(&s), { let mut k = vec![a.clone(), b.clone(), c.clone()]; k.sort(); k });
+        let (x, y) = (s.summary(), f.summary());
+        let mut tx: Vec<_> = x.per_session_total.into_iter().collect(); tx.sort();
+        let mut ty: Vec<_> = y.per_session_total.into_iter().collect(); ty.sort();
+        assert_eq!(tx, ty);
+        assert_eq!(tx, vec![("s1".to_string(), 3 * 5 + 10 + 20 + 60), ("s2".to_string(), 6), ("s4".to_string(), 75)]);
+        assert_eq!((x.last7d.output, x.last7d.requests), (y.last7d.output, y.last7d.requests));
+        assert_eq!(s.seen, f.seen);
+        drop(s); drop(f);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
