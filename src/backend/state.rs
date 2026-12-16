@@ -70,6 +70,20 @@ fn project_used(projects: &[Project], sessions: &[SessionView]) -> Arc<HashMap<S
 }
 
 pub fn project_key(projects: &[Project], cwd: &str) -> Option<String> {
+    // Asked for every shown chat from several places each state pass (~8 ms of allocations with 800 shown): answers are kept per
+    // folder while the project list stays the same.
+    use std::hash::{Hash, Hasher};
+    static MEMO: Mutex<Option<(u64, HashMap<String, Option<String>>)>> = Mutex::new(None);
+    let sig = { let mut h = std::collections::hash_map::DefaultHasher::new(); for p in projects { p.path.hash(&mut h); } h.finish() };
+    if let Some((s, m)) = MEMO.lock().unwrap().as_ref() { if *s == sig { if let Some(v) = m.get(cwd) { return v.clone(); } } }
+    let v = project_key_of(projects, cwd);
+    let mut g = MEMO.lock().unwrap();
+    let m = match g.as_mut() { Some((s, m)) if *s == sig && m.len() < 4096 => m, _ => { *g = Some((sig, HashMap::new())); &mut g.as_mut().unwrap().1 } };
+    m.insert(cwd.to_string(), v.clone());
+    v
+}
+
+fn project_key_of(projects: &[Project], cwd: &str) -> Option<String> {
     let c = norm_path(cwd);
     projects.iter().filter(|p| { let n = norm_path(&p.path); !n.is_empty() && (c == n || c.starts_with(&format!("{n}\\"))) })
         .max_by_key(|p| norm_path(&p.path).len()).map(|p| p.path.clone())
@@ -83,6 +97,29 @@ pub fn last_action_line(console: Option<&[crate::console::Entry]>, activity: Opt
         if !first.is_empty() { return Some(format!("{verb}: {}", clip(first, 90))); }
     }
     activity.filter(|a| !a.is_empty()).map(|a| clip(a, 120))
+}
+
+/// `CATZ_PROF=1`: each `build_state` / `console_tick` pass writes where its time went to stderr (the log; a `--shot` copy's stderr).
+pub(super) struct Prof { on: bool, t0: Instant, last: Instant, parts: Vec<(&'static str, Duration)> }
+impl Prof {
+    pub(super) fn new() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let now = Instant::now();
+        Prof { on: *ON.get_or_init(|| std::env::var_os("CATZ_PROF").is_some()), t0: now, last: now, parts: vec![] }
+    }
+    /// Time since the last mark (or the start) goes to `name`.
+    pub(super) fn mark(&mut self, name: &'static str) { if self.on { let now = Instant::now(); self.add(name, now - self.last); self.last = now; } }
+    /// Time of `f` goes to `name` (summed over calls), without moving the mark.
+    pub(super) fn time<R>(&mut self, name: &'static str, f: impl FnOnce() -> R) -> R {
+        if !self.on { return f(); }
+        let t = Instant::now(); let r = f(); let d = t.elapsed(); self.add(name, d); self.last += d; r
+    }
+    fn add(&mut self, name: &'static str, d: Duration) { match self.parts.iter_mut().find(|p| p.0 == name) { Some(p) => p.1 += d, None => self.parts.push((name, d)) } }
+    pub(super) fn done(self, what: &str, extra: &str) {
+        if !self.on { return; }
+        let parts: Vec<String> = self.parts.iter().map(|(n, d)| format!("{n}={:.1}", d.as_secs_f64() * 1000.0)).collect();
+        eprintln!("prof {:.0} {what} {:.1}ms {extra} | {}", now_ms(), self.t0.elapsed().as_secs_f64() * 1000.0, parts.join(" "));
+    }
 }
 
 /// One chat's transcript as a panel tick (console, code, changes) has read it: which file, how far (None = not yet), what the
@@ -280,6 +317,8 @@ impl Backend {
     /// Refresh `console_out` from the transcripts of live and recent chats. Own thread: reads files (only what each transcript
     /// gained since the last pass, see `TailState`).
     pub(super) fn console_tick(&self) {
+        let mut prof = Prof::new();
+        let (mut n_read, mut n_changed) = (0usize, 0usize);
         let snap = self.snapshot.read().unwrap().clone();
         let now = now_ms();
         let mut ids: Vec<(&String, f64, bool)> = snap.sessions.iter().filter(|s| s.live || s.last_ts > now - 6.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at), s.live)).collect();
@@ -291,15 +330,18 @@ impl Backend {
         let mut kept: HashSet<String> = HashSet::new();
         for (id, _, live) in ids {
             if self.quitting.load(Ordering::Relaxed) { return; }
-            let Some(path) = self.transcripts.lock().unwrap().find(id) else { continue };
+            let Some(path) = prof.time("find", || self.transcripts.lock().unwrap().find(id)) else { continue };
             kept.insert(id.clone());
             let st = parsed.entry(id.clone()).or_default();
             let mut changed = false;
-            let fresh = st.update(&path, "", 3 * 1024 * 1024, |c: &mut ConsoleTail, text| { changed |= c.parser.feed_jsonl(text, crate::console::KEEP_LINES); });
+            let mut read = 0usize;
+            let fresh = prof.time("read+parse", || st.update(&path, "", 3 * 1024 * 1024, |c: &mut ConsoleTail, text| { read += text.len(); changed |= c.parser.feed_jsonl(text, crate::console::KEEP_LINES); }));
+            n_read += read;
             changed |= fresh;
             let c = &mut st.p;
-            if changed { c.parser.trim(crate::console::KEEP_FINISHED); }
-            changed |= c.parser.refresh_live(crate::console::KEEP_LINES);
+            if changed { prof.time("trim", || c.parser.trim(crate::console::KEEP_FINISHED)); }
+            changed |= prof.time("live", || c.parser.refresh_live(crate::console::KEEP_LINES));
+            n_changed += changed as usize;
             // A chat whose process is gone shows its running commands as stopped: a copy, kept until something changes.
             let entries = if live || !c.parser.entries.iter().any(|e| e.is_running()) { c.dead = None; c.parser.entries.clone() } else {
                 if changed || c.dead.is_none() { let mut v = (*c.parser.entries).clone(); crate::console::settle_dead(&mut v); c.dead = Some(Arc::new(v)); }
@@ -307,11 +349,14 @@ impl Backend {
             };
             if !entries.is_empty() { out.insert(id.clone(), entries); }
         }
+        prof.mark("loop-rest");
         parsed.retain(|k, _| kept.contains(k));
         *self.console_parsed.lock().unwrap() = parsed;
         let sig = console_sig(&out);
+        prof.mark("sig");
         let changed = { let mut g = self.console_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
         if changed { self.poke(); }
+        prof.done("console", &format!("chats={} read={}KB changed={n_changed} poke={changed}", kept.len(), n_read >> 10));
     }
 
     /// Refresh `code_out`: the code edits of live and recent (24 h) chats, from their transcripts. Own thread: reads files (only
@@ -624,7 +669,9 @@ impl Backend {
 
     /// `hold`: a first look taken before the chat hosts are reattached; shows it but starts nothing on the boards.
     pub(super) fn build_state(&self, hold: bool) {
+        let mut prof = Prof::new();
         let sessions = self.collect_sessions();
+        prof.mark("collect");
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
         // Don't wait for a running scan (the first one reads a week of transcripts): show the last summary instead.
         let usage = match self.usage.try_lock() {
@@ -637,6 +684,7 @@ impl Backend {
         let mut limit_stopped: HashSet<String> = HashSet::new();
         let mut board_levels: HashMap<String, Level> = HashMap::new(); // chats the boards see by another level than the one shown
         let all_meta = chat_meta_all();
+        prof.mark("usage+meta");
         let quick = !self.snapshot.read().unwrap().ready; // first snapshot: get the window filled fast
         // Work on a copy; a delete clicked meanwhile (`chat_delete`) is merged back at the end.
         let (mut kept, kept_at_start) = { let k = self.kept.lock().unwrap(); (KeptChats { kept: k.kept.clone(), deleted: k.deleted.clone() }, k.deleted.clone()) };
@@ -648,16 +696,16 @@ impl Backend {
             let is_kept = kept.kept.contains(&s.session_id);
             // Old closed sessions are never shown unless kept: skip reading their transcripts (the first pass used to read all 30 days).
             if !is_kept && !s.live && s.chat.is_none() && s.started_at <= now - 2.0 * 86400e3 {
-                let mt = self.transcripts.lock().unwrap().mtime_ttl(&s.session_id, Duration::from_secs(60));
+                let mt = prof.time("old-mtime", || self.transcripts.lock().unwrap().mtime_ttl(&s.session_id, Duration::from_secs(60)));
                 if mt.is_some_and(|mt| mt <= now - 2.0 * 86400e3) { continue; }
             }
             let m = &all_meta[&s.session_id];
             // A chat that isn't running doesn't change: its files are looked at again only every 20 s.
             let ttl = if s.live || s.chat.is_some() { Duration::ZERO } else { Duration::from_secs(20) };
-            let sum = self.transcripts.lock().unwrap().summarize_ttl(&s.session_id, 8, 900, ttl);
+            let sum = prof.time("summarize", || self.transcripts.lock().unwrap().summarize_ttl(&s.session_id, 8, 900, ttl));
             looked.insert(s.session_id.clone());
-            let sl = crate::usage::session_status_line_ttl(&s.session_id, ttl);
-            let agents_running = if s.live { self.transcripts.lock().unwrap().subagents(&s.session_id, true, false).iter().filter(|a| a.state == "running").count() } else { 0 };
+            let sl = prof.time("statusline", || crate::usage::session_status_line_ttl(&s.session_id, ttl));
+            let agents_running = if s.live { prof.time("subagents", || self.transcripts.lock().unwrap().subagents(&s.session_id, true, false).iter().filter(|a| a.state == "running").count()) } else { 0 };
             let (mut level, mut label) = level_of(s, sum.as_deref());
             if level == Level::Ready { if let Some((kind, text)) = sum.as_ref().and_then(|x| x.api_error.as_ref()) { level = Level::Failed; label = stop_label(kind, text); if is_limit_stop(kind, text) { limit_stopped.insert(s.session_id.clone()); } } }
             // What it waits on. A permission prompt or an open question comes from the chat itself; in-process waits (subagents, background tasks) keep it Busy.
@@ -682,7 +730,7 @@ impl Backend {
                     }
                     else {
                         // A chat that doesn't say (a terminal session, or one started before chats were told to): Haiku reads how the reply ended.
-                        match self.turn_state(&s.session_id, x) {
+                        match prof.time("turn_state", || self.turn_state(&s.session_id, x)) {
                             (Some(Wait::None), _) => {}
                             (Some(Wait::On(_)), _) => {} // a guessed wait on something else was wrong too often (status summaries, old notes): only the chat's own word or a real background task counts
                             (Some(w), _) => { if !matches!(w, Wait::On(_)) { level = Level::You; } wait = w; }
@@ -701,7 +749,7 @@ impl Backend {
             let v = SessionView {
                 session_id: s.session_id.clone(), bg_id: s.bg_id.clone(),
                 remote_url: s.bridge.as_ref().filter(|b| s.kind != "dashboard" && s.live && b.starts_with("session_") && b[8..].chars().all(|c| c.is_ascii_alphanumeric())).map(|b| format!("https://claude.ai/code/{b}")),
-                kind: s.kind.clone(), name: self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick, ttl), cwd: s.cwd.clone(), live: s.live, level, label, wait,
+                kind: s.kind.clone(), name: prof.time("title", || self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick, ttl)), cwd: s.cwd.clone(), live: s.live, level, label, wait,
                 last_activity: sum.as_ref().and_then(|x| x.last_activity.clone()), last_ts, started_at: s.started_at,
                 tokens_today: usage.per_session_today.get(&s.session_id).copied(), tokens_total: usage.per_session_total.get(&s.session_id).copied(),
                 model: chat_model.or(sum.as_ref().and_then(|x| x.model.clone())).or(sl.as_ref().and_then(|x| x.model.clone())),
@@ -711,14 +759,14 @@ impl Backend {
                 credit: s.chat.as_ref().map(|c| c.lock().unwrap().credit).unwrap_or_else(|| vstr(m, "billing") == Some("credit")),
                 saved_billing: vstr(m, "billing").filter(|b| !b.is_empty()).map(Into::into),
                 add_dirs: meta_dirs(m),
-                branch: crate::util::git_branch_ttl(&s.cwd, Duration::from_secs(5)),
+                branch: prof.time("branch", || crate::util::git_branch_ttl(&s.cwd, Duration::from_secs(5))),
                 board_step: m["boardStep"].as_u64().map(|x| x as u32),
                 board_gone: m["boardGone"].as_bool().unwrap_or(false),
                 // A note on the turn that just ended. Asked only for chats that finished lately (a restart must not ask about every old chat)
                 // and not in the first seconds (a turn that goes on at once would cost a call for nothing).
                 // A note that was written stays for as long as that reply is the chat's last (also closed, also after a restart).
-                recap: sum.as_ref().and_then(|x| self.recap(&s.session_id, x, prev_changes.get(&s.session_id).map(|c| c.touched.as_slice()),
-                    extras && level == Level::Ready && (s.live || s.chat.is_some()) && (RECAP_SETTLE_MS..RECAP_FRESH_MS).contains(&(now - x.mtime)))),
+                recap: prof.time("recap", || sum.as_ref().and_then(|x| self.recap(&s.session_id, x, prev_changes.get(&s.session_id).map(|c| c.touched.as_slice()),
+                    extras && level == Level::Ready && (s.live || s.chat.is_some()) && (RECAP_SETTLE_MS..RECAP_FRESH_MS).contains(&(now - x.mtime))))),
             };
             let active = s.live && matches!(level, Level::You | Level::Busy | Level::Failed);
             if level == Level::Failed || (!s.live && sum.as_ref().is_some_and(|x| x.api_error.is_some())) { stopped_early.insert(s.session_id.clone()); }
@@ -728,6 +776,8 @@ impl Backend {
                 out.push(v);
             }
         }
+        prof.mark("sessions-rest");
+        let n_looked = looked.len();
         for (id, sum) in want_titles { self.want_title(&id, &sum); }
         // Every chat shown once stays until the user deletes it. A delete made while this pass ran wins (merge, don't overwrite).
         let new_ids: Vec<String> = out.iter().map(|s| s.session_id.clone()).filter(|id| !kept.kept.contains(id)).collect();
@@ -763,16 +813,20 @@ impl Backend {
             listed.extend(open.iter().cloned());
             self.transcripts.lock().unwrap().trim(&looked, &listed, &open);
         }
+        prof.mark("kept+notices+trim");
         let f = self.fable.lock().unwrap().clone();
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
+        prof.mark("boards-load");
         // A step's chat = the newest session the board started for it in that project.
         let board_chats: HashMap<String, HashMap<u32, (String, crate::board::ChatState)>> = boards.iter().map(|(path, b)| (path.clone(), b.steps.iter().filter_map(|st| out.iter().filter(|s| s.board_step == Some(st.id) && !s.board_gone && (same_path(&s.cwd, path) || (st.worktree && same_path(&s.cwd, &crate::worktree::dir(std::path::Path::new(path), st.id).to_string_lossy()))))
             .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
             .map(|s| (st.id, (s.session_id.clone(), board_chat_state(board_levels.get(&s.session_id).copied().unwrap_or(s.level), limit_stopped.contains(&s.session_id)))))).collect())).collect();
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
         let limits = plan_limits();
+        prof.mark("board-tasks");
         let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold);
+        prof.mark("board-auto");
         // A step chat whose check or review is under way shows as working (after the boards read it: they still see it finished).
         for (path, chats) in &board_chats {
             for (id, (sid, _)) in chats {
@@ -788,16 +842,44 @@ impl Backend {
         let console = self.console_out.lock().unwrap().1.clone();
         let code = self.code_out.lock().unwrap().1.clone();
         let links: Vec<LinkView> = { let l = self.links.lock().unwrap(); l.links.iter().map(|k| LinkView { a: k.a.clone(), b: k.b.clone(), budget: k.budget, max_budget: k.max_budget, queued: l.queued_for(&k.a) + l.queued_for(&k.b) }).collect() };
+        prof.mark("misc");
         // Chats nobody has filed (ours, or finished ones; no `topic` in their meta, not even ""): once named, file by the best area match. A chat the user filed is never touched.
+        // The word match runs in a read-only copy too (so `--bench` and `CATZ_PROF` see its cost); only filing and asking are skipped there.
+        let passive = PASSIVE.load(Ordering::Relaxed);
         let mut auto_filed: HashMap<String, String> = HashMap::new();
-        if !PASSIVE.load(Ordering::Relaxed) {
+        {
+            // What `suggest` learns from: each project's filed chats (topic, title), grouped once a pass (each unfiled chat used to scan
+            // every shown chat: ~60 ms a pass with 800 shown), with a hash of the group and the project's areas.
+            let mut learned_by: HashMap<String, (Vec<(&str, &str, &str)>, u64)> = HashMap::new();
+            for s in &out {
+                let Some(t) = vstr(&all_meta[&s.session_id], "topic").filter(|t| !t.is_empty()) else { continue };
+                let Some(k) = project_key(&projects, &s.cwd) else { continue };
+                learned_by.entry(k).or_default().0.push((s.session_id.as_str(), t, s.name.as_str()));
+            }
+            let group_sig = |key: &str, g: &[(&str, &str, &str)]| { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (key, g, topics.paths(key)).hash(&mut h); h.finish() };
+            for (k, g) in learned_by.iter_mut() { g.1 = group_sig(k, &g.0); }
+            // Chats whose match found nothing, by the hash of what it read: skipped until that changes. Taken out for the pass (filing
+            // writes files); all forgotten every 5 minutes, so a full pass still comes now and then.
+            let mut no_match = std::mem::replace(&mut *self.no_area_match.lock().unwrap(), (Instant::now(), HashMap::new()));
+            if no_match.0.elapsed() > Duration::from_secs(300) { no_match = (Instant::now(), HashMap::new()); }
+            let mut candidates: HashSet<&str> = HashSet::new();
             for s in out.iter().filter(|s| (s.is_our_chat || !s.live) && (all_meta[&s.session_id].get("topic").is_none() || all_meta[&s.session_id]["topicGuess"] == true) && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
                 let Some(key) = project_key(&projects, &s.cwd) else { continue };
-                let learned: Vec<(&str, &str)> = out.iter().filter(|o| o.session_id != s.session_id && project_key(&projects, &o.cwd).as_deref() == Some(key.as_str()))
-                    .filter_map(|o| vstr(&all_meta[&o.session_id], "topic").filter(|t| !t.is_empty()).map(|t| (t, o.name.as_str()))).collect();
+                candidates.insert(&s.session_id);
                 let title = match vstr(&all_meta[&s.session_id], "firstName").filter(|f| *f != s.name.as_str()) { Some(f) => format!("{} {f}", s.name), None => s.name.clone() }; // the first message names the chat too
                 let guessed = all_meta[&s.session_id]["topicGuess"] == true; // a step chat filed under a guess: the word match was already used
-                if let Some(area) = (!guessed).then(|| topics.suggest(&key, &title, &learned)).flatten() { self.file_chat(&s.session_id, &key, &area); auto_filed.insert(s.session_id.clone(), area); continue; }
+                if !guessed {
+                    let (group, gsig) = learned_by.get(&key).map(|(g, h)| (g.as_slice(), *h)).unwrap_or_else(|| (&[], group_sig(&key, &[])));
+                    let sig = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); (gsig, &title).hash(&mut h); h.finish() };
+                    if no_match.1.get(&s.session_id) != Some(&sig) {
+                        let learned: Vec<(&str, &str)> = group.iter().filter(|g| g.0 != s.session_id).map(|g| (g.1, g.2)).collect();
+                        match topics.suggest(&key, &title, &learned) {
+                            Some(area) => { no_match.1.remove(&s.session_id); if !passive { self.file_chat(&s.session_id, &key, &area); auto_filed.insert(s.session_id.clone(), area); } continue; }
+                            None => { no_match.1.insert(s.session_id.clone(), sig); }
+                        }
+                    }
+                }
+                if passive { continue; }
                 // No word match: with the helpers on, the model picks from the project's areas, once per title. Only chats active lately (not every old one after a restart).
                 let paths = topics.paths(&key);
                 if paths.is_empty() || !(s.live || now - s.last_ts < RECAP_FRESH_MS) { continue; }
@@ -811,18 +893,26 @@ impl Backend {
                     None => if extras { self.pump_extras(); },
                 }
             }
+            no_match.1.retain(|id, _| candidates.contains(id.as_str()));
+            *self.no_area_match.lock().unwrap() = no_match;
         }
+        prof.mark("auto-file");
         let chat_topics: HashMap<String, String> = out.iter().filter_map(|s| {
             let key = project_key(&projects, &s.cwd)?;
             let t = topics.resolve(&key, auto_filed.get(&s.session_id).map(String::as_str).or(vstr(&all_meta[&s.session_id], "topic")).unwrap_or(""));
             if t.is_empty() { None } else { Some((s.session_id.clone(), t)) }
         }).collect();
+        prof.mark("chat_topics");
         let last_action: HashMap<String, String> = out.iter().filter_map(|s| last_action_line(console.get(&s.session_id).map(|v| v.as_slice()), s.last_activity.as_deref()).map(|l| (s.session_id.clone(), l))).collect();
         let (changes_sig, changes) = { let c = self.changes_out.lock().unwrap(); (c.0, c.1.clone()) };
         let (git_sig, git) = { let c = self.git_out.lock().unwrap(); (c.0, c.1.clone()) };
+        prof.mark("last_action");
         let uncommitted = super::gitops::uncommitted(&out, &projects, &changes, &git);
+        prof.mark("uncommitted");
         let tokens = Arc::new(token_totals(&out, &projects, &chat_topics, &self.history_sessions.lock().unwrap()));
+        prof.mark("tokens");
         let project_used = project_used(&projects, &out);
+        prof.mark("project_used");
         let snap = Snapshot { project_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
@@ -853,10 +943,14 @@ impl Backend {
         let project_name = |cwd: &str| project_key(&snap.projects, cwd).and_then(|k| snap.projects.iter().find(|p| p.path == k)).map(|p| p.name.clone()).unwrap_or_default();
         let alert_chats: Vec<(String, String, String, Level)> = snap.sessions.iter().filter(|s| s.live).map(|s| (s.session_id.clone(), project_name(&s.cwd), s.name.clone(), s.level)).collect();
         let alert_boards: Vec<(String, bool)> = snap.board_auto.on.iter().map(|p| (project_name(p), snap.board_auto.checks.get(p).is_some_and(|m| m.values().any(|c| matches!(c.phase, crate::board::CheckPhase::Paused(_)))))).collect();
+        let n_shown = snap.sessions.len();
         *self.snapshot.write().unwrap() = Arc::new(snap);
+        prof.mark("sig");
         let mut last = self.state_sig.lock().unwrap();
         let notices = !self.notices.lock().unwrap().is_empty();
+        let moved = *last != sig;
         if *last != sig || notices { *last = sig; drop(last); (self.repaint)(); } else { drop(last); }
+        prof.done("state", &format!("sessions={} looked={n_looked} shown={n_shown} repaint={moved}", sessions.len()));
         // The automation's decisions, now that the snapshot they were made from is the current one.
         if hold { return; }
         if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards); }
