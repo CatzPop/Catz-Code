@@ -65,6 +65,7 @@ impl UsageScanner {
         let cutoff = now_ms() - WEEK;
         let mut files = vec![];
         walk(&projects_dir(), &mut files);
+        self.drop_gone(&files);
         for (file, size, mtime) in files {
             if mtime < cutoff && !self.files.contains_key(&file) { continue; }
             let rec = self.files.entry(file.clone()).or_default();
@@ -95,6 +96,15 @@ impl UsageScanner {
         for rec in self.files.values_mut() {
             if rec.events.first().is_some_and(|e| e.ts < cutoff) { rec.events.retain(|e| e.ts >= cutoff); }
         }
+    }
+
+    /// Records (and their message ids) of transcripts that were deleted go now, not at the next start. An empty listing
+    /// (folder unreadable for a moment) drops nothing; a file the listing missed but that is still there stays.
+    fn drop_gone(&mut self, listed: &[(PathBuf, u64, f64)]) {
+        if listed.is_empty() { return; }
+        let listed: HashSet<&Path> = listed.iter().map(|(p, _, _)| p.as_path()).collect();
+        let gone: Vec<PathBuf> = self.files.keys().filter(|p| !listed.contains(p.as_path()) && !p.exists()).cloned().collect();
+        for p in gone { if let Some(rec) = self.files.remove(&p) { for id in &rec.ids { self.seen.remove(id); } self.dirty = true; } }
     }
 
     /// The saved state, if anything was read since the last call. Save it with `write_atomic` (not under the scanner's lock).
@@ -388,6 +398,23 @@ mod tests {
         assert!(l2.files.is_empty());
         // Garbage / truncated files don't decode.
         assert!(decode(&bytes[..bytes.len() - 3]).is_none() && decode(b"nope").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_transcripts_drop_while_running() {
+        let dir = std::env::temp_dir().join(format!("catz-usage-gone-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let (a, b, c) = (dir.join("a.jsonl"), dir.join("b.jsonl"), dir.join("c.jsonl"));
+        fs::write(&a, "x\n").unwrap();
+        fs::write(&c, "x\n").unwrap();
+        let mut s = UsageScanner::default();
+        for (p, id) in [(&a, "m1"), (&b, "m2"), (&c, "m3")] { s.files.insert(p.clone(), FileRec { ids: vec![fnv(id)], ..Default::default() }); s.seen.insert(fnv(id)); }
+        s.drop_gone(&[]);
+        assert_eq!(s.files.len(), 3, "an empty listing drops nothing");
+        s.drop_gone(&[(a.clone(), 2, 0.0)]);
+        assert!(s.files.contains_key(&a) && s.files.contains_key(&c) && !s.files.contains_key(&b), "only the file that is really gone");
+        assert!(s.seen.contains(&fnv("m1")) && !s.seen.contains(&fnv("m2")) && s.dirty);
         let _ = fs::remove_dir_all(&dir);
     }
 

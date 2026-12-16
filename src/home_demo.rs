@@ -131,7 +131,7 @@ pub fn demo_snapshot() -> Snapshot {
     Snapshot {
         ready: true, sessions, projects,
         links: vec![link("Inventory UI", "Recipe format", 8), link("Cave noise", "Erosion pass", 5), link("Library grid", "Jellyfin compose", 8)],
-        console: Arc::new(console), topics: Arc::new(topics), chat_topics, plans: Arc::new(plans), last_action, changes: Arc::new(changes), git: Arc::new(git), uncommitted, tokens: Arc::new(tokens),
+        console: Arc::new(console.into_iter().map(|(k, v)| (k, Arc::new(v))).collect()), topics: Arc::new(topics), chat_topics, plans: Arc::new(plans), last_action, changes: Arc::new(changes), git: Arc::new(git), uncommitted, tokens: Arc::new(tokens),
         ..Default::default()
     }
 }

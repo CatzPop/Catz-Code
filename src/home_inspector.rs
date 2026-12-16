@@ -562,7 +562,7 @@ fn changed_files(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, st: &HomeState,
 fn tab_commands(ui: &mut egui::Ui, snap: &Snapshot, chat: &str, title: &str, dir: &str) {
     use crate::ui::terminal_view::{idx_rgb, FG, FONT_SIZE, PAD};
     let none = Vec::new();
-    let lines = command_log(snap.console.get(chat).unwrap_or(&none), dir);
+    let lines = command_log(snap.console.get(chat).map_or(&none, |v| v.as_slice()), dir);
     egui::Frame::new().fill(crate::ui::WELL_FILL).corner_radius(6).inner_margin(egui::Margin::same(PAD as i8)).show(ui, |ui| {
         ui.label(RichText::new(format!("{title}  ·  commands this chat ran (read-only)")).size(11.0).color(DIM2));
         ui.add_space(6.0);

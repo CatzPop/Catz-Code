@@ -182,20 +182,33 @@ fn terminal_result(en: &mut Entry, text: &str, is_err: bool, tail_lines: usize, 
     en.state = if is_err { State::Failed(code) } else { State::Exited(0) };
 }
 
-/// Build the console entries (oldest first) from transcript / `.out` lines in file order. `tail_lines`: lines of output kept per entry.
-pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
-    let mut out: Vec<Entry> = vec![];
-    let mut by_tool: HashMap<String, usize> = HashMap::new();
-    let mut by_task: HashMap<String, usize> = HashMap::new();
-    let mut stops: HashMap<String, String> = HashMap::new(); // TaskStop tool id -> task id
-    for e in lines {
-        if e["isSidechain"].as_bool() == Some(true) { continue; }
+/// [`parse_entries`] a piece at a time, for a transcript that grows: the lookups carry over between pieces, so each pass reads
+/// only what was appended. `entries` is shared (`Arc`): a piece that changes nothing leaves it alone, and a change copies it only
+/// while someone else (the snapshot) still holds the old one.
+#[derive(Default)]
+pub struct Parser {
+    pub entries: std::sync::Arc<Vec<Entry>>,
+    by_tool: HashMap<String, usize>,
+    by_task: HashMap<String, usize>,
+    /// TaskStop tool id -> task id, until its result comes.
+    stops: HashMap<String, String>,
+    /// Output file (len, mtime) last read per background entry (tool id), see [`Parser::refresh_live`].
+    live_seen: HashMap<String, (u64, u64)>,
+}
+
+impl Parser {
+    fn out(&mut self) -> &mut Vec<Entry> { std::sync::Arc::make_mut(&mut self.entries) }
+
+    /// One transcript / `.out` line, in file order. True when an entry changed.
+    pub fn feed(&mut self, e: &Value, tail_lines: usize) -> bool {
+        if e["isSidechain"].as_bool() == Some(true) { return false; }
+        let mut changed = false;
         let ts = s(e, "timestamp").map(String::from);
         for t in notification_texts(e) {
             for n in notifications(t) {
-                let idx = n.tool_id.as_ref().and_then(|i| by_tool.get(i)).or_else(|| by_task.get(&n.task_id)).copied();
+                let idx = n.tool_id.as_ref().and_then(|i| self.by_tool.get(i)).or_else(|| self.by_task.get(&n.task_id)).copied();
                 let Some(i) = idx else { continue };
-                let en = &mut out[i];
+                let en = &mut self.out()[i];
                 en.ts_end = ts.clone();
                 if en.output_file.is_none() { en.output_file = n.output_file.clone(); }
                 let code = exit_code_in(&n.summary);
@@ -204,25 +217,27 @@ pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
                     "killed" | "stopped" => State::Killed,
                     _ => State::Failed(code),
                 };
+                changed = true;
             }
         }
         let ty = s(e, "type").unwrap_or("");
         let content = e["message"]["content"].as_array();
-        if ty == "user" && is_prompt(e) {
+        if ty == "user" && is_prompt(e) && self.entries.iter().any(|en| !en.background && en.is_running()) {
             // A new prompt means the turn ended: a foreground call still open was interrupted (its result never came).
-            for en in out.iter_mut().filter(|en| !en.background && en.is_running()) { en.state = State::Killed; en.ts_end = ts.clone(); }
+            for en in self.out().iter_mut().filter(|en| !en.background && en.is_running()) { en.state = State::Killed; en.ts_end = ts.clone(); }
+            changed = true;
         }
         if ty == "assistant" {
             for c in content.into_iter().flatten() {
                 if s(c, "type") != Some("tool_use") { continue; }
                 let id = s(c, "id").unwrap_or("").to_string();
                 let name = s(c, "name").unwrap_or("");
-                if name == "TaskStop" { if let Some(t) = s(&c["input"], "task_id") { stops.insert(id, t.to_string()); } continue; }
+                if name == "TaskStop" { if let Some(t) = s(&c["input"], "task_id") { self.stops.insert(id, t.to_string()); } continue; }
                 let shell = match name { "Bash" => Shell::Bash, "PowerShell" => Shell::PowerShell, "Monitor" => Shell::Monitor, TERMINAL_RUN => Shell::Terminal, _ => continue };
-                if id.is_empty() || by_tool.contains_key(&id) { continue; }
+                if id.is_empty() || self.by_tool.contains_key(&id) { continue; }
                 let inp = &c["input"];
-                by_tool.insert(id.clone(), out.len());
-                out.push(Entry {
+                self.by_tool.insert(id.clone(), self.entries.len());
+                self.out().push(Entry {
                     tool_id: id, shell,
                     command: s(inp, "command").unwrap_or("").to_string(),
                     description: s(inp, "description").unwrap_or("").to_string(),
@@ -230,26 +245,31 @@ pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
                     task_id: None, output_file: None, state: State::Running, output_tail: String::new(), live: false,
                     ts_start: ts.clone(), ts_end: None,
                 });
+                changed = true;
             }
         } else if ty == "user" {
             for c in content.into_iter().flatten() {
                 if s(c, "type") != Some("tool_result") { continue; }
                 let Some(id) = s(c, "tool_use_id") else { continue };
-                let text = result_text(c);
                 let is_err = c["is_error"].as_bool() == Some(true);
-                if let Some(task) = stops.get(id) {
-                    if !is_err { if let Some(&i) = by_task.get(task) { if out[i].is_running() { out[i].state = State::Killed; out[i].ts_end = ts.clone(); } } }
+                if let Some(task) = self.stops.remove(id) {
+                    if !is_err { if let Some(&i) = self.by_task.get(&task) { if self.entries[i].is_running() { let en = &mut self.out()[i]; en.state = State::Killed; en.ts_end = ts.clone(); changed = true; } } }
                     continue;
                 }
-                let Some(&i) = by_tool.get(id) else { continue };
+                let Some(&i) = self.by_tool.get(id) else { continue };
+                let text = result_text(c);
                 let sr = if e["toolUseResult"].is_object() { &e["toolUseResult"] } else { &e["tool_use_result"] };
                 if let Some((task, path)) = bg_start(&text) {
-                    by_task.insert(task.clone(), i);
-                    out[i].background = true; out[i].task_id = Some(task); out[i].output_file = path; // state stays Running
+                    self.by_task.insert(task.clone(), i);
+                    let en = &mut self.out()[i];
+                    en.background = true; en.task_id = Some(task); en.output_file = path; // state stays Running
+                    changed = true;
                     continue;
                 }
-                if out[i].background && out[i].is_running() && sr["backgroundTaskId"].is_string() { continue; }
-                let en = &mut out[i];
+                if self.entries[i].background && self.entries[i].is_running() && sr["backgroundTaskId"].is_string() { continue; }
+                changed = true;
+                self.live_seen.remove(id); // the stream's text replaced the live tail: read the output file again
+                let en = &mut self.out()[i];
                 if en.shell == Shell::Terminal { terminal_result(en, &text, is_err, tail_lines, &ts); continue; }
                 let body = if sr.is_object() && (sr["stdout"].is_string() || sr["stderr"].is_string()) {
                     let (o, er) = (s(sr, "stdout").unwrap_or(""), s(sr, "stderr").unwrap_or(""));
@@ -262,14 +282,71 @@ pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
                     else { State::Exited(0) };
             }
         }
+        changed
     }
-    out
+
+    /// Feed a JSONL text (whole lines), ignoring unparsable lines and cheap-skipping `stream_event` deltas. True when an entry changed.
+    pub fn feed_jsonl(&mut self, text: &str, tail_lines: usize) -> bool {
+        let mut changed = false;
+        for l in text.lines() {
+            if l.starts_with(r#"{"type":"stream_event""#) { continue; }
+            let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+            changed |= self.feed(&v, tail_lines);
+        }
+        changed
+    }
+
+    /// [`keep_recent`] on the entries, the lookups cut to match. True when something was dropped.
+    pub fn trim(&mut self, finished: usize) -> bool {
+        if self.entries.iter().filter(|e| !e.is_running()).count() <= finished { return false; }
+        keep_recent(self.out(), finished);
+        self.by_tool = self.entries.iter().enumerate().map(|(i, e)| (e.tool_id.clone(), i)).collect();
+        self.by_task = self.entries.iter().enumerate().filter_map(|(i, e)| Some((e.task_id.clone()?, i))).collect();
+        let by_task = &self.by_task;
+        self.stops.retain(|_, t| by_task.contains_key(t));
+        let by_tool = &self.by_tool;
+        self.live_seen.retain(|k, _| by_tool.contains_key(k));
+        true
+    }
+
+    /// [`refresh_live`], reading a background entry's output file only when its size or time changed since the last read
+    /// (IO: backend threads only). True when an entry changed.
+    pub fn refresh_live(&mut self, tail_lines: usize) -> bool {
+        let mut changed = false;
+        for i in 0..self.entries.len() {
+            let en = &self.entries[i];
+            let Some(p) = en.output_file.as_ref().filter(|_| en.background) else { continue };
+            let Ok(md) = std::fs::metadata(p) else { continue };
+            let sig = (md.len(), crate::util::mtime_ms(&md) as u64);
+            if self.live_seen.get(&en.tool_id) == Some(&sig) { continue; }
+            let (id, p) = (en.tool_id.clone(), p.clone());
+            if let Some(t) = read_file_tail(Path::new(&p), 64 * 1024) {
+                let tail = tail_text(&t, tail_lines, KEEP_CHARS);
+                if en.output_tail != tail || !en.live { let en = &mut self.out()[i]; en.output_tail = tail; en.live = true; changed = true; }
+            }
+            self.live_seen.insert(id, sig);
+        }
+        changed
+    }
+
+    #[cfg(test)] // the one-shot form: tests compare the incremental `Parser` with it
+    pub fn into_entries(self) -> Vec<Entry> { std::sync::Arc::try_unwrap(self.entries).unwrap_or_else(|a| (*a).clone()) }
+}
+
+/// Build the console entries (oldest first) from transcript / `.out` lines in file order. `tail_lines`: lines of output kept per entry.
+#[cfg(test)] // the one-shot form: tests compare the incremental `Parser` with it
+pub fn parse_entries(lines: &[Value], tail_lines: usize) -> Vec<Entry> {
+    let mut p = Parser::default();
+    for e in lines { p.feed(e, tail_lines); }
+    p.into_entries()
 }
 
 /// Parse a JSONL text (transcript or `.out`), ignoring unparsable lines and cheap-skipping `stream_event` deltas.
+#[cfg(test)] // the one-shot form: tests compare the incremental `Parser` with it
 pub fn parse_jsonl(text: &str, tail_lines: usize) -> Vec<Entry> {
-    let v: Vec<Value> = text.lines().filter(|l| !l.starts_with(r#"{"type":"stream_event""#)).filter_map(|l| serde_json::from_str(l).ok()).collect();
-    parse_entries(&v, tail_lines)
+    let mut p = Parser::default();
+    p.feed_jsonl(text, tail_lines);
+    p.into_entries()
 }
 
 /// Last `max_bytes` of a file as text (lossy; cut to a line start when it didn't start at 0). None if unreadable.
@@ -288,6 +365,7 @@ pub fn read_file_tail(path: &Path, max_bytes: u64) -> Option<String> {
 
 /// Fill the live output tail of running background entries from their output file (IO: call from a backend thread, never the UI).
 /// Finished background entries get their last output too, if the file is still there.
+#[cfg(test)]
 pub fn refresh_live(entries: &mut [Entry], tail_lines: usize) {
     for en in entries.iter_mut().filter(|e| e.background) {
         let Some(p) = &en.output_file else { continue };

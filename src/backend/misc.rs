@@ -232,7 +232,9 @@ impl Backend {
 
     /// Time each periodic job (run with --bench).
     pub fn bench(&self) {
-        let t = |name: &str, f: &dyn Fn()| { let s = Instant::now(); for _ in 0..5 { f(); } println!("{name}: {:?} avg", s.elapsed() / 5); };
+        // CATZ_BENCH_N: runs per measure (default 5); a few hundred shows whether private bytes climb with the ticks.
+        let n: u32 = std::env::var("CATZ_BENCH_N").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(5);
+        let t = |name: &str, f: &dyn Fn()| { let s = Instant::now(); for _ in 0..n { f(); } println!("{name}: {:?} avg", s.elapsed() / n); };
         t("usage.scan", &|| self.usage.lock().unwrap().scan());
         { let s = Instant::now(); let f = crate::usage::file(); let mut u = UsageScanner::load(&f); let l = s.elapsed(); u.scan(); println!("usage.load (saved {}) {:?} + scan {:?}", f.exists(), l, s.elapsed() - l); }
         t("usage.summary", &|| { self.usage.lock().unwrap().summary(); });
@@ -246,6 +248,43 @@ impl Backend {
         t("areas_tick", &|| self.areas_tick());
         t("console_tick", &|| self.console_tick());
         t("changes_tick", &|| self.changes_tick());
+        t("code_tick", &|| self.code_tick());
+        // Cold: every parsed transcript dropped first (a first look at each chat).
+        t("console_tick cold", &|| { self.console_parsed.lock().unwrap().clear(); self.console_tick(); });
+        t("changes_tick cold", &|| { self.changes_parsed.lock().unwrap().clear(); self.changes_tick(); });
+        t("code_tick cold", &|| { self.code_parsed.lock().unwrap().clear(); self.code_tick(); });
+        // A live chat's transcript grows by 64 KB: what one pass of the console, code and changes panels costs for it, re-reading
+        // their 3 / 8 / 8 MB tails (as they did) or reading only what was appended (`TailState`). On a copy of the biggest transcript.
+        let snap = self.snapshot.read().unwrap().clone();
+        let big = snap.sessions.iter().filter_map(|s| self.transcripts.lock().unwrap().find(&s.session_id)).filter_map(|p| Some((fs::metadata(&p).ok()?.len(), p))).max();
+        if let Some((len, src)) = big {
+            let bytes = fs::read(&src).unwrap_or_default();
+            let cut = bytes.len().saturating_sub(64 << 10);
+            let tmp = std::env::temp_dir().join(format!("catz-bench-{}.jsonl", std::process::id()));
+            let _ = fs::write(&tmp, &bytes);
+            t(&format!("panels, tails re-read ({:.1} MB transcript)", len as f64 / 1048576.0), &|| {
+                if let Some(x) = crate::console::read_file_tail(&tmp, 3 << 20) { crate::console::Parser::default().feed_jsonl(&x, crate::console::KEEP_LINES); }
+                if let Some(x) = crate::console::read_file_tail(&tmp, 8 << 20) { crate::code::Parser::default().feed_jsonl(&x); }
+                if let Some(x) = crate::console::read_file_tail(&tmp, 8 << 20) { crate::changes::add_touched_jsonl(&mut vec![], &x, "C:\\"); }
+            });
+            let mut spent = Duration::ZERO;
+            for _ in 0..n {
+                let _ = fs::write(&tmp, &bytes[..cut]);
+                let (mut a, mut b, mut c) = (TailState::<ConsoleTail>::default(), TailState::<crate::code::Parser>::default(), TailState::<Vec<String>>::default());
+                let pass = |a: &mut TailState<ConsoleTail>, b: &mut TailState<crate::code::Parser>, c: &mut TailState<Vec<String>>| {
+                    a.update(&tmp, "", 3 << 20, |p: &mut ConsoleTail, x| { p.parser.feed_jsonl(x, crate::console::KEEP_LINES); });
+                    b.update(&tmp, "", 8 << 20, |p: &mut crate::code::Parser, x| { p.feed_jsonl(x); });
+                    c.update(&tmp, "C:\\", 8 << 20, |p: &mut Vec<String>, x| { crate::changes::add_touched_jsonl(p, x, "C:\\"); });
+                };
+                pass(&mut a, &mut b, &mut c);
+                if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&tmp) { use std::io::Write; let _ = f.write_all(&bytes[cut..]); }
+                let s = Instant::now();
+                pass(&mut a, &mut b, &mut c);
+                spent += s.elapsed();
+            }
+            println!("panels, 64 KB appended read: {:?} avg", spent / n);
+            let _ = fs::remove_file(&tmp);
+        }
     }
 
 }

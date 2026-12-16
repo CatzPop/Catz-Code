@@ -18,7 +18,11 @@ pub struct GitDetail { pub sig: u64, pub at: Instant, pub info: HashMap<String, 
 /// The diff of one file; `text` is None until the first read finishes (an older text stays while a newer one is read).
 #[derive(Clone, Debug)]
 pub struct GitDiff { pub sig: u64, pub at: Instant, pub text: Option<Arc<String>> }
-struct Slot<T> { value: Option<T>, busy: bool }
+struct Slot<T> { value: Option<T>, busy: bool, /** last asked for: `git_cache_trim` drops what the pane stopped asking for */ seen: Instant }
+impl<T> Slot<T> {
+    fn new(busy: bool) -> Self { Slot { value: None, busy, seen: Instant::now() } }
+    fn done(v: T) -> Self { Slot { value: Some(v), busy: false, seen: Instant::now() } }
+}
 static DETAILS: std::sync::LazyLock<Mutex<HashMap<String, Slot<Arc<GitDetail>>>>> = std::sync::LazyLock::new(Default::default);
 static DIFFS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<GitDiff>>>> = std::sync::LazyLock::new(Default::default);
 /// Commit-message drafts per project: `busy` while one is written, `value` = a finished one the pane hasn't taken yet.
@@ -32,6 +36,17 @@ static WATCHED: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> = std::sync
 static BRANCHES: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Branch>>)>>>> = std::sync::LazyLock::new(Default::default);
 static PREVIEWS: std::sync::LazyLock<Mutex<HashMap<(String, String, String), Slot<(u64, Instant, Arc<Result<git::MergePreview, String>>)>>>> = std::sync::LazyLock::new(Default::default);
 const WATCH_EVERY: Duration = Duration::from_secs(3);
+/// What the Git pane read and hasn't asked for in this long is dropped (`git_cache_trim`): it is read again on its next look.
+const CACHE_IDLE: Duration = Duration::from_secs(120);
+
+fn sweep<K, T>(m: &Mutex<HashMap<K, Slot<T>>>) { m.lock().unwrap().retain(|_, s| s.busy || s.seen.elapsed() < CACHE_IDLE); }
+
+/// Drop the Git pane's reads (details, diffs, logs, commit patches, branches, merge previews) of projects, files and commits it
+/// hasn't asked for in `CACHE_IDLE`; the caps in each reader only bound one project's worth.
+fn git_cache_trim() {
+    sweep(&DETAILS); sweep(&DIFFS); sweep(&LOGS); sweep(&SHOWS); sweep(&BRANCHES); sweep(&PREVIEWS);
+    WATCHED.lock().unwrap().retain(|_, t| t.elapsed() < CACHE_IDLE);
+}
 const LOG_LEN: usize = 60;
 /// How long what the pane shows may be before it is read again (a file edited again changes no status, only its diff).
 const DETAIL_MAX_AGE: Duration = Duration::from_secs(4);
@@ -76,6 +91,7 @@ impl Backend {
 
     /// Refresh every project's git state, then fetch the repos whose remote hasn't been looked at for a while. Own thread: runs git.
     pub(super) fn git_tick(&self) {
+        git_cache_trim();
         let projects: Vec<String> = self.snapshot.read().unwrap().projects.iter().map(|p| p.path.clone()).collect();
         let mut out: HashMap<String, git::Status> = HashMap::new();
         for p in &projects {
@@ -109,7 +125,8 @@ impl Backend {
         let sig = status_sig(st);
         let (have, start) = {
             let mut m = DETAILS.lock().unwrap();
-            let slot = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false });
+            let slot = m.entry(project.to_string()).or_insert(Slot::new(false));
+            slot.seen = Instant::now();
             let stale = slot.value.as_ref().is_none_or(|d| d.sig != sig || d.at.elapsed() > DETAIL_MAX_AGE);
             let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
             if start { slot.busy = true; }
@@ -119,7 +136,7 @@ impl Backend {
             let (me, p, files) = (self.arc(), project.to_string(), st.files.clone());
             std::thread::spawn(move || {
                 let info = git::details(&p, &files);
-                { let mut m = DETAILS.lock().unwrap(); m.insert(p, Slot { value: Some(Arc::new(GitDetail { sig, at: Instant::now(), info })), busy: false }); }
+                { let mut m = DETAILS.lock().unwrap(); m.insert(p, Slot::done(Arc::new(GitDetail { sig, at: Instant::now(), info }))); }
                 (me.repaint)();
             });
         }
@@ -133,7 +150,8 @@ impl Backend {
         let (have, start) = {
             let mut m = DIFFS.lock().unwrap();
             if m.len() > 12 && !m.contains_key(&key) { m.retain(|(p, _), _| p == project); if m.len() > 12 { m.clear(); } }
-            let slot = m.entry(key.clone()).or_insert(Slot { value: None, busy: false });
+            let slot = m.entry(key.clone()).or_insert(Slot::new(false));
+            slot.seen = Instant::now();
             let stale = slot.value.as_ref().is_none_or(|d| d.sig != sig || d.at.elapsed() > DETAIL_MAX_AGE);
             let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
             if start { slot.busy = true; }
@@ -143,7 +161,7 @@ impl Backend {
             let me = self.arc();
             std::thread::spawn(move || {
                 let text = git::file_diff(&key.0, &key.1);
-                DIFFS.lock().unwrap().insert(key, Slot { value: Some(GitDiff { sig, at: Instant::now(), text: Some(Arc::new(text)) }), busy: false });
+                DIFFS.lock().unwrap().insert(key, Slot::done(GitDiff { sig, at: Instant::now(), text: Some(Arc::new(text)) }));
                 (me.repaint)();
             });
         }
@@ -164,7 +182,8 @@ impl Backend {
         let sig = status_sig(st);
         let (have, start) = {
             let mut m = LOGS.lock().unwrap();
-            let slot = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false });
+            let slot = m.entry(project.to_string()).or_insert(Slot::new(false));
+            slot.seen = Instant::now();
             let stale = slot.value.as_ref().is_none_or(|(s, at, _)| *s != sig || at.elapsed() > Duration::from_secs(15));
             let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
             if start { slot.busy = true; }
@@ -174,7 +193,7 @@ impl Backend {
             let (me, p, up) = (self.arc(), project.to_string(), st.upstream);
             std::thread::spawn(move || {
                 let v = git::log(&p, LOG_LEN, up);
-                LOGS.lock().unwrap().insert(p, Slot { value: Some((sig, Instant::now(), Arc::new(v))), busy: false });
+                LOGS.lock().unwrap().insert(p, Slot::done((sig, Instant::now(), Arc::new(v))));
                 (me.repaint)();
             });
         }
@@ -186,7 +205,8 @@ impl Backend {
         let sig = status_sig(st);
         let (have, start) = {
             let mut m = BRANCHES.lock().unwrap();
-            let slot = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false });
+            let slot = m.entry(project.to_string()).or_insert(Slot::new(false));
+            slot.seen = Instant::now();
             let stale = slot.value.as_ref().is_none_or(|(s, at, _)| *s != sig || at.elapsed() > Duration::from_secs(15));
             let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
             if start { slot.busy = true; }
@@ -196,7 +216,7 @@ impl Backend {
             let (me, p) = (self.arc(), project.to_string());
             std::thread::spawn(move || {
                 let v = git::branches(&p);
-                BRANCHES.lock().unwrap().insert(p, Slot { value: Some((sig, Instant::now(), Arc::new(v))), busy: false });
+                BRANCHES.lock().unwrap().insert(p, Slot::done((sig, Instant::now(), Arc::new(v))));
                 (me.repaint)();
             });
         }
@@ -210,7 +230,8 @@ impl Backend {
         let (have, start) = {
             let mut m = PREVIEWS.lock().unwrap();
             if m.len() > 12 && !m.contains_key(&key) { m.clear(); }
-            let slot = m.entry(key.clone()).or_insert(Slot { value: None, busy: false });
+            let slot = m.entry(key.clone()).or_insert(Slot::new(false));
+            slot.seen = Instant::now();
             let stale = slot.value.as_ref().is_none_or(|(s, at, _)| *s != sig || at.elapsed() > Duration::from_secs(15));
             let start = stale && !slot.busy && !PASSIVE.load(Ordering::Relaxed);
             if start { slot.busy = true; }
@@ -220,7 +241,7 @@ impl Backend {
             let me = self.arc();
             std::thread::spawn(move || {
                 let r = git::merge_preview(&key.0, &key.1, &key.2, 8);
-                PREVIEWS.lock().unwrap().insert(key, Slot { value: Some((sig, Instant::now(), Arc::new(r))), busy: false });
+                PREVIEWS.lock().unwrap().insert(key, Slot::done((sig, Instant::now(), Arc::new(r))));
                 (me.repaint)();
             });
         }
@@ -232,17 +253,17 @@ impl Backend {
         let key = (project.to_string(), sha.to_string());
         let start = {
             let mut m = SHOWS.lock().unwrap();
-            if let Some(s) = m.get(&key) { return s.value.clone(); }
+            if let Some(s) = m.get_mut(&key) { s.seen = Instant::now(); return s.value.clone(); }
             if m.len() > 24 { m.clear(); }
             let start = !PASSIVE.load(Ordering::Relaxed);
-            m.insert(key.clone(), Slot { value: None, busy: start });
+            m.insert(key.clone(), Slot::new(start));
             start
         };
         if start {
             let me = self.arc();
             std::thread::spawn(move || {
                 let t = git::show(&key.0, &key.1);
-                SHOWS.lock().unwrap().insert(key, Slot { value: Some(Arc::new(t)), busy: false });
+                SHOWS.lock().unwrap().insert(key, Slot::done(Arc::new(t)));
                 (me.repaint)();
             });
         }
@@ -253,7 +274,7 @@ impl Backend {
     /// The pane picks it up with `git_draft_take`. Nothing is committed here.
     pub fn git_draft(&self, project: &str, paths: Vec<String>) {
         if PASSIVE.load(Ordering::Relaxed) || paths.is_empty() { return; }
-        { let mut m = DRAFTS.lock().unwrap(); let s = m.entry(project.to_string()).or_insert(Slot { value: None, busy: false }); if s.busy { return; } s.busy = true; s.value = None; }
+        { let mut m = DRAFTS.lock().unwrap(); let s = m.entry(project.to_string()).or_insert(Slot::new(false)); if s.busy { return; } s.busy = true; s.value = None; }
         (self.repaint)();
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
@@ -262,7 +283,7 @@ impl Backend {
                 ask_commit(&commit_question(&diff, &subjects))
             };
             let mut m = DRAFTS.lock().unwrap();
-            match res { Ok(t) => { m.insert(p, Slot { value: Some(t), busy: false }); } Err(e) => { m.remove(&p); drop(m); me.toast(e, true); } }
+            match res { Ok(t) => { m.insert(p, Slot::done(t)); } Err(e) => { m.remove(&p); drop(m); me.toast(e, true); } }
             (me.repaint)();
         });
     }
