@@ -179,7 +179,7 @@ impl Ui {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
                         caps(ui, &format!("{label} · {} {per}", if all { "all tokens" } else { "output tokens" }), *DIM);
-                        for (name, v, col) in [("Output", fmt_tokens(w.output), *ACCENT2), ("Input", fmt_tokens(w.input), BUSY), ("Cache write", fmt_tokens(w.cache_write), PINK), ("Cache read", fmt_tokens(w.cache_read), CYAN), ("Requests", w.requests.to_string(), *DIM)] {
+                        for (name, v, col) in [("Output", fmt_tokens(w.output), PEACH), ("Input", fmt_tokens(w.input), BUSY), ("Cache write", fmt_tokens(w.cache_write), PINK), ("Cache read", fmt_tokens(w.cache_read), CYAN), ("Requests", w.requests.to_string(), *DIM)] {
                             ui.label(RichText::new(format!("{name} {v}")).size(11.5).color(col));
                         }
                     });
