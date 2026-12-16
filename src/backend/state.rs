@@ -9,6 +9,14 @@ pub(super) fn board_chat_state(level: Level, limit: bool) -> crate::board::ChatS
     match level { Level::Busy => C::Busy, Level::You => C::NeedsYou, Level::Failed => if limit { C::LimitHit } else { C::Failed }, Level::Ready | Level::Done => C::Finished }
 }
 
+/// What a finished step chat shows while the dashboard still checks or reviews its step (it reads as working, not done), or None.
+/// Shown only: the boards keep seeing the chat as finished.
+pub(super) fn checking_label(level: Level, state: crate::board::TaskState, check: Option<&crate::board::StepCheck>) -> Option<&'static str> {
+    use crate::board::CheckPhase as P;
+    if level != Level::Ready || !crate::board::check_pending(state, check) { return None; }
+    Some(match check?.phase { P::Queued => "Check queued", P::Running => "Checking", P::Reviewing => "Reviewing", P::Fixing => "Fixing", P::Retrying => "Retrying", P::Waiting => "Check waits on other chats", P::Passed | P::Paused(_) => return None })
+}
+
 /// Badge text for a turn that stopped early: "Limit hit · resets 6:50am", or a short name for other errors.
 pub(super) fn stop_label(kind: &str, text: &str) -> String {
     if is_limit_stop(kind, text) {
@@ -736,6 +744,14 @@ impl Backend {
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
         let limits = plan_limits();
         let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold);
+        // A step chat whose check or review is under way shows as working (after the boards read it: they still see it finished).
+        for (path, chats) in &board_chats {
+            for (id, (sid, _)) in chats {
+                let Some(t) = board_tasks.get(path).and_then(|t| t.get(id)) else { continue };
+                let Some(s) = out.iter_mut().find(|s| &s.session_id == sid) else { continue };
+                if let Some(l) = checking_label(s.level, t.state, board_auto.checks.get(path).and_then(|c| c.get(id))) { s.level = Level::Busy; s.wait = Wait::None; s.label = l.into(); }
+            }
+        }
         let history = self.history.lock().unwrap().clone();
         let agents = boards.keys().map(|p| (p.clone(), crate::board::agents(p))).collect();
         let topics = self.topics.lock().unwrap().clone();

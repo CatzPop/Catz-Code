@@ -855,6 +855,22 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_step_chat_shows_working_while_its_check_runs() {
+        use crate::board::{CheckPhase as P, StepCheck, TaskState as T};
+        use super::{checking_label as l, Level};
+        let at = |phase: P| StepCheck { phase, attempt: crate::gate::Attempt::new(None, None), retries: 0, command: String::new(), result: None, at: 0.0 };
+        assert_eq!(l(Level::Ready, T::Check, Some(&at(P::Running))), Some("Checking"));
+        assert_eq!(l(Level::Ready, T::Check, Some(&at(P::Queued))), Some("Check queued"));
+        assert_eq!(l(Level::Ready, T::Check, Some(&at(P::Reviewing))), Some("Reviewing"));
+        // Done with the check, or stopped for the user, or no check: shown as it is.
+        for p in [P::Passed, P::Paused("x".into())] { assert_eq!(l(Level::Ready, T::Check, Some(&at(p))), None); }
+        assert_eq!(l(Level::Ready, T::Check, None), None);
+        // A chat that asks the user, already works, or is closed keeps its own level.
+        for lv in [Level::You, Level::Busy, Level::Failed, Level::Done] { assert_eq!(l(lv, T::Check, Some(&at(P::Running))), None, "{lv:?}"); }
+        assert_eq!(l(Level::Ready, T::Done, Some(&at(P::Running))), None);
+    }
+
+    #[test]
     fn reviewer_answers_parse_and_the_step_prompt_follows_it() {
         use super::{parse_judge as p, judge_question, board_ops::done_clause_j};
         use crate::gate::Verdict as V;
