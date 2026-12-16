@@ -17,8 +17,19 @@ pub fn white(a: f32) -> Color32 { alpha(Color32::WHITE, a) }
 /// Gentle repaint for things that move (spinners, sweeps); ~20 fps, and only while `rect` is on screen
 /// (a busy card scrolled out of view doesn't keep the window redrawing).
 pub fn animate(ui: &egui::Ui, rect: Rect) -> f32 {
-    if ui.is_rect_visible(rect) { ui.ctx().request_repaint_after(Duration::from_millis(50)); }
+    if ui.is_rect_visible(rect) { anim_repaint(ui.ctx()); }
     ui.input(|i| i.time) as f32
+}
+
+/// The ~20 fps repaint of things that move. `SHOT_CALM` (a `--shot` copy's CPU soak, `CATZ_SHOT_CALM`) leaves it out, so what is left is the idle frames.
+pub fn anim_repaint(ctx: &egui::Context) { if !SHOT_CALM.load(std::sync::atomic::Ordering::Relaxed) { ctx.request_repaint_after(Duration::from_millis(50)); } }
+pub static SHOT_CALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A dot that blinks twice a second (on, then off, 0.5 s each): true while it shows. Asks for a frame only at the next flip, not ~20 a second.
+pub fn blink(ui: &egui::Ui, rect: Rect) -> bool {
+    let t = ui.input(|i| i.time);
+    if ui.is_rect_visible(rect) && !SHOT_CALM.load(std::sync::atomic::Ordering::Relaxed) { ui.ctx().request_repaint_after(Duration::from_secs_f64(0.5 - t.rem_euclid(0.5) + 0.005)); }
+    (t * 2.0) as i64 % 2 == 0
 }
 
 fn rrect_points(rect: Rect, r: f32) -> Vec<Pos2> {

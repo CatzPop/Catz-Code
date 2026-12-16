@@ -264,7 +264,7 @@ fn dot(ui: &mut egui::Ui, color: Color32, pulse: bool) {
         let t = ui.input(|i| i.time) as f32;
         let a = (t * 2.0).sin() * 0.5 + 0.5;
         ui.painter().circle_filled(c, 4.0 + 2.5 * a, color.gamma_multiply(0.25 * (1.0 - a)));
-        ui.ctx().request_repaint_after(Duration::from_millis(120));
+        if ui.is_rect_visible(r) { ui.ctx().request_repaint_after(Duration::from_millis(120)); } // scrolled out of the list: no frames for it
     }
     ui.painter().circle_filled(c, 4.0, color);
 }

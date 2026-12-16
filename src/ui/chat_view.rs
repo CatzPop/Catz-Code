@@ -538,7 +538,7 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Opt
     if let Some(g) = tg { p.galley(egui::Pos2::new(rect.right() - 20.0 - g.size().x, y - g.size().y / 2.0), g, *DIM2); }
     let r = egui::Pos2::new(rect.right() - 10.0, y);
     if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", egui::FontId::proportional(12.0), OK); }
-    else if running { if (animate(ui, rect) * 2.0) as i64 % 2 == 0 { p.circle_filled(r, 3.0, TERM_ACC); } }
+    else if running { if blink(ui, rect) { p.circle_filled(r, 3.0, TERM_ACC); } }
     resp.on_hover_text(text);
 }
 

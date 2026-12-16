@@ -8,7 +8,9 @@ impl Ui {
         self.shown_toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 7 } else { 4 }));
         if self.shown_toasts.len() > 3 { let n = self.shown_toasts.len() - 3; self.shown_toasts.drain(..n); } // at most 3 at a time, newest kept
         if self.shown_toasts.is_empty() { return; }
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        // Toasts don't move: the next frame they need is the one that drops the oldest.
+        let left = self.shown_toasts.iter().map(|t| Duration::from_secs(if t.error { 7 } else { 4 }).saturating_sub(t.at.elapsed())).min().unwrap_or_default();
+        ui.ctx().request_repaint_after(left + Duration::from_millis(20));
         egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 for t in &self.shown_toasts {
