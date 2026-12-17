@@ -95,7 +95,11 @@ impl Watcher {
         let dir = Arc::new(DirHandle(h as usize));
         let (changes, stop) = (Arc::new(Mutex::new(Changes::default())), Arc::new(AtomicBool::new(false)));
         let (d, c, s, r) = (dir.clone(), changes.clone(), stop.clone(), root.to_path_buf());
-        let ok = std::thread::Builder::new().name(name.into()).spawn(move || { watch_loop(&d, &c, &s, &r); c.lock().unwrap().dead = true; }).is_ok();
+        let (ready, armed) = std::sync::mpsc::channel();
+        let ok = std::thread::Builder::new().name(name.into()).spawn(move || { watch_loop(&d, &c, &s, &r, Some(ready)); c.lock().unwrap().dead = true; }).is_ok();
+        // Changes count only from the thread's first ReadDirectoryChangesW: wait for it, or what the caller's walk misses right after
+        // this (a file written meanwhile) goes unseen until the next full walk. Seen in tests under load.
+        if ok { let _ = armed.recv_timeout(Duration::from_secs(2)); }
         ok.then(|| Watcher { root: root.to_path_buf(), changes, stop, dir })
     }
 
@@ -114,11 +118,12 @@ impl Drop for Watcher {
     }
 }
 
-fn watch_loop(dir: &DirHandle, changes: &Mutex<Changes>, stop: &AtomicBool, root: &Path) {
+fn watch_loop(dir: &DirHandle, changes: &Mutex<Changes>, stop: &AtomicBool, root: &Path, mut ready: Option<std::sync::mpsc::Sender<()>>) {
     use windows_sys::Win32::{Foundation::{GetLastError, ERROR_NOTIFY_ENUM_DIR}, Storage::FileSystem::*};
     let mut buf = vec![0u32; 16 << 10]; // 64 KB, DWORD-aligned
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
     loop {
+        if let Some(r) = ready.take() { let _ = r.send(()); } // just before the first read (`Watcher::start` waits for it)
         let mut got = 0u32;
         let ok = unsafe { ReadDirectoryChangesW(dir.0 as _, buf.as_mut_ptr().cast(), (buf.len() * 4) as u32, 1, filter, &mut got, std::ptr::null_mut(), None) };
         if stop.load(Ordering::Relaxed) { return; }
