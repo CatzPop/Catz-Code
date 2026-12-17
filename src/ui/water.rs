@@ -98,8 +98,12 @@ pub struct WaterUi {
     pub since: Option<f64>,
     /// The Settings slider (1 = the estimate).
     pub scale: f64,
+    /// "All projects": the tank holds every chat's water (`all`) and pours while any chat works (memory only).
+    pub total: bool,
     tanks: HashMap<String, Tank>,
 }
+/// The all-projects tank's key in `tanks` (no session id is empty).
+const ALL_KEY: &str = "";
 #[derive(Clone, Debug, Default)]
 struct Tank {
     /// "Reset tank": the chat's totals at that moment (the tank counts from there).
@@ -120,8 +124,20 @@ const WATER_DEEP: Color32 = Color32::from_rgba_premultiplied(14, 52, 128, 235);
 const BLUE: Color32 = Color32::from_rgb(110, 185, 255);
 const SPILL_S: f64 = 1.3;
 
-/// One chat's Water tab (`home_inspector` body, `Tab::Water`). `working` = the chat is running a turn right now: the pipe pours.
-pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str, working: bool) {
+/// The Water tab (`home_inspector` body, `Tab::Water`): one chat's tank, or every project's ("All projects", or no chat picked).
+/// `chat` = the chat and whether it is running a turn; `any_working` = some chat in any project is: the pipe pours.
+pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, chat: Option<(&str, bool)>, any_working: bool) {
+    // This chat / All projects (a project or area has no chat: always all).
+    if std::env::var_os("CATZ_WATER_TOTAL").is_some() { w.total = true; } // shots: the all-projects tank
+    if chat.is_some() {
+        ui.horizontal(|ui| {
+            if chip(ui, "This chat", !w.total, None).on_hover_text("The tank holds this chat's water").clicked() { w.total = false; }
+            if chip(ui, "All projects", w.total, None).on_hover_text("The tank holds every chat's water and pours while any chat works").clicked() { w.total = true; }
+        });
+        ui.add_space(8.0);
+    }
+    let total_view = w.total || chat.is_none();
+    let (id, working) = if total_view { (ALL_KEY, any_working) } else { chat.unwrap() };
     let working = working || std::env::var_os("CATZ_WATER_POUR").is_some(); // shots: the pipe pouring
     let t = ui.input(|i| i.time);
     let area = ui.available_rect_before_wrap();
@@ -130,7 +146,7 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str, working: bool) {
     if live { crate::look::anim_repaint(ui.ctx()); }
     let scale = if w.scale.is_finite() && w.scale >= 1.0 { w.scale } else { 1.0 };
     let demo_spill = std::env::var_os("CATZ_WATER_SPILL").is_some(); // shots: the overflow, replaying
-    let total = w.chats.get(id).cloned();
+    let total = if total_view { w.all.clone() } else { w.chats.get(id).cloned() };
     let tk = w.tanks.entry(id.to_string()).or_default();
     let tokens = total.as_ref().map(|c| tk.base.as_ref().map_or_else(|| c.clone(), |b| minus(c, b)));
     let est = tokens.as_ref().map(|x| estimate(x).scaled(scale));
@@ -169,7 +185,8 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str, working: bool) {
     };
     let text = |ui: &mut egui::Ui, reset: &mut bool| {
         ui.vertical(|ui| {
-            ui.label(RichText::new("THIS CHAT").font(semibold(11.5)).color(DIM));
+            let since = w.since.map(|s| format!(" SINCE {}", crate::history::fmt_day(s, crate::history::local_offset_ms()).to_uppercase())).unwrap_or_default();
+            ui.label(RichText::new(if total_view { format!("ALL PROJECTS{since}") } else { "THIS CHAT".into() }).font(semibold(11.5)).color(DIM));
             match (est, tokens.as_ref()) {
                 (Some(e), Some(x)) => {
                     ui.label(RichText::new(fmt_volume(e.best)).font(bold(30.0)).color(TEXT));
@@ -178,19 +195,26 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str, working: bool) {
                     ui.label(RichText::new(format!("{} out · {} in · {} cache written · {} cache read", fmt_num(x.output as f64), fmt_num(x.input as f64), fmt_num(x.cache_write as f64), fmt_num(x.cache_read as f64))).size(11.5).color(DIM2));
                     if e.wh > 0.0 { ui.label(RichText::new(format!("{:.0}% of the energy is cache reads, the least certain part", e.wh_cache_read / e.wh * 100.0)).size(11.5).color(DIM2)); }
                 }
+                _ if total_view => { ui.label(RichText::new(if w.all.is_none() { "Reading the token history…" } else { "No tokens counted yet (they are counted within 30 s of a reply)." }).size(12.5).color(DIM)); }
                 _ => { ui.label(RichText::new("No tokens counted for this chat yet (they are counted within 30 s of a reply).").size(12.5).color(DIM)); }
             }
-            if button(ui, "Reset tank", Btn::Ghost, true).on_hover_text("Count this chat's water from now on").clicked() { *reset = true; }
-            ui.add_space(12.0);
-            let since = w.since.map(|s| format!(" SINCE {}", crate::history::fmt_day(s, crate::history::local_offset_ms()).to_uppercase())).unwrap_or_default();
-            ui.label(RichText::new(format!("ALL CHATS{since}")).font(semibold(11.5)).color(DIM));
-            match w.all.as_ref().map(|a| estimate(a).scaled(scale)) {
-                Some(e) => {
-                    let (lo, b, hi) = (e.low, e.best, e.high);
-                    ui.label(RichText::new(format!("{} ≈ {}", fmt_volume(b), comparison(b))).font(semibold(16.0)).color(TEXT));
-                    ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_volume(lo), fmt_volume(hi), fmt_wh(e.wh))).size(12.0).color(DIM));
+            if total_view && any_working { ui.label(RichText::new("A chat is working: its water pours in.").size(11.5).color(BLUE)); }
+            let what = if total_view { "every chat's" } else { "this chat's" };
+            if button(ui, "Reset tank", Btn::Ghost, true).on_hover_text(format!("Count {what} water from now on")).clicked() { *reset = true; }
+            // The other figure, small: every project's under a chat's tank, this chat's under every project's.
+            let other = if total_view { chat.map(|(c, _)| ("THIS CHAT".to_string(), w.chats.get(c))) } else { Some((format!("ALL PROJECTS{since}"), w.all.as_ref())) };
+            if let Some((label, x)) = other {
+                ui.add_space(12.0);
+                ui.label(RichText::new(label).font(semibold(11.5)).color(DIM));
+                match x.map(|a| estimate(a).scaled(scale)) {
+                    Some(e) => {
+                        let (lo, b, hi) = (e.low, e.best, e.high);
+                        ui.label(RichText::new(format!("{} ≈ {}", fmt_volume(b), comparison(b))).font(semibold(16.0)).color(TEXT));
+                        ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_volume(lo), fmt_volume(hi), fmt_wh(e.wh))).size(12.0).color(DIM));
+                    }
+                    None if total_view => { ui.label(RichText::new("No tokens counted for this chat yet.").size(12.5).color(DIM)); }
+                    None => { ui.label(RichText::new("Reading the token history…").size(12.5).color(DIM)); }
                 }
-                None => { ui.label(RichText::new("Reading the token history…").size(12.5).color(DIM)); }
             }
             if scale != 1.0 { ui.add_space(6.0); ui.label(RichText::new(format!("Exaggerated ×{} (Settings): not the estimate.", fmt_num(scale))).size(12.0).color(YOU)); }
             if glug.is_some_and(|a| a < 1.2) { ui.label(RichText::new("*glug*").font(semibold(14.0)).color(BLUE)); }
