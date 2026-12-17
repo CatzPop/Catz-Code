@@ -337,8 +337,9 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
     if st.tab == Tab::Water { if let Subject::Chat { id, .. } = &sub {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
-            crate::ui::water::show(ui, &mut st.water, id);
+            let s = snap.sessions.iter().find(|s| &s.session_id == id);
+            if let Some(s) = s { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
+            crate::ui::water::show(ui, &mut st.water, id, s.is_some_and(|s| status_of(s) == Status::Work));
         });
         return out;
     } }

@@ -106,6 +106,8 @@ struct Tank {
     base: Option<Window>,
     /// Liters last frame (a rise = a glug), and when the last glug / overflow started.
     last: Option<f64>,
+    /// Liters the tank shows: rises to `last` over a few seconds (the pipe pours it in) instead of jumping.
+    shown: Option<f64>,
     glug_t: Option<f64>,
     tier: Option<usize>,
     spill_t: Option<f64>,
@@ -118,8 +120,9 @@ const WATER_DEEP: Color32 = Color32::from_rgba_premultiplied(14, 52, 128, 235);
 const BLUE: Color32 = Color32::from_rgb(110, 185, 255);
 const SPILL_S: f64 = 1.3;
 
-/// One chat's Water tab (`home_inspector` body, `Tab::Water`).
-pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
+/// One chat's Water tab (`home_inspector` body, `Tab::Water`). `working` = the chat is running a turn right now: the pipe pours.
+pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str, working: bool) {
+    let working = working || std::env::var_os("CATZ_WATER_POUR").is_some(); // shots: the pipe pouring
     let t = ui.input(|i| i.time);
     let area = ui.available_rect_before_wrap();
     // Frames only while someone can see it: an unfocused or minimized window, or a tab scrolled away, gets none.
@@ -134,24 +137,34 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
     let liters = est.map_or(0.0, |e| e.best);
     if tk.last.is_some_and(|p| liters > p) { tk.glug_t = Some(t); }
     tk.last = Some(liters);
-    let tier = tank(liters);
+    // The level the tank shows eases up to the real total (~3 s), so new water visibly pours in; a drop (reset) is immediate.
+    let dt = ui.input(|i| i.stable_dt).min(0.5) as f64;
+    let shown = match tk.shown { Some(s) if s < liters => s + (liters - s) * (1.0 - (-dt * 1.2).exp()), _ => liters };
+    tk.shown = Some(shown);
+    let catching_up = liters > 0.0 && (liters - shown) / liters > 0.002;
+    let tier = tank(shown);
     if tk.tier.is_some_and(|p| tier > p) { tk.spill_t = Some(t); }
     tk.tier = Some(tier);
     if demo_spill && tk.spill_t.is_none_or(|s| t - s >= SPILL_S) { tk.spill_t = Some(t - 0.5); tk.glug_t = Some(t - 0.3); }
     let (glug, spill) = (tk.glug_t.map(|g| t - g).filter(|a| *a < 2.5), tk.spill_t.map(|s| t - s).filter(|a| *a < SPILL_S));
+    // How hard the pipe pours (0 = off): a steady stream while the chat works, a gush when new tokens were just counted.
+    let flow = [if working { 0.55 } else { 0.0 }, glug.map_or(0.0, |a| 1.0 - a / 2.5), if catching_up { 0.8 } else { 0.0 }].into_iter().fold(0.0_f64, f64::max) as f32;
     let mut reset = false;
 
     // Tank beside the numbers in a wide pane, above them in a narrow one.
     let wide = area.width() > 560.0;
-    let tank_h = if wide { (area.height() - 80.0).clamp(220.0, 520.0) } else { 220.0 }; // room below for "How is this estimated?" and the footer
+    let tank_h = if wide { (area.height() - 80.0).clamp(260.0, 560.0) } else { 270.0 }; // caption + pipe + tank; room below for "How is this estimated?" and the footer
     let (one, _, cap) = TIERS[tier];
-    let fill = (liters / cap).clamp(0.0, 1.0) as f32;
+    let fill = (shown / cap).clamp(0.0, 1.0) as f32;
     let draw_tank = |ui: &mut egui::Ui, width: f32| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(width, tank_h), Sense::hover());
         let p = ui.painter();
         p.text(pos2(r.center().x, r.top()), egui::Align2::CENTER_TOP, format!("Current tank: {one} · {:.0}% full", fill * 100.0), semibold(12.5), *DIM);
-        let tr = Rect::from_center_size(pos2(r.center().x, r.top() + 22.0 + (tank_h - 22.0) / 2.0), Vec2::new(width.min(340.0), tank_h - 26.0));
-        paint_tank(p, tr, fill, t as f32, glug.map(|a| a as f32));
+        // Under the caption: the pipe (PIPE_ROOM), then the tank.
+        let top = r.top() + 22.0 + PIPE_ROOM;
+        let tr = Rect::from_min_max(pos2(r.center().x - width.min(340.0) / 2.0, top), pos2(r.center().x + width.min(340.0) / 2.0, r.bottom() - 4.0));
+        paint_pipe(p, r, tr, fill, flow, t as f32); // first: the water in the tank covers the stream's end
+        paint_tank(p, tr, fill, t as f32, glug.map(|a| a as f32), flow);
         if let Some(a) = spill { paint_spill(p, ui.clip_rect(), tr, a as f32, one); }
     };
     let text = |ui: &mut egui::Ui, reset: &mut bool| {
@@ -205,8 +218,55 @@ const HOW: &[&str] = &[
 
 fn fmt_wh(wh: f64) -> String { if wh >= 1000.0 { format!("{} kWh", fmt_num(wh / 1000.0)) } else { format!("{} Wh", fmt_num(wh)) } }
 
-/// The glass, the water (waves + slosh + a ripple `glug` seconds after new tokens), bubbles. All closed-form on the clock: no state.
-fn paint_tank(p: &egui::Painter, r: Rect, fill: f32, t: f32, glug: Option<f32>) {
+/// Height above the tank for the pipe.
+const PIPE_ROOM: f32 = 58.0;
+const METAL: Color32 = Color32::from_rgb(104, 114, 130);
+const METAL_DARK: Color32 = Color32::from_rgb(58, 64, 76);
+
+/// The supply pipe over the tank: it comes in from the left, turns down over the middle and ends in a spout; a valve wheel on it
+/// turns while it pours. `flow` > 0: a stream falls from the spout into the water (wobbling, with drops running down it).
+/// `area` = the tank's whole box (caption, pipe, tank), `tank` = the glass.
+fn paint_pipe(p: &egui::Painter, area: Rect, tank: Rect, fill: f32, flow: f32, t: f32) {
+    let (cx, th) = (tank.center().x, 12.0_f32);
+    let py = tank.top() - 26.0; // the horizontal run's centre line (the valve wheel above it stays clear of the caption)
+    let spout = tank.top() - 6.0;
+    let pipe = |r: Rect| { p.rect_filled(r, 3.0, METAL); p.rect_stroke(r, 3.0, Stroke::new(1.0, METAL_DARK), StrokeKind::Inside); };
+    pipe(Rect::from_min_max(pos2(area.left(), py - th / 2.0), pos2(cx + th / 2.0, py + th / 2.0)));
+    pipe(Rect::from_min_max(pos2(cx - th / 2.0, py - th / 2.0), pos2(cx + th / 2.0, spout)));
+    p.line_segment([pos2(area.left() + 2.0, py - th / 2.0 + 3.0), pos2(cx - 2.0, py - th / 2.0 + 3.0)], Stroke::new(1.5, white(0.22))); // shine
+    pipe(Rect::from_center_size(pos2(cx, spout - 2.0), Vec2::new(th + 10.0, 7.0))); // spout lip
+    pipe(Rect::from_center_size(pos2(area.left() + 14.0, py), Vec2::new(8.0, th + 8.0))); // a joint where it comes in
+    // Valve wheel on the run: spins with the flow.
+    let vc = pos2((area.left() + cx) / 2.0, py - th / 2.0 - 7.0);
+    p.line_segment([vc, pos2(vc.x, py)], Stroke::new(3.0, METAL));
+    p.circle_stroke(vc, 7.0, Stroke::new(2.5, Color32::from_rgb(200, 70, 70)));
+    let a = t * 4.0 * flow;
+    for k in 0..3 { let ang = a + k as f32 * std::f32::consts::PI / 3.0; let d = Vec2::new(ang.cos(), ang.sin()) * 7.0; p.line_segment([vc - d, vc + d], Stroke::new(1.5, Color32::from_rgb(200, 70, 70))); }
+    if flow <= 0.01 { return; }
+    // The stream: from the spout to just under the water's surface (the water, painted next, hides its end).
+    let inner = tank.shrink(3.0);
+    let level = inner.bottom() - inner.height() * fill.max(0.012) + 8.0;
+    let (y0, len) = (spout + 2.0, (level - spout - 2.0).max(4.0));
+    let sw = 2.5 + 4.5 * flow;
+    let col = alpha(WATER_TOP, 0.55 + 0.4 * flow);
+    let pts: Vec<Pos2> = (0..=24).map(|i| { let y = y0 + len * i as f32 / 24.0; pos2(cx + (y * 0.12 - t * 18.0).sin() * 0.9 * flow * (i as f32 / 24.0), y) }).collect();
+    p.add(Shape::line(pts, Stroke::new(sw, col)));
+    p.line_segment([pos2(cx - sw * 0.2, y0), pos2(cx - sw * 0.2, y0 + len)], Stroke::new(1.0, white(0.25 * flow))); // highlight
+    for k in 0..5 { let f = (t * 1.7 + k as f32 / 5.0).fract(); p.circle_filled(pos2(cx, y0 + len * f), sw * 0.42, white(0.35 * flow)); }
+    // Splash: drops hopping out where it lands.
+    let land = level - 8.0;
+    for k in 0..6 {
+        let ph = (t * 2.3 + k as f32 / 6.0).fract();
+        let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+        let x = cx + side * (4.0 + 10.0 * ph) * (0.6 + 0.4 * flow);
+        let y = land - (ph * std::f32::consts::PI).sin() * (6.0 + 8.0 * flow);
+        p.circle_filled(pos2(x, y), 1.6, alpha(WATER_TOP, (1.0 - ph) * flow));
+    }
+}
+
+/// The glass, the water (waves + slosh + a ripple `glug` seconds after new tokens + rings where the pipe's stream lands), bubbles.
+/// All closed-form on the clock: no state.
+fn paint_tank(p: &egui::Painter, r: Rect, fill: f32, t: f32, glug: Option<f32>, flow: f32) {
     let glass = Stroke::new(2.0, white(0.28));
     let round = CornerRadius { nw: 4, ne: 4, sw: 22, se: 22 };
     p.rect_filled(r, round, white(0.025));
@@ -216,6 +276,7 @@ fn paint_tank(p: &egui::Painter, r: Rect, fill: f32, t: f32, glug: Option<f32>) 
         let u = (x - inner.left()) / inner.width();
         let mut y = level + 3.0 * (u * 9.0 + t * 2.2).sin() + 1.8 * (u * 17.0 - t * 3.1).sin() + 6.0 * (t * 0.9).sin() * (u - 0.5) * 2.0;
         if let Some(a) = glug { let d = (u - 0.5).abs(); y += 12.0 * (-a * 1.8).exp() * (d * 28.0 - a * 11.0).cos() * (-d * 2.5).exp(); }
+        if flow > 0.01 { let d = (u - 0.5).abs(); y += flow * 2.8 * (d * 60.0 - t * 14.0).sin() * (-d * 9.0).exp(); }
         y.clamp(inner.top(), inner.bottom())
     };
     let clip = p.with_clip_rect(inner.intersect(p.clip_rect()));
