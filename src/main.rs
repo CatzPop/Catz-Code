@@ -836,7 +836,7 @@ fn main() -> eframe::Result {
     let resize = dims("--resize");
     if let Some(v) = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).filter(|_| shot_path.is_some()) {
         let (n, ms) = v.split_once('x').map_or((v.as_str(), "25"), |(n, ms)| (n, ms));
-        if let (Ok(n), Ok(ms)) = (n.parse::<usize>(), ms.parse::<f64>()) { *SEQ.lock().unwrap() = Some(Seq { n: n.clamp(1, 400), ms, i: 0, t0: None, busy: false }); }
+        if let (Ok(n), Some(ms)) = (n.parse::<usize>(), ms.parse::<f64>().ok().filter(|m| m.is_finite() && *m > 0.0)) { *SEQ.lock().unwrap() = Some(Seq { n: n.clamp(1, 400), ms, i: 0, t0: None, busy: false }); }
     }
     let saved = if shot_path.is_some() { None } else { load_window_state() };
     let size = saved.map(|s| s.0).unwrap_or(size);
