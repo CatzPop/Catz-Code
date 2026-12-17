@@ -733,6 +733,8 @@ impl Backend {
     pub fn feed_version(&self) -> u64 { self.feed_version.load(Ordering::SeqCst) }
     /// The tool call each running chat is writing right now (chat id -> what it has typed so far).
     pub fn live_code(&self) -> Arc<HashMap<String, crate::chat::LiveView>> { self.live_code.lock().unwrap().clone() }
+    /// Token totals per chat from the saved history (input, output, cache read/write kept apart): the Water tab.
+    pub fn chat_token_totals(&self) -> Arc<HashMap<String, crate::history::Tokens>> { self.history_sessions.lock().unwrap().clone() }
 
     /// A public-mode demo chat (`home_demo` ids): nothing may act on it. Says so in a toast and returns true.
     pub fn demo_chat(&self, id: &str) -> bool {

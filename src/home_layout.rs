@@ -83,10 +83,14 @@ pub enum FibreKind { Need, Work, Done, Plan, Thread, /** a chat that stopped ear
 pub enum Mode { #[default] Tree, Status }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tab { Activity, #[default] Code, Commands, Console, Plan, Terminal }
-impl Tab { pub const ALL: [Tab; 6] = [Tab::Activity, Tab::Code, Tab::Commands, Tab::Console, Tab::Plan, Tab::Terminal];
+pub enum Tab { Activity, #[default] Code, Commands, Console, Plan, Terminal, /** Water Mode (`ui/water.rs`): shown only while it is on in Settings. */ Water }
+impl Tab { pub const ALL: [Tab; 7] = [Tab::Activity, Tab::Code, Tab::Commands, Tab::Console, Tab::Plan, Tab::Terminal, Tab::Water];
     /// The tabs the tab rows show (the others are still opened by actions: a plan link, a terminal pick, a saved pane).
-    pub const SHOWN: [Tab; 2] = [Tab::Code, Tab::Commands]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Code => "Code", Tab::Commands => "Console", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal" } } }
+    pub const SHOWN: [Tab; 2] = [Tab::Code, Tab::Commands]; pub fn label(self) -> &'static str { match self { Tab::Activity => "Activity", Tab::Code => "Code", Tab::Commands => "Console", Tab::Console => "Console", Tab::Plan => "Plan", Tab::Terminal => "Terminal", Tab::Water => "Water" } }
+    /// `SHOWN`, plus "Water" while Water Mode is on (`WATER_TAB`).
+    pub fn shown() -> Vec<Tab> { let mut v = Tab::SHOWN.to_vec(); if WATER_TAB.load(std::sync::atomic::Ordering::Relaxed) { v.push(Tab::Water); } v } }
+/// Water Mode is on in Settings (ui-prefs `waterMode`; the app sets it each frame): the tab rows show "Water".
+pub static WATER_TAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskKind { Permission, Question }
@@ -357,6 +361,8 @@ pub struct HomeState {
     /// Code tab: the file picked per chat, and the tool call each running chat is typing (set by the app each frame).
     pub code: crate::ui::code_view::CodeUi,
     pub code_live: std::sync::Arc<HashMap<String, crate::chat::LiveView>>,
+    /// Water tab: token totals per chat and in all, the exaggeration factor (set by the app each frame), and each chat's tank.
+    pub water: crate::ui::water::WaterUi,
 }
 
 /// `path` None = a new area in `project`; Some = renaming that area. `text` is what the box holds.

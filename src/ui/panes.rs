@@ -197,7 +197,7 @@ fn same_slot(a: &Sel, b: &Sel) -> bool {
 /// The main chat views: a chat opened from the tree takes the place of the chat (or new-chat screen) already open.
 fn is_chat(s: &Sel) -> bool { matches!(s, Sel::Session(_) | Sel::New(_)) }
 
-fn tab_code(t: Tab) -> &'static str { match t { Tab::Activity => "activity", Tab::Code => "code", Tab::Commands => "commands", Tab::Console => "console", Tab::Plan => "plan", Tab::Terminal => "terminal" } }
+fn tab_code(t: Tab) -> &'static str { match t { Tab::Activity => "activity", Tab::Code => "code", Tab::Commands => "commands", Tab::Console => "console", Tab::Plan => "plan", Tab::Terminal => "terminal", Tab::Water => "water" } }
 pub fn tab_parse(c: &str) -> Option<Tab> { Tab::ALL.into_iter().find(|t| tab_code(*t) == c) }
 
 /// ui-prefs form of a view ("" = none; the new-chat screen isn't kept).

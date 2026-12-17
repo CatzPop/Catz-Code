@@ -14,7 +14,7 @@ mod dock;
 pub use dock::TRACE as DOCK_TRACE;
 pub mod terminal_view;
 mod windows;
-mod water;
+pub mod water;
 pub use board_view::worktree_merge;
 use chat_view::*;
 use composer::*;
@@ -113,9 +113,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     pub quiet_folded: bool,
     /// Colour theme (`crate::theme::THEMES` key; "" = the default).
     pub theme: String,
-    /// Water Mode (`waterMode`): the joke tank view instead of the home view (`water.rs`); and its liters per 1k tokens (`waterLitersPer1k`, the "Absurdity level").
+    /// Water Mode (`waterMode`): chats get a "Water" tab (`water.rs`); and the estimate's exaggeration factor (`waterScale`, 1 = the estimate).
     pub water: bool,
-    pub water_l1k: f64 }
+    pub water_scale: f64 }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -135,15 +135,15 @@ impl Prefs {
             public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
             quiet_folded: v["quietFolded"].as_bool().unwrap_or(false),
             theme: vstr(&v, "theme").unwrap_or("").into(),
-            water: v["waterMode"].as_bool().unwrap_or(false),
-            water_l1k: v["waterLitersPer1k"].as_f64().filter(|x| x.is_finite()).unwrap_or(water::LITERS_PER_1K_TOKENS).clamp(*water::ABSURDITY.start(), *water::ABSURDITY.end()),
+            water: v["waterMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_WATER").is_some(), // env var: Water Mode for one run (shots)
+            water_scale: v["waterScale"].as_f64().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(*water::EXAGGERATION.start(), *water::EXAGGERATION.end()),
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterLitersPer1k": self.water_l1k }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale }));
     }
 }
 
@@ -256,8 +256,6 @@ pub struct Ui {
     chat_tab: HashMap<usize, crate::home_layout::Tab>,
     /// Since when the dock differs from the saved one (ui-prefs is written once it has been still for a moment).
     panes_dirty: Option<Instant>,
-    /// Water Mode's session tank, glug and spill (memory only).
-    water: water::Water,
 }
 
 /// (needs you, working): drives the tray badge/tooltip.
@@ -318,7 +316,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, water: Default::default(), seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
     }
 
     /// Open a view where it already is; a chat in the chat pane; anything else in a new pane (`Panes::target`). `Sel::None` closes
@@ -411,16 +409,13 @@ impl Ui {
             for i in self.panes.open() { let v = &self.panes.views[i]; if self.panes.is_float(i) || matches!(v, Sel::New(_) | Sel::Board(_) | Sel::Git(_) | Sel::Term(_)) || matches!(v, Sel::Session(s) | Sel::Tab(s, _) if !s.starts_with("home-")) { self.set_pane(i, Sel::None); } }
         }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
-        // Water Mode (or `--demo water|water-spill`): the tank instead of the home view. The dock, panes and their saving are left untouched, so turning it off restores the UI as it was.
-        // (Not in other shots: a `--shot` reads the same prefs.)
-        if (self.prefs.water && self.demo.is_none() && !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed)) || self.demo.as_deref().is_some_and(|d| d.starts_with("water")) {
-            if theme::sync(ui.ctx()) { self.row_cache.clear(); }
-            self.attention = attention(&snap);
-            self.apply_pane_act(ui.ctx()); // a popped-out pane's ✕ / dock button
-            self.water_view(ui, &snap);
-            self.toasts(ui);
-            self.settings_window(ui, &snap);
-            return;
+        // Water Mode: chats get a "Water" tab. Off: wherever it shows (a chat pane's tab, a torn-out pane, the inspector) goes back.
+        crate::home_layout::WATER_TAB.store(self.prefs.water, SeqCst);
+        if !self.prefs.water {
+            use crate::home_layout::Tab;
+            self.chat_tab.retain(|_, t| *t != Tab::Water);
+            for i in self.panes.open() { if matches!(self.panes.views[i], Sel::Tab(_, Tab::Water)) { self.set_pane(i, Sel::None); } }
+            if self.home.state().tab == Tab::Water { self.home.state().tab = Tab::Code; }
         }
         // Reopen the dock as it was last time (a chat only once the snapshot knows it); then keep the pref in step with the dock.
         if !self.sel_restored {
@@ -455,6 +450,8 @@ impl Ui {
             // The Terminal tab's sessions come from the backend (the demo's canned ones stay); a terminal just opened is shown.
             // The Code tab streams the tool call a running chat is typing.
             home.state().code_live = if self.demo.as_deref() == Some("code") { Arc::new(snap.sessions.iter().map(|x| (x.session_id.clone(), demo_live(&x.cwd))).collect()) } else { b.live_code() };
+            // The Water tab's token totals (per chat and in all) and the Settings slider.
+            if self.prefs.water { let chats = b.chat_token_totals(); let w = &mut home.state().water; w.chats = chats; w.all = snap.history.loaded.then(|| crate::history::total(&snap.history.months12)); w.since = snap.history.since; w.scale = self.prefs.water_scale; }
             if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); st.tab = crate::home_layout::Tab::Terminal; } }
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
             // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).
