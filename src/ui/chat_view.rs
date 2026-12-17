@@ -24,7 +24,7 @@ impl Ui {
         let chat = if ready_feed { feed.chat.clone() } else { None };
         let busy = chat.as_ref().is_some_and(|c| c.busy);
         let name = s.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Session".into());
-        let working = busy || s.as_ref().is_some_and(|s| s.live && s.level == Level::Busy);
+        let working = turn_running(chat.as_ref().map(|c| c.busy), s.as_ref().map(|s| (s.live, s.level)));
         // Waiting on you (a permission card or question) wins over working: the chat is still mid-turn then.
         let asking_you = chat.as_ref().is_some_and(|c| c.pending.iter().any(|p| !self.answered.contains(&p.request_id))) || s.as_ref().is_some_and(|s| s.level == Level::You);
         let level = if asking_you { Level::You } else if working { Level::Busy } else { s.as_ref().map_or(Level::Done, |s| s.level) };
@@ -540,6 +540,26 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Opt
     if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", egui::FontId::proportional(12.0), OK); }
     else if running { if blink(ui, rect) { p.circle_filled(r, 3.0, TERM_ACC); } }
     resp.on_hover_text(text);
+}
+
+/// Is a turn under way? Our own chat's turn state wins (`chat_busy`); the session's level only stands in without one
+/// (outside chats, or before the feed is loaded). A finished step chat whose check is running is `Level::Busy` ("Checking")
+/// for the lists, but its turn is over: no working line, no ticking clock.
+fn turn_running(chat_busy: Option<bool>, sess: Option<(bool, Level)>) -> bool {
+    chat_busy.unwrap_or_else(|| sess.is_some_and(|(live, l)| live && l == Level::Busy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checking_step_chat_is_not_working() {
+        assert!(!turn_running(Some(false), Some((true, Level::Busy))), "turn over, check running");
+        assert!(turn_running(Some(true), Some((true, Level::Ready))));
+        assert!(turn_running(None, Some((true, Level::Busy))), "outside chat working");
+        assert!(!turn_running(None, Some((false, Level::Busy))));
+        assert!(!turn_running(None, None));
+    }
 }
 
 /// A tool's run time: `0.4s`, `12s`, `2m 05s`.
