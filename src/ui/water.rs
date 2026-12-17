@@ -7,12 +7,12 @@ use eframe::egui::{pos2, Mesh, Pos2, Rect, Shape, StrokeKind};
 
 // ---------- The estimate: tokens -> watt-hours -> liters. Every number lives here. ----------
 // Energy per token, by kind (Wh). Anchors:
-// - Output: Epoch AI (2025): a typical GPT-4o query is ~0.3 Wh for ~500 output tokens = 0.0006 Wh per output token; OpenAI
-//   later said 0.34 Wh per query, Google 0.24 Wh per median Gemini prompt (arXiv 2508.15734). Claude Opus/Sonnet are
-//   assumed bigger than GPT-4o, so 0.001.
-// - Input: Epoch AI: 10k input tokens raise a query from 0.3 to ~2.5 Wh = ~0.0002 Wh per input token. Cache writes are
-//   input tokens that are also stored, so the same.
-// - Cache reads skip most of that work: a tenth of input (Anthropic bills them at a tenth of the input price).
+// - Output: Epoch AI (2025): a typical GPT-4o query is ~0.3 Wh for ~500 output tokens = 0.0006 Wh per output token; Google
+//   measured 0.24 Wh per median Gemini prompt (arXiv 2508.15734). Claude Opus/Sonnet are assumed bigger than GPT-4o, so 0.001.
+// - Input: Epoch AI: 10k input tokens raise a query from 0.3 to ~2.5 Wh = ~0.0002 Wh per input token (at 100k it is ~40 Wh,
+//   ~0.0004 per token: long contexts cost more per token). Cache writes are input tokens that are also stored, so the same.
+// - Cache reads skip most of that work. No public energy figure exists: a tenth of input, the ratio Anthropic bills them at.
+//   The least certain number here, and in Claude Code usually the biggest share; the low end of the range leaves them out.
 pub const WH_OUTPUT: f64 = 0.001;
 pub const WH_INPUT: f64 = 0.0002;
 pub const WH_CACHE_WRITE: f64 = 0.0002;
@@ -30,14 +30,17 @@ pub const L_PER_KWH_HIGH: f64 = 1.15 + L_PER_KWH_OFFSITE;
 /// The Settings slider multiplies the estimate for fun; 1 = the estimate itself.
 pub const EXAGGERATION: std::ops::RangeInclusive<f64> = 1.0..=1e9;
 
-/// Energy (Wh) and water (liters: low, best, high) for some tokens.
+/// Energy (Wh, and the part of it from cache reads) and water (liters: low, best, high) for some tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Est { pub wh: f64, pub low: f64, pub best: f64, pub high: f64 }
+pub struct Est { pub wh: f64, pub wh_cache_read: f64, pub low: f64, pub best: f64, pub high: f64 }
 pub fn estimate(w: &Window) -> Est {
-    let wh = w.output as f64 * WH_OUTPUT + w.input as f64 * WH_INPUT + w.cache_write as f64 * WH_CACHE_WRITE + w.cache_read as f64 * WH_CACHE_READ;
+    let wh_cache_read = w.cache_read as f64 * WH_CACHE_READ;
+    let wh = w.output as f64 * WH_OUTPUT + w.input as f64 * WH_INPUT + w.cache_write as f64 * WH_CACHE_WRITE + wh_cache_read;
     let kwh = wh / 1000.0;
-    Est { wh, low: kwh * WH_SPREAD.0 * L_PER_KWH_LOW, best: kwh * (L_PER_KWH_ONSITE + L_PER_KWH_OFFSITE), high: kwh * WH_SPREAD.1 * L_PER_KWH_HIGH }
+    // low: cache reads left out (their weight has no public source), half the rest, cooling water only
+    Est { wh, wh_cache_read, low: (wh - wh_cache_read) / 1000.0 * WH_SPREAD.0 * L_PER_KWH_LOW, best: kwh * (L_PER_KWH_ONSITE + L_PER_KWH_OFFSITE), high: kwh * WH_SPREAD.1 * L_PER_KWH_HIGH }
 }
+impl Est { fn scaled(self, k: f64) -> Est { Est { low: self.low * k, best: self.best * k, high: self.high * k, ..self } } }
 
 /// Containers, smallest first: (one, many, liters). A total is told in the biggest one it reaches; the tank is the first one
 /// it hasn't filled. Add more anywhere; keep them sorted by liters.
@@ -119,7 +122,7 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
     let total = w.chats.get(id).cloned();
     let tk = w.tanks.entry(id.to_string()).or_default();
     let tokens = total.as_ref().map(|c| tk.base.as_ref().map_or_else(|| c.clone(), |b| minus(c, b)));
-    let est = tokens.as_ref().map(|x| { let e = estimate(x); Est { wh: e.wh, low: e.low * scale, best: e.best * scale, high: e.high * scale } });
+    let est = tokens.as_ref().map(|x| estimate(x).scaled(scale));
     let liters = est.map_or(0.0, |e| e.best);
     if tk.last.is_some_and(|p| liters > p) { tk.glug_t = Some(t); }
     tk.last = Some(liters);
@@ -132,7 +135,7 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
 
     // Tank beside the numbers in a wide pane, above them in a narrow one.
     let wide = area.width() > 560.0;
-    let tank_h = if wide { (area.height() - 30.0).clamp(220.0, 520.0) } else { 220.0 };
+    let tank_h = if wide { (area.height() - 80.0).clamp(220.0, 520.0) } else { 220.0 }; // room below for "How is this estimated?" and the footer
     let (one, _, cap) = TIERS[tier];
     let fill = (liters / cap).clamp(0.0, 1.0) as f32;
     let draw_tank = |ui: &mut egui::Ui, width: f32| {
@@ -152,6 +155,7 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
                     ui.label(RichText::new(format!("≈ {}", comparison(e.best))).font(semibold(16.0)).color(BLUE));
                     ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_liters(e.low), fmt_liters(e.high), fmt_wh(e.wh))).size(12.0).color(DIM));
                     ui.label(RichText::new(format!("{} out · {} in · {} cache written · {} cache read", fmt_num(x.output as f64), fmt_num(x.input as f64), fmt_num(x.cache_write as f64), fmt_num(x.cache_read as f64))).size(11.5).color(DIM2));
+                    if e.wh > 0.0 { ui.label(RichText::new(format!("{:.0}% of the energy is cache reads, the least certain part", e.wh_cache_read / e.wh * 100.0)).size(11.5).color(DIM2)); }
                 }
                 _ => { ui.label(RichText::new("No tokens counted for this chat yet (they are counted within 30 s of a reply).").size(12.5).color(DIM)); }
             }
@@ -159,9 +163,9 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
             ui.add_space(12.0);
             let since = w.since.map(|s| format!(" SINCE {}", crate::history::fmt_day(s, crate::history::local_offset_ms()).to_uppercase())).unwrap_or_default();
             ui.label(RichText::new(format!("ALL CHATS{since}")).font(semibold(11.5)).color(DIM));
-            match w.all.as_ref().map(estimate) {
+            match w.all.as_ref().map(|a| estimate(a).scaled(scale)) {
                 Some(e) => {
-                    let (lo, b, hi) = (e.low * scale, e.best * scale, e.high * scale);
+                    let (lo, b, hi) = (e.low, e.best, e.high);
                     ui.label(RichText::new(format!("{} ≈ {}", fmt_liters(b), comparison(b))).font(semibold(16.0)).color(TEXT));
                     ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_liters(lo), fmt_liters(hi), fmt_wh(e.wh))).size(12.0).color(DIM));
                 }
@@ -184,10 +188,11 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
 }
 
 const HOW: &[&str] = &[
-    "Tokens → energy: an output token ≈ 0.001 Wh, an input or cache-write token ≈ 0.0002 Wh, a cache read ≈ 0.00002 Wh. From Epoch AI (2025): a GPT-4o reply ≈ 0.3 Wh for 500 output tokens, and 10k input tokens raise it to ≈ 2.5 Wh; Claude's big models are assumed larger. Cache reads: a tenth of input (Anthropic bills them at a tenth).",
-    "Energy → water: 0.55 L/kWh of cooling water at the data center plus 3.14 L/kWh consumed by power plants to make the electricity (U.S. averages, Li et al., \"Making AI Less Thirsty\", 2023/2025).",
-    "Range: low = half the energy and cooling water only (what Google's 0.26 mL per Gemini prompt counts); high = 3× the energy at Google's 1.15 L/kWh cooling plus power plants.",
-    "Not counted: training the model, building the hardware, and the water most of it is returned (only water consumed counts). Real data centers vary by place and season.",
+    "Tokens → energy: an output token ≈ 0.001 Wh, an input or cache-write token ≈ 0.0002 Wh, a cache read ≈ 0.00002 Wh. From Epoch AI (2025): a GPT-4o reply ≈ 0.3 Wh for 500 output tokens, and 10k input tokens raise it to ≈ 2.5 Wh (at 100k ≈ 40 Wh, so long contexts cost more per token than this assumes); Claude's big models are assumed larger than GPT-4o.",
+    "Cache reads have no public energy figure: they are counted at a tenth of an input token, the ratio Anthropic bills them at. In Claude Code they are usually the biggest share, so the low end leaves them out.",
+    "Energy → water: 0.55 L/kWh of cooling water at the data center plus 3.14 L/kWh consumed by power plants to make the electricity (U.S. averages, Li et al., \"Making AI Less Thirsty\").",
+    "Range: low = cache reads left out, half the rest, cooling water only (what Google's 0.26 mL per Gemini prompt counts); high = 3× the energy at Google's 1.15 L/kWh cooling plus power plants.",
+    "Not counted: training the model and making the hardware. Only water consumed counts, not water drawn and returned to rivers. Real data centers vary by place and season.",
 ];
 
 fn fmt_wh(wh: f64) -> String { if wh >= 1000.0 { format!("{} kWh", fmt_num(wh / 1000.0)) } else { format!("{} Wh", fmt_num(wh)) } }
@@ -264,6 +269,10 @@ mod tests {
         assert!((e.best - 0.7 / 1000.0 * 3.69).abs() < 1e-12);
         assert!(e.low < e.best && e.best < e.high);
         assert!((0.0001..0.001).contains(&e.low), "{}", e.low);
+        // cache reads count in best/high but not in low
+        let c = estimate(&Window { cache_read: 1_000_000, ..Default::default() });
+        assert_eq!((c.wh, c.wh_cache_read, c.low), (20.0, 20.0, 0.0));
+        assert!(c.best > 0.0);
         assert_eq!(comparison(0.001), "a few drops");
         assert_eq!(comparison(1.5), "3 water bottles");
         assert_eq!(comparison(150.0), "1 bathtub");
