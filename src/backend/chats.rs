@@ -569,7 +569,8 @@ impl Backend {
     pub(super) fn chat_hooks(&self) -> (Arc<dyn Fn() + Send + Sync>, OnRemap) {
         let me = self.me.clone();
         // Every streamed line of every running chat lands here: the fast lane looks (at most ~30 times a second) and wakes the window
-        // only when an open chat's feed, the live tool call or the busy count moved. A chat nobody has open repaints nothing.
+        // only when an open chat's feed, a running tool call (`live_code`, any chat's) or the busy count / pending requests moved.
+        // Streamed reply text of a chat nobody has open repaints nothing.
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(b) = me.upgrade() { b.skip_wake(); b.live_poke(); } });
         let me = self.me.clone();
         let on_remap: OnRemap = Arc::new(move |old: &str, new: &str| { if let Some(b) = me.upgrade() { b.on_remap(old, new); } });

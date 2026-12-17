@@ -403,20 +403,25 @@ impl Backend {
     }
 
     /// Refresh `live_code` from the running chats (no IO; each chat lock held only to copy its view). True when it changed,
-    /// or when the number of busy chats did (the top bar's "Pause all · N" reads that from the chats themselves).
+    /// or when what the UI reads from the chats themselves did: the number of busy chats (the top bar's "Pause all · N") and each
+    /// chat's first pending request (the home's needs-you card, `home::real_asks`).
     pub(super) fn live_tick(&self) -> bool {
+        use std::hash::{Hash, Hasher};
         // (the map lock is let go before any chat lock is taken; the id is read under the chat lock, it may have been remapped)
         let chats: Vec<crate::chat::ChatRef> = self.chats.map.lock().unwrap().values().cloned().collect();
         let mut m = HashMap::new();
-        let mut busy = 0;
+        let (mut busy, mut asks) = (0usize, Vec::new());
         for c in chats {
             let g = c.lock().unwrap();
             if g.busy { busy += 1; }
+            if let Some(p) = g.pending.first() { asks.push((g.session_id.clone(), p.request_id.clone(), p.tool.clone(), p.summary.clone())); }
             if let Some(v) = g.live_tool.as_ref().filter(|_| g.busy).and_then(|t| t.view()) { m.insert(g.session_id.clone(), v); }
         }
-        let busy_moved = self.busy_seen.swap(busy, Ordering::SeqCst) != busy;
+        asks.sort();
+        let seen = { let mut h = std::collections::hash_map::DefaultHasher::new(); (busy, &asks).hash(&mut h); h.finish() };
+        let seen_moved = self.chats_seen.swap(seen, Ordering::SeqCst) != seen;
         let mut g = self.live_code.lock().unwrap();
-        if busy_moved && **g == m { return true; }
+        if seen_moved && **g == m { return true; }
         if **g == m { return false; }
         *g = Arc::new(m);
         true

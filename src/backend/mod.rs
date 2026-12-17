@@ -371,8 +371,8 @@ pub struct Backend {
     state_sig: Mutex<u64>,
     /// The parts of the last `state_sig` (`CATZ_PROF` names the ones that moved).
     state_sig_parts: Mutex<Vec<(&'static str, u64)>>,
-    /// Busy chats at the fast lane's last look (`live_tick`).
-    busy_seen: std::sync::atomic::AtomicUsize,
+    /// What the UI reads from the chats directly (busy count, first pending requests), at the fast lane's last look (`live_tick`).
+    chats_seen: AtomicU64,
     boards: Mutex<crate::board::Cache>,
     /// Boards with auto-advance on: project path -> the (mode, model) their chats start with. Saved in `board-auto.json`.
     board_auto: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
@@ -474,7 +474,7 @@ impl Backend {
             phone_remap: Mutex::new(HashMap::new()),
             state_sig: Mutex::new(0),
             state_sig_parts: Mutex::new(vec![]),
-            busy_seen: Default::default(),
+            chats_seen: AtomicU64::new(0),
             boards: Mutex::new(Default::default()),
             board_auto: Mutex::new(load_board_auto()),
             board_mem: Mutex::new(load_board_mem()),
