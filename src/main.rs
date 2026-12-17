@@ -254,7 +254,16 @@ static POKES: AtomicUsize = AtomicUsize::new(0);
 
 /// What the window paints: frames, what asked for them (egui's repaint causes, file:line), backend pokes and the UI thread's CPU,
 /// to stderr (the log) every `period` s of the window being shown. A `--shot` copy's hold (`CATZ_SHOT_HOLD`) and `CATZ_PROF`: 10 s; the real app: 5 min.
-struct FrameLog { period: f64, since: std::time::Instant, last: std::time::Instant, quick: u32, pokes0: usize, frames: u32, causes: std::collections::BTreeMap<(&'static str, u32), u32>, cpu0: f64, all_frames: u32, all_since: std::time::Instant, all_cpu0: f64 }
+struct FrameLog { period: f64, since: std::time::Instant, last: std::time::Instant, quick: u32, pokes0: usize, wakes0: Sites, skips0: Sites, frames: u32, causes: std::collections::BTreeMap<(&'static str, u32), u32>, cpu0: f64, all_frames: u32, all_since: std::time::Instant, all_cpu0: f64 }
+
+/// Backend wakes per call site (`backend::WAKES` / `SKIPS`).
+type Sites = std::collections::BTreeMap<(&'static str, u32), u64>;
+/// The sites that counted since `before`, most first: "state.rs:960 x8, ...".
+fn site_counts(now: &Sites, before: &Sites) -> String {
+    let mut by: Vec<_> = now.iter().map(|(k, n)| (k, n - before.get(k).copied().unwrap_or(0))).filter(|w| w.1 > 0).collect();
+    by.sort_by(|a, b| b.1.cmp(&a.1));
+    by.iter().take(8).map(|((f, l), n)| format!("{f}:{l} x{n}")).collect::<Vec<_>>().join(", ")
+}
 
 /// CPU seconds (kernel + user) the calling thread has used.
 fn thread_cpu() -> f64 {
@@ -270,7 +279,7 @@ fn thread_cpu() -> f64 {
 }
 
 impl FrameLog {
-    fn new(period: f64) -> Self { let (now, cpu) = (std::time::Instant::now(), thread_cpu()); look::SHOT_CALM.store(std::env::var_os("CATZ_SHOT_CALM").is_some(), Ordering::Relaxed); Self { period, since: now, last: now, quick: 0, pokes0: POKES.load(Ordering::Relaxed), frames: 0, causes: Default::default(), cpu0: cpu, all_frames: 0, all_since: now, all_cpu0: cpu } }
+    fn new(period: f64) -> Self { let (now, cpu) = (std::time::Instant::now(), thread_cpu()); look::SHOT_CALM.store(std::env::var_os("CATZ_SHOT_CALM").is_some(), Ordering::Relaxed); Self { period, since: now, last: now, quick: 0, pokes0: POKES.load(Ordering::Relaxed), wakes0: backend::WAKES.lock().unwrap().clone(), skips0: backend::SKIPS.lock().unwrap().clone(), frames: 0, causes: Default::default(), cpu0: cpu, all_frames: 0, all_since: now, all_cpu0: cpu } }
     fn frame(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         self.all_frames += 1;
@@ -283,8 +292,11 @@ impl FrameLog {
             top.sort_by(|a, b| b.1.cmp(&a.1));
             let top: Vec<String> = top.iter().take(10).map(|((f, l), n)| format!("{f}:{l} x{n}")).collect();
             let pokes = POKES.load(Ordering::Relaxed);
-            eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {}, ui thread {:.2}% of a core; causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, (cpu - self.cpu0) / secs * 100.0, top.join(", "));
-            (self.since, self.frames, self.quick, self.pokes0, self.cpu0) = (std::time::Instant::now(), 0, 0, pokes, cpu);
+            // Backend pokes per call site (`Backend::wake`), and the ones the old rules made that are now left out (`skip_wake`).
+            let (wakes, skips) = (backend::WAKES.lock().unwrap().clone(), backend::SKIPS.lock().unwrap().clone());
+            let skipped: u64 = skips.iter().map(|(k, n)| n - self.skips0.get(k).copied().unwrap_or(0)).sum();
+            eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {} ({}), left out {} ({}), ui thread {:.2}% of a core; causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, site_counts(&wakes, &self.wakes0), skipped, site_counts(&skips, &self.skips0), (cpu - self.cpu0) / secs * 100.0, top.join(", "));
+            (self.since, self.frames, self.quick, self.pokes0, self.wakes0, self.skips0, self.cpu0) = (std::time::Instant::now(), 0, 0, pokes, wakes, skips, cpu);
         }
     }
     /// The window is hidden: start the count again when it shows (hidden time has no frames and would only dilute the rate).

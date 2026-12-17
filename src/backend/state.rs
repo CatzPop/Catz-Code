@@ -157,6 +157,16 @@ impl<P: Default> TailState<P> {
 #[derive(Default)]
 pub(super) struct ConsoleTail { pub parser: crate::console::Parser, pub dead: Option<Arc<Vec<crate::console::Entry>>> }
 
+/// Everything an open chat's `ChatView` shows, for its feed key: a chat's change rebuilds its feed (and wakes the window) only when one of these moved.
+pub(super) fn chat_view_sig(c: &ChatView) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (c.alive, c.busy, &c.draft, &c.error, &c.permission_mode, c.queued, &c.model, c.credit, c.turn_tokens).hash(&mut h);
+    let mut ts: Vec<(&String, u64)> = c.tool_secs.iter().map(|(k, v)| (k, v.to_bits())).collect(); ts.sort(); ts.hash(&mut h);
+    format!("{:?}", c.pending).hash(&mut h);
+    h.finish()
+}
+
 /// Cheap fingerprint of the console map, to see whether anything a viewer could notice changed.
 pub fn console_sig(m: &HashMap<String, Arc<Vec<crate::console::Entry>>>) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -250,7 +260,7 @@ impl Backend {
         for d in ready {
             let text = crate::links::format_delivery(&d, &self.who(&d.from));
             self.job(move |b| match b.chat_send_now(Some(&d.to), &text, &[], None, None, None, vec![], None, false) {
-                Ok(_) => (b.repaint)(),
+                Ok(_) => b.wake(),
                 Err(e) => { let w = b.who(&d.to); b.toast(format!("Couldn't deliver a chat message to \"{}\": {e}", w.name), true); }
             });
         }
@@ -269,7 +279,7 @@ impl Backend {
             let msg = match crate::topics::parse_seed(&text) {
                 Ok(seed) => {
                     let r = { let mut g = self.topics.lock().unwrap(); let mut t = (**g).clone(); let r = t.import(&seed, &known); if r.added > 0 { *g = Arc::new(t); } r };
-                    if r.added > 0 { self.save_topics(); self.feed_key.lock().unwrap().clear(); self.poke(); (self.repaint)(); }
+                    if r.added > 0 { self.save_topics(); self.feed_key.lock().unwrap().clear(); self.poke(); self.wake(); }
                     r.text()
                 }
                 Err(e) => e,
@@ -392,16 +402,21 @@ impl Backend {
         if changed { self.poke(); }
     }
 
-    /// Refresh `live_code` from the running chats (no IO; each chat lock held only to copy its view). True when it changed.
+    /// Refresh `live_code` from the running chats (no IO; each chat lock held only to copy its view). True when it changed,
+    /// or when the number of busy chats did (the top bar's "Pause all · N" reads that from the chats themselves).
     pub(super) fn live_tick(&self) -> bool {
         // (the map lock is let go before any chat lock is taken; the id is read under the chat lock, it may have been remapped)
         let chats: Vec<crate::chat::ChatRef> = self.chats.map.lock().unwrap().values().cloned().collect();
         let mut m = HashMap::new();
+        let mut busy = 0;
         for c in chats {
             let g = c.lock().unwrap();
+            if g.busy { busy += 1; }
             if let Some(v) = g.live_tool.as_ref().filter(|_| g.busy).and_then(|t| t.view()) { m.insert(g.session_id.clone(), v); }
         }
+        let busy_moved = self.busy_seen.swap(busy, Ordering::SeqCst) != busy;
         let mut g = self.live_code.lock().unwrap();
+        if busy_moved && **g == m { return true; }
         if **g == m { return false; }
         *g = Arc::new(m);
         true
@@ -475,7 +490,7 @@ impl Backend {
             };
             let text = if text.trim().is_empty() { "No changes against HEAD.".to_string() } else { text };
             { let mut g = b.chat_diff.lock().unwrap(); if g.as_ref().is_some_and(|(id, _)| *id == chat) { *g = Some((chat.clone(), Some(text))); } }
-            (b.repaint)();
+            b.wake();
         });
     }
 
@@ -484,7 +499,7 @@ impl Backend {
         let (a, b) = (a.to_string(), b.to_string());
         self.job(move |s| {
             let r = s.links.lock().unwrap().add(&a, &b, now_ms());
-            match r { Ok(()) => { s.save_links(); s.poke(); (s.repaint)(); } Err(e) => s.toast(e.why(), true) }
+            match r { Ok(()) => { s.save_links(); s.poke(); s.wake(); } Err(e) => s.toast(e.why(), true) }
         });
     }
 
@@ -494,7 +509,7 @@ impl Backend {
         self.job(move |s| {
             s.links.lock().unwrap().remove(&a, &b);
             s.link_told.lock().unwrap().retain(|(x, y)| !((x == &a && y == &b) || (x == &b && y == &a)));
-            s.save_links(); s.poke(); (s.repaint)();
+            s.save_links(); s.poke(); s.wake();
         });
     }
 
@@ -512,7 +527,7 @@ impl Backend {
         self.job(move |s| {
             if !path.is_empty() && !s.topics.lock().unwrap().exists(&project, &path) { s.toast("That topic doesn't exist", true); return; }
             chat_meta_set(&id, json!({ "topic": path, "topicProject": project, "topicGuess": false })); // the user's own choice: never refiled
-            s.feed_key.lock().unwrap().clear(); s.poke(); (s.repaint)();
+            s.feed_key.lock().unwrap().clear(); s.poke(); s.wake();
         });
     }
 
@@ -520,7 +535,7 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         self.job(move |s| {
             let r = { let mut g = s.plans.lock().unwrap(); let mut p = (**g).clone(); let r = f(&mut p); if r.is_ok() { *g = Arc::new(p); } r };
-            match r { Ok(()) => { s.save_plans(); s.poke(); (s.repaint)(); } Err(e) => s.toast(e, true) }
+            match r { Ok(()) => { s.save_plans(); s.poke(); s.wake(); } Err(e) => s.toast(e, true) }
         });
     }
     /// "Plan next part": ask the area's chat to plan the first part still to do. Sent once, now, because the user clicked
@@ -540,7 +555,7 @@ impl Backend {
             match s.chat_send_now(Some(&chat), &prompt, &[], None, None, None, vec![], None, false) {
                 Ok(id) => {
                     { let mut g = s.plans.lock().unwrap(); let _ = Arc::make_mut(&mut g).update_part(&project, &area, part.id, crate::plan::PartUpdate { state: Some(crate::plan::PartState::Doing), chat: Some(Some(id)), ..Default::default() }); }
-                    s.save_plans(); s.poke(); (s.repaint)();
+                    s.save_plans(); s.poke(); s.wake();
                 }
                 Err(e) => s.toast(e, true),
             }
@@ -918,27 +933,36 @@ impl Backend {
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            for s in &snap.sessions { (&s.session_id, &s.name, s.level as u8, &s.label, &s.last_activity, s.last_ts as u64, &s.model, s.live, &s.kind, s.context_pct.map(|x| x as u64), &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.recap.hash(&mut h); s.credit.hash(&mut h); s.saved_billing.hash(&mut h); s.wait.hash(&mut h); }
-            for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); }
-            (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h);
-            let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);
+            // Named parts, so `CATZ_PROF` can say which one moved.
+            let mut parts: Vec<(&'static str, u64)> = vec![];
+            macro_rules! cut { ($n:expr) => { parts.push(($n, std::mem::take(&mut h).finish())) } }
+            for s in &snap.sessions { (&s.session_id, &s.last_activity).hash(&mut h); } cut!("sess.act");
+            for s in &snap.sessions { (s.last_ts as u64).hash(&mut h); } cut!("sess.ts");
+            for s in &snap.sessions { s.context_pct.map(|x| x as u64).hash(&mut h); } cut!("sess.ctx");
+            for s in &snap.sessions { (s.level as u8, s.live, &s.label).hash(&mut h); s.wait.hash(&mut h); } cut!("sess.level");
+            for s in &snap.sessions { (&s.session_id, &s.name, &s.model, &s.kind, &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.recap.hash(&mut h); s.credit.hash(&mut h); s.saved_billing.hash(&mut h); } cut!("sess");
+            for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); } cut!("limits");
+            (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h); cut!("usage");
+            let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h); cut!("boards");
             let a = &snap.board_auto;
             let mut on: Vec<_> = a.on.iter().collect(); on.sort(); on.hash(&mut h);
             a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);
             let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
             let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
             let mut wr: Vec<(&String, &String, usize)> = a.wraps.iter().flat_map(|(k, m)| m.iter().map(move |(s, t)| (k, s, t.len()))).collect(); wr.sort(); wr.hash(&mut h);
-            let mut chk: Vec<String> = a.checks.iter().flat_map(|(k, m)| m.iter().map(move |(id, c)| format!("{k}|{id}|{:?}|{:?}|{}|{:?}", c.phase, c.attempt, c.retries, c.result.as_ref().map(|r| (&r.outcome, r.tail.len()))))).collect(); chk.sort(); chk.hash(&mut h);
-            snap.links.iter().map(|l| (&l.a, &l.b, l.budget, l.queued)).collect::<Vec<_>>().hash(&mut h);
+            let mut chk: Vec<String> = a.checks.iter().flat_map(|(k, m)| m.iter().map(move |(id, c)| format!("{k}|{id}|{:?}|{:?}|{}|{:?}", c.phase, c.attempt, c.retries, c.result.as_ref().map(|r| (&r.outcome, r.tail.len()))))).collect(); chk.sort(); chk.hash(&mut h); cut!("auto");
+            snap.links.iter().map(|l| (&l.a, &l.b, l.budget, l.queued)).collect::<Vec<_>>().hash(&mut h); cut!("links");
             format!("{:?}{:?}", snap.topics, snap.plans).hash(&mut h);
-            let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h);
-            console_sig(&snap.console).hash(&mut h);
-            self.code_out.lock().unwrap().0.hash(&mut h);
-            changes_sig.hash(&mut h); git_sig.hash(&mut h);
+            let mut ct: Vec<_> = snap.chat_topics.iter().collect(); ct.sort(); ct.hash(&mut h); cut!("topics");
+            console_sig(&snap.console).hash(&mut h); cut!("console");
+            self.code_out.lock().unwrap().0.hash(&mut h); cut!("code");
+            changes_sig.hash(&mut h); cut!("changes"); git_sig.hash(&mut h); cut!("git");
             let mut st: Vec<(&String, u32, u64, u64)> = snap.tokens.by_step.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w.output, w.input))).collect(); st.sort(); st.hash(&mut h);
-            let mut ar: Vec<(&String, &String, u64, u64)> = snap.tokens.by_area.iter().flat_map(|(k, m)| m.iter().map(move |(a, w)| (k, a, w.output, w.input))).collect(); ar.sort(); ar.hash(&mut h);
-            h.finish()
+            let mut ar: Vec<(&String, &String, u64, u64)> = snap.tokens.by_area.iter().flat_map(|(k, m)| m.iter().map(move |(a, w)| (k, a, w.output, w.input))).collect(); ar.sort(); ar.hash(&mut h); cut!("tokens");
+            parts
         };
+        let sig = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); sig.hash(&mut h); (h.finish(), sig) };
+        let (sig, parts) = sig;
         // For the phone alerts (`notify.rs`): the chats that are live with their level, and the boards with auto-advance on that stopped for the user.
         let project_name = |cwd: &str| project_key(&snap.projects, cwd).and_then(|k| snap.projects.iter().find(|p| p.path == k)).map(|p| p.name.clone()).unwrap_or_default();
         let alert_chats: Vec<(String, String, String, Level)> = snap.sessions.iter().filter(|s| s.live).map(|s| (s.session_id.clone(), project_name(&s.cwd), s.name.clone(), s.level)).collect();
@@ -949,8 +973,9 @@ impl Backend {
         let mut last = self.state_sig.lock().unwrap();
         let notices = !self.notices.lock().unwrap().is_empty();
         let moved = *last != sig;
-        if *last != sig || notices { *last = sig; drop(last); (self.repaint)(); } else { drop(last); }
-        prof.done("state", &format!("sessions={} looked={n_looked} shown={n_shown} repaint={moved}", sessions.len()));
+        if *last != sig || notices { *last = sig; drop(last); self.wake(); } else { drop(last); }
+        let by = if prof.on { let mut lp = self.state_sig_parts.lock().unwrap(); let by: Vec<&str> = parts.iter().zip(lp.iter()).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect(); *lp = parts; by.join("+") } else { String::new() };
+        prof.done("state", &format!("sessions={} looked={n_looked} shown={n_shown} repaint={moved} by={by} notices={notices}", sessions.len()));
         // The automation's decisions, now that the snapshot they were made from is the current one.
         if hold { return; }
         if !PASSIVE.load(Ordering::Relaxed) { crate::notify::tick(&alert_chats); crate::notify::tick_boards(&alert_boards); }
@@ -984,7 +1009,7 @@ impl Backend {
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));
         let key = format!("{id}|{}|{}|{:?}|{}|{}",
             sum.as_ref().map_or(0.0, |s| s.mtime), sum.as_ref().map_or(0, |s| s.feed.len()),
-            cv.as_ref().map(|c| (c.alive, c.busy, c.draft.len(), c.pending.len(), c.error.clone(), c.queued, c.credit, c.tool_secs.len(), c.turn_tokens)),
+            cv.as_ref().map(chat_view_sig),
             subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default());
         let mut fk = self.feed_key.lock().unwrap();
         if fk.get(&id) == Some(&key) { return key; }

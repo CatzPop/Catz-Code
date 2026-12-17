@@ -124,7 +124,7 @@ impl Backend {
         let exe = std::env::current_exe().map_err(|e| format!("Couldn't open a terminal: {e}"))?;
         let opts = PtyOpts { cmdline, cwd: Some(PathBuf::from(cwd)), cols: 120, rows: 30, env: vec![] };
         let info = host::start(&exe, &crate::chathost::hosts_dir().join("bin"), &host::HostArgs::new(id, dir, opts), Duration::from_secs(10))?;
-        match host::attach(dir, id, self.repaint.clone()) {
+        match host::attach(dir, id, self.waker()) {
             Ok(session) => {
                 let mut t = self.terms.lock().unwrap();
                 t.items.push(TermEntry { id: id.into(), project: project.into(), title: title.into(), host_pid: info.pid, session, chat: None });
@@ -132,7 +132,7 @@ impl Backend {
             }
             Err(e) => { host::stop_host(dir, id, info.pid); return Err(format!("Couldn't open the terminal: {e}")); }
         }
-        (self.repaint)();
+        self.wake();
         Ok(())
     }
 
@@ -140,7 +140,7 @@ impl Backend {
     pub fn term_close(&self, id: &str) {
         let e = { let mut t = self.terms.lock().unwrap(); t.select.retain(|s| s != id); let e = t.items.iter().position(|e| e.id == id).map(|n| t.items.remove(n)); if e.is_some() { t.closing.insert(id.to_string()); } e };
         let Some(e) = e else { return };
-        (self.repaint)();
+        self.wake();
         let me = self.me.upgrade();
         let _ = std::thread::Builder::new().name("term-close".into()).spawn(move || {
             let dir = host::terms_dir();
@@ -237,7 +237,7 @@ impl Backend {
                 if !t.busy.insert(id.clone()) { continue; }
             }
             let chat = meta.chat.clone();
-            let r = if chat.is_some() { host::attach_shared(&dir, &id, self.repaint.clone()) } else { host::attach(&dir, &id, self.repaint.clone()) };
+            let r = if chat.is_some() { host::attach_shared(&dir, &id, self.waker()) } else { host::attach(&dir, &id, self.waker()) };
             let project = if chat.is_some() { self.project_of(&meta.cwd) } else { meta.project.clone() };
             let title = if meta.title.trim().is_empty() && chat.is_some() { "Chat terminal".to_string() } else { meta.title.clone() };
             let mut t = self.terms.lock().unwrap();
@@ -260,7 +260,7 @@ impl Backend {
                 }
             }
         }
-        if first || changed { (self.repaint)(); }
+        if first || changed { self.wake(); }
     }
 
     /// "Quit and stop all chats": end every terminal host (ours, with a meta file) and remove its files. Waits a moment for them to go.
