@@ -333,16 +333,18 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
         });
         return out;
     } }
-    // A chat's Water tab: its tank fills the rest of the panel; the ask box stays above it.
-    if st.tab == Tab::Water { if let Subject::Chat { id, .. } = &sub {
+    // The Water tab: the tank fills the rest of the panel; a chat's ask box stays above it. A project or area shows every project's tank.
+    if st.tab == Tab::Water && sub != Subject::None {
+        let any_working = snap.sessions.iter().any(|s| status_of(s) == Status::Work);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let s = snap.sessions.iter().find(|s| &s.session_id == id);
+            let chat = if let Subject::Chat { id, .. } = &sub { Some(id.as_str()) } else { None };
+            let s = chat.and_then(|id| snap.sessions.iter().find(|s| s.session_id == id));
             if let Some(s) = s { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
-            crate::ui::water::show(ui, &mut st.water, id, s.is_some_and(|s| status_of(s) == Status::Work));
+            crate::ui::water::show(ui, &mut st.water, chat.map(|id| (id, s.is_some_and(|s| status_of(s) == Status::Work))), any_working);
         });
         return out;
-    } }
+    }
     // A chat's command log also fills the rest of the panel and scrolls itself; the ask box stays above it.
     if st.tab == Tab::Commands { if let Subject::Chat { id, .. } = &sub {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
@@ -372,7 +374,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
                 Tab::Code => { ui.label(RichText::new("The Code tab shows what one chat wrote and changed, file by file. Pick a chat.").color(DIM)); } // a chat's is drawn above, full height
                 Tab::Plan => tab_plan(ui, snap, st, &sub, &mut out),
                 Tab::Terminal => {} // drawn above, full height
-                Tab::Water => { ui.label(RichText::new("The Water tab shows how much water one chat's tokens took. Pick a chat.").color(DIM)); } // a chat's is drawn above, full height
+                Tab::Water => {} // drawn above, full height
             }
         }
         if let Subject::Chat { id, .. } = &sub {
