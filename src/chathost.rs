@@ -346,7 +346,7 @@ pub fn run_from_args(args: &[String]) -> Option<i32> {
     // Never a silent plan chat under a credit label: the key was removed since the dashboard chose it, so this host doesn't start.
     if host_credit_flag(args) && key.is_none() { let _ = std::fs::write(err_path(&hosts_dir(), &id), "No API key is saved, so this chat can't run on the API credit. Choose Plan, or save a key again."); return Some(1); }
     let cmd = host_claude_cmd(args, &cwd, key.as_deref());
-    Some(run_host(HostOpts { dir: hosts_dir(), id, cmd, grace: EXIT_GRACE }))
+    Some(run_host_in(HostOpts { dir: hosts_dir(), id, cmd, grace: EXIT_GRACE }, Some(SharedJob { name: SHARED_JOB.into(), limits: chat_limits() })))
 }
 
 /// The `claude` command a host runs: `key` (only given to a host started with `--api-credit`) goes in its environment, nowhere else.
@@ -391,7 +391,9 @@ pub const IDLE_LIMIT: Duration = Duration::from_secs(24 * 3600);
 pub fn idle_expired(detached_for: Duration, attached: bool) -> bool { !attached && detached_for >= IDLE_LIMIT }
 
 /// Run one host to completion. Returns the process exit code (0 = `claude` ran and ended, 1 = couldn't start it).
-pub fn run_host(opts: HostOpts) -> i32 {
+pub fn run_host(opts: HostOpts) -> i32 { run_host_in(opts, None) }
+/// `run_host`, with `claude` also in `shared`: the job all chats share (memory cap + priority). None = only the chat's own job.
+pub fn run_host_in(opts: HostOpts, shared: Option<SharedJob>) -> i32 {
     let HostOpts { dir, id, mut cmd, grace } = opts;
     let _ = std::fs::create_dir_all(&dir);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -399,13 +401,19 @@ pub fn run_host(opts: HostOpts) -> i32 {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     // Our own kill-on-close job: if this host dies, `claude` (and what it started) dies with it.
     let job = job_new();
-    // Created suspended and put in the job before its first instruction, so nothing it starts can escape the job.
+    // The job all chats share (total memory cap, below-normal priority). Held open while this host runs, so the named job outlives
+    // any one chat and the dashboard (hosts are detached). 0 = limits off, or this host sits in another job.
+    let shared = shared.map_or(0, |s| shared_job_open(&s.name, s.limits));
+    // Created suspended and put in the jobs before its first instruction, so nothing it starts can escape them. Shared job first:
+    // the per-chat job (still empty) then nests inside it, so killing one chat's job kills only that chat. Joining the shared job
+    // can fail (another job's hierarchy): the chat then runs uncapped, as before.
     { use std::os::windows::process::CommandExt; cmd.creation_flags(crate::util::CREATE_NO_WINDOW | 0x0000_0004); }
-    let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("Couldn't start Claude: {e}")); job_close(job); return 1; } };
+    let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("Couldn't start Claude: {e}")); job_close(job); job_close(shared); return 1; } };
+    if shared != 0 { job_assign(shared, &child); }
     job_assign(job, &child);
     resume_process(&child);
     let claude_pid = child.id();
-    let log = match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(log_path(&dir, &id)) { Ok(f) => f, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("host: no log: {e}")); job_close(job); return 1; } };
+    let log = match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(log_path(&dir, &id)) { Ok(f) => f, Err(e) => { let _ = std::fs::write(err_path(&dir, &id), format!("host: no log: {e}")); job_close(job); job_close(shared); return 1; } };
     // stdin writer: lines in order; ends when `claude`'s stdin breaks (it exited or was killed)
     let (stdin_tx, stdin_rx) = channel::<Vec<u8>>();
     if let Some(mut si) = child.stdin.take() {
@@ -459,6 +467,7 @@ pub fn run_host(opts: HostOpts) -> i32 {
     ctx.stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(info_path(&dir, &id));
     job_close(job); // kills anything `claude` left behind
+    job_close(shared); // never kill-on-close: other chats live in it
     0
 }
 
@@ -622,9 +631,81 @@ fn job_new() -> usize {
         j as usize
     }
 }
-fn job_assign(job: usize, child: &std::process::Child) {
+fn job_assign(job: usize, child: &std::process::Child) -> bool {
     use std::os::windows::io::AsRawHandle;
-    if job != 0 { unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job as _, child.as_raw_handle() as _); } }
+    job != 0 && unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job as _, child.as_raw_handle() as _) } != 0
+}
+
+// ---- the job all chats share (Windows) ----
+
+/// The named job every chat's `claude` runs in (its own per-chat job nests inside it). Each host opens it (the first one creates it)
+/// and holds it open while it runs, so it lives as long as any chat does, across dashboard restarts.
+pub const SHARED_JOB: &str = "Local\\CatzCodeChats";
+
+/// What the shared job enforces on all chats together. Read by each host from `data_dir()/chat-limits.json`:
+/// `{"memory_gb": 20, "below_normal": true}` (`memory_gb` 0 = no memory cap). Missing or unreadable file = the defaults; the app never
+/// writes it. A new chat applies the file to the whole job (the latest host's settings win); running chats keep the job they started in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatLimits { pub memory_bytes: u64, pub below_normal: bool }
+impl Default for ChatLimits { fn default() -> Self { ChatLimits { memory_bytes: 20 << 30, below_normal: true } } }
+pub struct SharedJob { pub name: String, pub limits: ChatLimits }
+
+pub fn limits_file() -> PathBuf { crate::util::data_dir().join("chat-limits.json") }
+pub fn parse_limits(text: &str) -> ChatLimits {
+    let d = ChatLimits::default();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return d };
+    let memory_bytes = v.get("memory_gb").and_then(|g| g.as_f64()).filter(|g| g.is_finite() && *g >= 0.0).map_or(d.memory_bytes, |g| (g * (1u64 << 30) as f64) as u64);
+    ChatLimits { memory_bytes, below_normal: v.get("below_normal").and_then(|b| b.as_bool()).unwrap_or(d.below_normal) }
+}
+pub fn chat_limits() -> ChatLimits { std::fs::read_to_string(limits_file()).map(|t| parse_limits(&t)).unwrap_or_default() }
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+/// Is this process in any job? Errors count as no.
+pub fn in_any_job() -> bool {
+    use windows_sys::Win32::System::{JobObjects::IsProcessInJob, Threading::GetCurrentProcess};
+    let mut r = 0;
+    unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut r) != 0 && r != 0 }
+}
+
+/// Open (or create) the shared job `name` and set `l` on it. 0 = limits off, or this host already sits in another job (a dashboard in a
+/// job that forbids breakaway): the shared job would then nest under that job and other hosts couldn't join it, so the chat runs uncapped.
+/// Never kill-on-close (other chats live in it); BREAKAWAY_OK so a dashboard started from a chat's shell can leave it (`leave_kill_job`).
+fn shared_job_open(name: &str, l: ChatLimits) -> usize {
+    use windows_sys::Win32::System::{JobObjects::*, Threading::BELOW_NORMAL_PRIORITY_CLASS};
+    if (l.memory_bytes == 0 && !l.below_normal) || in_any_job() { return 0; }
+    unsafe {
+        let j = CreateJobObjectW(std::ptr::null(), wide(name).as_ptr());
+        if j.is_null() { return 0; }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        if l.memory_bytes > 0 { info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY; info.JobMemoryLimit = l.memory_bytes as usize; }
+        if l.below_normal { info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS; info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS; }
+        if SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) == 0 { job_close(j as usize); return 0; }
+        j as usize
+    }
+}
+
+/// Is this process in the shared job `name` (directly or through a nested chat job)? False when no such job exists.
+pub fn in_named_job(name: &str) -> bool {
+    use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
+    unsafe {
+        const JOB_OBJECT_QUERY: u32 = 0x0004;
+        let j = OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name).as_ptr());
+        if j.is_null() { return false; }
+        let mut r = 0;
+        let ok = IsProcessInJob(GetCurrentProcess(), j, &mut r) != 0 && r != 0;
+        job_close(j as usize);
+        ok
+    }
+}
+/// This process runs inside the chats' shared job (a dashboard started from a chat's shell): it must leave it, or the app gets capped and slowed.
+pub fn in_shared_job() -> bool { in_named_job(SHARED_JOB) }
+
+/// This process's priority class, as a word (for probes).
+pub fn priority_name() -> String {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
+    match unsafe { GetPriorityClass(GetCurrentProcess()) } { 0x40 => "Idle".into(), 0x4000 => "BelowNormal".into(), 0x20 => "Normal".into(), 0x8000 => "AboveNormal".into(), 0x80 => "High".into(), 0x100 => "Realtime".into(), n => format!("0x{n:x}") }
 }
 /// Let a process created with CREATE_SUSPENDED run (all its threads).
 fn resume_process(child: &std::process::Child) {
@@ -644,6 +725,18 @@ impl NoWindow for Command { fn creation_flags_no_window(&mut self) -> &mut Self 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_limits_default_to_20_gb_below_normal_and_0_turns_the_cap_off() {
+        use super::{parse_limits, ChatLimits};
+        let d = ChatLimits { memory_bytes: 20 << 30, below_normal: true };
+        assert_eq!(ChatLimits::default(), d);
+        assert_eq!(parse_limits("not json"), d);
+        assert_eq!(parse_limits("{}"), d);
+        assert_eq!(parse_limits(r#"{"memory_gb": 0}"#), ChatLimits { memory_bytes: 0, below_normal: true });
+        assert_eq!(parse_limits(r#"{"memory_gb": 12.5, "below_normal": false}"#), ChatLimits { memory_bytes: 25 << 29, below_normal: false });
+        assert_eq!(parse_limits(r#"{"memory_gb": -3}"#), d);
+    }
+
     #[test]
     fn credit_flag_is_read_only_before_the_claude_arguments() {
         use super::host_credit_flag;
@@ -1079,6 +1172,144 @@ pub fn selftest_host_from_args(args: &[String]) -> Option<i32> {
     let i = args.iter().position(|a| a == "--host-selftest-host")?;
     let (dir, id) = (args.get(i + 1)?, args.get(i + 2)?);
     Some(run_host(HostOpts { dir: PathBuf::from(dir), id: id.clone(), cmd: selftest_cmd(), grace: Duration::from_millis(300) }))
+}
+
+// ---- --limits-selftest: the shared job's cap and priority, with real hosts and probe "chats" (no tokens, no window) ----
+
+/// The test's limit: small, so a probe can cross it. The test job has its own name, never `SHARED_JOB`.
+const PROBE_LIMIT: u64 = 256 << 20;
+
+/// `--limits-selftest-host <dir> <id> <job> <ops>`: a host whose `claude` is `--limits-probe` in the test job `<job>`.
+/// `--limits-probe <out> <job> <ops> [--child]`: write `<out>`: priority, job membership, then each op of `<ops>` (comma list:
+/// `t<MB>` = commit and free, `h<MB>` = commit and keep); the top probe first starts a `--child` probe (`<out>.child`) and a
+/// `--job-probe` (`<out>.leave`, the dashboard's leave-the-job start). Ends with `ready`, then stays alive up to 60 s.
+/// `--limits-run <MB> -- <cmd…>`: run a command in a fresh job capped at <MB> MB, below normal (to see what an over-limit build prints).
+pub fn limits_from_args(args: &[String]) -> Option<i32> {
+    let at = |f: &str| args.iter().position(|a| a == f);
+    if let Some(i) = at("--limits-selftest-host") {
+        let (dir, id, job, ops) = (args.get(i + 1)?, args.get(i + 2)?, args.get(i + 3)?, args.get(i + 4)?);
+        let exe = std::env::current_exe().ok()?;
+        let mut cmd = Command::new(exe);
+        cmd.args(["--limits-probe", &Path::new(dir).join(format!("{id}.probe")).to_string_lossy(), job, ops]);
+        let shared = SharedJob { name: job.clone(), limits: ChatLimits { memory_bytes: PROBE_LIMIT, below_normal: true } };
+        return Some(run_host_in(HostOpts { dir: PathBuf::from(dir), id: id.clone(), cmd, grace: Duration::from_millis(300) }, Some(shared)));
+    }
+    if let Some(i) = at("--limits-probe") { return Some(limits_probe(args.get(i + 1)?, args.get(i + 2)?, args.get(i + 3)?, args.iter().any(|a| a == "--child"))); }
+    if let Some(i) = at("--limits-run") { return Some(limits_run(args.get(i + 1)?.parse().ok()?, &args[at("--")? + 1..])); }
+    None
+}
+
+fn limits_probe(out: &str, job: &str, ops: &str, child: bool) -> i32 {
+    let mut lines = vec![format!("pid={} prio={} shared={}", std::process::id(), priority_name(), in_named_job(job))];
+    let write = |lines: &[String]| { let tmp = format!("{out}.tmp"); if std::fs::write(&tmp, lines.join("\n") + "\n").is_ok() { let _ = std::fs::rename(&tmp, out); } };
+    if child { lines.push("ready".into()); write(&lines); return 0; }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let c = Command::new(&exe).args(["--limits-probe", &format!("{out}.child"), job, "", "--child"]).creation_flags_no_window().status();
+    lines.push(format!("child started={}", c.is_ok()));
+    let _ = Command::new(&exe).args(["--job-probe", &format!("{out}.leave")]).creation_flags_no_window().status();
+    std::thread::sleep(Duration::from_millis(1500)); // the job-probe's own copy outside the job writes after its parent returned
+    let mut held = Vec::new();
+    for op in ops.split(',').filter(|o| o.len() > 1) {
+        let Ok(mb) = op[1..].parse::<usize>() else { continue };
+        let mut v: Vec<u8> = Vec::new();
+        let ok = v.try_reserve_exact(mb << 20).is_ok(); // a commit of that size: fails when the job's memory cap would be crossed
+        lines.push(format!("{op}={}", if ok { "ok" } else { "fail" }));
+        if ok && op.starts_with('h') { held.push(v); }
+    }
+    lines.push("ready".into());
+    write(&lines);
+    std::thread::sleep(Duration::from_secs(60)); // a "chat" stays alive; the test kills it (or the host's job does)
+    drop(held);
+    0
+}
+
+fn limits_run(mb: u64, cmd: &[String]) -> i32 {
+    let Some((prog, rest)) = cmd.split_first() else { eprintln!("--limits-run <MB> -- <command…>"); return 2 };
+    let job = job_new();
+    unsafe {
+        use windows_sys::Win32::System::{JobObjects::*, Threading::BELOW_NORMAL_PRIORITY_CLASS};
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        info.JobMemoryLimit = (mb << 20) as usize;
+        info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        SetInformationJobObject(job as _, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+    }
+    let mut c = Command::new(prog);
+    { use std::os::windows::process::CommandExt; c.args(rest).creation_flags(0x0000_0004); }
+    let mut child = match c.spawn() { Ok(c) => c, Err(e) => { eprintln!("can't start {prog}: {e}"); return 2 } };
+    if !job_assign(job, &child) { eprintln!("couldn't put it in the job"); }
+    resume_process(&child);
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+    eprintln!("--limits-run: exit code {code} (0x{:x})", code as u32);
+    code
+}
+
+/// Start a `--limits-selftest-host` the way the dashboard starts hosts: broken away from the job this test runs in (a chat's), else
+/// the host is in a job and stays out of the shared one.
+fn start_limits_host(dir: &Path, id: &str, job: &str, ops: &str) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let build = |flags: u32| { let mut c = Command::new(&exe); c.args(["--limits-selftest-host", &dir.to_string_lossy(), id, job, ops]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(flags | crate::util::CREATE_NO_WINDOW); c };
+    build(0x0100_0000).spawn().or_else(|_| build(0).spawn()).map_err(|e| format!("can't start host: {e}"))
+}
+
+fn probe_ready(p: &Path) -> Option<Vec<String>> {
+    let t = std::fs::read_to_string(p).ok()?;
+    let l: Vec<String> = t.lines().map(String::from).collect();
+    l.iter().any(|x| x == "ready").then_some(l)
+}
+fn probe_pid(lines: &[String]) -> u32 { lines.first().and_then(|l| l.strip_prefix("pid=")).and_then(|r| r.split(' ').next()).and_then(|p| p.parse().ok()).unwrap_or(0) }
+
+pub fn limits_selftest() -> bool {
+    let dir = std::env::temp_dir().join(format!("catz-limits-selftest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut hosts = Vec::new();
+    let r = limits_selftest_run(&dir, &mut hosts);
+    for h in &mut hosts { let _ = h.kill(); let _ = h.wait(); }
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::fs::remove_dir_all(&dir);
+    match r { Ok(()) => { println!("limits selftest: PASS"); true } Err(e) => { println!("limits selftest: FAIL: {e}"); false } }
+}
+
+fn limits_selftest_run(dir: &Path, hosts: &mut Vec<std::process::Child>) -> Result<(), String> {
+    let job = format!("Local\\CatzCodeChatsTest-{}", std::process::id());
+    println!("  test job {job}, cap {} MB, below normal", PROBE_LIMIT >> 20);
+    // Chat A: 400 MB alone is past the cap (must fail), then keeps 160 MB (must fit).
+    hosts.push(start_limits_host(dir, "a", &job, "t400,h160")?);
+    let mut a = Vec::new();
+    wait_until("chat A's probe", 20, || probe_ready(&dir.join("a.probe")).map(|l| a = l).is_some())?;
+    println!("  A: {}", a.join(" | "));
+    let want = |l: &[String], s: &str, who: &str| if l.iter().any(|x| x.contains(s)) { Ok(()) } else { Err(format!("{who}: no `{s}` in {l:?}")) };
+    want(&a, "prio=BelowNormal shared=true", "A (a)")?;
+    want(&a, "t400=fail", "A (c) past the cap")?;
+    want(&a, "h160=ok", "A (c) control under the cap")?;
+    let ac = probe_ready(&dir.join("a.probe.child")).ok_or("A's child probe wrote nothing")?;
+    println!("  A's child: {}", ac.join(" | "));
+    want(&ac, "prio=BelowNormal shared=true", "A's child (b)")?;
+    // The dashboard started from a chat's shell: one line in the job (it leaves), one from the copy outside it, at normal priority.
+    let leave = std::fs::read_to_string(dir.join("a.probe.leave")).unwrap_or_default();
+    println!("  leave: {}", leave.trim().replace('\n', " | "));
+    if !leave.lines().any(|l| l.contains("in_kill_job=true") && l.contains("left=Some(true)")) { return Err("a dashboard in a chat's job didn't start a copy outside it".into()); }
+    if !leave.lines().any(|l| l.contains("left=None") && l.contains("in_job=false") && l.contains("prio=Normal")) { return Err("the copy is still in a job or not at normal priority".into()); }
+    // Chat B, same job: 160 MB more crosses the shared cap while A holds its 160 MB; 32 MB fits.
+    hosts.push(start_limits_host(dir, "b", &job, "t160,t32")?);
+    let mut b = Vec::new();
+    wait_until("chat B's probe", 20, || probe_ready(&dir.join("b.probe")).map(|l| b = l).is_some())?;
+    println!("  B: {}", b.join(" | "));
+    want(&b, "prio=BelowNormal shared=true", "B (a)")?;
+    want(&b, "t160=fail", "B (c) the cap is shared with A")?;
+    want(&b, "t32=ok", "B (c) control")?;
+    // (d) end chat A (its host dies, its kill-on-close job takes its probe down): B lives on.
+    let (pa, pb) = (probe_pid(&a), probe_pid(&b));
+    let mut ha = hosts.remove(0);
+    ha.kill().map_err(|e| e.to_string())?;
+    let _ = ha.wait();
+    wait_until("chat A's probe to die with its job", 10, || !crate::util::pid_alive(pa))?;
+    std::thread::sleep(Duration::from_millis(500));
+    if !crate::util::pid_alive(pb) { return Err("killing chat A's job killed chat B too".into()); }
+    println!("  A's job killed: A's probe {pa} gone, B's probe {pb} alive");
+    Ok(())
 }
 
 fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) -> Result<(), String> {

@@ -740,15 +740,18 @@ fn in_kill_job() -> bool {
 
 /// A dashboard started from a chat's shell (a chat restarting it) sits in that chat host's kill-on-close job, and so does every tray
 /// restart after it (the new copy inherits the job): deleting or closing that chat then killed the app. Start again outside the job.
+/// The same for the job all chats share (`chathost::SHARED_JOB`): inside it the app would be memory-capped and below normal priority.
 /// None = not in such a job; Some(true) = a copy outside it was started, exit now; Some(false) = the job doesn't allow leaving it.
 fn leave_kill_job(args: &[String]) -> Option<bool> {
     const LEFT: &str = "CATZ_LEFT_JOB";
     if std::env::var_os(LEFT).is_some() { unsafe { std::env::remove_var(LEFT); } return None; } // the copy started below: chats it starts must not see it
-    if !in_kill_job() { return None; }
+    if !in_kill_job() && !chathost::in_shared_job() { return None; }
     let exe = std::env::current_exe().ok()?;
     use std::os::windows::process::CommandExt;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    Some(std::process::Command::new(exe).args(&args[1..]).env(LEFT, "1").creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn().is_ok())
+    // NORMAL_PRIORITY_CLASS: a child of a below-normal process (a chat) would inherit below normal, even outside the job.
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    Some(std::process::Command::new(exe).args(&args[1..]).env(LEFT, "1").creation_flags(CREATE_BREAKAWAY_FROM_JOB | NORMAL_PRIORITY_CLASS).spawn().is_ok())
 }
 
 fn main() -> eframe::Result {
@@ -757,6 +760,11 @@ fn main() -> eframe::Result {
     if let Some(code) = send_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --send: a chat messages its linked peer; no window, tray or mutex
     if let Some(code) = chathost::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --chat-host: no window, tray or mutex
     if let Some(code) = chathost::selftest_host_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // the host process of --host-selftest
+    if let Some(code) = chathost::limits_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --limits-probe, --limits-selftest-host, --limits-run
+    if std::env::args().any(|a| a == "--limits-selftest") {
+        #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
+        std::process::exit(if chathost::limits_selftest() { 0 } else { 1 });
+    }
     if let Some(code) = term::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --term-selftest, --term-host: no window, tray or mutex
     if let Some(code) = termmcp::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --term-mcp (stdio MCP server), --termmcp-selftest: no window, tray or mutex
     if std::env::args().any(|a| a == "--host-selftest") {
@@ -796,10 +804,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let args: Vec<String> = std::env::args().collect();
-    // --job-probe <file>: no window; runs the start's job check (`leave_kill_job`) and appends "<pid> in_kill_job=… left=…" to <file>.
+    // --job-probe <file>: no window; runs the start's job check (`leave_kill_job`) and appends "<pid> in_kill_job=… left=… in_job=… prio=…" to <file>.
     if let Some(f) = args.iter().position(|a| a == "--job-probe").and_then(|i| args.get(i + 1)) {
         let left = leave_kill_job(&args);
-        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) { use std::io::Write; let _ = writeln!(out, "{} in_kill_job={} left={left:?}", std::process::id(), in_kill_job()); }
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) { use std::io::Write; let _ = writeln!(out, "{} in_kill_job={} left={left:?} in_job={} prio={}", std::process::id(), in_kill_job(), chathost::in_any_job(), chathost::priority_name()); }
         std::process::exit(0);
     }
     let shot_path = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1).cloned());
