@@ -395,7 +395,7 @@ impl Backend {
         self.board_checks_save();
         self.toast("Check stopped".to_string(), false);
         self.poke();
-        (self.repaint)();
+        self.wake();
     }
 
     /// `Checks: shared`: a run's command finished. Each step it stood for is decided on its own: a step the failure isn't for waits for
@@ -412,7 +412,7 @@ impl Backend {
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.run_end(seq, None); }
         self.board_checks_save();
         self.poke();
-        (self.repaint)();
+        self.wake();
     }
 
     /// Whose failure a failed shared run is (`gate::blame`): by each step's `Files:` and the files its chat changed.
@@ -495,7 +495,7 @@ impl Backend {
         if !self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| m.gate_reviewing(id, now_ms())) { return (!vouched).then(|| V::Unavailable("the step changed while it was being checked".into())); }
         self.board_checks_save();
         self.poke();
-        (self.repaint)();
+        self.wake();
         let snap = self.snapshot.read().unwrap().clone();
         let sid = snap.board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
         let sum = sid.as_ref().and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(s, 8, 900, Duration::ZERO));
@@ -600,7 +600,7 @@ impl Backend {
             }
         }
         self.poke();
-        (self.repaint)();
+        self.wake();
     }
 
     /// "Re-run check": run step `id`'s check again now, with its fix rounds back (the dev board's and the phone's button).
@@ -721,7 +721,7 @@ impl Backend {
                 }
                 Err(e) => b.toast(e, true),
             }
-            (b.repaint)();
+            b.wake();
         });
     }
 
@@ -737,7 +737,7 @@ impl Backend {
             let busy = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
             if step.status != crate::board::Status::Todo || busy { b.toast(format!("Step {id} is already started"), false); return; }
             b.board_start_now(&project, &board, step, mode, model, true);
-            (b.repaint)();
+            b.wake();
         });
     }
 
@@ -772,7 +772,7 @@ impl Backend {
                 b.board_start_now(&project, &board, step, mode, model, false);
                 started.push(id);
             }
-            (b.repaint)();
+            b.wake();
         });
     }
 
@@ -796,7 +796,7 @@ impl Backend {
                 }
                 None => b.board_start_now(&project, &board, step, mode, model, false),
             }
-            (b.repaint)();
+            b.wake();
         });
     }
 
@@ -865,7 +865,7 @@ impl Backend {
             let text = if agents.is_empty() { format!("{text}\nThis project has no Claude Code agents: write no `Agent:` lines.") }
                 else { format!("{text}\nAgents a step can suggest with an `Agent:` line (only these): {}.", agents.join(", ")) };
             if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, select) { b.toast(e, true); }
-            (b.repaint)();
+            b.wake();
         });
     }
 
@@ -882,7 +882,7 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
         let project = project.to_string();
         self.job(move |b| {
             if let Err(e) = b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], None, select) { b.toast(e, true); }
-            (b.repaint)();
+            b.wake();
         });
     }
 

@@ -87,7 +87,7 @@ impl Backend {
             if req.0 != generation { return; } // a newer request is running; its reply owns the slot
             *me.logs.lock().unwrap() = Some((id, strip_ansi(&text)));
             drop(req);
-            (me.repaint)();
+            me.wake();
         });
     }
 

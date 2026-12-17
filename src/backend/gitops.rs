@@ -137,7 +137,7 @@ impl Backend {
             std::thread::spawn(move || {
                 let info = git::details(&p, &files);
                 { let mut m = DETAILS.lock().unwrap(); m.insert(p, Slot::done(Arc::new(GitDetail { sig, at: Instant::now(), info }))); }
-                (me.repaint)();
+                me.wake();
             });
         }
         have
@@ -162,7 +162,7 @@ impl Backend {
             std::thread::spawn(move || {
                 let text = git::file_diff(&key.0, &key.1);
                 DIFFS.lock().unwrap().insert(key, Slot::done(GitDiff { sig, at: Instant::now(), text: Some(Arc::new(text)) }));
-                (me.repaint)();
+                me.wake();
             });
         }
         have
@@ -194,7 +194,7 @@ impl Backend {
             std::thread::spawn(move || {
                 let v = git::log(&p, LOG_LEN, up);
                 LOGS.lock().unwrap().insert(p, Slot::done((sig, Instant::now(), Arc::new(v))));
-                (me.repaint)();
+                me.wake();
             });
         }
         have
@@ -217,7 +217,7 @@ impl Backend {
             std::thread::spawn(move || {
                 let v = git::branches(&p);
                 BRANCHES.lock().unwrap().insert(p, Slot::done((sig, Instant::now(), Arc::new(v))));
-                (me.repaint)();
+                me.wake();
             });
         }
         have
@@ -242,7 +242,7 @@ impl Backend {
             std::thread::spawn(move || {
                 let r = git::merge_preview(&key.0, &key.1, &key.2, 8);
                 PREVIEWS.lock().unwrap().insert(key, Slot::done((sig, Instant::now(), Arc::new(r))));
-                (me.repaint)();
+                me.wake();
             });
         }
         have
@@ -264,7 +264,7 @@ impl Backend {
             std::thread::spawn(move || {
                 let t = git::show(&key.0, &key.1);
                 SHOWS.lock().unwrap().insert(key, Slot::done(Arc::new(t)));
-                (me.repaint)();
+                me.wake();
             });
         }
         None
@@ -275,7 +275,7 @@ impl Backend {
     pub fn git_draft(&self, project: &str, paths: Vec<String>) {
         if PASSIVE.load(Ordering::Relaxed) || paths.is_empty() { return; }
         { let mut m = DRAFTS.lock().unwrap(); let s = m.entry(project.to_string()).or_insert(Slot::new(false)); if s.busy { return; } s.busy = true; s.value = None; }
-        (self.repaint)();
+        self.wake();
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
             let res = if !extras_on() { Err("Drafts need a saved API key with background jobs set to \"API key\" (and room under the monthly cap)".to_string()) } else {
@@ -284,7 +284,7 @@ impl Backend {
             };
             let mut m = DRAFTS.lock().unwrap();
             match res { Ok(t) => { m.insert(p, Slot::done(t)); } Err(e) => { m.remove(&p); drop(m); me.toast(e, true); } }
-            (me.repaint)();
+            me.wake();
         });
     }
     /// A draft is being written for this project.
@@ -297,7 +297,7 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(_) | GitOp::CommitPaths(..) | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
-        (self.repaint)();
+        self.wake();
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
             let r = git_exec(&me, &p, &op);

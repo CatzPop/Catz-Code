@@ -23,6 +23,16 @@ mod terms;
 pub use state::*;
 pub use store::*;
 pub use gitops::GitOp;
+
+/// Backend wakes of the window so far, per call site (file name, line): `main.rs`'s frames log prints the ones of each period.
+pub static WAKES: Mutex<std::collections::BTreeMap<(&'static str, u32), u64>> = Mutex::new(std::collections::BTreeMap::new());
+/// Wakes the old rules would have made that a site now leaves out (nothing on screen moved), per call site, for the same log line.
+pub static SKIPS: Mutex<std::collections::BTreeMap<(&'static str, u32), u64>> = Mutex::new(std::collections::BTreeMap::new());
+fn note_wake(at: &'static std::panic::Location<'static>) { note_in(&WAKES, at) }
+fn note_in(m: &Mutex<std::collections::BTreeMap<(&'static str, u32), u64>>, at: &'static std::panic::Location<'static>) {
+    let f = at.file(); let f = f.rsplit(['/', '\\']).next().unwrap_or(f);
+    *m.lock().unwrap().entry((f, at.line())).or_default() += 1;
+}
 use chats::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -359,6 +369,10 @@ pub struct Backend {
     /// Old id -> new id for chats whose session id changed, so a phone still showing the old id follows along.
     pub phone_remap: Mutex<HashMap<String, String>>,
     state_sig: Mutex<u64>,
+    /// The parts of the last `state_sig` (`CATZ_PROF` names the ones that moved).
+    state_sig_parts: Mutex<Vec<(&'static str, u64)>>,
+    /// Busy chats at the fast lane's last look (`live_tick`).
+    busy_seen: std::sync::atomic::AtomicUsize,
     boards: Mutex<crate::board::Cache>,
     /// Boards with auto-advance on: project path -> the (mode, model) their chats start with. Saved in `board-auto.json`.
     board_auto: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
@@ -459,6 +473,8 @@ impl Backend {
             phone_seen: AtomicU64::new(0),
             phone_remap: Mutex::new(HashMap::new()),
             state_sig: Mutex::new(0),
+            state_sig_parts: Mutex::new(vec![]),
+            busy_seen: Default::default(),
             boards: Mutex::new(Default::default()),
             board_auto: Mutex::new(load_board_auto()),
             board_mem: Mutex::new(load_board_mem()),
@@ -574,7 +590,7 @@ impl Backend {
             b.maybe_check_fable();
             std::thread::sleep(Duration::from_secs(300));
         }); }
-        // Fast lane: every poke (each streamed piece of a reply or tool call) shows in the open chat and the Code tab at once,
+        // Fast lane: every poke (`live_poke`: each streamed piece of a reply or tool call) shows in the open chat and the Code tab at once,
         // at most ~30 times a second, without waiting behind the full rebuild below (`build_state`, slow when it runs long).
         { let me = self.me.clone(); std::thread::spawn(move || {
             while live_rx.recv().is_ok() {
@@ -584,7 +600,7 @@ impl Backend {
                 let t = Instant::now();
                 let fv = b.feed_version.load(Ordering::SeqCst);
                 b.build_feed();
-                if b.live_tick() | (b.feed_version.load(Ordering::SeqCst) != fv) { (b.repaint)(); }
+                if b.live_tick() | (b.feed_version.load(Ordering::SeqCst) != fv) { b.wake(); }
                 drop(b);
                 std::thread::sleep(Duration::from_millis(33).saturating_sub(t.elapsed()));
             }
@@ -595,7 +611,7 @@ impl Backend {
             // automation) already sees them running; only chats whose host is really gone read as ended.
             // The pings and replays can take seconds, so a first snapshot (without the board automation, which must not
             // act before it knows which chats are running) fills the window first.
-            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.build_state(true); (b.repaint)(); b.reattach_hosts(); b.clone().reattach_terms(); }
+            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.build_state(true); b.wake(); b.reattach_hosts(); b.clone().reattach_terms(); }
             let mut last_full = Instant::now() - Duration::from_secs(10);
             let mut last_feed_key = String::new();
             let mut last_links = Instant::now();
@@ -612,8 +628,11 @@ impl Backend {
                     prof.0.time("build_state", || b.build_state(false));
                     last_full = Instant::now();
                 }
+                // Wake only for a feed this pass rebuilt: one the fast lane already rebuilt (and woke for) moved the key but shows nothing new.
+                let fv = b.feed_version.load(Ordering::SeqCst);
                 let key = prof.0.time("build_feed", || b.build_feed());
-                if key != last_feed_key { last_feed_key = key; (b.repaint)(); }
+                if b.feed_version.load(Ordering::SeqCst) != fv { b.wake(); } else if key != last_feed_key { b.skip_wake(); }
+                last_feed_key = key;
                 if prof.3.elapsed() >= Duration::from_secs(10) {
                     let p = std::mem::replace(&mut prof, (state::Prof::new(), 0, 0, Instant::now()));
                     p.0.done("mainloop-10s", &format!("passes poked={} clock={}", p.1, p.2));
@@ -648,7 +667,7 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) && !PHONE_LIVE.load(Ordering::Relaxed) { return Err("Sending is off in a no-tokens run".into()); }
         let (tx, rx) = channel();
         let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
-        self.job(move |b| { let r = b.chat_send_now(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, false); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); (b.repaint)(); });
+        self.job(move |b| { let r = b.chat_send_now(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, false); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); b.wake(); });
         rx.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| Err("The dashboard took too long to start the chat".into()))
     }
 
@@ -671,7 +690,7 @@ impl Backend {
         self.job(move |s| {
             let r = { let mut g = s.topics.lock().unwrap(); let mut t = (**g).clone(); let r = f(&mut t); if r.is_ok() { *g = Arc::new(t); } r };
             match r {
-                Ok(remap) => { s.save_topics(); if let Some(r) = remap { s.apply_topic_remap(&project, &r); } s.feed_key.lock().unwrap().clear(); s.poke(); (s.repaint)(); }
+                Ok(remap) => { s.save_topics(); if let Some(r) = remap { s.apply_topic_remap(&project, &r); } s.feed_key.lock().unwrap().clear(); s.poke(); s.wake(); }
                 Err(e) => s.toast(e, true),
             }
         });
@@ -689,6 +708,18 @@ impl Backend {
     fn arc(&self) -> Arc<Backend> { self.me.upgrade().expect("backend alive") }
 
     pub fn poke(&self) { let _ = self.poke.lock().unwrap().send(()); let _ = self.live_poke.lock().unwrap().send(()); }
+
+    /// Wake the window (`repaint`), counted under the calling line in `WAKES`. Every backend repaint goes through here or `waker`.
+    #[track_caller]
+    pub fn wake(&self) { note_wake(std::panic::Location::caller()); (self.repaint)(); }
+    /// `wake` as a closure for code outside the backend (chat streams, terminal hosts), counted under the line that made it.
+    #[track_caller]
+    pub(super) fn waker(&self) -> Arc<dyn Fn() + Send + Sync> { let at = std::panic::Location::caller(); let r = self.repaint.clone(); Arc::new(move || { note_wake(at); r() }) }
+    /// A wake the old rule made here that is now left out: counted in `SKIPS` (the before/after of a change, from one run).
+    #[track_caller]
+    pub(super) fn skip_wake(&self) { note_in(&SKIPS, std::panic::Location::caller()); }
+    /// Only the fast lane (`spawn_threads`): a chat streamed something; the open feeds, the live tool call and the busy count refresh within ~33 ms.
+    pub(super) fn live_poke(&self) { let _ = self.live_poke.lock().unwrap().send(()); }
 
     /// The chats the panes show (at most two; order doesn't matter). Each gets its own `FeedView` (`feed_for`).
     pub fn select(&self, ids: Vec<String>) {
@@ -712,7 +743,7 @@ impl Backend {
 
     pub fn toast(&self, text: impl Into<String>, error: bool) {
         self.toasts.lock().unwrap().push(Toast { text: text.into(), error, at: Instant::now() });
-        (self.repaint)();
+        self.wake();
     }
 
     /// Queue slow work for the action worker (in order, off the UI thread).
@@ -737,6 +768,27 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
+    /// A chat's stream no longer clears every feed key: its feed key must move for anything its `ChatView` shows, and only then.
+    #[test]
+    fn chat_view_sig_moves_only_for_what_is_shown() {
+        use super::{ChatView, state::chat_view_sig};
+        let p = |id: &str| crate::chat::Pending { request_id: id.into(), tool: "Bash".into(), summary: String::new(), input: serde_json::Value::Null, description: None, suggestions: None };
+        let base = ChatView { alive: true, busy: true, draft: "abc".into(), tool_secs: [("t1".to_string(), 1.5), ("t2".to_string(), 2.0), ("t3".to_string(), 0.25)].into(), turn_tokens: Some((10, 100)),
+            pending: vec![p("r1")], error: None, permission_mode: "default".into(), queued: 0, model: Some("opus".into()), credit: false };
+        let s = chat_view_sig(&base);
+        let mut same = base.clone(); same.tool_secs = base.tool_secs.iter().map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>().into_iter().rev().collect(); // another map: another seed and order
+        assert_eq!(chat_view_sig(&same), s, "map order is not a change");
+        let changes: Vec<Box<dyn Fn(&mut ChatView)>> = vec![
+            Box::new(|c| c.draft = "abd".into()), // same length, other text
+            Box::new(|c| c.pending = vec![p("r2")]), // one card answered, the next one up
+            Box::new(|c| c.permission_mode = "plan".into()),
+            Box::new(|c| { c.tool_secs.insert("t1".into(), 9.0); }),
+            Box::new(|c| c.busy = false),
+            Box::new(|c| c.turn_tokens = Some((11, 100))),
+        ];
+        for (i, f) in changes.iter().enumerate() { let mut c = base.clone(); f(&mut c); assert_ne!(chat_view_sig(&c), s, "change {i} must move the key"); }
+    }
+
     #[test]
     fn inbox_to_delivery() {
         use crate::links::{Links, write_inbox_file, format_delivery, Who};

@@ -561,15 +561,16 @@ impl Backend {
             }
             b.feed_key.lock().unwrap().clear();
             b.poke();
-            (b.repaint)();
+            b.wake();
         });
     }
 
     /// What a chat calls when it changes / when its session id is remapped.
     pub(super) fn chat_hooks(&self) -> (Arc<dyn Fn() + Send + Sync>, OnRemap) {
-        let repaint = self.repaint.clone();
         let me = self.me.clone();
-        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(b) = me.upgrade() { b.feed_key.lock().unwrap().clear(); } repaint(); });
+        // Every streamed line of every running chat lands here: the fast lane looks (at most ~30 times a second) and wakes the window
+        // only when an open chat's feed, the live tool call or the busy count moved. A chat nobody has open repaints nothing.
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(b) = me.upgrade() { b.skip_wake(); b.live_poke(); } });
         let me = self.me.clone();
         let on_remap: OnRemap = Arc::new(move |old: &str, new: &str| { if let Some(b) = me.upgrade() { b.on_remap(old, new); } });
         (on_change, on_remap)
@@ -609,7 +610,7 @@ impl Backend {
         if meta.as_object().is_some_and(|m| !m.is_empty()) && chat_meta(new).as_object().is_none_or(|m| m.is_empty()) { chat_meta_set(new, meta); }
         self.feed_key.lock().unwrap().clear();
         self.poke();
-        (self.repaint)();
+        self.wake();
     }
 
     /// Send a message: to a running chat, by resuming a session here, or as a brand-new chat (session_id None).
@@ -639,12 +640,12 @@ impl Backend {
         self.job(move |b| match b.chat_send_now_t(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true) {
             Ok(id) => {
                 if sid.is_none() && !area.is_empty() { if let Some(p) = cwd.as_deref() { b.chat_set_topic(&id, p, &area); } }
-                b.user_spoke(&id); (b.repaint)() // a new chat's id is already in select_queue
+                b.user_spoke(&id); b.wake() // a new chat's id is already in select_queue
             }
             Err(e) => {
                 b.failed_sends.lock().unwrap().push((key, orig, images));
                 b.toast(e, true);
-                (b.repaint)();
+                b.wake();
             }
         });
     }
@@ -777,7 +778,7 @@ impl Backend {
         // File IO (kept list, links) off the UI thread.
         self.job(move |b| { b.save_kept(); for (x, y) in peers { b.link_remove(&x, &y); } });
         { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone(); snap.sessions.retain(|s| s.session_id != id); *w = Arc::new(snap); }
-        (self.repaint)();
+        self.wake();
         self.poke();
         if let Some((project, step)) = worktree { self.worktree_cleanup(project, step); }
         Some(name)
@@ -829,7 +830,7 @@ impl Backend {
         { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone();
           if let Some(s) = snap.sessions.iter_mut().find(|s| s.session_id == id) { s.live = false; s.is_our_chat = false; s.level = Level::Done; s.label = "Closed".into(); s.agents_running = 0; }
           *w = Arc::new(snap); }
-        (self.repaint)();
+        self.wake();
     }
 
     pub fn set_chat_mode(&self, id: &str, mode: &str) {
@@ -882,7 +883,7 @@ impl Backend {
             }
             b.feed_key.lock().unwrap().clear();
             b.poke();
-            (b.repaint)();
+            b.wake();
         });
     }
 
@@ -904,7 +905,7 @@ impl Backend {
             }
             b.feed_key.lock().unwrap().clear();
             b.poke();
-            (b.repaint)();
+            b.wake();
         });
     }
 
