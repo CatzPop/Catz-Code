@@ -265,17 +265,30 @@ fn site_counts(now: &Sites, before: &Sites) -> String {
     by.iter().take(8).map(|((f, l), n)| format!("{f}:{l} x{n}")).collect::<Vec<_>>().join(", ")
 }
 
-/// CPU seconds (kernel + user) the calling thread has used.
+/// CPU the calling thread has used, in TSC cycles (`QueryThreadCycleTime`: exact; `GetThreadTimes` counts whole 15.6 ms clock ticks,
+/// so a UI thread that runs ~1-3 ms a frame read anywhere from 0 to 2x its real share). Turn a difference into seconds with `tsc_hz`.
 fn thread_cpu() -> f64 {
-    #[cfg(windows)] unsafe {
-        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentThread, GetThreadTimes}};
-        let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
-        if GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) == 0 { return 0.0; }
-        let s = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e7;
-        s(k) + s(u)
+    #[cfg(all(windows, target_arch = "x86_64"))] unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn QueryThreadCycleTime(thread: windows_sys::Win32::Foundation::HANDLE, cycles: *mut u64) -> i32; }
+        tsc_hz();
+        let mut c = 0u64;
+        if QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut c) == 0 { return 0.0; }
+        c as f64
     }
-    #[cfg(not(windows))] { 0.0 }
+    #[cfg(not(all(windows, target_arch = "x86_64")))] { 0.0 }
+}
+
+/// The TSC's rate (cycles a second), measured against the clock since the first call (good to well under 1% after a second).
+fn tsc_hz() -> f64 {
+    #[cfg(target_arch = "x86_64")] {
+        static T0: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+        let (t0, c0) = *T0.get_or_init(|| (std::time::Instant::now(), unsafe { std::arch::x86_64::_rdtsc() }));
+        let secs = t0.elapsed().as_secs_f64();
+        if secs < 0.2 { return f64::INFINITY; } // too early to tell: reads as 0% rather than a wild number
+        (unsafe { std::arch::x86_64::_rdtsc() } - c0) as f64 / secs
+    }
+    #[cfg(not(target_arch = "x86_64"))] { f64::INFINITY }
 }
 
 impl FrameLog {
@@ -295,13 +308,13 @@ impl FrameLog {
             // Backend pokes per call site (`Backend::wake`), and the ones the old rules made that are now left out (`skip_wake`).
             let (wakes, skips) = (backend::WAKES.lock().unwrap().clone(), backend::SKIPS.lock().unwrap().clone());
             let skipped: u64 = skips.iter().map(|(k, n)| n - self.skips0.get(k).copied().unwrap_or(0)).sum();
-            eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {} ({}), left out {} ({}), ui thread {:.2}% of a core; causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, site_counts(&wakes, &self.wakes0), skipped, site_counts(&skips, &self.skips0), (cpu - self.cpu0) / secs * 100.0, top.join(", "));
+            eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {} ({}), left out {} ({}), ui thread {:.2}% of a core ({:.2} ms a frame); causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, site_counts(&wakes, &self.wakes0), skipped, site_counts(&skips, &self.skips0), (cpu - self.cpu0) / tsc_hz() / secs * 100.0, (cpu - self.cpu0) / tsc_hz() * 1e3 / self.frames.max(1) as f64, top.join(", "));
             (self.since, self.frames, self.quick, self.pokes0, self.wakes0, self.skips0, self.cpu0) = (std::time::Instant::now(), 0, 0, pokes, wakes, skips, cpu);
         }
     }
     /// The window is hidden: start the count again when it shows (hidden time has no frames and would only dilute the rate).
     fn restart(&mut self) { if self.frames > 0 || self.since.elapsed().as_secs() > 1 { *self = Self { all_frames: self.all_frames, all_since: self.all_since, all_cpu0: self.all_cpu0, ..Self::new(self.period) }; } }
-    fn total(&self) { look::SHOT_CALM.store(false, Ordering::Relaxed); let secs = self.all_since.elapsed().as_secs_f64(); eprintln!("frames total: {} frames in {:.0}s = {:.2} fps, ui thread {:.2}% of a core", self.all_frames, secs, self.all_frames as f64 / secs, (thread_cpu() - self.all_cpu0) / secs * 100.0); }
+    fn total(&self) { look::SHOT_CALM.store(false, Ordering::Relaxed); let secs = self.all_since.elapsed().as_secs_f64(); eprintln!("frames total: {} frames in {:.0}s = {:.2} fps, ui thread {:.2}% of a core ({:.2} ms a frame)", self.all_frames, secs, self.all_frames as f64 / secs, (thread_cpu() - self.all_cpu0) / tsc_hz() / secs * 100.0, (thread_cpu() - self.all_cpu0) / tsc_hz() * 1e3 / self.all_frames.max(1) as f64); }
 }
 
 impl Shot {
@@ -359,6 +372,23 @@ impl Shot {
             Some((true, false)) => { self.started = std::time::Instant::now() - std::time::Duration::from_millis(3900); ctx.request_repaint(); return; }
             Some((false, _)) => return,
             _ => {}
+        }
+        if t > 4.5 + hold && let Some(s) = SEQ.lock().unwrap().as_mut() {
+            // `--frames`: the clock stops at t0 and steps only after each picture is written; a frame is taken only once it was drawn at its step's time.
+            let now = ctx.input(|i| i.time);
+            let Some(t0) = s.t0 else { s.t0 = Some(now); ctx.request_repaint(); return };
+            if !s.busy && s.i < s.n && now == t0 + s.i as f64 * s.ms / 1000.0 {
+                s.busy = true;
+                let (path, done, ctx2, last) = (format!("{}-{:03}.png", self.path.trim_end_matches(".png"), s.i), self.done.clone(), ctx.clone(), s.i + 1 == s.n);
+                ctx.request_screenshot(move |img| {
+                    if let Err(e) = util::write_png(&path, img.width() as u32, img.height() as u32, &img.pixels) { eprintln!("shot: {e}"); }
+                    if let Some(s) = SEQ.lock().unwrap().as_mut() { s.i += 1; s.busy = false; }
+                    if last { done.store(true, Ordering::SeqCst); }
+                    ctx2.request_repaint();
+                });
+            }
+            ctx.request_repaint();
+            return;
         }
         if t > 4.5 + hold && !self.asked {
             self.asked = true;
@@ -513,7 +543,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); }
 
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) { autoscroll(ctx, raw); drag_script(raw); }
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) { autoscroll(ctx, raw); drag_script(raw); seq_clock(raw); }
 }
 
 /// Browser-style autoscroll: click the middle button once, move the mouse away from where you clicked and whatever is under the
@@ -523,6 +553,14 @@ impl eframe::App for App {
 /// events, never OS input), to check the dock's drags in the real UI: each one presses at 1, glides to 2 and releases (1 = 2: a
 /// click); the dock writes what it did to stderr (`ui::DOCK_TRACE`), and the picture is taken after the last one. `--drag-hold`:
 /// the last one is not released, so the picture shows the drag in flight (ghost + drop outline).
+/// `--shot <png> --frames <n>[x<ms>]`: n pictures `<png stem>-000.png`… instead of one, the clock stepped <ms> (default 25) between them.
+/// The time is fed in (`seq_clock`), so the steps are exact however long a capture takes: how an animation looks at a given frame rate.
+struct Seq { n: usize, ms: f64, i: usize, t0: Option<f64>, busy: bool }
+static SEQ: std::sync::Mutex<Option<Seq>> = std::sync::Mutex::new(None);
+fn seq_clock(raw: &mut egui::RawInput) {
+    if let Some(Seq { t0: Some(t0), i, ms, .. }) = SEQ.lock().unwrap().as_ref() { raw.time = Some(t0 + *i as f64 * ms / 1000.0); }
+}
+
 struct DragScript { moves: Vec<[f32; 4]>, hold: bool, armed: bool, frame: usize, done: bool }
 static DRAG_SCRIPT: std::sync::Mutex<Option<DragScript>> = std::sync::Mutex::new(None);
 /// (armed, done) of the `--drag` script; None = no script.
@@ -796,6 +834,10 @@ fn main() -> eframe::Result {
         .and_then(|(a, b)| Some([a.parse::<f32>().ok()?, b.parse::<f32>().ok()?])).filter(|_| shot_path.is_some());
     let size = dims("--size").unwrap_or([1280.0, 820.0]);
     let resize = dims("--resize");
+    if let Some(v) = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).filter(|_| shot_path.is_some()) {
+        let (n, ms) = v.split_once('x').map_or((v.as_str(), "25"), |(n, ms)| (n, ms));
+        if let (Ok(n), Ok(ms)) = (n.parse::<usize>(), ms.parse::<f64>()) { *SEQ.lock().unwrap() = Some(Seq { n: n.clamp(1, 400), ms, i: 0, t0: None, busy: false }); }
+    }
     let saved = if shot_path.is_some() { None } else { load_window_state() };
     let size = saved.map(|s| s.0).unwrap_or(size);
     let mut vb = if shot_path.is_some() { egui::ViewportBuilder::default().with_active(false).with_taskbar(false).with_position([-32000.0, -32000.0]) } else { egui::ViewportBuilder::default() };

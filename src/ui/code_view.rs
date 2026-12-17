@@ -175,7 +175,8 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                 let cw = ui.fonts_mut(|f| f.glyph_width(&font, 'm'));
                 let gutter = 92.0;
                 let inner = (gutter + 16.0 + wide as f32 * cw + 24.0).max(ui.available_width());
-                let t = animate(ui, ui.max_rect());
+                // The live call's cursor and dot blink twice a second: frames at the flips, and none at all with nothing live.
+                let on = live_here.is_some() && blink(ui, ui.max_rect());
                 ui.spacing_mut().item_spacing.y = 0.0; // rows touch, like an editor's lines
                 egui::ScrollArea::both().id_salt(("code-diff", chat, &cur)).auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, ROW, rows.len(), |ui, range| {
                     ui.set_min_width(inner);
@@ -184,7 +185,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                         let p = ui.painter();
                         let y = r.center().y;
                         let num = |v: Option<usize>, x: f32| if let Some(n) = v { p.text(egui::pos2(r.left() + x, y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), *DIM2); };
-                        let code = |sign: char, text: &str, tint: Option<Color32>, cursor: bool| code_line(p, r, &font, gutter, sign, text, tint, cursor && (t * 2.0) as i64 % 2 == 0);
+                        let code = |sign: char, text: &str, tint: Option<Color32>, cursor: bool| code_line(p, r, &font, gutter, sign, text, tint, cursor && on);
                         match row {
                             Row::Head(e) => {
                                 p.rect_filled(r, 0.0, PANEL2);
@@ -210,7 +211,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
                                 p.rect_filled(r, 0.0, alpha(BUSY, 0.14));
                                 let secs = ((now_ms() - l.written.unwrap_or(l.started)) / 1000.0).max(0.0);
                                 let verb = match (l.name.as_str(), l.written.is_none()) { ("Write", true) => "Writing", (_, true) => "Editing", _ => "Saving" };
-                                if (t * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(r.left() + 13.0, y), 3.5, BUSY); }
+                                if on { p.circle_filled(egui::pos2(r.left() + 13.0, y), 3.5, BUSY); }
                                 p.text(egui::pos2(r.left() + 26.0, y), egui::Align2::LEFT_CENTER, format!("{verb} now  ·  {} lines  ·  {}", l.lines, fmt_dur(secs)), egui::FontId::proportional(11.5), *TEXT);
                             }
                             Row::LiveLine { text, sign, new, last } => {
@@ -257,12 +258,12 @@ pub fn live_box(ui: &mut egui::Ui, st: &mut CodeUi, chat: &str, cwd: &str, l: &c
     let rows = &rows[rows.len().saturating_sub(FEED_LINES)..];
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, ROW * (rows.len() + 1) as f32 + 8.0), Sense::hover());
     let p = ui.painter_at(rect);
-    let t = animate(ui, rect);
+    let on = blink(ui, rect); // dot and cursor blink twice a second: frames only at the flips
     p.rect(rect, 8.0, PANEL, Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
     let head = egui::Rect::from_min_size(rect.min + Vec2::new(1.0, 1.0), Vec2::new(w - 2.0, ROW + 3.0));
     p.rect_filled(head, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, alpha(BUSY, 0.14));
     let y = head.center().y;
-    if (t * 2.0) as i64 % 2 == 0 { p.circle_filled(egui::pos2(head.left() + 12.0, y), 3.5, BUSY); }
+    if on { p.circle_filled(egui::pos2(head.left() + 12.0, y), 3.5, BUSY); }
     let secs = ((now_ms() - v.written.unwrap_or(v.started)) / 1000.0).max(0.0);
     let verb = match (v.name.as_str(), v.written.is_none()) { ("Write", true) => "Writing", (_, true) => "Editing", _ => "Saving" };
     let path = crate::code::short_path(v.path.as_deref().unwrap_or(""), cwd);
@@ -272,7 +273,7 @@ pub fn live_box(ui: &mut egui::Ui, st: &mut CodeUi, chat: &str, cwd: &str, l: &c
     for (i, (sign, text, num, last)) in rows.iter().enumerate() {
         let r = egui::Rect::from_min_size(egui::pos2(rect.left() + 1.0, head.bottom() + 2.0 + i as f32 * ROW), Vec2::new(w - 2.0, ROW));
         if let Some(n) = num { p.text(egui::pos2(r.left() + 36.0, r.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), *DIM2); }
-        code_line(&p, r, &font, gutter, *sign, text, Some(if *sign == '-' { alpha(BAD, 0.12) } else { alpha(OK, 0.10) }), *last && (t * 2.0) as i64 % 2 == 0);
+        code_line(&p, r, &font, gutter, *sign, text, Some(if *sign == '-' { alpha(BAD, 0.12) } else { alpha(OK, 0.10) }), *last && on);
     }
 }
 

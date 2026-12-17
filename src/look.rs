@@ -15,14 +15,21 @@ pub fn alpha(c: Color32, a: f32) -> Color32 { Color32::from_rgba_unmultiplied(c.
 pub fn white(a: f32) -> Color32 { alpha(Color32::WHITE, a) }
 
 /// Gentle repaint for things that move (spinners, sweeps); ~20 fps, and only while `rect` is on screen
-/// (a busy card scrolled out of view doesn't keep the window redrawing).
+/// (a busy card scrolled out of view doesn't keep the window redrawing). `track_caller`: the `frames:` line's causes name the widget, not this file.
+#[track_caller]
 pub fn animate(ui: &egui::Ui, rect: Rect) -> f32 {
     if ui.is_rect_visible(rect) { anim_repaint(ui.ctx()); }
     ui.input(|i| i.time) as f32
 }
 
 /// The ~20 fps repaint of things that move. `SHOT_CALM` (a `--shot` copy's CPU soak, `CATZ_SHOT_CALM`) leaves it out, so what is left is the idle frames.
-pub fn anim_repaint(ctx: &egui::Context) { if !SHOT_CALM.load(std::sync::atomic::Ordering::Relaxed) { ctx.request_repaint_after(Duration::from_millis(50)); } }
+#[track_caller]
+/// `CATZ_ANIM_MS=<ms>` (read once) draws them at another rate, to measure what a slower rate saves.
+pub fn anim_repaint(ctx: &egui::Context) {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("CATZ_ANIM_MS").ok().and_then(|v| v.parse().ok()).filter(|&m| m >= 10).unwrap_or(50));
+    if !SHOT_CALM.load(std::sync::atomic::Ordering::Relaxed) { ctx.request_repaint_after(Duration::from_millis(ms)); }
+}
 pub static SHOT_CALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A dot that blinks twice a second (on, then off, 0.5 s each): true while it shows. Asks for a frame only at the next flip, not ~20 a second.
