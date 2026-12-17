@@ -153,6 +153,16 @@ impl Ui {
             }
         });
         ui.separator();
+        head(ui, "Water Mode");
+        if switch(ui, self.prefs.water, "Water Mode").on_hover_text("The main view becomes a tank of the \"water\" your tokens drank").clicked() { self.prefs.water = !self.prefs.water; self.prefs.save(); }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Absurdity level").size(12.5));
+            let r = ui.add(egui::Slider::new(&mut self.prefs.water_l1k, super::water::ABSURDITY).logarithmic(true).suffix(" L per 1k tokens"));
+            if r.drag_stopped() || (r.changed() && !r.dragged()) { self.prefs.save(); }
+            if button(ui, "Default", Btn::Ghost, true).clicked() { self.prefs.water_l1k = super::water::LITERS_PER_1K_TOKENS; self.prefs.save(); }
+        });
+        hint(ui, "Satire. Numbers are made up. Please hydrate.");
+        ui.separator();
         head(ui, "Chats");
         if switch(ui, self.prefs.hide_done, "Hide closed chats").on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
         if switch(ui, self.condensed, "Condense chats").on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); }
