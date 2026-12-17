@@ -412,8 +412,11 @@ impl Ui {
         }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
         // Water Mode (or `--demo water|water-spill`): the tank instead of the home view. The dock, panes and their saving are left untouched, so turning it off restores the UI as it was.
-        if (self.prefs.water && self.demo.is_none()) || self.demo.as_deref().is_some_and(|d| d.starts_with("water")) {
+        // (Not in other shots: a `--shot` reads the same prefs.)
+        if (self.prefs.water && self.demo.is_none() && !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed)) || self.demo.as_deref().is_some_and(|d| d.starts_with("water")) {
+            if theme::sync(ui.ctx()) { self.row_cache.clear(); }
             self.attention = attention(&snap);
+            self.apply_pane_act(ui.ctx()); // a popped-out pane's ✕ / dock button
             self.water_view(ui, &snap);
             self.toasts(ui);
             self.settings_window(ui, &snap);
