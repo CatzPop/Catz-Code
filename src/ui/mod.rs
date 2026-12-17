@@ -135,7 +135,7 @@ impl Prefs {
             public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
             quiet_folded: v["quietFolded"].as_bool().unwrap_or(false),
             theme: vstr(&v, "theme").unwrap_or("").into(),
-            water: v["waterMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_WATER").is_some(), // env var: Water Mode for one run (shots)
+            water: match std::env::var("CATZ_WATER").ok().as_deref() { Some("0") => false, Some(_) => true, None => v["waterMode"].as_bool().unwrap_or(false) }, // env var: Water Mode on (or "0" off) for one run (shots)
             water_scale: v["waterScale"].as_f64().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(*water::EXAGGERATION.start(), *water::EXAGGERATION.end()),
         }
     }
