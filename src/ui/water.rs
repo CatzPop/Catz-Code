@@ -14,10 +14,14 @@ pub const ABSURDITY: std::ops::RangeInclusive<f64> = 0.01..=1e9;
 /// the first one it hasn't filled yet. Add more anywhere; keep them sorted by liters.
 pub const TIERS: &[(&str, &str, f64)] = &[
     ("water bottle", "water bottles", 0.5),
+    ("bucket", "buckets", 10.0),
     ("bathtub", "bathtubs", 150.0),
     ("hot tub", "hot tubs", 1_500.0),
     ("fire truck", "fire trucks", 11_000.0),
+    ("backyard pool", "backyard pools", 60_000.0),
     ("Olympic pool", "Olympic pools", 2.5e6),
+    ("minute of Niagara Falls", "minutes of Niagara Falls", 1.7e8),
+    ("city reservoir", "city reservoirs", 1e10),
     ("Loch Ness", "Loch Nesses", 7.4e12),
     ("Lake Michigan (concerning)", "Lake Michigans (concerning)", 4.9e15),
     ("Pacific Ocean (please stop)", "Pacific Oceans (please stop)", 7.1e20),
@@ -45,6 +49,12 @@ pub fn comparison(l: f64) -> String {
 
 /// The tank the session total sits in: the first container it hasn't filled (the biggest one past the end).
 pub fn tank(l: f64) -> usize { TIERS.iter().position(|t| l < t.2).unwrap_or(TIERS.len() - 1) }
+/// How full tank `i` looks: log scale from the tank before it (1 mL for the first), so a fresh session visibly rises
+/// instead of sitting at 0.01% of a 100x bigger tank. 0..=1.
+pub fn level(l: f64, i: usize) -> f64 {
+    let (lo, hi) = (if i == 0 { 0.001 } else { TIERS[i - 1].2 }, TIERS[i].2);
+    if l <= lo { 0.0 } else { ((l / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0) }
+}
 
 /// Memory only (a "session" = this run of the app, or since "Reset tank").
 #[derive(Default)]
@@ -77,8 +87,8 @@ impl Ui {
         let per_1k = self.prefs.water_l1k;
         let w = &mut self.water;
         if let Some(all) = all {
-            // `--demo water`: the session = the last 24 hours, and the first frames glug, so a shot shows something (`water-spill`: and overflow).
-            if w.base.is_none() { w.base = Some(if demo { all.saturating_sub(tokens(&crate::history::total(&h.hours24))) } else { all }); if demo { w.glug_t = Some(t); } }
+            // `--demo water`: the session = this hour so far (as a real session would hold), and the first frames glug, so a shot shows something.
+            if w.base.is_none() { w.base = Some(if demo { all.saturating_sub(h.hours24.last().map_or(0, |b| tokens(&b.w))) } else { all }); if demo { w.glug_t = Some(t); } }
             if w.last.is_some_and(|p| all > p) { w.glug_t = Some(t); }
             w.last = Some(all);
         }
@@ -110,11 +120,11 @@ impl Ui {
         let wide = body.width() > 640.0;
         let (tank_area, text_area) = if wide { let x = body.left() + body.width() * 0.55; (Rect::from_min_max(body.min, pos2(x - 20.0, body.bottom())), Rect::from_min_max(pos2(x + 10.0, body.top()), body.max)) }
             else { let y = body.top() + body.height() * 0.58; (Rect::from_min_max(body.min, pos2(body.right(), y - 10.0)), Rect::from_min_max(pos2(body.left(), y + 6.0), body.max)) };
-        let (one, _, cap) = TIERS[tier];
-        let fill = sl.map_or(0.0, |l| (l / cap).clamp(0.0, 1.0)) as f32;
+        let (one, _, _) = TIERS[tier];
+        let fill = sl.map_or(0.0, |l| level(l, tier)) as f32;
         let tank_rect = Rect::from_center_size(tank_area.center() + Vec2::new(0.0, 12.0), Vec2::new(tank_area.width().min(420.0), (tank_area.height() - 36.0).max(60.0)));
         let p = ui.painter();
-        p.text(pos2(tank_rect.center().x, tank_rect.top() - 14.0), egui::Align2::CENTER_BOTTOM, format!("Current vessel: {one} · {:.0}% full", fill * 100.0), semibold(13.0), *DIM);
+        p.text(pos2(tank_rect.center().x, tank_rect.top() - 14.0), egui::Align2::CENTER_BOTTOM, format!("Current vessel: {one} · {:.0}% full (log scale, obviously)", fill * 100.0), semibold(13.0), *DIM);
         paint_tank(p, tank_rect, fill, t as f32, glug.map(|a| a as f32));
         if let Some(a) = spill { paint_spill(p, full, tank_rect, a as f32, one); }
 
@@ -221,6 +231,9 @@ mod tests {
         assert_eq!(comparison(5e15), "1 Lake Michigan (concerning)");
         assert_eq!(tank(0.0), 0);
         assert_eq!(tank(0.5), 1);
+        assert_eq!(level(0.0, 0), 0.0);
+        assert!((level(1.0, 1) - (2.0f64.ln() / 20.0f64.ln())).abs() < 1e-9); // 1 L in a bucket (0.5..10 L)
+        assert_eq!(level(10.0, 1), 1.0);
         assert_eq!(tank(1e30), TIERS.len() - 1);
         assert_eq!(liters(2000, LITERS_PER_1K_TOKENS), 100.0);
         assert_eq!(fmt_num(12345.0), "12,345");
