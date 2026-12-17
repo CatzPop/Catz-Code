@@ -1,5 +1,6 @@
 //! Water Mode (Settings > General): a "Water" tab beside Code and Console that shows how much water a chat's tokens took,
-//! as a tank that fills. The liters are an ESTIMATE from public figures (below); Anthropic publishes none for Claude.
+//! as a tank that fills. The water is an ESTIMATE from public figures (below); Anthropic publishes none for Claude.
+//! The math is in liters (the sources' unit); it is shown in US gallons / fluid ounces (`fmt_volume`).
 //! Tokens come from the dashboard's own history (`history.rs`: per chat and per hour), handed in by the app each frame.
 use super::*;
 use crate::usage::Window;
@@ -67,8 +68,15 @@ fn fmt_num(n: f64) -> String {
     if n >= 1000.0 { format!("{:.0}", n).as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",") }
     else if n >= 10.0 { format!("{n:.0}") } else { format!("{n:.1}").trim_end_matches(".0").to_string() }
 }
-/// "0.4 mL", "250 mL", "3.2 L", "1.5 million L".
-pub fn fmt_liters(l: f64) -> String { if l < 1.0 { let ml = l * 1000.0; if ml < 10.0 { format!("{ml:.1} mL").replace(".0 mL", " mL") } else { format!("{ml:.0} mL") } } else { format!("{} L", fmt_num(l)) } }
+pub const LITERS_PER_GALLON: f64 = 3.785411784; // US gallon
+pub const ML_PER_FL_OZ: f64 = 29.5735295625; // US fluid ounce
+/// Shown in US units (the math stays in liters): "0.3 fl oz", "8.5 fl oz", "0.13 gal", "540 gal", "1.5 million gal".
+pub fn fmt_volume(l: f64) -> String {
+    let gal = l / LITERS_PER_GALLON;
+    if gal >= 1.0 { format!("{} gal", fmt_num(gal)) }
+    else if gal >= 0.1 { format!("{gal:.2} gal") }
+    else { let oz = l * 1000.0 / ML_PER_FL_OZ; if oz < 10.0 { format!("{} fl oz", fmt_num(oz)) } else { format!("{oz:.0} fl oz") } }
+}
 
 /// "3 water bottles", "1 hot tub", "a few drops".
 pub fn comparison(l: f64) -> String {
@@ -151,9 +159,9 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
             ui.label(RichText::new("THIS CHAT").font(semibold(11.5)).color(DIM));
             match (est, tokens.as_ref()) {
                 (Some(e), Some(x)) => {
-                    ui.label(RichText::new(fmt_liters(e.best)).font(bold(30.0)).color(TEXT));
+                    ui.label(RichText::new(fmt_volume(e.best)).font(bold(30.0)).color(TEXT));
                     ui.label(RichText::new(format!("≈ {}", comparison(e.best))).font(semibold(16.0)).color(BLUE));
-                    ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_liters(e.low), fmt_liters(e.high), fmt_wh(e.wh))).size(12.0).color(DIM));
+                    ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_volume(e.low), fmt_volume(e.high), fmt_wh(e.wh))).size(12.0).color(DIM));
                     ui.label(RichText::new(format!("{} out · {} in · {} cache written · {} cache read", fmt_num(x.output as f64), fmt_num(x.input as f64), fmt_num(x.cache_write as f64), fmt_num(x.cache_read as f64))).size(11.5).color(DIM2));
                     if e.wh > 0.0 { ui.label(RichText::new(format!("{:.0}% of the energy is cache reads, the least certain part", e.wh_cache_read / e.wh * 100.0)).size(11.5).color(DIM2)); }
                 }
@@ -166,8 +174,8 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
             match w.all.as_ref().map(|a| estimate(a).scaled(scale)) {
                 Some(e) => {
                     let (lo, b, hi) = (e.low, e.best, e.high);
-                    ui.label(RichText::new(format!("{} ≈ {}", fmt_liters(b), comparison(b))).font(semibold(16.0)).color(TEXT));
-                    ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_liters(lo), fmt_liters(hi), fmt_wh(e.wh))).size(12.0).color(DIM));
+                    ui.label(RichText::new(format!("{} ≈ {}", fmt_volume(b), comparison(b))).font(semibold(16.0)).color(TEXT));
+                    ui.label(RichText::new(format!("likely {} to {} · {} of electricity", fmt_volume(lo), fmt_volume(hi), fmt_wh(e.wh))).size(12.0).color(DIM));
                 }
                 None => { ui.label(RichText::new("Reading the token history…").size(12.5).color(DIM)); }
             }
@@ -190,8 +198,8 @@ pub fn show(ui: &mut egui::Ui, w: &mut WaterUi, id: &str) {
 const HOW: &[&str] = &[
     "Tokens → energy: an output token ≈ 0.001 Wh, an input or cache-write token ≈ 0.0002 Wh, a cache read ≈ 0.00002 Wh. From Epoch AI (2025): a GPT-4o reply ≈ 0.3 Wh for 500 output tokens, and 10k input tokens raise it to ≈ 2.5 Wh (at 100k ≈ 40 Wh, so long contexts cost more per token than this assumes); Claude's big models are assumed larger than GPT-4o.",
     "Cache reads have no public energy figure: they are counted at a tenth of an input token, the ratio Anthropic bills them at. In Claude Code they are usually the biggest share, so the low end leaves them out.",
-    "Energy → water: 0.55 L/kWh of cooling water at the data center plus 3.14 L/kWh consumed by power plants to make the electricity (U.S. averages, Li et al., \"Making AI Less Thirsty\").",
-    "Range: low = cache reads left out, half the rest, cooling water only (what Google's 0.26 mL per Gemini prompt counts); high = 3× the energy at Google's 1.15 L/kWh cooling plus power plants.",
+    "Energy → water: 0.15 gal per kWh of cooling water at the data center plus 0.83 gal per kWh consumed by power plants to make the electricity (U.S. averages, Li et al., \"Making AI Less Thirsty\": 0.55 and 3.14 L/kWh).",
+    "Range: low = cache reads left out, half the rest, cooling water only (what Google's \"five drops\" per Gemini prompt counts); high = 3× the energy at Google's 0.30 gal/kWh cooling plus power plants.",
     "Not counted: training the model and making the hardware. Only water consumed counts, not water drawn and returned to rivers. Real data centers vary by place and season.",
 ];
 
@@ -283,8 +291,11 @@ mod tests {
         assert_eq!(tank(0.5), 3);
         assert_eq!(tank(1e30), TIERS.len() - 1);
         assert_eq!(fmt_num(12345.0), "12,345");
-        assert_eq!(fmt_liters(0.25), "250 mL");
-        assert_eq!(fmt_liters(0.0026), "2.6 mL");
-        assert_eq!(fmt_liters(3.2), "3.2 L");
+        assert_eq!(fmt_volume(0.25), "8.5 fl oz");
+        assert_eq!(fmt_volume(0.0026), "0.1 fl oz");
+        assert_eq!(fmt_volume(0.5), "0.13 gal");
+        assert_eq!(fmt_volume(3.2), "0.85 gal");
+        assert_eq!(fmt_volume(37.85411784), "10 gal");
+        assert_eq!(fmt_volume(3785.411784), "1,000 gal");
     }
 }
