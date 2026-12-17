@@ -549,7 +549,8 @@ fn fmt_secs(s: f64) -> String { if s < 10.0 { format!("{s:.1}s") } else { fmt_du
 /// The "working" line at the end of the feed: time, steps and tokens of the turn under way. `quiet` = text or a file is
 /// streaming above it, so no "thinking it through" under it.
 fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize, tokens: Option<(u64, u64)>, quiet: bool) {
-    let t = animate(ui, ui.available_rect_before_wrap());
+    // Only the block blinks (twice a second) and the clock ticks (each second): frames at the blink's flips, not ~20 a second.
+    let on = blink(ui, ui.available_rect_before_wrap());
     let v = VERBS[(now_ms() / 5000.0) as usize % VERBS.len()];
     let mut meta = vec![];
     if let Some(s) = since { meta.push(fmt_dur((now_ms() - s) / 1000.0)); }
@@ -562,7 +563,7 @@ fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps:
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label(RichText::new(format!("● {v}…{tail}")).family(egui::FontFamily::Monospace).size(12.5).color(TERM_ACC));
-        if (t * 2.0) as i64 % 2 == 0 { ui.label(RichText::new(" █").family(egui::FontFamily::Monospace).size(12.5).color(TERM_ACC)); }
+        if on { ui.label(RichText::new(" █").family(egui::FontFamily::Monospace).size(12.5).color(TERM_ACC)); }
         else { ui.label(RichText::new("  ").family(egui::FontFamily::Monospace).size(12.5)); }
     });
     if current.is_none() && !quiet { ui.label(RichText::new("  ⎿ thinking it through").family(egui::FontFamily::Monospace).size(12.0).color(DIM2)); }
