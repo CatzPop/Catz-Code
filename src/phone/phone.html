@@ -276,7 +276,7 @@ button.chip { cursor:pointer; }
 .mst i { width:11px; height:11px; border-radius:50%; border:2px solid var(--c, var(--faint)); } .mst i.fill { background:var(--c); }
 .mst i.done { --c:var(--ok); } .mst i.running { --c:var(--busy); } .mst i.needsyou, .mst i.check { --c:var(--you); } .mst i.failed, .mst i.paused { --c:var(--bad); } .mst i.ready { --c:var(--text); }
 .mln { flex:none; width:14px; height:2px; background:var(--line2); } .mln.done { background:var(--ok); opacity:.6; }
-.stg { margin:14px 4px 5px; font-size:11px; letter-spacing:.07em; text-transform:uppercase; color:var(--faint); font-weight:650; } .stg.now { color:var(--busy); }
+.stg { margin:14px 4px 5px; font-size:11px; letter-spacing:.07em; text-transform:uppercase; color:var(--faint); font-weight:650; } .stg.now { color:var(--busy); } .ftr { margin:20px 2px 2px; font-size:14px; font-weight:700; color:var(--text); }
 .step { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-bottom:6px; } .step.dim { opacity:.6; }
 .step .top { display:flex; gap:8px; align-items:center; } .step .n { color:var(--faint); font-size:12.5px; } .step .tt { flex:1; min-width:0; font-weight:600; }
 .step .body { white-space:pre-wrap; font-size:13px; color:var(--dim); margin-top:6px; overflow-wrap:anywhere; max-height:260px; overflow-y:auto; } .step .sub { font-size:12px; color:var(--faint); margin-top:5px; }
@@ -836,7 +836,7 @@ function chatSheet() {
     b.append(lbl("Chat"));
     if (h.ours && h.live) b.append(actBtn("Close chat", "Stops its process. Type to it again any time to pick it back up.", async () => { if (!confirm("Close this chat? Type to it again any time to pick it back up.")) return; try { await post("/api/close", { id: h.id }); toast("Closed", true); closeSheet(); feedKey = ""; barSig = ""; tick(); } catch (e) { toast(e.message); } }));
     if (h.canSend !== false) b.append(actBtn("Delete from Catz Code", "Takes it off the list (stops it first). Its transcript stays on the PC.", async () => { if (!confirm("Delete \"" + (h.name || "this chat") + "\" from Catz Code?")) return; try { await post("/api/delete", { id: h.id }); toast("Deleted", true); closeSheet(); stateAt = 0; location.hash = ""; } catch (e) { toast(e.message); } }, "red"));
-    const bits = []; if (h.project) bits.push(h.project); if (h.model) bits.push(h.model); if (h.branch) bits.push("⎇ " + h.branch); if (h.ctx != null) bits.push("context " + Math.round(h.ctx) + "%"); if (h.spend) bits.push(h.spend.startsWith("$") ? h.spend + " at API prices" : h.spend); if (h.boardStep) bits.push("board step " + h.boardStep);
+    const bits = []; if (h.project) bits.push(h.project); if (h.model) bits.push(h.model); if (h.branch) bits.push("⎇ " + h.branch); if (h.ctx != null) bits.push("context " + Math.round(h.ctx) + "%"); if (h.spend) bits.push(h.spend.startsWith("$") ? h.spend + " at API prices" : h.spend); if (h.boardStep) bits.push("board step " + (h.boardRef || h.boardStep));
     if (s && s.kind && s.kind !== "dashboard") bits.push(s.kind);
     b.append(el("div", "info", bits.join(" · ")), el("div", "info", "Session " + h.id));
   });
@@ -906,7 +906,7 @@ function boardTab(m) {
     const go = el("button", "btn sm", "Start now anyway"); go.onclick = () => act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); p.append(go); w.append(p); }
   // `Checks: shared` board: one check run stands for several steps. Its line goes on each of those cards, the one Stop button here.
   const crun = b.run, mins = n => n < 1 ? "under a minute" : n + " min";
-  const runTxt = crun ? "One run for step" + (crun.steps.length > 1 ? "s " : " ") + crun.steps.join(", ") + " · " + mins(Math.max(0, Math.floor(((state.now || Date.now()) - crun.started) / 60000))) + " so far" + (crun.usual != null ? " · usually about " + mins(Math.round(crun.usual / 60)) : "") + (crun.overdue ? " · running longer than usual" : "") : "";
+  const runTxt = crun ? "One run for step" + (crun.steps.length > 1 ? "s " : " ") + (crun.stepRefs || crun.steps).join(", ") + " · " + mins(Math.max(0, Math.floor(((state.now || Date.now()) - crun.started) / 60000))) + " so far" + (crun.usual != null ? " · usually about " + mins(Math.round(crun.usual / 60)) : "") + (crun.overdue ? " · running longer than usual" : "") : "";
   if (crun) { const p = el("div", "pause"); p.append(document.createTextNode("A check is running. " + runTxt + ". "));
     const sb = el("button", "btn sm", "Stop check"); sb.onclick = () => { if (!confirm("Stop the check that is running? Its steps then wait for you to re-run it.")) return; sb.disabled = true; act("/api/board", { project: b.path, op: "stopcheck" }, "Stopping the check"); }; p.append(sb); w.append(p); }
   const curStage = b.current != null ? b.stages[b.current] : null;
@@ -931,15 +931,18 @@ function boardTab(m) {
   if (doneBefore && left) { const f = el("button", "fold", (showDone ? "▾ " : "▸ ") + doneBefore + " finished stage" + (doneBefore > 1 ? "s" : "")); f.onclick = () => { boardOpen[b.path] = !showDone; renderTab(true); }; w.append(f); }
   // Stages far down the line stay folded: what matters is the current stage and what comes right after.
   const lastNear = (b.current != null ? b.current : -1) + 2, later = b.stages.filter((st, i) => !st.done && i > lastNear).length, showLater = boardOpen[b.path + "|later"] || later < 2;
+  let lastF = null;
   b.stages.forEach((st, si) => {
     if (st.done && !showDone) return;
     if (!st.done && si > lastNear && !showLater) { if (si === lastNear + 1) { const f = el("button", "fold", "▸ " + later + " later stages"); f.onclick = () => { boardOpen[b.path + "|later"] = true; renderTab(true); }; w.append(f); } return; }
     const now = si === b.current;
+    // A `# Feature` heading opens its stages, like the PC board: steps under it number from 1 again.
+    if (st.feature != null && st.feature !== lastF) w.append(el("div", "ftr", "Feature " + st.feature + (st.featureTitle ? ": " + st.featureTitle : ""))); lastF = st.feature;
     if (b.stages.length > 1 || st.title) w.append(el("div", "stg" + (now ? " now" : ""), (st.title || "Stage " + (si + 1)) + (st.done ? " · done" : now ? " · now" : "")));
     for (const s of st.steps) {
       const key = b.path + "#" + s.id, held = (b.held || []).includes(s.id);
-      const wait = s.needs || [], c = el("div", "step" + (wait.length && s.status === "todo" ? " dim" : "")), top = el("div", "top"); top.append(el("span", "n", "#" + s.id), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.pending ? "running" : s.state), held ? "Waits for limit" : s.pending ? "Checking" : WORD[s.state] || s.state)); c.append(top);
-      if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + (s.waits ? s.waits.split(", ").map(w => /^\d/.test(w) ? "#" + w : w).join(", ") : wait.map(n => "#" + n).join(", "))));
+      const wait = s.needs || [], c = el("div", "step" + (wait.length && s.status === "todo" ? " dim" : "")), top = el("div", "top"); const pos = s.label && st.feature != null ? (s.label.match(/(\d+\/\d+)$/) || [])[1] : null; top.append(el("span", "n", "#" + (s.ref || s.id) + (pos ? " · " + pos : "")), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.pending ? "running" : s.state), held ? "Waits for limit" : s.pending ? "Checking" : WORD[s.state] || s.state)); c.append(top);
+      if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + (s.waits ? s.waits.split(", ").map(w => /^\d/.test(w) ? "#" + w : w).join(", ") : (s.needRefs || wait).map(n => "#" + n).join(", "))));
       if (held) { const q = el("div", "sub", "Queued · starts " + (b.queueAt ? until(b.queueAt) + " (limit reset)" : "when the pause ends") + "  "); const qb = el("button", "btn sm", "Start now anyway"); qb.onclick = () => { qb.disabled = true; act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); }; q.append(qb); c.append(q); }
       if (s.worktree) { const wt = s.worktree, wl = el("div", "sub", "Worktree " + wt.branch + " · " + wt.merge + (wt.files.length ? " in " + wt.files.slice(0, 4).join(", ") : "")); if (wt.merge === "merge conflict" || wt.merge === "merge failed") wl.style.color = "var(--bad)"; c.append(wl); }
       top.style.cursor = "pointer"; top.onclick = () => { toolOpen[key] = !toolOpen[key]; renderTab(true); };
@@ -950,7 +953,7 @@ function boardTab(m) {
         const att = [ck.model, ck.effort].filter(Boolean).join(" · ") + (ck.fixes ? " · fix round " + ck.fixes : "") + (ck.retries ? " · retried " + ck.retries + "×" : "");
         const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : ["running", "queued", "reviewing"].includes(ck.phase) ? "running" : failed || ck.phase === "paused" ? "failed" : ""), "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); c.append(cl);
         if (crun && ck.phase === "running" && crun.steps.includes(s.id)) { const rl = el("div", "sub", runTxt); if (crun.overdue) rl.style.color = "var(--you)"; c.append(rl); }
-        if (ck.phase === "queued" && !s.worktree && b.fixHolds && b.fixHolds.length) c.append(el("div", "sub", "Waits until the fix in step" + (b.fixHolds.length > 1 ? "s " : " ") + b.fixHolds.join(", ") + " is in"));
+        if (ck.phase === "queued" && !s.worktree && b.fixHolds && b.fixHolds.length) c.append(el("div", "sub", "Waits until the fix in step" + (b.fixHolds.length > 1 ? "s " : " ") + (b.fixHoldRefs || b.fixHolds).join(", ") + " is in"));
         if (ck.why) c.append(el("div", "sub", ck.why));
         if (res && !res.passed) c.append(el("div", "sub", res.outcome === "timeout" ? "The check timed out." : res.outcome === "notstarted" ? "The check couldn't start." : "Exit code " + res.code + (res.files.length ? " · " + res.files.slice(0, 4).join(", ") : "")));
         if (toolOpen[key] && res && res.tail) { const d = el("div", "cent failed"); d.classList.add("open"); d.append(el("pre", null, res.tail)); c.append(d); }
@@ -960,16 +963,16 @@ function boardTab(m) {
       // A started step stays "ready" until its chat is up: keep its button off for that step until the state moves (or 20 s pass).
       if (s.state !== "ready") delete stepStarting[key]; else if (stepStarting[key] && Date.now() - stepStarting[key] >= 20000) delete stepStarting[key];
       if (s.state === "ready" && stepStarting[key]) { const go = el("button", "btn pri sm", "Starting…"); go.disabled = true; row.append(go); }
-      else if (s.state === "ready" && !b.bad) { const go = el("button", "btn sm" + (ready.length === 1 ? " pri" : ""), "▶ Start"); go.onclick = async () => { go.disabled = true; go.textContent = "Starting…"; stepStarting[key] = Date.now(); try { await post("/api/board", Object.assign(bopt(), { step: s.id })); toast("Started step " + s.id, true); stepStarting[key] = Date.now(); setTimeout(() => { if (route().v === "tab") renderTab(true); }, 20500); stateAt = 0; setTimeout(tick, 1500); } catch (e) { delete stepStarting[key]; toast(e.message); go.disabled = false; go.textContent = "▶ Start"; } }; row.append(go); }
-      if (["failed", "check", "paused"].includes(s.state) && !s.pending) { const go = el("button", "btn pri sm", "Carry on"); go.title = "The same chat continues from where it stopped"; go.onclick = () => { go.disabled = true; act("/api/board", Object.assign(bopt(), { op: "retry", step: s.id }), "Carrying on with step " + s.id); }; row.append(go); }
+      else if (s.state === "ready" && !b.bad) { const go = el("button", "btn sm" + (ready.length === 1 ? " pri" : ""), "▶ Start"); go.onclick = async () => { go.disabled = true; go.textContent = "Starting…"; stepStarting[key] = Date.now(); try { await post("/api/board", Object.assign(bopt(), { step: s.id })); toast("Started step " + (s.ref || s.id), true); stepStarting[key] = Date.now(); setTimeout(() => { if (route().v === "tab") renderTab(true); }, 20500); stateAt = 0; setTimeout(tick, 1500); } catch (e) { delete stepStarting[key]; toast(e.message); go.disabled = false; go.textContent = "▶ Start"; } }; row.append(go); }
+      if (["failed", "check", "paused"].includes(s.state) && !s.pending) { const go = el("button", "btn pri sm", "Carry on"); go.title = "The same chat continues from where it stopped"; go.onclick = () => { go.disabled = true; act("/api/board", Object.assign(bopt(), { op: "retry", step: s.id }), "Carrying on with step " + (s.ref || s.id)); }; row.append(go); }
       if (s.session) { const op = el("button", "btn sm" + (s.state === "needsyou" ? " pri" : ""), s.state === "needsyou" ? "Answer in chat" : "Open chat"); op.onclick = () => { location.hash = "#" + encodeURIComponent(s.session); }; row.append(op); }
       if (toolOpen[key]) {
         c.append(el("div", "body", s.body || "(no details)"));
         const sub = []; if (s.area) sub.push("Area: " + s.area); if (s.agent) sub.push("Agent: " + s.agent); if (sub.length) c.append(el("div", "sub", sub.join(" · ")));
         if (!b.bad) {
-          if (s.status !== "done") { const d = el("button", "btn sm", "Mark done"); d.onclick = () => { if (confirm("Mark step " + s.id + " as done?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "done" }), "Step " + s.id + " marked done"); }; row.append(d); }
-          else { const d = el("button", "btn sm", "Mark to do"); d.onclick = () => { if (confirm("Put step " + s.id + " back to to-do?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "todo" }), "Step " + s.id + " is to do again"); }; row.append(d); }
-          if (s.status === "working" && !s.pending) { const d = el("button", "btn sm", "Resolve"); d.title = "A new chat checks what's really finished and completes the rest"; d.onclick = () => { if (confirm("Start a new chat that checks step " + s.id + " and finishes it?")) act("/api/board", Object.assign(bopt(), { op: "resolve", step: s.id }), "Resolve chat started"); }; row.append(d); }
+          if (s.status !== "done") { const d = el("button", "btn sm", "Mark done"); d.onclick = () => { if (confirm("Mark step " + (s.ref || s.id) + " as done?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "done" }), "Step " + (s.ref || s.id) + " marked done"); }; row.append(d); }
+          else { const d = el("button", "btn sm", "Mark to do"); d.onclick = () => { if (confirm("Put step " + (s.ref || s.id) + " back to to-do?")) act("/api/board", Object.assign(bopt(), { op: "set", step: s.id, status: "todo" }), "Step " + (s.ref || s.id) + " is to do again"); }; row.append(d); }
+          if (s.status === "working" && !s.pending) { const d = el("button", "btn sm", "Resolve"); d.title = "A new chat checks what's really finished and completes the rest"; d.onclick = () => { if (confirm("Start a new chat that checks step " + (s.ref || s.id) + " and finishes it?")) act("/api/board", Object.assign(bopt(), { op: "resolve", step: s.id }), "Resolve chat started"); }; row.append(d); }
         }
       }
       if (row.children.length) c.append(row);

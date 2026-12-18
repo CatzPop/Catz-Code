@@ -202,7 +202,12 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
         if n > 0 { b.board_start_many(&path, ids, mode, model); }
         return Ok(json!({ "ok": true, "started": n }));
     }
-    let id = v["step"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad("Missing step"))?;
+    // `step`: the internal id (a number, what the page sends) or the ref as written in BOARD.md ("7.2", "124", "step 7.2").
+    let id = match &v["step"] {
+        Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad("Missing step"))?,
+        Value::String(r) if !r.trim().is_empty() => bd.id_for_ref(r, None).ok_or_else(|| bad("That step isn't on the board"))?,
+        _ => return Err(bad("Missing step")),
+    };
     let step = bd.step(id).ok_or_else(|| bad("That step isn't on the board"))?;
     let state = snap.board_tasks.get(&key).and_then(|t| t.get(&id)).map(|t| t.state);
     // Its chat finished and its check or review is under way: the dashboard finishes it, nothing to carry on with or resolve.
@@ -211,7 +216,7 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     match op {
         "start" => {
             if step.status != Status::Todo { return Err(bad("That step is already started or done")); }
-            { let w = bd.open_needs(id); if !w.is_empty() { return Err(bad(format!("Waits on step {}", w.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")))); } }
+            { let w = bd.open_needs(id); if !w.is_empty() { return Err(bad(format!("Waits on step {}", w.iter().map(|n| bd.step_ref(*n)).collect::<Vec<_>>().join(", ")))); } }
             if let Some(e) = broken() { return Err(e); }
             if passive() { return Err(no_tokens("Starting steps")); }
             b.board_start_many(&path, vec![id], mode, model); // not `board_start`: that one opens the chat on the PC
