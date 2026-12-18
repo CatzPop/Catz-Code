@@ -252,7 +252,8 @@ pub(super) fn ask_commit(question: &str) -> Result<String, String> {
 // ---- wrap-up of a finished board stage (a note for the user; never written to the board) ----
 pub(super) const WRAP_PROMPT: &str = "You write a short wrap-up of one finished stage of a project task board, for the project's owner. You get the stage's steps, each with a note on how its chat ended. Write at most 5 short lines of plain text (no markdown, no bullets, no preamble), each under 120 characters: first what the stage delivered; then anything left open, skipped, unverified or worth trying by hand; then what the next stage should know, if anything. Only say what the notes show. Do not suggest new steps or a plan.";
 
-pub(super) fn wrap_question(board: &str, stage: &str, steps: &[(u32, String, String)]) -> String {
+/// `steps` = (the step as written: "7.2", title, how its chat ended).
+pub(super) fn wrap_question<D: std::fmt::Display>(board: &str, stage: &str, steps: &[(D, String, String)]) -> String {
     format!("Board: {board}\nFinished stage: {stage}\n\n{}\n\nWrap-up:", steps.iter().map(|(id, title, note)| format!("Step {id}: {title}\n{}", if note.trim().is_empty() { "(no note on how its chat ended)" } else { note.trim() })).collect::<Vec<_>>().join("\n\n"))
 }
 
@@ -273,8 +274,8 @@ Rules:
 3. mine = everything else: errors in files the chat changed or the step owns, errors its changes caused elsewhere, failing tests of the code it worked on.
 4. When you cannot tell, answer mine.";
 
-/// What the triage call is shown. `tail` = the end of the check's output.
-pub(super) fn triage_question(id: u32, title: &str, command: &str, what: &str, tail: &str, facts: &[String]) -> String {
+/// What the triage call is shown. `id` = the step as written ("7.2 (Quick replies 2/3)"), `tail` = the end of the check's output.
+pub(super) fn triage_question(id: impl std::fmt::Display, title: &str, command: &str, what: &str, tail: &str, facts: &[String]) -> String {
     let t = tail.trim_end(); let n = t.chars().count();
     let tail: String = if n > 4000 { t.chars().skip(n - 4000).collect() } else { t.to_string() };
     format!("Step {id}: {title}\nCheck command: `{command}`\nIt {what}.\n\nFacts:\n{}\n\nEnd of the check's output:\n```\n{}\n```\n\nWhose failure:",
@@ -299,7 +300,7 @@ pub(super) fn ask_triage(question: &str) -> Option<crate::gate::Triage> {
 
 /// What the reviewer is shown about a step. `facts` = lines the dashboard measured (check, files, board).
 /// `earlier` = (the message sent to the chat just before its last turn, the chat's closing message before that), when there was one.
-pub(super) fn judge_question(id: u32, title: &str, body: &str, reply: Option<&str>, told: Option<&str>, earlier: Option<(&str, &str)>, facts: &[String]) -> String {
+pub(super) fn judge_question(id: impl std::fmt::Display, title: &str, body: &str, reply: Option<&str>, told: Option<&str>, earlier: Option<(&str, &str)>, facts: &[String]) -> String {
     let earlier = earlier.map(|(sent, rep)| format!("The assistant's closing message of the turn before (start and end of it when long):\n{}\n\nThen this was sent to it:\n{}\n\n", rep.trim(), sent.trim())).unwrap_or_default();
     format!("Step {id}: {title}\n{}\n\n{earlier}The assistant's last message (start and end of it when long):\n{}\n\nIt labelled its turn: {}\n\nMeasured facts:\n{}\n\nVerdict:",
         if body.trim().is_empty() { "(no details written)" } else { body.trim() }, reply.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("(it ended without a closing message)"),
@@ -915,11 +916,11 @@ impl Backend {
                 let cwds: Vec<&str> = snap.sessions.iter().map(|s| s.cwd.as_str()).collect();
                 if !worktree_done_with(snap.boards.get(&key).and_then(|bd| bd.step(step)), snap.board_auto.checks.get(&key).and_then(|c| c.get(&step)), &dir, &cwds) { return; }
                 match crate::worktree::remove_merged(std::path::Path::new(&key), step) {
-                    crate::worktree::Cleanup::Removed => { b.toast(format!("Step {step}: its worktree and branch {} were removed (the work is in the main tree)", crate::worktree::branch_name(step)), false); b.poke(); return; }
+                    crate::worktree::Cleanup::Removed => { b.toast(format!("Step {}: its worktree and branch {} were removed (the work is in the main tree)", super::board_ops::sref(step), crate::worktree::branch_name(step)), false); b.poke(); return; }
                     crate::worktree::Cleanup::Nothing => return,
                     crate::worktree::Cleanup::InUse if attempt < 5 => {}
-                    crate::worktree::Cleanup::InUse => { b.toast(format!("Step {step}'s worktree was kept: something is still open in {dir}"), false); return; }
-                    crate::worktree::Cleanup::Kept(why) => { b.toast(format!("Step {step}'s worktree was kept: {why}"), false); return; }
+                    crate::worktree::Cleanup::InUse => { b.toast(format!("Step {}'s worktree was kept: something is still open in {dir}", super::board_ops::sref(step)), false); return; }
+                    crate::worktree::Cleanup::Kept(why) => { b.toast(format!("Step {}'s worktree was kept: {why}", super::board_ops::sref(step)), false); return; }
                 }
             }
         });
