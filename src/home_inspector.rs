@@ -506,11 +506,14 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
                 let h = look::box_height(ui.ctx(), "ask").unwrap_or(0.0);
                 let mut answer = None;
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 90.0).clamp(140.0, 640.0);
+                    // The field fills the row and "Answer" is the amber button at its right end (mockup point 11). An empty
+                    // answer does nothing on click.
+                    let w = (ui.available_width() - 84.0).max(140.0);
                     let text = st.drafts.entry(key.clone()).or_default();
                     let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-ask", &id)).desired_rows(1).desired_width(w).min_size(egui::vec2(0.0, h)).hint_text("Your answer…"));
                     look::size_grip(ui, "ask", r.rect, r.rect.height(), false, 30.0, 900.0);
-                    if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Answer").min_size(egui::vec2(0.0, 30.0))).clicked() { let t = std::mem::take(text); answer = Some(t.trim().to_string()); }
+                    let btn = egui::Button::new(RichText::new("Answer").font(look::semibold(13.0)).color(Color32::from_rgb(0x1a, 0x12, 0x05))).fill(YOU).min_size(egui::vec2(72.0, 30.0));
+                    if ui.add(btn).on_hover_text("Send the answer to the chat").clicked() && !text.trim().is_empty() { let t = std::mem::take(text); answer = Some(t.trim().to_string()); }
                 });
                 if let Some(t) = answer { out.push(HomeAction::Answer { chat: id.clone(), request_id: ask.request_id.clone(), text: t }); }
             }
