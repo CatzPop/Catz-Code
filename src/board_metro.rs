@@ -9,15 +9,14 @@
 //    feed dead ends are placed after, on their need's row when free, else below the trunk's band, so the chains stay in the middle;
 //  * a need that skips columns runs on a row that is free in every column it passes (it changes row inside a gap between columns),
 //    and no later station takes a row a line already runs through, so no line goes through a station;
-//  * a line is straight on a row, or one bend: horizontal, a 45-degree run inside one gap between two columns, horizontal. When the
-//    height to cover is more than the gap is wide the run is steeper (never wider than the gap).
+//  * a station is a pill (`Geom::pill_w` x `pill_h`) centred on its cell; a line runs from the right edge of the needed step's pill to
+//    the left edge of the pill that needs it: straight on a row, or along a vertical "rail" inside one gap between two columns.
+//    Every line of one step that turns in the same gap shares that step's rail (one trunk with branches, not a fan of diagonals);
+//    rails of different steps in one gap sit side by side.
 // Bad input never panics: unknown ids, self-needs and cycle-closing needs are dropped and listed in `Metro::bad`.
 #![allow(dead_code)]
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 use std::collections::HashMap;
-
-/// Room kept between a line (3 to 4.5 wide) and a name / chip band.
-const LINE_PAD: f32 = 3.0;
 
 /// Geometry in content-space points. Station centres sit on a grid: `x0 + col * col_w`, `y0 + row * row_h`.
 #[derive(Clone, Copy, Debug)]
@@ -26,23 +25,12 @@ pub struct Geom {
     pub row_h: f32,
     pub x0: f32,
     pub y0: f32,
-    /// Half size of the ring; other stations' rings are what a line must not touch.
-    pub ring: f32,
-    /// Click rect (ring + name above + action below).
-    pub hit_w: f32,
-    pub hit_h: f32,
-    /// Clear space between a ring and where a bend may start/end.
-    pub margin: f32,
-    /// Name band above a station: `label_gap` above its centre up to `label_gap + label_h`; the action / "waits on" band below
-    /// mirrors it (`label_gap` .. `label_gap + below_h`). Two stacked rows (`row_h` apart) must not touch: `label_gap * 2 + label_h + below_h <= row_h`.
-    pub label_gap: f32,
-    pub label_h: f32,
-    pub below_h: f32,
-    /// Narrowest a name / chip band is cut to; clear of lines above that (see `Node::label_w`).
-    pub min_label: f32,
+    /// A station's pill (ring, number, name and state word inside); it is also the click rect and what other lines must not touch.
+    pub pill_w: f32,
+    pub pill_h: f32,
 }
 impl Default for Geom {
-    fn default() -> Self { Geom { col_w: 185.0, row_h: 56.0, x0: 90.0, y0: 34.0, ring: 14.0, hit_w: 172.0, hit_h: 54.0, margin: 36.0, label_gap: 11.0, label_h: 16.0, below_h: 16.0, min_label: 60.0 } }
+    fn default() -> Self { Geom { col_w: 286.0, row_h: 40.0, x0: 132.0, y0: 20.0, pill_w: 250.0, pill_h: 28.0 } }
 }
 
 #[derive(Clone, Debug)]
@@ -51,15 +39,12 @@ pub struct Node {
     pub col: usize,
     pub row: usize,
     pub center: Pos2,
-    pub ring: Rect,
+    /// The pill: drawn there, clicked there, and no other line runs through it.
     pub hit: Rect,
-    /// Widest centred name that touches no line (<= `hit_w`; never under `min_label`).
-    pub label_w: f32,
-    /// Same for the action / "waits on" chips under the ring.
-    pub below_w: f32,
 }
 
-/// One need: the line from `from` (the needed step) to `to` (the step that needs it). `path` runs centre to centre.
+/// One need: the line from `from` (the needed step) to `to` (the step that needs it). `path` runs from the right edge of `from`'s
+/// pill to the left edge of `to`'s, every segment horizontal or vertical.
 #[derive(Clone, Debug)]
 pub struct Edge {
     pub from: u32,
@@ -91,21 +76,7 @@ impl Metro {
         for e in &self.edges {
             for n in &self.nodes {
                 if n.id == e.from || n.id == e.to { continue; }
-                if e.path.windows(2).any(|w| seg_hits_rect(w[0], w[1], n.ring)) { out.push((e.from, e.to, n.id)); }
-            }
-        }
-        out
-    }
-    /// Rect of the name band of `n` at width `w`, and of the band under the ring.
-    pub fn label_rect(n: &Node, w: f32, g: &Geom) -> Rect { Rect::from_min_max(pos2(n.center.x - w / 2.0, n.center.y - g.label_gap - g.label_h), pos2(n.center.x + w / 2.0, n.center.y - g.label_gap)) }
-    pub fn below_rect(n: &Node, w: f32, g: &Geom) -> Rect { Rect::from_min_max(pos2(n.center.x - w / 2.0, n.center.y + g.label_gap), pos2(n.center.x + w / 2.0, n.center.y + g.label_gap + g.below_h)) }
-    /// `(station, from, to)` for every line that runs through the name band or the chip band of a station (at the widths the
-    /// painter uses). Empty = good.
-    pub fn labels_on_lines(&self, g: &Geom) -> Vec<(u32, u32, u32)> {
-        let mut out = vec![];
-        for n in &self.nodes {
-            for r in [Self::label_rect(n, n.label_w, g), Self::below_rect(n, n.below_w, g)] {
-                for e in &self.edges { if e.path.windows(2).any(|w| seg_hits_rect(w[0], w[1], r.expand(LINE_PAD))) { out.push((n.id, e.from, e.to)); } }
+                if e.path.windows(2).any(|w| seg_hits_rect(w[0], w[1], n.hit)) { out.push((e.from, e.to, n.id)); }
             }
         }
         out
@@ -300,29 +271,28 @@ pub fn build_parts(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, g: &Geom
     let cy = |r: usize| g.y0 + r as f32 * g.row_h;
     let nodes: Vec<Node> = (0..n).map(|i| {
         let center = pos2(cx(col[i]), cy(rows[i]));
-        Node { id: ids[i], col: col[i], row: rows[i], center, ring: Rect::from_center_size(center, vec2(g.ring * 2.0, g.ring * 2.0)), hit: Rect::from_center_size(center, vec2(g.hit_w, g.hit_h)), label_w: g.hit_w, below_w: g.hit_w }
+        Node { id: ids[i], col: col[i], row: rows[i], center, hit: Rect::from_center_size(center, vec2(g.pill_w, g.pill_h)) }
     }).collect();
-    let avail = (g.col_w - 2.0 * g.margin).max(1.0);
+    // Rails: one per (gap, step whose lines turn there), side by side across the gap in the order of their step's row.
+    let turn = |nd: usize, s: usize| rows[nd] != rows[s];
+    let gap_of = |nd: usize, s: usize| gap.get(&(nd, s)).copied().unwrap_or(col[nd]);
+    let mut rails: HashMap<usize, Vec<usize>> = HashMap::new();
+    for s in 0..n { for &nd in &needs[s] { if turn(nd, s) { let v = rails.entry(gap_of(nd, s)).or_default(); if !v.contains(&nd) { v.push(nd); } } } }
+    for v in rails.values_mut() { v.sort_by_key(|&nd| (rows[nd], nd)); }
+    let room = (g.col_w - g.pill_w).max(4.0);
+    let rail_x = |gp: usize, nd: usize| {
+        let v = &rails[&gp];
+        let k = v.iter().position(|&x| x == nd).unwrap_or(0);
+        cx(gp) + g.pill_w / 2.0 + room * (k + 1) as f32 / (v.len() + 1) as f32
+    };
     let mut edges = vec![];
     for s in 0..n {
         for &nd in &needs[s] {
-            let (a, z) = (nodes[nd].center, nodes[s].center);
-            let gp = gap.get(&(nd, s)).copied().unwrap_or(col[nd]);
-            let path = if a.y == z.y { vec![a, z] } else {
-                let x1 = cx(gp + 1) - g.margin;
-                let x0 = x1 - (z.y - a.y).abs().min(avail);
-                vec![a, pos2(x0, a.y), pos2(x1, z.y), z]
-            };
+            let a = pos2(nodes[nd].hit.right(), nodes[nd].center.y);
+            let z = pos2(nodes[s].hit.left(), nodes[s].center.y);
+            let path = if !turn(nd, s) { vec![a, z] } else { let x = rail_x(gap_of(nd, s), nd); vec![a, pos2(x, a.y), pos2(x, z.y), z] };
             edges.push(Edge { from: ids[nd], to: ids[s], path });
         }
-    }
-    // Names and chips shrink (the painter cuts the text) until no line touches their band.
-    let mut nodes = nodes;
-    let clear = |r: &dyn Fn(f32) -> Rect| { let mut w = g.hit_w; while w > g.min_label && edges.iter().any(|e| e.path.windows(2).any(|s| seg_hits_rect(s[0], s[1], r(w).expand(LINE_PAD)))) { w -= 4.0; } w.max(g.min_label) };
-    for nd in nodes.iter_mut() {
-        let c = nd.clone();
-        nd.label_w = clear(&|w| Metro::label_rect(&c, w, g));
-        nd.below_w = clear(&|w| Metro::below_rect(&c, w, g));
     }
     let size = vec2(2.0 * g.x0 + maxc as f32 * g.col_w, 2.0 * g.y0 + maxr as f32 * g.row_h);
     Metro { nodes, edges, size, bad, parts }
@@ -390,10 +360,10 @@ mod tests {
         let m = build(&mockup(), &Geom::default());
         assert_eq!(m.lines_through_stations(), vec![]);
         assert_eq!(m.crossings(), 0);
-        // every bend is 45 degrees (all heights fit in a gap) and every path is horizontal / one diagonal / horizontal
+        // every path is straight, or horizontal / vertical rail / horizontal
         for e in &m.edges {
             assert!(e.path.len() == 2 || e.path.len() == 4);
-            if e.path.len() == 4 { assert!(((e.path[2].x - e.path[1].x) - (e.path[2].y - e.path[1].y).abs()).abs() < 0.01, "{}->{}", e.from, e.to); }
+            assert!(e.path.windows(2).all(|w| w[0].x == w[1].x || w[0].y == w[1].y), "{}->{}", e.from, e.to);
         }
         // the chain 1-3-5-9-11 is one straight line
         for (a, b) in [(1, 3), (3, 5), (5, 9), (9, 11)] { assert_eq!(m.edge(a, b).unwrap().path.len(), 2); }
@@ -493,30 +463,35 @@ mod tests {
     }
 
     #[test]
-    fn names_and_chips_sit_clear_of_lines_and_of_the_row_above_and_below() {
+    fn pills_never_touch_and_lines_run_between_them() {
         let g = Geom::default();
-        // two stacked rows: the name band of the lower one starts below the chip band of the upper one
-        assert!(2.0 * g.label_gap + g.label_h + g.below_h <= g.row_h, "bands of stacked rows overlap");
-        assert!(g.x0 >= g.hit_w / 2.0, "the leftmost name would be cut off");
+        assert!(g.pill_h < g.row_h && g.pill_w < g.col_w, "stacked or side-by-side pills would touch");
+        assert!(g.x0 >= g.pill_w / 2.0, "the leftmost pill would be cut off");
         for (k, steps) in graphs().iter().enumerate() {
             let m = build(&reduce(steps), &g);
-            assert_eq!(m.labels_on_lines(&g), vec![], "graph {k}");
-            for n in &m.nodes { assert!(n.label_w >= g.min_label && n.label_w <= g.hit_w && n.below_w >= g.min_label && n.below_w <= g.hit_w, "graph {k} step {}", n.id); }
+            assert_eq!(m.lines_through_stations(), vec![], "graph {k}");
+            for (i, a) in m.nodes.iter().enumerate() { for b in &m.nodes[i + 1..] { assert!(!a.hit.intersects(b.hit), "graph {k}: {} and {}", a.id, b.id); } }
+            for e in &m.edges {
+                let (a, z) = (m.node(e.from).unwrap(), m.node(e.to).unwrap());
+                assert_eq!((e.path[0], *e.path.last().unwrap()), (pos2(a.hit.right(), a.center.y), pos2(z.hit.left(), z.center.y)), "graph {k}");
+                // a rail sits inside a gap, never under a pill
+                for p in &e.path[1..e.path.len() - 1] { assert!(m.nodes.iter().all(|n| !(p.x > n.hit.left() && p.x < n.hit.right())), "graph {k}: {}->{}", e.from, e.to); }
+            }
         }
-        // a line that comes in at 45 degrees next to a station does shorten that station's name
-        let m = build(&mockup(), &g);
-        assert!(m.nodes.iter().any(|n| n.label_w < g.hit_w || n.below_w < g.hit_w));
-        // a lone chain has no diagonal: full width everywhere
-        let chain = build(&[(1, vec![]), (2, vec![1]), (3, vec![2])], &g);
-        assert!(chain.nodes.iter().all(|n| n.label_w == g.hit_w && n.below_w == g.hit_w));
+        // one step fanning out to many: all its lines share one rail (one x for every vertical run)
+        let mut fan = vec![(1, vec![])];
+        for i in 2..7 { fan.push((i, vec![1])); }
+        let m = build(&fan, &g);
+        let xs: std::collections::BTreeSet<i32> = m.edges.iter().filter(|e| e.path.len() == 4).map(|e| e.path[1].x as i32).collect();
+        assert_eq!(xs.len(), 1);
     }
 
     #[test]
-    fn rows_are_56_apart_by_default() {
+    fn rows_are_40_apart_by_default() {
         let m = build(&[(1, vec![]), (2, vec![]), (3, vec![])], &Geom::default());
         let ys: Vec<f32> = m.nodes.iter().map(|n| n.center.y).collect();
-        assert_eq!(ys[1] - ys[0], 56.0);
-        assert_eq!(ys[2] - ys[1], 56.0);
+        assert_eq!(ys[1] - ys[0], 40.0);
+        assert_eq!(ys[2] - ys[1], 40.0);
     }
 
     #[test]
@@ -528,8 +503,7 @@ mod tests {
         for (id, c) in [(1, 0), (2, 0), (3, 1), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2), (10, 3), (9, 4), (11, 5)] { assert_eq!(cr(&m, id).0, c, "step {id}"); }
         assert_eq!(m.parts, vec![(0, 0, 1), (1, 2, 2), (2, 3, 3), (3, 4, 5)]);
         assert_eq!(m.lines_through_stations(), vec![]);
-        assert_eq!(m.labels_on_lines(&g), vec![]);
-        for e in &m.edges { assert!(m.node(e.from).unwrap().center.x < m.node(e.to).unwrap().center.x, "{}->{}", e.from, e.to); }
+        for e in &m.edges { assert!(m.node(e.from).unwrap().hit.right() < m.node(e.to).unwrap().hit.left(), "{}->{}", e.from, e.to); }
         // a done step whose need isn't done moves into that need's part; a part with no step has no columns
         let m = build_parts(&[(1, vec![]), (2, vec![1])], &|id| if id == 2 { 0 } else { 3 }, &g);
         assert_eq!(m.parts, vec![(3, 0, 1)]);
