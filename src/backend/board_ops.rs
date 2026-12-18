@@ -76,6 +76,29 @@ pub(super) fn done_clause_j(board: &crate::board::Board, id: u32, judge: bool) -
     }
 }
 
+/// The context (tokens) a step chat of board `b` should stay under: its notes' `Context-cap:` line, else `board::DEFAULT_CONTEXT_CAP`; None = `off`.
+pub(super) fn step_cap(b: &crate::board::Board) -> Option<u64> { match b.context_cap { Some(0) => None, Some(n) => Some(n), None => Some(crate::board::DEFAULT_CONTEXT_CAP) } }
+
+/// Step `id`'s chat is told now to wrap up and hand the rest on (`cap_note`): its turn is running (`live`: a note sent between turns would
+/// start a new one), the context its latest call read is past the board's cap, it wasn't told before and the step isn't done (an old step's
+/// chat you talk to again is left alone). Some(the cap) = tell it.
+pub(super) fn cap_due(b: &crate::board::Board, id: u32, context: u64, live: bool, told: bool) -> Option<u64> {
+    if told || !live { return None; }
+    let cap = step_cap(b)?;
+    (context > cap && b.step(id).is_some_and(|s| s.status != crate::board::Status::Done)).then_some(cap)
+}
+
+/// The note a step chat past its board's cap gets in its running turn: wrap up, and hand what is left to a new step by `board::UNFINISHED`.
+/// The turn reads it at its next tool boundary, which may be after the work is all done: then it adds no step.
+pub(super) fn cap_note(b: &crate::board::Board, id: u32, context: u64, cap: u64) -> String {
+    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k this board allows one step, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. If the step's work is already all done, finish as its text says and add no new step. {}",
+        step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000, crate::board::UNFINISHED)
+}
+
+/// Step chats told about the cap in this run, until their chat-meta `capTold` write lands (a state pass may come first).
+static CAP_TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn cap_told(sid: &str) -> bool { CAP_TOLD.lock().unwrap().iter().any(|x| x == sid) || chat_meta(sid).get("capTold").is_some_and(|v| !v.is_null()) }
+
 /// What the reviewer is told about the files a step's chat changed (`list` of `n` paths). The list comes from its Edit/Write calls and a guess
 /// at shell commands, so it is only a lower bound: an `echo >>`, a script, a subagent or an MCP tool (Roblox Studio) changes files it never sees.
 pub(super) fn changed_fact(list: &str, n: usize) -> String {
@@ -229,6 +252,7 @@ impl Backend {
             if !r.is_empty() { view.resume_at.insert(path.clone(), r); }
         }
         drop(mem);
+        self.cap_watch(boards, chats);
         for (path, mins, usual) in slow {
             let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(path);
             let usual = if usual < 60 { "under a minute".to_string() } else { format!("about {} min", usual / 60) };
@@ -269,6 +293,31 @@ impl Backend {
               }
           } }
         (view, starts, continues, gate_work)
+    }
+
+    /// Step chats whose running turn just passed their board's context cap (`cap_due`) get one note in that turn (`Chat::nudge`, `cap_note`),
+    /// once per chat (chat-meta `capTold`). Called only by `board_auto_tick` past its PASSIVE check, so a read-only copy never sends. The chat
+    /// lock is held only to look and to write the stdin line (a channel send), never across the chat-meta write.
+    fn cap_watch(&self, boards: &HashMap<String, Arc<crate::board::Board>>, chats: &HashMap<String, HashMap<u32, (String, crate::board::ChatState)>>) {
+        for (path, b) in boards {
+            if step_cap(b).is_none() { continue; }
+            let Some(steps) = chats.get(path) else { continue };
+            for (id, (sid, _)) in steps {
+                let Some(c) = self.chats.get(sid) else { continue };
+                let look = |g: &crate::chat::Chat| cap_due(b, *id, g.turn_tokens.context, g.alive && g.busy && g.turn_tokens.open, false);
+                if look(&c.lock().unwrap()).is_none() || cap_told(sid) { continue; }
+                let sent = {
+                    let mut g = c.lock().unwrap();
+                    match look(&g) { Some(cap) => { let ctx = g.turn_tokens.context; g.nudge(&cap_note(b, *id, ctx, cap)).then(|| (g.session_id.clone(), ctx, cap)) } None => None }
+                };
+                let Some((now_sid, ctx, cap)) = sent else { continue };
+                let ids: Vec<String> = if &now_sid == sid { vec![now_sid] } else { vec![sid.clone(), now_sid] };
+                CAP_TOLD.lock().unwrap().extend(ids.iter().cloned());
+                self.job(move |_| chat_meta_set_many(&ids, json!({ "capTold": ctx })));
+                let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                self.toast(format!("{name}: step {}'s chat passed {}k of context (cap {}k); it was told to wrap up and hand the rest to a new step", b.step_ref(*id), ctx.div_ceil(1000), (cap + 500) / 1000), false);
+            }
+        }
     }
 
     /// The limit pause in effect right now, for a start the user just clicked.
@@ -955,5 +1004,28 @@ mod tests {
         assert!(q.starts_with("Step 7.2 (Quick replies 2/3): Two\n"), "{q}");
         let q = super::super::wrap_question("t", "A", &[(b.step_ref(7001), "One".into(), "Did it.".into())]);
         assert!(q.contains("Step 7.1: One\nDid it."), "{q}");
+    }
+
+    #[test]
+    fn context_cap_note_fires_once_past_the_cap_in_a_running_turn() {
+        let board = |notes: &str| { let b = crate::board::parse(&format!("# Board: t\n{notes}\n\n# Feature 7: Quick replies\n# Stage 1: A\n## [x] 1. One\nArea: X\n## [~] 2. Two\nArea: X\n")); assert!(b.errors.is_empty(), "{:?}", b.errors); b };
+        let (dflt, big, off) = (board(""), board("Context-cap: 200k"), board("Context-cap: off"));
+        // The cap: the default, the notes line, or none.
+        assert_eq!((step_cap(&dflt), step_cap(&big), step_cap(&off)), (Some(crate::board::DEFAULT_CONTEXT_CAP), Some(200_000), None));
+        // Past the cap in a running turn, not told yet: fires, with the cap.
+        assert_eq!(cap_due(&dflt, 7002, 150_001, true, false), Some(150_000));
+        assert_eq!(cap_due(&dflt, 7002, 150_000, true, false), None, "at the cap is not past it");
+        assert_eq!(cap_due(&big, 7002, 180_000, true, false), None, "the board's own cap");
+        assert_eq!(cap_due(&big, 7002, 200_001, true, false), Some(200_000));
+        assert_eq!(cap_due(&off, 7002, 900_000, true, false), None, "Context-cap: off");
+        // Once per chat; only in a running turn (between turns a note would start a new one); never for a step that is done or gone.
+        assert_eq!(cap_due(&dflt, 7002, 160_000, true, true), None, "told before");
+        assert_eq!(cap_due(&dflt, 7002, 160_000, false, false), None, "no turn running");
+        assert_eq!(cap_due(&dflt, 7001, 160_000, true, false), None, "a done step's chat you talk to again");
+        assert_eq!(cap_due(&dflt, 7009, 160_000, true, false), None, "not on the board");
+        // The note: the size, the cap, the step as written, the wrap-up and the board's rule for handing on, and no new step when all is done.
+        let n = cap_note(&dflt, 7002, 150_001, 150_000);
+        assert!(n.contains("board step 7.2 (Quick replies 2/2)") && n.contains("151k tokens") && n.contains("past the 150k") && !n.contains("7002"), "{n}");
+        assert!(n.contains("finish the edit under way, make sure it builds, commit what works") && n.contains("add no new step") && n.ends_with(crate::board::UNFINISHED), "{n}");
     }
 }
