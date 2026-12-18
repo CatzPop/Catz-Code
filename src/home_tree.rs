@@ -208,6 +208,7 @@ fn project_menu(ui: &mut Ui, out: &mut Vec<HomeAction>, path: &str, name: &str, 
     if ui.button("New chat here").clicked() { out.push(HomeAction::NewChat { project: Some(path.to_string()) }); ui.close(); }
     if ui.button("Add area…").clicked() { out.push(HomeAction::EditArea { project: path.to_string(), path: None }); ui.close(); }
     if ui.button("Rename…").clicked() { out.push(HomeAction::RenameProject { path: path.to_string(), name: name.to_string() }); ui.close(); }
+    if ui.button("MCP servers…").on_hover_text("Which of your own MCP servers this project's chats start (each one is a process per chat)").clicked() { out.push(HomeAction::ProjectMcp(path.to_string())); ui.close(); }
     // a project with no chats is sorted by last use: moving it would show nothing
     if movable {
         ui.separator();

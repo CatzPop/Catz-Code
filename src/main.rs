@@ -34,6 +34,7 @@ mod home_tree;
 #[allow(dead_code)]
 mod links;
 mod look;
+mod mcp;
 mod models;
 mod phone;
 mod plan;
