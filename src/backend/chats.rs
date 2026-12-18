@@ -117,7 +117,11 @@ fn ask_small(model: &str, system: &str, user: &str, max_tokens: u32) -> Option<S
 const ASIDE_PROMPT: &str = "Right now another copy of you is still working on this conversation's current task; the user just sent the last message while that work goes on, and the working copy reads it too. The last tool call above may look interrupted or cancelled: it is not, it is still running in the working copy, so never say it was interrupted, stopped or cancelled. You have no tools. Answer in 1-3 short sentences from what you already know: a question about progress gets a short status; a new request or a change gets a short note that it is noted and will be done after the current work. Never claim you did something new.";
 
 /// What the side call is asked: the message(s) sent into the running turn, as the user wrote them.
-pub(super) fn aside_question(texts: &[String]) -> String { texts.join("\n\n") }
+/// The fork's copy of the conversation ends in a synthetic "interrupted" tool result, and a system prompt alone doesn't stop a small
+/// model from repeating it (live run 2026-12-18), so the message says it too.
+pub(super) fn aside_question(texts: &[String]) -> String {
+    format!("[Sent while you are still working. The \"interrupted\" tool result above is only an artifact of this side view: that tool call is still running and its result is not in yet, and you are not going to run anything now. Don't mention interruption; just answer briefly.]\n\n{}", texts.join("\n\n"))
+}
 
 /// The side call's `--output-format json` answer: (reply, its cost in USD). None = an error or nothing said.
 pub(super) fn parse_aside(out: &str) -> Option<(String, f64)> {
