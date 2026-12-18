@@ -139,9 +139,7 @@ pub fn git_badge(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>)]
 pub const GIT_FILL: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2a);
 /// A count pill like `git_badge` whose parts each have their own colour, on `fill`. Returns its width.
 pub fn git_pill(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>, Color32)], fill: Color32, k: f32) -> f32 {
-    let font = semibold(10.0 * k);
-    let gs: Vec<Option<Arc<Galley>>> = parts.iter().map(|(_, n, c)| n.map(|n| p.layout_no_wrap(n.to_string(), font.clone(), *c))).collect();
-    let w: f32 = (10.0 + 8.0 * parts.len() as f32 + 2.0 * gs.iter().flatten().count() as f32 + 5.0 * (parts.len() as f32 - 1.0).max(0.0)) * k + gs.iter().flatten().map(|g| g.size().x).sum::<f32>();
+    let (gs, w) = git_pill_galleys(p, parts, k);
     let r = Rect::from_min_size(pos2(right - w, cy - 7.5 * k), vec2(w, 15.0 * k));
     p.rect_filled(r, 5.0 * k, fill);
     let mut x = r.min.x + 5.0 * k;
@@ -161,6 +159,15 @@ pub fn git_pill(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>, C
     }
     w
 }
+/// The count texts of a `git_pill` and the pill's width.
+fn git_pill_galleys(p: &Painter, parts: &[(Mark, Option<u32>, Color32)], k: f32) -> (Vec<Option<Arc<Galley>>>, f32) {
+    let font = semibold(10.0 * k);
+    let gs: Vec<Option<Arc<Galley>>> = parts.iter().map(|(_, n, c)| n.map(|n| p.layout_no_wrap(n.to_string(), font.clone(), *c))).collect();
+    let w: f32 = (10.0 + 8.0 * parts.len() as f32 + 2.0 * gs.iter().flatten().count() as f32 + 5.0 * (parts.len() as f32 - 1.0).max(0.0)) * k + gs.iter().flatten().map(|g| g.size().x).sum::<f32>();
+    (gs, w)
+}
+/// Width `git_pill` will take for `parts` (nothing painted).
+pub fn git_pill_w(p: &Painter, parts: &[(Mark, Option<u32>, Color32)], k: f32) -> f32 { git_pill_galleys(p, parts, k).1 }
 /// The parts of a project row's git pill, left to right (changed, to push, to pull, or a check when in sync) and its fill: grey, red-tinted when diverged.
 pub fn git_pill_parts(g: &GitLine) -> (Vec<(Mark, Option<u32>, Color32)>, Color32) {
     let diverged = g.ahead > 0 && g.behind > 0;
@@ -337,8 +344,10 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             (gs, w)
         };
         let (mut pills, mut pw) = pills_w(false);
-        // a narrow row: numbers only, so the name keeps ~60 px
-        if pills_right - pw - nx - chev_w - 8.0 * k < 60.0 * k { (pills, pw) = pills_w(true); }
+        // a narrow row: numbers only, so the name keeps ~60 px; narrower still: no pills (the dot keeps the colour, the hover lists the counts)
+        let name_short = |pw: f32| pills_right - pw - nx - chev_w - 8.0 * k < 60.0 * k;
+        if name_short(pw) { (pills, pw) = pills_w(true); }
+        if name_short(pw) { (pills, pw) = (vec![], 0.0); }
         let mut x = pills_right;
         for (g, c) in pills.into_iter().rev() {
             let w = g.size().x + 2.0 * PPILL_PAD * k;
@@ -455,15 +464,25 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let cy = r.center().y;
             let nx = r.min.x + 19.0 * k;
             let mut right = r.max.x - (5.0 + if hot { SIDE_DEL + 3.0 + if cb.del.is_some() || cb.close.is_some() { SIDE_DEL + 3.0 } else { 0.0 } } else { 0.0 }) * k; // the ✕ and "open beside" while hovered
-            // the number at the right end (odd model + spend, right-aligned so the names line up): the model goes first, then the number, when the name would get too little room
+            // measured first, so a narrow row drops the right things: the odd model, then the number, before the name (kept to ~90 px) and the wait words (~40 px) get cut
             let small = FontId::proportional(10.0 * k);
+            let small_w = |t: &str| if t.is_empty() { 0.0 } else { p.layout_no_wrap(t.to_string(), small.clone(), *DIM).size().x };
+            let chg = [(Mark::Dot, Some(cb.changed as u32), GIT_CHANGED)];
+            let badges_w = if cb.changed > 0 { git_pill_w(&p, &chg, k) + 5.0 * k } else { 0.0 } + if cb.credit { 14.0 * k } else { 0.0 } + if cb.unseen { 12.0 * k } else { 0.0 };
+            let (wait, wc) = row_wait(cb);
+            let wait_full = small_w(&wait);
+            let wait_min = if wait.is_empty() { 0.0 } else { wait_full.min(40.0 * k) + 7.0 * k };
+            let title_font = FontId::proportional(12.0 * k);
+            let title_w = p.layout_no_wrap(cb.title.clone(), title_font.clone(), *TEXT).size().x;
+            let name_min = title_w.min(90.0 * k);
             let spend_only = cb.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s).to_string()).unwrap_or_default();
             let mut num = row_spend(cb);
-            let num_w = |t: &str| if t.is_empty() { 0.0 } else { p.layout_no_wrap(t.to_string(), small.clone(), *DIM).size().x + 6.0 * k };
-            if right - nx - num_w(&num) < 110.0 * k { num = spend_only; }
-            if right - nx - num_w(&num) < 80.0 * k { num.clear(); }
+            let num_w = |t: &str| if t.is_empty() { 0.0 } else { small_w(t) + 6.0 * k };
+            let squeezed = |num: &str| right - nx - badges_w - num_w(num) - wait_min < name_min;
+            if squeezed(&num) { num = spend_only; }
+            if squeezed(&num) { num.clear(); }
             if !num.is_empty() { right -= rline(&p, right, cy, &num, small.clone(), alpha(*DIM, 0.85), 100.0 * k) + 6.0 * k; }
-            if cb.changed > 0 { right -= git_badge(&p, right, cy, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED, k) + 5.0 * k; }
+            if cb.changed > 0 { right -= git_pill(&p, right, cy, &chg, alpha(GIT_CHANGED, 0.14), k) + 5.0 * k; }
             if cb.credit {
                 // API credit chat: a gold diamond (hover says what it is)
                 let c0 = pos2(right - 5.0 * k, cy);
@@ -478,13 +497,17 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
                 ui.interact(Rect::from_center_size(c0, vec2(12.0, 12.0) * k), idb.with(("unseen", &cb.id)), Sense::hover()).on_hover_text("Finished, not looked at yet");
                 right -= 12.0 * k;
             }
-            let (wait, wc) = row_wait(cb);
-            if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, small.clone(), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 7.0 * k; }
-            // "8 agents" (dim) right after the name, when the name still gets ~60 px beside it
+            // the wait words: all the room the whole name leaves, and when both don't fit, up to ~45% of the row (never less than ~40 px)
+            if !wait.is_empty() {
+                let room = right - nx - 7.0 * k;
+                let ww = rline(&p, right, cy, &wait, small.clone(), wc, (room - title_w).max(room * 0.45).clamp(40.0 * k, wait_full.max(40.0 * k) + 1.0));
+                right -= ww + 7.0 * k;
+            }
+            // "8 agents" (dim) right after the name, when the name still gets its ~90 px beside it
             let agents = row_agents(cb);
-            let ag = (!agents.is_empty()).then(|| p.layout_no_wrap(agents, small.clone(), alpha(*DIM, 0.8))).filter(|g| right - nx - g.size().x - 7.0 * k >= 60.0 * k);
+            let ag = (!agents.is_empty()).then(|| p.layout_no_wrap(agents, small.clone(), alpha(*DIM, 0.8))).filter(|g| right - nx - g.size().x - 7.0 * k >= name_min);
             let name_room = right - nx - ag.as_ref().map_or(0.0, |g| g.size().x + 7.0 * k);
-            let tw = line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(*TEXT, 0.62) } else { *TEXT }, name_room.max(20.0 * k));
+            let tw = line(&p, nx, cy, &cb.title, title_font, if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(*TEXT, 0.62) } else { *TEXT }, name_room.max(20.0 * k));
             if let Some(g) = ag { let sz = g.size(); p.galley(pos2(nx + tw + 7.0 * k, cy - sz.y / 2.0), g, *DIM); }
         } else {
             let fill = if cb.failed { alpha(c, 0.07) } else { match cb.status { Status::Need => alpha(c, 0.07), Status::Work => alpha(c, 0.05), _ => alpha(c, 0.03) } };
