@@ -247,13 +247,54 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
     let pend: Vec<Value> = chat.as_ref().map(|c| c.pending.iter().map(pending_json).collect()).unwrap_or_default();
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
     let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));
+    let asides = chat.as_ref().map_or(&[][..], |c| c.asides.as_slice());
     // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
-    let key = feed_key(&(format!("{mtime}.{n}.{level:?}.{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64))
+    let key = feed_key(&(format!("{mtime}.{n}.{}.{level:?}", aside_sig(asides))
+        + &format!(".{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64))
         + &format!(".{}.{}.{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"), head["changes"]["touched"].as_array().map_or(0, |a| a.len()), head["changes"]["outOfScope"].as_array().map_or(0, |a| a.len()))));
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
-    let items: Vec<Value> = sum.iter().flat_map(|s| s.feed.iter()).map(|f| json!({
+    let items = feed_items(sum.as_ref().map_or(&[][..], |s| s.feed.as_slice()), asides);
+    Some(json!({ "head": head, "key": key, "items": items, "pend": pend }))
+}
+
+/// What of a chat's asides the feed shows (each one, and whether and how long its reply is), for the feed key.
+fn aside_sig(asides: &[crate::chat::Aside]) -> String {
+    asides.iter().map(|a| format!("{}:{}", a.id, a.reply.as_ref().map_or(0, |r| r.0.len() + 1))).collect::<Vec<_>>().join(",")
+}
+
+/// The feed's items for the page: the transcript plus the messages sent into the running turn and their quick side replies,
+/// placed like the PC's (`Backend::with_asides`): the reply is Claude's line right under your message.
+fn feed_items(feed: &[crate::transcript::FeedItem], asides: &[crate::chat::Aside]) -> Vec<Value> {
+    let mut feed = feed.to_vec();
+    Backend::with_asides(&mut feed, asides);
+    feed.iter().map(|f| json!({
         "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
         "t": f.text, "ts": f.ts, "done": f.done,
-    })).collect();
-    Some(json!({ "head": head, "key": key, "items": items, "pend": pend }))
+    })).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{Aside, AsideState};
+    use crate::transcript::FeedItem;
+
+    #[test]
+    fn side_reply_shows_under_its_message_and_moves_the_key() {
+        let it = |kind, text: &str, ts| FeedItem { kind, text: text.into(), ts, tool_id: None, done: true };
+        let feed = vec![it(FeedKind::User, "run the tests", 1000.0), it(FeedKind::Tool, "Bash: cargo test", 2000.0), it(FeedKind::Tool, "Read: x.rs", 9000.0)];
+        let mut a = Aside { id: 1, text: "how's it going?".into(), ts: 3000.0, state: AsideState::Asking, reply: None };
+        let asking = aside_sig(std::slice::from_ref(&a));
+        let items = feed_items(&feed, std::slice::from_ref(&a));
+        let ks: Vec<&str> = items.iter().map(|v| v["k"].as_str().unwrap_or("")).collect();
+        assert_eq!(ks, ["user", "tool", "user", "tool"], "the message shows at once, in time order");
+        assert_eq!(items[2]["t"], "how's it going?");
+        a.state = AsideState::Done; a.reply = Some(("Going well, running the tests.".into(), 4000.0));
+        assert_ne!(aside_sig(std::slice::from_ref(&a)), asking, "a reply coming in changes the feed key");
+        let items = feed_items(&feed, std::slice::from_ref(&a));
+        let ks: Vec<&str> = items.iter().map(|v| v["k"].as_str().unwrap_or("")).collect();
+        assert_eq!(ks, ["user", "tool", "user", "claude", "tool"], "the reply is Claude's line right under the message");
+        assert_eq!(items[3]["t"], "Going well, running the tests.");
+        assert_eq!(aside_sig(&[]), "", "no asides: the key part is empty");
+    }
 }

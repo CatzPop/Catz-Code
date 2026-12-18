@@ -300,7 +300,9 @@ pub struct FeedView {
 }
 
 /// A dashboard chat's live state, for the phone page.
-pub struct PhoneChat { pub alive: bool, pub busy: bool, pub pending: Vec<Pending>, pub queued: usize, pub mode: String, pub error: Option<String> }
+pub struct PhoneChat { pub alive: bool, pub busy: bool, pub pending: Vec<Pending>, pub queued: usize, pub mode: String, pub error: Option<String>,
+    /// Messages sent into the running turn and their quick side replies (the feed shows them like the PC's, `Backend::with_asides`).
+    pub asides: Vec<crate::chat::Aside> }
 
 #[derive(Clone, Debug)]
 pub struct Toast { pub text: String, pub error: bool, pub at: Instant }
@@ -674,7 +676,7 @@ impl Backend {
         self.phone_seen.store(now_ms() as u64, Ordering::Relaxed);
         let sum = self.transcripts.lock().unwrap().summarize(id, 80, 6000);
         let chat = self.chats.get(id).map(|c| { let g = c.lock().unwrap();
-            PhoneChat { alive: g.alive, busy: g.busy, pending: g.pending.clone(), queued: g.queue.len(), mode: g.permission_mode.clone(), error: g.error.clone() } });
+            PhoneChat { alive: g.alive, busy: g.busy, pending: g.pending.clone(), queued: g.queue.len(), mode: g.permission_mode.clone(), error: g.error.clone(), asides: g.asides.clone() } });
         (sum, chat)
     }
     /// A chat's subagents for the phone's chat view (the same list the PC's open chat shows).
