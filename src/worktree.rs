@@ -20,6 +20,8 @@ pub enum Merged {
 
 pub fn branch_name(step: u32) -> String { format!("board/{step}") }
 pub fn dir(project: &Path, step: u32) -> PathBuf { project.join(".worktrees").join(format!("board-{step}")) }
+/// Step `step` as written on the board ("7.2" for internal id 7002, "124"), for text people read; the branch and folder keep the id.
+fn written(step: u32) -> String { if step < 1000 { step.to_string() } else { format!("{}.{}", step / 1000, step % 1000) } }
 
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
     let mut c = Command::new("git");
@@ -113,7 +115,7 @@ pub fn merge(project: &Path, step: u32) -> Result<Merged, String> {
     }
     if is_ancestor(project, &branch, "HEAD") { return Ok(Merged::UpToDate); }
     let ff = is_ancestor(project, "HEAD", &branch);
-    let msg = format!("Merge board step {step}");
+    let msg = format!("Merge board step {}", written(step));
     let args: Vec<&str> = if ff { vec!["merge", "--ff-only", &branch] } else { vec!["merge", "--no-ff", "--no-edit", "-m", &msg, &branch] };
     let (ok, out, err) = git(project, &args)?;
     if ok { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
@@ -330,6 +332,16 @@ mod tests {
         assert!(p.join("b.txt").exists() && p.join("c.txt").exists());
         assert_eq!(git_ok(&p, &["log", "-1", "--format=%s"]).unwrap(), "Merge board step 2");
         assert_eq!(remove_merged(&p, 2), Cleanup::Removed);
+        // A step of a feature: the message says the written ref (7.2), the branch keeps the internal id.
+        let wt = create(&p, 7002).unwrap();
+        assert!(wt.ends_with("board-7002"));
+        std::fs::write(wt.join("d.txt"), "d\n").unwrap();
+        commit(&wt, "add d");
+        std::fs::write(p.join("e.txt"), "e\n").unwrap();
+        commit(&p, "add e");
+        assert_eq!(merge(&p, 7002).unwrap(), Merged::Merge);
+        assert_eq!(git_ok(&p, &["log", "-1", "--format=%s"]).unwrap(), "Merge board step 7.2");
+        assert!(branch_exists(&p, "board/7002"));
         cleanup(&p);
     }
 

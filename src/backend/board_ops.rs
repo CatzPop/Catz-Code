@@ -45,6 +45,21 @@ pub(super) fn step_run_dir(project: &str, id: u32) -> String {
     if board.step(id).is_some_and(|s| s.worktree) && wt.is_dir() { wt.to_string_lossy().into_owned() } else { project.to_string() }
 }
 
+/// Step `id` as written in the file ("7.2", "124") where no board is at hand: `Board::step_ref`, which a board with no feature headings
+/// agrees with because ids from 1000 up only exist under a `# Feature` (feature*1000 + n).
+pub(super) fn sref(id: u32) -> String { if id < 1000 { id.to_string() } else { format!("{}.{}", id / 1000, id % 1000) } }
+/// A list of steps as written ("7.2, 7.3, 124").
+pub(super) fn srefs(ids: &[u32]) -> String { ids.iter().map(|i| sref(*i)).collect::<Vec<_>>().join(", ") }
+/// Step `id` as prompts and toasts name it: "7.2 (Quick replies 2/3)" for a step of a feature, the written number alone ("124") for one
+/// above every feature heading. The internal id (7002) never shows.
+pub(super) fn step_name(board: &crate::board::Board, id: u32) -> String {
+    if board.feature_of(id).is_some() && board.step(id).is_some() { format!("{} ({})", board.step_ref(id), board.step_label(id)) } else { board.step_ref(id) }
+}
+/// Step `id`'s heading with status `mark` as it reads in the file: "`## [x] 2.` (the one under `# Feature 7`)" for step 7.2, "`## [x] 124.`".
+pub(super) fn heading_text(board: &crate::board::Board, id: u32, mark: char) -> String {
+    match board.feature_of(id) { Some(f) => format!("`## [{mark}] {}.` (the one under `# Feature {}`)", id % 1000, f.num), None => format!("`## [{mark}] {id}.`") }
+}
+
 /// What a step's chat is told about finishing: with a check the dashboard marks the step done once it passes, else the chat marks it.
 pub(super) fn done_clause(board: &crate::board::Board, id: u32) -> String { done_clause_j(board, id, judge_on()) }
 /// `done_clause` with the reviewer on or off (`judge`): with it no chat ticks its own step off, and its last message is what gets read.
@@ -59,7 +74,7 @@ pub(super) fn done_clause_j(board: &crate::board::Board, id: u32, judge: bool) -
     match board.check_for(id) {
         Some(cmd) => format!("When it's finished and verified, stop: the dashboard runs `{cmd}` itself and marks the step done when it passes, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).{report}"),
         None if judge => format!("When it's finished and verified, stop: the dashboard marks the step done itself, so don't change its heading in {rel} (the last paragraph is for a step you can't finish).{report}"),
-        None => format!("When it's finished and verified, change its heading in {rel} from `## [~] {id}.` to `## [x] {id}.`."),
+        None => format!("When it's finished and verified, change its heading in {rel} from `## [~] {}.` to {}.", if board.feature_of(id).is_some() { id % 1000 } else { id }, heading_text(board, id, 'x')),
     }
 }
 
@@ -83,7 +98,7 @@ pub(super) fn scope_facts(board: &crate::board::Board, id: u32, out: &[String]) 
     let (mut owned, mut free) = (vec![], vec![]);
     for f in out.iter().take(40) {
         let owners: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status != Status::Done && s.files.as_ref().is_some_and(|fl| crate::gate::in_scope(f, fl)))
-            .map(|s| format!("step {} ({}, {})", s.id, s.title, if s.status == Status::Working { "in progress" } else { "to do" })).collect();
+            .map(|s| format!("step {} ({}, {})", board.step_ref(s.id), s.title, if s.status == Status::Working { "in progress" } else { "to do" })).collect();
         if owners.is_empty() { free.push(f.clone()); } else { owned.push(format!("{f} -> {}", owners.join(" and "))); }
     }
     let mut v = vec![];
@@ -223,7 +238,7 @@ impl Backend {
         }
         for (path, ids) in &lost {
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
-            self.toast(format!("{name}: the board's check for step {} never reported back; \"Re-run check\" runs it again", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")), true);
+            self.toast(format!("{name}: the board's check for step {} never reported back; \"Re-run check\" runs it again", srefs(ids)), true);
             // As after "Stop check": a step its chat had ticked off is open again, its work unproven, so nothing after it starts.
             let (path, ids) = (path.clone(), ids.clone());
             self.job(move |b| {
@@ -238,10 +253,10 @@ impl Backend {
         if self.extras_flag.load(Ordering::Relaxed) {
             for (path, i) in wrap_asks {
                 let (Some(b), Some(stage)) = (boards.get(&path), boards.get(&path).and_then(|b| b.stages.get(i))) else { continue };
-                let steps: Vec<(u32, String, String)> = stage.steps.iter().filter_map(|id| b.step(*id)).map(|st| {
+                let steps: Vec<(String, String, String)> = stage.steps.iter().filter_map(|id| b.step(*id)).map(|st| {
                     let sess = chats.get(&path).and_then(|c| c.get(&st.id)).and_then(|c| sessions.iter().find(|s| s.session_id == c.0));
                     let note = sess.and_then(|s| s.recap.clone()).or_else(|| sess.and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(&s.session_id, 8, 900, Duration::from_secs(20))).and_then(|x| x.reply_end.as_deref().map(|r| clip(r, 700)))).unwrap_or_default();
-                    (st.id, st.title.clone(), note)
+                    (b.step_ref(st.id), st.title.clone(), note)
                 }).collect();
                 let q = wrap_question(b.intro.lines().next().unwrap_or("").trim_start_matches("Board:").trim(), if stage.title.is_empty() { "(untitled)" } else { &stage.title }, &steps);
                 self.extras.lock().unwrap().get_or_queue(ExtraKind::Wrap, &wrap_id(path.as_str(), b, i), reply_key(&q), true, || q.clone());
@@ -366,7 +381,7 @@ impl Backend {
                         };
                         per = run_parts(&ids, &owners, &triage);
                     }
-                    let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+                    let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.", srefs(&ids)));
                     slot.armed = false;
                     b.job(move |b| b.board_run_result(&project, seq, &run.command, r, per, note));
                 });
@@ -474,10 +489,10 @@ impl Backend {
             None => {}
         }
         if !r.files.is_empty() { facts.push(format!("Project files the output names: {}", list(&r.files))); }
-        let others: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status == Status::Working).map(|s| format!("step {} ({}){}", s.id, s.title, s.files.as_ref().filter(|f| !f.is_empty()).map(|f| format!(", files: {}", f.join(", "))).unwrap_or_default())).collect();
+        let others: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status == Status::Working).map(|s| format!("step {} ({}){}", board.step_ref(s.id), s.title, s.files.as_ref().filter(|f| !f.is_empty()).map(|f| format!(", files: {}", f.join(", "))).unwrap_or_default())).collect();
         facts.push(if others.is_empty() { "Other steps in progress in this repo: none.".to_string() } else { format!("Other steps in progress in this repo: {}", others.join("; ")) });
         let what = match &r.outcome { Outcome::Exited(c) => format!("exited with code {c}"), Outcome::TimedOut => format!("did not finish within {} minutes and was stopped", crate::gate::timed_out_mins(r)), Outcome::NotStarted(m) => format!("could not start: {m}") };
-        ask_triage(&triage_question(id, &step.title, command, &what, &r.tail, &facts))
+        ask_triage(&triage_question(step_name(&board, id), &step.title, command, &what, &r.tail, &facts))
     }
 
     /// The reviewer's word on step `id`, whose chat finished and whose check just passed. Blocks on one API call: the check's thread only.
@@ -510,25 +525,25 @@ impl Backend {
         if let Some(n) = sid.as_ref().and_then(|s| snap.uncommitted.get(s)).filter(|n| **n > 0) { facts.push(format!("{n} of the files it changed are not committed yet.")); }
         facts.push(heading_fact(step.status));
         // A follow-up that is already finished still took the leftover work over.
-        let follow: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.needs.as_ref().is_some_and(|n| n.contains(&id))).map(|s| format!("{} ({}){}", s.id, s.title, if s.status == Status::Done { ", already done" } else { "" })).collect();
+        let follow: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.needs.as_ref().is_some_and(|n| n.contains(&id))).map(|s| format!("{} ({}){}", board.step_ref(s.id), s.title, if s.status == Status::Done { ", already done" } else { "" })).collect();
         facts.push(if follow.is_empty() { "Follow-up steps on the board that need this one: none.".to_string() } else { format!("Follow-up steps on the board that need this one: {}", follow.join("; ")) });
         if self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).is_some_and(|g| g.attempt.asks > 0) { facts.push("The reviewer objected to this step once before; its chat was asked to finish the step or explain, and the last message is its answer.".to_string()); }
         let told = sum.as_ref().and_then(|s| s.told.as_deref());
         let earlier = sum.as_ref().and_then(|s| Some((s.last_user_prompt.as_deref()?, s.reply_before.as_deref()?)));
-        let v = ask_judge(&judge_question(id, &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), told, earlier, &facts));
+        let v = ask_judge(&judge_question(step_name(&board, id), &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), told, earlier, &facts));
         match v {
             // The chat gets the reviewer's doubt first (`gate::MAX_ASKS`), unless it said itself that it waits on the user.
             V::Review(why) if !told.is_some_and(|t| t.starts_with("reply") || t.starts_with("decision")) => Some(V::Doubt(why)),
-            V::Unavailable(why) if vouched => { self.toast(format!("Board step {id} was not reviewed ({why}); it goes by its check alone"), true); None }
+            V::Unavailable(why) if vouched => { self.toast(format!("Board step {} was not reviewed ({why}); it goes by its check alone", step_name(&board, id)), true); None }
             v => Some(v),
         }
     }
 
-    /// Stop the automation on a step for the user, and say so.
-    pub(super) fn board_gate_pause(&self, project: &str, id: u32, why: &str) {
+    /// Stop the automation on a step of `board` for the user, and say so.
+    pub(super) fn board_gate_pause(&self, project: &str, board: &crate::board::Board, id: u32, why: &str) {
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_pause(id, why, now_ms()); }
         self.board_checks_save();
-        self.toast(format!("Board step {id} needs you: {why}"), true);
+        self.toast(format!("Board step {} needs you: {why}", step_name(board, id)), true);
     }
 
     /// Carry out what `gate::decide` said about step `id` (job worker).
@@ -540,7 +555,7 @@ impl Backend {
         if matches!(action, A::Fix { .. } | A::Ask { .. } | A::Retry { .. }) && self.board_pause_now().is_some() {
             // (A doubt that was never sent isn't used up: "Re-run check" asks the chat then.)
             if matches!(action, A::Ask { .. }) { if let Some(g) = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| m.gates.get_mut(&id)) { g.attempt.asks = g.attempt.asks.saturating_sub(1); } }
-            self.board_gate_pause(project, id, "the plan limit is nearly used up; use \"Fix it\" or \"Re-run check\" when it has reset");
+            self.board_gate_pause(project, &board, id, "the plan limit is nearly used up; use \"Fix it\" or \"Re-run check\" when it has reset");
             return;
         }
         match action {
@@ -559,11 +574,11 @@ impl Backend {
                 match blocked {
                     Some(why) => {
                         if step.status == Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } }
-                        self.board_gate_pause(project, id, &why);
+                        self.board_gate_pause(project, &board, id, &why);
                     }
                     None => {
                         if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { self.toast(e, true); } }
-                        if step.worktree { self.toast(format!("Step {id}: {} merged into the main tree", crate::worktree::branch_name(id)), false); }
+                        if step.worktree { self.toast(format!("Step {}: {} merged into the main tree", step_name(&board, id), crate::worktree::branch_name(id)), false); }
                     }
                 }
             }
@@ -573,8 +588,8 @@ impl Backend {
                 if step.status != Status::Working { if let Err(e) = crate::board::set_status(project, id, Status::Working) { self.toast(e, true); } }
                 let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
                 match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(&step_run_dir(project, id)), None, None, vec![], None, false)) {
-                    None => self.board_gate_pause(project, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
-                    Some(Err(e)) => self.board_gate_pause(project, id, &format!("the fix could not be sent: {e}")),
+                    None => self.board_gate_pause(project, &board, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
+                    Some(Err(e)) => self.board_gate_pause(project, &board, id, &format!("the fix could not be sent: {e}")),
                     Some(Ok(_)) => {}
                 }
             }
@@ -585,9 +600,9 @@ impl Backend {
                     Some((cmd, Some(r))) if !r.passed() => format!("An earlier attempt at this step did not pass its check `{cmd}`. Start from what is in the repo (git status, git diff) and don't redo finished work. Last check output:\n```\n{}\n```", r.tail),
                     _ => "An earlier attempt at this step stopped early. Start from what is in the repo (git status, git diff) and don't redo finished work.".to_string(),
                 };
-                if !self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra)) { self.board_gate_pause(project, id, "the retry could not be started"); }
+                if !self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra)) { self.board_gate_pause(project, &board, id, "the retry could not be started"); }
             }
-            A::Pause { reason } => self.board_gate_pause(project, id, &reason),
+            A::Pause { reason } => self.board_gate_pause(project, &board, id, &reason),
             A::WaitForSiblings => {}
             // The failure looked like nothing in the code: the same check once more (the gate is already back to "running").
             A::Recheck => {
@@ -613,10 +628,10 @@ impl Backend {
             let Some(step) = board.step(id) else { return };
             // A worktree step with no check "re-runs" its merge.
             // ...and with a reviewer, a step with no check is read again.
-            let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {id} has no check"), false); return };
+            let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {} has no check", step_name(&board, id)), false); return };
             // `Checks: shared`: the check waits its turn (the next look at the board starts the run).
             let shared = board.shared_checks && !command.trim().is_empty();
-            if shared && step.status == crate::board::Status::Todo { b.toast(format!("Step {id} is to do: start it first, its check runs when its chat finishes"), false); return; }
+            if shared && step.status == crate::board::Status::Todo { b.toast(format!("Step {} is to do: start it first, its check runs when its chat finishes", step_name(&board, id)), false); return; }
             {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
@@ -690,8 +705,9 @@ impl Backend {
     pub fn board_resolve_sel(&self, project: &str, id: u32, mode: Option<String>, model: Option<String>, select: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         // Its chat finished and its check or review is under way: the dashboard ticks it off itself (a resolve here only doubled the work).
-        let pending = { let snap = self.snapshot.read().unwrap(); snap.board_tasks.get(project).and_then(|t| t.get(&id)).is_some_and(|t| crate::board::check_pending(t.state, snap.board_auto.checks.get(project).and_then(|c| c.get(&id)))) };
-        if pending { self.toast(format!("Step {id}'s check or review is under way; the dashboard ticks it off when it passes"), false); return; }
+        let pending = { let snap = self.snapshot.read().unwrap(); snap.board_tasks.get(project).and_then(|t| t.get(&id)).is_some_and(|t| crate::board::check_pending(t.state, snap.board_auto.checks.get(project).and_then(|c| c.get(&id))))
+            .then(|| snap.boards.get(project).map_or_else(|| sref(id), |bd| step_name(bd, id))) };
+        if let Some(name) = pending { self.toast(format!("Step {name}'s check or review is under way; the dashboard ticks it off when it passes"), false); return; }
         // A second tap (PC, phone) soon after the first: one resolve chat per step (three were once started for one step within a minute).
         // Looked at and recorded on the job worker, where taps run in order: only a chat that really started counts.
         static LAST: std::sync::OnceLock<Mutex<HashMap<(String, u32), Instant>>> = std::sync::OnceLock::new();
@@ -699,16 +715,16 @@ impl Backend {
         self.job(move |b| {
             let key = (project.clone(), id);
             let recent = |t: &Instant| t.elapsed() < Duration::from_secs(RESOLVE_AGAIN_SECS);
-            if LAST.get_or_init(Default::default).lock().unwrap().get(&key).is_some_and(recent) { b.toast(format!("A resolve chat for step {id} was just started"), false); return; }
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
-            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            if LAST.get_or_init(Default::default).lock().unwrap().get(&key).is_some_and(recent) { b.toast(format!("A resolve chat for step {} was just started", step_name(&board, id)), false); return; }
+            let Some(step) = board.step(id) else { b.toast(format!("Step {} isn't on the board any more", board.step_ref(id)), true); return };
             let rel = crate::board::REL_PATH;
-            let text = format!("Resolve board step {id}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
+            let text = format!("Resolve board step {}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
                 Your job is to get it resolved: look at the repo (git status, git log, the files this step names) and check what is really finished. \
                 If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. \
-                When the step is truly done, change its heading in {rel} to `## [x] {id}.`. {}",
-                step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, crate::board::UNFINISHED);
+                When the step is truly done, change its heading in {rel} to {}. {}",
+                step_name(&board, id), step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, heading_text(&board, id, 'x'), crate::board::UNFINISHED);
             match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), select) {
                 Ok(sid) => {
                     { let mut last = LAST.get_or_init(Default::default).lock().unwrap(); last.retain(|_, t| recent(t)); last.insert(key, Instant::now()); }
@@ -732,10 +748,10 @@ impl Backend {
         self.job(move |b| {
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
-            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            let Some(step) = board.step(id) else { b.toast(format!("Step {} isn't on the board any more", board.step_ref(id)), true); return };
             // A second tap (PC, phone) while the first start was still on its way: the file already says [~] by now (jobs run in order).
             let busy = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou));
-            if step.status != crate::board::Status::Todo || busy { b.toast(format!("Step {id} is already started"), false); return; }
+            if step.status != crate::board::Status::Todo || busy { b.toast(format!("Step {} is already started", step_name(&board, id)), false); return; }
             b.board_start_now(&project, &board, step, mode, model, true);
             b.wake();
         });
@@ -766,7 +782,7 @@ impl Backend {
                 let Some(step) = board.step(id).filter(|s| s.status == crate::board::Status::Todo && !busy(s.id)) else { continue };
                 let active = |y: u32| started.contains(&y) || (loud && (busy(y) || board.step(y).is_some_and(|s| s.status == crate::board::Status::Working)));
                 if let Some((y, f)) = board.holders_with(id, &active, &|_| false).into_iter().next() {
-                    if loud { b.toast(format!("Step {id} waits on {y}: {f}"), false); }
+                    if loud { b.toast(format!("Step {} waits on {}: {f}", board.step_ref(id), board.step_ref(y)), false); }
                     continue;
                 }
                 b.board_start_now(&project, &board, step, mode, model, false);
@@ -784,11 +800,12 @@ impl Backend {
         self.job(move |b| {
             let raw = std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default();
             let board = crate::board::parse(&raw);
-            let Some(step) = board.step(id) else { b.toast(format!("Step {id} isn't on the board any more"), true); return };
+            let Some(step) = board.step(id) else { b.toast(format!("Step {} isn't on the board any more", board.step_ref(id)), true); return };
             let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
             match session {
                 Some(sid) => {
-                    let text = format!("Carry on with board step {id} ({}) from where you stopped. {} {}", step.title, done_clause(&board, id), crate::board::UNFINISHED);
+                    let what = if board.feature_of(id).is_some() { format!("{}: {}", board.step_label(id), step.title) } else { step.title.clone() };
+                    let text = format!("Carry on with board step {} ({what}) from where you stopped. {} {}", board.step_ref(id), done_clause(&board, id), crate::board::UNFINISHED);
                     match b.chat_send_now(Some(&sid), &text, &[], Some(&step_run_dir(&project, id)), None, None, vec![], None, false) {
                         Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
                         Err(e) => b.toast(e, true),
@@ -810,12 +827,13 @@ impl Backend {
     pub(super) fn board_start_now_e(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool, effort: Option<String>, extra: Option<&str>) -> bool {
         let stage = board.stage_of(step.id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
         let (id, rel) = (step.id, crate::board::REL_PATH);
-        let text = format!("Board step {id}: {}\n\n{}\n\n---\nThis is step {id} of the project board ({rel}). Do this step only. {} {}{}",
-            step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, done_clause(board, id), crate::board::UNFINISHED,
+        let place = board.feature_of(id).map(|f| format!(", step {} under `# Feature {}`", id % 1000, f.num)).unwrap_or_default();
+        let text = format!("Board step {}: {}\n\n{}\n\n---\nThis is step {} of the project board ({rel}{place}). Do this step only. {} {}{}",
+            step_name(board, id), step.title, if step.body.is_empty() { "(No details were written for this step: work it out from the title and the rest of the board.)" } else { &step.body }, board.step_ref(id), done_clause(board, id), crate::board::UNFINISHED,
             extra.map(|e| format!("\n\n{e}")).unwrap_or_default());
         let gate_retry = effort.is_some();
         // A `Worktree: yes` step runs in its own worktree (made now, or reused); where that can't be done the step doesn't start.
-        let dir = match step_dir(project, step) { Ok(d) => d, Err(e) => { self.toast(format!("Step {id} can't start in a worktree: {e}"), true); return false; } };
+        let dir = match step_dir(project, step) { Ok(d) => d, Err(e) => { self.toast(format!("Step {} can't start in a worktree: {e}", step_name(board, id)), true); return false; } };
         let text = if step.worktree { format!("{text}\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { text };
         match self.chat_send_now_e(None, &text, &[], Some(&dir), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select) {
             // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
@@ -907,5 +925,31 @@ mod tests {
         // A run stopped at its limit: the same word for every step.
         let t = Triage::Flaky("timed out after 25 minutes".into());
         assert!(view(run_parts(&[4, 5], &[4, 5], &HashMap::from([(4, t.clone()), (5, t.clone())]))).iter().all(|p| p.1 == Some(t.clone()) && !p.2));
+    }
+
+    #[test]
+    fn prompts_and_toasts_name_the_written_ref() {
+        let b = crate::board::parse("# Board: t\n\n## [ ] 124. Old\nArea: X\n\n# Feature 7: Quick replies\n# Stage 1: A\n## [x] 1. One\nArea: X\n## [~] 2. Two\nArea: X\n## [ ] 10. Ten\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!(step_name(&b, 7002), "7.2 (Quick replies 2/3)");
+        assert_eq!(step_name(&b, 7010), "7.10 (Quick replies 3/3)");
+        assert_eq!(step_name(&b, 124), "124", "a step above every feature heading has no label");
+        assert_eq!(step_name(&b, 9001), "9.1", "a step that isn't on the board still reads as written");
+        assert_eq!((sref(7002), sref(124), srefs(&[7002, 124, 7010])), ("7.2".to_string(), "124".to_string(), "7.2, 124, 7.10".to_string()));
+        assert_eq!(heading_text(&b, 7002, 'x'), "`## [x] 2.` (the one under `# Feature 7`)");
+        assert_eq!(heading_text(&b, 124, 'x'), "`## [x] 124.`");
+        // Without a reviewer a step with no check ticks itself off: by the heading as it is written in the file, never the internal id.
+        let c = done_clause_j(&b, 7002, false);
+        assert!(c.contains("from `## [~] 2.` to `## [x] 2.` (the one under `# Feature 7`)") && !c.contains("7002"), "{c}");
+        assert!(done_clause_j(&b, 124, false).contains("from `## [~] 124.` to `## [x] 124.`"));
+        // The board-guard hook keys on this phrase for steps the dashboard marks done itself.
+        assert!(done_clause_j(&b, 7002, true).contains("don't change its heading"));
+        // Facts for the reviewer and the triage call name other steps as written too.
+        let f = scope_facts(&b, 124, &["src/x.rs".to_string()]);
+        assert!(f.iter().all(|l| !l.contains("7002")));
+        let q = super::super::judge_question(step_name(&b, 7002), "Two", "", None, None, None, &[]);
+        assert!(q.starts_with("Step 7.2 (Quick replies 2/3): Two\n"), "{q}");
+        let q = super::super::wrap_question("t", "A", &[(b.step_ref(7001), "One".into(), "Did it.".into())]);
+        assert!(q.contains("Step 7.1: One\nDid it."), "{q}");
     }
 }
