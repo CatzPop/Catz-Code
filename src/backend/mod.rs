@@ -154,7 +154,10 @@ pub struct Snapshot {
     pub project_used: Arc<HashMap<String, f64>>,
     /// The user's own MCP servers (`~/.claude.json` top level) and, per project path, the ones its dashboard chats start (`mcp.rs`).
     pub mcp_servers: Vec<String>,
-    pub mcp_on: HashMap<String, Vec<String>>,
+    /// Project path -> server -> On / Off (absent = Auto).
+    pub mcp_set: crate::mcp::Choices,
+    /// Transcript folder -> server tool prefix -> MCP calls in the last 30 days (None = not counted yet).
+    pub mcp_used: Option<Arc<HashMap<String, HashMap<String, u32>>>>,
 }
 
 /// What one chat changed: every path it touched (project-relative, lower case, `/`) and the ones its step's `Files:` line doesn't cover.
@@ -562,6 +565,16 @@ impl Backend {
                 *b.history_sessions.lock().unwrap() = Arc::new(h.per_session());
                 b.poke();
                 std::thread::sleep(Duration::from_secs(if b.visible.load(Ordering::Relaxed) { 30 } else { 120 }));
+            }
+        }); }
+        // MCP calls per project (`mcp.rs` Auto): the first pass reads the last 30 days of transcripts, then only appended bytes, every 5 minutes.
+        if !PASSIVE.load(Ordering::Relaxed) { let b = self.clone(); std::thread::spawn(move || {
+            crate::util::background_priority();
+            loop {
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                crate::mcp::refresh_usage(true);
+                b.poke();
+                for _ in 0..60 { if b.quitting.load(Ordering::Relaxed) { return; } std::thread::sleep(Duration::from_secs(5)); }
             }
         }); }
         // Shell commands per chat (`console.rs`): parsed from the transcript tail, live output read from the task files.

@@ -509,19 +509,22 @@ impl Backend {
         self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), deny_mcp: self.deny_mcp_for(cwd), on_remap: Some(on_remap) }, on_change)
     }
 
-    /// User-scope MCP servers a chat started in `cwd` must not load: all but the ones its project ticked (`mcp.rs`).
+    /// User-scope MCP servers a chat started in `cwd` must not load: the project's Off ones and the Auto ones it hasn't used lately (`mcp.rs`).
     pub(super) fn deny_mcp_for(&self, cwd: &str) -> Vec<String> {
+        let all: Vec<String> = self.snapshot.read().unwrap().projects.iter().map(|p| p.path.clone()).collect();
         let project = project_key(&self.snapshot.read().unwrap().projects, cwd);
-        let on = project.as_deref().map(|p| crate::mcp::enabled_for(&crate::mcp::load_choices(), p)).unwrap_or_default();
-        crate::mcp::denied(&crate::mcp::user_servers(), &on, project.as_deref())
+        let Some(p) = project.as_deref() else { return vec![] };
+        let set = crate::mcp::set_for(&crate::mcp::load_choices(), p);
+        let calls = crate::mcp::calls_for(crate::mcp::used().as_ref(), p, &all.iter().map(String::as_str).collect::<Vec<_>>());
+        crate::mcp::denied(&crate::mcp::user_servers(), &set, calls.as_ref(), Some(p))
     }
 
-    /// Tick the user MCP servers a project's chats start. Running chats keep theirs until they start again (close it and type to it).
-    pub fn set_project_mcp(&self, project: &str, on: Vec<String>) {
+    /// Set a project's MCP servers: server -> On (true) / Off (false); servers left out are Auto. Running chats keep theirs until they start again.
+    pub fn set_project_mcp(&self, project: &str, set: HashMap<String, bool>) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
         self.job(move |b| {
-            match crate::mcp::set_enabled(&project, &on) {
+            match crate::mcp::save_set(&project, &set) {
                 Ok(()) => {
                     let cwds: Vec<String> = b.chats.all().iter().filter_map(|c| { let g = c.lock().unwrap(); g.alive.then(|| g.cwd.clone()) }).collect();
                     let projects = b.snapshot.read().unwrap().projects.clone();
