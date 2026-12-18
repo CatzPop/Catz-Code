@@ -16,7 +16,7 @@ pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String,
     /// A tab's label in the inspector is held down: the start of a possible drag (`ui::dock::Drag`); dropped, that tab of that chat becomes a pane.
     TearTab(String, crate::home_layout::Tab) }
 
-/// The sidebar's "A- [slider] A+" row: the size factor as a percentage from 100 to 180. True while it changes.
+/// Settings' "A- [slider] A+" row for the sidebar's text size: the size factor as a percentage from 100 to 180. True while it changes.
 pub fn size_row(ui: &mut egui::Ui, scale: &mut f32) -> bool {
     let mut pct = (hl::Dims::clamp_scale(*scale) * 100.0).round();
     let mut changed = false;
@@ -32,12 +32,15 @@ pub fn size_row(ui: &mut egui::Ui, scale: &mut f32) -> bool {
     changed
 }
 
-/// The sidebar column's body: the tree in a scroll area, and (tree mode) the size row under it.
+/// Ctrl + mouse wheel: the text size factor times what the wheel asks (egui's smoothed zoom), damped to about 10 % a notch.
+pub fn wheel_scale(scale: f32, zoom: f32) -> f32 { if zoom == 1.0 || !zoom.is_finite() || zoom <= 0.0 { scale } else { hl::Dims::clamp_scale(scale * zoom.powf(0.4)) } }
+
+/// The sidebar column's body: the tree in a scroll area. Tree mode: Ctrl + mouse wheel over it changes its text size
+/// (`scale`, saved in ui-prefs by the app; the same factor as ••• › Text size and Settings). Not covered by a selftest (needs the wheel).
 fn tree_body(ui: &mut egui::Ui, l: &hl::Layout, st: &mut HomeState, scale: &mut f32, acts: &mut Vec<HomeAction>, side: bool) {
-    let foot = if side { 32.0 } else { 0.0 };
+    if side && ui.rect_contains_pointer(ui.max_rect()) { *scale = wheel_scale(*scale, ui.input(|i| i.zoom_delta())); }
     let sa = if side { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
-    sa.id_salt("home-tree").auto_shrink([false, false]).max_height((ui.available_height() - foot).max(40.0)).show(ui, |ui| { acts.extend(crate::home_tree::show(ui, l, st)); });
-    if side { egui::Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| { size_row(ui, scale); }); }
+    sa.id_salt("home-tree").auto_shrink([false, false]).max_height(ui.available_height().max(40.0)).show(ui, |ui| { acts.extend(crate::home_tree::show(ui, l, st)); });
 }
 
 /// What the app draws inside the home view: its part of the top bar, the whole dock (sidebar + every docked pane, `ui/dock.rs`),
@@ -127,7 +130,7 @@ pub struct HomeView {
     pub user_w: Option<f32>,
     /// Chat ids in the tree's drawing order (last frame): what J/K walk.
     pub order: Vec<String>,
-    /// Sidebar size factor (`hl::SCALE_MIN..=SCALE_MAX`; the app sets it from ui-prefs `sideScale`, the sidebar's slider changes it) and the width the user dragged out (None = automatic).
+    /// Sidebar size factor (`hl::SCALE_MIN..=SCALE_MAX`; the app sets it from ui-prefs `sideScale`; Ctrl + wheel over the sidebar, ••• › Text size and Settings change it) and the width the user dragged out (None = automatic).
     pub scale: f32,
     pub side_w: Option<f32>,
 }
@@ -224,9 +227,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         ui.horizontal(|ui| {
             ui.label(RichText::new("Catz Code").size(16.0).strong().color(TEXT));
             ui.add_space(14.0);
-            for (m, label) in [(Mode::Tree, "Tree"), (Mode::Status, "By status")] { if look::seg_item(ui, label, v.st.mode == m, None).clicked() { acts.push(HomeAction::SetMode(m)); } }
-            ui.add_space(6.0);
-            // The app's search box and All / Needs me / Working (chat density, hide closed and the project filter are in its ••• menu).
+            // The app's search box and All / Needs me / Working (Group by, text size, chat density, hide closed and the project filter are in its ••• menu).
             app(ui, Slot::Filters);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if look::button(ui, "+ New chat", Btn::Primary, true).on_hover_text("Ctrl+N").clicked() { acts.push(HomeAction::NewChat { project: v.st.sel_project.clone() }); }
