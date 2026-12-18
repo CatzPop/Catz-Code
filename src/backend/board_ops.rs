@@ -304,11 +304,13 @@ impl Backend {
             let Some(steps) = chats.get(path) else { continue };
             for (id, (sid, _)) in steps {
                 let Some(c) = self.chats.get(sid) else { continue };
-                let look = |g: &crate::chat::Chat| cap_due(b, *id, g.turn_tokens.context, g.alive && g.busy && g.turn_tokens.open, false);
-                if look(&c.lock().unwrap()).is_none() || cap_told(sid) { continue; }
+                let look = |g: &crate::chat::Chat, told: bool| cap_due(b, *id, g.turn_tokens.context, g.alive && g.busy && g.turn_tokens.open, told);
+                // The chat-meta read only for a chat that is past the cap, and with no chat lock held.
+                if look(&c.lock().unwrap(), false).is_none() { continue; }
+                let told = cap_told(sid);
                 let sent = {
                     let mut g = c.lock().unwrap();
-                    match look(&g) { Some(cap) => { let ctx = g.turn_tokens.context; g.nudge(&cap_note(b, *id, ctx, cap)).then(|| (g.session_id.clone(), ctx, cap)) } None => None }
+                    match look(&g, told) { Some(cap) => { let ctx = g.turn_tokens.context; g.nudge(&cap_note(b, *id, ctx, cap)).then(|| (g.session_id.clone(), ctx, cap)) } None => None }
                 };
                 let Some((now_sid, ctx, cap)) = sent else { continue };
                 let ids: Vec<String> = if &now_sid == sid { vec![now_sid] } else { vec![sid.clone(), now_sid] };
