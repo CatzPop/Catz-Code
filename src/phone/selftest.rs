@@ -37,7 +37,14 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     check("bad token refused", st.contains("403"), st);
     let (st, _) = get("/api/state");
     check("no token refused", st.contains("403"), st);
-    let (st, body) = get(&format!("/api/state?t={t}"));
+    // The first snapshot can take longer than the 5 s above (many projects, cold caches): poll until it is ready, up to a minute.
+    let until = Instant::now() + Duration::from_secs(60);
+    let (st, body) = loop {
+        let (st, body) = get(&format!("/api/state?t={t}"));
+        let ready = serde_json::from_str::<Value>(&body).is_ok_and(|v| v["ready"] == true);
+        if ready || !st.contains("200") || Instant::now() >= until { break (st, body); }
+        std::thread::sleep(Duration::from_millis(500));
+    };
     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let n = v["sessions"].as_array().map_or(0, |a| a.len());
     check("state", st.contains("200") && v["ready"] == true, format!("{st} · {n} sessions"));
