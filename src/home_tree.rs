@@ -265,6 +265,66 @@ fn rline(p: &Painter, right: f32, cy: f32, text: &str, font: FontId, color: Colo
     sz.x
 }
 
+/// Height of one "Your turn" line and the gap under it (times the sidebar's size factor).
+pub const TURN_H: f32 = 26.0;
+pub const TURN_GAP: f32 = 4.0;
+
+/// The "Your turn" lines on top of the sidebar (mockup `home-tidy.html` point 4): one amber line per chat that waits on you, "YOUR TURN" on
+/// the first, then dot, name, "· reason" and its one gold button (Allow answers in place; Answer / Reply / Open open the chat, its reply box
+/// focused). Nothing is drawn (no room taken) when `layout.turns` is empty. A narrow column drops the reason first, then the label, then cuts the name.
+/// A click on the name selects the chat (and scrolls the tree to it). Unverified without synthetic input: hover, clicks.
+pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
+    let mut out = vec![];
+    if layout.turns.is_empty() { return out; }
+    let k = layout.k();
+    let n = layout.turns.len() as f32;
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), (2.0 + n * (TURN_H + TURN_GAP) + 2.0) * k), Sense::hover());
+    let p = ui.painter_at(all);
+    let idb = ui.scope_id().with("home_turn");
+    let (fill, edge, ink) = (Color32::from_rgb(0x15, 0x12, 0x0a), Color32::from_rgb(0x3a, 0x2e, 0x12), Color32::from_rgb(0x1a, 0x12, 0x05));
+    let (x0, x1) = (all.min.x + SIDE_X * k, all.max.x - SIDE_X * k);
+    let (name_font, why_font, btn_font) = (FontId::proportional(12.0 * k), FontId::proportional(11.0 * k), semibold(11.0 * k));
+    let lab = p.layout_no_wrap("YOUR TURN".into(), semibold(9.5 * k), YOU);
+    let lab_w = lab.size().x + 8.0 * k;
+    let btn_w = |t: &TurnLine| p.layout_no_wrap(t.kind.label().into(), btn_font.clone(), ink).size().x + 20.0 * k;
+    // room left for the name and the reason on a line, with or without the label
+    let room = |t: &TurnLine, label: bool| (x1 - 4.0 * k - btn_w(t) - 8.0 * k) - (x0 + 9.0 * k + if label { lab_w } else { 0.0 } + 14.0 * k);
+    let show_lab = layout.turns.iter().all(|t| room(t, true) >= 70.0 * k);
+    for (i, t) in layout.turns.iter().enumerate() {
+        let r = Rect::from_min_max(pos2(x0, all.min.y + (2.0 + i as f32 * (TURN_H + TURN_GAP)) * k), pos2(x1, all.min.y + (2.0 + i as f32 * (TURN_H + TURN_GAP) + TURN_H) * k));
+        let cy = r.center().y;
+        p.rect_filled(r, 8.0 * k, fill);
+        p.rect_stroke(r, 8.0 * k, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let mut x = r.min.x + 9.0 * k;
+        if show_lab { if i == 0 { p.galley(pos2(x, cy - lab.size().y / 2.0), lab.clone(), YOU); } x += lab_w; }
+        p.circle_filled(pos2(x + 4.0 * k, cy), 4.0 * k, YOU);
+        x += 14.0 * k;
+        // the button, right-aligned
+        let bw = btn_w(t);
+        let br = Rect::from_min_max(pos2(r.max.x - 4.0 * k - bw, cy - 10.0 * k), pos2(r.max.x - 4.0 * k, cy + 10.0 * k));
+        let btip = match t.kind {
+            TurnKind::Allow => format!("Allow it now (the chat carries on; nothing opens){}", if t.tip.is_empty() { String::new() } else { format!(":\n{}", t.tip) }),
+            TurnKind::Answer | TurnKind::Reply => "Open the chat with its reply box ready".into(),
+            TurnKind::Open => "Open the chat: it waits for your OK in its terminal".into(),
+        };
+        let bsp = ui.interact(br, idb.with(("btn", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(btip);
+        p.rect_filled(br, 6.0 * k, if bsp.hovered() { YOU } else { alpha(YOU, 0.88) });
+        p.text(br.center(), Align2::CENTER_CENTER, t.kind.label(), btn_font.clone(), ink);
+        if bsp.clicked() { out.push(t.action()); }
+        // name, then "· reason" when both fit (else the name alone, cut with … when it must be)
+        let room = br.min.x - 8.0 * k - x;
+        let why = format!("· {}", t.reason);
+        let (nw0, ww) = (p.layout_no_wrap(t.title.clone(), name_font.clone(), *TEXT).size().x, p.layout_no_wrap(why.clone(), why_font.clone(), *DIM).size().x);
+        let nw = line(&p, x, cy, &t.title, name_font.clone(), *TEXT, room.max(20.0 * k));
+        if nw0 + 6.0 * k + ww <= room { line(&p, x + nw + 6.0 * k, cy, &why, why_font.clone(), alpha(*DIM, 0.85), ww + 2.0); }
+        let nr = Rect::from_min_max(pos2(x - 14.0 * k, r.min.y), pos2(x + nw.max(20.0 * k), r.max.y));
+        let tip = format!("{} · {}\n{}{}", t.title, t.project_name, t.reason, if t.tip.is_empty() { String::new() } else { format!("\n{}", t.tip) });
+        let nsp = ui.interact(nr, idb.with(("name", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+        if nsp.clicked() { st.scroll_to = Some(t.chat.clone()); out.push(HomeAction::SelectChat(t.chat.clone())); }
+    }
+    out
+}
+
 // ---------- the painter
 /// Paint the layout inside `ui` (allocates `layout.size`; put it in a scroll area) and return what the user did.
 /// `st` is only touched for the link drag (`drag_begin/move/end/cancel`); selection etc. is for the caller to `apply`.
@@ -802,7 +862,7 @@ mod tests {
                 st.fix_selection(&snap);
                 let layout = build(&snap, &asks, &st, 1400.0, 0.0);
                 let mut acts = vec![];
-                let mut fo = ctx.run_ui(egui::RawInput::default(), |ui| { acts = show(ui, &layout, &mut st); }); fo.textures_delta.clear();
+                let mut fo = ctx.run_ui(egui::RawInput::default(), |ui| { acts = your_turn(ui, &layout, &mut st); acts.extend(show(ui, &layout, &mut st)); }); fo.textures_delta.clear();
                 assert!(acts.is_empty(), "{name} {mode:?}: {acts:?}");
                 assert!(st.drag.is_none());
             }

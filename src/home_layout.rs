@@ -274,6 +274,49 @@ pub enum ButtonKind { Allow, Answer }
 #[derive(Clone, Debug)]
 pub struct ActionButton { pub chat: String, pub rect: Rect, pub kind: ButtonKind, pub request_id: Option<String> }
 
+/// The one button of a "Your turn" line: Allow answers a permission prompt in place; Answer / Reply / Open open the chat (its reply box gets the focus).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnKind { Allow, Answer, Reply, /** a permission prompt we can't answer from here (a terminal session's): open the chat */ Open }
+impl TurnKind { pub fn label(self) -> &'static str { match self { TurnKind::Allow => "Allow", TurnKind::Answer => "Answer", TurnKind::Reply => "Reply", TurnKind::Open => "Open" } } }
+
+/// Tree mode: one "Your turn" line on top of the sidebar per chat that waits on you (your OK, reply or decision; not one that stopped early).
+/// `reason`: the short words after the name ("decision", "OK a command"); `tip`: the ask itself (the command or the question) for the hover.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnLine { pub chat: String, pub title: String, pub project_name: String, pub reason: String, pub kind: TurnKind, pub request_id: Option<String>, pub tip: String }
+impl TurnLine {
+    /// What the line's button does.
+    pub fn action(&self) -> HomeAction {
+        match self.kind { TurnKind::Allow => HomeAction::Allow { chat: self.chat.clone(), request_id: self.request_id.clone() }, _ => HomeAction::OpenChat(self.chat.clone()) }
+    }
+}
+
+/// The "Your turn" lines: every live chat that waits on you, wherever it sits in the tree (folded projects and areas too; the bar filters don't hide them),
+/// in the projects' order, then the tree's order inside a project. Chats that stopped early are left out (their red row says so).
+pub fn turn_lines(snap: &Snapshot, asks: &HashMap<String, Ask>) -> Vec<TurnLine> {
+    let mut v: Vec<(usize, (i64, String), TurnLine)> = vec![];
+    for s in snap.sessions.iter().filter(|s| status_of(s) == Status::Need && s.level != Level::Failed && !snap.stopped_early.contains(&s.session_id)) {
+        let key = crate::backend::project_key(&snap.projects, &s.cwd);
+        let pi = key.as_ref().and_then(|k| snap.projects.iter().position(|p| &p.path == k)).unwrap_or(usize::MAX);
+        let pname = snap.projects.get(pi).map(|p| p.name.clone()).unwrap_or_else(|| "Other".into());
+        let ask = asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s));
+        let kind = match (&ask.kind, &s.wait) {
+            (AskKind::Permission, _) => if ask.request_id.is_some() { TurnKind::Allow } else { TurnKind::Open },
+            (_, Wait::Reply(_)) => TurnKind::Reply,
+            _ => TurnKind::Answer,
+        };
+        let reason = match (&ask.kind, &s.wait) {
+            (AskKind::Permission, _) => if ask.code.is_some() { "OK a command".into() } else { "your OK".into() },
+            (_, Wait::Decision(_)) => "decision".into(),
+            (_, Wait::Reply(_)) => "your reply".into(),
+            _ => "a question".into(),
+        };
+        let tip = [ask.text.clone(), ask.code.clone().unwrap_or_default()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        v.push((pi, (-(s.started_at as i64), s.session_id.clone()), TurnLine { chat: s.session_id.clone(), title: s.name.clone(), project_name: pname, reason, kind, request_id: ask.request_id.clone(), tip }));
+    }
+    v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    v.into_iter().map(|x| x.2).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct PlannedBox { pub project: String, pub project_name: String, pub area: String, pub part_id: u32, pub title: String, pub rect: Rect }
 
@@ -343,6 +386,8 @@ pub struct Layout {
     pub nows: Vec<NowBox>,
     pub planned: Vec<PlannedBox>,
     pub buttons: Vec<ActionButton>,
+    /// Tree mode: the "Your turn" lines on top of the sidebar (`turn_lines`; empty = nobody waits on you, no lines).
+    pub turns: Vec<TurnLine>,
     pub folds: Vec<FoldBox>,
     pub news: Vec<NewBox>,
     /// Project key -> its topic (area) names, for the "Move to area" menu and the area edit entries. Filled in every mode.
@@ -703,7 +748,7 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
 
     for p in &snap.projects { l.area_names.insert(p.path.clone(), snap.topics.roots(&p.path).iter().map(|n| n.name.clone()).collect()); }
     let ctx = Ctx { snap, asks, st, now_ms, linked: &linked_ids, k: d.scale };
-    match st.mode { Mode::Tree => tree(&mut l, &ctx, &order, &by_proj, &d), Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
+    match st.mode { Mode::Tree => { tree(&mut l, &ctx, &order, &by_proj, &d); l.turns = turn_lines(snap, asks); } Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
     for a in &mut l.areas { if !a.path.is_empty() { a.tokens = snap.tokens.area_total(&a.project, &a.path); } }
 
     // gold links between visible chats
@@ -1661,6 +1706,39 @@ mod tests {
             assert!(l.chats.iter().any(|c| c.status == Status::Done && c.del.is_some()));
         }
         assert!(!HomeState::default().apply(&HomeAction::DeleteChat("x".into())), "delete goes to the backend");
+    }
+
+    #[test]
+    fn your_turn_lines() {
+        let (mut s, mut a) = demo();
+        let st = HomeState::default();
+        let l = build(&s, &a, &st, 1600.0, home_demo::NOW);
+        // the demo's two chats that wait on you, in project order; "Alert rules" (stopped early) is not one of them
+        let got: Vec<(&str, &str, TurnKind)> = l.turns.iter().map(|t| (t.title.as_str(), t.reason.as_str(), t.kind)).collect();
+        assert_eq!(got, [("Cave noise", "decision", TurnKind::Answer), ("ffmpeg queue", "OK a command", TurnKind::Allow)]);
+        assert_eq!(l.turns[1].action(), HomeAction::Allow { chat: l.turns[1].chat.clone(), request_id: Some("req-ffmpeg".into()) });
+        assert_eq!(l.turns[0].action(), HomeAction::OpenChat(l.turns[0].chat.clone()));
+        assert!(l.turns[1].tip.contains("ffmpeg -hwaccel"), "the command is in the hover");
+        // a folded project still lists its waiting chat; status mode has no lines
+        let proj = s.projects[0].path.clone();
+        let folded = HomeState { folded: [proj].into_iter().collect(), ..Default::default() };
+        let lf = build(&s, &a, &folded, 1600.0, home_demo::NOW);
+        assert!(lf.chat(&l.turns[0].chat).is_none() && lf.turns.len() == 2);
+        assert!(build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW).turns.is_empty());
+        // a permission prompt with no request to answer (a terminal session's) opens the chat instead of a blind Allow
+        let ff = l.turns[1].chat.clone();
+        a.remove(&ff);
+        let t = turn_lines(&s, &a).into_iter().find(|t| t.chat == ff).unwrap();
+        assert_eq!((t.kind, t.action()), (TurnKind::Open, HomeAction::OpenChat(ff.clone())));
+        // a chat waiting on your reply: Reply
+        let cave = l.turns[0].chat.clone();
+        a.remove(&cave);
+        s.sessions.iter_mut().find(|x| x.session_id == cave).unwrap().wait = Wait::Reply(String::new());
+        let t = turn_lines(&s, &a).into_iter().find(|t| t.chat == cave).unwrap();
+        assert_eq!((t.kind, t.reason.as_str()), (TurnKind::Reply, "your reply"));
+        // nobody waits: no lines
+        for x in s.sessions.iter_mut() { if x.level == Level::You { x.level = Level::Busy; } }
+        assert!(build(&s, &a, &st, 1600.0, home_demo::NOW).turns.is_empty());
     }
 
     #[test]
