@@ -278,6 +278,8 @@ pub struct ChatView {
     pub tool_secs: HashMap<String, f64>,
     /// The turn under way: (output tokens so far, context of the latest call). None = no turn under way.
     pub turn_tokens: Option<(u64, u64)>,
+    /// Context the latest call read, kept after the turn ends (0 = none seen since this process started); `/compact` sets it to the compacted size.
+    pub context: u64,
     pub pending: Vec<Pending>,
     pub error: Option<String>,
     pub permission_mode: String,
@@ -847,7 +849,7 @@ mod tests {
     fn chat_view_sig_moves_only_for_what_is_shown() {
         use super::{ChatView, state::chat_view_sig};
         let p = |id: &str| crate::chat::Pending { request_id: id.into(), tool: "Bash".into(), summary: String::new(), input: serde_json::Value::Null, description: None, suggestions: None };
-        let base = ChatView { alive: true, busy: true, draft: "abc".into(), tool_secs: [("t1".to_string(), 1.5), ("t2".to_string(), 2.0), ("t3".to_string(), 0.25)].into(), turn_tokens: Some((10, 100)),
+        let base = ChatView { alive: true, busy: true, draft: "abc".into(), tool_secs: [("t1".to_string(), 1.5), ("t2".to_string(), 2.0), ("t3".to_string(), 0.25)].into(), turn_tokens: Some((10, 100)), context: 100,
             pending: vec![p("r1")], error: None, permission_mode: "default".into(), queued: 0, model: Some("opus".into()), credit: false };
         let s = chat_view_sig(&base);
         let mut same = base.clone(); same.tool_secs = base.tool_secs.iter().map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>().into_iter().rev().collect(); // another map: another seed and order
@@ -859,6 +861,7 @@ mod tests {
             Box::new(|c| { c.tool_secs.insert("t1".into(), 9.0); }),
             Box::new(|c| c.busy = false),
             Box::new(|c| c.turn_tokens = Some((11, 100))),
+            Box::new(|c| c.context = 160_000),
         ];
         for (i, f) in changes.iter().enumerate() { let mut c = base.clone(); f(&mut c); assert_ne!(chat_view_sig(&c), s, "change {i} must move the key"); }
     }

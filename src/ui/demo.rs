@@ -19,7 +19,7 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
                 { "label": "Sound on finish", "description": "Short beep when a session is done" },
                 { "label": "Tray badge" },
                 { "label": "Desktop toast", "description": "A Windows notification with the session name and what it needs from you" } ] } ] }) };
-    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), tool_secs: HashMap::new(), turn_tokens: None, error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
+    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), tool_secs: HashMap::new(), turn_tokens: None, context: 0, error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
         pending: match which { "perm" => vec![perm], "ask" => vec![ask], _ => vec![perm, ask] } });
     if which == "code" { // `--demo code`: the Code tab with made-up edits; run times on the finished steps
         let c = f.chat.as_mut().unwrap();
@@ -44,11 +44,15 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
         c.busy = true; c.pending.clear(); c.turn_tokens = Some((2210, 51_400));
         c.tool_secs = [("demo-a1", 0.2), ("demo-a2", 0.6)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
     }
+    if which == "long" { // `--demo long`: an idle chat whose last turn read 186k of context: the quiet "new chat or Compact" line
+        let c = f.chat.as_mut().unwrap();
+        c.pending.clear(); c.context = 186_400;
+    }
     let now = now_ms();
     let ag = |id: &str, d: &str, t: Option<&str>, st: &'static str, ago_s: f64, m: Option<&str>, act: Option<&str>| crate::transcript::Subagent {
         id: id.into(), description: d.into(), agent_type: t.map(Into::into), background: false, state: st, mtime: now - ago_s * 1000.0,
         model: m.map(Into::into), last_activity: act.map(Into::into) };
-    if which != "aside" { f.subagents = vec![
+    if which != "aside" && which != "long" { f.subagents = vec![
         ag("a1", "Review ui.rs for layout bugs", Some("Explore"), "running", 5.0, Some("claude-opus-4-5"), Some("Reading src/ui.rs lines 900-1060")),
         ag("a2", "Screenshot the restyled states", Some("general-purpose"), "running", 12.0, Some("claude-sonnet-4-5"), Some("Bash: cargo build --release")),
         ag("a3", "Find every caller of chat_answer", Some("Explore"), "done", 420.0, Some("claude-haiku-4-5"), Some("Found 3 callers in ui.rs")),
@@ -216,7 +220,7 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
     };
     let tool_secs: HashMap<String, f64> = [("demo-t2", 0.4), ("demo-t3", 1.2), ("demo-t5", 2.8), ("demo-t6", 12.3)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
     FeedView { session_id: id.to_string(), feed: items, model: s.model.clone(), stats, version: u64::MAX,
-        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), tool_secs, turn_tokens: (s.level == Level::Busy).then_some((1840, 48_300)), error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
+        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), tool_secs, turn_tokens: (s.level == Level::Busy).then_some((1840, 48_300)), context: 48_300, error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
         subagents: vec![] }
 }
 

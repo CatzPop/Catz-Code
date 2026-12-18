@@ -168,6 +168,21 @@ impl Ui {
                     ui.add_space(8.0);
                 }
                 if c.queued > 0 { ui.label(RichText::new(format!("{} message{} queued", c.queued, if c.queued > 1 { "s" } else { "" })).size(11.5).color(DIM)); }
+                // A long normal chat (not a board step's, which ends on its own): every message re-reads the whole context, so say so once it's big.
+                let step_chat = s.as_ref().is_some_and(|s| s.board_step.is_some()) && self.demo.as_deref() != Some("long");
+                if can_type && !busy && !step_chat && c.context > CONTEXT_HINT {
+                    // One row: the button right, the text left of it (wraps in a narrow pane; the row grows with it).
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if button(ui, "Compact", Btn::Ghost, false).on_hover_text("Send /compact: Claude sums up the conversation so far and carries on from the summary").clicked() {
+                            self.b.chat_send(Some(id), "/compact", vec![], s.as_ref().map(|s| s.cwd.as_str()), None, None, vec![], id);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(format!("{} of context: every message re-reads it. A new chat, or Compact, makes each next one cheaper.", tok_short(c.context))).size(11.5).color(DIM)).wrap());
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
             }
             if can_type {
                 if self.composer(ui, id, busy, busy, |_| {}) {
@@ -618,6 +633,9 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) 
     ui.add_space(-1.0);
     ui.allocate_ui_with_layout(Vec2::new(col, 14.0), Layout::right_to_left(Align::Center), |ui| { ui.add_space(4.0); ui.label(RichText::new(when).size(11.0).color(DIM2)); });
 }
+
+/// Context (tokens the latest call read) above which a normal chat shows the quiet "new chat or Compact" line under its feed.
+const CONTEXT_HINT: u64 = 150_000;
 
 /// "840", "1.8k", "48k", "1.2M": a live counter that still moves at small sizes.
 fn tok_short(n: u64) -> String {

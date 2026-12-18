@@ -504,6 +504,8 @@ impl Chat {
                     if let Some(md) = vstr(m, "model") { self.model = Some(md.into()); }
                     if let Some(sid) = vstr(m, "session_id") { if sid != self.session_id { new_id = Some(sid.to_string()); } }
                 }
+                // `/compact` done (CLI 2.1.350: `{"subtype":"compact_boundary","compact_metadata":{"pre_tokens":…,"post_tokens":…}}`): the next call reads only the summary.
+                if vstr(m, "subtype") == Some("compact_boundary") { if let Some(p) = m["compact_metadata"]["post_tokens"].as_u64() { self.turn_tokens.context = p; } }
             }
             "stream_event" => {
                 if !m["parent_tool_use_id"].is_null() { return None; } // subagent streams
@@ -1122,6 +1124,9 @@ mod tests {
         assert_eq!(c.turn_tokens.output(), 130);
         c.on_message(&json!({ "type": "result", "subtype": "success", "is_error": false }), false);
         assert!(!c.turn_tokens.open);
+        assert_eq!(c.turn_tokens.context, 5203, "the last context stays after the turn");
+        c.on_message(&json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": { "trigger": "manual", "pre_tokens": 5203, "post_tokens": 900 } }), false);
+        assert_eq!(c.turn_tokens.context, 900, "/compact: the compacted size");
         c.on_message(&start(1, 6000), false);
         assert_eq!((c.turn_tokens.open, c.turn_tokens.context, c.turn_tokens.output()), (true, 6001, 1), "a new turn starts from zero");
     }
