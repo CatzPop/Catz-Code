@@ -400,6 +400,14 @@ impl Chat {
         Ok(true)
     }
 
+    /// A note from the dashboard into the running turn (the board's context cap): written to stdin at once, folded in at the turn's next
+    /// tool boundary like `inject`, but never queued, never a new turn and no `Aside` (nobody typed it, no side call). false = not sent:
+    /// no turn is running, a credit chat is past the cap, or Claude for this chat has stopped.
+    pub fn nudge(&mut self, text: &str) -> bool {
+        if !self.busy || !self.turn_tokens.open || (self.credit && self.cap_hit) { return false; }
+        self.write(&json!({ "type": "user", "message": { "role": "user", "content": text } }))
+    }
+
     /// The next side call to start, if any: none while one runs or once the turn is over; else every waiting aside in one call.
     pub fn take_aside(&mut self) -> Option<AsideAsk> {
         if !self.busy || !self.alive || self.asides.iter().any(|a| a.state == AsideState::Asking) { return None; }
@@ -1027,6 +1035,27 @@ mod tests {
         c.credit = false; c.cap_hit = false;
         c.out = None;
         assert!(c.inject(json!("x"), "x").is_err());
+    }
+
+    /// The board's context-cap note goes into a running turn only: never queued, never a new turn, no aside (so no side call either).
+    #[test]
+    fn nudge_goes_only_into_a_running_turn() {
+        let (tx, rx) = channel::<ClientMsg>();
+        let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
+        let sent = |rx: &std::sync::mpsc::Receiver<ClientMsg>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        assert!(!c.nudge("wrap up") && !c.busy && sent(&rx) == 0, "idle: nothing sent, no turn started");
+        c.busy = true;
+        assert!(!c.nudge("wrap up") && sent(&rx) == 0, "busy but no API call seen yet in this turn");
+        c.on_message(&json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": { "usage": { "input_tokens": 1, "cache_read_input_tokens": 160_000, "output_tokens": 1 } } } }), false);
+        assert!(c.nudge("wrap up") && sent(&rx) == 1);
+        assert!(c.queue.is_empty() && c.asides.is_empty() && c.take_aside().is_none(), "no queue entry, no aside, no side call");
+        c.credit = true; c.cap_hit = true;
+        assert!(!c.nudge("wrap up") && sent(&rx) == 0, "a credit chat past the month's cap adds nothing on the key");
+        c.credit = false; c.cap_hit = false;
+        c.on_message(&json!({ "type": "result", "is_error": false }), false);
+        assert!(!c.nudge("wrap up") && sent(&rx) == 0, "the turn is over");
+        c.busy = true; c.turn_tokens.open = true; c.out = None;
+        assert!(!c.nudge("wrap up"), "ended chat");
     }
 
     #[test]
