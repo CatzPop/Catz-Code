@@ -139,6 +139,36 @@ impl TurnTokens {
     }
 }
 
+/// A message sent into a running turn (`Chat::inject`): the turn picks it up at its next tool boundary, and a forked side call
+/// (`backend/chats.rs` `start_aside`) answers it at once in 1-3 sentences. Kept in memory only (the fork leaves no session file).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aside {
+    pub id: u64,
+    /// What you wrote (its text; "(image)" for images only) and when.
+    pub text: String,
+    pub ts: f64,
+    pub state: AsideState,
+    /// The side call's answer and when it came; None = none (yet, or dropped).
+    pub reply: Option<(String, f64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsideState {
+    /// Not asked yet (another side call of this chat is running).
+    Waiting,
+    /// Its side call is running.
+    Asking,
+    /// Answered, or dropped: the turn ended first (its final message answers it) or the side call failed.
+    Done,
+}
+
+/// What one side call asks: the asides it covers (oldest first) and their texts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AsideAsk { pub ids: Vec<u64>, pub texts: Vec<String> }
+
+/// Asides kept per chat (the oldest go).
+const ASIDES_KEPT: usize = 20;
+
 pub struct Chat {
     pub session_id: String,
     pub cwd: String,
@@ -177,6 +207,9 @@ pub struct Chat {
     pub credit: bool,
     /// A credit chat's last result put this month's tally at the cap: queued messages wait (never sent on the key) until the chat restarts on the plan.
     pub cap_hit: bool,
+    /// Messages sent into a running turn, with their quick side replies (newest last).
+    pub asides: Vec<Aside>,
+    aside_seq: u64,
 }
 
 pub type ChatRef = Arc<Mutex<Chat>>;
@@ -348,7 +381,44 @@ impl Chat {
     fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
         out: Option<Sender<ClientMsg>>, host_id: String, host_pid: u32) -> Chat {
         Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
-            error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false }
+            error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0 }
+    }
+
+    /// Send a message you typed. Mid-turn it goes to Claude at once (not queued): the running turn picks it up at its next tool
+    /// boundary and answers it in its final message, and an `Aside` records it for a quick side reply. true = it went into a
+    /// running turn (start a side call). Not mid-turn: a plain `send`.
+    pub fn inject(&mut self, content: Value, text: &str) -> Result<bool, String> {
+        if !self.busy { return self.send(content).map(|_| false); }
+        if !self.write(&json!({ "type": "user", "message": { "role": "user", "content": content } })) {
+            return Err("Claude for this chat has stopped. Send again to restart it.".into());
+        }
+        self.aside_seq += 1;
+        let text = if text.trim().is_empty() { "(image)".to_string() } else { text.trim().to_string() };
+        self.asides.push(Aside { id: self.aside_seq, text, ts: now_ms(), state: AsideState::Waiting, reply: None });
+        if self.asides.len() > ASIDES_KEPT { let cut = self.asides.len() - ASIDES_KEPT; self.asides.drain(..cut); }
+        Ok(true)
+    }
+
+    /// The next side call to start, if any: none while one runs or once the turn is over; else every waiting aside in one call.
+    pub fn take_aside(&mut self) -> Option<AsideAsk> {
+        if !self.busy || !self.alive || self.asides.iter().any(|a| a.state == AsideState::Asking) { return None; }
+        let mut ask = AsideAsk { ids: vec![], texts: vec![] };
+        for a in self.asides.iter_mut().filter(|a| a.state == AsideState::Waiting) { a.state = AsideState::Asking; ask.ids.push(a.id); ask.texts.push(a.text.clone()); }
+        (!ask.ids.is_empty()).then_some(ask)
+    }
+
+    /// The turn is over: asides not answered yet never will be (a side call still running is ignored when it returns).
+    fn drop_asides(&mut self) { for a in self.asides.iter_mut().filter(|a| a.state != AsideState::Done) { a.state = AsideState::Done; } }
+
+    /// A side call came back (`reply` None = it failed). Only asides still asking take it (the turn may have ended first):
+    /// the newest of them shows the reply, the others it covered are done.
+    pub fn aside_answered(&mut self, ids: &[u64], reply: Option<String>) {
+        let at = now_ms();
+        let newest = self.asides.iter().filter(|a| ids.contains(&a.id) && a.state == AsideState::Asking).map(|a| a.id).max();
+        for a in self.asides.iter_mut().filter(|a| ids.contains(&a.id) && a.state == AsideState::Asking) {
+            a.state = AsideState::Done;
+            if Some(a.id) == newest { a.reply = reply.clone().map(|r| (r, at)); }
+        }
     }
 
     /// Queue one stdin line for the host. false = this chat has ended.
@@ -503,6 +573,8 @@ impl Chat {
                 // The turn is over, so nothing it asked can still be waiting.
                 self.pending.clear();
                 self.tool_ids.clear();
+                // The final message answered what was sent into the turn: a side call still waiting or running is dropped.
+                self.drop_asides();
                 if m["is_error"].as_bool() == Some(true) { if let Some(r) = vstr(m, "result") { self.error = Some(clip(r, 400)); } }
                 if !replay && self.credit && self.cap_hit {
                     // Past the monthly cap nothing more starts on the key: queued messages wait, and the next send restarts this chat on the plan.
@@ -648,7 +720,7 @@ impl Chats {
             let failed = match end { chathost::ClientEnd::Exit(code) => code.is_some_and(|x| x != 0), chathost::ClientEnd::HostGone => true };
             let mut c = chat.lock().unwrap();
             let unsent = c.queue.len();
-            c.alive = false; c.busy = false; c.pending.clear(); c.draft.clear(); c.live_tool = None; c.queue.clear(); c.out = None;
+            c.alive = false; c.busy = false; c.pending.clear(); c.draft.clear(); c.live_tool = None; c.queue.clear(); c.out = None; c.drop_asides();
             if !c.stopping {
                 let stderr = if err_file.trim().is_empty() { c.stderr.clone() } else { err_file };
                 if failed { c.error = Some(clip(if stderr.trim().is_empty() { "Claude exited unexpectedly" } else { stderr.trim() }, 400)); }
@@ -908,6 +980,46 @@ mod tests {
         c3.cap_hit = true; queued(&mut c3);
         c3.on_message(&json!({ "type": "result", "is_error": false }), false);
         assert!(c3.queue.is_empty() && c3.busy);
+    }
+
+    /// A message sent mid-turn goes to Claude at once (not the queue) and starts one side call at a time; the turn's end drops
+    /// a side call that hasn't answered; an idle chat sends as before and starts none.
+    #[test]
+    fn mid_turn_message_goes_in_now_and_gets_one_side_call_at_a_time() {
+        let (tx, rx) = channel::<ClientMsg>();
+        let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
+        let sent = |rx: &std::sync::mpsc::Receiver<ClientMsg>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        // idle: a plain send, no side call
+        assert_eq!(c.inject(json!("hi"), "hi"), Ok(false));
+        assert!(c.busy && c.asides.is_empty() && sent(&rx) == 1);
+        assert_eq!(c.take_aside(), None);
+        // busy: written now, not queued; one aside, asked once
+        assert_eq!(c.inject(json!("how's it going?"), " how's it going? "), Ok(true));
+        assert!(c.queue.is_empty() && sent(&rx) == 1, "went straight to Claude");
+        let a = c.take_aside().expect("a side call starts");
+        assert_eq!(a.texts, ["how's it going?"]);
+        assert_eq!(c.take_aside(), None, "one side call per chat at a time");
+        // two more while it runs: they wait, then go together in the next call
+        c.inject(json!("also add tests"), "also add tests").unwrap();
+        c.inject(json!([{ "type": "image" }]), "").unwrap();
+        assert_eq!(c.take_aside(), None);
+        c.aside_answered(&a.ids, Some("Going well, running the tests.".into()));
+        assert_eq!(c.asides[0].reply.as_ref().map(|r| r.0.as_str()), Some("Going well, running the tests."));
+        let b = c.take_aside().expect("the waiting ones are asked next");
+        assert_eq!(b.texts, ["also add tests", "(image)"]);
+        // the turn ends before it answers: dropped, and a late answer is ignored
+        c.on_message(&json!({ "type": "result", "is_error": false }), false);
+        assert!(!c.busy && c.asides.iter().all(|x| x.state == AsideState::Done));
+        c.aside_answered(&b.ids, Some("late".into()));
+        assert!(c.asides[1..].iter().all(|x| x.reply.is_none()), "an answer after the turn ended is not shown");
+        assert_eq!(c.take_aside(), None, "no side call once the turn is over");
+        // a failed side call leaves no reply
+        c.busy = true; c.inject(json!("q"), "q").unwrap();
+        let d = c.take_aside().unwrap(); c.aside_answered(&d.ids, None);
+        assert!(c.asides.last().is_some_and(|x| x.state == AsideState::Done && x.reply.is_none()));
+        // ended chat: nothing to write to
+        c.out = None;
+        assert!(c.inject(json!("x"), "x").is_err());
     }
 
     #[test]

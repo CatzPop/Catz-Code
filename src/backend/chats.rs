@@ -112,6 +112,39 @@ fn ask_small(model: &str, system: &str, user: &str, max_tokens: u32) -> Option<S
     crate::anthropic::messages(model, system, user, max_tokens).ok().map(|r| r.0.trim().to_string()).filter(|t| !t.is_empty())
 }
 
+/// The side call's added system prompt (one line: it goes on the command line). The fork resumes the chat, so the tool call under way
+/// looks interrupted to it (resume adds a synthetic result): it must not say so.
+const ASIDE_PROMPT: &str = "Right now another copy of you is still working on this conversation's current task; the user just sent the last message while that work goes on, and the working copy reads it too. The last tool call above may look interrupted or cancelled: it is not, it is still running in the working copy, so never say it was interrupted, stopped or cancelled. You have no tools. Answer in 1-3 short sentences from what you already know: a question about progress gets a short status; a new request or a change gets a short note that it is noted and will be done after the current work. Never claim you did something new.";
+
+/// What the side call is asked: the message(s) sent into the running turn, as the user wrote them.
+pub(super) fn aside_question(texts: &[String]) -> String { texts.join("\n\n") }
+
+/// The side call's `--output-format json` answer: (reply, its cost in USD). None = an error or nothing said.
+pub(super) fn parse_aside(out: &str) -> Option<(String, f64)> {
+    let v: Value = serde_json::from_str(out.trim()).ok()?;
+    if v["is_error"].as_bool() == Some(true) { return None; }
+    let r = crate::transcript::hide_state(vstr(&v, "result")?).trim();
+    (!r.is_empty()).then(|| (clip(r, 600), v["total_cost_usd"].as_f64().filter(|c| c.is_finite() && *c >= 0.0).unwrap_or(0.0)))
+}
+
+/// The arguments of a side call on session `sid`: a fork that is never saved, with no tools, MCP servers, settings (hooks) or commands.
+pub(super) fn aside_args(sid: &str, model: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = ["-p", "--resume", sid, "--fork-session", "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+        "--disable-slash-commands", "--effort", "low", "--output-format", "json", "--append-system-prompt", ASIDE_PROMPT].map(String::from).into();
+    if let Some(m) = model.filter(|m| !m.is_empty()) { a.extend(["--model".into(), m.into()]); }
+    a
+}
+
+/// Run one side call in the chat's folder (where its session lives). The question goes on stdin, which is then closed (an open stdin
+/// makes `claude -p` wait for it). Blocking: off the UI thread only.
+fn ask_aside(sid: &str, cwd: &str, model: Option<&str>, key: Option<&str>, question: &str) -> Option<(String, f64)> {
+    let mut c = crate::util::claude_cmd_with_key(key);
+    c.args(aside_args(sid, model)).current_dir(cwd);
+    let (ok, stdout, _) = run_timeout(c, Some(question.to_string()), 90)?;
+    if !ok { return None; }
+    parse_aside(&String::from_utf8_lossy(&stdout))
+}
+
 // ---- the optional helpers' store and queue ----
 // Each helper asks once per thing (keyed by a hash of what it was shown), one call at a time on one worker, so the board's reviewer never
 // waits behind a pile of them. Answers are kept in `chat-notes.json`; nothing is asked in a read-only copy or with the helpers off.
@@ -404,6 +437,31 @@ impl Backend {
         });
     }
 
+    // ---------- quick side replies ----------
+    /// A message went into `c`'s running turn (`Chat::inject`): start its side call unless one runs. Off the UI thread; the chat lock
+    /// is held only to read and mark, never across the call. When it returns it starts the next one for messages sent meanwhile.
+    pub(super) fn start_aside(&self, c: &ChatRef) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let (ask, sid, cwd, model, credit) = {
+            let mut g = c.lock().unwrap();
+            if g.credit && g.cap_hit { return; }
+            let Some(ask) = g.take_aside() else { return };
+            (ask, g.session_id.clone(), g.cwd.clone(), g.model.clone(), g.credit)
+        };
+        let (me, c) = (self.arc(), c.clone());
+        std::thread::spawn(move || {
+            // Billed like the chat: a credit chat's side call runs on the key (and counts toward the month), never past the cap.
+            let key = if credit { crate::anthropic::chat_key() } else { None };
+            let res = if credit && (key.is_none() || crate::anthropic::cap_reached()) { None } else { ask_aside(&sid, &cwd, model.as_deref(), key.as_deref(), &aside_question(&ask.texts)) };
+            let reply = res.map(|(text, cost)| { if credit { crate::anthropic::record_chat_cost(cost); } text });
+            c.lock().unwrap().aside_answered(&ask.ids, reply);
+            me.feed_key.lock().unwrap().clear();
+            me.poke();
+            me.wake();
+            me.start_aside(&c);
+        });
+    }
+
     // ---------- titles ----------
     pub(super) fn want_title(&self, id: &str, sum: &Summary) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
@@ -665,9 +723,20 @@ impl Backend {
     /// `chat_send_area` with the new-chat panel's "Run commands in a visible terminal" switch (`terminal`, only for a brand-new chat).
     #[allow(clippy::too_many_arguments)]
     pub fn chat_send_area_t(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, terminal: bool, draft_key: &str) {
+        self.chat_send_job(session_id, text, images, cwd, mode, model, add_dirs, effort, area, terminal, draft_key, true)
+    }
+
+    /// Send to a chat, but if it is mid-turn the message waits in its queue until the turn ends (no side reply): Ctrl+Enter on a busy chat.
+    pub fn chat_queue(&self, session_id: &str, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, draft_key: &str) {
+        self.chat_send_job(Some(session_id), text, images, cwd, None, None, vec![], None, String::new(), false, draft_key, false)
+    }
+
+    /// `aside`: see `chat_send_now_x`.
+    #[allow(clippy::too_many_arguments)]
+    fn chat_send_job(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, terminal: bool, draft_key: &str, aside: bool) {
         if session_id.is_some_and(|i| self.demo_chat(i)) || cwd.is_some_and(|c| c.starts_with(r"C:\demo\")) { return; }
         let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
-        self.job(move |b| match b.chat_send_now_t(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true) {
+        self.job(move |b| match b.chat_send_now_x(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true, aside) {
             Ok(id) => {
                 if sid.is_none() && !area.is_empty() { if let Some(p) = cwd.as_deref() { b.chat_set_topic(&id, p, &area); } }
                 b.user_spoke(&id); b.wake() // a new chat's id is already in select_queue
@@ -692,6 +761,13 @@ impl Backend {
     /// `terminal`: a brand-new chat runs its commands in a visible terminal (saved in chat-meta, so every resume and reattach keeps it).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn chat_send_now_t(&self, session_id: Option<&str>, text: &str, images: &[crate::attach::Image], cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, agent: Option<String>, effort: Option<String>, terminal: bool, select: bool) -> Result<String, String> {
+        self.chat_send_now_x(session_id, text, images, cwd, mode, model, add_dirs, agent, effort, terminal, select, false)
+    }
+
+    /// `aside`: a message you typed. To a chat mid-turn it goes in at once with a quick side reply (`Chat::inject`, `start_aside`)
+    /// instead of waiting in the queue. Board, link and gate sends pass false: they queue behind the turn as before.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chat_send_now_x(&self, session_id: Option<&str>, text: &str, images: &[crate::attach::Image], cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, agent: Option<String>, effort: Option<String>, terminal: bool, select: bool, aside: bool) -> Result<String, String> {
         let text = text.trim();
         if text.is_empty() && images.is_empty() { return Err("Type a message first".into()); }
         let existing = session_id.and_then(|id| self.chats.get(id));
@@ -725,19 +801,21 @@ impl Backend {
         };
         // Linked chats learn once how to reach their peer: the note rides on the next prompt.
         let (note, told) = session_id.map(|id| self.link_note(id)).unwrap_or_default();
-        let (id, first_name) = {
+        let (id, first_name, injected) = {
             let mut g = chat.lock().unwrap();
             // Like the Claude app: an unnamed chat takes its title from your first message.
             let first_name = if g.name.is_none() {
                 let n = if text.is_empty() { if images.len() > 1 { format!("{} images", images.len()) } else { "Image".into() } } else { clip(text, 48) };
                 g.name = Some(n.clone()); Some(n)
             } else { None };
-            g.send(crate::attach::content(&format!("{note}{text}"), images))?;
+            let content = crate::attach::content(&format!("{note}{text}"), images);
+            let injected = if aside { g.inject(content, text)? } else { g.send(content)?; false };
             // Queue a new chat for selection under its lock: a remap swaps the id under this lock too,
             // so either we read the new id or on_remap rewrites our queued old one.
             if session_id.is_none() && select { self.select_queue.lock().unwrap().push(g.session_id.clone()); }
-            (g.session_id.clone(), first_name)
+            (g.session_id.clone(), first_name, injected)
         };
+        if injected { self.start_aside(&chat); }
         if !told.is_empty() { self.link_told.lock().unwrap().extend(told); }
         // File write only after the chat lock is released.
         if let Some(n) = first_name { chat_meta_set(&id, json!({ "name": n, "firstName": n })); }
@@ -768,7 +846,8 @@ impl Backend {
             let mut g = c.lock().unwrap();
             if g.alive && g.busy { g.interrupt(); }
         }
-        self.chat_send(Some(id), text, images, cwd, None, None, vec![], draft_key);
+        // Queued, not sent into the turn being stopped: the interrupted turn's result releases it, with no side reply.
+        self.chat_queue(id, text, images, cwd, draft_key);
     }
 
     pub fn busy_chat_count(&self) -> usize { self.chats.all().iter().filter(|c| c.lock().unwrap().busy).count() }
