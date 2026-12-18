@@ -76,8 +76,6 @@ impl Ui {
             egui::Frame::new().inner_margin(Margin::symmetric(18, 10)).show(ui, |ui| {
                 if let Some((_, p, b)) = with.iter().find(|x| x.1.path == cur) {
                     self.pipeline(ui, snap, p, b, &mode, &model);
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Click a station to see its prompt, what it needs and what it unlocks. Steps on different lines run at the same time. Tip: in any dashboard chat in a project you can also just say \"do step 3\".").size(11.5).color(DIM2));
                 } else if cur.is_empty() {
                     ui.label(RichText::new("Dev board").font(bold(21.0)).color(TEXT));
                     ui.add_space(6.0);
@@ -87,45 +85,56 @@ impl Ui {
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("No board in {pname} yet. Describe what you want to build below and Claude writes the steps into {pname}\\BOARD.md.")).size(13.0).color(DIM));
                 }
-                // Plan box
-                ui.add_space(18.0);
-                if self.board_plan_proj.is_empty() || !snap.projects.iter().any(|p| p.path == self.board_plan_proj) { self.board_plan_proj = self.default_project(snap); }
-                let target = if cur.is_empty() { self.board_plan_proj.clone() } else { cur.clone() };
-                let has = snap.boards.contains_key(&target);
-                ui.horizontal(|ui| {
-                    caps(ui, if has { "Plan more steps" } else { "Plan with Claude" }, *DIM);
-                    if cur.is_empty() {
-                        let tn = snap.projects.iter().find(|p| p.path == target).map(|p| p.name.clone()).unwrap_or_else(|| "Pick a project".into());
-                        egui::ComboBox::from_id_salt("board_plan_proj").selected_text(format!("in {tn}")).show_ui(ui, |ui| {
-                            for p in &snap.projects { if ui.selectable_label(p.path == target, &p.name).clicked() { self.board_plan_proj = p.path.clone(); } }
-                        });
-                    }
-                });
-                ui.add_space(6.0);
-                let key = format!("board:{target}");
-                let te_id = egui::Id::unique(("board_goal", &cur));
-                let focused = ui.memory(|m| m.has_focus(te_id));
-                let draft = self.drafts.entry(key.clone()).or_default();
-                let user_h = crate::look::box_height(ui.ctx(), "board");
-                let mut te_h = 0.0;
-                let frame = input_frame(focused, 12, Margin::same(10)).show(ui, |ui| {
-                    te_h = ui.add(egui::TextEdit::multiline(draft).id(te_id).frame(egui::Frame::NONE).desired_rows(3).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, user_h.unwrap_or(0.0)))
-                        .hint_text("Describe what you want to build. Claude breaks it into steps on the board; it won't start the work.")).rect.height();
-                });
-                crate::look::size_grip(ui, "board", frame.response.rect, te_h, false, 40.0, 900.0);
-                ui.add_space(6.0);
-                let ready = !target.is_empty() && self.drafts.get(&key).is_some_and(|d| !d.trim().is_empty());
-                ui.horizontal(|ui| {
-                    if ui.add_enabled_ui(ready, |ui| button(ui, "Plan it", Btn::Primary, true)).inner.on_hover_text("Opens a new chat that writes the steps").clicked() {
-                        let goal = self.drafts.remove(&key).unwrap_or_default();
-                        if self.prefs.closed_boards.remove(&target) { self.prefs.save(); } // planning into a closed board opens it again
-                        self.b.board_plan(&target, goal.trim(), mode.clone(), model.clone());
-                    }
-                    ui.label(RichText::new("Uses the model and permission mode picked on the new-chat screen.").size(11.5).color(DIM2));
-                });
+                // No board yet: the plan box is the screen. A board has it behind "+ Plan steps".
+                if !with.iter().any(|x| x.1.path == cur) {
+                    ui.add_space(18.0);
+                    self.plan_box(ui, snap, &cur, &mode, &model);
+                }
             });
         });
         if let Some(p) = go { self.select(Sel::Board(p)); }
+    }
+
+    /// "Plan more steps" / "Plan with Claude": the goal box and "Plan it". `cur` "" = no board picked (a project picker shows).
+    /// Returns true when a plan was sent.
+    fn plan_box(&mut self, ui: &mut egui::Ui, snap: &Snapshot, cur: &str, mode: &Option<String>, model: &Option<String>) -> bool {
+        let mut sent = false;
+        if self.board_plan_proj.is_empty() || !snap.projects.iter().any(|p| p.path == self.board_plan_proj) { self.board_plan_proj = self.default_project(snap); }
+        let target = if cur.is_empty() { self.board_plan_proj.clone() } else { cur.to_string() };
+        let has = snap.boards.contains_key(&target);
+        ui.horizontal(|ui| {
+            caps(ui, if has { "Plan more steps" } else { "Plan with Claude" }, *DIM);
+            if cur.is_empty() {
+                let tn = snap.projects.iter().find(|p| p.path == target).map(|p| p.name.clone()).unwrap_or_else(|| "Pick a project".into());
+                egui::ComboBox::from_id_salt("board_plan_proj").selected_text(format!("in {tn}")).show_ui(ui, |ui| {
+                    for p in &snap.projects { if ui.selectable_label(p.path == target, &p.name).clicked() { self.board_plan_proj = p.path.clone(); } }
+                });
+            }
+        });
+        ui.add_space(6.0);
+        let key = format!("board:{target}");
+        let te_id = egui::Id::unique(("board_goal", cur));
+        let focused = ui.memory(|m| m.has_focus(te_id));
+        let draft = self.drafts.entry(key.clone()).or_default();
+        let user_h = crate::look::box_height(ui.ctx(), "board");
+        let mut te_h = 0.0;
+        let frame = input_frame(focused, 12, Margin::same(10)).show(ui, |ui| {
+            te_h = ui.add(egui::TextEdit::multiline(draft).id(te_id).frame(egui::Frame::NONE).desired_rows(3).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, user_h.unwrap_or(0.0)))
+                .hint_text("Describe what you want to build. Claude breaks it into steps on the board; it won't start the work.")).rect.height();
+        });
+        crate::look::size_grip(ui, "board", frame.response.rect, te_h, false, 40.0, 900.0);
+        ui.add_space(6.0);
+        let ready = !target.is_empty() && self.drafts.get(&key).is_some_and(|d| !d.trim().is_empty());
+        ui.horizontal(|ui| {
+            if ui.add_enabled_ui(ready, |ui| button(ui, "Plan it", Btn::Primary, true)).inner.on_hover_text("Opens a new chat that writes the steps").clicked() {
+                let goal = self.drafts.remove(&key).unwrap_or_default();
+                if self.prefs.closed_boards.remove(&target) { self.prefs.save(); } // planning into a closed board opens it again
+                self.b.board_plan(&target, goal.trim(), mode.clone(), model.clone());
+                sent = true;
+            }
+            ui.label(RichText::new("Uses the model and permission mode picked on the new-chat screen.").size(11.5).color(DIM2));
+        });
+        sent
     }
 
     /// The board as lists: each stage is a list left to right, its tasks are cards in it, and the picked task's
@@ -198,7 +207,8 @@ impl Ui {
         };
         let mut hit: Option<(u32, Act)> = None;
 
-        // One row: plan name, progress and the controls. Narrow: the rare buttons fold into "•••" and the path goes.
+        // One row: plan name, progress (a segment per step in its state colour) and the controls: "+ Plan steps", the run switch, "?"
+        // and "•••" (Clear done, Clear all, Open file, Close board). Narrow: "+ Plan steps" and the help go into "•••" too.
         let mut intro = b.intro.lines();
         let plan = intro.next().unwrap_or("").trim_start_matches("Board:").trim();
         let notes = intro.collect::<Vec<_>>().join("\n");
@@ -207,39 +217,43 @@ impl Ui {
         let count = |f: &dyn Fn(T) -> bool| b.steps.iter().filter(|s| f(state(s.id))).count();
         let run_n = count(&|t| t == T::Running);
         let you_n = b.steps.iter().filter(|s| matches!(state(s.id), T::NeedsYou | T::Failed | T::Check) && !pending(s.id)).count();
-        let (wide, show_path) = (ui.available_width() >= 900.0, ui.available_width() >= 1100.0);
+        let wide = ui.available_width() >= 760.0;
         let file = crate::board::path_for(&p.path).to_string_lossy().to_string();
+        let plan_id = egui::Id::unique(("board_plan_open", &p.path));
+        let mut plan_open = ui.data(|d| d.get_temp::<bool>(plan_id).unwrap_or(false));
+        const HELP: &str = "Click a station to see its prompt, what it needs and what it unlocks. Steps on different lines run at the same time.\nSteps that need a click wait in the \"Your turn\" row.\nTip: in any dashboard chat in a project you can also just say \"do step 3\".";
         let mut tool: Option<&str> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("More: clear steps, open BOARD.md, close the board");
+                egui::Popup::menu(&r).show(|ui| {
+                    ui.set_min_width(170.0);
+                    if !wide && ui.button("+ Plan steps").on_hover_text("Describe more work; Claude adds the steps to this board").clicked() { plan_open = !plan_open; ui.close(); }
+                    if !wide { ui.button("Help").on_hover_text(HELP); ui.separator(); }
+                    if writable && done > 0 && ui.button("Clear done").on_hover_text("Remove the finished steps from BOARD.md, and stages left with no step; the rest stay").clicked() { tool = Some("done"); ui.close(); }
+                    if writable && (total > 0 || b.staged) && ui.button("Clear all").on_hover_text("Remove every step and stage from BOARD.md; the title and notes at the top stay").clicked() { tool = Some("all"); ui.close(); }
+                    if writable && (done > 0 || total > 0 || b.staged) { ui.separator(); }
+                    if ui.button("Open BOARD.md").on_hover_text(&file).clicked() { tool = Some("open"); ui.close(); }
+                    if ui.button("Close board").on_hover_text("Take this board off the Dev board. BOARD.md stays in the project; reopen it from \"+ New board\".").clicked() { tool = Some("close"); ui.close(); }
+                });
                 if wide {
-                    if button(ui, "Close board", Btn::Ghost, true).on_hover_text("Take this board off the Dev board. BOARD.md stays in the project; reopen it from \"+ New board\".").clicked() { tool = Some("close"); }
-                    if button(ui, "Open file", Btn::Ghost, true).on_hover_text(&file).clicked() { tool = Some("open"); }
-                    if writable && (total > 0 || b.staged) {
-                        if button(ui, "Clear all", Btn::Ghost, true).on_hover_text("Remove every step and stage from BOARD.md; the title and notes at the top stay").clicked() { tool = Some("all"); }
-                        if done > 0 && button(ui, "Clear done", Btn::Ghost, true).on_hover_text("Remove the finished steps from BOARD.md, and stages left with no step; the rest stay").clicked() { tool = Some("done"); }
-                    }
-                } else {
-                    let r = button(ui, "•••", Btn::Ghost, true).on_hover_text("Clear done, Clear all, Open file, Close board");
-                    egui::Popup::menu(&r).show(|ui| {
-                        ui.set_min_width(150.0);
-                        if writable && done > 0 && ui.button("Clear done").on_hover_text("Remove the finished steps from BOARD.md, and stages left with no step; the rest stay").clicked() { tool = Some("done"); ui.close(); }
-                        if writable && (total > 0 || b.staged) && ui.button("Clear all").on_hover_text("Remove every step and stage from BOARD.md; the title and notes at the top stay").clicked() { tool = Some("all"); ui.close(); }
-                        if ui.button("Open file").on_hover_text(&file).clicked() { tool = Some("open"); ui.close(); }
-                        if ui.button("Close board").on_hover_text("Take this board off the Dev board. BOARD.md stays in the project; reopen it from \"+ New board\".").clicked() { tool = Some("close"); ui.close(); }
-                    });
+                    let (qr, qresp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                    let hov = qresp.hovered();
+                    ui.painter().circle_stroke(qr.center(), 9.5, Stroke::new(1.0, if hov { LINE2 } else { LINE }));
+                    ui.painter().text(qr.center(), egui::Align2::CENTER_CENTER, "?", semibold(12.0), if hov { *TEXT } else { *DIM });
+                    qresp.on_hover_text(HELP);
                 }
                 if writable && auto_on {
                     // Stuck while running by itself (a restart, a check paused): ready steps nobody started, checks that wait for you.
                     let stuck: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
                     let mut paused: Vec<u32> = auto.checks.get(&p.path).map(|m| m.iter().filter(|(_, c)| matches!(c.phase, crate::board::CheckPhase::Paused(_))).map(|(id, _)| *id).collect()).unwrap_or_default();
                     paused.sort();
+                    if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
                     if auto.pause.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started (after a restart the board doesn't start them by itself) and runs paused checks again.\nAlso starts steps in a stage with a failed or to-check step.").clicked() {
                         if !stuck.is_empty() { self.b.board_start_many(&p.path, stuck, mode.clone(), model.clone()); }
                         for id in paused { self.b.board_check_rerun(&p.path, id); }
                     }
-                    if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
                 } else if writable && lead < n {
                     if button(ui, "Run board", Btn::Primary, true).on_hover_text("Starts every ready step now, each in its own chat, then each next step by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nIts chats use the model and permission mode picked on the new-chat screen.").clicked() {
                         self.b.board_auto_set(&p.path, true, mode.clone(), model.clone());
@@ -247,26 +261,47 @@ impl Ui {
                         if !ids.is_empty() { self.b.board_start_many(&p.path, ids, mode.clone(), model.clone()); }
                     }
                 }
+                if wide && button(ui, "+ Plan steps", if plan_open { Btn::Normal } else { Btn::Ghost }, true).on_hover_text("Describe more work; Claude adds the steps to this board (it won't start them)").clicked() { plan_open = !plan_open; }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 9.0;
                     let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 5.0, pcol);
                     let w = ui.available_width();
                     ui.scope(|ui| {
-                        ui.set_max_width((w * 0.45).max(90.0));
+                        ui.set_max_width((w * 0.4).max(90.0));
                         let t = ui.add(egui::Label::new(RichText::new(if plan.is_empty() { p.name.as_str() } else { plan }).font(bold(15.0)).color(TEXT)).truncate());
-                        if !notes.trim().is_empty() { t.on_hover_text(notes.trim()); }
+                        t.on_hover_text(if notes.trim().is_empty() { p.path.clone() } else { format!("{}\n\n{}", p.path, notes.trim()) });
                     });
-                    if show_path { ui.add(egui::Label::new(RichText::new(&p.path).size(11.5).color(DIM2)).truncate()); }
+                    ui.label(RichText::new(format!("{done}/{total}")).font(semibold(12.5)).color(if total > 0 && done == total { OK } else { *DIM })).on_hover_text(format!("{done} of {total} steps done"));
+                    // One segment per step, in board order, in its state colour.
+                    if total > 0 && ui.available_width() > 120.0 {
+                        let bw = (ui.available_width() * 0.35).min(total as f32 * 16.0).max(40.0);
+                        let (br, _) = ui.allocate_exact_size(Vec2::new(bw, 6.0), Sense::hover());
+                        let seg = bw / total as f32;
+                        let gap = if seg > 6.0 { 2.0 } else { 0.0 };
+                        for (i, s) in b.steps.iter().enumerate() {
+                            let ts = state(s.id);
+                            let c = if pending(s.id) { BUSY } else if matches!(ts, T::Ready | T::Waiting) { white(0.12) } else { task_color(ts) };
+                            let x = br.left() + i as f32 * seg;
+                            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x, br.top()), egui::pos2(x + seg - gap, br.bottom())), 1.5, c);
+                        }
+                    }
                     let mut job = egui::text::LayoutJob::default();
-                    let mut part = |t: String, f: egui::FontId, c: Color32| job.append(&t, 0.0, egui::TextFormat { font_id: f, color: c, ..Default::default() });
-                    part(format!("{done} of {total} done"), semibold(12.5), if total > 0 && done == total { OK } else { *DIM });
-                    if run_n > 0 { part(format!("  ·  {run_n} running"), egui::FontId::proportional(12.5), BUSY); }
-                    if you_n > 0 { part(format!("  ·  {you_n} need{} you", if you_n == 1 { "s" } else { "" }), egui::FontId::proportional(12.5), YOU); }
-                    ui.add(egui::Label::new(job).truncate());
+                    let mut part = |t: String, c: Color32| job.append(&t, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: c, ..Default::default() });
+                    if run_n > 0 { part(format!("{run_n} running"), BUSY); }
+                    if you_n > 0 { if run_n > 0 { part("  ·  ".into(), *DIM2); } part(format!("{you_n} need{} you", if you_n == 1 { "s" } else { "" }), YOU); }
+                    if run_n + you_n > 0 { ui.add(egui::Label::new(job).truncate()); }
                 });
             });
         });
+        if plan_open != ui.data(|d| d.get_temp::<bool>(plan_id).unwrap_or(false)) { ui.data_mut(|d| d.insert_temp(plan_id, plan_open)); }
+        if plan_open {
+            ui.add_space(6.0);
+            egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.plan_box(ui, snap, &p.path, mode, model) { ui.data_mut(|d| d.insert_temp(plan_id, false)); }
+            });
+        }
         // One heading per `# Feature`: its number, title and progress. A click picks its first step not done; a finished feature goes quiet.
         if !b.features.is_empty() {
             ui.add_space(4.0);
@@ -302,7 +337,7 @@ impl Ui {
         }
         if let Some((_, only_done)) = self.board_clear.clone().filter(|c| c.0 == p.path) {
             ui.add_space(8.0);
-            egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            notice(ui, BAD, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let (n, msg) = if only_done { (b.done(), "finished step") } else { (b.steps.len(), "step") };
                     let running = if only_done { String::new() } else { " Running steps lose their place on the board; their chats keep going.".into() };
@@ -315,7 +350,7 @@ impl Ui {
         }
         if !writable {
             ui.add_space(8.0);
-            egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+            notice(ui, BAD, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("BOARD.md has a problem. It's shown as it is: nothing here changes it or starts chats until the file is fixed.").font(semibold(12.5)).color(BAD));
                 for e in &b.errors { ui.label(RichText::new(e).size(12.5).color(TEXT)); }
@@ -323,7 +358,7 @@ impl Ui {
         }
         if let Some(pz) = auto.pause {
             ui.add_space(6.0);
-            egui::Frame::new().fill(alpha(YOU, 0.08)).stroke(Stroke::new(1.0, alpha(YOU, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+            notice(ui, YOU, |ui| {
                 ui.set_width(ui.available_width());
                 // One line: the buttons stay on the right, the sentence is cut when the pane is narrow.
                 ui.horizontal(|ui| {
@@ -348,7 +383,7 @@ impl Ui {
 
         // The board runs one chat at a time: offer to regroup it.
         if let (true, Some(left)) = (writable, b.serial_open()) {
-            egui::Frame::new().fill(alpha(BUSY, 0.07)).stroke(Stroke::new(1.0, alpha(BUSY, 0.3))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+            notice(ui, BUSY, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
@@ -359,7 +394,49 @@ impl Ui {
             });
             ui.add_space(8.0);
         }
-        self.metro_view(ui, p, b, &state, &info, pick, lit_pick, writable, &mut hit, snap);
+        // "Your turn": every step that waits for a click, with that click (the map itself has no buttons). Ready steps show here
+        // while nothing starts them by itself. A click on the name picks the step.
+        let turn: Vec<(u32, T)> = b.steps.iter().map(|s| (s.id, state(s.id))).filter(|(id, ts)| !pending(*id) && match ts {
+            T::NeedsYou | T::Failed | T::Check | T::Paused => true,
+            T::Ready => writable && (!auto_on || held.contains(id)),
+            _ => false,
+        }).collect();
+        if !turn.is_empty() {
+            let names = ui.available_width() >= 700.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                caps(ui, "Your turn", *DIM2);
+                ui.add_space(4.0);
+                for (id, ts) in &turn {
+                    let (_, _, acts) = info(*id, *ts);
+                    let Some(&(label, look, act, tip)) = acts.first().filter(|a| !matches!(a.1, Btn::Ghost)) else { continue };
+                    let col = task_color(*ts);
+                    egui::Frame::new().fill(white(0.035)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin { left: 9, right: 3, top: 2, bottom: 2 }).show(ui, |ui| {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.0, col);
+                            let title = b.step(*id).map(|s| s.title.as_str()).unwrap_or("");
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(&b.step_ref(*id), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: *DIM2, ..Default::default() });
+                            if names { job.append(&format!("  {}", cut(title, 26)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: *TEXT, ..Default::default() }); }
+                            let r = ui.add(egui::Label::new(job).sense(Sense::click())).on_hover_text(format!("{}. {}\n{}", b.step_ref(*id), title, task_word(*ts)));
+                            if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                            if r.clicked() { self.board_pick.insert(p.path.clone(), *id); }
+                            let en = writable || matches!(act, Act::Open);
+                            if ui.add_enabled_ui(en, |ui| button(ui, label, look, true)).inner.on_hover_text(if en { tip } else { "Fix the board file first" }).clicked() { hit = Some((*id, act)); }
+                        });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+        }
+        self.metro_view(ui, p, b, &state, pick, lit_pick, snap);
+        if let Some(st) = pick.and_then(|id| b.step(id)) {
+            let ts = state(st.id);
+            let (note, note_col, acts) = info(st.id, ts);
+            self.board_detail(ui, snap, p, st, ts, &note, note_col, &acts, writable, &mut hit);
+        }
         if let Some((id, act)) = hit {
             match act {
                 Act::Open => if let Some(s) = tasks.and_then(|t| t.get(&id)).and_then(|t| t.session.clone()) { self.select(Sel::Session(s)); },
@@ -377,20 +454,36 @@ impl Ui {
     }
 
     /// The board as a metro map on a time line: `board_metro::build_parts` lays the steps out in four parts left to right (done, now =
-    /// running or waiting for you, next = ready, later = waiting on other steps), each under a caption; inside a part a step sits right
-    /// of what it needs and a chain stays on one row. Every line ends in an arrow at the step it unlocks.
-    /// Station ring in the state colour (filled = done, dashed = waiting), name above, action or "waits on" chips below; the line
-    /// out of a station takes that station's state (green solid = done, blue moving dashes = running, dashed = not finished).
-    /// A clicked station lights up what it needs and what it unlocks and dims the rest; its prompt opens below the map.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn metro_view(&mut self, ui: &mut egui::Ui, p: &Project, b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, info: &dyn Fn(u32, crate::board::TaskState) -> (String, Color32, Vec<(&'static str, Btn, BoardAct, &'static str)>), pick: Option<u32>, lit_pick: Option<u32>, writable: bool, hit: &mut Option<(u32, BoardAct)>, snap: &Snapshot) {
+    /// running or waiting for you, next = ready, later = waiting on other steps), each under a caption with its count; inside a part a
+    /// step sits right of what it needs and a chain stays on one row. Every line ends in an arrow at the step it unlocks.
+    /// A station is a pill: state ring, number, name and a quiet state word (or the "waits on" chips); no buttons on the map, the
+    /// ones that need a click are in the "Your turn" row above it. A line takes the state of the step it comes from (green solid =
+    /// done, blue moving dashes = running, dotted = not finished); one step's lines share one rail. A clicked station lights up what
+    /// it needs and what it unlocks and dims the rest; its card opens below the map. A board with many finished steps folds them away.
+    pub(super) fn metro_view(&mut self, ui: &mut egui::Ui, p: &Project, b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, pick: Option<u32>, lit_pick: Option<u32>, snap: &Snapshot) {
         use crate::board::TaskState as T;
         use egui::{pos2, vec2, Pos2, Shape};
         let held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         // A finished chat whose check or review is under way draws as running: it waits on the dashboard, not the user.
         let pending = |id: u32| crate::board::check_pending(state(id), snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
         let g = crate::board_metro::Geom::default();
-        let raw: Vec<(u32, Vec<u32>)> = b.steps.iter().map(|s| (s.id, b.needs(s.id))).collect();
+        // More than FOLD finished steps fold into one line above the map (the picked step stays on it); a click shows them again.
+        const FOLD: usize = 6;
+        let done_ids: HashSet<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Done).collect();
+        let fold_id = egui::Id::unique(("metro-done-shown", &p.path));
+        let shown = ui.data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
+        let folded = done_ids.len() > FOLD && !shown;
+        let hide = |id: u32| folded && done_ids.contains(&id) && pick != Some(id);
+        if done_ids.len() > FOLD {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 5.0, OK);
+                ui.label(RichText::new(format!("{} done", done_ids.len())).font(semibold(12.5)).color(OK));
+                if button(ui, if folded { "Show them" } else { "Fold them away" }, Btn::Ghost, true).on_hover_text(if folded { "Draw the finished steps on the map again" } else { "Keep the map to the steps still to do" }).clicked() { ui.data_mut(|d| d.insert_temp(fold_id, folded)); }
+            });
+        }
+        let raw: Vec<(u32, Vec<u32>)> = b.steps.iter().filter(|s| !hide(s.id)).map(|s| (s.id, b.needs(s.id).into_iter().filter(|x| !hide(*x)).collect())).collect();
         let part = |id: u32| match state(id) { T::Done => 0, T::Ready => 2, T::Waiting => 3, _ => 1 };
         let m = crate::board_metro::build_parts(&crate::board_metro::reduce(&raw), &part, &g);
         if m.nodes.is_empty() { return; }
@@ -413,18 +506,22 @@ impl Ui {
         let mut clicked: Option<u32> = None;
         let mut bg_clicked = false;
         egui::ScrollArea::horizontal().id_salt(("metro", &p.path)).auto_shrink([false, true]).show(ui, |ui| {
-            // A caption strip over the map: DONE / NOW / NEXT / LATER over their columns, a faint divider between two parts.
-            const CAP: f32 = 18.0;
-            let (rect, bg) = ui.allocate_exact_size(vec2(m.size.x.max(ui.available_width()), m.size.y.max(70.0) + CAP), Sense::click());
+            // A caption strip over the map: DONE / NOW / NEXT / LATER and how many, over their columns; a faint divider between two parts.
+            const CAP: f32 = 20.0;
+            let (rect, bg) = ui.allocate_exact_size(vec2(m.size.x.max(ui.available_width()), m.size.y.max(40.0) + CAP), Sense::click());
             bg_clicked = bg.clicked();
             let o = rect.min.to_vec2() + vec2(0.0, CAP);
             let painter = ui.painter_at(rect);
             let colx = |c: usize| o.x + g.x0 + c as f32 * g.col_w;
-            for (k, &(part, c0, _)) in m.parts.iter().enumerate() {
+            for (k, &(part, c0, c1)) in m.parts.iter().enumerate() {
                 let (word, col) = match part { 0 => ("DONE", OK), 1 => ("NOW", BUSY), 2 => ("NEXT", *TEXT), _ => ("LATER", *DIM) };
-                let left = if k == 0 { rect.min.x + 12.0 } else { colx(c0) - g.col_w / 2.0 + 12.0 };
-                painter.text(pos2(left, rect.min.y + 4.0), egui::Align2::LEFT_TOP, word, semibold(11.0), alpha(col, 0.85));
-                if k > 0 { let x = colx(c0) - g.col_w / 2.0; painter.line_segment([pos2(x, rect.min.y + 2.0), pos2(x, rect.max.y - 2.0)], Stroke::new(1.0, alpha(*TEXT, 0.08))); }
+                let count = m.nodes.iter().filter(|n| n.col >= c0 && n.col <= c1).count();
+                let left = colx(c0) - g.pill_w / 2.0;
+                let mut job = egui::text::LayoutJob::default();
+                job.append(word, 0.0, egui::TextFormat { font_id: semibold(11.0), color: alpha(col, 0.85), extra_letter_spacing: 0.8, ..Default::default() });
+                job.append(&format!("  {count}"), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: *DIM2, ..Default::default() });
+                painter.galley(pos2(left + 4.0, rect.min.y + 2.0), painter.layout_job(job), *TEXT);
+                if k > 0 { let x = colx(c0) - g.col_w / 2.0; painter.line_segment([pos2(x, rect.min.y + 2.0), pos2(x, rect.max.y - 2.0)], Stroke::new(1.0, alpha(*TEXT, 0.06))); }
             }
             let mut moving = false;
             // Lines first, stations over them.
@@ -433,18 +530,18 @@ impl Ui {
                 let lit_line = on(e.from) && on(e.to);
                 let strong = lit_pick.is_some() && lit_line;
                 let base = match fs { T::Done => OK, T::Running => BUSY, T::Check if pending(e.from) => BUSY, T::Ready => alpha(*TEXT, 0.7), s => task_color(s) };
-                let stroke = Stroke::new(if strong { 4.5 } else { 3.0 }, if lit_line { alpha(base, 0.85) } else { alpha(base, 0.12) });
+                let stroke = Stroke::new(if strong { 3.5 } else { 2.5 }, if lit_line { alpha(base, 0.85) } else { alpha(base, 0.12) });
                 let pts: Vec<Pos2> = e.path.iter().map(|q| *q + o).collect();
                 match fs {
                     T::Done => { painter.add(Shape::line(pts.clone(), stroke)); }
                     T::Running => { moving = true; painter.extend(Shape::dashed_line_with_offset(&pts, stroke, &[9.0], &[6.0], (t * 22.0).rem_euclid(15.0))); }
-                    _ => { painter.extend(Shape::dashed_line(&pts, stroke, 3.0, 7.0)); }
+                    _ => { painter.extend(Shape::dashed_line(&pts, stroke, 2.0, 6.0)); }
                 }
-                // Arrow head just outside the ring of the step this line unlocks.
+                // Arrow head touching the pill of the step this line unlocks.
                 if let [.., a, z] = pts[..] {
                     let d = (z - a).normalized();
-                    let tip = z - d * 11.5;
-                    let (back, side) = (tip - d * 9.0, vec2(-d.y, d.x) * 5.0);
+                    let tip = z - d * 1.0;
+                    let (back, side) = (tip - d * 8.0, vec2(-d.y, d.x) * 4.5);
                     painter.add(Shape::convex_polygon(vec![tip, back + side, back - side], stroke.color, Stroke::NONE));
                 }
             }
@@ -453,194 +550,220 @@ impl Ui {
             let seen = egui::Id::new(("metro-seen", &p.path));
             if !ui.data(|d| d.get_temp::<bool>(seen).unwrap_or(false)) {
                 ui.data_mut(|d| d.insert_temp(seen, true));
-                if let Some(n) = pick.and_then(|id| m.node(id)) { ui.scroll_to_rect(n.hit.translate(o).expand2(vec2(120.0, 0.0)), Some(Align::Center)); }
+                if let Some(n) = pick.and_then(|id| m.node(id)) { ui.scroll_to_rect(n.hit.translate(o).expand2(vec2(60.0, 0.0)), None); }
             }
             for n in &m.nodes {
                 let Some(st) = b.step(n.id) else { continue };
                 let ts = state(n.id);
                 let col = if pending(n.id) { BUSY } else { task_color(ts) };
                 let d = |c: Color32| if on(n.id) { c } else { alpha(c, 0.22) };
-                let c = n.center + o;
-                let r = ui.interact(n.hit.translate(o), ui.id().with(("metro", n.id)), Sense::click());
+                let pr = n.hit.translate(o);
+                let r = ui.interact(pr, ui.id().with(("metro", n.id)), Sense::click());
                 if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                if r.clone().on_hover_text(match feature_line(b, st.id) { Some(f) => format!("{}. {}\n{f}", b.step_ref(st.id), st.title), None => format!("{}. {}", b.step_ref(st.id), st.title) }).clicked() { clicked = Some(n.id); }
-                // Ring
-                if pick == Some(n.id) { painter.circle_stroke(c, 11.5, Stroke::new(2.0, white(0.35))); }
-                match ts {
-                    T::Done => { painter.circle_filled(c, 9.0, d(col)); }
-                    T::Waiting => {
-                        painter.circle_filled(c, 9.0, BG);
-                        let ring: Vec<Pos2> = (0..=24).map(|k| { let a = k as f32 / 24.0 * std::f32::consts::TAU; c + vec2(a.cos(), a.sin()) * 8.0 }).collect();
-                        painter.extend(Shape::dashed_line(&ring, Stroke::new(2.0, d(col)), 3.0, 3.0));
-                    }
-                    _ => { painter.circle_filled(c, 9.0, BG); painter.circle_stroke(c, 7.5, Stroke::new(3.5, d(col))); }
-                }
-                // Name above
+                let spent = snap.tokens.step_total(&p.path, n.id);
+                let mut tip = format!("{}. {}", b.step_ref(st.id), st.title);
+                if let Some(f) = feature_line(b, st.id) { tip += &format!("\n{f}"); }
+                if spent > 0 { tip += &format!("\n{} tokens", crate::util::fmt_tokens(spent)); }
+                if r.clone().on_hover_text(tip).clicked() { clicked = Some(n.id); }
+                // The pill: quiet for done, outlined in the state colour when picked.
                 let quiet = matches!(ts, T::Done | T::Waiting);
+                let rad = g.pill_h / 2.0;
+                if pick == Some(n.id) { painter.rect_stroke(pr.expand(3.0), rad + 3.0, Stroke::new(3.0, alpha(col, 0.18)), egui::StrokeKind::Inside); }
+                let fill = if ts == T::Done { white(0.02) } else if r.hovered() { white(0.07) } else { white(0.04) };
+                let edge = if pick == Some(n.id) { Stroke::new(1.5, d(col)) } else { Stroke::new(1.0, d(if quiet { LINE } else { LINE2 })) };
+                painter.rect(pr, rad, BG, Stroke::NONE, egui::StrokeKind::Inside);
+                painter.rect(pr, rad, fill, edge, egui::StrokeKind::Inside);
+                // Ring
+                let c = pos2(pr.left() + 15.0, pr.center().y);
+                match ts {
+                    T::Done => { painter.circle_filled(c, 6.0, d(col)); }
+                    T::Waiting => {
+                        let ring: Vec<Pos2> = (0..=20).map(|k| { let a = k as f32 / 20.0 * std::f32::consts::TAU; c + vec2(a.cos(), a.sin()) * 5.5 }).collect();
+                        painter.extend(Shape::dashed_line(&ring, Stroke::new(1.8, d(col)), 2.5, 2.5));
+                    }
+                    _ => { painter.circle_stroke(c, 5.2, Stroke::new(2.6, d(col))); }
+                }
+                // Right end: what it waits on, or a quiet state word (done: its tokens).
+                let small = egui::FontId::proportional(11.5);
+                let mut right_w = 0.0;
+                let rx = pr.right() - 10.0;
+                if ts == T::Waiting {
+                    let open = b.waits_list(n.id, |y| b.is_working(y));
+                    let mut chips: Vec<(String, Color32)> = open.iter().take(2).map(|(x, _)| (b.step_ref(*x), task_color(state(*x)))).collect();
+                    if open.len() > 2 { chips.push((format!("+{}", open.len() - 2), *DIM2)); }
+                    let mut x = rx;
+                    for (s, cc) in chips.iter().rev() {
+                        let gl = painter.layout_no_wrap(s.clone(), semibold(11.0), d(*cc));
+                        let cr = egui::Rect::from_min_max(pos2(x - gl.size().x - 10.0, pr.center().y - 8.0), pos2(x, pr.center().y + 8.0));
+                        if !s.starts_with('+') { painter.rect_filled(cr, 8.0, d(alpha(*cc, 0.18))); }
+                        painter.galley(cr.center() - gl.size() / 2.0, gl, *cc);
+                        x = cr.left() - 3.0;
+                    }
+                    right_w = rx - x;
+                } else {
+                    let (word, wc) = match ts {
+                        T::Done if spent > 0 => (crate::util::fmt_tokens(spent), *DIM2),
+                        T::Done => (String::new(), *DIM2),
+                        T::Ready if held.contains(&n.id) => ("held up".into(), YOU),
+                        T::Check if pending(n.id) => ("checking".into(), BUSY),
+                        T::NeedsYou => ("asks you".into(), col),
+                        T::Paused => ("hit limit".into(), col),
+                        _ => (task_word(ts).into(), if ts == T::Ready { *DIM } else { col }),
+                    };
+                    if !word.is_empty() {
+                        let gl = painter.layout_no_wrap(word, if ts == T::Done { small.clone() } else { semibold(11.5) }, d(wc));
+                        right_w = gl.size().x + 6.0;
+                        painter.galley(pos2(rx - gl.size().x, pr.center().y - gl.size().y / 2.0), gl, wc);
+                    }
+                }
+                // Number and name, cut to what is left.
                 let mut job = egui::text::LayoutJob::default();
                 job.append(&format!("{}  ", b.step_ref(st.id)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: d(*DIM2), ..Default::default() });
                 job.append(&st.title, 0.0, egui::TextFormat { font_id: if quiet { egui::FontId::proportional(12.5) } else { semibold(12.5) }, color: d(if quiet { *DIM } else { *TEXT }), ..Default::default() });
-                let spent = snap.tokens.step_total(&p.path, n.id);
-                if spent > 0 { job.append(&format!("  {}", crate::util::fmt_tokens(spent)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: d(*DIM2), ..Default::default() }); }
-                job.wrap = egui::text::TextWrapping { max_width: n.label_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let tx = c.x + 12.0;
+                job.wrap = egui::text::TextWrapping { max_width: (rx - right_w - tx).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
                 let gal = painter.layout_job(job);
-                let tr = egui::Rect::from_min_size(pos2(c.x - gal.size().x / 2.0, c.y - g.label_gap - gal.size().y), gal.size());
-                painter.rect_filled(tr.expand2(vec2(4.0, 1.0)), 4.0, BG);
-                painter.galley(tr.min, gal, *TEXT);
-                // Below: what it waits on, or what to do
-                let by = c.y + g.label_gap;
-                let small = egui::FontId::proportional(11.5);
-                if ts == T::Waiting {
-                    let open = b.waits_list(n.id, |y| b.is_working(y));
-                    let lead = painter.layout_no_wrap("waits on".into(), small.clone(), d(*DIM2));
-                    // As many chips as fit under the ring without touching a line: long names first, then short, then just the ids.
-                    let budget = n.below_w - lead.size().x - 8.0;
-                    let mut best: (Vec<(String, Color32)>, usize) = (vec![], 0);
-                    for cutn in [18usize, 8, 0] {
-                        let chips: Vec<(String, Color32)> = open.iter().take(4).map(|(x, f)| (match f { Some(f) if cutn > 0 => format!("{}: {}", b.step_ref(*x), cut(f, cutn)), _ => b.step_ref(*x) }, task_color(state(*x)))).collect();
-                        let (mut acc, mut k) = (0.0, 0);
-                        for (i, (s, _)) in chips.iter().enumerate() {
-                            let w = painter.layout_no_wrap(s.clone(), semibold(11.0), *DIM).size().x + 14.0;
-                            let more = (open.len() - i - 1 > 0) as usize as f32 * 30.0;
-                            if acc + w + more > budget { break; }
-                            acc += w; k += 1;
-                        }
-                        best = (chips, k);
-                        if best.1 >= open.len().min(4).min(2) { break; }
-                    }
-                    let (mut shown, k) = best;
-                    let k = k.max(1).min(shown.len());
-                    shown.truncate(k);
-                    if open.len() > k { shown.push((format!("+{}", open.len() - k), *DIM2)); }
-                    let chips: Vec<_> = shown.iter().map(|(s, cc)| (painter.layout_no_wrap(s.clone(), semibold(11.0), d(*cc)), *cc)).collect();
-                    let total = lead.size().x + chips.iter().map(|(g, _)| g.size().x + 14.0).sum::<f32>();
-                    let mut x = c.x - total / 2.0;
-                    painter.rect_filled(egui::Rect::from_min_size(pos2(x - 4.0, by), vec2(total + 8.0, 16.0)), 4.0, BG);
-                    painter.galley(pos2(x, by + 8.0 - lead.size().y / 2.0), lead.clone(), *DIM2);
-                    x += lead.size().x;
-                    for (gl, cc) in chips {
-                        let w = gl.size().x + 10.0;
-                        let cr = egui::Rect::from_min_size(pos2(x + 4.0, by), vec2(w, 16.0));
-                        painter.rect_filled(cr, 8.0, d(alpha(cc, 0.18)));
-                        painter.galley(cr.center() - gl.size() / 2.0, gl, cc);
-                        x += w + 4.0;
-                    }
-                } else if ts != T::Done {
-                    let (_, _, acts) = info(n.id, ts);
-                    let main = acts.first().copied().filter(|a| matches!(a.2, BoardAct::Start | BoardAct::Open | BoardAct::Retry) && !matches!(ts, T::Running));
-                    let (text, tc, act) = match (ts, main) {
-                        (T::Ready, _) if held.contains(&n.id) => ("held up".to_string(), YOU, None),
-                        (T::Running, _) => ("running".to_string(), BUSY, None),
-                        (_, Some(a)) => (a.0.to_string(), col, Some(a)),
-                        _ => (task_word(ts).to_string(), col, None),
-                    };
-                    let gl = painter.layout_no_wrap(text, semibold(11.5), d(tc));
-                    let pr = egui::Rect::from_center_size(pos2(c.x, by + 8.0), vec2(gl.size().x + 16.0, 16.0));
-                    if let Some((label, _, a, tip)) = act {
-                        let en = writable || matches!(a, BoardAct::Open);
-                        let pr_r = ui.interact(pr, ui.id().with(("metro-act", n.id)), if en { Sense::click() } else { Sense::hover() });
-                        if pr_r.hovered() && en { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                        painter.rect_filled(pr, 9.0, d(alpha(tc, if pr_r.hovered() && en { 0.34 } else { 0.18 })));
-                        painter.rect_stroke(pr, 9.0, Stroke::new(1.0, d(alpha(tc, 0.5))), egui::StrokeKind::Inside);
-                        if pr_r.on_hover_text(if en { tip } else { "Fix the board file first" }).clicked() && en { *hit = Some((n.id, a)); }
-                        let _ = label;
-                    }
-                    painter.galley(pr.center() - gl.size() / 2.0, gl, tc);
-                }
+                painter.galley(pos2(tx, pr.center().y - gal.size().y / 2.0), gal, *TEXT);
             }
         });
         if let Some(id) = clicked { if lit_pick == Some(id) { self.board_pick.remove(&p.path); } else { self.board_pick.insert(p.path.clone(), id); } }
         else if bg_clicked { self.board_pick.remove(&p.path); }
-        if let Some(st) = pick.and_then(|id| b.step(id)) {
-            let ts = state(st.id);
-            let (note, note_col, acts) = info(st.id, ts);
-            self.board_detail(ui, snap, p, st, ts, &note, note_col, &acts, writable, hit);
-        }
     }
 
-    /// The picked step: its state, buttons and prompt, drawn right under its stage.
+    /// The picked step's card under the map: one header (state glyph, number and name, its main buttons, "•••" for Mark done /
+    /// Delete), a line with its state, note, tokens and agent, then tabs: Prompt, Last turn, Check, Stage wrap-up (the ones it has).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn board_detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, st: &crate::board::Step, ts: crate::board::TaskState, note: &str, note_col: Color32, acts: &[(&'static str, Btn, BoardAct, &'static str)], writable: bool, hit: &mut Option<(u32, BoardAct)>) {
         use {crate::board::TaskState as T, BoardAct as Act};
         let pending = |id: u32| crate::board::check_pending(ts, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
         let bd = snap.boards.get(&p.path).map(|b| b.as_ref());
         let sref = |id: u32| bd.map_or_else(|| id.to_string(), |b| b.step_ref(id));
-        ui.add_space(6.0);
-        egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, alpha(*ACCENT, 0.45))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 10)).outer_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+        let recap = snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).and_then(|t| t.session.as_ref()).and_then(|sid| snap.sessions.iter().find(|s| s.session_id == *sid)).and_then(|s| s.recap.clone());
+        // The wrap-up of the step's stage, once the whole stage is finished (a note for the user; it isn't in BOARD.md).
+        let wrap = snap.boards.get(&p.path).and_then(|b| b.stage_of(st.id).map(|i| crate::board::stage_key(b, i))).and_then(|k| snap.board_auto.wraps.get(&p.path).and_then(|m| m.get(&k))).cloned();
+        let check = snap.board_auto.checks.get(&p.path).and_then(|m| m.get(&st.id));
+        ui.add_space(8.0);
+        egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.push_id(("board_det", &p.path, st.id), |ui| {
-            ui.horizontal_top(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    for (label, look, act, tip) in acts.iter().rev() {
+                    let rare: Vec<_> = acts.iter().filter(|a| a.1 == Btn::Ghost).collect();
+                    if !rare.is_empty() {
+                        let r = button(ui, "•••", Btn::Ghost, true).on_hover_text(rare.iter().map(|a| a.0).collect::<Vec<_>>().join(", "));
+                        egui::Popup::menu(&r).show(|ui| {
+                            ui.set_min_width(140.0);
+                            for (label, _, act, tip) in &rare {
+                                if ui.add_enabled(writable, egui::Button::new(*label)).on_hover_text(if writable { *tip } else { "Fix the board file first" }).clicked() { *hit = Some((st.id, *act)); ui.close(); }
+                            }
+                        });
+                    }
+                    for (label, look, act, tip) in acts.iter().filter(|a| a.1 != Btn::Ghost).rev() {
                         let on = writable || matches!(act, Act::Open);
                         if ui.add_enabled_ui(on, |ui| button(ui, label, *look, true)).inner.on_hover_text(if on { *tip } else { "Fix the board file first" }).clicked() { *hit = Some((st.id, *act)); }
                     }
                     ui.add_space(6.0);
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;
-                        ui.vertical(|ui| { ui.add_space(2.0); task_glyph(ui, ts); });
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 5.0;
-                            // "Quick replies 2/5" over the title of a step in a `# Feature`; the title starts with the number as written ("2. ...").
-                            if let Some(f) = bd.and_then(|b| feature_line(b, st.id)) { ui.label(RichText::new(f).font(semibold(11.5)).color(DIM)); }
-                            let num = bd.map_or_else(|| st.id.to_string(), |b| b.step_ref(st.id));
-                            ui.add(egui::Label::new(RichText::new(format!("{num}. {}", st.title)).font(semibold(15.0)).color(TEXT)).wrap());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if pending(st.id) { pill(ui, "checking", BUSY, true); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
-                                if !note.is_empty() { ui.label(RichText::new(note).size(12.5).color(note_col)); }
-                                let spent = snap.tokens.step_total(&p.path, st.id);
-                                if spent > 0 { ui.label(RichText::new(format!("{} tokens", crate::util::fmt_tokens(spent))).size(12.0).color(DIM2)); }
-                            });
-                            // Which Claude Code agent the step's new chat runs as: its `Agent:` line, or what's picked here.
-                            let list = snap.agents.get(&p.path).cloned().unwrap_or_default();
-                            if writable && matches!(ts, T::Ready | T::Waiting) && (!list.is_empty() || st.agent.is_some()) {
-                                let picked = self.b.board_agent(&p.path, st.id);
-                                let sugg = st.agent.clone();
-                                let cur = picked.clone().or(sugg.clone()).filter(|a| !a.is_empty());
-                                let text = match &cur {
-                                    Some(a) if !list.contains(a) => format!("Agent: {a} (not found, starts without)"),
-                                    Some(a) => format!("Agent: {a}{}", if picked.is_none() { " (suggested)" } else { "" }),
-                                    None => "Agent: none".to_string(),
-                                };
-                                let mut set: Option<Option<String>> = None;
-                                egui::ComboBox::from_id_salt(("board_agent", &p.path, st.id)).selected_text(RichText::new(text).size(12.5)).show_ui(ui, |ui| {
-                                    if ui.selectable_label(cur.is_none(), "None (plain Claude)").clicked() { set = Some(if sugg.is_none() { None } else { Some(String::new()) }); }
-                                    for a in &list {
-                                        let s = sugg.as_deref() == Some(a.as_str());
-                                        if ui.selectable_label(cur.as_deref() == Some(a.as_str()), if s { format!("{a} (suggested)") } else { a.clone() }).clicked() { set = Some(if s { None } else { Some(a.clone()) }); }
-                                    }
-                                }).response.on_hover_text("The Claude Code agent this step's chat starts as (claude --agent). Agents come from .claude/agents in the project or your user folder.");
-                                if let Some(v) = set { self.b.board_set_agent(&p.path, st.id, v); }
-                            }
-                        });
+                        task_glyph(ui, ts);
+                        let num = bd.map_or_else(|| st.id.to_string(), |b| b.step_ref(st.id));
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&format!("{num}. {}", st.title), 0.0, egui::TextFormat { font_id: semibold(14.5), color: *TEXT, ..Default::default() });
+                        // "Quick replies 2/5" after the title of a step in a `# Feature`.
+                        if let Some(f) = bd.and_then(|b| feature_line(b, st.id)) { job.append(&format!("   {f}"), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: *DIM2, ..Default::default() }); }
+                        ui.add(egui::Label::new(job).wrap());
                     });
                 });
             });
-            // What its chat's last turn did (the same note as the chat's Activity tab).
-            if let Some(r) = snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).and_then(|t| t.session.as_ref()).and_then(|sid| snap.sessions.iter().find(|s| s.session_id == *sid)).and_then(|s| s.recap.as_deref()) {
-                ui.add_space(4.0);
-                crate::look::fold(ui, ui.scope_id().with("fold_turn"), "Its chat's last turn", r, true, |ui| { ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap()); });
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(27.0);
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if pending(st.id) { pill(ui, "checking", BUSY, true); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
+                if !note.is_empty() { ui.label(RichText::new(note).size(12.5).color(note_col)); }
+                let spent = snap.tokens.step_total(&p.path, st.id);
+                if spent > 0 { ui.label(RichText::new(format!("{} tokens", crate::util::fmt_tokens(spent))).size(12.0).color(DIM2)); }
+                // Which Claude Code agent the step's new chat runs as: its `Agent:` line, or what's picked here.
+                let list = snap.agents.get(&p.path).cloned().unwrap_or_default();
+                if writable && matches!(ts, T::Ready | T::Waiting) && (!list.is_empty() || st.agent.is_some()) {
+                    let picked = self.b.board_agent(&p.path, st.id);
+                    let sugg = st.agent.clone();
+                    let cur = picked.clone().or(sugg.clone()).filter(|a| !a.is_empty());
+                    let text = match &cur {
+                        Some(a) if !list.contains(a) => format!("Agent: {a} (not found, starts without)"),
+                        Some(a) => format!("Agent: {a}{}", if picked.is_none() { " (suggested)" } else { "" }),
+                        None => "Agent: none".to_string(),
+                    };
+                    let mut set: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_salt(("board_agent", &p.path, st.id)).selected_text(RichText::new(text).size(12.5)).show_ui(ui, |ui| {
+                        if ui.selectable_label(cur.is_none(), "None (plain Claude)").clicked() { set = Some(if sugg.is_none() { None } else { Some(String::new()) }); }
+                        for a in &list {
+                            let s = sugg.as_deref() == Some(a.as_str());
+                            if ui.selectable_label(cur.as_deref() == Some(a.as_str()), if s { format!("{a} (suggested)") } else { a.clone() }).clicked() { set = Some(if s { None } else { Some(a.clone()) }); }
+                        }
+                    }).response.on_hover_text("The Claude Code agent this step's chat starts as (claude --agent). Agents come from .claude/agents in the project or your user folder.");
+                    if let Some(v) = set { self.b.board_set_agent(&p.path, st.id, v); }
+                }
+            });
+            if self.board_del.as_ref().is_some_and(|d| d.0 == p.path && d.1 == st.id) {
+                ui.add_space(6.0);
+                notice(ui, BAD, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(match bd.and_then(|b| feature_line(b, st.id)) { Some(f) => format!("Delete step {} ({f})? It's removed from BOARD.md.", sref(st.id)), None => format!("Delete step {}? It's removed from BOARD.md.", sref(st.id)) }).font(semibold(12.5)).color(BAD));
+                        if button(ui, "Delete", Btn::Normal, true).clicked() { self.b.board_delete(&p.path, st.id); self.board_pick.remove(&p.path); self.board_del = None; }
+                        if button(ui, "Cancel", Btn::Ghost, true).clicked() { self.board_del = None; }
+                    });
+                });
             }
-            // The wrap-up of the step's stage, once the whole stage is finished (a note for the user; it isn't in BOARD.md).
-            if let Some(w) = snap.boards.get(&p.path).and_then(|b| b.stage_of(st.id).map(|i| crate::board::stage_key(b, i))).and_then(|k| snap.board_auto.wraps.get(&p.path).and_then(|m| m.get(&k))) {
-                ui.add_space(4.0);
-                crate::look::fold(ui, ui.scope_id().with("fold_wrap"), "Stage wrap-up", w, true, |ui| { ui.add(egui::Label::new(RichText::new(w).size(12.5).color(TEXT)).wrap()); });
-            }
-            if let Some(g) = snap.board_auto.checks.get(&p.path).and_then(|m| m.get(&st.id)) {
-                use crate::board::CheckPhase as P;
-                ui.add_space(8.0);
-                let failed = g.result.as_ref().is_some_and(|r| !r.passed());
-                // A step with no check of its own is here for the reviewer alone (a worktree step: for its merge).
-                let plain = g.command.is_empty() && !st.worktree;
-                // `Checks: shared`: the one run under way in this project, and whether it stands for this step.
-                let run = snap.board_auto.runs.get(&p.path);
-                let mine = run.filter(|r| g.phase == P::Running && r.steps.contains(&st.id));
-                let (word, col) = match &g.phase { P::Running => ("Check running", BUSY), P::Queued => ("Check waiting its turn", BUSY), P::Reviewing => ("Reviewer is reading how its chat ended", BUSY), P::Passed if plain => ("Reviewed: done", OK), P::Passed => ("Check passed", OK), P::Fixing if g.result.is_some() && !failed => ("Reviewer objected, its chat is on it", YOU), P::Fixing => ("Check failed, fix sent to the chat", YOU), P::Retrying => ("Check failed, started again one level up", YOU), P::Waiting => ("Check failed outside this step's files, waiting for other chats", YOU),
-                    P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => ("Needs review", YOU), P::Paused(_) if plain => ("Review needs you", BAD), P::Paused(_) => ("Check needs you", BAD) };
-                egui::Frame::new().fill(alpha(col, 0.07)).stroke(Stroke::new(1.0, alpha(col, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+            // Tabs. Opens on: a check that needs you or runs, else the prompt while the step hasn't started, else its chat's last turn.
+            use crate::board::CheckPhase as P;
+            #[derive(Clone, Copy, PartialEq)]
+            enum Tab { Prompt, Turn, Check, Wrap }
+            let mut tabs: Vec<(Tab, &str, Option<Color32>)> = vec![(Tab::Prompt, "Prompt", None)];
+            if recap.is_some() { tabs.push((Tab::Turn, "Last turn", None)); }
+            let check_col = check.map(|g| match &g.phase { P::Running | P::Queued | P::Reviewing => BUSY, P::Passed => OK, P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => YOU, P::Paused(_) => BAD, _ => YOU });
+            if let Some(c) = check_col { tabs.push((Tab::Check, "Check", Some(c))); }
+            if wrap.is_some() { tabs.push((Tab::Wrap, "Stage wrap-up", None)); }
+            let tab_id = ui.id().with("tab");
+            let first = if check.is_some_and(|g| !matches!(g.phase, P::Passed)) { Tab::Check } else if matches!(ts, T::Ready | T::Waiting) || recap.is_none() { Tab::Prompt } else { Tab::Turn };
+            let mut tab = ui.data(|d| d.get_temp::<u8>(tab_id)).and_then(|k| tabs.iter().map(|t| t.0).find(|t| *t as u8 == k)).unwrap_or(first);
+            ui.add_space(8.0);
+            let (line_y, mut picked) = (ui.cursor().top() + 30.0, None);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (t, label, dot) in &tabs {
+                    let on = *t == tab;
+                    let g = ui.painter().layout_no_wrap(label.to_string(), if on { semibold(12.5) } else { egui::FontId::proportional(12.5) }, *TEXT);
+                    let w = g.size().x + 22.0 + if dot.is_some() { 11.0 } else { 0.0 };
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+                    let col = if on || resp.hovered() { *TEXT } else { *DIM };
+                    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                    ui.painter().galley(egui::pos2(r.left() + 11.0, r.center().y - g.size().y / 2.0), g.clone(), col);
+                    if let Some(c) = dot { ui.painter().circle_filled(egui::pos2(r.left() + 11.0 + g.size().x + 7.0, r.center().y + 1.0), 3.5, *c); }
+                    if on { ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() + 6.0, r.bottom() - 2.0), egui::pos2(r.right() - 6.0, r.bottom())), 1.0, *ACCENT); }
+                    if resp.clicked() { picked = Some(*t); }
+                }
+            });
+            ui.painter().line_segment([egui::pos2(ui.min_rect().left(), line_y), egui::pos2(ui.max_rect().right(), line_y)], Stroke::new(1.0, LINE));
+            if let Some(t) = picked { tab = t; ui.data_mut(|d| d.insert_temp(tab_id, t as u8)); }
+            ui.add_space(8.0);
+            match tab {
+                Tab::Prompt => {
+                    if st.body.is_empty() { ui.label(RichText::new("No prompt written for this step.").size(12.5).color(DIM2)); }
+                    else { let md = &mut self.md; CommonMarkViewer::new().show(ui, md, &st.body); }
+                }
+                // What its chat's last turn did (the same note as the chat's Activity tab).
+                Tab::Turn => { if let Some(r) = &recap { ui.add(egui::Label::new(RichText::new(r).size(12.5).color(TEXT)).wrap()); } }
+                Tab::Wrap => { if let Some(w) = &wrap { ui.add(egui::Label::new(RichText::new(w).size(12.5).color(TEXT)).wrap()); } }
+                Tab::Check => if let Some(g) = check {
+                    let failed = g.result.as_ref().is_some_and(|r| !r.passed());
+                    // A step with no check of its own is here for the reviewer alone (a worktree step: for its merge).
+                    let plain = g.command.is_empty() && !st.worktree;
+                    // `Checks: shared`: the one run under way in this project, and whether it stands for this step.
+                    let run = snap.board_auto.runs.get(&p.path);
+                    let mine = run.filter(|r| g.phase == P::Running && r.steps.contains(&st.id));
+                    let (word, col) = match &g.phase { P::Running => ("Check running", BUSY), P::Queued => ("Check waiting its turn", BUSY), P::Reviewing => ("Reviewer is reading how its chat ended", BUSY), P::Passed if plain => ("Reviewed: done", OK), P::Passed => ("Check passed", OK), P::Fixing if g.result.is_some() && !failed => ("Reviewer objected, its chat is on it", YOU), P::Fixing => ("Check failed, fix sent to the chat", YOU), P::Retrying => ("Check failed, started again one level up", YOU), P::Waiting => ("Check failed outside this step's files, waiting for other chats", YOU),
+                        P::Paused(w) if w.starts_with(crate::gate::REVIEW_SAYS) => ("Needs review", YOU), P::Paused(_) if plain => ("Review needs you", BAD), P::Paused(_) => ("Check needs you", BAD) };
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(RichText::new(word).font(semibold(12.5)).color(col));
@@ -670,28 +793,18 @@ impl Ui {
                         // Only a shared run can be stopped; a step waiting behind it sees the button greyed.
                         if run.is_some() && matches!(g.phase, P::Running | P::Queued) { ui.add_enabled_ui(mine.is_some(), |ui| { if button(ui, "Stop check", Btn::Normal, true).on_hover_text("Stop this check run now. Its steps then wait for \"Re-run check\"").clicked() { *hit = Some((st.id, Act::Stop)); } }); }
                     });
-                });
-            }
-            if self.board_del.as_ref().is_some_and(|d| d.0 == p.path && d.1 == st.id) {
-                ui.add_space(8.0);
-                egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(match bd.and_then(|b| feature_line(b, st.id)) { Some(f) => format!("Delete step {} ({f})? It's removed from BOARD.md.", sref(st.id)), None => format!("Delete step {}? It's removed from BOARD.md.", sref(st.id)) }).font(semibold(12.5)).color(BAD));
-                        if button(ui, "Delete", Btn::Normal, true).clicked() { self.b.board_delete(&p.path, st.id); self.board_pick.remove(&p.path); self.board_del = None; }
-                        if button(ui, "Cancel", Btn::Ghost, true).clicked() { self.board_del = None; }
-                    });
-                });
-            }
-            ui.add_space(4.0);
-            if st.body.is_empty() { ui.label(RichText::new("No prompt written for this step.").size(12.5).color(DIM2)); }
-            else {
-                // Open while the step hasn't started (it's what will be sent); folded once a chat is on it or it's done.
-                let md = &mut self.md;
-                crate::look::fold(ui, ui.scope_id().with("fold_prompt"), "Step prompt", &st.body, matches!(ts, T::Ready | T::Waiting), |ui| { CommonMarkViewer::new().show(ui, md, &st.body); });
+                },
             }
         });
         });
     }
+}
+
+/// A slim tinted line with a bar on its left edge in `col`: the board's notices (paused, one chat at a time, BOARD.md problem,
+/// clear / delete confirms) and the check box in a step's card.
+fn notice(ui: &mut egui::Ui, col: Color32, add: impl FnOnce(&mut egui::Ui)) {
+    let r = egui::Frame::new().fill(alpha(col, 0.07)).corner_radius(CornerRadius::same(6)).inner_margin(Margin { left: 14, right: 10, top: 5, bottom: 5 }).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui) }).response.rect;
+    ui.painter().rect_filled(egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 3.0, r.bottom())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, col);
 }
 
 /// A worktree step's merge state for the board: ("not merged yet" | "merging" | "merged" | "merge conflict" | "merge failed", conflicting files).
