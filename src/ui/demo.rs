@@ -26,16 +26,34 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
         c.busy = true; c.pending.clear(); c.turn_tokens = Some((1840, 48_300));
         c.tool_secs = f.feed.iter().filter(|m| m.done).filter_map(|m| m.tool_id.clone()).enumerate().map(|(i, t)| (t, 0.3 + (i % 7) as f64 * 1.7)).collect();
     }
+    if which == "aside" { // `--demo aside`: a busy chat with a message sent mid-turn and its quick side reply, placed by the real `with_asides`
+        use crate::transcript::{FeedItem, FeedKind};
+        let t0 = now_ms() - 95_000.0;
+        let item = |kind: FeedKind, text: &str, s: f64, tool: Option<&str>, done: bool| FeedItem { kind, text: text.into(), ts: t0 + s * 1000.0, tool_id: tool.map(Into::into), done };
+        f.feed = vec![
+            item(FeedKind::User, "Add a pause menu to the shooter and run the tests when you're done.", 0.0, None, false),
+            item(FeedKind::Claude, "I'll read how input and the game loop work first, then add the menu as its own state.", 4.0, None, false),
+            item(FeedKind::Tool, "Read: src/game.rs", 6.0, Some("demo-a1"), true),
+            item(FeedKind::Tool, "Edit: src/game.rs", 30.0, Some("demo-a2"), true),
+            item(FeedKind::Tool, "Bash: cargo test", 70.0, Some("demo-a3"), false),
+        ];
+        let asides = [crate::chat::Aside { id: 1, text: "how's it going?".into(), ts: t0 + 68_000.0, state: crate::chat::AsideState::Done,
+            reply: Some(("Going well! The pause menu is in; I'm running the tests now.".into(), t0 + 71_000.0)) }];
+        crate::backend::Backend::with_asides(&mut f.feed, &asides);
+        let c = f.chat.as_mut().unwrap();
+        c.busy = true; c.pending.clear(); c.turn_tokens = Some((2210, 51_400));
+        c.tool_secs = [("demo-a1", 0.2), ("demo-a2", 0.6)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    }
     let now = now_ms();
     let ag = |id: &str, d: &str, t: Option<&str>, st: &'static str, ago_s: f64, m: Option<&str>, act: Option<&str>| crate::transcript::Subagent {
         id: id.into(), description: d.into(), agent_type: t.map(Into::into), background: false, state: st, mtime: now - ago_s * 1000.0,
         model: m.map(Into::into), last_activity: act.map(Into::into) };
-    f.subagents = vec![
+    if which != "aside" { f.subagents = vec![
         ag("a1", "Review ui.rs for layout bugs", Some("Explore"), "running", 5.0, Some("claude-opus-4-5"), Some("Reading src/ui.rs lines 900-1060")),
         ag("a2", "Screenshot the restyled states", Some("general-purpose"), "running", 12.0, Some("claude-sonnet-4-5"), Some("Bash: cargo build --release")),
         ag("a3", "Find every caller of chat_answer", Some("Explore"), "done", 420.0, Some("claude-haiku-4-5"), Some("Found 3 callers in ui.rs")),
         ag("a4", "Check the tray icon refresh", None, "quiet", 900.0, None, None),
-    ];
+    ]; }
     f.version = u64::MAX;
     f
 }
@@ -171,7 +189,7 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
     // The tool line for the activity ("Running cargo test" -> "Bash: cargo test").
     let live_tool = if let Some(c) = act.strip_prefix("Running ") { Some(format!("Bash: {c}")) } else if act.starts_with("Editing ") { Some(format!("Edit: {target}")) } else if act.starts_with("Writing ") { Some(format!("Write: {target}")) } else if act.starts_with("Reading ") { Some(format!("Read: {target}")) } else { None };
     let mut items: Vec<FeedItem> = vec![];
-    let mut push = |kind: FeedKind, text: String, i: usize, done: bool| { let tool_id = matches!(kind, FeedKind::Tool).then(|| format!("demo-t{i}")); items.push(FeedItem { kind, text, ts: t0 + i as f64 * 60e3, tool_id, done }); };
+    let mut push = |kind: FeedKind, text: String, i: usize, done: bool| { let tool_id = matches!(kind, FeedKind::Tool).then(|| format!("demo-t{i}")); let done = done && tool_id.is_some(); /* `done` on a User or Claude line marks an aside */ items.push(FeedItem { kind, text, ts: t0 + i as f64 * 60e3, tool_id, done }); };
     push(FeedKind::User, format!("Let's work on \"{}\". Look at how it works today, keep the change small, and tell me what you decide.", s.name), 0, true);
     push(FeedKind::Claude, "On it. I'll read the code around it first so the change fits what is already there.".into(), 1, true);
     push(FeedKind::Tool, format!("Read: {target}"), 2, true);

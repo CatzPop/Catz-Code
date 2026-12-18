@@ -1001,15 +1001,23 @@ impl Backend {
     }
 
     /// Put a chat's mid-turn messages and their quick side replies into its feed, by time: the message as your line (Claude Code logs it
-    /// as a queued command, not a user message; skipped if the transcript shows it anyway), the reply as Claude's line after it.
-    pub(super) fn with_asides(feed: &mut Vec<FeedItem>, asides: &[crate::chat::Aside]) {
-        let mut add: Vec<FeedItem> = vec![];
+    /// as a queued command, not a user message; the transcript's own line if it shows it anyway), the reply as Claude's line right
+    /// under it (tools that ran meanwhile come after it). Both lines get `done: true` (the transcript's User and Claude lines never
+    /// have it): that marks them as asides, so the working line still counts the turn from its first message.
+    pub(crate) fn with_asides(feed: &mut Vec<FeedItem>, asides: &[crate::chat::Aside]) {
         for a in asides {
-            let shown = feed.iter().any(|f| f.kind == FeedKind::User && f.ts >= a.ts - 60_000.0 && f.text.trim().ends_with(a.text.as_str()));
-            if !shown { add.push(FeedItem { kind: FeedKind::User, text: a.text.clone(), ts: a.ts, tool_id: None, done: false }); }
-            if let Some((r, at)) = &a.reply { add.push(FeedItem { kind: FeedKind::Claude, text: r.clone(), ts: at.max(a.ts), tool_id: None, done: false }); }
+            let shown = feed.iter().position(|f| f.kind == FeedKind::User && !f.done && f.ts >= a.ts - 60_000.0 && f.text.trim().ends_with(a.text.as_str()));
+            let at = match shown {
+                Some(i) => { feed[i].done = true; i }
+                None => {
+                    let mut i = feed.iter().rposition(|f| f.ts <= a.ts).map_or(0, |i| i + 1);
+                    while feed.get(i).is_some_and(|f| f.kind == FeedKind::Claude && f.done) { i += 1; } // keep an earlier aside's reply under its message
+                    feed.insert(i, FeedItem { kind: FeedKind::User, text: a.text.clone(), ts: a.ts, tool_id: None, done: true });
+                    i
+                }
+            };
+            if let Some((r, ts)) = &a.reply { feed.insert(at + 1, FeedItem { kind: FeedKind::Claude, text: r.clone(), ts: ts.max(a.ts), tool_id: None, done: true }); }
         }
-        for it in add { let at = feed.iter().rposition(|f| f.ts <= it.ts).map_or(0, |i| i + 1); feed.insert(at, it); }
     }
 
     fn build_feed_of(&self, id: &str) -> String {

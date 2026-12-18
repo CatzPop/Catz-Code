@@ -62,7 +62,7 @@ impl Ui {
         let user_h = crate::look::box_height(ui.ctx(), gk);
         let mut te_h = 0.0;
         let frame = input_frame(focused || hovering, 16, Margin { left: 12, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
-            let te = egui::TextEdit::multiline(text).id(te_id).hint_text(if busy { "Message Claude… (queued until this turn ends)" } else { "Message Claude…" })
+            let te = egui::TextEdit::multiline(text).id(te_id).hint_text(if busy { "Message Claude… (it reads this now and replies without stopping)" } else { "Message Claude…" })
                 .desired_rows(2).desired_width(f32::INFINITY).frame(egui::Frame::NONE).min_size(egui::vec2(0.0, user_h.unwrap_or(0.0)))
                 .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)));
             let r = ui.add(te);
@@ -87,7 +87,10 @@ impl Ui {
                     if button(ui, "Send ➤", Btn::Primary, false).clicked() { send = true; }
                     if show_stop && button(ui, "■ Stop", Btn::Normal, false).clicked() { stop = true; }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new("Enter to send · Shift+Enter for a new line").size(11.5).color(DIM2)).truncate());
+                        // Busy: Enter sends into the running turn (quick side reply), Ctrl+Enter queues it (the chat view picks the path).
+                        let hint = if busy { "Enter to send now · Ctrl+Enter to queue · Shift+Enter for a new line" } else { "Enter to send · Shift+Enter for a new line" };
+                        let r = ui.add(egui::Label::new(RichText::new(hint).size(11.5).color(DIM2)).truncate());
+                        if busy { r.on_hover_text("Enter: Claude takes it in at its next step and answers you in a line right away, without stopping.\nCtrl+Enter: it waits until this turn ends.\n/now <message>: stops the turn and sends it."); }
                     });
                 });
             });
