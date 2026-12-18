@@ -590,6 +590,11 @@ mod shared_tests {
             ("Check-timeout: 0", None), ("Check-timeout: 4h", None), ("Check-timeout: soon", None), ("Check-timeout: 5 parsecs", None), ("Check: cargo test", None), ("Check-timeout:", None)] {
             assert_eq!(timeout_line(line), want, "{line}");
         }
+        for (line, want) in [("Context-cap: 150k", Some(150_000)), ("**Context-cap:** `200K`", Some(200_000)), ("context-cap: 1m", Some(1_000_000)), ("Context-cap: off", Some(0)), ("Context-cap: none", Some(0)),
+            ("Context-cap: 0", Some(0)), ("Context-cap: 150", None), ("Context-cap: 0k", None), ("Context-cap: big", None), ("Context-cap:", None), ("Check-timeout: 25m", None)] {
+            assert_eq!(context_cap_line(line), want, "{line}");
+        }
+        assert_eq!((b.context_cap, parse("# Board: t\nContext-cap: 80k\n\n## [ ] 1. one\n").context_cap, parse("# Board: t\n\n## [ ] 1. one\nContext-cap: 80k\n").context_cap), (None, Some(80_000), None), "only in the notes");
         for (line, want) in [("Checks: shared", true), ("**Checks:** `shared`", true), ("checks: SHARED", true), ("Checks: each", false), ("Check: shared", false), ("Checks:", false), ("Some Checks: shared", false)] {
             assert_eq!(shared_line(line), want, "{line}");
         }

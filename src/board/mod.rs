@@ -92,6 +92,8 @@ pub struct Board {
     pub shared_checks: bool,
     /// From a `Check-timeout: 25m` line in the board's notes: how long one check may run (seconds). None = the default.
     pub check_timeout: Option<u32>,
+    /// From a `Context-cap: 200k` line in the board's notes: the context (tokens) one step should fit in. None = `DEFAULT_CONTEXT_CAP`, Some(0) = `off`.
+    pub context_cap: Option<u64>,
     pub raw: String,
 }
 
@@ -231,6 +233,10 @@ pub use edit::*;
 pub use parse::*;
 pub use selftest::selftest;
 
+/// The context (tokens) a step should fit in when the board has no `Context-cap:` line. Keep in line with FORMAT's "about 150k".
+#[allow(dead_code)] // for the board view and step prompts, which show the cap
+pub const DEFAULT_CONTEXT_CAP: u64 = 150_000;
+
 pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
 
 /// The format, as told to Claude when it plans a board or is asked about one.
@@ -254,7 +260,7 @@ Status goes in the brackets: [ ] to do, [~] in progress, [x] done. \
 Every plan is a feature: a `# Feature <n>: <plan name>` heading (one #; n = the next feature number not used in the file) with its stages and steps under it, numbered from 1 again: its `# Stage 1:`, its `## [ ] 1.`. A board may also have steps above every feature heading (older plans): they keep their plain numbers. \
 Feature and step numbers are fixed ids: step numbers are unique within their feature and count on across its stages; never renumber; a new step of a plan gets the next unused number of that feature, a new plan gets a new feature. \
 Step 2 of feature 7 is called step 7.2; in a `Needs:` line, `2` is step 2 of the same feature, `6.2` is step 2 of feature 6, and from inside a feature `0.124` is the step 124 above the feature headings. \
-Each step must fit in one session.
+Each step must fit in one session of about 150k tokens of context (`Context-cap: 200k` in the board's notes sets another size, `off` none): cut by system or file group, one deliverable per step, and split a step that reads many big files or images.
 
 Stages are how the board saves time: every step of a stage starts at the same moment, each in its own chat, and the next stage starts by itself when all of them are done. A board of one-step stages runs one chat at a time and wastes that. So plan for width, not a list in order:
 1. Cut the work into steps that each own their files (by module, screen, system or asset). If two steps would edit the same file, merge them or move the shared part into its own earlier step.

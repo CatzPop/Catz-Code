@@ -521,7 +521,10 @@ Files: `ui.rs` if needed
         check("shared: `Checks: shared` and `Check-timeout: 25m` in the board's notes are read", sh.errors.is_empty() && sh.shared_checks && sh.check_timeout == Some(25 * 60) && sh.check_for(2) == Some("cargo test"));
         let in_step = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: A\n## [ ] 1. a\nChecks: shared\nCheck-timeout: 5m\n");
         check("...and are ignored inside a step", in_step.steps.len() == 1 && !in_step.shared_checks && in_step.check_timeout.is_none());
-        check("...a board without the lines has neither, and each line stands by itself", !gb.shared_checks && gb.check_timeout.is_none() && !plain.shared_checks && plain.check_timeout == Some(25 * 60) && sh_free.shared_checks && sh_free.check_timeout.is_none());
+        let capped = |l: &str| parse(&format!("# Board: t\n{l}\n\n# Stage 1: A\n## [ ] 1. a\nFiles: src/a.rs\n")).context_cap;
+        check("context: `Context-cap: 200k` / `off` in the notes are read, no line = the default (None), in a step it is ignored",
+            capped("Context-cap: 200k") == Some(200_000) && capped("Context-cap: off") == Some(0) && capped("") == None && in_step.context_cap.is_none() && parse("# Board: t\n\n## [ ] 1. a\nContext-cap: 80k\n").context_cap.is_none());
+        check("...a board without the lines has neither, and each line stands by itself",!gb.shared_checks && gb.check_timeout.is_none() && !plain.shared_checks && plain.check_timeout == Some(25 * 60) && sh_free.shared_checks && sh_free.check_timeout.is_none());
 
         // 2. three chats finish: one run at a time
         let all = |a: ChatState, b: ChatState, c: ChatState| st(&[(1, a), (2, b), (3, c)]);
