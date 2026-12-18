@@ -132,14 +132,21 @@ pub const GIT_PULL: Color32 = MAYBE;
 /// A tinted count badge (sign + number, several in one for "diverged") whose right edge is at `right`. Returns its width.
 /// `k` = the sidebar's size factor (1.0 = the base size).
 pub fn git_badge(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>)], col: Color32, k: f32) -> f32 {
+    let parts: Vec<(Mark, Option<u32>, Color32)> = parts.iter().map(|(m, n)| (*m, *n, col)).collect();
+    git_pill(p, right, cy, &parts, alpha(col, 0.14), k)
+}
+/// Grey fill of the project row's git pill (red-tinted when the branch has diverged).
+pub const GIT_FILL: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2a);
+/// A count pill like `git_badge` whose parts each have their own colour, on `fill`. Returns its width.
+pub fn git_pill(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>, Color32)], fill: Color32, k: f32) -> f32 {
     let font = semibold(10.0 * k);
-    let gs: Vec<Option<Arc<Galley>>> = parts.iter().map(|(_, n)| n.map(|n| p.layout_no_wrap(n.to_string(), font.clone(), col))).collect();
+    let gs: Vec<Option<Arc<Galley>>> = parts.iter().map(|(_, n, c)| n.map(|n| p.layout_no_wrap(n.to_string(), font.clone(), *c))).collect();
     let w: f32 = (10.0 + 8.0 * parts.len() as f32 + 2.0 * gs.iter().flatten().count() as f32 + 5.0 * (parts.len() as f32 - 1.0).max(0.0)) * k + gs.iter().flatten().map(|g| g.size().x).sum::<f32>();
     let r = Rect::from_min_size(pos2(right - w, cy - 7.5 * k), vec2(w, 15.0 * k));
-    p.rect_filled(r, 5.0 * k, alpha(col, 0.14));
+    p.rect_filled(r, 5.0 * k, fill);
     let mut x = r.min.x + 5.0 * k;
-    let s = Stroke::new(1.3 * k.sqrt(), col);
-    for ((m, _), g) in parts.iter().zip(gs) {
+    for ((m, _, col), g) in parts.iter().zip(gs) {
+        let (col, s) = (*col, Stroke::new(1.3 * k.sqrt(), *col));
         let c = pos2(x + 4.0 * k, cy);
         let v = |dx: f32, dy: f32| pos2(c.x + dx * k, c.y + dy * k);
         match m {
@@ -154,17 +161,20 @@ pub fn git_badge(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>)]
     }
     w
 }
-/// The badges of a git line, painted right to left from `right`: changed, to push, to pull (one red badge when diverged), or a check. Returns the x left of them.
+/// The parts of a project row's git pill, left to right (changed, to push, to pull, or a check when in sync) and its fill: grey, red-tinted when diverged.
+pub fn git_pill_parts(g: &GitLine) -> (Vec<(Mark, Option<u32>, Color32)>, Color32) {
+    let diverged = g.ahead > 0 && g.behind > 0;
+    let mut v = vec![];
+    if g.changed > 0 { v.push((Mark::Dot, Some(g.changed as u32), GIT_CHANGED)); }
+    if g.ahead > 0 { v.push((Mark::Up, Some(g.ahead), if diverged { BAD } else { GIT_PUSH })); }
+    if g.behind > 0 { v.push((Mark::Down, Some(g.behind), if diverged { BAD } else { GIT_PULL })); }
+    if v.is_empty() { v.push((Mark::Check, None, OK)); }
+    (v, if diverged { alpha(BAD, 0.14) } else { GIT_FILL })
+}
+/// A git line as one pill whose right edge is at `right`. Returns its width.
 pub fn git_badges(p: &Painter, right: f32, cy: f32, g: &GitLine, k: f32) -> f32 {
-    let mut x = right;
-    if g.ahead > 0 && g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead)), (Mark::Down, Some(g.behind))], BAD, k) + 4.0 * k; }
-    else {
-        if g.behind > 0 { x -= git_badge(p, x, cy, &[(Mark::Down, Some(g.behind))], GIT_PULL, k) + 4.0 * k; }
-        if g.ahead > 0 { x -= git_badge(p, x, cy, &[(Mark::Up, Some(g.ahead))], GIT_PUSH, k) + 4.0 * k; }
-    }
-    if g.changed > 0 { x -= git_badge(p, x, cy, &[(Mark::Dot, Some(g.changed as u32))], GIT_CHANGED, k) + 4.0 * k; }
-    if g.changed == 0 && g.ahead == 0 && g.behind == 0 { x -= git_badge(p, x, cy, &[(Mark::Check, None)], OK, k) + 4.0 * k; }
-    x
+    let (parts, fill) = git_pill_parts(g);
+    git_pill(p, right, cy, &parts, fill, k)
 }
 
 fn draw_fibre(p: &Painter, f: &Fibre, phase: f32, time: f32, animate: &mut bool, k: f32) {
@@ -225,18 +235,14 @@ pub fn is_topic(l: &Layout, project: &str, area: &str) -> bool { !area.is_empty(
 
 /// Short text on the right of a sidebar chat row: what it waits on ("" = nothing), its colour.
 pub fn row_wait(c: &ChatBox) -> (String, Color32) {
-    if c.failed { return ("stopped early".into(), BAD); }
-    let first = c.wait.split(" · ").next().unwrap_or("").to_string();
-    match c.status {
-        Status::Need => (if first.is_empty() { "needs you".into() } else { first }, YOU),
-        Status::Wait => (first, crate::look::CYAN),
-        _ => (first, alpha(*DIM, 0.9)),
-    }
+    let col = if c.failed { BAD } else { match c.status { Status::Need => YOU, Status::Wait => crate::look::CYAN, _ => alpha(*DIM, 0.9) } };
+    (row_wait_text(c), col)
 }
 
 /// Hover text of a sidebar chat row: all the facts the 19 px row has no room for.
 pub fn row_tip(c: &ChatBox) -> String {
     let mut v = vec![c.title.clone()];
+    if !c.area.is_empty() { v.push(format!("Area: {}", c.area)); }
     if !c.wait.is_empty() { v.push(c.wait.clone()); }
     let sub = card_sub(c, false);
     if !sub.is_empty() { v.push(sub); }
@@ -304,31 +310,46 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let hot = rsp.hovered() || rsp.contains_pointer();
         let cy = r.center().y;
         let top = if pb.needs > 0 { YOU } else if pb.working > 0 { BUSY } else if pb.waiting > 0 { crate::look::CYAN } else { DONE };
+        // selected: a soft fill (the alert is the "needs you" pill, not an outline)
         if pb.selected || hot { p.rect_filled(r, 6.0 * k, white(if pb.selected { 0.08 } else { 0.045 })); }
-        if pb.selected { p.rect_stroke(r, 6.0 * k, Stroke::new(1.0, alpha(top, 0.5)), StrokeKind::Inside); }
         if pb.needs > 0 { p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 7.0 * k, alpha(top, 0.14)); }
         p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 4.0 * k, top);
-        // the git badges (right end), then the counts after the name
-        let zone_left = rr(pb.git_rect().unwrap_or(pb.new_chat_rect())).min.x;
-        let counts: Vec<(String, Color32)> = [(pb.needs, YOU), (pb.working, BUSY), (pb.waiting, crate::look::CYAN), (pb.finished, alpha(*DIM, 0.8)), (pb.planned, MAYBE)].into_iter().filter(|(n, _)| *n > 0).map(|(n, c)| (n.to_string(), c)).chain((pb.unseen > 0).then(|| (format!("{} new", pb.unseen), OK))).collect();
-        let counts_w: f32 = counts.iter().map(|(t, _)| (t.len() as f32 * 6.3 + 7.0) * k).sum();
-        let name = if pb.name.is_empty() { "Other" } else { &pb.name };
-        let nx = r.min.x + 22.0 * k;
-        let nw = line(&p, nx, cy, name, semibold(12.5 * k), *TEXT, (zone_left - nx - counts_w - 12.0 * k).max(36.0 * k));
-        let mut x = nx + nw + 8.0 * k;
-        for (t, c) in &counts { x += line(&p, x, cy, t, semibold(10.5 * k), *c, 40.0 * k) + 7.0 * k; }
-        // ▸ folded (always shown) / ▾ open (while the pointer is on the row): a click on the row folds it
-        if pb.folded || hot { chevron(&p, pos2(x + 2.0 * k, cy), !pb.folded, alpha(*DIM, if pb.folded { 0.9 } else { 0.6 }), k); x += 12.0 * k; }
-        if let Some(g) = &pb.git {
-            let gw = pb.git.as_ref().map_or(0.0, |g| g.zone_w()) * k;
-            let gx = (x + 2.0 * k).min(zone_left + gw);
-            let gr = Rect::from_min_max(pos2(gx, r.min.y), pos2(gx + gw, r.max.y));
+        // right end: the git pill in its zone (left of the "+ chat" room), then the "needs you" / "working" pills right-aligned before it
+        let mut pills_right = rr(pb.new_chat_rect()).min.x - 4.0 * k;
+        if let (Some(g), Some(gz)) = (&pb.git, pb.git_rect()) {
+            let gz = rr(gz);
+            let hl = p.add(Shape::Noop); // the hover highlight goes under the pill: its size is known once the pill is painted
+            let gw = git_badges(&p, gz.max.x - 4.0 * k, cy, g, k);
+            let gr = Rect::from_min_max(pos2(gz.max.x - 4.0 * k - gw, cy - 7.5 * k), pos2(gz.max.x - 4.0 * k, cy + 7.5 * k)).expand(2.0 * k);
             let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Git: files changed, commits to push, commits to pull. Click to open the Git pane");
             let open = st.git_open.as_deref() == Some(pb.path.as_str());
-            if grsp.hovered() || open { p.rect_filled(gr.shrink2(vec2(1.0, 2.0)), 6.0 * k, white(if open { 0.10 } else { 0.06 })); }
-            git_badges(&p, gr.max.x - 6.0 * k, cy, g, k);
+            if grsp.hovered() || open { p.set(hl, Shape::rect_filled(gr, 6.0 * k, white(if open { 0.12 } else { 0.08 }))); }
             if grsp.clicked() { if let Some(a) = layout.action_for(&Hit::Git(pb.path.clone())) { out.push(a); } }
+            pills_right = gr.min.x - 2.0 * k;
         }
+        let name = if pb.name.is_empty() { "Other" } else { &pb.name };
+        let nx = r.min.x + 22.0 * k;
+        let chev_w = if pb.folded || hot { 14.0 * k } else { 0.0 };
+        let pill_font = semibold(PPILL_FONT * k);
+        let pills_w = |short: bool| -> (Vec<(Arc<Galley>, Color32)>, f32) {
+            let gs: Vec<(Arc<Galley>, Color32)> = project_pills(pb, short).into_iter().map(|(t, s)| { let c = status_color(s, false); (p.layout_no_wrap(t, pill_font.clone(), c), c) }).collect();
+            let w = gs.iter().map(|(g, _)| g.size().x + (2.0 * PPILL_PAD + PPILL_GAP) * k).sum();
+            (gs, w)
+        };
+        let (mut pills, mut pw) = pills_w(false);
+        // a narrow row: numbers only, so the name keeps ~60 px
+        if pills_right - pw - nx - chev_w - 8.0 * k < 60.0 * k { (pills, pw) = pills_w(true); }
+        let mut x = pills_right;
+        for (g, c) in pills.into_iter().rev() {
+            let w = g.size().x + 2.0 * PPILL_PAD * k;
+            let pr = Rect::from_min_max(pos2(x - w, cy - 7.5 * k), pos2(x, cy + 7.5 * k));
+            p.rect_filled(pr, 7.5 * k, alpha(c, 0.14));
+            p.galley(pos2(pr.min.x + PPILL_PAD * k, cy - g.size().y / 2.0), g, c);
+            x -= w + PPILL_GAP * k;
+        }
+        let nw = line(&p, nx, cy, name, semibold(12.5 * k), *TEXT, (pills_right - pw - nx - chev_w - 6.0 * k).max(36.0 * k));
+        // ▸ folded (always shown) / ▾ open (while the pointer is on the row): a click on the row folds it
+        if pb.folded || hot { chevron(&p, pos2(nx + nw + 6.0 * k, cy), !pb.folded, alpha(*DIM, if pb.folded { 0.9 } else { 0.6 }), k); }
         // "+ chat" shows while the pointer is on the row
         if hot && !pb.path.is_empty() {
             for (rect, label, tip, hit) in [(pb.new_chat_rect(), "+ chat", "Start a new chat in this project", Hit::New(pb.path.clone()))] {
@@ -348,16 +369,15 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if !pb.path.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &pb.path, &pb.name, !pb.quiet)); }
     }
 
-    // "No chats · N" caption above the projects without chats: a click folds them away
+    // "NO CHATS N" caption above the chips of the projects without chats (just a caption: nothing folds)
     if let Some(qb) = &layout.quiet_bar {
         let r = rr(qb.rect);
         if r.intersects(clip) {
-            let rsp = ui.interact(r, idb.with("quiet_bar"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if qb.folded { "Show the projects that have no chats" } else { "Hide the projects that have no chats" });
-            if rsp.hovered() { p.rect_filled(r, 5.0 * k, white(0.05)); }
-            let tw = line(&p, r.min.x + 2.0 * k, r.center().y, "NO CHATS", semibold(9.5 * k), alpha(*DIM, 0.95), r.width() - 30.0 * k);
-            let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, qb.count.to_string(), FontId::proportional(9.5 * k), alpha(*DIM, 0.6)).width();
-            chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !qb.folded, alpha(*DIM, if qb.folded || rsp.hovered() { 0.9 } else { 0.5 }), k);
-            if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::QuietBar) { out.push(a); } }
+            let cy = r.center().y;
+            let tw = line(&p, r.min.x + 2.0 * k, cy, "NO CHATS", semibold(9.5 * k), alpha(*DIM, 0.95), r.width() - 30.0 * k);
+            let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, cy), Align2::LEFT_CENTER, qb.count.to_string(), FontId::proportional(9.5 * k), alpha(*DIM, 0.6)).width();
+            let hint = p.layout_no_wrap("click one to start a chat there".into(), FontId::proportional(9.5 * k), alpha(*DIM, 0.55));
+            if r.max.x - 2.0 * k - hint.size().x > r.min.x + (2.0 + 6.0 + 12.0) * k + tw + cw { let hw = hint.size(); p.galley(pos2(r.max.x - 2.0 * k - hw.x, cy - hw.y / 2.0), hint, *DIM); }
         }
     }
 
@@ -375,9 +395,9 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let tip = format!("{} · {} chat{}{}", ab.label, ab.count, if ab.count == 1 { "" } else { "s" }, if ab.tokens > 0 { format!(" · {} tokens", crate::util::fmt_tokens(ab.tokens)) } else { String::new() });
         let rsp = ui.interact(r, idb.with(("area", &ab.project, &ab.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
         if rsp.hovered() { p.rect_filled(r, 5.0 * k, white(0.05)); }
-        let tw = line(&p, r.min.x + 2.0 * k, r.center().y, &ab.label.to_uppercase(), semibold(9.5 * k), alpha(*DIM, 0.95), r.width() - 30.0 * k);
-        let cw = p.text(pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), Align2::LEFT_CENTER, ab.count.to_string(), FontId::proportional(9.5 * k), alpha(*DIM, 0.6)).width();
-        if ab.folded || rsp.hovered() { chevron(&p, pos2(r.min.x + (2.0 + 6.0 + 6.0) * k + tw + cw, r.center().y), !ab.folded, alpha(*DIM, if ab.folded { 0.9 } else { 0.6 }), k); }
+        // the area's own name, quiet (no capitals, no count: its rows are right under it)
+        let tw = line(&p, r.min.x + 2.0 * k, r.center().y, &ab.label, FontId::proportional(10.0 * k), alpha(*DIM, 0.75), r.width() - 20.0 * k);
+        if ab.folded || rsp.hovered() { chevron(&p, pos2(r.min.x + (2.0 + 6.0) * k + tw, r.center().y), !ab.folded, alpha(*DIM, if ab.folded { 0.9 } else { 0.6 }), k); }
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Area { project: ab.project.clone(), area: ab.path.clone() }) { out.push(a); } }
         // General ("" path) and areas that only exist through a chat's stored path have no topic to rename or delete.
         if ab.path.is_empty() && !ab.project.is_empty() {
@@ -425,14 +445,24 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let c = status_color(cb.status, cb.failed);
         let is_target = drop_target.as_deref() == Some(cb.id.as_str());
         if side {
-            // a 19 px row: [dot] name ........ what it waits on · ◆ · ±N; the ✕ takes the right end while the pointer is on the row
+            // a 19 px row: [dot] name  N agents ........ what it waits on  ●N ◆  spend; the ✕ takes the right end while the pointer is on the row
             let hot = rsp.hovered() || rsp.contains_pointer();
-            let fill = if cb.selected { white(0.09) } else if hot { white(0.05) } else if cb.failed { alpha(BAD, 0.07) } else if cb.status == Status::Need { alpha(YOU, 0.09) } else { Color32::TRANSPARENT };
+            let fill = if cb.selected { white(0.08) } else if hot { white(0.05) } else if cb.failed { alpha(BAD, 0.07) } else if cb.status == Status::Need { alpha(YOU, 0.09) } else { Color32::TRANSPARENT };
             p.rect_filled(r, 5.0 * k, fill);
             if is_target { p.rect_stroke(r, 5.0 * k, Stroke::new(1.5, GOLD), StrokeKind::Inside); }
-            else if cb.selected { p.rect_stroke(r, 5.0 * k, Stroke::new(1.0, alpha(c, 0.45)), StrokeKind::Inside); }
+            // selected: a 3 px bar in its status colour on the left edge (instead of an outline)
+            if cb.selected { p.rect_filled(Rect::from_min_size(r.min, vec2(3.0 * k, r.height())), 1.5 * k, c); }
             let cy = r.center().y;
+            let nx = r.min.x + 19.0 * k;
             let mut right = r.max.x - (5.0 + if hot { SIDE_DEL + 3.0 + if cb.del.is_some() || cb.close.is_some() { SIDE_DEL + 3.0 } else { 0.0 } } else { 0.0 }) * k; // the ✕ and "open beside" while hovered
+            // the number at the right end (odd model + spend, right-aligned so the names line up): the model goes first, then the number, when the name would get too little room
+            let small = FontId::proportional(10.0 * k);
+            let spend_only = cb.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s).to_string()).unwrap_or_default();
+            let mut num = row_spend(cb);
+            let num_w = |t: &str| if t.is_empty() { 0.0 } else { p.layout_no_wrap(t.to_string(), small.clone(), *DIM).size().x + 6.0 * k };
+            if right - nx - num_w(&num) < 110.0 * k { num = spend_only; }
+            if right - nx - num_w(&num) < 80.0 * k { num.clear(); }
+            if !num.is_empty() { right -= rline(&p, right, cy, &num, small.clone(), alpha(*DIM, 0.85), 100.0 * k) + 6.0 * k; }
             if cb.changed > 0 { right -= git_badge(&p, right, cy, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED, k) + 5.0 * k; }
             if cb.credit {
                 // API credit chat: a gold diamond (hover says what it is)
@@ -448,16 +478,14 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
                 ui.interact(Rect::from_center_size(c0, vec2(12.0, 12.0) * k), idb.with(("unseen", &cb.id)), Sense::hover()).on_hover_text("Finished, not looked at yet");
                 right -= 12.0 * k;
             }
-            let nx = r.min.x + 19.0 * k;
             let (wait, wc) = row_wait(cb);
-            if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, FontId::proportional(10.0 * k), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 6.0 * k; }
-            let tw = line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(*TEXT, 0.62) } else { *TEXT }, (right - nx).max(20.0 * k));
-            // cost or tokens, then the model, right of the name: cut from the end (model first) when the row is narrow; the name keeps its room
-            let ix = nx + tw + 7.0 * k;
-            if right - ix > 24.0 * k {
-                let info = crate::home_inspector::head_info(cb.spend.clone(), cb.model.as_deref());
-                if !info.is_empty() { line(&p, ix, cy, &info, FontId::proportional(10.0 * k), *DIM, right - ix - 4.0 * k); }
-            }
+            if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, small.clone(), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 7.0 * k; }
+            // "8 agents" (dim) right after the name, when the name still gets ~60 px beside it
+            let agents = row_agents(cb);
+            let ag = (!agents.is_empty()).then(|| p.layout_no_wrap(agents, small.clone(), alpha(*DIM, 0.8))).filter(|g| right - nx - g.size().x - 7.0 * k >= 60.0 * k);
+            let name_room = right - nx - ag.as_ref().map_or(0.0, |g| g.size().x + 7.0 * k);
+            let tw = line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(*TEXT, 0.62) } else { *TEXT }, name_room.max(20.0 * k));
+            if let Some(g) = ag { let sz = g.size(); p.galley(pos2(nx + tw + 7.0 * k, cy - sz.y / 2.0), g, *DIM); }
         } else {
             let fill = if cb.failed { alpha(c, 0.07) } else { match cb.status { Status::Need => alpha(c, 0.07), Status::Work => alpha(c, 0.05), _ => alpha(c, 0.03) } };
             if cb.selected { crate::look::radial_glow(&p, r.center(), vec2(r.width() * 0.7, r.height() * 1.4), c, 0.10); }
@@ -556,10 +584,13 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let r = rr(q.rect);
         if !r.intersects(clip) { continue; }
         let rsp = ui.interact(r, idb.with(("quiet", &q.project)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("No chats here yet. Click to start a chat in this project; right-click for more.");
-        p.rect_filled(r, 6.0 * k, if rsp.hovered() { white(0.07) } else { white(0.03) });
-        p.rect_stroke(r, 6.0 * k, Stroke::new(1.0, white(if rsp.hovered() { 0.18 } else { 0.1 })), StrokeKind::Inside);
+        // a small chip: grey dot + dim name (chip_w leaves 13 px left of the name, 6 px right)
+        let hv = rsp.hovered();
+        p.rect_filled(r, 6.0 * k, if hv { white(0.07) } else { white(0.025) });
+        p.rect_stroke(r, 6.0 * k, Stroke::new(1.0, white(if hv { 0.16 } else { 0.07 })), StrokeKind::Inside);
+        p.circle_filled(pos2(r.min.x + 7.0 * k, r.center().y), 2.5 * k, if hv { alpha(OK, 0.8) } else { Color32::from_rgb(0x3b, 0x41, 0x50) });
         let name = if q.name.is_empty() { "Other" } else { &q.name };
-        line(&p, r.min.x + 9.0 * k, r.center().y, name, FontId::proportional(11.0 * k), alpha(*TEXT, if rsp.hovered() { 0.9 } else { 0.7 }), r.width() - 16.0 * k);
+        line(&p, r.min.x + 13.0 * k, r.center().y, name, FontId::proportional(10.5 * k), if hv { *TEXT } else { alpha(*DIM, 0.9) }, r.width() - 18.0 * k);
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Quiet(q.project.clone())) { out.push(a); } }
         if !q.project.is_empty() { rsp.context_menu(|ui| project_menu(ui, &mut out, &q.project, &q.name, true)); }
     }
