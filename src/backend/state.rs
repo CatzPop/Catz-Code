@@ -771,7 +771,7 @@ impl Backend {
                 remote_url: s.bridge.as_ref().filter(|b| s.kind != "dashboard" && s.live && b.starts_with("session_") && b[8..].chars().all(|c| c.is_ascii_alphanumeric())).map(|b| format!("https://claude.ai/code/{b}")),
                 kind: s.kind.clone(), name: prof.time("title", || self.best_title(&s.session_id, sum.as_deref(), fallback, m, quick, ttl)), cwd: s.cwd.clone(), live: s.live, level, label, wait,
                 last_activity: sum.as_ref().and_then(|x| x.last_activity.clone()), last_ts, started_at: s.started_at,
-                tokens_today: usage.per_session_today.get(&s.session_id).copied(), cost_usd: usage.per_session_cost.get(&s.session_id).copied(),
+                tokens_today: usage.per_session_today.get(&s.session_id).copied(), cost_usd: usage.per_session_cost.get(&s.session_id).copied(), tokens_total: usage.per_session_tokens.get(&s.session_id).copied(),
                 model: chat_model.or(sum.as_ref().and_then(|x| x.model.clone())).or(sl.as_ref().and_then(|x| x.model.clone())),
                 agents_running, context_pct: sl.and_then(|x| x.context_pct), is_our_chat: s.chat.is_some(),
                 saved_model: vstr(m, "model").map(Into::into),

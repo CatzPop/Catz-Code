@@ -248,7 +248,16 @@ pub fn fmt_tokens(n: u64) -> String {
     else { n.to_string() }
 }
 
-/// What a chat would cost on the API: "$0.42", "$12.30", "$1,234", "<$0.01" (the phone's `usdLabel` matches it).
+/// What a chat's row, header, working line and the phone show for its usage: its cost at API prices (true) or every token it used
+/// (false). Settings > Chats; the UI stores the pref here each frame.
+pub static SHOW_COST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A chat's usage the way the user picked to see it: "$5.38" or "12.4M tokens"; None when that number isn't known (or is 0).
+pub fn chat_spend(cost: Option<f64>, tokens: Option<u64>) -> Option<String> {
+    if SHOW_COST.load(std::sync::atomic::Ordering::Relaxed) { cost.filter(|c| *c > 0.0).map(fmt_usd) } else { tokens.filter(|t| *t > 0).map(|t| format!("{} tokens", fmt_tokens(t))) }
+}
+
+/// What a chat would cost on the API: "$0.42", "$12.30", "$1,234", "<$0.01".
 pub fn fmt_usd(v: f64) -> String {
     if v < 0.005 { return if v > 0.0 { "<$0.01".into() } else { "$0.00".into() }; }
     if v < 100.0 { return format!("${v:.2}"); }

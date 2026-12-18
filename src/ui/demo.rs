@@ -133,7 +133,7 @@ pub(super) fn demo_sessions(snap: &mut Snapshot) {
         label: match level { Level::You => "Needs you", Level::Busy => "Working", Level::Ready => "Done", Level::Done => "Closed", Level::Failed => "Limit hit · resets 6:50am" }.into(),
         wait: if *level == Level::You { crate::backend::Wait::Reply(String::new()) } else { crate::backend::Wait::None },
         last_activity: Some((*act).into()), last_ts: now - ago_s * 1000.0, started_at: now - (ago_s + 600.0) * 1000.0,
-        tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), cost_usd: Some(((i as u64 * 7919) % 90) as f64 * 0.37 + 0.12), model: Some(models[i % models.len()].into()),
+        tokens_today: Some(((i as u64 * 7919) % 90 * 1000 + 600, 50_000)), cost_usd: Some(((i as u64 * 7919) % 90) as f64 * 0.37 + 0.12), tokens_total: Some((i as u64 * 7919) % 90 * 180_000 + 60_000), model: Some(models[i % models.len()].into()),
         agents_running: if i % 6 == 1 { 2 } else { 0 }, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true,
         saved_model: None, saved_effort: None, credit: i % 4 == 1, saved_billing: if i % 4 == 1 { Some("credit".into()) } else { None }, add_dirs: if i == 0 { vec![r"C:\code\shared-lib".into()] } else { vec![] },
         branch: Some(if i == 0 { "feature/dash".into() } else { "main".into() }),

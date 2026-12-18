@@ -32,7 +32,7 @@ impl Ui {
         // Header: two compact rows shared with the inspector (`home_inspector::chat_head`), then the controls.
         egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
             let (mut chips, st) = (Vec::new(), if ready_feed { feed.stats.clone() } else { Default::default() });
-            let info = crate::home_inspector::head_info(s.as_ref().and_then(|s| s.cost_usd), feed.model.as_deref().filter(|_| ready_feed).or(s.as_ref().and_then(|s| s.model.as_deref())));
+            let info = crate::home_inspector::head_info(s.as_ref().and_then(|s| crate::util::chat_spend(s.cost_usd, s.tokens_total)), feed.model.as_deref().filter(|_| ready_feed).or(s.as_ref().and_then(|s| s.model.as_deref())));
             if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()).filter(|_| ui.available_width() > 900.0) { chips.push((format!("branch: {b}"), *ACCENT2)); }
             if let Some(s) = &s { chips.push((s.label.clone(), level_color(s.level))); }
             // Time, commands, files changed: the old stat tiles, as one short line (the cost is in `info`, left).
@@ -304,7 +304,7 @@ impl Ui {
                     // Steps this turn; unknown (0, hidden) when the turn started before the loaded part of the feed.
                     let steps = turn.map_or(0, |i| feed.feed[i + 1..].iter().filter(|f| f.kind == FeedKind::Tool).count());
                     let current = feed.feed.iter().rev().take_while(|f| f.kind == FeedKind::Tool).find(|f| !f.done).map(|f| f.text.clone());
-                    term_now(ui, current.as_deref(), since, steps, s.as_ref().and_then(|s| s.cost_usd), chat.as_ref().and_then(|c| c.turn_tokens).map_or(0, |t| t.1), shown); nodes.push(None);
+                    term_now(ui, current.as_deref(), since, steps, s.as_ref().and_then(|s| crate::util::chat_spend(s.cost_usd, s.tokens_total)), chat.as_ref().and_then(|c| c.turn_tokens).map_or(0, |t| t.1), shown); nodes.push(None);
                 }
                 let mut shapes = vec![];
                 for w in nodes.windows(2) { if let [Some((a, ca)), Some((b, cb))] = w { shapes.push(rail_segment(*a, *ca, *b, *cb, 0.0)); } }
@@ -567,16 +567,16 @@ fn fmt_secs(s: f64) -> String { if s < 10.0 { format!("{s:.1}s") } else { fmt_du
 /// Terminal look: the working line at the end of the feed, `● Verb… (12s · 3 steps)` with a blinking block.
 /// The "working" line at the end of the feed: time, steps and tokens of the turn under way. `quiet` = text or a file is
 /// streaming above it, so no "thinking it through" under it.
-/// `cost`: the whole chat at API prices, the same number as its header and row (it steps up as each API call ends); `ctx`: how much
-/// context the latest call read (0 = unknown).
-fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize, cost: Option<f64>, ctx: u64, quiet: bool) {
+/// `spend`: the whole chat's cost or tokens (`util::chat_spend`), the same text as its header and row (it steps up as each API call
+/// ends); `ctx`: how much context the latest call read (0 = unknown).
+fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps: usize, spend: Option<String>, ctx: u64, quiet: bool) {
     // Only the block blinks (twice a second) and the clock ticks (each second): frames at the blink's flips, not ~20 a second.
     let on = blink(ui, ui.available_rect_before_wrap());
     let v = VERBS[(now_ms() / 5000.0) as usize % VERBS.len()];
     let mut meta = vec![];
     if let Some(s) = since { meta.push(fmt_dur((now_ms() - s) / 1000.0)); }
     if steps > 0 { meta.push(format!("{steps} step{}", if steps == 1 { "" } else { "s" })); }
-    if let Some(c) = cost.filter(|c| *c > 0.0) { meta.push(crate::util::fmt_usd(c)); }
+    if let Some(x) = spend { meta.push(x); }
     if ctx > 0 { meta.push(format!("{} context", tok_short(ctx))); }
     let tail = if meta.is_empty() { String::new() } else { format!(" ({})", meta.join(" · ")) };
     ui.horizontal(|ui| {

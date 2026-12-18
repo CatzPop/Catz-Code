@@ -75,13 +75,13 @@ fn exact_count(t: u64) -> String {
     out
 }
 
-/// Second line of a chat card: project (status mode only), part, model, cost at API prices.
+/// Second line of a chat card: project (status mode only), part, model, cost or tokens (`util::chat_spend`).
 pub fn card_sub(c: &ChatBox, status_mode: bool) -> String {
     let mut v: Vec<String> = vec![];
     if status_mode && !c.project_name.is_empty() { v.push(c.project_name.clone()); }
     if !c.part.is_empty() { v.push(c.part.clone()); }
     if let Some(m) = &c.model { if !m.is_empty() { v.push(m.clone()); } }
-    if let Some(t) = c.cost { if t > 0.0 { v.push(crate::util::fmt_usd(t)); } }
+    if let Some(x) = &c.spend { v.push(x.clone()); }
     v.join(" · ")
 }
 
@@ -452,10 +452,10 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let (wait, wc) = row_wait(cb);
             if !wait.is_empty() { let ww = rline(&p, right, cy, &wait, FontId::proportional(10.0 * k), wc, ((right - nx) * 0.5).clamp(40.0 * k, 120.0 * k)); right -= ww + 6.0 * k; }
             let tw = line(&p, nx, cy, &cb.title, FontId::proportional(12.0 * k), if cb.status == Status::Done && !cb.selected && !hot && !cb.unseen { alpha(*TEXT, 0.62) } else { *TEXT }, (right - nx).max(20.0 * k));
-            // cost, then the model, right of the name: cut from the end (model first) when the row is narrow; the name keeps its room
+            // cost or tokens, then the model, right of the name: cut from the end (model first) when the row is narrow; the name keeps its room
             let ix = nx + tw + 7.0 * k;
             if right - ix > 24.0 * k {
-                let info = crate::home_inspector::head_info(cb.cost, cb.model.as_deref());
+                let info = crate::home_inspector::head_info(cb.spend.clone(), cb.model.as_deref());
                 if !info.is_empty() { line(&p, ix, cy, &info, FontId::proportional(10.0 * k), *DIM, right - ix - 4.0 * k); }
             }
         } else {
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
-        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), cost: Some(1.5), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false };
+        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), spend: Some("$1.50".into()), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false };
         assert_eq!(card_sub(&c, false), "ui · opus · $1.50");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · $1.50");
     }

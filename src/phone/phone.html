@@ -495,11 +495,10 @@ function age(ts) {
   const m = Math.max(0, (Date.now() - ts) / 60000);
   return m < 1 ? "now" : m < 60 ? Math.floor(m) + "m" : m < 1440 ? Math.floor(m / 60) + "h" : Math.floor(m / 1440) + "d";
 }
-// The PC's token count (home_layout::tokens_label: 950, 212k, 1.5M), a chat's cost at API prices (util::fmt_usd: $0.42, $1,234, <$0.01)
-// and "$1.24 · Opus 5.5" (home_inspector::head_info).
+// The PC's token count (home_layout::tokens_label: 950, 212k, 1.5M) and "$1.24 · Opus 5.5" / "12.4M tokens · Opus 5.5" (home_inspector::head_info;
+// `spend` comes formatted from the PC, cost or tokens as picked in its Settings).
 function tokLabel(n) { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.floor(n / 1e3) + "k" : String(n); }
-function usdLabel(v) { v = v || 0; if (v < 0.005) return v > 0 ? "<$0.01" : "$0.00"; return v < 100 ? "$" + v.toFixed(2) : "$" + Math.round(v).toLocaleString("en-US"); }
-function headInfo(cost, model) { const v = []; if (cost > 0) v.push(usdLabel(cost)); if (model) v.push(model); return v.join(" · "); }
+function headInfo(spend, model) { const v = []; if (spend) v.push(spend); if (model) v.push(model); return v.join(" · "); }
 // The words on the right of a row, as the PC writes them: [text, more] ("needs a decision", "which layout").
 function waitWords(s) {
   if (failedOf(s)) return ["stopped early", ""];
@@ -514,7 +513,7 @@ function row(s, sel, opt) {
   const st = statusOf(s), failed = failedOf(s);
   const c = el("div", "crow s-" + st + (failed ? " failed" : "") + (sel ? " sel" : "") + (s.unseen ? " unseen" : "") + (opt.flat ? " flat" : " br")), b = el("div", "cin"), l1 = el("div", "cl1");
   l1.append(el("span", "cdot"), el("span", "cname", s.name));
-  const info = headInfo(s.cost, s.model); if (info) { l1.classList.add("inf"); l1.append(el("span", "rinfo", info)); }
+  const info = headInfo(s.spend, s.model); if (info) { l1.classList.add("inf"); l1.append(el("span", "rinfo", info)); }
   if (peersOf(s.id).length) { const k = el("span", "cb lk", "⇄"); k.title = "Talking with " + peersOf(s.id).map(p => p.name).join(", "); l1.append(k); }
   if (s.credit) { const k = el("span", "cb lk", "◆"); k.title = "Runs on API credit"; l1.append(k); }
   if (s.uncommitted) { const k = el("span", "cb", "●" + s.uncommitted); k.title = s.uncommitted + " changed file" + (s.uncommitted > 1 ? "s" : "") + " not committed yet"; l1.append(k); }
@@ -837,7 +836,7 @@ function chatSheet() {
     b.append(lbl("Chat"));
     if (h.ours && h.live) b.append(actBtn("Close chat", "Stops its process. Type to it again any time to pick it back up.", async () => { if (!confirm("Close this chat? Type to it again any time to pick it back up.")) return; try { await post("/api/close", { id: h.id }); toast("Closed", true); closeSheet(); feedKey = ""; barSig = ""; tick(); } catch (e) { toast(e.message); } }));
     if (h.canSend !== false) b.append(actBtn("Delete from Catz Code", "Takes it off the list (stops it first). Its transcript stays on the PC.", async () => { if (!confirm("Delete \"" + (h.name || "this chat") + "\" from Catz Code?")) return; try { await post("/api/delete", { id: h.id }); toast("Deleted", true); closeSheet(); stateAt = 0; location.hash = ""; } catch (e) { toast(e.message); } }, "red"));
-    const bits = []; if (h.project) bits.push(h.project); if (h.model) bits.push(h.model); if (h.branch) bits.push("⎇ " + h.branch); if (h.ctx != null) bits.push("context " + Math.round(h.ctx) + "%"); if (h.cost) bits.push(usdLabel(h.cost) + " at API prices"); if (h.boardStep) bits.push("board step " + h.boardStep);
+    const bits = []; if (h.project) bits.push(h.project); if (h.model) bits.push(h.model); if (h.branch) bits.push("⎇ " + h.branch); if (h.ctx != null) bits.push("context " + Math.round(h.ctx) + "%"); if (h.spend) bits.push(h.spend.startsWith("$") ? h.spend + " at API prices" : h.spend); if (h.boardStep) bits.push("board step " + h.boardStep);
     if (s && s.kind && s.kind !== "dashboard") bits.push(s.kind);
     b.append(el("div", "info", bits.join(" · ")), el("div", "info", "Session " + h.id));
   });
@@ -1062,14 +1061,14 @@ function renderBar(f) {
   const h = f.head, bar = $("bar");
   const con = state ? ((state.console || {})[h.id] || [])[0] : null, running = !!con && con.state === "running";
   const st = statusOf(h), failed = failedOf(h);
-  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.model, h.cost, h.headLine, h.ctx, h.branch, h.stopped, h.topic, h.status, h.wait, h.credit, h.cmds, chatView, running, h.changes ? [h.changes.touched.length, h.changes.outOfScope.length] : 0]);
+  const sig = JSON.stringify([h.id, h.level, h.label, h.agents, h.model, h.spend, h.headLine, h.ctx, h.branch, h.stopped, h.topic, h.status, h.wait, h.credit, h.cmds, chatView, running, h.changes ? [h.changes.touched.length, h.changes.outOfScope.length] : 0]);
   bar.className = "on"; if (sig === barSig) return; barSig = sig;
   bar.replaceChildren();
   const top = el("div", "st"), chips = el("div", "chipsx");
   let txt = failed ? "Stopped early" : h.wait && h.wait.line ? cap(h.wait.line.split(" · ")[0]) : h.level === "you" ? "Needs your answer" : (h.label || LABEL[h.level] || "");
   if (h.level === "busy" && h.agents) txt += " · " + h.agents + " agent" + (h.agents > 1 ? "s" : "");
   const pill = el("span", "spill", txt); pill.style.setProperty("--c", failed ? "var(--bad)" : SCOL[st]); pill.title = h.wait && h.wait.line ? h.wait.line : txt; chips.append(pill);
-  const info = headInfo(h.cost, h.model); if (info) chips.append(el("span", "info2", info)); // the PC's "$1.24 · Opus 5.5" beside the title
+  const info = headInfo(h.spend, h.model); if (info) chips.append(el("span", "info2", info)); // the PC's "$1.24 · Opus 5.5" beside the title
   if (h.branch) chips.append(el("span", "chip br", "branch: " + h.branch));
   if (h.credit) { const c = el("span", "chip gold", "◆ API credit"); c.title = "Billed to your API key, not your plan"; chips.append(c); }
   if (h.topic) chips.append(el("span", "chip", areaLabel(h.topic)));
