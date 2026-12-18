@@ -54,7 +54,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     // Finished chats not looked at on the PC yet (its green dot; read only, the PC's own file).
     let seen = crate::seen::Seen::peek();
     let sessions: Vec<Value> = snap.sessions.iter().map(|s| json!({
-        "tokens": s.tokens_total, "unseen": seen.as_ref().is_some_and(|x| x.is_new(s)),
+        "cost": s.cost_usd, "unseen": seen.as_ref().is_some_and(|x| x.is_new(s)),
         "id": s.session_id, "name": s.name, "project": project(&s.cwd), "level": level_str(s.level), "label": s.label,
         "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "start": s.started_at, "live": s.live, "kind": s.kind,
         "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
@@ -209,7 +209,7 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "busy": chat.as_ref().is_some_and(|c| c.busy), "queued": chat.as_ref().map_or(0, |c| c.queued),
         "ctx": sv.and_then(|s| s.context_pct), "branch": sv.and_then(|s| s.branch.clone()), "ours": chat.is_some() || sv.is_some_and(|s| s.is_our_chat),
         "savedModel": sv.and_then(|s| s.saved_model.clone()), "effort": sv.and_then(|s| s.saved_effort.clone()),
-        "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "tokens": sv.and_then(|s| s.tokens_total),
+        "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "cost": sv.and_then(|s| s.cost_usd),
         "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone)),
         "changes": snap.changes.get(&id).map(|c| json!({ "touched": c.touched.iter().take(60).collect::<Vec<_>>(), "more": c.touched.len().saturating_sub(60), "outOfScope": c.out_of_scope.iter().take(60).collect::<Vec<_>>() })),
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()),
@@ -228,7 +228,6 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
             if start > 0.0 { v.push(crate::ui::chat_view::fmt_dur((end - start) / 1000.0)); }
             if st.commands > 0 { v.push(format!("{}{plus} cmds", st.commands)); }
             if st.files_changed > 0 { v.push(format!("{}{plus} files", st.files_changed)); }
-            if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", crate::util::fmt_tokens(o))); }
             crate::home_inspector::join_facts(&v)
         }),
         "subagents": (if sv.is_some_and(|s| s.live) { b.phone_subagents(&id, true) } else { Vec::new() }).iter().take(30).map(|a| json!({ "what": cut(&a.description, 160), "state": a.state, "model": a.model.as_deref().map(pretty_model), "doing": a.last_activity.as_deref().map(|t| cut(t, 160)), "type": a.agent_type })).collect::<Vec<_>>() });

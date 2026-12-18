@@ -39,6 +39,7 @@ mod models;
 mod phone;
 mod plan;
 mod popup;
+mod pricing;
 mod scaffold;
 mod term;
 mod termmcp;

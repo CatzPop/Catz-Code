@@ -12,11 +12,12 @@ const WEEK: f64 = 7.0 * 24.0 * 3600e3;
 
 struct Ev { ts: f64, model: String, sid: String, inp: u64, out: u64, cr: u64, cc: u64 }
 #[derive(Default)]
-struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> output + input + cache writes over the whole file (not cut to a week) */ totals: HashMap<String, u64>, /** message ids (hashed) counted from this file, freed if it is rewritten */ ids: Vec<u64>,
+struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> what its lines would cost on the API (USD, `pricing::price_line`) over the whole file (not cut to a week) */ totals: HashMap<String, f64>, /** message ids (hashed) counted from this file, freed if it is rewritten */ ids: Vec<u64>,
     /** hash of the file's first `fp_len` bytes: a saved state is only trusted for a file that still starts the same */ fp_len: u32, fp: u64 }
 
 #[derive(Default)]
-pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<u64>, dirty: bool, feed: ChangeFeed }
+pub struct UsageScanner { files: HashMap<PathBuf, FileRec>, seen: HashSet<u64>, dirty: bool, feed: ChangeFeed,
+    /** the saved state was an older format: the next pass reads every transcript, also ones idle for over a week (their totals) */ read_all: bool }
 
 /// A full walk at least this often, whatever the watcher says.
 const FULL_EVERY: Duration = Duration::from_secs(60);
@@ -151,7 +152,9 @@ fn watch_loop(dir: &DirHandle, changes: &Mutex<Changes>, stop: &AtomicBool, root
     }
 }
 
-const MAGIC: &[u8; 4] = b"CTU1";
+const MAGIC: &[u8; 4] = b"CTU2";
+/// The format before per-chat totals were in USD: dropped, and every transcript is read again once.
+const MAGIC_V1: &[u8; 4] = b"CTU1";
 /// How many leading bytes of a transcript identify it across restarts.
 const FP_BYTES: u64 = 512;
 
@@ -179,8 +182,8 @@ pub struct UsageSummary {
     pub last7d: Window,
     pub by_model_5h: Vec<(String, u64)>,
     pub per_session_today: HashMap<String, (u64, u64)>, // sid -> (output, input incl. cache)
-    /// sid -> output + input + cache writes since the session began (cache reads left out); only for transcripts this scanner read.
-    pub per_session_total: HashMap<String, u64>,
+    /// sid -> what the session would have cost on the API since it began (USD, every model and token kind); only for transcripts this scanner read.
+    pub per_session_cost: HashMap<String, f64>,
     pub hourly: [u64; 24],
     /// The last hour in 5-minute slices, oldest first.
     pub last_hour: [Window; 12],
@@ -208,7 +211,7 @@ impl UsageScanner {
         if full { self.drop_gone(&files); }
         for p in gone { if let Some(rec) = self.files.remove(&p) { for id in &rec.ids { self.seen.remove(id); } self.dirty = true; } }
         for (file, size, mtime) in files {
-            if mtime < cutoff && !self.files.contains_key(&file) { continue; }
+            if mtime < cutoff && !self.read_all && !self.files.contains_key(&file) { continue; }
             let rec = self.files.entry(file.clone()).or_default();
             if size < rec.offset { for id in &rec.ids { self.seen.remove(id); } *rec = FileRec::default(); self.dirty = true; } // rewritten: count it again from the start
             if size == rec.offset { continue; }
@@ -225,7 +228,7 @@ impl UsageScanner {
                 if let Some(id) = vstr(m, "id").or(vstr(&e, "requestId")) { let h = fnv(id); if !seen.insert(h) { continue; } rec.ids.push(h); }
                 let Some(ts) = vstr(&e, "timestamp").and_then(parse_iso) else { continue };
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                *rec.totals.entry(vstr(&e, "sessionId").unwrap_or("").to_string()).or_default() += n("input_tokens") + n("output_tokens") + n("cache_creation_input_tokens");
+                *rec.totals.entry(vstr(&e, "sessionId").unwrap_or("").to_string()).or_default() += crate::pricing::price_line(vstr(m, "model").unwrap_or(""), u);
                 if ts < cutoff { continue; }
                 rec.events.push(Ev { ts, model: vstr(m, "model").unwrap_or("?").to_string(), sid: vstr(&e, "sessionId").unwrap_or("").to_string(),
                     inp: n("input_tokens"), out: n("output_tokens"), cr: n("cache_read_input_tokens"), cc: n("cache_creation_input_tokens") });
@@ -235,6 +238,7 @@ impl UsageScanner {
             if rec.fp_len < want { if let Some(h) = fingerprint(&file, want) { rec.fp_len = want; rec.fp = h; } }
             self.dirty = true;
         }
+        if full { self.read_all = false; }
         for rec in self.files.values_mut() {
             if rec.events.first().is_some_and(|e| e.ts < cutoff) { rec.events.retain(|e| e.ts >= cutoff); }
         }
@@ -295,7 +299,7 @@ impl UsageScanner {
             put32(&mut o, k.len() as u32); o.extend_from_slice(k.as_bytes());
             put64(&mut o, rec.offset); put32(&mut o, rec.fp_len); put64(&mut o, rec.fp);
             put32(&mut o, rec.totals.len() as u32);
-            for (sid, t) in &rec.totals { put32(&mut o, idx[sid.as_str()]); put64(&mut o, *t); }
+            for (sid, t) in &rec.totals { put32(&mut o, idx[sid.as_str()]); put64(&mut o, t.to_bits()); }
             put32(&mut o, rec.ids.len() as u32);
             for id in &rec.ids { put64(&mut o, *id); }
             put32(&mut o, rec.events.len() as u32);
@@ -313,7 +317,7 @@ impl UsageScanner {
         let mut s = UsageSummary::default();
         let mut by_model: HashMap<String, u64> = HashMap::new();
         for rec in self.files.values() {
-            for (sid, t) in &rec.totals { *s.per_session_total.entry(sid.clone()).or_default() += t; }
+            for (sid, t) in &rec.totals { *s.per_session_cost.entry(sid.clone()).or_default() += t; }
             for ev in &rec.events {
                 let add = |w: &mut Window| { w.input += ev.inp; w.output += ev.out; w.cache_read += ev.cr; w.cache_write += ev.cc; w.requests += 1; };
                 if ev.ts >= now - WEEK { add(&mut s.last7d); }
@@ -348,7 +352,9 @@ fn decode(b: &[u8]) -> Option<UsageScanner> {
         fn str(&mut self) -> Option<String> { let n = self.u32()? as usize; String::from_utf8(self.take(n)?.to_vec()).ok() }
     }
     let mut r = R { b, i: 0 };
-    if r.take(4)? != MAGIC { return None; }
+    let magic = r.take(4)?;
+    if magic == MAGIC_V1 { return Some(UsageScanner { read_all: true, dirty: true, ..Default::default() }); }
+    if magic != MAGIC { return None; }
     let mut strs = vec![];
     for _ in 0..r.u32()? { strs.push(r.str()?); }
     let s = |i: u32| strs.get(i as usize).cloned();
@@ -356,7 +362,7 @@ fn decode(b: &[u8]) -> Option<UsageScanner> {
     for _ in 0..r.u32()? {
         let path = PathBuf::from(r.str()?);
         let mut rec = FileRec { offset: r.u64()?, fp_len: r.u32()?, fp: r.u64()?, ..Default::default() };
-        for _ in 0..r.u32()? { let sid = s(r.u32()?)?; rec.totals.insert(sid, r.u64()?); }
+        for _ in 0..r.u32()? { let sid = s(r.u32()?)?; rec.totals.insert(sid, f64::from_bits(r.u64()?)); }
         for _ in 0..r.u32()? { rec.ids.push(r.u64()?); }
         for _ in 0..r.u32()? {
             let ts = f64::from_bits(r.u64()?);
@@ -518,7 +524,7 @@ pub(crate) mod tests {
         let mut s = UsageScanner::default();
         let ev = |ts: f64, sid: &str| Ev { ts, model: "claude-x".into(), sid: sid.into(), inp: 1, out: 2, cr: 3, cc: 4 };
         let mut ra = FileRec { offset: 16, events: vec![ev(now_ms(), "s1"), ev(now_ms(), "s2")], ids: vec![fnv("m1"), fnv("m2")], fp_len: 16, fp: fingerprint(&a, 16).unwrap(), ..Default::default() };
-        ra.totals.insert("s1".into(), 7); ra.totals.insert("s2".into(), 9);
+        ra.totals.insert("s1".into(), 0.07); ra.totals.insert("s2".into(), 0.09);
         s.files.insert(a.clone(), ra);
         s.files.insert(b.clone(), FileRec { offset: 11, ids: vec![fnv("m3")], fp_len: 11, fp: 12345, ..Default::default() }); // wrong fingerprint: dropped
         s.files.insert(gone, FileRec { offset: 5, ..Default::default() }); // missing file: dropped
@@ -532,7 +538,7 @@ pub(crate) mod tests {
         let (x, y) = (s.summary(), l.summary());
         assert_eq!((x.last7d.output, x.last7d.requests), (y.last7d.output, y.last7d.requests));
         assert_eq!(y.last7d.requests, 2);
-        assert_eq!(y.per_session_total.get("s2"), Some(&9));
+        assert_eq!(y.per_session_cost.get("s2"), Some(&0.09));
         // Shorter than the saved offset (rewritten): dropped.
         fs::write(&a, "{}\n").unwrap();
         let mut l2 = decode(&bytes).unwrap();
@@ -540,6 +546,10 @@ pub(crate) mod tests {
         assert!(l2.files.is_empty());
         // Garbage / truncated files don't decode.
         assert!(decode(&bytes[..bytes.len() - 3]).is_none() && decode(b"nope").is_none());
+        // The format before USD totals: nothing kept, every transcript read again once.
+        let mut old = bytes.clone(); old[..4].copy_from_slice(MAGIC_V1);
+        let o = decode(&old).unwrap();
+        assert!(o.read_all && o.files.is_empty() && o.dirty);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -628,7 +638,9 @@ pub(crate) mod tests {
         s.scan_in(&root);
         assert!(s.feed.watch.is_some(), "the watcher starts");
         assert_eq!((s.feed.full_walks, s.files.len()), (1, 3));
-        assert_eq!(s.summary().per_session_total.get("s3"), Some(&55));
+        // "claude-x" is priced like the dearest model: $8 in, $40 out, $0.20 cache read, $10 cache write (5 min) per million
+        let usd = |outs: &[u64]| -> f64 { outs.iter().map(|o| (8.0 + 40.0 * *o as f64 + 3.0 * 0.20 + 4.0 * 10.0) / 1e6).sum() };
+        assert!((s.summary().per_session_cost["s3"] - usd(&[50])).abs() < 1e-12);
         // Append, a new file in a new folder, a rewrite (shorter) and a delete.
         let c = root.join("proj-two").join("sub").join("c.jsonl");
         fs::create_dir_all(c.parent().unwrap()).unwrap();
@@ -653,10 +665,13 @@ pub(crate) mod tests {
         assert_eq!(keys(&s), keys(&f));
         assert_eq!(keys(&s), { let mut k = vec![a.clone(), b.clone(), c.clone()]; k.sort(); k });
         let (x, y) = (s.summary(), f.summary());
-        let mut tx: Vec<_> = x.per_session_total.into_iter().collect(); tx.sort();
-        let mut ty: Vec<_> = y.per_session_total.into_iter().collect(); ty.sort();
-        assert_eq!(tx, ty);
-        assert_eq!(tx, vec![("s1".to_string(), 3 * 5 + 10 + 20 + 60), ("s2".to_string(), 6), ("s4".to_string(), 75)]);
+        let mut tx: Vec<_> = x.per_session_cost.into_iter().collect(); tx.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut ty: Vec<_> = y.per_session_cost.into_iter().collect(); ty.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(tx.len(), ty.len());
+        for ((ka, va), (kb, vb)) in tx.iter().zip(&ty) { assert!(ka == kb && (va - vb).abs() < 1e-12); }
+        let want = [("s1", usd(&[10, 20, 60])), ("s2", usd(&[1])), ("s4", usd(&[70]))];
+        assert_eq!(tx.len(), want.len());
+        for ((k, v), (wk, wv)) in tx.iter().zip(want) { assert!(k == wk && (v - wv).abs() < 1e-12, "{k} {v} vs {wv}"); }
         assert_eq!((x.last7d.output, x.last7d.requests), (y.last7d.output, y.last7d.requests));
         assert_eq!(s.seen, f.seen);
         drop(s); drop(f);

@@ -83,8 +83,9 @@ pub struct SessionView {
     pub last_ts: f64,
     pub started_at: f64,
     pub tokens_today: Option<(u64, u64)>,
-    /// Output + input + cache writes over the whole session.
-    pub tokens_total: Option<u64>,
+    /// What the whole session would cost on the API (USD; every model, token kind, cache write length and fast mode): the one number the
+    /// chat row, the chat header and the working line show.
+    pub cost_usd: Option<f64>,
     pub model: Option<String>,
     pub agents_running: usize,
     pub context_pct: Option<f64>,
@@ -1179,7 +1180,7 @@ mod tests {
     }
     fn view(id: &str, cwd: &str, step: Option<u32>) -> super::SessionView {
         super::SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: cwd.into(), live: true, level: super::Level::Ready, label: String::new(), wait: super::Wait::None,
-            last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
+            last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, cost_usd: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
             saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: step, board_gone: false, recap: None }
     }
     fn tok(out: u64) -> crate::history::Tokens { crate::history::Tokens { input: 1, output: out, cache_read: 0, cache_write: 0, requests: 1 } }

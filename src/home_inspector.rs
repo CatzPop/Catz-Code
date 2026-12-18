@@ -163,8 +163,7 @@ pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, S
     if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
     if s.credit { v.push(("Runs on", "API credit (billed to your API key, not your plan)".to_string())); }
-    if let Some(t) = s.tokens_total { v.push(("Tokens (session)", tokens_label(t))); }
-    if let Some((i, o)) = s.tokens_today { v.push(("Tokens today", tokens_label(i + o))); }
+    if let Some(c) = s.cost_usd { v.push(("Cost at API prices", format!("{} for the whole chat (what it would cost on API credit)", crate::util::fmt_usd(c)))); }
     if let Some(c) = s.context_pct { v.push(("Context", format!("{c:.0}% used"))); }
     if let Some(b) = s.branch.as_deref().filter(|b| !b.is_empty()) { v.push(("Branch", b.to_string())); }
     if s.agents_running > 0 { v.push(("Agents", format!("{} running", s.agents_running))); }
@@ -173,11 +172,10 @@ pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, S
     v
 }
 
-/// The short facts on the right of the header's tab row: "20 cmds · 14k out · 5% ctx" (parts that are unknown are left out).
+/// The short facts on the right of the header's tab row: "20 cmds · 5% ctx" (parts that are unknown are left out).
 pub fn head_line(s: &SessionView, cmds: usize) -> String {
     let mut v = Vec::new();
     if cmds > 0 { v.push(format!("{cmds} cmds")); }
-    if let Some((o, _)) = s.tokens_today.filter(|(o, _)| *o > 0) { v.push(format!("{} out", tokens_label(o))); }
     if let Some(c) = s.context_pct { v.push(format!("{c:.0}% ctx")); }
     join_facts(&v)
 }
@@ -187,16 +185,16 @@ pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_em
 // ---------- the compact chat header (also drawn by the chat panel, `ui/chat_view.rs`; spec: mockups/ui-compact.html design 3)
 /// Row 1: dot, title, place, chips, ✕. Row 2: the tabs on the left, `right` and the short facts on the right.
 /// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
-pub struct Head<'a> { pub dot: Color32, pub title: &'a str, /** "1.2M tokens · Opus 4.7" right of the title; cut from its end (model first) when the pane is narrow */ pub info: String, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
+pub struct Head<'a> { pub dot: Color32, pub title: &'a str, /** "$1.24 · Opus 4.7" right of the title; cut from its end (model first) when the pane is narrow */ pub info: String, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
 /// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `ctl`: the pane's own controls (move, close, pop out, drag).
 /// `tab_grab`: a tab's label is held down (the start of a possible drag; Some(None) = "Chat", which is the pane itself).
 #[derive(Default)]
 pub struct HeadOut { pub tab: Option<Option<Tab>>, pub ctl: crate::home::Ctl, pub tab_grab: Option<Option<Tab>> }
 
-/// The header's "1.2M tokens · Opus 4.7" (either part left out when unknown).
-pub fn head_info(tokens: Option<u64>, model: Option<&str>) -> String {
+/// The header's and chat row's "$1.24 · Opus 4.7": what the chat would cost at API prices, then the model (either part left out when unknown).
+pub fn head_info(cost: Option<f64>, model: Option<&str>) -> String {
     let mut v = Vec::new();
-    if let Some(t) = tokens.filter(|t| *t > 0) { v.push(format!("{} tokens", tokens_label(t))); }
+    if let Some(c) = cost.filter(|c| *c > 0.0) { v.push(crate::util::fmt_usd(c)); }
     if let Some(m) = model.filter(|m| !m.is_empty()) { v.push(crate::util::pretty_model(m)); }
     v.join("  ·  ")
 }
@@ -267,7 +265,7 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
     let mut chips = Vec::new();
     chips.push((if failed { "Stopped early".to_string() } else { s.label.clone() }, sc));
-    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, info: head_info(s.tokens_total, s.model.as_deref()), place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false, grab: true };
+    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, info: head_info(s.cost_usd, s.model.as_deref()), place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false, grab: true };
     let o = chat_head(ui, &head, Some(st.tab), |_| {});
     if let Some(t) = o.tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
     // A tab's label held down: the start of a possible drag (dropped, the tab opens as a pane).
