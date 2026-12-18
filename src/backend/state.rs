@@ -1000,6 +1000,18 @@ impl Backend {
         ids.iter().map(|id| self.build_feed_of(id)).collect::<Vec<_>>().join("\n")
     }
 
+    /// Put a chat's mid-turn messages and their quick side replies into its feed, by time: the message as your line (Claude Code logs it
+    /// as a queued command, not a user message; skipped if the transcript shows it anyway), the reply as Claude's line after it.
+    pub(super) fn with_asides(feed: &mut Vec<FeedItem>, asides: &[crate::chat::Aside]) {
+        let mut add: Vec<FeedItem> = vec![];
+        for a in asides {
+            let shown = feed.iter().any(|f| f.kind == FeedKind::User && f.ts >= a.ts - 60_000.0 && f.text.trim().ends_with(a.text.as_str()));
+            if !shown { add.push(FeedItem { kind: FeedKind::User, text: a.text.clone(), ts: a.ts, tool_id: None, done: false }); }
+            if let Some((r, at)) = &a.reply { add.push(FeedItem { kind: FeedKind::Claude, text: r.clone(), ts: at.max(a.ts), tool_id: None, done: false }); }
+        }
+        for it in add { let at = feed.iter().rposition(|f| f.ts <= it.ts).map_or(0, |i| i + 1); feed.insert(at, it); }
+    }
+
     fn build_feed_of(&self, id: &str) -> String {
         let id = id.to_string();
         let sum = self.transcripts.lock().unwrap().summarize(&id, 400, 6000);
@@ -1010,18 +1022,22 @@ impl Backend {
             alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(),
             tool_secs: g.tool_times.iter().filter(|t| t.2 > 0.0).map(|t| (t.0.clone(), (t.2 - t.1) / 1000.0)).collect(),
             turn_tokens: Some(g.turn_tokens).filter(|t| t.open && g.busy).map(|t| (t.output(), t.context)), pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
+        let asides = chat.as_ref().map(|c| c.lock().unwrap().asides.clone()).unwrap_or_default();
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));
-        let key = format!("{id}|{}|{}|{:?}|{}|{}",
+        let key = format!("{id}|{}|{}|{:?}|{}|{}|{}",
             sum.as_ref().map_or(0.0, |s| s.mtime), sum.as_ref().map_or(0, |s| s.feed.len()),
             cv.as_ref().map(chat_view_sig),
-            subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default());
+            subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default(),
+            asides.iter().map(|a| format!("{}{}", a.id, a.reply.is_some())).collect::<String>());
         let mut fk = self.feed_key.lock().unwrap();
         if fk.get(&id) == Some(&key) { return key; }
         let version = self.feed_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let stats = self.transcripts.lock().unwrap().stats(&id);
-        let fv = FeedView { session_id: id.clone(), feed: sum.map(|s| s.feed.clone()).unwrap_or_default(), chat: cv, model, subagents, stats, version };
+        let mut feed = sum.map(|s| s.feed.clone()).unwrap_or_default();
+        Self::with_asides(&mut feed, &asides);
+        let fv = FeedView { session_id: id.clone(), feed, chat: cv, model, subagents, stats, version };
         self.feeds.write().unwrap().insert(id.clone(), Arc::new(fv));
         fk.insert(id, key.clone());
         key

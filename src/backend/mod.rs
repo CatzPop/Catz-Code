@@ -684,7 +684,8 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) && !PHONE_LIVE.load(Ordering::Relaxed) { return Err("Sending is off in a no-tokens run".into()); }
         let (tx, rx) = channel();
         let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
-        self.job(move |b| { let r = b.chat_send_now(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, false); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); b.wake(); });
+        // Typed by you, like the composer: mid-turn it goes in at once with a quick side reply (`chat_send_now_x`).
+        self.job(move |b| { let r = b.chat_send_now_x(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, None, false, false, true); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); b.wake(); });
         rx.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| Err("The dashboard took too long to start the chat".into()))
     }
 
@@ -787,6 +788,44 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
+    /// Mid-turn messages and their side replies land in the feed by time; a message the transcript already shows isn't doubled.
+    #[test]
+    fn asides_go_into_the_feed_in_time_order() {
+        use crate::chat::{Aside, AsideState};
+        use crate::transcript::{FeedItem, FeedKind};
+        let it = |kind: FeedKind, text: &str, ts: f64| FeedItem { kind, text: text.into(), ts, tool_id: None, done: false };
+        let mut feed = vec![it(FeedKind::User, "fix the bug", 1000.0), it(FeedKind::Tool, "Bash", 2000.0), it(FeedKind::Tool, "Edit", 9000.0)];
+        let asides = vec![
+            Aside { id: 1, text: "how's it going?".into(), ts: 3000.0, state: AsideState::Done, reply: Some(("Going well, running the tests.".into(), 4000.0)) },
+            Aside { id: 2, text: "also add a test".into(), ts: 10_000.0, state: AsideState::Asking, reply: None },
+        ];
+        super::Backend::with_asides(&mut feed, &asides);
+        let got: Vec<(&str, f64)> = feed.iter().map(|f| (f.text.as_str(), f.ts)).collect();
+        assert_eq!(got, [("fix the bug", 1000.0), ("Bash", 2000.0), ("how's it going?", 3000.0), ("Going well, running the tests.", 4000.0), ("Edit", 9000.0), ("also add a test", 10_000.0)]);
+        assert_eq!(feed[3].kind, FeedKind::Claude);
+        // the transcript shows the message itself (with the link note in front): not added again
+        let mut feed = vec![it(FeedKind::User, "note\n\nhow's it going?", 3100.0)];
+        super::Backend::with_asides(&mut feed, &asides[..1]);
+        assert_eq!(feed.iter().filter(|f| f.kind == FeedKind::User).count(), 1);
+        assert_eq!(feed.len(), 2);
+    }
+
+    /// The side call: a never-saved fork with nothing it could act with; its JSON answer gives the reply and its cost.
+    #[test]
+    fn side_call_args_and_answer() {
+        use super::chats::{aside_args, parse_aside};
+        let a = aside_args("sid-1", Some("claude-opus-5-5"));
+        let has = |pair: [&str; 2]| a.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
+        assert!(has(["--resume", "sid-1"]) && has(["--tools", ""]) && has(["--model", "claude-opus-5-5"]) && has(["--output-format", "json"]));
+        for f in ["--fork-session", "--no-session-persistence", "--strict-mcp-config", "--append-system-prompt"] { assert!(a.iter().any(|x| x == f), "{f}"); }
+        assert!(!aside_args("s", None).iter().any(|x| x == "--model"), "no model: Claude Code's default");
+        assert!(a.iter().all(|x| !x.contains('\n')), "nothing a claude.cmd shim would mangle");
+        assert_eq!(parse_aside(r#"{"type":"result","is_error":false,"result":"Going well.\n<state>done</state>","total_cost_usd":0.0002}"#), Some(("Going well.".into(), 0.0002)));
+        assert_eq!(parse_aside(r#"{"is_error":true,"result":"boom"}"#), None);
+        assert_eq!(parse_aside(r#"{"result":"  "}"#), None);
+        assert_eq!(parse_aside("not json"), None);
+    }
+
     /// A chat's stream no longer clears every feed key: its feed key must move for anything its `ChatView` shows, and only then.
     #[test]
     fn chat_view_sig_moves_only_for_what_is_shown() {
