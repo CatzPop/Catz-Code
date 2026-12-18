@@ -248,8 +248,8 @@ pub fn fmt_tokens(n: u64) -> String {
     else { n.to_string() }
 }
 
-/// What a chat's row, header, working line and the phone show for its usage: its cost at API prices (true) or every token it used
-/// (false). Settings > Chats; the UI stores the pref here each frame.
+/// What a chat's row, header, working line and the phone show for its usage: its cost at API prices (true) or the new tokens it used,
+/// cache reads left out (false, `pricing::line_tokens`). Settings > Chats; the UI stores the pref here each frame.
 pub static SHOW_COST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// A chat's usage the way the user picked to see it: "$5.38" or "12.4M tokens"; None when that number isn't known (or is 0).

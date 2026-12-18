@@ -12,7 +12,7 @@ const WEEK: f64 = 7.0 * 24.0 * 3600e3;
 
 struct Ev { ts: f64, model: String, sid: String, inp: u64, out: u64, cr: u64, cc: u64 }
 #[derive(Default)]
-struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> (what its lines would cost on the API in USD, `pricing::price_line`; every token they stand for, `pricing::line_tokens`) over the whole file (not cut to a week) */ totals: HashMap<String, (f64, u64)>, /** message ids (hashed) counted from this file, freed if it is rewritten */ ids: Vec<u64>,
+struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> (what its lines would cost on the API in USD, `pricing::price_line`; the new tokens they stand for, `pricing::line_tokens`) over the whole file (not cut to a week) */ totals: HashMap<String, (f64, u64)>, /** message ids (hashed) counted from this file, freed if it is rewritten */ ids: Vec<u64>,
     /** hash of the file's first `fp_len` bytes: a saved state is only trusted for a file that still starts the same */ fp_len: u32, fp: u64 }
 
 #[derive(Default)]
@@ -152,9 +152,9 @@ fn watch_loop(dir: &DirHandle, changes: &Mutex<Changes>, stop: &AtomicBool, root
     }
 }
 
-const MAGIC: &[u8; 4] = b"CTU3";
-/// Formats before per-chat totals were (USD, all tokens): dropped, and every transcript is read again once.
-const MAGIC_OLD: [&[u8; 4]; 2] = [b"CTU1", b"CTU2"];
+const MAGIC: &[u8; 4] = b"CTU4";
+/// Formats before per-chat totals were (USD, new tokens without cache reads; CTU3 counted cache reads): dropped, and every transcript is read again once.
+const MAGIC_OLD: [&[u8; 4]; 3] = [b"CTU1", b"CTU2", b"CTU3"];
 /// How many leading bytes of a transcript identify it across restarts.
 const FP_BYTES: u64 = 512;
 
@@ -644,7 +644,7 @@ pub(crate) mod tests {
         // "claude-x" is priced like the dearest model: $8 in, $40 out, $0.20 cache read, $10 cache write (5 min) per million
         let usd = |outs: &[u64]| -> f64 { outs.iter().map(|o| (8.0 + 40.0 * *o as f64 + 3.0 * 0.20 + 4.0 * 10.0) / 1e6).sum() };
         assert!((s.summary().per_session_cost["s3"] - usd(&[50])).abs() < 1e-12);
-        assert_eq!(s.summary().per_session_tokens["s3"], 1 + 50 + 3 + 4);
+        assert_eq!(s.summary().per_session_tokens["s3"], 1 + 50 + 4, "cache reads (3) left out");
         // Append, a new file in a new folder, a rewrite (shorter) and a delete.
         let c = root.join("proj-two").join("sub").join("c.jsonl");
         fs::create_dir_all(c.parent().unwrap()).unwrap();
@@ -678,7 +678,7 @@ pub(crate) mod tests {
         for ((k, v), (wk, wv)) in tx.iter().zip(want) { assert!(k == wk && (v - wv).abs() < 1e-12, "{k} {v} vs {wv}"); }
         assert_eq!((x.last7d.output, x.last7d.requests), (y.last7d.output, y.last7d.requests));
         assert_eq!(x.per_session_tokens, y.per_session_tokens);
-        assert_eq!(x.per_session_tokens["s1"], 3 * 8 + 10 + 20 + 60);
+        assert_eq!(x.per_session_tokens["s1"], 3 * 5 + 10 + 20 + 60);
         assert_eq!(s.seen, f.seen);
         drop(s); drop(f);
         let _ = fs::remove_dir_all(&root);
