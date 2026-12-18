@@ -1,6 +1,9 @@
 // Toasts and the add-project / rename-project / settings / logs windows.
 use super::*;
 
+/// How far the toasts' stack sits above the window's bottom edge: clear of a chat pane's reply box and its Send bar.
+const TOAST_BOTTOM: f32 = 140.0;
+
 impl Ui {
     // ---------- toasts & modals ----------
     pub(super) fn toasts(&mut self, ui: &mut egui::Ui) {
@@ -11,23 +14,25 @@ impl Ui {
         // Toasts don't move: the next frame they need is the one that drops the oldest.
         let left = self.shown_toasts.iter().map(|t| Duration::from_secs(if t.error { 7 } else { 4 }).saturating_sub(t.at.elapsed())).min().unwrap_or_default();
         ui.ctx().request_repaint_after(left + Duration::from_millis(20));
-        egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-            ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                for t in &self.shown_toasts {
+        // Bottom-right corner, above where a chat's reply box sits (mockups/home-tidy.html), stacked: oldest on top, newest nearest the corner.
+        egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -TOAST_BOTTOM)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                for (i, t) in self.shown_toasts.iter().enumerate() {
+                    if i > 0 { ui.add_space(8.0); }
                     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(30, 34, 45, 245)).stroke(Stroke::new(1.0, if t.error { alpha(BAD, 0.5) } else { LINE2 }))
                         .corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 10, right: 15, top: 8, bottom: 8 })
                         .shadow(Shadow { offset: [0, 14], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 200) }).show(ui, |ui| {
-                        ui.set_max_width(540.0);
-                        ui.horizontal(|ui| {
+                        ui.set_max_width(440.0);
+                        // Not `horizontal`: under the right-aligned stack it would run right to left. Sized, so it never takes the whole height.
+                        ui.allocate_ui_with_layout(Vec2::new(440.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 9.0;
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                             let (bg, fg, ch) = if t.error { (BAD, Color32::from_rgb(0x2a, 0, 0), "!") } else { (white(0.1), *TEXT, "i") };
                             ui.painter().circle_filled(r.center(), 10.0, bg);
                             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, bold(11.0), fg);
-                            ui.label(RichText::new(&t.text).color(TEXT));
+                            ui.add(egui::Label::new(RichText::new(&t.text).color(TEXT)).wrap()); // a long one wraps inside the 440 px toast
                         });
                     });
-                    ui.add_space(8.0);
                 }
             });
         });
@@ -228,8 +233,9 @@ impl Ui {
             });
         });
         ui.separator();
-        head(ui, "Sidebar size");
+        head(ui, "Text size");
         { let mut sc = self.side_scale_now; if crate::home::size_row(ui, &mut sc) { self.set_side_scale = Some(sc); } }
+        hint(ui, "The sidebar's text and rows. Also in the ••• menu, and Ctrl + mouse wheel over the sidebar.");
         ui.separator();
         head(ui, "Sound");
         if switch(ui, self.prefs.sound, "Chime when a chat finishes or needs you").clicked() { self.prefs.sound = !self.prefs.sound; self.prefs.save(); }

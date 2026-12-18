@@ -117,7 +117,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     pub water: bool,
     pub water_scale: f64,
     /// A chat's row, header and working line show its cost at API prices (`showCost`, default) or its tokens: `util::SHOW_COST`.
-    pub show_cost: bool }
+    pub show_cost: bool,
+    /// Home sidebar grouping, ••• › Group by (`homeMode`: "tree" or "status").
+    pub home_mode: crate::home_layout::Mode }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -140,13 +142,14 @@ impl Prefs {
             water: match std::env::var("CATZ_WATER").ok().as_deref() { Some("0") => false, Some(_) => true, None => v["waterMode"].as_bool().unwrap_or(false) }, // env var: Water Mode on (or "0" off) for one run (shots)
             water_scale: v["waterScale"].as_f64().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(*water::EXAGGERATION.start(), *water::EXAGGERATION.end()),
             show_cost: match std::env::var("CATZ_SHOW").ok().as_deref() { Some("tokens") => false, Some(_) => true, None => v["showCost"].as_bool().unwrap_or(true) }, // env var: "tokens" or "cost" for one run (shots)
+            home_mode: if vstr(&v, "homeMode") == Some("status") { crate::home_layout::Mode::Status } else { crate::home_layout::Mode::Tree },
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } }));
     }
 }
 
@@ -221,6 +224,8 @@ pub struct Ui {
     seen: crate::seen::Seen,
     /// Sidebar size factor as the home view has it (for the Settings window's slider) and a change made there, applied after the home view is drawn.
     side_scale_now: f32, set_side_scale: Option<f32>,
+    /// Sidebar grouping (Tree / Status) as the home view has it, and a choice made in ••• › Group by, applied after the home view is drawn.
+    home_mode: crate::home_layout::Mode, set_home_mode: Option<crate::home_layout::Mode>,
     condensed: bool, set_condensed: Option<bool>, // chat density as the ••• menu shows it; a choice made there is applied after the home view is drawn
     text_focus_prev: bool, // a text field had focus at the end of the last frame (egui drops focus on Esc before we see it)
     popup_prev: bool, // a popup/menu was open at the end of the last frame
@@ -302,6 +307,32 @@ pub(crate) fn input_frame(focused: bool, radius: u8, margin: Margin) -> egui::Fr
     if focused { f.shadow(Shadow { offset: [0, 0], blur: 0, spread: 3, color: alpha(*ACCENT, 0.14) }) } else { f }
 }
 
+/// The sidebar text size one 5 % step down (`dir` < 0) or up from `scale`, kept in `SCALE_MIN..=SCALE_MAX`.
+fn text_size_step(scale: f32, dir: i32) -> f32 {
+    let pct = (crate::home_layout::Dims::clamp_scale(scale) * 20.0).round() / 20.0;
+    crate::home_layout::Dims::clamp_scale(pct + 0.05 * dir.signum() as f32)
+}
+
+/// ••• › "Text size − 135% +": a menu row whose − and + buttons step the sidebar's size factor by 5 %. The new factor when one was clicked.
+fn text_size_row(ui: &mut egui::Ui, scale: f32) -> Option<f32> {
+    use crate::home_layout::{SCALE_MAX, SCALE_MIN};
+    let row = menu_row(ui, MenuIcon::Text, "Text size", MenuEnd::None).on_hover_text("Size of the sidebar's text and rows. Also: Ctrl + mouse wheel over the sidebar");
+    let pct = format!("{}%", (crate::home_layout::Dims::clamp_scale(scale) * 100.0).round() as i32);
+    let (plus, minus) = (egui::Rect::from_center_size(egui::pos2(row.rect.right() - 19.0, row.rect.center().y), Vec2::splat(28.0)), egui::Rect::from_center_size(egui::pos2(row.rect.right() - 95.0, row.rect.center().y), Vec2::splat(28.0)));
+    ui.painter().text(egui::pos2((plus.left() + minus.right()) / 2.0, row.rect.center().y), egui::Align2::CENTER_CENTER, pct, egui::FontId::proportional(12.5), *TEXT);
+    let mut out = None;
+    // Registered after the row, so they get the click (`ui.md`).
+    for (r, dir, ch, ok) in [(minus, -1, "−", scale > SCALE_MIN + 1e-3), (plus, 1, "+", scale < SCALE_MAX - 1e-3)] {
+        let resp = ui.interact(r, ui.scope_id().with(("text_size", dir)), if ok { Sense::click() } else { Sense::hover() });
+        let hot = ok && resp.hovered();
+        if hot { ui.painter().rect_filled(r, 7.0, white(0.1)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, egui::FontId::proportional(16.0), if !ok { alpha(*DIM, 0.35) } else if hot { *TEXT } else { *DIM });
+        if ok && resp.on_hover_text(if dir < 0 { "Smaller" } else { "Bigger" }).clicked() { out = Some(text_size_step(scale, dir)); }
+    }
+    out
+}
+
 impl Ui {
     /// `--shot --side-scale / --side-w`: the sidebar's size for this run (a shot never saves prefs).
     pub fn set_side(&mut self, scale: Option<f32>, width: Option<f32>) {
@@ -311,8 +342,8 @@ impl Ui {
     pub fn new(b: Arc<Backend>) -> Self {
         let prefs = Prefs::load();
         theme::select(theme::index_of(&prefs.theme));
-        let prefs_scale = prefs.side_scale;
-        let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w; home.state().quiet_folded = prefs.quiet_folded;
+        let (prefs_scale, prefs_mode) = (prefs.side_scale, prefs.home_mode);
+        let mut home = crate::home::HomeView::default(); home.user_w = prefs.home_w; home.scale = prefs.side_scale; home.side_w = prefs.side_w; home.state().quiet_folded = prefs.quiet_folded; home.state().mode = prefs.home_mode;
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
@@ -320,7 +351,7 @@ impl Ui {
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: true, attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
-            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
+            new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, home_mode: prefs_mode, set_home_mode: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
             board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
     }
 
@@ -467,6 +498,7 @@ impl Ui {
             { let st = home.state(); st.search = self.search.clone(); st.hide_done = self.prefs.hide_done; st.project = self.prefs.project.clone();
               st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
             self.condensed = home.state().condensed;
+            self.home_mode = home.state().mode;
             home.state().git_open = self.panes.views.iter().find_map(|v| if let Sel::Git(p) = v { Some(self.git_project(&snap, p)) } else { None });
             // finished chats not looked at yet: a dot on their row (no pane open = the inspector shows the picked chat, that counts as looking)
             if docked == 0 && ui.ctx().input(|i| i.viewport().focused == Some(true)) { if let Some(s) = home.selected().and_then(|id| snap.sessions.iter().find(|s| s.session_id == id)) { self.seen.mark(s); } }
@@ -493,6 +525,7 @@ impl Ui {
             if bh != self.prefs.box_h && !ui.input(|i| i.pointer.any_down()) { self.prefs.box_h = bh; self.prefs.save(); }
             self.home = home;
             if let Some(c) = self.set_condensed.take() { self.home.state().condensed = c; }
+            if let Some(m) = self.set_home_mode.take() { self.home.state().apply(&crate::home_layout::HomeAction::SetMode(m)); self.prefs.home_mode = m; self.prefs.save(); }
             self.focus_search = false;
             self.on_exit(&snap, exit, ui.ctx());
             self.drag_end(ui.ctx(), &snap);
@@ -610,7 +643,7 @@ impl Ui {
         input_frame(focused, 9, Margin::symmetric(9, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("⌕").size(15.0).color(DIM));
-                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(sid).frame(egui::Frame::NONE).font(egui::FontId::proportional(13.5)).hint_text("Search chats…  ( / )").desired_width((ui.ctx().content_rect().width() - 1180.0).clamp(80.0, 190.0)));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(sid).frame(egui::Frame::NONE).font(egui::FontId::proportional(13.5)).hint_text("Search chats…  ( / )").desired_width((ui.ctx().content_rect().width() - 1060.0).clamp(80.0, 262.0))); // ~300 px with its frame (the Tree / By status toggle's room)
                 if self.focus_search { r.request_focus(); }
                 if !self.search.is_empty() && ui.add(egui::Button::new(RichText::new("✕").size(12.0).color(DIM)).frame(false)).on_hover_text("Clear search").clicked() { self.search.clear(); }
             });
@@ -636,6 +669,13 @@ impl Ui {
             ui.set_width(260.0);
             ui.spacing_mut().item_spacing.y = 1.0;
             menu_caption(ui, "VIEW");
+            // Group by: the sidebar as a tree of projects, or the chats in columns by status (was the bar's Tree / By status toggle).
+            use crate::home_layout::Mode;
+            let gr = menu_row(ui, MenuIcon::Tree, "Group by", MenuEnd::Value(if self.home_mode == Mode::Status { "Status" } else { "Tree" }));
+            egui::containers::menu::SubMenu::new().show(ui, &gr, |ui| {
+                ui.set_min_width(160.0);
+                for (m, label) in [(Mode::Tree, "Tree"), (Mode::Status, "Status")] { if ui.selectable_label(self.home_mode == m, label).clicked() { self.set_home_mode = Some(m); ui.close(); } }
+            });
             if menu_row(ui, MenuIcon::Eye, "Hide closed chats", MenuEnd::Switch(self.prefs.hide_done)).on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
             if menu_row(ui, MenuIcon::Rows, "Condense chats", MenuEnd::Switch(self.condensed)).on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); }
             let cur = self.prefs.project.as_ref().and_then(|p| snap.projects.iter().find(|x| &x.path == p)).map(|p| p.name.clone());
@@ -645,9 +685,10 @@ impl Ui {
                 if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); ui.close(); }
                 for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); ui.close(); } }
             });
+            if let Some(sc) = text_size_row(ui, self.side_scale_now) { self.set_side_scale = Some(sc); }
             ui.add_space(3.0); ui.separator(); ui.add_space(1.0);
             menu_caption(ui, "APP");
-            if menu_row(ui, MenuIcon::Gear, "Settings…", MenuEnd::None).on_hover_text("Sound, sidebar size, start with Windows, phone, API key").clicked() { self.open_settings(0); ui.close(); }
+            if menu_row(ui, MenuIcon::Gear, "Settings…", MenuEnd::None).on_hover_text("Sound, text size, start with Windows, phone, API key").clicked() { self.open_settings(0); ui.close(); }
             if menu_row(ui, MenuIcon::Plus, "Add a project…", MenuEnd::None).clicked() { self.add_project = Some(AddProject::default()); ui.close(); }
             if menu_row(ui, MenuIcon::Restart, "Restart Catz Code", MenuEnd::None).on_hover_text("Running chats keep going and reconnect").clicked() { crate::RESTART_CLICKED.store(true, std::sync::atomic::Ordering::SeqCst); ui.close(); }
         });
@@ -950,3 +991,23 @@ fn model_combo(ui: &mut egui::Ui, salt: &str, text: String, cur: &str, dflt: &st
 }
 
 fn same_dir(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }
+
+#[cfg(test)]
+mod tests {
+    use crate::home_layout::{SCALE_MAX, SCALE_MIN};
+    // ••• › Text size: 5 % steps from the nearest 5 %, kept in range; Ctrl + wheel over the sidebar: damped, kept in range, no-op without zoom.
+    #[test]
+    fn text_size_steps_and_wheel() {
+        assert!((super::text_size_step(1.35, 1) - 1.40).abs() < 1e-4);
+        assert!((super::text_size_step(1.33, -1) - 1.30).abs() < 1e-4);
+        assert_eq!(super::text_size_step(SCALE_MAX, 1), SCALE_MAX);
+        assert_eq!(super::text_size_step(SCALE_MIN, -1), SCALE_MIN);
+        let w = crate::home::wheel_scale;
+        assert_eq!(w(1.2, 1.0), 1.2);
+        assert_eq!(w(1.2, f32::NAN), 1.2);
+        let up = w(1.2, 1.28); assert!(up > 1.25 && up < 1.4, "{up}");
+        assert!(w(1.2, 0.7) < 1.2);
+        assert_eq!(w(1.75, 3.0), SCALE_MAX);
+        assert_eq!(w(1.05, 0.2), SCALE_MIN);
+    }
+}

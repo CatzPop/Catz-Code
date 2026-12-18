@@ -215,7 +215,7 @@ pub fn switch(ui: &mut egui::Ui, on: bool, text: &str) -> Response {
 
 /// The painted icon at the start of a `menu_row`.
 #[derive(Clone, Copy, PartialEq)]
-pub enum MenuIcon { Eye, Rows, Folder, Gear, Plus, Restart }
+pub enum MenuIcon { Eye, Rows, Folder, Gear, Plus, Restart, /** ••• › Group by: a small tree */ Tree, /** ••• › Text size: a small and a big A */ Text }
 
 /// What a `menu_row` shows at its right end: nothing, an on/off switch, or a value with a chevron (a sub-menu).
 #[derive(Clone, Copy, PartialEq)]
@@ -257,6 +257,16 @@ pub fn menu_row(ui: &mut egui::Ui, icon: MenuIcon, text: &str, end: MenuEnd) -> 
             arc(p, c, 5.5, -FRAC_PI_2 + 0.5, TAU - 1.0, st);
             let tip = c + Vec2::angled(-FRAC_PI_2 + 0.5) * 5.5;
             p.add(Shape::line(vec![tip + Vec2::new(-3.5, -1.5), tip, tip + Vec2::new(-0.5, 3.5)], st));
+        }
+        MenuIcon::Tree => {
+            p.circle_filled(c + Vec2::new(-4.5, -4.5), 1.8, ink);
+            p.add(Shape::line(vec![c + Vec2::new(-4.5, -2.5), c + Vec2::new(-4.5, 4.5), c + Vec2::new(1.0, 4.5)], st));
+            p.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(1.0, 0.0)], st);
+            p.circle_filled(c + Vec2::new(4.0, 0.0), 1.8, ink); p.circle_filled(c + Vec2::new(4.0, 4.5), 1.8, ink);
+        }
+        MenuIcon::Text => {
+            p.text(c + Vec2::new(-3.5, 1.5), egui::Align2::CENTER_CENTER, "A", FontId::proportional(9.0), *ink);
+            p.text(c + Vec2::new(3.0, 0.5), egui::Align2::CENTER_CENTER, "A", FontId::proportional(14.0), *ink);
         }
     }
     let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(13.0), *TEXT);
