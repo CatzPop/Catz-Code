@@ -148,16 +148,14 @@ pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GitLine { pub branch: String, pub changed: usize, pub ahead: u32, pub behind: u32, /** false = the branch tracks no remote */ pub upstream: bool }
 impl GitLine {
-    /// Width the badges of this line need at the right end of a project row (an estimate, a little generous: the painter draws the real badges).
+    /// Counts of the one git pill, left to right: changed files, commits to push, commits to pull (empty = in sync: a check).
+    pub fn parts(&self) -> Vec<u32> { [self.changed as u32, self.ahead, self.behind].into_iter().filter(|n| *n > 0).collect() }
+    /// Width the git pill of this line needs at the right end of a project row (an estimate, a little generous: the painter draws the real pill).
     pub fn zone_w(&self) -> f32 {
+        let parts = self.parts();
+        if parts.is_empty() { return 10.0 + 18.0 + 4.0; } // the check alone
         let digits = |n: u32| n.to_string().len() as f32;
-        let badge = |parts: &[u32]| 15.0 + parts.iter().map(|n| 8.0 + 2.0 + 6.5 * digits(*n)).sum::<f32>() + 5.0 * (parts.len() as f32 - 1.0).max(0.0) + 4.0;
-        let mut w = 10.0;
-        if self.ahead > 0 && self.behind > 0 { w += badge(&[self.ahead, self.behind]); }
-        else { if self.behind > 0 { w += badge(&[self.behind]); } if self.ahead > 0 { w += badge(&[self.ahead]); } }
-        if self.changed > 0 { w += badge(&[self.changed as u32]); }
-        if self.changed == 0 && self.ahead == 0 && self.behind == 0 { w += 26.0; }
-        w
+        10.0 + 10.0 + parts.iter().map(|n| 8.0 + 2.0 + 6.5 * digits(*n)).sum::<f32>() + 5.0 * (parts.len() as f32 - 1.0) + 4.0
     }
 }
 
@@ -166,8 +164,8 @@ pub struct ProjectBox { pub path: String, pub name: String, /** the project's ro
 impl ProjectBox {
     fn k(&self) -> f32 { if self.scale > 0.0 { self.scale } else { 1.0 } }
     fn git_w(&self) -> f32 { self.git.as_ref().map_or(0.0, |g| g.zone_w() * self.k()) }
-    /// Room the git badges take, just left of the "+ chat" pill (the painter draws them right after the name and counts; this reserves the space and is the hit area in tests).
-    pub fn git_rect(&self) -> Option<Rect> { let k = self.k(); self.git.as_ref().map(|_| { let r = self.rect.max.x - (6.0 + PILL_NEW_W + 4.0) * k; Rect::from_min_max(pos2(r - self.git_w(), self.rect.min.y), pos2(r, self.rect.max.y)) }) }
+    /// Room the git pill takes, just left of the "+ chat" pill (the painter right-aligns the pill in it and puts the "needs you" / "working" pills left of it; the hit area in tests).
+    pub fn git_rect(&self) -> Option<Rect> { let k = self.k(); self.git.as_ref().map(|_| { let r = self.rect.max.x - new_chat_reserve() * k; Rect::from_min_max(pos2(r - self.git_w(), self.rect.min.y), pos2(r, self.rect.max.y)) }) }
     /// The "+ chat" pill (new chat in this project), at the row's right end (shown while the pointer is on the row).
     pub fn new_chat_rect(&self) -> Rect { let k = self.k(); let r = self.rect.max.x - 6.0 * k; Rect::from_min_size(pos2(r - PILL_NEW_W * k, self.rect.center().y - PILL_H * k / 2.0), vec2(PILL_NEW_W * k, PILL_H * k)) }
 }
@@ -228,6 +226,29 @@ pub fn short_wait(w: &Wait) -> String {
         Wait::On(x) => if x.is_empty() { "waiting".into() } else { format!("waits on {x}") },
     }
 }
+
+/// The status words on the right of a sidebar chat row: `wait_short`; a chat that needs you with nothing more = "needs you"; one that stopped early says so ("" = nothing).
+pub fn row_wait_text(c: &ChatBox) -> String {
+    if c.failed { return "stopped early".into(); }
+    if c.status == Status::Need && c.wait_short.is_empty() { return "needs you".into(); }
+    c.wait_short.clone()
+}
+
+/// The dim number at a sidebar chat row's right end: the odd model (`row_model`), then the spend without " tokens" ("Sonnet 5.5 · 1.2M", "$0.84"; "" = none).
+pub fn row_spend(c: &ChatBox) -> String {
+    let spend = c.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s));
+    c.row_model.as_deref().into_iter().chain(spend).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// "8 agents" for a chat row running subagents ("" = none).
+pub fn row_agents(c: &ChatBox) -> String { match c.agents { 0 => String::new(), 1 => "1 agent".into(), n => format!("{n} agents") } }
+
+/// Project row pills (times the sidebar's size factor): font size, padding left and right of the text, gap between pills.
+pub const PPILL_FONT: f32 = 10.0;
+pub const PPILL_PAD: f32 = 6.0;
+pub const PPILL_GAP: f32 = 4.0;
+/// Room the project row keeps at its right end for the "+ chat" pill (shown while the pointer is on the row).
+pub fn new_chat_reserve() -> f32 { 6.0 + PILL_NEW_W + 4.0 }
 
 /// The labelled pills of a sidebar project row, at most two: needs you, working (the rest is in the row's hover). `short` = numbers only (a narrow row).
 pub fn project_pills(p: &ProjectBox, short: bool) -> Vec<(String, Status)> {
@@ -558,7 +579,7 @@ pub enum Hit {
     Area { project: String, area: String },
     Project(String),
     Quiet(String),
-    /// The "No chats" caption.
+    /// The "No chats" caption (only a caption now: `hit` never returns it).
     QuietBar,
 }
 
@@ -588,7 +609,6 @@ impl Layout {
         if let Some(x) = self.planned.iter().find(|x| x.rect.contains(p)) { return Hit::Planned { project: x.project.clone(), area: x.area.clone(), part_id: x.part_id }; }
         if let Some(x) = self.projects.iter().find(|x| x.git_rect().is_some_and(|g| g.contains(p))) { return Hit::Git(x.path.clone()); }
         if let Some(a) = self.areas.iter().find(|a| a.rect.contains(p)) { return Hit::Area { project: a.project.clone(), area: a.path.clone() }; }
-        if self.quiet_bar.as_ref().is_some_and(|b| b.rect.contains(p)) { return Hit::QuietBar; }
         if let Some(x) = self.projects.iter().find(|x| x.rect.contains(p)) { return Hit::Project(x.path.clone()); }
         if let Some(q) = self.quiet.iter().find(|q| q.rect.contains(p)) { return Hit::Quiet(q.project.clone()); }
         Hit::None
@@ -786,18 +806,21 @@ pub fn tree_min_width(mode: Mode) -> f32 { match mode { Mode::Tree => SIDE_W, Mo
 pub fn fit_width(l: &Layout, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
     let k = l.k();
     let mut w = 0.0f32;
+    // the same pieces the painter (home_tree::show) puts on each row
+    let small = |t: &str, gap: f32| if t.is_empty() { 0.0 } else { gap * k + measure(t, 10.0 * k, false) };
     for c in &l.chats {
         let badge = if c.changed > 0 { 30.0 * k } else { 0.0 } + if c.credit { 14.0 * k } else { 0.0 } + if c.unseen { 12.0 * k } else { 0.0 };
-        w = w.max(c.rect.min.x + 19.0 * k + measure(&c.title, 12.0 * k, false) + badge + (5.0 + SIDE_X) * k);
+        let extra = small(&row_agents(c), 7.0) + small(&row_spend(c), 7.0) + small(&row_wait_text(c), 6.0);
+        w = w.max(c.rect.min.x + 19.0 * k + measure(&c.title, 12.0 * k, false) + extra + badge + (5.0 + SIDE_X) * k);
     }
-    for a in &l.areas { w = w.max(a.rect.min.x + 2.0 * k + measure(&a.label.to_uppercase(), 9.5 * k, true) + 30.0 * k + SIDE_X * k); }
+    for a in &l.areas { w = w.max(a.rect.min.x + 2.0 * k + measure(&a.label, 10.0 * k, false) + 20.0 * k + SIDE_X * k); }
     for p in &l.projects {
-        let n = [p.needs, p.working, p.waiting, p.finished, p.planned, p.unseen].iter().filter(|n| **n > 0).count() as f32;
+        let pills: f32 = project_pills(p, false).iter().map(|(t, _)| measure(t, PPILL_FONT * k, true) + (2.0 * PPILL_PAD + PPILL_GAP) * k).sum();
         let name = if p.name.is_empty() { "Other" } else { &p.name };
         let git = p.git.as_ref().map_or(0.0, |g| g.zone_w() * k);
-        w = w.max(p.rect.min.x + 22.0 * k + measure(name, 12.5 * k, true) + 8.0 * k + n * 14.0 * k + git + 12.0 * k + SIDE_X * k);
+        w = w.max(p.rect.min.x + 22.0 * k + measure(name, 12.5 * k, true) + 20.0 * k + pills + git + (new_chat_reserve() + SIDE_X) * k);
     }
-    for q in &l.quiet { w = w.max(q.rect.min.x + 18.0 * k + measure(if q.name.is_empty() { "Other" } else { &q.name }, 11.0 * k, false) + 10.0 * k); }
+    for q in &l.quiet { w = w.max(q.rect.min.x + 13.0 * k + measure(if q.name.is_empty() { "Other" } else { &q.name }, 10.5 * k, false) + (6.0 + SIDE_X) * k); }
     w
 }
 
