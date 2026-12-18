@@ -212,6 +212,11 @@ impl Ui {
         hint(ui, "How much water each chat's tokens took: an estimate from public figures (the tab says how). ×1 = the estimate.");
         ui.separator();
         head(ui, "Chats");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Usage beside each chat").size(12.5));
+            if chip(ui, "Cost", self.prefs.show_cost, None).on_hover_text("What the whole chat would cost on API credit (every model, cache and advisor call at list price)").clicked() { self.prefs.show_cost = true; self.prefs.save(); }
+            if chip(ui, "Tokens", !self.prefs.show_cost, None).on_hover_text("Every token the whole chat used: input, output and cache").clicked() { self.prefs.show_cost = false; self.prefs.save(); }
+        });
         if switch(ui, self.prefs.hide_done, "Hide closed chats").on_hover_text("Only show chats that are still open").clicked() { self.prefs.hide_done = !self.prefs.hide_done; self.prefs.save(); }
         if switch(ui, self.condensed, "Condense chats").on_hover_text("Fold every area's chats into one line").clicked() { self.set_condensed = Some(!self.condensed); }
         ui.horizontal(|ui| {

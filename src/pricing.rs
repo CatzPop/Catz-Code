@@ -24,6 +24,12 @@ pub fn price_line(model: &str, u: &Value) -> f64 {
     price_usage(model, u) + advisor
 }
 
+/// Every token one transcript line stands for: input, output, cache reads and writes, plus the advisor's calls (as `price_line` counts them).
+pub fn line_tokens(u: &Value) -> u64 {
+    let n = |u: &Value| ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().map(|k| u.get(*k).and_then(Value::as_u64).unwrap_or(0)).sum::<u64>();
+    n(u) + u.get("iterations").and_then(Value::as_array).into_iter().flatten().filter(|it| it.get("type").and_then(Value::as_str) == Some("advisor_message")).map(n).sum::<u64>()
+}
+
 /// One call's counts (a line's `usage`, or one of its `iterations`) at `model`'s prices.
 fn price_usage(model: &str, u: &Value) -> f64 {
     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -64,6 +70,8 @@ mod tests {
         let adv = json!({ "output_tokens": 1_000_000, "iterations": [ { "output_tokens": 1_000_000, "type": "message" },
             { "input_tokens": 1_000_000, "output_tokens": 1_000_000, "type": "advisor_message", "model": "claude-fable-5-2" } ] });
         assert!(close(price_line("claude-opus-5-5", &adv), 20.0 + 8.0 + 40.0));
+        assert_eq!(line_tokens(&adv), 3_000_000, "the line's own counts plus the advisor's, not the executor's iterations again");
+        assert_eq!(line_tokens(&json!({ "input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 4 })), 10);
         // anthropic.rs's stream-json fixture: Claude Code's own total_cost_usd for these counts on Haiku 5.5
         let h = json!({ "input_tokens": 2, "output_tokens": 4, "cache_read_input_tokens": 51766, "cache_creation_input_tokens": 7254 });
         assert!((price_line("claude-haiku-5-5", &h) - 0.00142661).abs() < 1e-9, "{}", price_line("claude-haiku-5-5", &h));

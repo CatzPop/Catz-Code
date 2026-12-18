@@ -115,7 +115,9 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     pub theme: String,
     /// Water Mode (`waterMode`): chats get a "Water" tab (`water.rs`); and the estimate's exaggeration factor (`waterScale`, 1 = the estimate).
     pub water: bool,
-    pub water_scale: f64 }
+    pub water_scale: f64,
+    /// A chat's row, header and working line show its cost at API prices (`showCost`, default) or its tokens: `util::SHOW_COST`.
+    pub show_cost: bool }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
@@ -137,13 +139,14 @@ impl Prefs {
             theme: vstr(&v, "theme").unwrap_or("").into(),
             water: match std::env::var("CATZ_WATER").ok().as_deref() { Some("0") => false, Some(_) => true, None => v["waterMode"].as_bool().unwrap_or(false) }, // env var: Water Mode on (or "0" off) for one run (shots)
             water_scale: v["waterScale"].as_f64().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(*water::EXAGGERATION.start(), *water::EXAGGERATION.end()),
+            show_cost: match std::env::var("CATZ_SHOW").ok().as_deref() { Some("tokens") => false, Some(_) => true, None => v["showCost"].as_bool().unwrap_or(true) }, // env var: "tokens" or "cost" for one run (shots)
         }
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
         write_json(&Self::file(), &json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost }));
     }
 }
 
@@ -413,6 +416,7 @@ impl Ui {
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
         // Water Mode: chats get a "Water" tab. Off: wherever it shows (a chat pane's tab, a torn-out pane, the inspector) goes back.
         crate::home_layout::WATER_TAB.store(self.prefs.water, SeqCst);
+        crate::util::SHOW_COST.store(self.prefs.show_cost, SeqCst);
         if !self.prefs.water {
             use crate::home_layout::Tab;
             self.chat_tab.retain(|_, t| *t != Tab::Water);

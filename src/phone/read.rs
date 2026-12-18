@@ -54,7 +54,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     // Finished chats not looked at on the PC yet (its green dot; read only, the PC's own file).
     let seen = crate::seen::Seen::peek();
     let sessions: Vec<Value> = snap.sessions.iter().map(|s| json!({
-        "cost": s.cost_usd, "unseen": seen.as_ref().is_some_and(|x| x.is_new(s)),
+        "spend": crate::util::chat_spend(s.cost_usd, s.tokens_total), "unseen": seen.as_ref().is_some_and(|x| x.is_new(s)),
         "id": s.session_id, "name": s.name, "project": project(&s.cwd), "level": level_str(s.level), "label": s.label,
         "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "start": s.started_at, "live": s.live, "kind": s.kind,
         "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
@@ -209,7 +209,7 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "busy": chat.as_ref().is_some_and(|c| c.busy), "queued": chat.as_ref().map_or(0, |c| c.queued),
         "ctx": sv.and_then(|s| s.context_pct), "branch": sv.and_then(|s| s.branch.clone()), "ours": chat.is_some() || sv.is_some_and(|s| s.is_our_chat),
         "savedModel": sv.and_then(|s| s.saved_model.clone()), "effort": sv.and_then(|s| s.saved_effort.clone()),
-        "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "cost": sv.and_then(|s| s.cost_usd),
+        "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "spend": sv.and_then(|s| crate::util::chat_spend(s.cost_usd, s.tokens_total)),
         "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone)),
         "changes": snap.changes.get(&id).map(|c| json!({ "touched": c.touched.iter().take(60).collect::<Vec<_>>(), "more": c.touched.len().saturating_sub(60), "outOfScope": c.out_of_scope.iter().take(60).collect::<Vec<_>>() })),
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()),
