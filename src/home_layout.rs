@@ -213,7 +213,35 @@ pub struct ChatBox {
     pub credit: bool,
     /// Finished since the user last looked at it: a green dot and a bright title.
     pub unseen: bool,
+    /// Subagents it has running right now (`SessionView.agents_running`): "8 agents" on the sidebar row.
+    pub agents: usize,
+    /// The sidebar row's short status words ("decision", "your OK", "your reply", "waits on PR #12"); "" = nothing. `wait` keeps the long line.
+    pub wait_short: String,
+    /// Tree mode: the model, pretty, only when it differs from the one most of its project's chats use (None = don't show it on the row).
+    pub row_model: Option<String>,
 }
+
+/// The sidebar row's short words for what a chat waits on (`ChatBox::wait_short`).
+pub fn short_wait(w: &Wait) -> String {
+    match w {
+        Wait::None => String::new(), Wait::Ok => "your OK".into(), Wait::Reply(_) => "your reply".into(), Wait::Decision(_) => "decision".into(),
+        Wait::On(x) => if x.is_empty() { "waiting".into() } else { format!("waits on {x}") },
+    }
+}
+
+/// The labelled pills of a sidebar project row, at most two: needs you, working (the rest is in the row's hover). `short` = numbers only (a narrow row).
+pub fn project_pills(p: &ProjectBox, short: bool) -> Vec<(String, Status)> {
+    let mut v = vec![];
+    if p.needs > 0 { v.push((if short { p.needs.to_string() } else if p.needs == 1 { "1 needs you".into() } else { format!("{} need you", p.needs) }, Status::Need)); }
+    if p.working > 0 { v.push((if short { p.working.to_string() } else { format!("{} working", p.working) }, Status::Work)); }
+    v
+}
+
+/// Height of a "no chats" chip and the gap between chips (times the sidebar's size factor).
+pub const QCHIP_H: f32 = 18.0;
+pub const QCHIP_GAP: f32 = 4.0;
+/// Width of a "no chats" chip for `name` at size factor `k`: an estimate from the letter count (a little generous; the painter cuts a longer name with …).
+pub fn chip_w(name: &str, k: f32) -> f32 { (19.0 + 6.0 * name.chars().count() as f32) * k }
 
 /// The "Happening now" card next to an active chat.
 #[derive(Clone, Debug)]
@@ -699,6 +727,7 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
         status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st, c.k), close: close_rect(s, it.status, failed, rect, c.st, c.k), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work && !waiting), spend: crate::util::chat_spend(s.cost_usd, s.tokens_total), model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()), changed: c.snap.uncommitted.get(&s.session_id).copied().unwrap_or(0), credit: s.credit, unseen: c.st.unseen.contains(&s.session_id),
+        agents: if s.live { s.agents_running } else { 0 }, wait_short: if s.live && !failed { short_wait(&s.wait) } else { String::new() }, row_model: None,
     }
 }
 
@@ -796,7 +825,10 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
         areas.push(String::new());
         let shown: Vec<(&String, Vec<&Item>)> = areas.iter().map(|a| (a, items.iter().filter(|i| same(&i.area, a)).collect::<Vec<_>>())).filter(|(a, rows)| !rows.is_empty() || (!a.is_empty() && !c.st.narrowed())).collect();
         if shown.is_empty() { quiet.push((key.clone(), name.clone())); continue; }
-        let multi = shown.len() > 1;
+        // captions only when they group something: more than one area and some area with 2+ chats (or a real area with none, so it can be renamed);
+        // a project with one chat per area lists its chats flat (the area is in the row's hover)
+        let multi = shown.len() > 1 && shown.iter().any(|(a, rows)| rows.len() > 1 || (rows.is_empty() && !a.is_empty()));
+        let first_chat = l.chats.len();
         let selected = c.st.sel_project.as_deref() == Some(key.as_str()) || items.iter().any(|i| c.st.sel_chat.as_deref() == Some(&i.s.session_id) && i.status.active());
         let (mut needs, mut working, mut waiting, mut finished) = (0usize, 0usize, 0usize, 0usize);
         for it in items { match it.status { Status::Need => needs += 1, Status::Work => working += 1, Status::Wait => waiting += 1, _ => finished += 1 } }
@@ -828,28 +860,41 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
                 y += C_STEP * k;
             }
         }
+        set_row_models(&mut l.chats[first_chat..]);
         let git = c.snap.git.get(key).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
         let pb = ProjectBox { path: key.clone(), name: name.clone(), rect: prect, bottom: (y - (C_STEP - C_H) * k).max(prect.max.y), needs, working, waiting, finished, planned: n_planned, quiet: false, unseen: items.iter().filter(|it| c.st.unseen.contains(&it.s.session_id)).count(), selected, folded, git, scale: k };
         if !key.is_empty() { l.news.push(NewBox { project: key.clone(), rect: pb.new_chat_rect() }); }
         l.projects.push(pb);
         y += P_GAP * k;
     }
-    // projects with no chats: under a "No chats · N" caption that folds them away, then plain project rows (same look as the busy ones, "quiet" summary, + new chat)
+    // projects with no chats: a "No chats · N" caption, then all of them as a wrap of small chips (a click starts a chat there; nothing folds)
     // last used first (newest Claude Code transcript in the project, `Snapshot.project_used`); projects with chats keep the user's own order
     quiet.sort_by(|a, b| c.snap.project_used.get(&b.0).copied().unwrap_or(0.0).total_cmp(&c.snap.project_used.get(&a.0).copied().unwrap_or(0.0)));
     if !quiet.is_empty() {
-        l.quiet_bar = Some(QuietBar { rect: Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, CAPT_H * k)), count: quiet.len(), folded: c.st.quiet_folded });
-        y += (CAPT_H + 4.0) * k;
-    }
-    for (qk, n) in quiet.iter().filter(|_| !c.st.quiet_folded) {
-        let prect = Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, P_H * k));
-        let git = c.snap.git.get(qk).map(|g| GitLine { branch: g.branch.clone(), changed: g.changed(), ahead: g.ahead, behind: g.behind, upstream: g.upstream });
-        let pb = ProjectBox { path: qk.clone(), name: n.clone(), rect: prect, bottom: prect.max.y, needs: 0, working: 0, waiting: 0, finished: 0, planned: planned_parts(c.snap, qk).len(), unseen: 0, quiet: true, selected: c.st.sel_project.as_deref() == Some(qk.as_str()), folded: false, git, scale: k };
-        if !qk.is_empty() { l.news.push(NewBox { project: qk.clone(), rect: pb.new_chat_rect() }); }
-        l.projects.push(pb);
-        y += (P_STEP + P_GAP) * k;
+        y += 4.0 * k;
+        l.quiet_bar = Some(QuietBar { rect: Rect::from_min_size(pos2(SIDE_X * k, y), vec2(side_w - 2.0 * SIDE_X * k, CAPT_H * k)), count: quiet.len(), folded: false });
+        y += (CAPT_H + 5.0) * k;
+        let (x0, x1) = (SIDE_X * k, side_w - SIDE_X * k);
+        let mut x = x0;
+        for (qk, n) in &quiet {
+            let w = chip_w(if n.is_empty() { "Other" } else { n }, k).min(x1 - x0);
+            if x > x0 && x + w > x1 { x = x0; y += (QCHIP_H + QCHIP_GAP) * k; }
+            l.quiet.push(QuietChip { project: qk.clone(), name: n.clone(), rect: Rect::from_min_size(pos2(x, y), vec2(w, QCHIP_H * k)) });
+            x += w + QCHIP_GAP * k;
+        }
+        y += (QCHIP_H + QCHIP_GAP) * k;
     }
     l.size = vec2(side_w, y + 30.0 * k);
+}
+
+/// Show a chat's model on its sidebar row only when it differs from the one most of its project's chats use (ties: the name that sorts first, so it never flickers).
+fn set_row_models(chats: &mut [ChatBox]) {
+    let pretty = |c: &ChatBox| c.model.as_deref().map(crate::util::pretty_model).filter(|m| !m.is_empty());
+    let mut counts: Vec<(String, usize)> = vec![];
+    for m in chats.iter().filter_map(pretty) { match counts.iter_mut().find(|(n, _)| *n == m) { Some(e) => e.1 += 1, None => counts.push((m, 1)) } }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let common = counts.first().map(|x| x.0.clone());
+    for c in chats.iter_mut() { c.row_model = pretty(c).filter(|m| Some(m) != common.as_ref()); }
 }
 
 fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>, avail_w: f32) {
@@ -966,11 +1011,10 @@ mod tests {
         assert_eq!(l.chats.len(), s.sessions.len());
         assert!(l.chats.iter().any(|c| c.status == Status::Done));
         assert!(l.nows.is_empty() && l.buttons.is_empty() && l.planned.is_empty() && l.folds.is_empty() && l.bars.is_empty() && l.quiet_head.is_none());
-        // every project is a row: the ones with chats first, then the quiet ones
+        // projects with chats are rows; the ones without are chips under the rows, all shown
         let with_chats: HashSet<String> = s.sessions.iter().filter_map(|x| project_of(&s, x)).collect();
-        assert!(l.projects.len() == 14 && l.quiet.is_empty());
-        let first_quiet = l.projects.iter().position(|p| !with_chats.contains(&p.path)).unwrap();
-        assert!(first_quiet == with_chats.len() && l.projects[first_quiet..].iter().all(|p| !with_chats.contains(&p.path)));
+        assert!(l.projects.len() == with_chats.len() && l.projects.iter().all(|p| with_chats.contains(&p.path)));
+        assert!(l.quiet.len() == 14 - with_chats.len() && l.quiet.iter().all(|q| !with_chats.contains(&q.project) && q.rect.min.y > l.projects.last().unwrap().bottom));
         // one column: everything inside SIDE_W, rows of the specified heights, chats right of their project's trunk
         assert_eq!(l.size.x, SIDE_W);
         assert!(l.chats.iter().all(|c| c.rect.height() == C_H && c.rect.min.x >= CHAT_X && c.rect.max.x <= SIDE_W - SIDE_X && (c.dot.x - c.rect.min.x - 10.0).abs() < 0.01));
@@ -1071,7 +1115,8 @@ mod tests {
         for p in &l.projects {
             let areas: HashSet<String> = l.chats.iter().filter(|c| c.project == p.path).map(|c| c.area.to_lowercase()).collect();
             let captions = l.areas.iter().filter(|a| a.project == p.path).count();
-            if areas.len() > 1 { assert_eq!(captions, areas.len(), "{}", p.name); } else { assert_eq!(captions, 0, "{}: one area, no caption", p.name); }
+            let grouped = l.chats.iter().filter(|c| c.project == p.path).any(|c| l.chats.iter().filter(|d| d.project == p.path && d.area.eq_ignore_ascii_case(&c.area)).count() > 1);
+            if areas.len() > 1 && grouped { assert_eq!(captions, areas.len(), "{}", p.name); } else { assert_eq!(captions, 0, "{}: one area or one chat per area, no caption", p.name); }
         }
         let beyond = s.projects.iter().find(|p| p.name == "Beyond").unwrap().path.clone();
         assert!(l.areas.iter().filter(|a| a.project == beyond).count() >= 5);
@@ -1213,15 +1258,17 @@ mod tests {
     }
 
     #[test]
-    fn project_without_chats_is_a_plain_row() {
+    fn project_without_chats_is_a_chip() {
         let (mut s, _) = demo();
         let empty = s.projects.iter().find(|p| !s.sessions.iter().any(|x| crate::backend::project_key(&s.projects, &x.cwd).as_deref() == Some(&p.path))).unwrap().clone();
         let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
-        let q = l.projects.iter().find(|p| p.path == empty.path).expect("a row");
-        assert!(l.quiet.is_empty() && q.rect.height() == P_H && q.bottom == q.rect.max.y && q.needs + q.working + q.waiting + q.finished == 0);
-        let nb = l.news.iter().find(|n| n.project == empty.path).expect("its + new chat");
-        assert_eq!(l.click(nb.rect.center()), Some(HomeAction::NewChat { project: Some(empty.path.clone()) }));
+        let q = l.quiet.iter().find(|q| q.project == empty.path).expect("a chip");
+        assert!(!l.projects.iter().any(|p| p.path == empty.path) && (q.rect.height() - QCHIP_H).abs() < 0.01);
+        assert_eq!(l.click(q.rect.center()), Some(HomeAction::NewChat { project: Some(empty.path.clone()) }), "a click starts a chat there");
         assert!(!l.chats.iter().any(|c| c.project == empty.path) && !l.areas.iter().any(|a| a.project == empty.path));
+        // chips wrap inside the column and never overlap
+        no_overlap(&l.quiet.iter().map(|q| q.rect).collect::<Vec<_>>());
+        assert!(l.quiet.iter().all(|q| q.rect.min.x >= SIDE_X - 0.01 && q.rect.max.x <= SIDE_W - SIDE_X + 0.01) && l.quiet.windows(2).any(|w| w[1].rect.min.y > w[0].rect.min.y));
         // a real area on a project with no chats keeps the project a row (so the area can be renamed or deleted)
         std::sync::Arc::make_mut(&mut s.topics).add(&empty.path, "Fresh area").unwrap();
         let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
@@ -1230,7 +1277,7 @@ mod tests {
         let (mut s, _) = demo();
         s.sessions = Default::default(); s.plans = Default::default();
         let l = build(&s, &HashMap::new(), &HomeState::default(), 1600.0, home_demo::NOW);
-        assert!(l.empty && !l.projects.is_empty() && l.projects.iter().all(|p| p.rect.min.y >= 28.0), "rows sit below the message");
+        assert!(l.empty && !l.quiet.is_empty() && l.quiet.iter().all(|q| q.rect.min.y >= 28.0), "chips sit below the message");
     }
 
     #[test]
@@ -1259,26 +1306,24 @@ mod tests {
         let snap = home_demo::demo_snapshot();
         let mut st = HomeState { mode: Mode::Tree, ..Default::default() };
         let l = build(&snap, &HashMap::new(), &st, 900.0, home_demo::NOW);
-        let quiet: Vec<&ProjectBox> = l.projects.iter().filter(|p| p.needs + p.working + p.waiting + p.finished == 0 && !l.chats.iter().any(|c| c.project == p.path)).collect();
+        let quiet: Vec<String> = l.quiet.iter().map(|q| q.project.clone()).collect();
         let qb = l.quiet_bar.clone().expect("the demo has projects without chats");
         assert_eq!(qb.count, quiet.len());
-        assert!(!qb.folded && quiet.iter().all(|p| p.rect.min.y > qb.rect.max.y), "the caption sits above them");
-        assert_eq!(l.hit(qb.rect.center()), Hit::QuietBar);
-        assert!(st.apply(&l.action_for(&Hit::QuietBar).unwrap()) && st.quiet_folded);
+        assert!(!qb.folded && l.quiet.iter().all(|q| q.rect.min.y > qb.rect.max.y), "the caption sits above them");
+        // nothing folds any more: a saved "folded" still shows every chip
+        st.quiet_folded = true;
         let f = build(&snap, &HashMap::new(), &st, 900.0, home_demo::NOW);
-        assert_eq!(f.projects.len(), l.projects.len() - quiet.len(), "folded: only the caption is left");
-        assert!(f.quiet_bar.as_ref().is_some_and(|b| b.folded && b.count == quiet.len()));
+        assert_eq!(f.quiet.len(), quiet.len());
         // the projects with chats keep the saved order; the quiet ones go by last use, newest first
         st.quiet_folded = false;
         let mut sn = snap.clone();
-        let used: HashMap<String, f64> = quiet.iter().enumerate().map(|(i, p)| (p.path.clone(), i as f64)).collect(); // the last one was used most recently
+        let used: HashMap<String, f64> = quiet.iter().enumerate().map(|(i, p)| (p.clone(), i as f64)).collect(); // the last one was used most recently
         sn.project_used = std::sync::Arc::new(used);
         let r = build(&sn, &HashMap::new(), &st, 900.0, home_demo::NOW);
-        let busy = |l: &Layout| l.projects.iter().filter(|p| !p.quiet).map(|p| p.path.clone()).collect::<Vec<_>>();
+        let busy = |l: &Layout| l.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
         assert_eq!(busy(&r), busy(&l), "projects with chats: the user's own order");
-        let q: Vec<String> = r.projects.iter().filter(|p| p.quiet).map(|p| p.path.clone()).collect();
-        assert_eq!(q, quiet.iter().rev().map(|p| p.path.clone()).collect::<Vec<_>>());
-        assert!(r.projects.iter().skip_while(|p| !p.quiet).all(|p| p.quiet), "quiet ones stay below");
+        let q: Vec<String> = r.quiet.iter().map(|q| q.project.clone()).collect();
+        assert_eq!(q, quiet.iter().rev().cloned().collect::<Vec<_>>());
     }
 
     #[test]

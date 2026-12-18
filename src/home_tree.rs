@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
-        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), spend: Some("$1.50".into()), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false };
+        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), spend: Some("$1.50".into()), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false, agents: 0, wait_short: String::new(), row_model: None };
         assert_eq!(card_sub(&c, false), "ui · opus · $1.50");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · $1.50");
     }
