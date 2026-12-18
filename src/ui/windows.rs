@@ -95,28 +95,46 @@ impl Ui {
         if !open || done { self.rename_project = None; }
     }
 
-    /// Tick the user's own MCP servers this project's chats start (`mcp.rs`); the rest stay off for them.
+    /// Each of the user's own MCP servers is Auto / On / Off for this project's chats (`mcp.rs`). Auto = on when the project used it lately.
     pub(super) fn project_mcp_window(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let Some((path, ticked)) = self.project_mcp.as_mut() else { return };
-        let on = ticked.get_or_insert_with(|| crate::mcp::enabled_for(&snap.mcp_on, path));
+        let Some((path, edit)) = self.project_mcp.as_mut() else { return };
+        let set = edit.get_or_insert_with(|| crate::mcp::set_for(&snap.mcp_set, path));
+        let calls = crate::mcp::calls_for(snap.mcp_used.as_deref(), path, &snap.projects.iter().map(|p| p.path.as_str()).collect::<Vec<_>>());
         let mut open = true;
         let mut done = false;
         let name = snap.projects.iter().find(|p| crate::util::norm_path(&p.path) == crate::util::norm_path(path)).map(|p| p.name.clone()).unwrap_or_else(|| basename(path));
         egui::Window::new(RichText::new(format!("MCP servers · {name}")).font(semibold(15.0))).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
-            ui.label(RichText::new("Your own servers (user config) that chats in this project start. Each one runs as its own process in every chat, so leave off what a project doesn't use.").size(12.0).color(DIM));
+            ui.label(RichText::new(format!("Your own servers (user config) that chats in this project start. Each runs as its own process in every chat. Auto starts a server when this project's chats used it {} times or more in the last {} days.", crate::mcp::AUTO_MIN_CALLS, crate::mcp::AUTO_DAYS as u32)).size(12.0).color(DIM));
             ui.add_space(6.0);
             if snap.mcp_servers.is_empty() { ui.label(RichText::new("No user MCP servers found in ~/.claude.json.").size(12.5)); }
-            for s in &snap.mcp_servers {
-                let mut c = on.iter().any(|x| x == s);
-                if ui.checkbox(&mut c, RichText::new(s.as_str()).size(13.0)).changed() { if c { on.push(s.clone()); } else { on.retain(|x| x != s); } }
-            }
+            egui::Grid::new("mcp_grid").num_columns(3).spacing(Vec2::new(14.0, 8.0)).show(ui, |ui| {
+                for s in &snap.mcp_servers {
+                    ui.label(RichText::new(s.as_str()).font(semibold(13.0)));
+                    ui.horizontal(|ui| {
+                        let cur = set.get(s).copied();
+                        for (label, v) in [("Auto", None), ("On", Some(true)), ("Off", Some(false))] {
+                            if crate::look::seg_item(ui, label, cur == v, None).clicked() { match v { Some(b) => { set.insert(s.clone(), b); } None => { set.remove(s); } } }
+                        }
+                    });
+                    let auto = crate::mcp::auto_on(s, calls.as_ref());
+                    let n = calls.as_ref().map(|c| c.get(&crate::mcp::tool_prefix(s)).copied().unwrap_or(0));
+                    let why = match (set.get(s), n) {
+                        (Some(true), _) => "starts".to_string(),
+                        (Some(false), _) => "doesn't start".to_string(),
+                        (None, None) => "starts (still counting past use)".to_string(),
+                        (None, Some(n)) => format!("{} · {n} call{} in {} days", if auto { "starts" } else { "doesn't start" }, if n == 1 { "" } else { "s" }, crate::mcp::AUTO_DAYS as u32),
+                    };
+                    ui.label(RichText::new(why).size(11.5).color(if crate::mcp::starts(s, set, calls.as_ref()) { OK } else { *DIM }));
+                    ui.end_row();
+                }
+            });
             ui.add_space(4.0);
             ui.label(RichText::new("Project servers (.mcp.json, project config) and claude.ai connectors always load. Open chats keep their servers until closed and started again.").size(11.5).color(DIM));
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, "Save", Btn::Primary, true).clicked() {
-                    // keep only servers that still exist, in the config's order
-                    let keep: Vec<String> = snap.mcp_servers.iter().filter(|s| on.contains(s)).cloned().collect();
+                    // keep only servers that still exist
+                    let keep: HashMap<String, bool> = set.iter().filter(|(k, _)| snap.mcp_servers.contains(k)).map(|(k, v)| (k.clone(), *v)).collect();
                     self.b.set_project_mcp(path, keep);
                     done = true;
                 }

@@ -193,8 +193,8 @@ pub struct Ui {
     add_project: Option<AddProject>,
     /// Rename dialog: (project path, name being edited).
     rename_project: Option<(String, String)>,
-    /// The project MCP servers window: project path, the ticked servers (None until first drawn: filled from the snapshot).
-    project_mcp: Option<(String, Option<Vec<String>>)>,
+    /// The project MCP servers window: project path, its On / Off choices being edited (None until first drawn: filled from the snapshot).
+    project_mcp: Option<(String, Option<HashMap<String, bool>>)>,
     /// "Pause all" clicked: waiting on the confirm window.
     confirm_pause_all: bool,
     /// The Settings window: the tab it shows (0 General, 1 Phone, 2 API key); None = closed.
