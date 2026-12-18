@@ -647,6 +647,30 @@ Files: `ui.rs` if needed
         let (r, begun) = tick(&mut m, &plain, &Chats::new(), now);
         check("...a restart leaves its cut-short checks paused for the user", r.is_none() && begun.is_empty() && ph(&m, 1) == Some(P::Paused(RESTARTED.into())) && ph(&m, 2) == Some(P::Paused(RESTARTED.into())) && !m.gates.values().any(|g| g.phase == P::Queued));
     }
+    // 9. `# Feature N:` headings: steps and stages number from 1 again inside each feature, old boards read as before.
+    {
+        let old = parse("# Board: t\n# Stage 1: A\n## [x] 1. a\n## [ ] 2. b\nNeeds: 1\n# Stage 2: B\n## [ ] 3. c\n");
+        check("features: a board without feature headings keeps its plain numbers", old.errors.is_empty() && old.features.is_empty() && old.steps.iter().map(|s| s.id).collect::<Vec<_>>() == [1, 2, 3] && old.step_ref(3) == "3" && old.needs(2) == [1]);
+        let raw = "# Board: t\n## [x] 1. old\n# Feature 1: Plan A\n# Stage 1: A\n## [x] 1. a\n## [ ] 2. b\n# Feature 2: Plan B\n# Stage 1: B\n## [ ] 1. c\nNeeds: 1.2\n## [ ] 2. d\nNeeds: 1, 0.1\n";
+        let b = parse(raw);
+        check("features: both formats in one file, steps 1.. again under each feature", b.errors.is_empty() && b.steps.iter().map(|s| s.id).collect::<Vec<_>>() == [1, 1001, 1002, 2001, 2002] && b.step_ref(2002) == "2.2" && b.step_ref(1) == "1");
+        check("features: Needs: 1.2 names another feature, 1 the same feature, 0.1 a step above the features", b.needs(2001) == [1002] && b.needs(2002) == [2001, 1]);
+        check("features: the label reads as the plan and its k/n, and the ref maps back", b.step_label(1002) == "Plan A 2/2" && b.step_label(2001) == "Plan B 1/2" && b.id_for_ref("2.1", None) == Some(2001) && b.id_for_ref("2", Some(1)) == Some(1002) && b.id_for_ref("1", None) == Some(1));
+        check("features: a number may repeat across features, never inside one", parse("# Feature 1: A\n## [ ] 1. a\n# Feature 2: B\n## [ ] 1. b\n").errors.is_empty() && parse("# Feature 1: A\n## [ ] 1. a\n## [ ] 1. b\n").errors.iter().any(|e| e.contains("1.1 appears twice")) && !parse("# Feature 1: A\n# Feature 1: B\n").errors.is_empty());
+        check("features: Needs: on a step of a missing feature is an error with its written ref", parse("# Feature 1: A\n## [ ] 1. a\nNeeds: 3.1\n").errors.iter().any(|e| e.contains("Step 1.1 needs step 3.1")));
+        let marked = with_status(raw, 2001, Status::Working).unwrap_or_default();
+        check("features: a status edit finds the heading by feature and number", marked == raw.replace("## [ ] 1. c", "## [~] 1. c") && with_status(raw, 2003, Status::Done).is_err());
+        // Auto-advance across features: stages still go in file order.
+        let t = b.tasks(|_| None);
+        check("features: stages run in file order across features", t[&1002].state == T::Ready && t[&2001].state == T::Waiting && t[&2002].state == T::Waiting);
+        let done = parse(&with_status(raw, 1002, Status::Done).unwrap_or_default());
+        let done_t = done.tasks(|_| None);
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &b, &t, true, None, false, now);
+        auto_step(&mut m, &done, &done_t, true, None, false, now);
+        let a = auto_step(&mut m, &done, &done_t, true, None, false, now + s);
+        check("features: the next feature's first stage starts when the one before is done", ids(&a) == [2001]);
+    }
     println!("{}", if ok { "board selftest passed" } else { "board selftest FAILED" });
     ok
 }

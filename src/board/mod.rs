@@ -52,10 +52,22 @@ pub struct Step {
 pub struct Stage {
     /// From `# Stage 2: Title`. Empty for a step that has no stage heading over it.
     pub title: String,
+    /// The `# Feature` it is under. None = above every feature heading (or a board without them).
+    pub feature: Option<u32>,
     /// Lines between the stage heading and its first step.
     pub note: String,
     /// Ids of its steps, in file order.
     pub steps: Vec<u32>,
+}
+
+/// A plan on the board: `# Feature 7: Quick replies`. Its stages and steps number from 1 again; step `n` of it has the internal id
+/// `7 * 1000 + n` (see `step_id`), written "7.2". Steps above every feature heading keep their plain number.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Feature {
+    pub num: u32,
+    pub title: String,
+    /// Lines between the feature heading and its first stage or step.
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -63,6 +75,8 @@ pub struct Board {
     /// Text above the first step (plan title and notes), without the leading "# ".
     pub intro: String,
     pub steps: Vec<Step>,
+    /// The `# Feature` headings, in file order. Empty = an old-style board: every step id is the number written in its heading.
+    pub features: Vec<Feature>,
     /// Every step is in exactly one stage. Steps with no stage heading over them are a stage each.
     pub stages: Vec<Stage>,
     /// The file has at least one stage heading.
@@ -87,6 +101,46 @@ impl Board {
 
 impl Board {
     pub fn step(&self, id: u32) -> Option<&Step> { self.steps.iter().find(|s| s.id == id) }
+    /// Step `id` as written in the file: "7.2" for step 2 of `# Feature 7`, "124" for a step above every feature heading (or on a board without them).
+    /// Works for ids that aren't on the board too (error messages).
+    pub fn step_ref(&self, id: u32) -> String { if self.features.is_empty() || id < 1000 { id.to_string() } else { format!("{}.{}", id / 1000, id % 1000) } }
+    /// The feature step `id` is under. None = above every feature heading.
+    pub fn feature_of(&self, id: u32) -> Option<&Feature> { if id < 1000 { return None; } self.features.iter().find(|f| f.num == id / 1000) }
+    /// The title of the feature step `id` is under ("Quick replies"). None = no feature, or a feature heading with no title.
+    #[allow(dead_code)] // for the board view and phone, which show and plan features
+    pub fn feature_title(&self, id: u32) -> Option<&str> { self.feature_of(id).map(|f| f.title.as_str()).filter(|t| !t.is_empty()) }
+    /// (k, n): step `id` is the k-th (from 1, file order) of the n steps of its feature, or of the steps above every feature heading.
+    pub fn position(&self, id: u32) -> Option<(usize, usize)> {
+        self.step(id)?;
+        let group = |x: u32| self.feature_of(x).map(|f| f.num);
+        let mine = group(id);
+        let same: Vec<u32> = self.steps.iter().map(|s| s.id).filter(|x| group(*x) == mine).collect();
+        Some((same.iter().position(|x| *x == id)? + 1, same.len()))
+    }
+    /// "Quick replies 2/5" for a step of a titled feature, "Feature 7 2/5" for an untitled one, "Step 124" for a step outside every feature.
+    pub fn step_label(&self, id: u32) -> String {
+        match (self.feature_of(id), self.position(id)) {
+            (Some(f), Some((k, n))) => format!("{} {k}/{n}", if f.title.is_empty() { format!("Feature {}", f.num) } else { f.title.clone() }),
+            _ => format!("Step {}", self.step_ref(id)),
+        }
+    }
+    /// The reverse of `step_ref`: "7.2" -> step 2 of feature 7, "124" -> step 124 (seen from feature `ctx`, a plain number is a step of that
+    /// feature; "0.124" is always the unheaded step 124). Also takes "#7.2", "step 7.2". None = no such step on the board.
+    pub fn id_for_ref(&self, r: &str, ctx: Option<u32>) -> Option<u32> {
+        let r = r.trim().trim_end_matches(['.', ':', ')']);
+        let r = r.get(..5).filter(|h| h.eq_ignore_ascii_case("step ")).map_or(r, |_| &r[5..]).trim().trim_start_matches('#');
+        let item = match r.split_once('.') { Some((f, n)) => (Some(f.parse().ok()?), n.parse().ok()?), None => (None, r.parse().ok()?) };
+        let id = need_id(ctx, item)?;
+        self.step(id).map(|s| s.id)
+    }
+    /// The number a new plan's `# Feature` heading gets: one more than the highest on the board (1 on a board without features).
+    #[allow(dead_code)] // for the board view and phone, which show and plan features
+    pub fn next_feature(&self) -> u32 { self.features.iter().map(|f| f.num).max().map_or(1, |m| m + 1) }
+    /// The number a new step of feature `feature` (None = above every feature heading) gets: one more than the highest written there.
+    #[allow(dead_code)] // for the board view and phone, which show and plan features
+    pub fn next_step(&self, feature: Option<u32>) -> u32 {
+        self.steps.iter().filter(|s| self.feature_of(s.id).map(|f| f.num) == feature).map(|s| if feature.is_some() { s.id % 1000 } else { s.id }).max().map_or(1, |m| m + 1)
+    }
     /// The command to run when step `id` finishes: its own `Check:` line, else the board's. None = no check (no line anywhere, or `Check: none`).
     pub fn check_for(&self, id: u32) -> Option<&str> {
         let c = self.step(id).and_then(|s| s.check.as_deref()).or(self.check.as_deref())?;
@@ -181,7 +235,8 @@ pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
 
 /// The format, as told to Claude when it plans a board or is asked about one.
 pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project folder. Format:\n\
-# Board: <plan name>\n<short notes about the overall goal>\n\n\
+# Board: <board name>\n<short notes about the project>\n\n\
+# Feature 1: <plan name>\n<short notes about this plan's goal>\n\n\
 # Stage 1: <stage title>\n\
 ## [ ] 1. <step title>\n<a few lines a fresh session with no memory of this chat can start from: the goal, the main files, decisions it couldn't work out from the code, how to check it's done.>\nFiles: <the files and folders it edits, comma-separated>\n\n\
 ## [ ] 2. <another step of this stage>\n...\n\n\
@@ -195,19 +250,22 @@ Optional: `Check: <shell command>` in the board's notes (above the first step) i
 Optional: `Needs: 3, 5` (any line of the step's text, not the last) lists the steps whose finished result this one uses: they must be done before it starts. It is the only way to say that: sharing files is not a need (the `Files:` lines handle that), so a step with a readable `Files:` line and no `Needs:` line can start at once. Without it, a step with no readable `Files:` line waits for every step of the stages before its own; when it really needs only some of them, write the line (`Needs: none` = it can start at once). Ids must exist and not wait on each other.\n\n\
 Every step ends with `Area: <name>` as its last line (after any `Model:` line): the area of the project its chat is filed under. Use one of the project's existing areas; a new name creates one.\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
-Status goes in the brackets: [ ] to do, [~] in progress, [x] done. Step numbers are fixed ids, unique in the whole file and counting on across stages: never renumber; a new step gets the next unused number. \
+Status goes in the brackets: [ ] to do, [~] in progress, [x] done. \
+Every plan is a feature: a `# Feature <n>: <plan name>` heading (one #; n = the next feature number not used in the file) with its stages and steps under it, numbered from 1 again: its `# Stage 1:`, its `## [ ] 1.`. A board may also have steps above every feature heading (older plans): they keep their plain numbers. \
+Feature and step numbers are fixed ids: step numbers are unique within their feature and count on across its stages; never renumber; a new step of a plan gets the next unused number of that feature, a new plan gets a new feature. \
+Step 2 of feature 7 is called step 7.2; in a `Needs:` line, `2` is step 2 of the same feature, `6.2` is step 2 of feature 6, and from inside a feature `0.124` is the step 124 above the feature headings. \
 Each step must fit in one session.
 
 Stages are how the board saves time: every step of a stage starts at the same moment, each in its own chat, and the next stage starts by itself when all of them are done. A board of one-step stages runs one chat at a time and wastes that. So plan for width, not a list in order:
 1. Cut the work into steps that each own their files (by module, screen, system or asset). If two steps would edit the same file, merge them or move the shared part into its own earlier step.
 2. Put every step in the earliest stage that hasn't started yet and that it can run in. It goes in a later stage only when it needs the finished result of an earlier step, or edits a file a step of that stage also edits. Being later in the plan, or a different topic, is not a reason.
 3. Give each step its exact `Files:` line, and `Needs:` only for the steps whose result it really uses, not the whole stage before it. Use as few stages as you can. A stage with one step is right only when that step really waits on the stage before it or the rest waits on it; say in its text what it waits on.
-On a board where work has started, a new step may join only a stage whose steps are all still [ ]; otherwise it goes in a new stage after it (the board never starts a step added to a stage that already began). A stage heading is a line starting `# Stage` (one #, never `## [`). A board without stage headings runs its steps strictly in order, one at a time.";
+On a board where work has started, a new step may join only a stage whose steps are all still [ ]; otherwise it goes in a new stage after it (the board never starts a step added to a stage that already began). A stage heading is a line starting `# Stage` (one #, never `## [`), a feature heading a line starting `# Feature`. Stages run in file order, also across features. A board without stage headings runs its steps strictly in order, one at a time.";
 
 /// Appended to every dashboard chat's system prompt (`--append-system-prompt`), so "do step 3" works in any chat.
 pub fn system_note() -> String {
     format!("This dashboard keeps a task board per project for work that spans several sessions. {FORMAT}\n\
-When the user says something like \"do step 3\" or \"work on board step 3\", read that step in BOARD.md and do it as if its text were their prompt: \
+When the user says something like \"do step 3\", \"do step 7.2\" (step 2 under `# Feature 7`) or \"work on board step 3\", read that step in BOARD.md and do it as if its text were their prompt: \
 change its heading to [~] when you start. [x] = the work this step still owns is done and verified. \
 The step's prompt says who marks it [x]: if it says the dashboard does, leave the heading alone; otherwise change it to [x] yourself when the work is verified. Any leftover work is a new step, and that new step now owns it. \
 When asked to plan work that will take several sessions, write the steps to the board instead of giving prompts to paste. {UNFINISHED}")
@@ -215,7 +273,7 @@ When asked to plan work that will take several sessions, write the steps to the 
 
 /// What a chat does with a step it can't finish (step prompts and `system_note`). A step left [~] reads as "to check" and stalls auto-advance;
 /// [x] written together with the new stage is what starts the next stage early. Keep the wording in line with the Manager's hooks/board-guard.js.
-pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage, written so a fresh chat can start from it, with a `Files:` line listing the files it will still edit and a `Needs: <this step's number>` line (so it doesn't hold up the steps after it), AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage is in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
+pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number of this step's feature, or of the steps above the feature headings for a step there; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage (in the same feature), written so a fresh chat can start from it, with a `Files:` line listing the files it will still edit and a `Needs: <this step's number as written in its heading>` line (so it doesn't hold up the steps after it), AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage is in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
 
 /// `system_note()` saved under the app's data folder, for `--append-system-prompt-file`. None if it can't be written.
 /// `board` = the chat's folder has a BOARD.md: the board note comes first. Every chat gets `transcript::STATE_NOTE` (how it tells the dashboard what its turn ended on).
@@ -403,7 +461,110 @@ mod tests {
         let b = parse(&FORMAT[FORMAT.find("# Board:").unwrap()..]);
         assert!(b.errors.is_empty(), "{:?}", b.errors);
         assert!(b.staged);
-        assert_eq!(b.stages.iter().map(|s| s.steps.clone()).collect::<Vec<_>>(), vec![vec![1, 2], vec![3]]);
+        assert_eq!(b.stages.iter().map(|s| s.steps.clone()).collect::<Vec<_>>(), vec![vec![1001, 1002], vec![1003]]);
+        assert_eq!((b.step_ref(1002), b.features.len(), b.next_feature()), ("1.2".to_string(), 1, 2));
+    }
+
+    const FEATURED: &str = "# Board: App\nNotes.\n\n## [x] 124. Old step\nArea: X\n\n# Stage 9: Old stage\n## [ ] 125. Older\nFiles: docs/\nArea: X\n\n\
+# Feature 6: Themes\nTheme notes.\n\n# Stage 1: Base\n## [x] 1. Palette\nArea: X\n## [~] 2. Fonts\nFiles: src/theme.rs\nArea: X\n\n\
+# feature 7 - Quick replies\nReply notes.\n## [ ] 1. Store\nNeeds: 6.2\nArea: X\n\n# Stage 2: UI\nUI notes.\n## [ ] 2. Buttons\nNeeds: 1, 0.124\nArea: X\n## [ ] 3. Phone\nNeeds: none\nFiles: src/phone/\nArea: X\n";
+
+    #[test]
+    fn features_number_steps_from_1_again() {
+        let b = parse(FEATURED);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!(b.steps.iter().map(|s| s.id).collect::<Vec<_>>(), vec![124, 125, 6001, 6002, 7001, 7002, 7003]);
+        assert_eq!(b.features.iter().map(|f| (f.num, f.title.as_str(), f.note.as_str())).collect::<Vec<_>>(), vec![(6, "Themes", "Theme notes."), (7, "Quick replies", "Reply notes.")]);
+        // The intro stops at the first heading; stage notes stay with their stage, not the feature.
+        assert_eq!(b.intro, "Board: App\nNotes.");
+        assert_eq!(b.stages.iter().map(|s| (s.title.as_str(), s.feature, s.steps.clone())).collect::<Vec<_>>(),
+            vec![("", None, vec![124]), ("Old stage", None, vec![125]), ("Base", Some(6), vec![6001, 6002]), ("", Some(7), vec![7001]), ("UI", Some(7), vec![7002, 7003])]);
+        assert_eq!(b.stages[4].note, "UI notes.");
+        assert!(b.staged);
+        // Needs: a plain number is the same feature, 6.2 another feature, 0.124 an unheaded step.
+        assert_eq!((b.needs(7001), b.needs(7002), b.needs(7003)), (vec![6002], vec![7001, 124], vec![]));
+        assert_eq!((b.step(7001).unwrap().body.as_str(), b.step(7002).unwrap().body.as_str()), ("", ""));
+        // Scheduling is the plain rule: stages in file order across features.
+        let t = b.tasks(|_| None);
+        assert_eq!([125, 6002, 7001, 7002, 7003].map(|i| t[&i].state), [TaskState::Ready, TaskState::Running, TaskState::Waiting, TaskState::Waiting, TaskState::Ready]);
+        // Helpers: written ref, feature title, k/n, label, the reverse.
+        assert_eq!([124, 6002, 7003].map(|i| b.step_ref(i)), ["124", "6.2", "7.3"]);
+        assert_eq!((b.feature_title(7002), b.feature_title(124), b.feature_of(6001).map(|f| f.num)), (Some("Quick replies"), None, Some(6)));
+        assert_eq!([124, 125, 6001, 7002, 7003, 9].map(|i| b.position(i)), [Some((1, 2)), Some((2, 2)), Some((1, 2)), Some((2, 3)), Some((3, 3)), None]);
+        assert_eq!([7002, 124].map(|i| b.step_label(i)), ["Quick replies 2/3", "Step 124"]);
+        for (r, ctx, want) in [("7.2", None, Some(7002)), ("124", None, Some(124)), ("2", Some(7), Some(7002)), ("0.124", Some(7), Some(124)), ("step 6.1", None, Some(6001)),
+            ("#7.3.", Some(6), Some(7003)), ("2", None, None), ("7.9", None, None), ("8.1", None, None), ("x", None, None), ("7.", None, None), ("7.1000", None, None)] {
+            assert_eq!(b.id_for_ref(r, ctx), want, "{r} {ctx:?}");
+        }
+        assert_eq!((b.next_feature(), b.next_step(Some(7)), b.next_step(Some(6)), b.next_step(None), b.next_step(Some(8))), (8, 4, 3, 126, 1));
+        // An old board has no features: refs are the plain numbers, ids >= 1000 included.
+        let old = parse("## [ ] 1. a\n## [ ] 1234. b\n");
+        assert!(old.errors.is_empty() && old.features.is_empty());
+        assert_eq!((old.step_ref(1234), old.id_for_ref("1234", None), old.step_label(1234), old.position(1234)), ("1234".to_string(), Some(1234), "Step 1234".to_string(), Some((2, 2))));
+    }
+
+    #[test]
+    fn feature_headings_and_their_errors() {
+        assert_eq!(parse_feature("# Feature 7: Quick replies"), Some((7, "Quick replies".to_string())));
+        assert_eq!(parse_feature("# FEATURE 12"), Some((12, String::new())));
+        assert_eq!(parse_feature("# Feature 3. Dots"), Some((3, "Dots".to_string())));
+        for not in ["# Features of the app", "# Feature flags", "## Feature 2: x", "#Feature 2", "# Feat", "# Feature: x", "# Feature 7b"] { assert_eq!(parse_feature(not), None, "{not}"); }
+        for bad in ["# Feature: x", "# Feature One", "# Feature 7b", "# Feature 0: x", "# Feature 99999999999: x", "# Feature 4294967: x"] {
+            assert!(!parse(&format!("{bad}\n## [ ] 1. a\n")).errors.is_empty(), "{bad}");
+        }
+        for ok in ["# Features", "# Feature flags", "# Feature list for later", "# Feature 4294966: x"] { assert!(parse(&format!("{ok}\n## [ ] 1. a\n")).errors.is_empty(), "{ok}"); }
+        // Duplicates are per feature: 1 in two features is fine, 1 twice in one feature or a feature heading twice is not.
+        assert!(parse("# Feature 1: A\n## [ ] 1. a\n# Feature 2: B\n## [ ] 1. a\n").errors.is_empty());
+        let e = parse("# Feature 1: A\n## [ ] 1. a\n## [ ] 1. b\n").errors;
+        assert!(e.iter().any(|e| e.contains("Step 1.1 appears twice")), "{e:?}");
+        assert!(parse("# Feature 1: A\n## [ ] 1. a\n# Feature 1: B\n## [ ] 2. b\n").errors.iter().any(|e| e.contains("Feature 1 appears twice")));
+        // Numbers a feature can't hold, and unheaded numbers that would read as a feature's step.
+        assert!(!parse("# Feature 1: A\n## [ ] 1000. a\n").errors.is_empty());
+        assert!(!parse("# Feature 1: A\n## [ ] 0. a\n").errors.is_empty());
+        assert!(parse("## [ ] 1002. a\n# Feature 1: A\n## [ ] 1. b\n").errors.iter().any(|e| e.contains("1000 or more")));
+        // Needs errors name the written ref.
+        for (bad, what) in [("# Feature 2: A\n## [ ] 1. a\nNeeds: 9\n", "Step 2.1 needs step 2.9, which isn't on the board"), ("# Feature 2: A\n## [ ] 1. a\nNeeds: 2.1\n", "Step 2.1 needs itself"),
+            ("# Feature 2: A\n## [ ] 1. a\nNeeds: 3.1\n# Feature 3: B\n## [ ] 1. b\nNeeds: 2.1\n", "Steps 2.1, 3.1 wait on each other"), ("# Feature 2: A\n## [ ] 1. a\nNeeds: 1000\n", "can't be a step number")] {
+            let e = parse(bad).errors;
+            assert!(e.iter().any(|e| e.contains(what)), "{bad:?} {e:?}");
+        }
+        // A feature heading in a code block is text, and one hidden by a block never closed is an error.
+        let b = parse("# Feature 1: A\n## [ ] 1. a\n```\n# Feature 2: B\n```\n## [ ] 2. b\n");
+        assert!(b.errors.is_empty() && b.features.len() == 1 && b.step(1002).is_some(), "{:?}", b.errors);
+        assert!(!parse("# Feature 1: A\n## [ ] 1. a\n```\n# Feature 2: B\n## [ ] 1. b\n").errors.is_empty());
+        // A feature heading ends the stage above it: its first steps don't join the last stage of the feature before.
+        let b = parse("# Stage 1: A\n## [ ] 1. a\n# Feature 1: F\n## [ ] 1. b\n## [ ] 2. c\n");
+        assert_eq!(b.stages.iter().map(|s| s.steps.clone()).collect::<Vec<_>>(), vec![vec![1], vec![1001], vec![1002]]);
+        assert!(!parse("# Feature 1: F\n## [ ] 1. b\n").staged);
+    }
+
+    #[test]
+    fn edits_find_the_step_by_feature_and_number() {
+        let out = with_status(FEATURED, 7001, Status::Working).unwrap();
+        assert_eq!(out, FEATURED.replace("## [ ] 1. Store", "## [~] 1. Store"));
+        let out = with_status(FEATURED, 6001, Status::Todo).unwrap();
+        assert_eq!(out, FEATURED.replace("## [x] 1. Palette", "## [ ] 1. Palette"));
+        assert!(with_status(FEATURED, 1, Status::Done).is_err() && with_status(FEATURED, 8001, Status::Done).is_err());
+        assert_eq!(with_status(&FEATURED.replace('\n', "\r\n"), 7003, Status::Done).unwrap(), FEATURED.replace('\n', "\r\n").replace("## [ ] 3. Phone", "## [x] 3. Phone"));
+        // Deleting the last step of a feature stops at the next feature heading.
+        let out = without_step(FEATURED, 6002).unwrap();
+        assert!(out.contains("## [x] 1. Palette\nArea: X\n# feature 7 - Quick replies\nReply notes.\n## [ ] 1. Store") && !out.contains("Fonts"), "{out}");
+        let b = parse(&out);
+        assert!(b.errors.iter().all(|e| e.contains("isn't on the board")), "7.1 still needs 6.2: {:?}", b.errors);
+        assert_eq!(b.step(7001).map(|s| s.title.as_str()), Some("Store"));
+        assert_eq!(without_step(FEATURED, 7002).unwrap(), FEATURED.replace("## [ ] 2. Buttons\nNeeds: 1, 0.124\nArea: X\n", ""));
+        // Clearing done steps: Needs lines are written back as they read from their own feature, emptied features and stages go.
+        let raw = "# Board: x\n\n## [x] 1. old\nArea: X\n\n# Feature 1: Done plan\nnotes 1\n# Stage 1: S\n## [x] 1. a\nArea: X\n\n\
+# Feature 2: Open plan\nnotes 2\n# Stage 1: T\n## [x] 1. b\nArea: X\n## [ ] 2. c\nNeeds: 1, 1.1, 0.1, 3\nArea: X\n## [ ] 3. d\nArea: X\n";
+        let out = without_steps(raw, true).unwrap();
+        assert_eq!(out, "# Board: x\n\n# Feature 2: Open plan\nnotes 2\n# Stage 1: T\n## [ ] 2. c\nNeeds: 3\nArea: X\n## [ ] 3. d\nArea: X\n");
+        let b = parse(&out);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!(b.needs(2002), vec![2003]);
+        assert_eq!(without_steps(raw, false).unwrap(), "# Board: x\n");
+        // A kept Needs line naming another feature keeps its dotted form.
+        let raw = "# Feature 1: A\n## [x] 1. a\n## [ ] 2. b\n# Feature 2: B\n## [ ] 1. c\nNeeds: 1.1, 1.2\n";
+        assert!(without_steps(raw, true).unwrap().contains("## [ ] 1. c\nNeeds: 1.2\n"));
     }
 
     #[test]

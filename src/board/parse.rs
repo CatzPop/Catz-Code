@@ -37,6 +37,69 @@ pub(super) fn stage_error(line: &str) -> Option<String> {
     if (first.is_ascii_punctuation() && first != ':') || NUMS.contains(&word.as_str()) { Some(format!("Bad stage heading (write `# Stage 2: Title`): {line}")) } else { None }
 }
 
+/// `# Feature 7: Quick replies` / `# Feature 7` -> (7, title). The number is required (feature numbers are fixed, like step numbers).
+/// `# Features` and `# Feature flags` stay text; `# Feature: x`, `# Feature One`, `# Feature 7b` are `feature_error`s.
+pub(super) fn parse_feature(line: &str) -> Option<(u32, String)> {
+    let head = line.get(..9)?;
+    if !head.eq_ignore_ascii_case("# feature") { return None; }
+    let rest = &line[9..];
+    if !rest.starts_with(char::is_whitespace) { return None; }
+    let rest = rest.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n = digits.parse::<u32>().ok()?;
+    let after = &rest[digits.len()..];
+    if !(after.is_empty() || after.starts_with(['.', ')', ':', '-', ' ', '\t'])) { return None; }
+    Some((n, after.trim_start_matches(['.', ')', ':', '-', ' ', '\t']).trim().to_string()))
+}
+
+/// Starts like a feature heading but isn't one `parse_feature` accepts (no number, a number word, `7b`, a number too big). Other words stay text.
+pub(super) fn feature_error(line: &str) -> Option<String> {
+    let head = line.get(..9)?;
+    if !head.eq_ignore_ascii_case("# feature") || parse_feature(line).is_some() { return None; }
+    let rest = &line[9..];
+    let spaced = rest.starts_with(char::is_whitespace);
+    let rest = rest.trim_start();
+    let first = rest.chars().next()?;
+    if !spaced && !first.is_ascii_punctuation() { return None; }
+    let word: String = rest.chars().take_while(|c| c.is_alphabetic()).collect::<String>().to_ascii_lowercase();
+    const NUMS: [&str; 10] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+    (first.is_ascii_punctuation() || first.is_ascii_digit() || NUMS.contains(&word.as_str())).then(|| format!("Bad feature heading (write `# Feature 7: Title`): {line}"))
+}
+
+/// The internal id of step `n` under `# Feature f` (`f * 1000 + n`), or of an unheaded step `n` (feature None: `n` itself).
+/// None when it can't be one: a feature number of 0 or too big, a step number of 0 or over 999 inside a feature.
+pub fn step_id(feature: Option<u32>, n: u32) -> Option<u32> {
+    match feature {
+        None => Some(n),
+        Some(f) => (f >= 1 && (1..1000).contains(&n)).then(|| f.checked_mul(1000)?.checked_add(n)).flatten(),
+    }
+}
+
+/// One item of a `Needs:` line as written: (None, 2) = step 2 of the step's own feature (or an unheaded step, from an unheaded step);
+/// (Some(6), 2) = `6.2`, step 2 of feature 6; (Some(0), 124) = `0.124`, the unheaded step 124.
+pub(super) type NeedRef = (Option<u32>, u32);
+
+/// A `Needs:` item -> the step id it names, seen from a step under feature `cur` (None = unheaded). None = it can't name a step.
+pub(super) fn need_id(cur: Option<u32>, r: NeedRef) -> Option<u32> {
+    match r {
+        (None, n) => step_id(cur, n),
+        (Some(0), n) => Some(n),
+        (Some(f), n) => step_id(Some(f), n),
+    }
+}
+
+/// Step `id` as a `Needs:` item written under feature `cur`: "2" in its own feature, "6.2" for another feature, "124" for an unheaded step
+/// from an unheaded one, "0.124" from a feature. `featured` = the board has feature headings (else every id is a plain number).
+pub(super) fn need_text(featured: bool, cur: Option<u32>, id: u32) -> String {
+    if !featured { return id.to_string(); }
+    match (id / 1000, cur) {
+        (0, None) => id.to_string(),
+        (0, Some(_)) => format!("0.{id}"),
+        (f, Some(c)) if f == c => (id % 1000).to_string(),
+        (f, _) => format!("{f}.{}", id % 1000),
+    }
+}
+
 /// `Agent: name` (also `**Agent:** name`, `` `name` ``) -> the agent name. Names are letters, digits, `-`, `_`, `:`, `.`.
 pub(super) fn agent_line(line: &str) -> Option<String> {
     let l = line.trim().trim_start_matches(['*', '_']);
@@ -46,8 +109,9 @@ pub(super) fn agent_line(line: &str) -> Option<String> {
     (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))).then(|| name.to_string())
 }
 
-/// `Needs: 3, 5` (also `**Needs:** #3 and #5`, `Needs: none`) -> the ids. A line that has anything else after `Needs:` isn't a Needs line.
-pub(super) fn needs_line(line: &str) -> Option<Vec<u32>> {
+/// `Needs: 3, 6.2` (also `**Needs:** #3 and #5`, `Needs: none`) -> the items as written (see `NeedRef`). A line that has anything else
+/// after `Needs:` isn't a Needs line.
+pub(super) fn needs_line(line: &str) -> Option<Vec<NeedRef>> {
     let l = line.trim().trim_start_matches(['*', '_']);
     let head = l.get(..6)?;
     if !head.eq_ignore_ascii_case("needs:") { return None; }
@@ -56,7 +120,11 @@ pub(super) fn needs_line(line: &str) -> Option<Vec<u32>> {
     let toks: Vec<&str> = rest.split(|c: char| c == ',' || c == '&' || c.is_whitespace()).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("and")).collect();
     if toks.is_empty() { return None; }
     let mut out = vec![];
-    for t in toks { let id = t.trim_start_matches('#').parse::<u32>().ok()?; if !out.contains(&id) { out.push(id); } }
+    for t in toks {
+        let t = t.trim_start_matches('#');
+        let r = match t.split_once('.') { Some((f, n)) => (Some(f.parse::<u32>().ok()?), n.parse::<u32>().ok()?), None => (None, t.parse::<u32>().ok()?) };
+        if !out.contains(&r) { out.push(r); }
+    }
     Some(out)
 }
 
@@ -220,14 +288,31 @@ pub fn agents(project: &str) -> Vec<String> {
 pub fn parse(raw: &str) -> Board {
     let mut b = Board { raw: raw.to_string(), ..Default::default() };
     let mut intro: Vec<&str> = vec![];
-    let mut cur: Option<(Step, Vec<&str>)> = None;
-    // Steps before the first stage heading (all of them in a file without stages), then the headed stages with their note lines.
+    // The step being read, the feature it is under, its text lines.
+    let mut cur: Option<(Step, Option<u32>, Vec<&str>)> = None;
+    // Steps before the first stage or feature heading (all of them in a file without either), then the stages with their note lines
+    // (a step under a feature heading but no stage heading of that feature is a stage by itself, like the lead ones).
     let mut lead: Vec<u32> = vec![];
     let mut stages: Vec<(Stage, Vec<&str>)> = vec![];
+    // The feature the lines are under, its note lines, and whether a stage heading of it (or of the unheaded part) is open.
+    let mut feature: Option<u32> = None;
+    let mut feature_notes: Vec<Vec<&str>> = vec![];
+    let mut stage_open = false;
+    let mut headed = false; // a `# Stage` heading was seen
+    let mut big_unheaded: Vec<u32> = vec![]; // unheaded steps numbered 1000 or more
     let mut fenced = false;
-    let flush = |cur: &mut Option<(Step, Vec<&str>)>, b: &mut Board| if let Some((mut s, mut body)) = cur.take() {
-        // `Needs: 3, 5` anywhere in the text: the steps that must be done first.
-        if let Some((i, n)) = body.iter().enumerate().find_map(|(i, l)| needs_line(l).map(|n| (i, n))) { s.needs = Some(n); body.remove(i); }
+    let flush = |cur: &mut Option<(Step, Option<u32>, Vec<&str>)>, b: &mut Board| if let Some((mut s, feat, mut body)) = cur.take() {
+        // `Needs: 3, 6.2` anywhere in the text: the steps that must be done first (a plain number is a step of the same feature).
+        if let Some((i, n)) = body.iter().enumerate().find_map(|(i, l)| needs_line(l).map(|n| (i, n))) {
+            let mut ids = vec![];
+            for r in n {
+                match need_id(feat, r) {
+                    Some(id) => if !ids.contains(&id) { ids.push(id) },
+                    None => b.errors.push(format!("Step {} needs {}, which can't be a step number", need_text(feat.is_some() || !b.features.is_empty(), None, s.id), match r { (Some(f), n) => format!("{f}.{n}"), (None, n) => n.to_string() })),
+                }
+            }
+            s.needs = Some(ids); body.remove(i);
+        }
         // `Effort: high` anywhere in the text: the effort its chat starts with (left out of the prompt).
         if let Some((i, e)) = body.iter().enumerate().find_map(|(i, l)| effort_line(l).map(|e| (i, e))) { s.effort = e; body.remove(i); }
         // `Check: <command>` and `Worktree: yes` anywhere in the text (left out of the prompt).
@@ -242,36 +327,60 @@ pub fn parse(raw: &str) -> Board {
         s.files = body.iter().find_map(|l| files_line(l)).flatten();
         s.body = body.join("\n").trim().to_string(); b.steps.push(s);
     };
-    let mut hidden_stage = false; // a stage heading inside a code block: an error if that block is never closed
+    let mut hidden_stage = false; // a stage or feature heading inside a code block: an error if that block is never closed
     for line in raw.lines() {
         let line = line.trim_end_matches('\r');
         fenced = fence_after(line, fenced);
-        if fenced && parse_stage(line).is_some() { hidden_stage = true; }
+        if fenced && (parse_stage(line).is_some() || parse_feature(line).is_some()) { hidden_stage = true; }
         if !fenced {
             if let Some(title) = parse_stage(line) {
                 flush(&mut cur, &mut b);
-                stages.push((Stage { title, ..Default::default() }, vec![]));
+                stages.push((Stage { title, feature, ..Default::default() }, vec![]));
+                stage_open = true;
+                headed = true;
                 continue;
             }
-            if let Some(e) = stage_error(line) { b.errors.push(e); }
+            if let Some((num, title)) = parse_feature(line) {
+                flush(&mut cur, &mut b);
+                if step_id(Some(num), 999).is_none() { b.errors.push(format!("Feature numbers go from 1 to 4294966: {line}")); }
+                if b.features.iter().any(|f| f.num == num) { b.errors.push(format!("Feature {num} appears twice")); }
+                b.features.push(Feature { num, title, note: String::new() });
+                feature_notes.push(vec![]);
+                feature = Some(num);
+                stage_open = false;
+                continue;
+            }
+            if let Some(e) = stage_error(line).or_else(|| feature_error(line)) { b.errors.push(e); }
         }
         match parse_heading(line) {
-            Some(Ok((status, id, title))) => {
+            Some(Ok((status, n, title))) => {
                 flush(&mut cur, &mut b);
-                if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {id} appears twice")); }
-                match stages.last_mut() { Some((s, _)) => s.steps.push(id), None => lead.push(id) }
-                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, effort: None, check: None, worktree: false, files: None }, vec![]));
+                let id = match step_id(feature, n) {
+                    Some(id) => id,
+                    None => { b.errors.push(format!("Step numbers inside a feature go from 1 to 999: {line}")); n }
+                };
+                if feature.is_none() && id >= 1000 { big_unheaded.push(id); }
+                if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {} appears twice", need_text(feature.is_some(), None, id))); }
+                if !stage_open && feature.is_some() { stages.push((Stage { feature, ..Default::default() }, vec![])); }
+                match stages.last_mut() { Some((s, _)) if stage_open || feature.is_some() => s.steps.push(id), _ => lead.push(id) }
+                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, effort: None, check: None, worktree: false, files: None }, feature, vec![]));
             }
             other => {
                 if let Some(Err(e)) = other { b.errors.push(e); }
-                // A line outside every step is board intro, or the note under a stage heading.
-                if let Some((_, body)) = cur.as_mut() { body.push(line); } else if let Some((_, note)) = stages.last_mut() { note.push(line); } else { intro.push(line); }
+                // A line outside every step is board intro, the note under a stage heading, or the note under a feature heading.
+                if let Some((_, _, body)) = cur.as_mut() { body.push(line); }
+                else if let (true, Some((_, note))) = (stage_open, stages.last_mut()) { note.push(line); }
+                else if let Some(note) = feature_notes.last_mut() { note.push(line); }
+                else { intro.push(line); }
             }
         }
     }
     flush(&mut cur, &mut b);
-    if fenced && hidden_stage { b.errors.push("A ``` code block is never closed, so the stage headings after it are hidden".into()); }
-    b.staged = !stages.is_empty();
+    if fenced && hidden_stage { b.errors.push("A ``` code block is never closed, so the stage or feature headings after it are hidden".into()); }
+    for (f, note) in b.features.iter_mut().zip(feature_notes) { f.note = note.join("\n").trim().to_string(); }
+    // Above the feature headings a step keeps its plain number; 1000 and up would read as a feature's step.
+    if !b.features.is_empty() { for id in big_unheaded { b.errors.push(format!("Step {id} is above the feature headings and numbered 1000 or more: give it a number under 1000 or move it into a feature")); } }
+    b.staged = headed;
     b.stages = lead.into_iter().map(|id| Stage { steps: vec![id], ..Default::default() })
         .chain(stages.into_iter().filter(|(s, _)| !s.steps.is_empty()).map(|(mut s, note)| { s.note = note.join("\n").trim().to_string(); s })).collect();
     check_needs(&mut b);
@@ -288,8 +397,8 @@ pub(super) fn check_needs(b: &mut Board) {
     let mut errs = vec![];
     for s in &b.steps {
         let Some(n) = &s.needs else { continue };
-        if n.contains(&s.id) { errs.push(format!("Step {} needs itself", s.id)); }
-        for id in n.iter().filter(|id| **id != s.id && b.step(**id).is_none()) { errs.push(format!("Step {} needs step {id}, which isn't on the board", s.id)); }
+        if n.contains(&s.id) { errs.push(format!("Step {} needs itself", b.step_ref(s.id))); }
+        for id in n.iter().filter(|id| **id != s.id && b.step(**id).is_none()) { errs.push(format!("Step {} needs step {}, which isn't on the board", b.step_ref(s.id), b.step_ref(*id))); }
     }
     // Depth-first walk: 1 = on the current path, 2 = finished.
     let mut mark: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
@@ -306,7 +415,7 @@ pub(super) fn check_needs(b: &mut Board) {
         path.pop(); mark.insert(id, 2);
     }
     for s in &b.steps { if !mark.contains_key(&s.id) { walk(b, s.id, &mut mark, &mut vec![], &mut cyc); } }
-    if !cyc.is_empty() { cyc.sort(); errs.push(format!("Steps {} wait on each other (check their Needs: lines)", cyc.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))); }
+    if !cyc.is_empty() { cyc.sort(); errs.push(format!("Steps {} wait on each other (check their Needs: lines)", cyc.iter().map(|i| b.step_ref(*i)).collect::<Vec<_>>().join(", "))); }
     b.errors.extend(errs);
 }
 
