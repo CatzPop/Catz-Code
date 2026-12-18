@@ -310,7 +310,7 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     let (id, cwd, alive) = (s.session_id.clone(), s.cwd.clone(), s.is_our_chat && s.live);
     let mut acts = Vec::new();
     let o = chat_head(ui, &head, Some(st.tab), |ui| {
-        if !cwd.is_empty() && menu_row(ui, "Open folder", true) { acts.push(HomeAction::OpenFolder(cwd.clone())); }
+        if menu_row(ui, "Open folder", !cwd.is_empty()) { acts.push(HomeAction::OpenFolder(cwd.clone())); }
         if menu_row(ui, "Copy id", true) { ui.ctx().copy_text(id.clone()); }
         if alive && menu_row(ui, "Stop chat", true) { acts.push(HomeAction::CloseChat(id.clone())); }
     });

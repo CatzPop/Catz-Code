@@ -54,7 +54,7 @@ impl Ui {
             let out = crate::home_inspector::chat_head(ui, &head, active, |ui| {
                 use crate::home_inspector::menu_row;
                 let Some(s) = &s else { return };
-                if menu_row(ui, "Open folder", true) { self.b.open_folder(&s.cwd); }
+                if menu_row(ui, "Open folder", !s.cwd.is_empty()) { self.b.open_folder(&s.cwd); }
                 if menu_row(ui, "Copy id", true) { ui.ctx().copy_text(s.session_id.clone()); self.b.toast("Session id copied", false); }
                 if alive && menu_row(ui, "Stop chat (type to it again to pick it back up)", true) { self.b.chat_close(id); }
             });
