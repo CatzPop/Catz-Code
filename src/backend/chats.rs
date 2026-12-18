@@ -1030,3 +1030,59 @@ impl Backend {
     }
 
 }
+
+#[cfg(test)]
+mod aside_live {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// Spends tokens (one Haiku turn around a 40 s `sleep`, plus one side call, on the plan; ask first): `cargo test aside_live -- --ignored --nocapture`.
+    /// A side call on a chat whose tool call is still running answers fast, the turn goes on, and the fork leaves no session behind.
+    /// Its own test session (in a temp folder's project dir) is removed at the end.
+    #[test]
+    #[ignore]
+    fn aside_live() {
+        let dir = std::env::temp_dir().join(format!("catz-aside-live-{}", new_uuid()));
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let mut main = claude_cmd();
+        main.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--model", "haiku", "--allowedTools", "Bash", "--strict-mcp-config", "--setting-sources", ""])
+            .current_dir(&dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        let mut child = main.spawn().expect("claude starts");
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", json!({ "type": "user", "message": { "role": "user", "content": "Use the Bash tool to run exactly `sleep 40 && echo finished`, then reply with one short sentence saying it finished." } })).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || { for l in BufReader::new(out).lines().map_while(Result::ok) { if let Ok(v) = serde_json::from_str::<Value>(&l) { if tx.send(v).is_err() { break; } } } });
+        let (mut sid, mut running, t) = (None, false, Instant::now());
+        while !running && t.elapsed() < Duration::from_secs(90) {
+            let Ok(v) = rx.recv_timeout(Duration::from_secs(90)) else { break };
+            if vstr(&v, "type") == Some("system") && vstr(&v, "subtype") == Some("init") { sid = vstr(&v, "session_id").map(String::from); }
+            if vstr(&v, "type") == Some("assistant") && v["message"]["content"].as_array().is_some_and(|c| c.iter().any(|b| vstr(b, "type") == Some("tool_use"))) { running = true; }
+        }
+        let sid = sid.expect("init line");
+        assert!(running, "the Bash call started");
+        std::thread::sleep(Duration::from_secs(3));
+        let t = Instant::now();
+        let got = ask_aside(&sid, &cwd, Some("haiku"), None, &aside_question(&["how's it going?".into()]));
+        let secs = t.elapsed().as_secs_f64();
+        println!("side reply in {secs:.1}s: {got:?}");
+        let ended = std::iter::from_fn(|| rx.try_recv().ok()).any(|v| vstr(&v, "type") == Some("result"));
+        // The fork saved nothing: this folder's project dir holds only the main session; no live-session entry names another session here.
+        let proj = fs::read_dir(projects_dir()).unwrap().flatten().map(|e| e.path()).find(|p| p.join(format!("{sid}.jsonl")).is_file());
+        let saved: Vec<String> = proj.iter().flat_map(|p| fs::read_dir(p).unwrap().flatten()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jsonl")).collect();
+        let stray: Vec<String> = fs::read_dir(sessions_dir()).into_iter().flatten().flatten().filter_map(|e| read_json(&e.path()))
+            .filter(|s| vstr(s, "cwd").is_some_and(|c| same_path(c, &cwd)) && vstr(s, "sessionId") != Some(sid.as_str())).map(|s| s.to_string()).collect();
+        let _ = child.kill(); let _ = child.wait();
+        if let Some(p) = &proj { if p.file_name().is_some_and(|n| n.to_string_lossy().contains("catz-aside-live")) { let _ = fs::remove_dir_all(p); } }
+        let _ = fs::remove_dir_all(&dir);
+        println!("saved sessions: {saved:?}; stray live sessions: {stray:?}");
+        let (reply, cost) = got.expect("a side reply");
+        assert!(!reply.to_lowercase().contains("interrupt"), "says the running call was interrupted: {reply}");
+        assert!(secs < 30.0, "slow: {secs:.1}s");
+        assert!(!ended, "the main turn was still running");
+        assert_eq!(saved, [format!("{sid}.jsonl")], "only the main session was saved");
+        assert!(stray.is_empty(), "{stray:?}");
+        println!("cost ${cost:.5}");
+    }
+}
