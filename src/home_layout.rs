@@ -215,7 +215,7 @@ pub struct ChatBox {
     pub agents: usize,
     /// The sidebar row's short status words ("decision", "your OK", "your reply", "waits on PR #12"); "" = nothing. `wait` keeps the long line.
     pub wait_short: String,
-    /// Tree mode: the model, pretty, only when it differs from the one most of its project's chats use (None = don't show it on the row).
+    /// Tree mode: the model, pretty, shown before the spend on the row (None = unknown).
     pub row_model: Option<String>,
 }
 
@@ -234,7 +234,7 @@ pub fn row_wait_text(c: &ChatBox) -> String {
     c.wait_short.clone()
 }
 
-/// The dim number at a sidebar chat row's right end: the odd model (`row_model`), then the spend without " tokens" ("Sonnet 5.5 · 1.2M", "$0.84"; "" = none).
+/// The dim number at a sidebar chat row's right end: the model (`row_model`), then the spend without " tokens" ("Sonnet 5.5 · 1.2M", "$0.84"; "" = none).
 pub fn row_spend(c: &ChatBox) -> String {
     let spend = c.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s));
     c.row_model.as_deref().into_iter().chain(spend).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
@@ -910,14 +910,9 @@ fn tree(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<S
     l.size = vec2(side_w, y + 30.0 * k);
 }
 
-/// Show a chat's model on its sidebar row only when it differs from the one most of its project's chats use (ties: the name that sorts first, so it never flickers).
+/// Every sidebar chat row shows its model next to the spend (user 2026-12-18: hiding the project's usual model lost it).
 fn set_row_models(chats: &mut [ChatBox]) {
-    let pretty = |c: &ChatBox| c.model.as_deref().map(crate::util::pretty_model).filter(|m| !m.is_empty());
-    let mut counts: Vec<(String, usize)> = vec![];
-    for m in chats.iter().filter_map(pretty) { match counts.iter_mut().find(|(n, _)| *n == m) { Some(e) => e.1 += 1, None => counts.push((m, 1)) } }
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let common = counts.first().map(|x| x.0.clone());
-    for c in chats.iter_mut() { c.row_model = pretty(c).filter(|m| Some(m) != common.as_ref()); }
+    for c in chats.iter_mut() { c.row_model = c.model.as_deref().map(crate::util::pretty_model).filter(|m| !m.is_empty()); }
 }
 
 fn status(l: &mut Layout, c: &Ctx, order: &[(String, String)], by_proj: &HashMap<String, Vec<Item>>, avail_w: f32) {
