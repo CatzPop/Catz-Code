@@ -158,6 +158,18 @@ pub(super) fn timeout_line(line: &str) -> Option<u32> {
     (1..=180).contains(&mins).then_some(mins * 60)
 }
 
+/// `Context-cap: 200k` (also `1m`, backticks, bold) in the board's notes: how much context one step should fit in, in tokens. `off` (also `none`, `0`) = Some(0).
+/// None = not such a line, or a size that can't be read.
+pub(super) fn context_cap_line(line: &str) -> Option<u64> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    if !l.get(..12)?.eq_ignore_ascii_case("context-cap:") { return None; }
+    let rest = l[12..].trim_start_matches(['*', '_']).trim().trim_matches(['`', '.']).trim().to_ascii_lowercase();
+    if ["off", "none", "0"].contains(&rest.as_str()) { return Some(0); }
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: u64 = digits.parse().ok().filter(|n| *n > 0)?;
+    match rest[digits.len()..].trim() { "k" => n.checked_mul(1_000), "m" => n.checked_mul(1_000_000), _ => None }
+}
+
 /// `Check: cargo check && cargo test` (also `**Check:**`, the command in backticks). None = not a Check line or nothing after it.
 pub(super) fn check_line(line: &str) -> Option<String> {
     let l = line.trim().trim_start_matches(['*', '_']);
@@ -387,6 +399,7 @@ pub fn parse(raw: &str) -> Board {
     b.check = intro.iter().find_map(|l| check_line(l));
     b.shared_checks = intro.iter().any(|l| shared_line(l));
     b.check_timeout = intro.iter().find_map(|l| timeout_line(l));
+    b.context_cap = intro.iter().find_map(|l| context_cap_line(l));
     b.intro = intro.iter().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect::<Vec<_>>().join("\n").trim().to_string();
     b
 }
