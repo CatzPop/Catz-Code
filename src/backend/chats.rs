@@ -915,12 +915,13 @@ impl Backend {
                 let dir = crate::worktree::dir(std::path::Path::new(&key), step).to_string_lossy().into_owned();
                 let cwds: Vec<&str> = snap.sessions.iter().map(|s| s.cwd.as_str()).collect();
                 if !worktree_done_with(snap.boards.get(&key).and_then(|bd| bd.step(step)), snap.board_auto.checks.get(&key).and_then(|c| c.get(&step)), &dir, &cwds) { return; }
+                let name = snap.boards.get(&key).map_or_else(|| super::board_ops::sref(step), |bd| bd.step_ref(step));
                 match crate::worktree::remove_merged(std::path::Path::new(&key), step) {
-                    crate::worktree::Cleanup::Removed => { b.toast(format!("Step {}: its worktree and branch {} were removed (the work is in the main tree)", super::board_ops::sref(step), crate::worktree::branch_name(step)), false); b.poke(); return; }
+                    crate::worktree::Cleanup::Removed => { b.toast(format!("Step {}: its worktree and branch {} were removed (the work is in the main tree)", name, crate::worktree::branch_name(step)), false); b.poke(); return; }
                     crate::worktree::Cleanup::Nothing => return,
                     crate::worktree::Cleanup::InUse if attempt < 5 => {}
-                    crate::worktree::Cleanup::InUse => { b.toast(format!("Step {}'s worktree was kept: something is still open in {dir}", super::board_ops::sref(step)), false); return; }
-                    crate::worktree::Cleanup::Kept(why) => { b.toast(format!("Step {}'s worktree was kept: {why}", super::board_ops::sref(step)), false); return; }
+                    crate::worktree::Cleanup::InUse => { b.toast(format!("Step {}'s worktree was kept: something is still open in {dir}", name), false); return; }
+                    crate::worktree::Cleanup::Kept(why) => { b.toast(format!("Step {}'s worktree was kept: {why}", name), false); return; }
                 }
             }
         });
