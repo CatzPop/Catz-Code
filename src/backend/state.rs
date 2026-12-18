@@ -933,7 +933,8 @@ impl Backend {
         prof.mark("tokens");
         let project_used = project_used(&projects, &out);
         prof.mark("project_used");
-        let snap = Snapshot { project_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
+        let (mcp_servers, mcp_on) = (crate::mcp::user_servers(), crate::mcp::load_choices());
+        let snap = Snapshot { project_used, mcp_servers, mcp_on, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};

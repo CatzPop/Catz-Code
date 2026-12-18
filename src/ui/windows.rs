@@ -95,6 +95,36 @@ impl Ui {
         if !open || done { self.rename_project = None; }
     }
 
+    /// Tick the user's own MCP servers this project's chats start (`mcp.rs`); the rest stay off for them.
+    pub(super) fn project_mcp_window(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let Some((path, ticked)) = self.project_mcp.as_mut() else { return };
+        let on = ticked.get_or_insert_with(|| crate::mcp::enabled_for(&snap.mcp_on, path));
+        let mut open = true;
+        let mut done = false;
+        let name = snap.projects.iter().find(|p| crate::util::norm_path(&p.path) == crate::util::norm_path(path)).map(|p| p.name.clone()).unwrap_or_else(|| basename(path));
+        egui::Window::new(RichText::new(format!("MCP servers · {name}")).font(semibold(15.0))).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+            ui.label(RichText::new("Your own servers (user config) that chats in this project start. Each one runs as its own process in every chat, so leave off what a project doesn't use.").size(12.0).color(DIM));
+            ui.add_space(6.0);
+            if snap.mcp_servers.is_empty() { ui.label(RichText::new("No user MCP servers found in ~/.claude.json.").size(12.5)); }
+            for s in &snap.mcp_servers {
+                let mut c = on.iter().any(|x| x == s);
+                if ui.checkbox(&mut c, RichText::new(s.as_str()).size(13.0)).changed() { if c { on.push(s.clone()); } else { on.retain(|x| x != s); } }
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Project servers (.mcp.json, project config) and claude.ai connectors always load. Open chats keep their servers until closed and started again.").size(11.5).color(DIM));
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Save", Btn::Primary, true).clicked() {
+                    // keep only servers that still exist, in the config's order
+                    let keep: Vec<String> = snap.mcp_servers.iter().filter(|s| on.contains(s)).cloned().collect();
+                    self.b.set_project_mcp(path, keep);
+                    done = true;
+                }
+            });
+        });
+        if !open || done { self.project_mcp = None; }
+    }
+
     pub(super) fn confirm_pause_all_window(&mut self, ui: &mut egui::Ui) {
         if !self.confirm_pause_all { return; }
         let n = self.b.busy_chat_count();

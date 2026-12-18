@@ -152,6 +152,9 @@ pub struct Snapshot {
     pub tokens: Arc<TokenTotals>,
     /// Project path -> when it was last used (ms): its newest Claude Code transcript, or a chat in this snapshot. Sorts the sidebar's "No chats" projects.
     pub project_used: Arc<HashMap<String, f64>>,
+    /// The user's own MCP servers (`~/.claude.json` top level) and, per project path, the ones its dashboard chats start (`mcp.rs`).
+    pub mcp_servers: Vec<String>,
+    pub mcp_on: HashMap<String, Vec<String>>,
 }
 
 /// What one chat changed: every path it touched (project-relative, lower case, `/`) and the ones its step's `Files:` line doesn't cover.

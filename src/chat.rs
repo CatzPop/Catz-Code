@@ -199,6 +199,8 @@ pub struct StartOpts {
     /// Run on the API credit: the host gets `--api-credit` and puts the saved key in `claude`'s environment (`chathost::run_from_args`).
     /// The caller has weighed key and cap (`anthropic::resolve_chat`).
     pub credit: bool,
+    /// User-scope MCP servers this chat must not start (`mcp::denied`), passed as a `--settings` file.
+    pub deny_mcp: Vec<String>,
     pub on_remap: Option<OnRemap>,
 }
 
@@ -519,8 +521,8 @@ impl Chat {
 /// chat; a file because claude.cmd would mangle newlines; only when the project has a BOARD.md; every chat is also told to end its turns with a
 /// state line, `transcript::STATE_NOTE`). `mcp_cfg`: the `terminal` server's config of a chat that runs its commands in a visible terminal;
 /// then Claude's own `Bash` and `PowerShell` are off. Variadic flags (`--disallowedTools`, `--mcp-config`) are followed by another flag or
-/// nothing, and carry no commas: a `claude.cmd` shim would split them.
-pub fn claude_args(o: &StartOpts, note: Option<&Path>, mcp_cfg: Option<&Path>) -> Vec<String> {
+/// nothing, and carry no commas: a `claude.cmd` shim would split them. `settings`: the `--settings` file with the MCP servers it must not start.
+pub fn claude_args(o: &StartOpts, note: Option<&Path>, mcp_cfg: Option<&Path>, settings: Option<&Path>) -> Vec<String> {
     let mut args: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", o.permission_mode.as_str()].map(String::from).into();
     if o.resume { args.extend(["--resume".into(), o.session_id.clone()]); } else { args.extend(["--session-id".into(), o.session_id.clone()]); }
@@ -530,6 +532,7 @@ pub fn claude_args(o: &StartOpts, note: Option<&Path>, mcp_cfg: Option<&Path>) -
     for d in &o.add_dirs { args.push(format!("--add-dir={d}")); }
     if let Some(a) = &o.agent { args.extend(["--agent".into(), a.clone()]); }
     if let Some(f) = note { args.extend(["--append-system-prompt-file".into(), f.to_string_lossy().into_owned()]); }
+    if let Some(s) = settings { args.extend(["--settings".into(), s.to_string_lossy().into_owned()]); }
     if let Some(c) = mcp_cfg { args.extend(["--disallowedTools".into(), "Bash".into(), "PowerShell".into(), format!("--mcp-config={}", c.to_string_lossy())]); }
     args
 }
@@ -559,7 +562,9 @@ impl Chats {
             let exe = chathost::host_exe_copy(&chathost::hosts_dir().join("bin"), &exe).unwrap_or(exe);
             Some(write_terminal_config(&exe, &o.session_id, &o.cwd, o.name.as_deref().unwrap_or("")).map_err(|e| format!("Couldn't set up the terminal: {e}"))?)
         } else { None };
-        let args = claude_args(&o, crate::board::note_file(std::path::Path::new(&o.cwd).join("BOARD.md").is_file()).as_deref(), mcp_cfg.as_deref());
+        // A file we can't write only costs memory (every server starts as before), so it doesn't stop the chat.
+        let settings = crate::mcp::write_settings(&o.session_id, &o.deny_mcp).unwrap_or_else(|e| { eprintln!("mcp settings for {}: {e}", o.session_id); None });
+        let args = claude_args(&o, crate::board::note_file(std::path::Path::new(&o.cwd).join("BOARD.md").is_file()).as_deref(), mcp_cfg.as_deref(), settings.as_deref());
         // The host runs `claude` (this exe with `--chat-host`); a fresh host id per start, so a restart never meets the old host's files.
         let dir = chathost::hosts_dir();
         let host_id = new_uuid();
@@ -805,7 +810,7 @@ mod tests {
         let chats = Chats::default();
         let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ch = changes.clone();
-        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, on_remap: None };
+        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, deny_mcp: vec![], on_remap: None };
         let c = chats.reattach(&dir, &found[0], hc, opts, Arc::new(move || { ch.fetch_add(1, Ordering::SeqCst); }));
         { let g = c.lock().unwrap();
           assert!(g.alive && g.busy, "replayed turn start");
@@ -825,14 +830,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, on_remap: None } }
+    fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, deny_mcp: vec![], on_remap: None } }
 
     #[test]
     fn terminal_chat_args_turn_shell_tools_off_and_load_the_server() {
-        let plain = claude_args(&opts(false), None, None);
+        let plain = claude_args(&opts(false), None, None, None);
         assert!(!plain.iter().any(|a| a.contains("mcp") || a == "--disallowedTools"), "off by default: {plain:?}");
         let cfg = Path::new(r"C:\d\mcp\sid.json");
-        let a = claude_args(&opts(true), Some(Path::new(r"C:\n.md")), Some(cfg));
+        let a = claude_args(&opts(true), Some(Path::new(r"C:\n.md")), Some(cfg), None);
         let i = a.iter().position(|x| x == "--disallowedTools").expect("tools disallowed");
         assert_eq!(&a[i + 1..i + 3], ["Bash", "PowerShell"]); // separate words, no comma a claude.cmd shim could split
         assert_eq!(a[i + 3], r"--mcp-config=C:\d\mcp\sid.json");
@@ -840,9 +845,16 @@ mod tests {
         assert_eq!(a.iter().filter(|x| *x == "--disallowedTools").count(), 1);
         // The rest is the same as for a chat without it (resume too).
         let mut o = opts(true); o.resume = true;
-        let r = claude_args(&o, None, Some(cfg));
+        let r = claude_args(&o, None, Some(cfg), None);
         assert!(r.windows(2).any(|w| w == ["--resume", "sid"]) && r.contains(&"--disallowedTools".to_string()));
-        assert_eq!(&claude_args(&opts(true), None, None), &plain, "without a config file nothing is added");
+        assert_eq!(&claude_args(&opts(true), None, None, None), &plain, "without a config file nothing is added");
+    }
+
+    #[test]
+    fn mcp_deny_list_goes_in_as_a_settings_file() {
+        let a = claude_args(&opts(false), None, None, Some(Path::new(r"C:\d\mcp\sid.settings.json")));
+        assert!(a.windows(2).any(|w| w == ["--settings", r"C:\d\mcp\sid.settings.json"]), "{a:?}");
+        assert!(!a.iter().any(|x| x == "--strict-mcp-config"), "strict would drop the claude.ai connectors too");
     }
 
     #[test]

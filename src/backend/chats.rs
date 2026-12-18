@@ -506,7 +506,33 @@ impl Backend {
             _ => {}
         }
         let (on_change, on_remap) = self.chat_hooks();
-        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), on_remap: Some(on_remap) }, on_change)
+        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), deny_mcp: self.deny_mcp_for(cwd), on_remap: Some(on_remap) }, on_change)
+    }
+
+    /// User-scope MCP servers a chat started in `cwd` must not load: all but the ones its project ticked (`mcp.rs`).
+    pub(super) fn deny_mcp_for(&self, cwd: &str) -> Vec<String> {
+        let project = project_key(&self.snapshot.read().unwrap().projects, cwd);
+        let on = project.as_deref().map(|p| crate::mcp::enabled_for(&crate::mcp::load_choices(), p)).unwrap_or_default();
+        crate::mcp::denied(&crate::mcp::user_servers(), &on, project.as_deref())
+    }
+
+    /// Tick the user MCP servers a project's chats start. Running chats keep theirs until they start again (close it and type to it).
+    pub fn set_project_mcp(&self, project: &str, on: Vec<String>) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let project = project.to_string();
+        self.job(move |b| {
+            match crate::mcp::set_enabled(&project, &on) {
+                Ok(()) => {
+                    let cwds: Vec<String> = b.chats.all().iter().filter_map(|c| { let g = c.lock().unwrap(); g.alive.then(|| g.cwd.clone()) }).collect();
+                    let projects = b.snapshot.read().unwrap().projects.clone();
+                    let live = cwds.iter().filter(|cwd| project_key(&projects, cwd).is_some_and(|k| norm_path(&k) == norm_path(&project))).count();
+                    b.toast(if live > 0 { format!("MCP servers saved. New chats here use them; {live} open chat{} keep{} the old set until closed and started again.", if live == 1 { "" } else { "s" }, if live == 1 { "s" } else { "" }) } else { "MCP servers saved: chats here start with them from now on".into() }, false);
+                }
+                Err(e) => b.toast(e, true),
+            }
+            b.poke();
+            b.wake();
+        });
     }
 
     /// Does this live chat's process bill the wrong side for what is chosen now? A credit chat leaves the key as soon as the choice is Plan,
@@ -591,7 +617,7 @@ impl Backend {
             let model = vstr(&meta, "model").map(String::from).or(hc.model.clone()).filter(|m| !m.is_empty());
             let add_dirs: Vec<String> = meta_dirs(&meta).into_iter().filter(|d| !same_path(d, &cwd)).collect();
             let (on_change, on_remap) = self.chat_hooks();
-            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, on_remap: Some(on_remap) };
+            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, deny_mcp: vec![], on_remap: Some(on_remap) };
             self.chats.reattach(&dir, &h, hc, opts, on_change);
         }
     }

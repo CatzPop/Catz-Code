@@ -428,6 +428,8 @@ pub enum HomeAction {
     OpenUrl(String),
     /// Ask the app to open its rename-project window.
     RenameProject { path: String, name: String },
+    /// Ask the app to open the window that ticks which user MCP servers this project's chats start.
+    ProjectMcp(String),
     RemoveProject(String),
     /// Reorder a project in the saved list: -1 up, +1 down, -2 top, +2 bottom.
     MoveProject { path: String, dir: i32 },
