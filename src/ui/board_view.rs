@@ -179,7 +179,7 @@ impl Ui {
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, YOU),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), *DIM),
-                T::Waiting => (format!("Waits on {}", waits_on(b, id)), *DIM2),
+                T::Waiting => (wait_note(b, id), *DIM2),
                 _ => (String::new(), *DIM),
             };
             let mut acts: Vec<(&'static str, Btn, Act, &'static str)> = match ts {
@@ -589,8 +589,12 @@ impl Ui {
                 let rx = pr.right() - 10.0;
                 if ts == T::Waiting {
                     let open = b.waits_list(n.id, |y| b.is_working(y));
-                    let mut chips: Vec<(String, Color32)> = open.iter().take(2).map(|(x, _)| (b.step_ref(*x), task_color(state(*x)))).collect();
-                    if open.len() > 2 { chips.push((format!("+{}", open.len() - 2), *DIM2)); }
+                    // A `Not-before:` date still to come is the first chip ("Dec 28"), then the steps it waits on.
+                    let today = crate::board::local_today();
+                    let date = b.held_until(n.id, today).map(|d| (crate::board::date_text(d, today), task_color(T::Waiting)));
+                    let room = if date.is_some() { 1 } else { 2 };
+                    let mut chips: Vec<(String, Color32)> = date.into_iter().chain(open.iter().take(room).map(|(x, _)| (b.step_ref(*x), task_color(state(*x))))).collect();
+                    if open.len() > room { chips.push((format!("+{}", open.len() - room), *DIM2)); }
                     let mut x = rx;
                     for (s, cc) in chips.iter().rev() {
                         let gl = painter.layout_no_wrap(s.clone(), semibold(11.0), d(*cc));
@@ -835,6 +839,17 @@ fn waits_on(b: &crate::board::Board, id: u32) -> String {
     b.waits_list(id, |y| b.is_working(y)).iter().map(|(y, f)| match f { Some(f) => format!("{}: {f}", b.step_ref(*y)), None => b.step_ref(*y) }).collect::<Vec<_>>().join(", ")
 }
 
+/// A waiting step's note: "Waits on 3, 4: src/ui.rs"; a `Not-before:` date still to come goes first ("Starts Dec 28", "Starts Dec 28 · waits on 3").
+fn wait_note(b: &crate::board::Board, id: u32) -> String { wait_note_on(b, id, crate::board::local_today()) }
+fn wait_note_on(b: &crate::board::Board, id: u32, today: u32) -> String {
+    let w = waits_on(b, id);
+    match b.held_until(id, today) {
+        Some(d) if w.is_empty() => format!("Starts {}", crate::board::date_text(d, today)),
+        Some(d) => format!("Starts {} · waits on {w}", crate::board::date_text(d, today)),
+        None => format!("Waits on {w}"),
+    }
+}
+
 /// The line under "Check running" on a `Checks: shared` board, for step `id` that the run stands for: which steps share the run
 /// (left out when it is this step alone), how long it has run, how long it usually takes (once a run has passed) and when it is stopped.
 fn run_line(run: &CheckRun, id: u32, now: f64, r: &dyn Fn(u32) -> String) -> String {
@@ -898,6 +913,15 @@ mod tests {
         assert_eq!(super::wait_line(&run, &r), "Waits for the check of steps 7.2, 7.3 to finish");
         // Step 7.4 waits on 7.2 (a need) and 7.3 (holds its file); the internal ids never show.
         assert_eq!(super::waits_on(&b, 7004), "7.2, 7.3: src/a.rs");
+    }
+
+    #[test]
+    fn a_dated_step_says_when_it_starts() {
+        let b = crate::board::parse("# Feature 1: A\n# Stage 1: A\n## [ ] 1. a\nFiles: none\nArea: X\n## [ ] 2. b\nNot-before: 2026-12-28\nFiles: none\nArea: X\n## [ ] 3. c\nNeeds: 1\nNot-before: 2027-01-03\nFiles: none\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!(super::wait_note_on(&b, 1002, 20261218), "Starts Dec 28");
+        assert_eq!(super::wait_note_on(&b, 1003, 20261218), "Starts Jan 3 2027 · waits on 1.1");
+        assert_eq!(super::wait_note_on(&b, 1003, 20270103), "Waits on 1.1");
     }
 
     #[test]

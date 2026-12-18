@@ -194,7 +194,9 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     }
     if op == "stage" || op == "run" {
         if let Some(e) = broken() { return Err(e); }
-        let ids: Vec<u32> = bd.current_stage().and_then(|i| bd.stages.get(i)).map(|st| st.steps.iter().copied().filter(|id| bd.step(*id).is_some_and(|s| s.status == Status::Todo)).collect()).unwrap_or_default();
+        // Not a step whose `Not-before:` date is still to come: the board starts it on that day.
+        let today = crate::board::local_today();
+        let ids: Vec<u32> = bd.current_stage().and_then(|i| bd.stages.get(i)).map(|st| st.steps.iter().copied().filter(|id| bd.step(*id).is_some_and(|s| s.status == Status::Todo) && bd.held_until(*id, today).is_none()).collect()).unwrap_or_default();
         if ids.is_empty() && op == "stage" { return Err(bad("Nothing in the current stage is waiting to start")); }
         if passive() { return Err(no_tokens("Starting steps")); }
         if op == "run" { b.board_auto_set(&path, true, mode.clone(), model.clone()); }
@@ -216,6 +218,7 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     match op {
         "start" => {
             if step.status != Status::Todo { return Err(bad("That step is already started or done")); }
+            { let today = crate::board::local_today(); if let Some(d) = bd.held_until(id, today) { return Err(bad(format!("Starts {} (its Not-before: date)", crate::board::date_text(d, today)))); } }
             { let w = bd.open_needs(id); if !w.is_empty() { return Err(bad(format!("Waits on step {}", w.iter().map(|n| bd.step_ref(*n)).collect::<Vec<_>>().join(", ")))); } }
             if let Some(e) = broken() { return Err(e); }
             if passive() { return Err(no_tokens("Starting steps")); }

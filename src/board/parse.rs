@@ -189,6 +189,22 @@ pub(super) fn worktree_line(line: &str) -> Option<bool> {
     Some(v == "yes" || v == "true")
 }
 
+/// `Not-before: 2026-12-28` (also `**Not-before:**`, the date in backticks, a `.` at the end). None = not such a line;
+/// Some(None) = a date that can't be read (not YYYY-MM-DD, or no such day); Some(Some(yyyymmdd)).
+pub(super) fn not_before_line(line: &str) -> Option<Option<u32>> {
+    let l = line.trim().trim_start_matches(['*', '_']);
+    if !l.get(..11)?.eq_ignore_ascii_case("not-before:") { return None; }
+    let v = l[11..].trim().trim_start_matches(['*', '_']).trim().trim_matches(['.', '*', '_', '`']).trim();
+    let p: Vec<&str> = v.split('-').collect();
+    let num = |s: &str, n: usize| (s.len() == n && s.bytes().all(|c| c.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten();
+    let date = match p[..] { [y, m, d] => num(y, 4).zip(num(m, 2)).zip(num(d, 2)).map(|((y, m), d)| (y, m, d)), _ => None };
+    Some(date.filter(|&(y, m, d)| {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let days = match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => if leap { 29 } else { 28 }, _ => 0 };
+        y >= 1 && (1..=days).contains(&d)
+    }).map(|(y, m, d)| y * 10_000 + m * 100 + d))
+}
+
 /// `Files: src/board.rs, assets/, src/phone.*` (also `**Files:**`, items in backticks, a `.` at the end, `Files: none`). None = not a Files line;
 /// Some(None) = a Files line that isn't only paths separated by commas (words, brackets, spaces inside an item: "`ui.rs` if needed",
 /// "Not `look.rs`"), so nothing on it can be trusted. Paths come out lower case with `/`, without `./` in front or `/` at the end.
@@ -330,6 +346,11 @@ pub fn parse(raw: &str) -> Board {
         // `Check: <command>` and `Worktree: yes` anywhere in the text (left out of the prompt).
         if let Some((i, c)) = body.iter().enumerate().find_map(|(i, l)| check_line(l).map(|c| (i, c))) { s.check = Some(c); body.remove(i); }
         if let Some((i, w)) = body.iter().enumerate().find_map(|(i, l)| worktree_line(l).map(|w| (i, w))) { s.worktree = w; body.remove(i); }
+        // `Not-before: 2026-12-28` anywhere in the text: the step doesn't start before that day (left out of the prompt).
+        if let Some((i, d)) = body.iter().enumerate().find_map(|(i, l)| not_before_line(l).map(|d| (i, d))) {
+            match d { Some(d) => s.not_before = Some(d), None => b.errors.push(format!("Step {} has a Not-before: date that can't be read (write YYYY-MM-DD): {}", need_text(feat.is_some() || !b.features.is_empty(), None, s.id), body[i].trim())) }
+            body.remove(i);
+        }
         // `Agent: <name>` as the first written line of a step suggests the agent its chat runs as.
         if let Some(i) = body.iter().position(|l| !l.trim().is_empty()) { if let Some(a) = agent_line(body[i]) { s.agent = Some(a); body.remove(i); } }
         // `Area: <name>` as the last written line files the step's chat under that area.
@@ -375,7 +396,7 @@ pub fn parse(raw: &str) -> Board {
                 if b.steps.iter().any(|s| s.id == id) { b.errors.push(format!("Step {} appears twice", need_text(feature.is_some(), None, id))); }
                 if !stage_open && feature.is_some() { stages.push((Stage { feature, ..Default::default() }, vec![])); }
                 match stages.last_mut() { Some((s, _)) if stage_open || feature.is_some() => s.steps.push(id), _ => lead.push(id) }
-                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, effort: None, check: None, worktree: false, files: None }, feature, vec![]));
+                cur = Some((Step { id, status, title, body: String::new(), agent: None, area: None, needs: None, effort: None, check: None, worktree: false, not_before: None, files: None }, feature, vec![]));
             }
             other => {
                 if let Some(Err(e)) = other { b.errors.push(e); }

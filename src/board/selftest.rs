@@ -112,6 +112,20 @@ Needs: 2
     m.hold(Held { id: 2, auto: false, mode: None, model: None, at: None });
     check("needs: a cycle starts nothing and is an error", !cyc.errors.is_empty() && auto_step(&mut m, &cyc, &cyc.tasks(|_| None), true, None, false, now).is_empty());
 
+    // Not-before: a dated step waits for its day, then auto-advance starts it like any step whose needs just got done.
+    {
+        let raw = "# Stage 1: A\n## [x] 1. a\nFiles: none\n# Stage 2: Later\n## [ ] 2. b\nNeeds: 1\nNot-before: 2026-12-28\nFiles: none\n# Stage 3: C\n## [ ] 3. c\nFiles: src/c.rs\n";
+        let b = parse(raw);
+        let (eve, day) = (b.tasks_on(|_| None, 20261227), b.tasks_on(|_| None, 20261228));
+        check("not-before: the dated step waits until its day, a later step that doesn't need it doesn't", b.errors.is_empty() && eve[&2].state == T::Waiting && eve[&3].state == T::Ready && day[&2].state == T::Ready);
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &b, &eve, true, None, false, now);
+        check("not-before: nothing starts the day before", auto_step(&mut m, &b, &eve, true, None, false, now + 2.0 * s).is_empty() && m.held.is_empty());
+        check("not-before: on the day it waits for the board to settle", auto_step(&mut m, &b, &day, true, None, false, now + 3.0 * s).is_empty());
+        check("...then starts by itself", ids(&auto_step(&mut m, &b, &day, true, None, false, now + 4.0 * s)) == [2]);
+        check("not-before: a date that can't be read is a board error and starts nothing", { let bad = parse("## [ ] 1. a\nNot-before: 2026-02-30\n"); !bad.errors.is_empty() && auto_step(&mut AutoMem::default(), &bad, &bad.tasks(|_| None), true, None, false, now).is_empty() });
+    }
+
     // Files: a step with a list waits only on its Needs and on unfinished steps that share its files, not on the stages before it.
     let fb = |marks: [char; 3]| parse(&format!("# Stage 1: A
 ## [{}] 1. a
