@@ -202,7 +202,8 @@ pub struct ChatBox {
     /// Centre of the link dot on the card's left edge.
     pub dot: Pos2,
     pub age: String,
-    pub tokens: Option<u64>,
+    /// What the chat would cost at API prices (USD).
+    pub cost: Option<f64>,
     pub model: Option<String>,
     pub selected: bool,
     pub linked: bool,
@@ -696,7 +697,7 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
         wait: if s.live && !failed { s.wait.line() } else { String::new() }, waiting,
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
         status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st, c.k), close: close_rect(s, it.status, failed, rect, c.st, c.k), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
-        age: age_label(c.now_ms, s.last_ts, it.status == Status::Work && !waiting), tokens: s.tokens_total.or(s.tokens_today.map(|(a, b)| a + b)), model: s.model.clone(),
+        age: age_label(c.now_ms, s.last_ts, it.status == Status::Work && !waiting), cost: s.cost_usd, model: s.model.clone(),
         selected: c.st.sel_chat.as_deref() == Some(&s.session_id), linked: c.linked.contains(s.session_id.as_str()), changed: c.snap.uncommitted.get(&s.session_id).copied().unwrap_or(0), credit: s.credit, unseen: c.st.unseen.contains(&s.session_id),
     }
 }

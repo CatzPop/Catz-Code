@@ -76,20 +76,10 @@ pub fn month_key(secs: i64) -> String {
     format!("{y:04}-{m:02}")
 }
 
-/// USD per million tokens: (input, output, cache read). Cache writes (5 min) cost 1.25x input. Unknown models are priced like the dearest one,
-/// so the tally errs high and the cap errs safe.
-fn price_per_mtok(model: &str) -> (f64, f64, f64) {
-    let m = model.to_ascii_lowercase();
-    if m.contains("haiku") { (0.10, 0.50, 0.01) }
-    else if m.contains("sonnet") { (2.0, 10.0, 0.10) }
-    else if m.contains("opus") { (4.0, 20.0, 0.20) }
-    else { (8.0, 40.0, 0.20) } // fable and anything unknown
-}
-
 /// The cost of one call's usage in USD. Haiku 5.5 prompts over 100K tokens are billed at $0.50/$2.50.
 pub fn price_usd(model: &str, u: &Usage) -> f64 {
-    let (mut i, mut o, mut cr) = price_per_mtok(model);
-    if model.to_ascii_lowercase().contains("haiku") && u.input_tokens + u.cache_read_tokens + u.cache_write_tokens > 100_000 { i = 0.50; o = 2.50; cr = 0.05; }
+    let (mut i, mut o, mut cr) = crate::pricing::per_mtok(model);
+    if model.to_ascii_lowercase().contains("haiku-5") && u.input_tokens + u.cache_read_tokens + u.cache_write_tokens > 100_000 { i = 0.50; o = 2.50; cr = 0.05; }
     (u.input_tokens as f64 * i + u.output_tokens as f64 * o + u.cache_read_tokens as f64 * cr + u.cache_write_tokens as f64 * i * 1.25) / 1e6
 }
 

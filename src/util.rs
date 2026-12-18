@@ -248,6 +248,16 @@ pub fn fmt_tokens(n: u64) -> String {
     else { n.to_string() }
 }
 
+/// What a chat would cost on the API: "$0.42", "$12.30", "$1,234", "<$0.01" (the phone's `usdLabel` matches it).
+pub fn fmt_usd(v: f64) -> String {
+    if v < 0.005 { return if v > 0.0 { "<$0.01".into() } else { "$0.00".into() }; }
+    if v < 100.0 { return format!("${v:.2}"); }
+    let s = format!("{:.0}", v);
+    let mut out = String::from("$");
+    for (i, ch) in s.chars().enumerate() { if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); } out.push(ch); }
+    out
+}
+
 pub fn norm_path(p: &str) -> String { p.replace('/', "\\").trim_end_matches('\\').to_lowercase() }
 
 pub fn is_dir(p: &str) -> bool { !p.is_empty() && Path::new(p).is_dir() }

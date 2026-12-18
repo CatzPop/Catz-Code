@@ -77,7 +77,7 @@ mod tests {
     use super::*;
     fn chat(id: &str, level: Level, last_ts: f64) -> SessionView {
         SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: String::new(), live: true, level, label: String::new(), wait: crate::backend::Wait::None,
-            last_activity: None, last_ts, started_at: 0.0, tokens_today: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
+            last_activity: None, last_ts, started_at: 0.0, tokens_today: None, cost_usd: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
             saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: None, board_gone: false, recap: None }
     }
     #[test]
