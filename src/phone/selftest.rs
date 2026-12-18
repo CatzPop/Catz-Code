@@ -215,6 +215,17 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let (st, _) = get("/manifest.json");
     check("manifest is public", st.contains("200"), st);
     check("state has usage and boards", v["usage"].is_object() && v["boards"].is_array(), String::new());
+    // Steps carry the ref as written in BOARD.md ("7.2") and a "Feature k/n" label; posts take that ref and map it back to the step.
+    let steps = |bd: &Value| bd["stages"].as_array().map(|a| a.iter().flat_map(|st| st["steps"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>()).unwrap_or_default();
+    let all: Vec<(Value, Value)> = v["boards"].as_array().map(|a| a.iter().flat_map(|bd| steps(bd).into_iter().map(|s| (bd.clone(), s)).collect::<Vec<_>>()).collect()).unwrap_or_default();
+    check("board steps have ref and label", all.iter().all(|(_, s)| s["ref"].is_string() && s["label"].is_string() && s["needRefs"].is_array()), format!("{} steps", all.len()));
+    if let Some((bd, s)) = all.iter().find(|(bd, s)| bd["bad"].is_null() && s["ref"].as_str().is_some_and(|r| r.contains('.'))).or(all.iter().find(|(bd, _)| bd["bad"].is_null())) {
+        // A bogus status stops the request right after the step lookup: "Unknown status" proves the ref found the step, and nothing changes.
+        let (st, e) = post("/api/board", Some(&t), j, &json!({ "project": bd["path"], "op": "set", "step": s["ref"], "status": "bogus" }).to_string(), None);
+        check(&format!("board post takes the written ref {}", s["ref"]), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("Unknown status")), format!("{st} · {}", e["error"]));
+        let (st, e) = post("/api/board", Some(&t), j, &json!({ "project": bd["path"], "op": "set", "step": "999.999", "status": "bogus" }).to_string(), None);
+        check("board post with an unknown ref refused", st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("isn't on the board")), format!("{st} · {}", e["error"]));
+    }
     let (st, _) = post("/api/send", Some(&t), j, "not json", None);
     check("bad json refused", st.contains("400"), st);
     let (st, _) = get(&format!("/api/send?t={t}"));

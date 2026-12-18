@@ -48,6 +48,18 @@ pub(super) fn wait_json(s: &crate::backend::SessionView) -> Value {
     json!({ "kind": kind, "line": cut(&s.wait.line(), 200) })
 }
 
+/// A chat's board step as the phone shows it: "7.2 (Quick replies 2/5)", or the written ref alone ("124") when the step has no feature or its
+/// board isn't found (a worktree chat outside the project folder; ids from 1000 up are always feature*1000 + n).
+pub(super) fn board_step_text(snap: &crate::backend::Snapshot, cwd: &str, id: u32) -> String {
+    let bd = crate::backend::project_key(&snap.projects, cwd).and_then(|k| snap.boards.iter().find(|(p, _)| norm_path(p) == norm_path(&k)).map(|(_, bd)| bd.clone()));
+    match bd {
+        Some(bd) if bd.feature_of(id).is_some() && bd.step(id).is_some() => format!("{} ({})", bd.step_ref(id), bd.step_label(id)),
+        Some(bd) => bd.step_ref(id),
+        None if id >= 1000 => format!("{}.{}", id / 1000, id % 1000),
+        None => id.to_string(),
+    }
+}
+
 pub(super) fn state_json(b: &Backend) -> Value {
     let snap = b.snapshot.read().unwrap().clone();
     let project = |cwd: &str| snap.projects.iter().find(|p| norm_path(&p.path) == norm_path(cwd)).map(|p| p.name.clone()).unwrap_or_else(|| basename(cwd));
@@ -59,7 +71,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
         "activity": s.last_activity, "ts": s.last_ts.max(s.started_at), "start": s.started_at, "live": s.live, "kind": s.kind,
         "model": s.model.as_deref().map(pretty_model), "agents": s.agents_running,
         "canSend": can_send(s), "remote": if can_send(s) { None } else { s.remote_url.clone() },
-        "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step.filter(|_| !s.board_gone),
+        "ctx": s.context_pct, "branch": s.branch, "boardStep": s.board_step.filter(|_| !s.board_gone), "boardRef": s.board_step.filter(|_| !s.board_gone).map(|n| board_step_text(&snap, &s.cwd, n)),
         "topic": snap.chat_topics.get(&s.session_id), "lastAction": snap.last_action.get(&s.session_id),
         "ppath": crate::backend::project_key(&snap.projects, &s.cwd), "ours": s.is_our_chat, "stopped": snap.stopped_early.contains(&s.session_id),
         "ask": if s.level == Level::You { ask_json(b, &s.session_id) } else { Value::Null },
@@ -77,12 +89,13 @@ pub(super) fn state_json(b: &Backend) -> Value {
         let tasks = snap.board_tasks.get(key);
         let checks = snap.board_auto.checks.get(key);
         let step_tokens = snap.tokens.by_step.get(key);
-        let stages: Vec<Value> = bd.stages.iter().enumerate().map(|(i, st)| json!({ "title": st.title, "locked": bd.stage_locked(i), "done": bd.stage_done(i),
+        let stages: Vec<Value> = bd.stages.iter().enumerate().map(|(i, st)| json!({ "title": st.title, "locked": bd.stage_locked(i), "done": bd.stage_done(i), "feature": st.feature, "featureTitle": st.feature.and_then(|f| bd.features.iter().find(|x| x.num == f)).map(|f| f.title.clone()),
             "steps": st.steps.iter().filter_map(|id| bd.step(*id)).map(|s| { let t = tasks.and_then(|t| t.get(&s.id));
-                json!({ "check": checks.and_then(|c| c.get(&s.id)).map(check_json), "hasCheck": bd.check_for(s.id).is_some(), "worktree": s.worktree.then(|| { let (m, f) = crate::ui::worktree_merge(s, checks.and_then(|c| c.get(&s.id))); json!({ "branch": crate::worktree::branch_name(s.id), "merge": m, "files": f }) }), "tokens": step_tokens.and_then(|m| m.get(&s.id)).map(tokens_json), "id": s.id, "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
-                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "pending": t.is_some_and(|t| crate::board::check_pending(t.state, checks.and_then(|c| c.get(&s.id)))), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "needs": bd.open_needs(s.id), "waits": bd.waits_on(s.id, |y| bd.is_working(y)) }) }).collect::<Vec<_>>() })).collect();
+                json!({ "check": checks.and_then(|c| c.get(&s.id)).map(check_json), "hasCheck": bd.check_for(s.id).is_some(), "worktree": s.worktree.then(|| { let (m, f) = crate::ui::worktree_merge(s, checks.and_then(|c| c.get(&s.id))); json!({ "branch": crate::worktree::branch_name(s.id), "merge": m, "files": f }) }), "tokens": step_tokens.and_then(|m| m.get(&s.id)).map(tokens_json), "id": s.id, "ref": bd.step_ref(s.id), "label": bd.step_label(s.id), "title": s.title, "body": cut(&s.body, 1200), "status": match s.status { crate::board::Status::Todo => "todo", crate::board::Status::Working => "working", crate::board::Status::Done => "done" },
+                    "state": format!("{:?}", t.map(|t| t.state).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "pending": t.is_some_and(|t| crate::board::check_pending(t.state, checks.and_then(|c| c.get(&s.id)))), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "needs": bd.open_needs(s.id), "needRefs": bd.open_needs(s.id).iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>(),
+                    "waits": bd.waits_list(s.id, |y| bd.is_working(y)).iter().map(|(y, f)| match f { Some(f) => format!("{}: {f}", bd.step_ref(*y)), None => bd.step_ref(*y) }).collect::<Vec<_>>().join(", ") }) }).collect::<Vec<_>>() })).collect();
         boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
-            "auto": snap.board_auto.on.contains(key), "shared": bd.shared_checks, "fixHolds": snap.board_auto.fix_holds.get(key), "run": snap.board_auto.runs.get(key).map(|r| json!({ "steps": r.steps, "started": r.started, "usual": r.usual, "limit": r.limit, "overdue": r.overdue })), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
+            "auto": snap.board_auto.on.contains(key), "shared": bd.shared_checks, "fixHolds": snap.board_auto.fix_holds.get(key), "fixHoldRefs": snap.board_auto.fix_holds.get(key).map(|h| h.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>()), "run": snap.board_auto.runs.get(key).map(|r| json!({ "steps": r.steps, "stepRefs": r.steps.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>(), "started": r.started, "usual": r.usual, "limit": r.limit, "overdue": r.overdue })), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
             "held": snap.board_auto.held.get(key).cloned().unwrap_or_default(), "queueAt": crate::board::queue_time(snap.board_auto.pause),
             "areaTokens": snap.tokens.by_area.get(key).map(|m| m.iter().map(|(a, w)| (a.clone(), tokens_json(w))).collect::<serde_json::Map<String, Value>>()).unwrap_or_default() }));
     }
@@ -210,7 +223,7 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
         "ctx": sv.and_then(|s| s.context_pct), "branch": sv.and_then(|s| s.branch.clone()), "ours": chat.is_some() || sv.is_some_and(|s| s.is_our_chat),
         "savedModel": sv.and_then(|s| s.saved_model.clone()), "effort": sv.and_then(|s| s.saved_effort.clone()),
         "ppath": sv.and_then(|s| crate::backend::project_key(&snap.projects, &s.cwd)), "topic": snap.chat_topics.get(&id), "spend": sv.and_then(|s| crate::util::chat_spend(s.cost_usd, s.tokens_total)),
-        "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone)),
+        "stopped": snap.stopped_early.contains(&id), "boardStep": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone)), "boardRef": sv.and_then(|s| s.board_step.filter(|_| !s.board_gone).map(|n| board_step_text(&snap, &s.cwd, n))),
         "changes": snap.changes.get(&id).map(|c| json!({ "touched": c.touched.iter().take(60).collect::<Vec<_>>(), "more": c.touched.len().saturating_sub(60), "outOfScope": c.out_of_scope.iter().take(60).collect::<Vec<_>>() })),
         "mode": chat.as_ref().map(|c| c.mode.clone()), "error": chat.as_ref().and_then(|c| c.error.clone()),
         // The PC's Activity tab: the same facts, in the same order; plus the row's status and what it waits on.
