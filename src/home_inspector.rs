@@ -173,20 +173,21 @@ pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, S
     v
 }
 
-/// The short facts on the right of the header's tab row: "20 cmds · 5% ctx" (parts that are unknown are left out).
-pub fn head_line(s: &SessionView, cmds: usize) -> String {
-    let mut v = Vec::new();
-    if cmds > 0 { v.push(format!("{cmds} cmds")); }
-    if let Some(c) = s.context_pct { v.push(format!("{c:.0}% ctx")); }
-    join_facts(&v)
+/// The chat header's dim facts line: "Project Hole › UI and sound  ·  Opus 5.5  ·  5% ctx  ·  $0.52" (`spend`: `util::chat_spend`;
+/// parts that are unknown are left out).
+pub fn head_facts(project: &str, area: &str, model: Option<&str>, ctx_pct: Option<f64>, spend: Option<String>) -> String {
+    let place = if area.is_empty() || project.is_empty() { project.to_string() } else { format!("{project} › {area}") };
+    let model = model.filter(|m| !m.is_empty()).map(crate::util::pretty_model).unwrap_or_default();
+    join_facts(&[place, model, ctx_pct.map(|c| format!("{c:.0}% ctx")).unwrap_or_default(), spend.unwrap_or_default()])
 }
 
 pub fn join_facts(parts: &[String]) -> String { parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ") }
 
-// ---------- the compact chat header (also drawn by the chat panel, `ui/chat_view.rs`; spec: mockups/ui-compact.html design 3)
-/// Row 1: dot, title, place, chips, ✕. Row 2: the tabs on the left, `right` and the short facts on the right.
-/// `ctl`: drawn in a pane: its ‹ › (can move left / right) and ✕ end row 1 (`home::pane_ctl`).
-pub struct Head<'a> { pub dot: Color32, pub title: &'a str, /** "$1.24 · Opus 4.7" (or "12.4M tokens · …", `util::chat_spend`) right of the title; cut from its end (model first) when the pane is narrow */ pub info: String, pub place: &'a str, pub chips: Vec<(String, Color32)>, pub facts: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip, a dock button) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
+// ---------- the chat header (also drawn by the chat panel, `ui/chat_view.rs`; spec: mockups/home-tidy.html points 9-10)
+/// One row: [grip] dot, title, state pill, the tabs; on the right the dim `facts`, ⋯ and (in a pane) ✕. A narrow pane cuts the facts
+/// first, then the title; the tabs are never cut: when they don't fit beside the title they go to a second row.
+/// `ctl`: drawn in a pane (can move left / right): a ✕, and the ⋯ menu also holds Pop out / Dock and Move pane left / right.
+pub struct Head<'a> { pub dot: Color32, pub title: &'a str, pub state: Option<(String, Color32)>, /** `head_facts` */ pub facts: String, /** more facts for the facts' hover (branch, time, commands, files, folder) */ pub hover: String, pub ctl: Option<(bool, bool)>, /** the pane is popped out into its own window (no grip; the menu docks it) */ pub float: bool, /** the tabs' labels can be dragged out of the row */ pub grab: bool }
 /// `tab`: Some(None) = "Chat" clicked, Some(Some(t)) = another tab. `ctl`: the pane's own controls (move, close, pop out, drag).
 /// `tab_grab`: a tab's label is held down (the start of a possible drag; Some(None) = "Chat", which is the pane itself).
 #[derive(Default)]
@@ -202,60 +203,95 @@ pub fn head_info(spend: Option<String>, model: Option<&str>) -> String {
 
 fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 { ui.painter().layout_no_wrap(text.to_string(), font, *TEXT).size().x }
 
-/// `active`: the selected tab; None = "Chat" (the chat panel itself).
-pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, right: impl FnOnce(&mut egui::Ui)) -> HeadOut {
+/// `active`: the selected tab; None = "Chat" (the chat panel itself). `menu`: the caller's rows of the ⋯ menu (`menu_row`: Open folder,
+/// Copy id, Stop chat), drawn under the pane's own rows.
+pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, menu: impl FnOnce(&mut egui::Ui)) -> HeadOut {
     let mut o = HeadOut::default();
     egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 90)).inner_margin(egui::Margin { left: 16, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        const SP: f32 = 6.0;
+        // In the dock: the grip (and the title) drag the pane to another place.
+        let grip = h.ctl.is_some() && !h.float;
+        // What is never cut: grip, dot, state pill, tabs, ⋯ and ✕. What is left goes to the title, then to the facts.
+        let tabs_w = std::iter::once("Chat").chain(Tab::shown().into_iter().map(Tab::label)).map(|t| text_w(ui, t, egui::FontId::proportional(13.5)) + 24.0 + 2.0).sum::<f32>() + 8.0 + SP;
+        let pill_w = h.state.as_ref().map_or(0.0, |(t, _)| text_w(ui, t, look::semibold(11.5)) + 18.0 + SP);
+        let fixed = if grip { 12.0 + SP } else { 0.0 } + 12.0 + SP + pill_w + 30.0 + SP + if h.ctl.is_some() { 30.0 + SP } else { 0.0 } + 4.0;
+        let tw = text_w(ui, h.title, look::bold(15.0)) + 4.0;
+        let all = ui.available_width();
+        let one_row = all - fixed - tabs_w >= tw.min(120.0);
+        let title_w = tw.min((all - fixed - if one_row { tabs_w } else { 0.0 }).max(40.0));
         ui.horizontal(|ui| {
-            // In the dock: the grip (and the title) drag the pane to another place.
-            let grip = h.ctl.is_some() && !h.float;
-            let mut drag = grip && { ui.spacing_mut().item_spacing.x = 5.0; crate::home::drag_grip(ui) };
+            ui.spacing_mut().item_spacing.x = SP;
+            let mut drag = grip && crate::home::drag_grip(ui);
             let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 5.0, h.dot);
-            let chips_w: f32 = h.chips.iter().map(|(t, _)| text_w(ui, t, look::semibold(11.0)) + 18.0 + ui.spacing().item_spacing.x).sum();
-            let room = (ui.available_width() - chips_w - if h.ctl.is_some() { 126.0 } else { 0.0 }).max(80.0);
-            let tw = text_w(ui, h.title, look::bold(15.0)) + 4.0;
-            ui.scope(|ui| { ui.set_max_width(room.min(tw)); let t = egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate(); drag |= if grip { ui.add(t.selectable(false).sense(egui::Sense::drag())).is_pointer_button_down_on() } else { ui.add(t); false }; });
-            let mut left = room - tw;
-            // Tokens, then the model: squished like the title, so a narrow pane cuts the model first, then the tokens.
-            if !h.info.is_empty() && left > 30.0 {
-                let iw = text_w(ui, &h.info, egui::FontId::proportional(12.0)) + 4.0;
-                ui.scope(|ui| { ui.set_max_width((left - 8.0).min(iw)); ui.add(egui::Label::new(RichText::new(&h.info).size(12.0).color(DIM)).truncate()).on_hover_text(&h.info); });
-                left -= iw + ui.spacing().item_spacing.x;
-            }
-            if !h.place.is_empty() && left > 110.0 { ui.scope(|ui| { ui.set_max_width(left - 8.0); ui.add(egui::Label::new(RichText::new(h.place).size(12.0).color(DIM)).truncate()); }); }
-            // In a narrow pane the chips that don't fit are left out (they never run under the pane's buttons).
-            let keep = if h.ctl.is_some() { 126.0 } else { 0.0 };
-            for (t, c) in &h.chips { if ui.available_width() - keep >= text_w(ui, t, look::semibold(11.0)) + 18.0 { look::badge(ui, t, *c, true); } }
-            if let Some(m) = h.ctl { ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { o.ctl = crate::home::pane_ctl(ui, m, true, Some(h.float)); }); }
+            ui.scope(|ui| { ui.set_max_width(title_w); let t = egui::Label::new(RichText::new(h.title).font(look::bold(15.0)).color(TEXT)).truncate(); drag |= if grip { ui.add(t.selectable(false).sense(egui::Sense::drag())).is_pointer_button_down_on() } else { ui.add(t); false }; });
+            if let Some((t, c)) = &h.state { look::pill(ui, t, *c, true); }
+            if one_row { ui.add_space(8.0); ui.scope(|ui| head_tabs(ui, h, active, &mut o)); }
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if h.ctl.is_some() && head_icon(ui, true).on_hover_text("Close (Esc)").clicked() { o.ctl.close = true; }
+                let r = head_icon(ui, false).on_hover_text("More: folder, copy id, stop chat");
+                egui::Popup::menu(&r).show(|ui| {
+                    ui.set_min_width(200.0);
+                    if let Some((l, r)) = h.ctl {
+                        if menu_row(ui, if h.float { "Dock back into Catz Code" } else { "Pop out into its own window" }, true) { o.ctl.pop = true; }
+                        if !h.float {
+                            if menu_row(ui, "Move pane left", l) { o.ctl.mv = -1; }
+                            if menu_row(ui, "Move pane right", r) { o.ctl.mv = 1; }
+                        }
+                        ui.separator();
+                    }
+                    menu(ui);
+                });
+                // The facts take what is left and are cut from their end (the label truncates to the room it gets).
+                if !h.facts.is_empty() && ui.available_width() > 60.0 {
+                    ui.add_space(SP);
+                    let r = ui.add(egui::Label::new(RichText::new(&h.facts).size(12.5).color(*DIM2)).truncate());
+                    if h.hover.is_empty() { r.on_hover_text(&h.facts); } else { r.on_hover_text(format!("{}\n{}", h.facts, h.hover)); }
+                }
+            });
             o.ctl.grab = drag;
         });
-        // The tabs wrap in a narrow pane, and what sits on the right moves to its own line when it doesn't fit beside them.
-        ui.horizontal_wrapped(|ui| {
-            // In a docked pane a tab's label is also a handle: a click shows the tab here; pressed and pulled, it is dragged out and
-            // becomes a pane of its own where it is dropped (nothing changes before the drop).
-            let grab = h.grab;
-            let sense = if grab { egui::Sense::click_and_drag() } else { egui::Sense::click() };
-            let r = look::seg_item_sense(ui, "Chat", active.is_none(), None, sense).on_hover_text(if grab { "The chat itself. Drag to move this pane." } else { "The chat itself" });
-            if r.clicked() && active.is_some() { o.tab = Some(None); }
-            if grab && r.is_pointer_button_down_on() { o.tab_grab = Some(None); }
-            for t in Tab::shown() {
-                let r = look::seg_item_sense(ui, t.label(), active == Some(t), None, sense);
-                let r = if grab { r.on_hover_text("Click to show it here. Drag it onto a pane to dock it there as a pane of its own, or out of the window to pop it out.") } else { r };
-                if r.clicked() && active != Some(t) { o.tab = Some(Some(t)); }
-                if grab && r.is_pointer_button_down_on() { o.tab_grab = Some(Some(t)); }
-            }
-            // (a wrapping row reports the whole row as available: measure what is left of this line)
-            let mut rem = ui.max_rect().right() - ui.cursor().left();
-            if rem < 130.0 { ui.end_row(); rem = ui.max_rect().width(); }
-            ui.allocate_ui_with_layout(egui::vec2(rem, 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                right(ui);
-                if !h.facts.is_empty() && ui.available_width() > text_w(ui, &h.facts, egui::FontId::proportional(12.0)) + 24.0 { ui.label(RichText::new(&h.facts).size(12.0).color(DIM)); }
-            });
-        });
+        if !one_row { ui.horizontal_wrapped(|ui| head_tabs(ui, h, active, &mut o)); }
     });
     o
+}
+
+/// The header's tabs: "Chat", then `Tab::shown()`.
+fn head_tabs(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, o: &mut HeadOut) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    // In a docked pane a tab's label is also a handle: a click shows the tab here; pressed and pulled, it is dragged out and
+    // becomes a pane of its own where it is dropped (nothing changes before the drop).
+    let grab = h.grab;
+    let sense = if grab { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+    let r = look::seg_item_sense(ui, "Chat", active.is_none(), None, sense).on_hover_text(if grab { "The chat itself. Drag to move this pane." } else { "The chat itself" });
+    if r.clicked() && active.is_some() { o.tab = Some(None); }
+    if grab && r.is_pointer_button_down_on() { o.tab_grab = Some(None); }
+    for t in Tab::shown() {
+        let r = look::seg_item_sense(ui, t.label(), active == Some(t), None, sense);
+        let r = if grab { r.on_hover_text("Click to show it here. Drag it onto a pane to dock it there as a pane of its own, or out of the window to pop it out.") } else { r };
+        if r.clicked() && active != Some(t) { o.tab = Some(Some(t)); }
+        if grab && r.is_pointer_button_down_on() { o.tab_grab = Some(Some(t)); }
+    }
+}
+
+/// A 30 px header button painted as a shape (glyphs render flat grey): ✕ (`close`) or ⋯.
+fn head_icon(ui: &mut egui::Ui, close: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+    let hot = resp.hovered();
+    if hot { ui.painter().rect_filled(rect, 7.0, look::white(0.08)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let (c, col) = (rect.center(), if hot { *TEXT } else { *DIM });
+    if close { for d in [egui::vec2(4.5, 4.5), egui::vec2(4.5, -4.5)] { ui.painter().line_segment([c - d, c + d], Stroke::new(1.5, col)); } }
+    else { for i in -1..=1 { ui.painter().circle_filled(c + egui::vec2(i as f32 * 5.0, 0.0), 1.7, col); } }
+    resp
+}
+
+/// One 30 px row of the header's ⋯ menu (a row that can't be used is greyed, never hidden); true when clicked (the menu closes).
+pub fn menu_row(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
+    let c = ui.add_enabled(enabled, egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0))).clicked();
+    if c { ui.close(); }
+    c
 }
 
 /// The header of the inspector for one chat.
@@ -263,11 +299,22 @@ fn head_for_chat(ui: &mut egui::Ui, snap: &Snapshot, l: &Layout, st: &HomeState,
     let (c, proj, area) = l.chat(&s.session_id).map(|c| (Some(c.failed), c.project_name.clone(), c.area.clone())).unwrap_or((None, String::new(), String::new()));
     let failed = c.unwrap_or(false);
     let sc = status_color(status_of(s), failed);
-    let place = if area.is_empty() { proj } else { format!("{proj} › {area}") };
-    let mut chips = Vec::new();
-    chips.push((if failed { "Stopped early".to_string() } else { s.label.clone() }, sc));
-    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, info: head_info(crate::util::chat_spend(s.cost_usd, s.tokens_total), s.model.as_deref()), place: &place, chips, facts: head_line(s, snap.console.get(&s.session_id).map_or(0, |e| e.len())), ctl: None, float: false, grab: true };
-    let o = chat_head(ui, &head, Some(st.tab), |_| {});
+    let state = Some((if failed { "Stopped early".to_string() } else { s.label.clone() }, sc));
+    let facts = head_facts(&proj, &area, s.model.as_deref(), s.context_pct, crate::util::chat_spend(s.cost_usd, s.tokens_total));
+    let cmds = snap.console.get(&s.session_id).map_or(0, |e| e.len());
+    let mut more = Vec::new();
+    if let Some(b) = s.branch.as_deref().filter(|b| !b.is_empty()) { more.push(format!("branch: {b}")); }
+    if cmds > 0 { more.push(format!("{cmds} cmds")); }
+    if !s.cwd.is_empty() { more.push(s.cwd.clone()); }
+    let head = Head { dot: sc, title: if s.name.is_empty() { "(untitled chat)" } else { &s.name }, state, facts, hover: join_facts(&more), ctl: None, float: false, grab: true };
+    let (id, cwd, alive) = (s.session_id.clone(), s.cwd.clone(), s.is_our_chat && s.live);
+    let mut acts = Vec::new();
+    let o = chat_head(ui, &head, Some(st.tab), |ui| {
+        if !cwd.is_empty() && menu_row(ui, "Open folder", true) { acts.push(HomeAction::OpenFolder(cwd.clone())); }
+        if menu_row(ui, "Copy id", true) { ui.ctx().copy_text(id.clone()); }
+        if alive && menu_row(ui, "Stop chat", true) { acts.push(HomeAction::CloseChat(id.clone())); }
+    });
+    out.extend(acts);
     if let Some(t) = o.tab { out.push(match t { None => HomeAction::OpenChat(s.session_id.clone()), Some(t) => HomeAction::SetTab(t) }); }
     // A tab's label held down: the start of a possible drag (dropped, the tab opens as a pane).
     if let Some(Some(tab)) = o.tab_grab { out.push(HomeAction::TearTab { chat: s.session_id.clone(), tab }); }
@@ -327,7 +374,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
         let live = st.code_live.clone();
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
+            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, &mut out); ui.add_space(8.0); } }
             crate::ui::code_view::show(ui, snap, &mut st.code, id, &cwd, live.get(id));
         });
         return out;
@@ -339,7 +386,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
             ui.set_width(ui.available_width());
             let chat = if let Subject::Chat { id, .. } = &sub { Some(id.as_str()) } else { None };
             let s = chat.and_then(|id| snap.sessions.iter().find(|s| s.session_id == id));
-            if let Some(s) = s { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
+            if let Some(s) = s { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, &mut out); ui.add_space(8.0); } }
             crate::ui::water::show(ui, &mut st.water, chat.map(|id| (id, s.is_some_and(|s| status_of(s) == Status::Work))), any_working);
         });
         return out;
@@ -348,7 +395,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
     if st.tab == Tab::Commands { if let Subject::Chat { id, .. } = &sub {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, l, &mut out); ui.add_space(8.0); } }
+            if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { if status_of(s) == Status::Need { ask_box(ui, s, asks, st, &mut out); ui.add_space(8.0); } }
             let (title, dir) = l.chat(id).map(|c| (if c.title.is_empty() { "(untitled chat)".to_string() } else { c.title.clone() }, c.project_name.clone())).unwrap_or_default();
             // A chat that runs its commands in its own terminal shows that terminal (live, typing allowed); the others show the parsed log.
             if !crate::ui::terminal_view::show_chat(ui, &mut st.terms, id, &title) { tab_commands(ui, snap, id, &title, &dir); }
@@ -362,7 +409,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
             Subject::None => start_screen(ui, snap, st, l, now_ms, &mut out),
             Subject::Project(p) => header_project(ui, snap, p),
             Subject::Area { project, area } => header_area(ui, snap, l, project, area),
-            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { ask_box(ui, s, asks, st, l, &mut out); } }
+            Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { ask_box(ui, s, asks, st, &mut out); } }
         }
         if sub != Subject::None {
             ui.add_space(8.0);
@@ -436,7 +483,7 @@ fn header_project(ui: &mut egui::Ui, snap: &Snapshot, project: &str) { title_lin
 
 fn project_name(snap: &Snapshot, path: &str) -> String { snap.projects.iter().find(|p| p.path == path).map(|p| p.name.clone()).unwrap_or_else(|| path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()) }
 
-fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: &mut HomeState, l: &Layout, out: &mut Vec<HomeAction>) {
+fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: &mut HomeState, out: &mut Vec<HomeAction>) {
     if status_of(s) != Status::Need { return; }
     let ask = asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s));
     let id = s.session_id.clone();
@@ -453,21 +500,18 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
                 if look::button(ui, "Deny", Btn::Normal, true).clicked() { out.push(HomeAction::Deny { chat: id.clone(), request_id: ask.request_id.clone() }); }
             }); }
             AskKind::Question => {
-                // The answer field, its button and the saved prompts share one (wrapping) row.
+                // Only the answer field and its button (the saved prompts are the "Next:" chips above the reply box, `next_chips`:
+                // beside "Answer" they looked like answers).
                 let key = format!("ask:{id}");
-                let project = l.chat(&id).map(|c| c.project.clone()).unwrap_or_default();
-                let save_row = save_prompt_row(&project, &key);
                 let h = look::box_height(ui.ctx(), "ask").unwrap_or(0.0);
                 let mut answer = None;
-                ui.horizontal_wrapped(|ui| {
-                    let w = (ui.available_width() * 0.55).clamp(180.0, 460.0);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 90.0).clamp(140.0, 640.0);
                     let text = st.drafts.entry(key.clone()).or_default();
                     let r = ui.add(egui::TextEdit::multiline(text).id_salt(("home-ask", &id)).desired_rows(1).desired_width(w).min_size(egui::vec2(0.0, h)).hint_text("Your answer…"));
                     look::size_grip(ui, "ask", r.rect, r.rect.height(), false, 30.0, 900.0);
-                    if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Answer")).clicked() { let t = std::mem::take(text); answer = Some(t.trim().to_string()); }
-                    saved_prompt_chips(ui, st, &project, &key);
+                    if ui.add_enabled(!text.trim().is_empty(), egui::Button::new("Answer").min_size(egui::vec2(0.0, 30.0))).clicked() { let t = std::mem::take(text); answer = Some(t.trim().to_string()); }
                 });
-                save_row(ui, st);
                 if let Some(t) = answer { out.push(HomeAction::Answer { chat: id.clone(), request_id: ask.request_id.clone(), text: t }); }
             }
         }
@@ -681,7 +725,8 @@ fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, l: &Layout, chat: &str, out:
     let h = look::box_height(ui.ctx(), "reply").unwrap_or(0.0);
     let ctrl_enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
     let mut send = None;
-    // One row: label, the box, Send. The saved prompts are chips under it.
+    // The "Next:" chips, then one row: label, the box, Send.
+    if let Some(t) = next_chips(ui, &project) { st.drafts.insert(key.clone(), t); }
     ui.horizontal(|ui| {
         look::caps(ui, "Reply", *DIM2);
         let w = (ui.available_width() - 160.0).max(120.0);
@@ -692,7 +737,6 @@ fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, l: &Layout, chat: &str, out:
         let clicked = ui.add_enabled(can, egui::Button::new("Send")).on_hover_text("Ctrl+Enter").clicked();
         if can && (clicked || ctrl_enter) { let t = std::mem::take(text); send = Some(t.trim().to_string()); }
     });
-    ui.horizontal_wrapped(|ui| saved_prompt_chips(ui, st, &project, &key));
     save_row(ui, st);
     if let Some(t) = send { out.push(HomeAction::SendReply { chat: chat.to_string(), text: t }); }
 }
@@ -700,16 +744,25 @@ fn reply_box(ui: &mut egui::Ui, st: &mut HomeState, l: &Layout, chat: &str, out:
 // ---------- saved prompts
 fn prompts_once() { static O: std::sync::Once = std::sync::Once::new(); O.call_once(crate::prompts::init); }
 
-/// The saved-prompt chips of `project`, drawn into the current row: a click fills the box `key` with the prompt text.
-fn saved_prompt_chips(ui: &mut egui::Ui, st: &mut HomeState, project: &str, key: &str) {
+/// "Next:" and the saved prompts of `project` (the layout's project key, `ChatBox::project`) as a wrap of chips, drawn above a reply
+/// box (the chat pane's composer and the inspector's `reply_box`). Nothing at all when there is no project or it has no prompts.
+/// Returns the text of the chip clicked (the caller puts it in its box).
+pub fn next_chips(ui: &mut egui::Ui, project: &str) -> Option<String> {
+    if project.is_empty() { return None; }
     prompts_once();
-    for p in crate::prompts::get(project) { if ui.add(egui::Button::new(RichText::new(&p.label).size(11.5).color(DIM)).fill(PANEL3).corner_radius(10)).on_hover_text(&p.text).clicked() { st.drafts.insert(key.to_string(), p.text.clone()); } }
-}
-
-/// A row of saved-prompt chips above the box `key` (see `saved_prompt_chips`). Returns the "Save as prompt" row (`save_prompt_row`).
-fn prompt_chips(ui: &mut egui::Ui, st: &mut HomeState, project: &str, key: &str) -> impl FnOnce(&mut egui::Ui, &mut HomeState) + use<> {
-    ui.horizontal_wrapped(|ui| saved_prompt_chips(ui, st, project, key));
-    save_prompt_row(project, key)
+    let ps = crate::prompts::get(project);
+    if ps.is_empty() { return None; }
+    let mut hit = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        ui.allocate_ui_with_layout(egui::vec2(0.0, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.label(RichText::new("Next:").size(12.5).color(*DIM2)));
+        for p in &ps {
+            let b = egui::Button::new(RichText::new(&p.label).size(12.5).color(DIM)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, look::white(0.1))).corner_radius(14).min_size(egui::vec2(0.0, 30.0));
+            if ui.add(b).on_hover_text(&p.text).clicked() { hit = Some(p.text.clone()); }
+        }
+    });
+    ui.add_space(6.0);
+    hit
 }
 
 /// The "Save as prompt" row, to draw below the box `key` (it needs the box's current text; the label field lives in `drafts["psave:<key>"]`). No IO on this thread.
@@ -889,5 +942,15 @@ mod tests {
         assert_eq!(Subject::Area { project: "p".into(), area: "a".into() }.plan_key(), Some(("p", "a")));
         assert_eq!(Subject::None.plan_key(), None);
         assert_eq!(draft_key_plan("p", "a"), "plan:p|a");
+    }
+
+    #[test]
+    fn head_facts_line() {
+        let model = crate::util::pretty_model("claude-opus-4-7");
+        assert_eq!(head_facts("Project Hole", "UI and sound", Some("claude-opus-4-7"), Some(5.4), Some("$0.52".into())), format!("Project Hole › UI and sound  ·  {model}  ·  5% ctx  ·  $0.52"));
+        // Unknown parts are left out, and no area means no "›".
+        assert_eq!(head_facts("Clipper", "", None, None, Some("12.4M tokens".into())), "Clipper  ·  12.4M tokens");
+        assert_eq!(head_facts("", "", Some(""), Some(41.6), None), "42% ctx");
+        assert_eq!(head_facts("", "", None, None, None), "");
     }
 }

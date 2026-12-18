@@ -29,32 +29,34 @@ impl Ui {
         let asking_you = chat.as_ref().is_some_and(|c| c.pending.iter().any(|p| !self.answered.contains(&p.request_id))) || s.as_ref().is_some_and(|s| s.level == Level::You);
         let level = if asking_you { Level::You } else if working { Level::Busy } else { s.as_ref().map_or(Level::Done, |s| s.level) };
 
-        // Header: two compact rows shared with the inspector (`home_inspector::chat_head`), then the controls.
+        // Header: one row shared with the inspector (`home_inspector::chat_head`: dot, name, state, tabs, facts, ⋯, ✕), then the controls.
+        let (pname, parea) = cx.l.chat(id).map(|c| (c.project_name.clone(), c.area.clone())).unwrap_or_default();
         egui::Panel::top("dhead").show_separator_line(false).frame(egui::Frame::new()).show(ui, |ui| {
-            let (mut chips, st) = (Vec::new(), if ready_feed { feed.stats.clone() } else { Default::default() });
-            let info = crate::home_inspector::head_info(s.as_ref().and_then(|s| crate::util::chat_spend(s.cost_usd, s.tokens_total)), feed.model.as_deref().filter(|_| ready_feed).or(s.as_ref().and_then(|s| s.model.as_deref())));
-            if let Some(b) = s.as_ref().and_then(|s| s.branch.as_ref()).filter(|_| ui.available_width() > 900.0) { chips.push((format!("branch: {b}"), *ACCENT2)); }
-            if let Some(s) = &s { chips.push((s.label.clone(), level_color(s.level))); }
-            // Time, commands, files changed: the old stat tiles, as one short line (the cost is in `info`, left).
-            let facts = s.as_ref().map(|s| {
+            let st = if ready_feed { feed.stats.clone() } else { Default::default() };
+            let model = feed.model.as_deref().filter(|_| ready_feed).or(s.as_ref().and_then(|s| s.model.as_deref()));
+            let facts = crate::home_inspector::head_facts(&pname, &parea, model, s.as_ref().and_then(|s| s.context_pct), s.as_ref().and_then(|s| crate::util::chat_spend(s.cost_usd, s.tokens_total)));
+            // Branch, time, commands, files changed, folder: the facts' hover.
+            let hover = s.as_ref().map(|s| {
                 let plus = if st.partial { "+" } else { "" };
                 let start = if s.started_at > 0.0 { s.started_at } else { st.first_ts };
                 let end = if working { now_ms() } else { s.last_ts.max(start) }; // stops ticking once Claude is done
                 let mut v = Vec::new();
+                if let Some(b) = s.branch.as_deref().filter(|b| !b.is_empty()) { v.push(format!("branch: {b}")); }
                 if start > 0.0 { v.push(fmt_dur((end - start) / 1000.0)); }
                 if st.commands > 0 { v.push(format!("{}{plus} cmds", st.commands)); }
                 if st.files_changed > 0 { v.push(format!("{}{plus} files", st.files_changed)); }
+                if !s.cwd.is_empty() { v.push(s.cwd.clone()); }
                 crate::home_inspector::join_facts(&v)
             }).unwrap_or_default();
-            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, info, place: "", chips, facts, ctl: Some(self.pane_moves), float: self.pane_float, grab: !self.pane_float && !self.pane_solo };
+            let state = s.as_ref().map(|s| (s.label.clone(), level_color(s.level)));
+            let head = crate::home_inspector::Head { dot: level_color(level), title: &name, state, facts, hover, ctl: Some(self.pane_moves), float: self.pane_float, grab: !self.pane_float && !self.pane_solo };
+            let alive = chat.as_ref().is_some_and(|c| c.alive);
             let out = crate::home_inspector::chat_head(ui, &head, active, |ui| {
-                // The permission mode, short; the full names are in its list.
-                if let Some(c) = &chat {
-                    let short = match c.permission_mode.as_str() { "auto" => "Auto", "manual" => "Ask first", "acceptEdits" => "Edits ok", "plan" => "Plan only", m => m };
-                    egui::ComboBox::from_id_salt("chat_mode").selected_text(short).show_ui(ui, |ui| {
-                        for (v, l) in MODES { if ui.selectable_label(c.permission_mode == v, l).clicked() { self.b.set_chat_mode(id, v); } }
-                    }).response.on_hover_text("Permissions for this chat");
-                }
+                use crate::home_inspector::menu_row;
+                let Some(s) = &s else { return };
+                if menu_row(ui, "Open folder", true) { self.b.open_folder(&s.cwd); }
+                if menu_row(ui, "Copy id", true) { ui.ctx().copy_text(s.session_id.clone()); self.b.toast("Session id copied", false); }
+                if alive && menu_row(ui, "Stop chat (type to it again to pick it back up)", true) { self.b.chat_close(id); }
             });
             // A click on a tab shows it here, in place of the feed ("Chat" brings the feed back); a copy of that tab pulled out
             // earlier comes back with it. A tab's label held down is the start of a possible drag (`dock::Drag`): dropped somewhere,
@@ -72,9 +74,9 @@ impl Ui {
                 None => {}
             }
             self.take_ctl(ctl);
-            // The chat's own controls (model, folders, stop) belong to the Chat tab.
+            // The chat's own controls (model, folders, git) belong to the Chat tab; a live terminal session has none (no empty row then).
             if active.is_some() { return; }
-            if let Some(s) = &s {
+            if let Some(s) = s.as_ref().filter(|s| s.bg_id.is_some() || s.remote_url.is_some() || s.is_our_chat || !s.live) {
                 egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -117,9 +119,6 @@ impl Ui {
                         }
                     }
                     if let Some(cur) = s.branch.clone().filter(|_| s.is_our_chat || !s.live) { self.git_buttons(ui, id, &s.cwd, &cur); }
-                    if button(ui, "📁 Folder", Btn::Ghost, false).on_hover_text(&s.cwd).clicked() { self.b.open_folder(&s.cwd); }
-                    if button(ui, "⧉ Copy id", Btn::Ghost, false).clicked() { ui.ctx().copy_text(s.session_id.clone()); self.b.toast("Session id copied", false); }
-                    if chat.as_ref().is_some_and(|c| c.alive) && button(ui, "Stop chat", Btn::Ghost, false).on_hover_text("Stop this chat's Claude process. Type to it again to pick it back up.").clicked() { self.b.chat_close(id); }
                 });
                 });
             }
@@ -139,13 +138,14 @@ impl Ui {
 
         // Composer + pending prompts at the bottom.
         let under_head = ui.available_height();
+        let project = cx.l.chat(id).map(|c| c.project.clone()).unwrap_or_default();
         egui::Panel::bottom("composer").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 14 })).show(ui, |ui| {
             if let Some(c) = &chat {
                 let pending: Vec<_> = c.pending.iter().filter(|p| !self.answered.contains(&p.request_id)).cloned().collect();
                 if !pending.is_empty() {
                     // Tall prompts (long commands, several questions) scroll here instead of pushing the composer off-screen.
                     // In a low window they stop where the composer needs its room, so nothing is drawn over the header.
-                    let max_h = (ui.ctx().content_rect().height() * 0.5).max(160.0).min(under_head - 130.0).max(100.0);
+                    let max_h = (ui.ctx().content_rect().height() * 0.5).max(160.0).min(under_head - 166.0).max(100.0); // the composer and its "Next:" chips
                     egui::ScrollArea::vertical().id_salt(("pending", id)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                         for p in &pending {
                             self.req_owner.insert(p.request_id.clone(), id.to_string());
@@ -185,7 +185,20 @@ impl Ui {
                 }
             }
             if can_type {
-                if self.composer(ui, id, busy, busy, |_| {}) {
+                // The project's saved prompts as "Next:" chips: a click fills the box.
+                if let Some(t) = crate::home_inspector::next_chips(ui, &project) { self.drafts.insert(id.to_string(), t); self.focus_composer = true; }
+                // The permission mode sits in the box's bar, next to Send, where it takes effect (picked here, applied after the borrow of self).
+                let mode = chat.as_ref().map(|c| c.permission_mode.clone());
+                let mut mode_pick: Option<&str> = None;
+                let sent = self.composer(ui, id, busy, busy, |ui| {
+                    let Some(m) = &mode else { return };
+                    let short = match m.as_str() { "auto" => "Auto", "manual" => "Ask first", "acceptEdits" => "Edits ok", "plan" => "Plan only", m => m };
+                    egui::ComboBox::from_id_salt("chat_mode").selected_text(short).show_ui(ui, |ui| {
+                        for (v, l) in MODES { if ui.selectable_label(m == v, l).clicked() { mode_pick = Some(v); } }
+                    }).response.on_hover_text("Permissions for this chat");
+                });
+                if let Some(v) = mode_pick.filter(|v| mode.as_deref() != Some(*v)) { self.b.set_chat_mode(id, v); }
+                if sent {
                     let text = self.drafts.remove(id).unwrap_or_default();
                     let text = self.with_paths(id, text);
                     let images = self.attach.remove(id).unwrap_or_default();
