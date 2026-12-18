@@ -182,6 +182,8 @@ impl Ui {
                         if rest.trim().is_empty() && images.is_empty() { self.b.toast("Type the message after /now", false); self.drafts.insert(id.to_string(), text); }
                         else { self.b.chat_send_now_interrupting(id, rest.trim(), images, cwd, id); }
                     }
+                    // Busy chat: Enter goes into the running turn with a quick side reply; Ctrl+Enter (or Ctrl+click Send) waits for the turn to end.
+                    else if busy && ui.input(|i| i.modifiers.command) { self.b.chat_queue(id, &text, images, cwd, id); }
                     else { self.b.chat_send(Some(id), &text, images, cwd, None, None, vec![], id); }
                 }
             } else if let Some(s) = &s {
@@ -254,7 +256,9 @@ impl Ui {
                 for (i, m) in feed.feed.iter().enumerate() {
                     let (is_tool, is_user) = (matches!(m.kind, FeedKind::Tool), matches!(m.kind, FeedKind::User));
                     // Tool steps stay tight; text gets air around it, most of it around what the user said.
-                    if i > 0 { ui.add_space(if is_tool && prev_tool { 0.0 } else if is_user || prev_user { 22.0 } else { 10.0 }); }
+                    // A quick side reply (`done` on a Claude line, `Backend::with_asides`) sits close under the message it answers.
+                    let side_reply = m.done && m.kind == FeedKind::Claude && prev_user;
+                    if i > 0 { ui.add_space(if is_tool && prev_tool { 0.0 } else if side_reply { 10.0 } else if is_user || prev_user { 22.0 } else { 10.0 }); }
                     (prev_tool, prev_user) = (is_tool, is_user);
                     let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); let secs = m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied();
                         (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user, secs.map(f64::to_bits)).hash(&mut h); h.finish() };
@@ -299,7 +303,7 @@ impl Ui {
                 // Stays under streaming text too, so the turn's time and tokens are always in view while it works.
                 if working && !asking {
                     ui.add_space(8.0);
-                    let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User);
+                    let turn = feed.feed.iter().rposition(|f| f.kind == FeedKind::User && !f.done); // not a message sent mid-turn (an aside)
                     let since = turn.map(|i| feed.feed[i].ts).filter(|t| *t > 0.0);
                     // Steps this turn; unknown (0, hidden) when the turn started before the loaded part of the feed.
                     let steps = turn.map_or(0, |i| feed.feed[i + 1..].iter().filter(|f| f.kind == FeedKind::Tool).count());

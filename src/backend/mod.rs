@@ -806,13 +806,24 @@ mod tests {
         let got: Vec<(&str, f64)> = feed.iter().map(|f| (f.text.as_str(), f.ts)).collect();
         assert_eq!(got, [("fix the bug", 1000.0), ("Bash", 2000.0), ("how's it going?", 3000.0), ("Going well, running the tests.", 4000.0), ("Edit", 9000.0), ("also add a test", 10_000.0)]);
         assert_eq!(feed[3].kind, FeedKind::Claude);
-        // the transcript shows the message itself (with the link note in front): not added again
+        assert_eq!(feed.iter().map(|f| f.done).collect::<Vec<_>>(), [false, false, true, true, false, true], "aside lines are marked");
+        // the transcript shows the message itself (with the link note in front): not added again, but marked
         let mut feed = vec![it(FeedKind::User, "note\n\nhow's it going?", 3100.0)];
         super::Backend::with_asides(&mut feed, &asides[..1]);
         assert_eq!(feed.iter().filter(|f| f.kind == FeedKind::User).count(), 1);
         assert_eq!(feed.len(), 2);
     }
 
+        assert!(feed[0].done && feed[1].done);
+        // a tool ran between the message and its reply: the reply still sits right under the message
+        let mut feed = vec![it(FeedKind::User, "fix the bug", 1000.0), it(FeedKind::Tool, "Bash", 3500.0)];
+        super::Backend::with_asides(&mut feed, &asides[..1]);
+        assert_eq!(feed.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["fix the bug", "how's it going?", "Going well, running the tests.", "Bash"]);
+        // a second message sent before the first one's reply came: each reply under its own message
+        let two = vec![asides[0].clone(), Aside { id: 3, text: "and the docs".into(), ts: 3500.0, state: AsideState::Done, reply: Some(("Noted.".into(), 5000.0)) }];
+        let mut feed = vec![it(FeedKind::User, "fix the bug", 1000.0)];
+        super::Backend::with_asides(&mut feed, &two);
+        assert_eq!(feed.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["fix the bug", "how's it going?", "Going well, running the tests.", "and the docs", "Noted."]);
     /// The side call: a never-saved fork with nothing it could act with; its JSON answer gives the reply and its cost.
     #[test]
     fn side_call_args_and_answer() {
