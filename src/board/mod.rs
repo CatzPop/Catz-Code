@@ -42,6 +42,8 @@ pub struct Step {
     pub check: Option<String>,
     /// From a `Worktree: yes` line (not part of `body`): run the step's chat in its own git worktree.
     pub worktree: bool,
+    /// From a `Not-before: 2026-12-28` line (not part of `body`): the step doesn't start before 00:00 local time of that day, as yyyymmdd.
+    pub not_before: Option<u32>,
     /// From a strict `Files: src/a.rs, assets/, src/phone.*` line (kept in `body`): the files and folders it edits, lower case with `/`.
     /// None = no line, or a line that isn't only paths (unknown: overlaps every file, and the step keeps the stage rule). `Files: none` = Some(empty).
     pub files: Option<Vec<String>>,
@@ -172,6 +174,10 @@ impl Board {
     }
     /// The steps of `needs(id)` that aren't done (a step that isn't on the board counts as not done).
     fn open_deps(&self, id: u32) -> Vec<u32> { self.needs(id).into_iter().filter(|n| !self.step(*n).is_some_and(|x| x.status == Status::Done)).collect() }
+    /// The to-do step `id` has a `Not-before:` date after `today` (both yyyymmdd): it waits for that day. -> the date.
+    pub fn held_until(&self, id: u32, today: u32) -> Option<u32> { self.step(id).filter(|s| s.status == Status::Todo).and_then(|s| s.not_before).filter(|d| *d > today) }
+    /// Everything step `id` needs is done and its date has come: it could start, and (earlier on the board) holds the files it shares.
+    fn free_on(&self, id: u32, today: u32) -> bool { self.open_deps(id).is_empty() && self.held_until(id, today).is_none() }
     /// The to-do step `id` and step Y share files (at least one of them has a usable list; an unknown list overlaps everything; two steps without
     /// lists keep the stage rule), Y isn't done, and Y holds them: it is `active` (started: [~], or its chat runs / needs you), or it comes earlier
     /// on the board and is `free` (everything it needs is done: of two ready steps that overlap the earlier goes first; a step that can't start
@@ -185,7 +191,7 @@ impl Board {
             .filter(|(i, y, _)| active(*y) || (*i < pos && free(*y))).map(|(_, y, f)| (y, f)).collect()
     }
     /// `holders_with`, with "free" worked out from the board.
-    pub fn holders(&self, id: u32, active: impl Fn(u32) -> bool) -> Vec<(u32, String)> { self.holders_with(id, &active, &|y| self.open_deps(y).is_empty()) }
+    pub fn holders(&self, id: u32, active: impl Fn(u32) -> bool) -> Vec<(u32, String)> { let today = local_today(); self.holders_with(id, &active, &|y| self.free_on(y, today)) }
     /// What step `id` waits on: its open needs, then the steps holding its files ([~] counts as started; `tasks` also counts a running chat).
     pub fn open_needs(&self, id: u32) -> Vec<u32> {
         let mut out = self.open_deps(id);
@@ -211,14 +217,16 @@ impl Board {
     /// The first stage with work left. None when everything is done (or the board is empty).
     pub fn current_stage(&self) -> Option<usize> { (0..self.stages.len()).find(|&i| !self.stage_done(i)) }
     /// Every step's state. `chat(id)` = the latest chat started for that step: its session id and how it's doing.
-    pub fn tasks(&self, chat: impl Fn(u32) -> Option<(String, ChatState)>) -> std::collections::HashMap<u32, Task> {
+    pub fn tasks(&self, chat: impl Fn(u32) -> Option<(String, ChatState)>) -> std::collections::HashMap<u32, Task> { self.tasks_on(chat, local_today()) }
+    /// `tasks` on day `today` (yyyymmdd): a to-do step whose `Not-before:` date is still to come waits, and holds no files.
+    pub fn tasks_on(&self, chat: impl Fn(u32) -> Option<(String, ChatState)>, today: u32) -> std::collections::HashMap<u32, Task> {
         let chats: std::collections::HashMap<u32, (String, ChatState)> = self.steps.iter().filter_map(|s| chat(s.id).map(|c| (s.id, c))).collect();
         // A step holds its files while it is [~] or its chat runs / needs you (also in the moment before the heading turns [~]).
         let active = |id: u32| self.step(id).is_some_and(|s| s.status == Status::Working) || chats.get(&id).is_some_and(|c| matches!(c.1, ChatState::Busy | ChatState::NeedsYou));
-        let free: std::collections::HashSet<u32> = self.steps.iter().map(|s| s.id).filter(|id| self.open_deps(*id).is_empty()).collect();
+        let free: std::collections::HashSet<u32> = self.steps.iter().map(|s| s.id).filter(|id| self.free_on(*id, today)).collect();
         self.steps.iter().map(|s| {
             let c = chats.get(&s.id);
-            let locked = !self.open_deps(s.id).is_empty() || !self.holders_with(s.id, &active, &|y| free.contains(&y)).is_empty();
+            let locked = !free.contains(&s.id) || !self.holders_with(s.id, &active, &|y| free.contains(&y)).is_empty();
             (s.id, Task { state: task_state(s.status, locked, c.map(|x| x.1)), session: c.map(|x| x.0.clone()) })
         }).collect()
     }
@@ -237,6 +245,21 @@ pub use selftest::selftest;
 #[allow(dead_code)] // for the board view and step prompts, which show the cap
 pub const DEFAULT_CONTEXT_CAP: u64 = 150_000;
 
+/// Today's local date as yyyymmdd (what `Not-before:` dates are compared with).
+pub fn local_today() -> u32 {
+    let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+    st.wYear as u32 * 10_000 + st.wMonth as u32 * 100 + st.wDay as u32
+}
+
+/// A yyyymmdd date for a card: "Dec 28", with the year when it isn't `today`'s ("Jan 3 2028").
+pub fn date_text(d: u32, today: u32) -> String {
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (y, m, day) = (d / 10_000, (d / 100 % 100) as usize, d % 100);
+    let mon = M.get(m.wrapping_sub(1)).copied().unwrap_or("?");
+    if y == today / 10_000 { format!("{mon} {day}") } else { format!("{mon} {day} {y}") }
+}
+
 pub fn path_for(project: &str) -> PathBuf { Path::new(project).join(REL_PATH) }
 
 /// The format, as told to Claude when it plans a board or is asked about one.
@@ -254,6 +277,7 @@ Every step also has an `Effort: low|medium|high|xhigh` line (any line of its tex
 Optional: `Check: <shell command>` in the board's notes (above the first step) is the check run for every step; the same line in a step overrides it for that step; `Check: none` skips it. `Worktree: yes` on a step runs its chat in its own git worktree. Neither line is part of the step's prompt. For a slow check that builds and runs the project, `Checks: shared` in the notes makes the checks take turns, one run standing for every step that waits with the same command (so put one `Check:` line in the notes, none on the steps), and `Check-timeout: 25m` there sets how long a check may run (without it 10 minutes; a shared check that has passed before gets three times its usual time, up to an hour).
 
 Optional: `Needs: 3, 5` (any line of the step's text, not the last) lists the steps whose finished result this one uses: they must be done before it starts. It is the only way to say that: sharing files is not a need (the `Files:` lines handle that), so a step with a readable `Files:` line and no `Needs:` line can start at once. Without it, a step with no readable `Files:` line waits for every step of the stages before its own; when it really needs only some of them, write the line (`Needs: none` = it can start at once). Ids must exist and not wait on each other.\n\n\
+Optional: `Not-before: 2026-12-28` (YYYY-MM-DD, any line of the step's text, not the last) holds the step until 00:00 local time of that day, for work that must wait for a date (measure after a week): until then the board shows it as waiting and doesn't start it, and its stage isn't done. Steps that don't need it are not held up (as with `Needs:`, a step without a readable `Files:` line waits for every step of the stages before its own). It is not part of the step's prompt. A date that can't be read is a board error.\n\n\
 Every step ends with `Area: <name>` as its last line (after any `Model:` line): the area of the project its chat is filed under. Use one of the project's existing areas; a new name creates one.\n\n\
 Keep it short: about 3-8 lines per step and a few lines of notes. A step is a pointer, not a spec; implementation detail the next session can find in the code or plan itself stays out. \
 Status goes in the brackets: [ ] to do, [~] in progress, [x] done. \
@@ -650,6 +674,43 @@ Check: x
             assert!(with_status(bad, 1, Status::Working).is_err());
             assert!(b.tasks(|_| None).values().all(|t| t.state == TaskState::Waiting), "never ready: {bad:?}");
         }
+    }
+
+    #[test]
+    fn not_before_line_parses_and_leaves_the_prompt() {
+        for (l, v) in [("Not-before: 2026-12-28", Some(Some(20261228))), ("**Not-before:** `2028-02-29`.", Some(Some(20280229))), ("not-BEFORE:2027-01-03", Some(Some(20270103))),
+            ("Not-before: 2027-02-29", Some(None)), ("Not-before: 2026-13-01", Some(None)), ("Not-before: 2026-12-00", Some(None)), ("Not-before: Dec 28", Some(None)), ("Not-before: 2026-1-5", Some(None)), ("Not-before:", Some(None)),
+            ("Not before 2026-12-28", None), ("A `Not-before: 2026-12-28` line", None)] {
+            assert_eq!(parse::not_before_line(l), v, "{l:?}");
+        }
+        let b = parse("# Feature 1: A\n## [ ] 1. a\nDo it.\nNot-before: 2026-12-28\nArea: X\n## [ ] 2. b\nNot-before: 28/12/2026\nArea: X\n");
+        assert_eq!((b.steps[0].not_before, b.steps[0].body.as_str()), (Some(20261228), "Do it."));
+        assert_eq!(b.steps[1].not_before, None);
+        assert!(b.errors.iter().any(|e| e.contains("Step 1.2 has a Not-before: date that can't be read")), "{:?}", b.errors);
+        assert!(with_status(&b.raw, 1001, Status::Working).is_err(), "a bad date blocks the board like a bad Needs: id");
+    }
+
+    #[test]
+    fn a_step_waits_for_its_not_before_date() {
+        // 2 is dated and earlier on the board than 3, which shares its file; 4 needs 2; 5 has no Files: line in the stage after.
+        let raw = "# Stage 1: A\n## [ ] 1. a\nFiles: src/a.rs\n## [ ] 2. b\nNot-before: 2026-12-28\nFiles: src/b.rs\n## [ ] 3. c\nFiles: src/b.rs\n## [ ] 4. d\nNeeds: 2\nFiles: src/d.rs\n# Stage 2: B\n## [ ] 5. e\n## [ ] 6. f\nFiles: src/f.rs\n";
+        let b = parse(raw);
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let st = |today: u32| { let t = b.tasks_on(|_| None, today); [1, 2, 3, 4, 5, 6].map(|i| t[&i].state) };
+        use TaskState::{Ready as R, Waiting as W};
+        // Before the day: 2 waits and holds no files (3 goes), 4 waits with it, 5 keeps the stage rule, 6 goes.
+        assert_eq!(st(20261227), [R, W, R, W, W, R]);
+        assert_eq!(b.held_until(2, 20261227), Some(20261228));
+        // From 00:00 of that day: 2 is ready, and the earlier of 2 and 3 (sharing src/b.rs) goes first.
+        assert_eq!(st(20261228), [R, R, W, W, W, R]);
+        assert_eq!(b.held_until(2, 20261228), None);
+        // A started or finished step isn't held by its date; its stage isn't done until it is.
+        let done = parse(&with_status(&with_status(&with_status(raw, 1, Status::Done).unwrap(), 3, Status::Done).unwrap(), 4, Status::Done).unwrap());
+        assert!(!done.stage_done(0));
+        let working = parse(&with_status(raw, 2, Status::Working).unwrap());
+        assert_eq!(working.held_until(2, 20261227), None);
+        assert_eq!(date_text(20261228, 20261218), "Dec 28");
+        assert_eq!(date_text(20270103, 20261218), "Jan 3 2027");
     }
 
     #[test]
