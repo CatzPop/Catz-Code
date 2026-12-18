@@ -388,7 +388,8 @@ impl Chat {
     /// boundary and answers it in its final message, and an `Aside` records it for a quick side reply. true = it went into a
     /// running turn (start a side call). Not mid-turn: a plain `send`.
     pub fn inject(&mut self, content: Value, text: &str) -> Result<bool, String> {
-        if !self.busy { return self.send(content).map(|_| false); }
+        // A credit chat past the month's cap adds nothing to a turn on the key: it waits in the queue like before.
+        if !self.busy || (self.credit && self.cap_hit) { return self.send(content).map(|_| false); }
         if !self.write(&json!({ "type": "user", "message": { "role": "user", "content": content } })) {
             return Err("Claude for this chat has stopped. Send again to restart it.".into());
         }
@@ -1017,7 +1018,13 @@ mod tests {
         c.busy = true; c.inject(json!("q"), "q").unwrap();
         let d = c.take_aside().unwrap(); c.aside_answered(&d.ids, None);
         assert!(c.asides.last().is_some_and(|x| x.state == AsideState::Done && x.reply.is_none()));
+        // a credit chat past the cap, mid-turn (a turn Claude started on its own): queued, nothing more on the key
+        let _ = sent(&rx);
+        c.busy = true; c.credit = true; c.cap_hit = true;
+        assert_eq!(c.inject(json!("more"), "more"), Ok(false));
+        assert!(c.queue.len() == 1 && sent(&rx) == 0);
         // ended chat: nothing to write to
+        c.credit = false; c.cap_hit = false;
         c.out = None;
         assert!(c.inject(json!("x"), "x").is_err());
     }
