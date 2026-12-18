@@ -52,7 +52,8 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     let raw = match which {
         "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",
         "board-bad" => "# Board: Space shooter\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [ ] 2. Player ship\nWASD movement, screen bounds.\n\n## [ ] 2. Shooting\nSpace fires bullets.\n\n## [?] 3. Enemies\nWaves.\n",
-        _ => "# Board: Space shooter\nA small top-down shooter in Rust + macroquad.\nChecks: shared\nCheck-timeout: 25m\n\n# Stage 1: Setup\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [x] 2. Player ship with WASD movement inside the screen bounds\nWASD movement, screen bounds.\n\n# Stage 2: Gameplay\n## [x] 3. Shooting\nNeeds: 1\nSpace fires bullets; bullets despawn off screen.\n\n## [~] 4. Enemies in waves that speed up as the score climbs\nNeeds: 3\nSpawn enemies in waves that speed up. Done when wave 5 is clearly faster than wave 1.\n\n## [~] 5. Collisions between bullets, enemies and the player, with hit boxes that match the sprites\nNeeds: 3\nCircle hit boxes sized from the sprites.\n\n## [~] 6. Sound effects\nNeeds: 3\nShoot, hit and explode sounds.\n\n## [~] 7. Particle explosions\nNeeds: 3\nA burst of fading squares when an enemy dies.\n\n## [~] 8. Power-ups\nNeeds: 1\nRapid fire and a shield, dropped by every tenth enemy.\n\n## [ ] 9. Boss fight\nAgent: game-designer\nNeeds: 4, 5, 7\nA boss every five waves.\n\n## [~] 12. High-score table\nNeeds: 3\nKeep the ten best scores in a file.\n\n## [~] 13. Pause menu\nNeeds: 3\nEsc pauses; resume and quit.\n\n# Stage 3: Finish\n## [ ] 10. Score and game over\nAgent: investigator\nNeeds: 2\nScore top-left, game-over screen with restart.\n\n## [ ] 11. Title screen\nNeeds: 9\nStart screen with the controls.\n",
+        // Steps 1-2 sit above every feature heading (an older plan); the rest is `# Feature 1`, numbered from 1 again (ids 1001..).
+        _ => "# Board: Space shooter\nA small top-down shooter in Rust + macroquad.\nChecks: shared\nCheck-timeout: 25m\n\n# Stage 1: Setup\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [x] 2. Player ship with WASD movement inside the screen bounds\nWASD movement, screen bounds.\n\n# Feature 1: Gameplay\nShooting, enemies and the screens around a run.\n\n# Stage 1: Core\n## [x] 1. Shooting\nNeeds: 0.1\nSpace fires bullets; bullets despawn off screen.\n\n## [~] 2. Enemies in waves that speed up as the score climbs\nNeeds: 1\nSpawn enemies in waves that speed up. Done when wave 5 is clearly faster than wave 1.\n\n## [~] 3. Collisions between bullets, enemies and the player, with hit boxes that match the sprites\nNeeds: 1\nCircle hit boxes sized from the sprites.\n\n## [~] 4. Sound effects\nNeeds: 1\nShoot, hit and explode sounds.\n\n## [~] 5. Particle explosions\nNeeds: 1\nA burst of fading squares when an enemy dies.\n\n## [~] 6. Power-ups\nNeeds: 0.1\nRapid fire and a shield, dropped by every tenth enemy.\n\n## [ ] 7. Boss fight\nAgent: game-designer\nNeeds: 2, 3, 5\nA boss every five waves.\n\n## [~] 10. High-score table\nNeeds: 1\nKeep the ten best scores in a file.\n\n## [~] 11. Pause menu\nNeeds: 1\nEsc pauses; resume and quit.\n\n# Stage 2: Finish\n## [ ] 8. Score and game over\nAgent: investigator\nNeeds: 0.2\nScore top-left, game-over screen with restart.\n\n## [ ] 9. Title screen\nNeeds: 7\nStart screen with the controls.\n",
     };
     // `board-long`: the real-life case of a long board planned one step per stage.
     let long: String = std::iter::once("# Board: Space trader\nA long board, planned one step per stage.\n".to_string()).chain((1..=30).map(|i| format!("\n# Stage {i}: Part {i}\n## [{}] {i}. Step number {i} of the plan\nWhat a fresh chat needs for step {i}.\n", if i <= 22 { 'x' } else if i == 23 { '~' } else { ' ' }))).collect();
@@ -60,18 +61,19 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     let b = parse(raw);
     let mut tasks = b.tasks(|_| None);
     if which == "board-long" { tasks.insert(23, Task { state: T::Running, session: Some("demo-23".into()) }); }
-    if which == "board" { for (id, state) in [(4, T::Running), (5, T::Paused), (6, T::NeedsYou), (7, T::Failed), (8, T::Check), (12, T::Check), (13, T::Check)] { tasks.insert(id, Task { state, session: Some(format!("demo-{id}")) }); } }
+    // The demo sessions keep their old names (demo-4 = step 1.2): `--demo many` fills in sessions demo-0..20.
+    if which == "board" { for (sess, id, state) in [(4, 1002, T::Running), (5, 1003, T::Paused), (6, 1004, T::NeedsYou), (7, 1005, T::Failed), (8, 1006, T::Check), (12, 1010, T::Check), (13, 1011, T::Check)] { tasks.insert(id, Task { state, session: Some(format!("demo-{sess}")) }); } }
     snap.board_tasks.insert(p.clone(), tasks);
     snap.board_auto = Default::default();
     if which == "board" {
         let until = now_ms() + 47.0 * 60e3;
         snap.board_auto.on.insert(p.clone());
         snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) });
-        snap.board_auto.held.insert(p.clone(), vec![9]);
-        snap.board_auto.resume_at.insert(p.clone(), [(5, until)].into());
-        // The helpers' notes: step 8's chat and the stage it is in.
+        snap.board_auto.held.insert(p.clone(), vec![1007]);
+        snap.board_auto.resume_at.insert(p.clone(), [(1003, until)].into());
+        // The helpers' notes: step 1.6's chat and the stage it is in.
         if let Some(s) = snap.sessions.iter_mut().find(|s| s.session_id == "demo-8") { s.recap = Some("Added rapid fire and the shield as drops; every tenth enemy leaves one.\ncargo test passes (14 tests).\nThe wave timer in the drop code is still a stub.".into()); }
-        if let Some(i) = b.stage_of(8) { snap.board_auto.wraps.insert(p.clone(), HashMap::from([(crate::board::stage_key(&b, i), "Shooting, collisions and power-ups are in; score counts up.\nNot tried by hand: power-up pickup while the shield is up.\nThe next stage needs the wave timer finished before the boss fight.".to_string())])); }
+        if let Some(i) = b.stage_of(1006) { snap.board_auto.wraps.insert(p.clone(), HashMap::from([(crate::board::stage_key(&b, i), "Shooting, collisions and power-ups are in; score counts up.\nNot tried by hand: power-up pickup while the shield is up.\nThe next stage needs the wave timer finished before the boss fight.".to_string())])); }
     }
     snap.board_auto.checks.clear();
     if which == "board" {
@@ -79,10 +81,10 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
         let mk = |phase, effort: &str, fixes, retries, result: Option<CheckResult>| StepCheck { phase, attempt: Attempt { effort: Some(effort.into()), model: None, fixes, reruns: 0, asks: 0 }, retries, command: "cargo test".into(), result, at: now_ms() };
         let fail = CheckResult { outcome: Outcome::Exited(101), tail: "running 12 tests\ntest enemy::wave_speed ... FAILED\n\nfailures:\n    enemy::wave_speed\n\nthread 'enemy::wave_speed' panicked at src/enemy.rs:48:9:\nassertion `left == right` failed\n  left: 1.0\n right: 1.6".into(), files: vec!["src/enemy.rs".into()] };
         let ok = CheckResult { outcome: Outcome::Exited(0), tail: "test result: ok. 12 passed".into(), files: vec![] };
-        snap.board_auto.checks.insert(p.clone(), HashMap::from([(4, mk(P::Running, "high", 0, 0, None)), (7, mk(P::Fixing, "medium", 1, 0, Some(fail.clone()))), (8, mk(P::Paused(format!("{}its last message says the wave timer is still a stub", crate::gate::REVIEW_SAYS)), "xhigh", 0, 0, None)), (3, mk(P::Passed, "medium", 0, 0, Some(ok))),
-            // `Checks: shared`: one run under way that stands for steps 4 and 12; step 13's check (another command) waits its turn.
-            (12, mk(P::Running, "medium", 0, 0, None)), (13, StepCheck { command: "cargo clippy".into(), ..mk(P::Queued, "low", 0, 0, None) })]));
-        snap.board_auto.runs.insert(p.clone(), CheckRun { steps: vec![4, 12], started: now_ms() - 6.3 * 60e3, usual: Some(8 * 60), limit: 25 * 60, overdue: false });
+        snap.board_auto.checks.insert(p.clone(), HashMap::from([(1002, mk(P::Running, "high", 0, 0, None)), (1005, mk(P::Fixing, "medium", 1, 0, Some(fail.clone()))), (1006, mk(P::Paused(format!("{}its last message says the wave timer is still a stub", crate::gate::REVIEW_SAYS)), "xhigh", 0, 0, None)), (1001, mk(P::Passed, "medium", 0, 0, Some(ok))),
+            // `Checks: shared`: one run under way that stands for steps 1.2 and 1.10; step 1.11's check (another command) waits its turn.
+            (1010, mk(P::Running, "medium", 0, 0, None)), (1011, StepCheck { command: "cargo clippy".into(), ..mk(P::Queued, "low", 0, 0, None) })]));
+        snap.board_auto.runs.insert(p.clone(), CheckRun { steps: vec![1002, 1010], started: now_ms() - 6.3 * 60e3, usual: Some(8 * 60), limit: 25 * 60, overdue: false });
     }
     snap.agents.insert(p.clone(), vec!["code-reviewer".into(), "game-designer".into()]);
     snap.boards.insert(p, Arc::new(b));

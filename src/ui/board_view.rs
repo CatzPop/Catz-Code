@@ -170,7 +170,7 @@ impl Ui {
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
                 T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, YOU),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), *DIM),
-                T::Waiting => (format!("Waits on {}", b.waits_on(id, |y| b.is_working(y))), *DIM2),
+                T::Waiting => (format!("Waits on {}", waits_on(b, id)), *DIM2),
                 _ => (String::new(), *DIM),
             };
             let mut acts: Vec<(&'static str, Btn, Act, &'static str)> = match ts {
@@ -267,6 +267,28 @@ impl Ui {
                 });
             });
         });
+        // One heading per `# Feature`: its number, title and progress. A click picks its first step not done; a finished feature goes quiet.
+        if !b.features.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(16.0, 4.0);
+                for f in &b.features {
+                    let ids: Vec<u32> = b.steps.iter().filter(|s| b.feature_of(s.id).is_some_and(|x| x.num == f.num)).map(|s| s.id).collect();
+                    let fd = ids.iter().filter(|id| b.step(**id).is_some_and(|s| s.status == crate::board::Status::Done)).count();
+                    let all = !ids.is_empty() && fd == ids.len();
+                    let mut job = egui::text::LayoutJob::default();
+                    let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { font_id: font, color, ..Default::default() };
+                    job.append(&format!("{}  ", f.num), 0.0, fmt(egui::FontId::proportional(12.0), *DIM2));
+                    job.append(if f.title.is_empty() { "Feature" } else { f.title.as_str() }, 0.0, fmt(semibold(12.5), if all { *DIM } else { *TEXT }));
+                    job.append(&format!("  {fd}/{}", ids.len()), 0.0, fmt(egui::FontId::proportional(12.0), if all { OK } else { *DIM }));
+                    let r = ui.add(egui::Label::new(job).sense(Sense::click()));
+                    let tip = if f.note.trim().is_empty() { format!("Feature {}: {fd} of {} steps done", f.num, ids.len()) } else { format!("Feature {}: {fd} of {} steps done\n\n{}", f.num, ids.len(), f.note.trim()) };
+                    if r.on_hover_text(tip).clicked() {
+                        if let Some(id) = ids.iter().copied().find(|id| state(*id) != T::Done).or(ids.first().copied()) { self.board_pick.insert(p.path.clone(), id); }
+                    }
+                }
+            });
+        }
         match tool {
             Some("close") => {
                 if auto_on { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
@@ -441,7 +463,7 @@ impl Ui {
                 let c = n.center + o;
                 let r = ui.interact(n.hit.translate(o), ui.id().with(("metro", n.id)), Sense::click());
                 if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                if r.clone().on_hover_text(format!("{}. {}", st.id, st.title)).clicked() { clicked = Some(n.id); }
+                if r.clone().on_hover_text(match feature_line(b, st.id) { Some(f) => format!("{}. {}\n{f}", b.step_ref(st.id), st.title), None => format!("{}. {}", b.step_ref(st.id), st.title) }).clicked() { clicked = Some(n.id); }
                 // Ring
                 if pick == Some(n.id) { painter.circle_stroke(c, 11.5, Stroke::new(2.0, white(0.35))); }
                 match ts {
@@ -456,7 +478,7 @@ impl Ui {
                 // Name above
                 let quiet = matches!(ts, T::Done | T::Waiting);
                 let mut job = egui::text::LayoutJob::default();
-                job.append(&format!("{}  ", st.id), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: d(*DIM2), ..Default::default() });
+                job.append(&format!("{}  ", b.step_ref(st.id)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: d(*DIM2), ..Default::default() });
                 job.append(&st.title, 0.0, egui::TextFormat { font_id: if quiet { egui::FontId::proportional(12.5) } else { semibold(12.5) }, color: d(if quiet { *DIM } else { *TEXT }), ..Default::default() });
                 let spent = snap.tokens.step_total(&p.path, n.id);
                 if spent > 0 { job.append(&format!("  {}", crate::util::fmt_tokens(spent)), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(11.0), color: d(*DIM2), ..Default::default() }); }
@@ -475,7 +497,7 @@ impl Ui {
                     let budget = n.below_w - lead.size().x - 8.0;
                     let mut best: (Vec<(String, Color32)>, usize) = (vec![], 0);
                     for cutn in [18usize, 8, 0] {
-                        let chips: Vec<(String, Color32)> = open.iter().take(4).map(|(x, f)| (match f { Some(f) if cutn > 0 => format!("{x}: {}", cut(f, cutn)), _ => x.to_string() }, task_color(state(*x)))).collect();
+                        let chips: Vec<(String, Color32)> = open.iter().take(4).map(|(x, f)| (match f { Some(f) if cutn > 0 => format!("{}: {}", b.step_ref(*x), cut(f, cutn)), _ => b.step_ref(*x) }, task_color(state(*x)))).collect();
                         let (mut acc, mut k) = (0.0, 0);
                         for (i, (s, _)) in chips.iter().enumerate() {
                             let w = painter.layout_no_wrap(s.clone(), semibold(11.0), *DIM).size().x + 14.0;
@@ -541,6 +563,8 @@ impl Ui {
     pub(super) fn board_detail(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, st: &crate::board::Step, ts: crate::board::TaskState, note: &str, note_col: Color32, acts: &[(&'static str, Btn, BoardAct, &'static str)], writable: bool, hit: &mut Option<(u32, BoardAct)>) {
         use {crate::board::TaskState as T, BoardAct as Act};
         let pending = |id: u32| crate::board::check_pending(ts, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
+        let bd = snap.boards.get(&p.path).map(|b| b.as_ref());
+        let sref = |id: u32| bd.map_or_else(|| id.to_string(), |b| b.step_ref(id));
         ui.add_space(6.0);
         egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, alpha(*ACCENT, 0.45))).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 10)).outer_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -558,7 +582,10 @@ impl Ui {
                         ui.vertical(|ui| { ui.add_space(2.0); task_glyph(ui, ts); });
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 5.0;
-                            ui.add(egui::Label::new(RichText::new(format!("{}. {}", st.id, st.title)).font(semibold(15.0)).color(TEXT)).wrap());
+                            // "Quick replies 2/5" over the title of a step in a `# Feature`; the title starts with the number as written ("2. ...").
+                            if let Some(f) = bd.and_then(|b| feature_line(b, st.id)) { ui.label(RichText::new(f).font(semibold(11.5)).color(DIM)); }
+                            let num = bd.map_or_else(|| st.id.to_string(), |b| b.step_ref(st.id));
+                            ui.add(egui::Label::new(RichText::new(format!("{num}. {}", st.title)).font(semibold(15.0)).color(TEXT)).wrap());
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 if pending(st.id) { pill(ui, "checking", BUSY, true); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
@@ -622,10 +649,10 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(format!("`{}`", g.command)).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
-                    if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms())).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
-                    else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r)).size(12.0).color(DIM)); }
+                    if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms(), &sref)).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
+                    else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r, &sref)).size(12.0).color(DIM)); }
                     // No run under way and it still waits: a step is fixing a failed check, and the next run starts when that fix is in.
-                    else if let (P::Queued, false, Some(fixing)) = (&g.phase, st.worktree, snap.board_auto.fix_holds.get(&p.path)) { ui.label(RichText::new(format!("Waits until the fix in {} is in", step_list(fixing))).size(12.0).color(DIM)); }
+                    else if let (P::Queued, false, Some(fixing)) = (&g.phase, st.worktree, snap.board_auto.fix_holds.get(&p.path)) { ui.label(RichText::new(format!("Waits until the fix in {} is in", step_list(fixing, &sref))).size(12.0).color(DIM)); }
                     if let Some(r) = g.result.as_ref().filter(|_| !g.command.is_empty()) {
                         let what = match &r.outcome { crate::gate::Outcome::Exited(0) => "exit 0".to_string(), crate::gate::Outcome::Exited(c) => format!("exit {c}"), crate::gate::Outcome::TimedOut => "timed out".to_string(), crate::gate::Outcome::NotStarted(e) => format!("could not start: {e}") };
                         ui.label(RichText::new(format!("Last run: {what}")).size(12.0).color(DIM));
@@ -649,7 +676,7 @@ impl Ui {
                 ui.add_space(8.0);
                 egui::Frame::new().fill(alpha(BAD, 0.08)).stroke(Stroke::new(1.0, alpha(BAD, 0.35))).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Delete step {}? It's removed from BOARD.md.", st.id)).font(semibold(12.5)).color(BAD));
+                        ui.label(RichText::new(match bd.and_then(|b| feature_line(b, st.id)) { Some(f) => format!("Delete step {} ({f})? It's removed from BOARD.md.", sref(st.id)), None => format!("Delete step {}? It's removed from BOARD.md.", sref(st.id)) }).font(semibold(12.5)).color(BAD));
                         if button(ui, "Delete", Btn::Normal, true).clicked() { self.b.board_delete(&p.path, st.id); self.board_pick.remove(&p.path); self.board_del = None; }
                         if button(ui, "Cancel", Btn::Ghost, true).clicked() { self.board_del = None; }
                     });
@@ -684,16 +711,24 @@ pub fn worktree_merge(st: &crate::board::Step, g: Option<&crate::board::StepChec
 /// Seconds as whole minutes for the check lines ("6 min"); under a minute says so.
 fn mins(secs: f64) -> String { if secs < 60.0 { "under a minute".into() } else { format!("{} min", (secs / 60.0) as u64) } }
 
-/// "step 4" / "steps 4, 7".
-fn step_list(ids: &[u32]) -> String { format!("step{} {}", if ids.len() == 1 { "" } else { "s" }, ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")) }
+/// "step 4" / "steps 4, 7.2": each id as written in BOARD.md (`r` = `Board::step_ref`).
+fn step_list(ids: &[u32], r: &dyn Fn(u32) -> String) -> String { format!("step{} {}", if ids.len() == 1 { "" } else { "s" }, ids.iter().map(|i| r(*i)).collect::<Vec<_>>().join(", ")) }
+
+/// "Quick replies 2/5" for a step under a `# Feature` heading; None for a step above every feature heading (its number says it all).
+fn feature_line(b: &crate::board::Board, id: u32) -> Option<String> { b.feature_of(id).map(|_| b.step_label(id)) }
+
+/// `Board::waits_on` with the steps as written in BOARD.md ("7.1, 0.124: src/a.rs" reads "7.1, 124: src/a.rs"); the internal id never shows.
+fn waits_on(b: &crate::board::Board, id: u32) -> String {
+    b.waits_list(id, |y| b.is_working(y)).iter().map(|(y, f)| match f { Some(f) => format!("{}: {f}", b.step_ref(*y)), None => b.step_ref(*y) }).collect::<Vec<_>>().join(", ")
+}
 
 /// The line under "Check running" on a `Checks: shared` board, for step `id` that the run stands for: which steps share the run
 /// (left out when it is this step alone), how long it has run, how long it usually takes (once a run has passed) and when it is stopped.
-fn run_line(run: &CheckRun, id: u32, now: f64) -> String {
+fn run_line(run: &CheckRun, id: u32, now: f64, r: &dyn Fn(u32) -> String) -> String {
     let mut parts: Vec<String> = Vec::new();
     // "about under a minute" reads wrong: a short check is just "under a minute".
     let about = |u: u32| if u < 60 { "" } else { "about " };
-    if run.steps.iter().any(|s| *s != id) { parts.push(format!("One run for {}", step_list(&run.steps))); }
+    if run.steps.iter().any(|s| *s != id) { parts.push(format!("One run for {}", step_list(&run.steps, r))); }
     parts.push(format!("{} so far", mins((now - run.started).max(0.0) / 1000.0)));
     match run.usual { Some(u) if run.overdue => parts.push(format!("longer than usual ({}{})", about(u), mins(u as f64))), Some(u) => parts.push(format!("usually {}{}", about(u), mins(u as f64))), None if run.overdue => parts.push("longer than usual".into()), None => {} }
     parts.push(format!("stopped at {}", mins(run.limit as f64)));
@@ -701,7 +736,7 @@ fn run_line(run: &CheckRun, id: u32, now: f64) -> String {
 }
 
 /// What a step whose check waits its turn waits on, while another run is under way.
-fn wait_line(run: &CheckRun) -> String { format!("Waits for the check of {} to finish", step_list(&run.steps)) }
+fn wait_line(run: &CheckRun, r: &dyn Fn(u32) -> String) -> String { format!("Waits for the check of {} to finish", step_list(&run.steps, r)) }
 
 /// What a button on a board step does.
 #[derive(Clone, Copy)]
@@ -714,27 +749,42 @@ mod tests {
         use super::run_line;
         let now = 1_000_000_000.0;
         let run = |steps: &[u32], ago_s: f64, usual, overdue| crate::backend::CheckRun { steps: steps.to_vec(), started: now - ago_s * 1000.0, usual, limit: 25 * 60, overdue };
+        let n = |i: u32| i.to_string();
         // Several steps share the run.
-        assert_eq!(run_line(&run(&[4, 7], 6.0 * 60.0 + 20.0, Some(8 * 60), false), 4, now), "One run for steps 4, 7 · 6 min so far · usually about 8 min · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4, 7], 6.0 * 60.0 + 20.0, Some(8 * 60), false), 4, now, &n), "One run for steps 4, 7 · 6 min so far · usually about 8 min · stopped at 25 min");
         // This step alone: just the times.
-        assert_eq!(run_line(&run(&[4], 6.0 * 60.0, Some(8 * 60), false), 4, now), "6 min so far · usually about 8 min · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], 6.0 * 60.0, Some(8 * 60), false), 4, now, &n), "6 min so far · usually about 8 min · stopped at 25 min");
         // No passing run yet: nothing to compare with.
-        assert_eq!(run_line(&run(&[4], 30.0, None, false), 4, now), "under a minute so far · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], 30.0, None, false), 4, now, &n), "under a minute so far · stopped at 25 min");
         // Well past the usual time.
-        assert_eq!(run_line(&run(&[4, 7], 19.0 * 60.0, Some(8 * 60), true), 7, now), "One run for steps 4, 7 · 19 min so far · longer than usual (about 8 min) · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4, 7], 19.0 * 60.0, Some(8 * 60), true), 7, now, &n), "One run for steps 4, 7 · 19 min so far · longer than usual (about 8 min) · stopped at 25 min");
         // A check that takes seconds, and one past its time with nothing to compare with.
-        assert_eq!(run_line(&run(&[4], 30.0, Some(40), false), 4, now), "under a minute so far · usually under a minute · stopped at 25 min");
-        assert_eq!(run_line(&run(&[4], 3.0 * 60.0, Some(40), true), 4, now), "3 min so far · longer than usual (under a minute) · stopped at 25 min");
-        assert_eq!(run_line(&run(&[4], 3.0 * 60.0, None, true), 4, now), "3 min so far · longer than usual · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], 30.0, Some(40), false), 4, now, &n), "under a minute so far · usually under a minute · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], 3.0 * 60.0, Some(40), true), 4, now, &n), "3 min so far · longer than usual (under a minute) · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], 3.0 * 60.0, None, true), 4, now, &n), "3 min so far · longer than usual · stopped at 25 min");
         // A clock that went back never shows a negative time.
-        assert_eq!(run_line(&run(&[4], -90.0, None, false), 4, now), "under a minute so far · stopped at 25 min");
+        assert_eq!(run_line(&run(&[4], -90.0, None, false), 4, now, &n), "under a minute so far · stopped at 25 min");
     }
 
     #[test]
     fn wait_line_texts() {
         let run = |steps: &[u32]| crate::backend::CheckRun { steps: steps.to_vec(), started: 0.0, usual: None, limit: 600, overdue: false };
-        assert_eq!(super::wait_line(&run(&[4, 7])), "Waits for the check of steps 4, 7 to finish");
-        assert_eq!(super::wait_line(&run(&[4])), "Waits for the check of step 4 to finish");
+        let n = |i: u32| i.to_string();
+        assert_eq!(super::wait_line(&run(&[4, 7]), &n), "Waits for the check of steps 4, 7 to finish");
+        assert_eq!(super::wait_line(&run(&[4]), &n), "Waits for the check of step 4 to finish");
+    }
+
+    #[test]
+    fn feature_steps_show_their_written_ref() {
+        let b = crate::board::parse("# Board: t\n\n## [x] 124. Old\nArea: X\n\n# Feature 7: Quick replies\n# Stage 1: A\n## [x] 1. Store\nArea: X\n## [ ] 2. Buttons\nNeeds: 1\nArea: X\n## [ ] 3. Phone\nFiles: src/a.rs\nArea: X\n\n# Stage 2: B\n## [ ] 4. Docs\nNeeds: 2, 0.124\nFiles: src/a.rs\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let r = |i: u32| b.step_ref(i);
+        assert_eq!((super::feature_line(&b, 7002), super::feature_line(&b, 124)), (Some("Quick replies 2/4".to_string()), None));
+        assert_eq!(super::step_list(&[7002, 124], &r), "steps 7.2, 124");
+        let run = crate::backend::CheckRun { steps: vec![7002, 7003], started: 0.0, usual: None, limit: 600, overdue: false };
+        assert_eq!(super::wait_line(&run, &r), "Waits for the check of steps 7.2, 7.3 to finish");
+        // Step 7.4 waits on 7.2 (a need) and 7.3 (holds its file); the internal ids never show.
+        assert_eq!(super::waits_on(&b, 7004), "7.2, 7.3: src/a.rs");
     }
 
     #[test]
