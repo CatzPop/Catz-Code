@@ -45,11 +45,9 @@ pub(super) fn step_run_dir(project: &str, id: u32) -> String {
     if board.step(id).is_some_and(|s| s.worktree) && wt.is_dir() { wt.to_string_lossy().into_owned() } else { project.to_string() }
 }
 
-/// Step `id` as written in the file ("7.2", "124") where no board is at hand: `Board::step_ref`, which a board with no feature headings
-/// agrees with because ids from 1000 up only exist under a `# Feature` (feature*1000 + n).
+/// Step `id` as written in the file ("7.2", "124") when its board isn't at hand: a guess that `Board::step_ref` agrees with on every
+/// board with feature headings (ids from 1000 up are feature*1000 + n there); a board without them may number a step 1234 itself.
 pub(super) fn sref(id: u32) -> String { if id < 1000 { id.to_string() } else { format!("{}.{}", id / 1000, id % 1000) } }
-/// A list of steps as written ("7.2, 7.3, 124").
-pub(super) fn srefs(ids: &[u32]) -> String { ids.iter().map(|i| sref(*i)).collect::<Vec<_>>().join(", ") }
 /// Step `id` as prompts and toasts name it: "7.2 (Quick replies 2/3)" for a step of a feature, the written number alone ("124") for one
 /// above every feature heading. The internal id (7002) never shows.
 pub(super) fn step_name(board: &crate::board::Board, id: u32) -> String {
@@ -155,8 +153,8 @@ impl Backend {
         let (mut gates_changed, mut queue_changed) = (false, false);
         // Shared runs that are well past their usual time (told once): (project, minutes so far, usual seconds).
         let mut slow: Vec<(String, u64, u32)> = vec![];
-        // Shared runs that never reported back (`reclaim_lost_run`): (project, their steps).
-        let mut lost: Vec<(String, Vec<u32>)> = vec![];
+        // Shared runs that never reported back (`reclaim_lost_run`): (project, their steps, those steps as written).
+        let mut lost: Vec<(String, Vec<u32>, String)> = vec![];
         // Stages that just finished: (project, stage index), for their wrap-up notes.
         let mut wrap_asks: Vec<(String, usize)> = vec![];
         for (path, b) in boards {
@@ -204,7 +202,7 @@ impl Backend {
                 // Checks a restart cut short go back in the queue; then the next run, when none is under way.
                 m.requeue_restarted(|id| b.check_for(id).is_some(), &states, now);
                 let gone = m.reclaim_lost_run(now);
-                if !gone.is_empty() { lost.push((path.clone(), gone)); }
+                if !gone.is_empty() { let names = gone.iter().map(|i| b.step_ref(*i)).collect::<Vec<_>>().join(", "); lost.push((path.clone(), gone, names)); }
                 let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
                 if let Some(run) = m.next_run_when_clear(b, &states, limit, now) { gate_work.push(GateWork::Run { project: path.clone(), run }); }
                 // Why the queue stands still, when it does: the steps that are fixing a failed check in the project folder.
@@ -236,9 +234,9 @@ impl Backend {
             let usual = if usual < 60 { "under a minute".to_string() } else { format!("about {} min", usual / 60) };
             self.toast(format!("{name}: the board's check has run {mins} min (usually {usual}); \"Stop check\" on the board stops it"), true);
         }
-        for (path, ids) in &lost {
+        for (path, ids, names) in &lost {
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
-            self.toast(format!("{name}: the board's check for step {} never reported back; \"Re-run check\" runs it again", srefs(ids)), true);
+            self.toast(format!("{name}: the board's check for step {} never reported back; \"Re-run check\" runs it again", names), true);
             // As after "Stop check": a step its chat had ticked off is open again, its work unproven, so nothing after it starts.
             let (path, ids) = (path.clone(), ids.clone());
             self.job(move |b| {
@@ -381,7 +379,8 @@ impl Backend {
                         };
                         per = run_parts(&ids, &owners, &triage);
                     }
-                    let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.", srefs(&ids)));
+                    let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.",
+                        { let bd = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(&project)).unwrap_or_default()); ids.iter().map(|i| bd.step_ref(*i)).collect::<Vec<_>>().join(", ") }));
                     slot.armed = false;
                     b.job(move |b| b.board_run_result(&project, seq, &run.command, r, per, note));
                 });
@@ -564,7 +563,7 @@ impl Backend {
                 // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
                 let blocked = if step.worktree {
                     // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
-                    match crate::worktree::merge_finished(std::path::Path::new(project), id, step.status == Status::Done) {
+                    match crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done) {
                         Ok(crate::worktree::Merged::Conflict(files)) => Some(format!("merging {} into the main tree conflicts in {}; resolve it (in {} or in the main tree), then use \"Re-run check\"",
                             crate::worktree::branch_name(id), files.join(", "), crate::worktree::dir(std::path::Path::new(project), id).display())),
                         Err(e) => Some(format!("merging {} failed: {e}; fix that, then use \"Re-run check\"", crate::worktree::branch_name(id))),
@@ -935,7 +934,12 @@ mod tests {
         assert_eq!(step_name(&b, 7010), "7.10 (Quick replies 3/3)");
         assert_eq!(step_name(&b, 124), "124", "a step above every feature heading has no label");
         assert_eq!(step_name(&b, 9001), "9.1", "a step that isn't on the board still reads as written");
-        assert_eq!((sref(7002), sref(124), srefs(&[7002, 124, 7010])), ("7.2".to_string(), "124".to_string(), "7.2, 124, 7.10".to_string()));
+        assert_eq!((sref(7002), sref(124)), ("7.2".to_string(), "124".to_string()));
+        // A board without feature headings may number a step 1234 itself: it stays 1234.
+        let old = crate::board::parse("# Board: t\n\n## [~] 1234. Big\nArea: X\n");
+        assert!(old.errors.is_empty(), "{:?}", old.errors);
+        assert_eq!((step_name(&old, 1234), heading_text(&old, 1234, 'x')), ("1234".to_string(), "`## [x] 1234.`".to_string()));
+        assert!(done_clause_j(&old, 1234, false).contains("from `## [~] 1234.` to `## [x] 1234.`"));
         assert_eq!(heading_text(&b, 7002, 'x'), "`## [x] 2.` (the one under `# Feature 7`)");
         assert_eq!(heading_text(&b, 124, 'x'), "`## [x] 124.`");
         // Without a reviewer a step with no check ticks itself off: by the heading as it is written in the file, never the internal id.
