@@ -34,7 +34,7 @@ pub(super) fn load_board_auto() -> HashMap<String, (Option<String>, Option<Strin
     let v = read_json(&board_auto_file()).unwrap_or(json!({}));
     v["boards"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), (vstr(x, "mode").map(String::from), vstr(x, "model").map(String::from)))).collect()
 }
-// ---------- board-auto.json "queue": starts held for the limit and the continue times of limit-stopped chats, so a restart keeps them ----------
+// ---------- board-auto.json "queue": starts held for the limit, the continue times of limit-stopped chats and the last look, so a restart keeps them ----------
 pub(super) fn queue_to_json(held: &[crate::board::Held], resume: &[(u32, crate::board::Resume)]) -> Value {
     json!({
         "held": held.iter().map(|h| json!({ "id": h.id, "auto": h.auto, "mode": h.mode, "model": h.model, "at": h.at })).collect::<Vec<_>>(),
@@ -51,6 +51,18 @@ pub(super) fn queue_from_json(v: &Value) -> (Vec<crate::board::Held>, Vec<(u32, 
         Some((r["id"].as_u64()? as u32, crate::board::Resume { session: vstr(r, "session")?.to_string(), seen: r["seen"].as_f64().unwrap_or(at), at: Some(at), sent: false }))
     }).collect();
     (held, resume)
+}
+
+/// The board's last look (`SavedLook`), saved as "look" in its `queue` entry: `prev` as step -> state name.
+pub(super) fn look_to_json(l: &crate::board::SavedLook) -> Value {
+    json!({ "prev": l.prev.iter().map(|(id, t)| (id.to_string(), json!(t.key()))).collect::<serde_json::Map<String, Value>>(), "worked": l.worked, "follow": l.follow })
+}
+
+pub(super) fn look_from_json(v: &Value) -> crate::board::SavedLook {
+    let ids = |k: &str| v[k].as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect::<Vec<u32>>();
+    let mut prev: Vec<(u32, crate::board::TaskState)> = v["prev"].as_object().into_iter().flatten().filter_map(|(id, t)| Some((id.parse().ok()?, crate::board::TaskState::from_key(t.as_str()?)?))).collect();
+    prev.sort_by_key(|x| x.0);
+    crate::board::SavedLook { prev, worked: ids("worked"), follow: ids("follow") }
 }
 
 // ---------- board-checks.json: each step's check state, so a restart keeps the attempts and the last output ----------
@@ -110,6 +122,8 @@ pub(super) fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
     for (path, q) in auto["queue"].as_object().into_iter().flatten() {
         let (held, resume) = queue_from_json(q);
         if !held.is_empty() || !resume.is_empty() { mem.entry(path.clone()).or_default().restore_queue(held, resume); }
+        let look = look_from_json(&q["look"]);
+        if look != crate::board::SavedLook::default() { mem.entry(path.clone()).or_default().restore_look(look); }
     }
     mem
 }
@@ -226,8 +240,13 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let all = self.board_auto.lock().unwrap().clone();
         let queue: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter_map(|(k, m)| {
-            let (held, resume) = m.saved_queue();
-            (!held.is_empty() || !resume.is_empty()).then(|| (k.clone(), queue_to_json(&held, &resume)))
+            let ((held, resume), look) = (m.saved_queue(), m.saved_look());
+            let has_look = look != crate::board::SavedLook::default();
+            (!held.is_empty() || !resume.is_empty() || has_look).then(|| {
+                let mut q = queue_to_json(&held, &resume);
+                if has_look { q["look"] = look_to_json(&look); }
+                (k.clone(), q)
+            })
         }).collect();
         self.job(move |_| write_json(&board_auto_file(), &json!({
             "boards": all.iter().map(|(k, v)| (k.clone(), json!({ "mode": v.0, "model": v.1 }))).collect::<serde_json::Map<String, Value>>(),

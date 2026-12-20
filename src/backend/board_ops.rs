@@ -185,6 +185,7 @@ impl Backend {
             let m = mem.entry(path.clone()).or_default();
             m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
             let queue_before = m.saved_queue();
+            let look_before = m.saved_look();
             let acts = crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now);
             queue_changed |= m.saved_queue() != queue_before;
             for act in acts {
@@ -245,6 +246,7 @@ impl Backend {
                 view.runs.insert(path.clone(), CheckRun { steps: r.steps.iter().map(|s| s.0).collect(), started: r.started, usual, limit: r.limit_secs, overdue });
             }
             gates_changed |= m.gates != before;
+            queue_changed |= m.saved_look() != look_before;
             for i in m.newly_done(b) { wrap_asks.push((path.clone(), i)); }
             if !m.gates.is_empty() { view.checks.insert(path.clone(), m.gates.clone()); }
             if !m.held.is_empty() { view.held.insert(path.clone(), m.held.iter().map(|h| h.id).collect()); }

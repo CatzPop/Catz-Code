@@ -15,6 +15,18 @@ pub enum TaskState {
     Waiting,
 }
 
+impl TaskState {
+    /// Its name in `board-auto.json` (`SavedLook`).
+    pub fn key(self) -> &'static str { match self { Self::Done => "done", Self::Running => "running", Self::NeedsYou => "needsyou", Self::Failed => "failed", Self::Check => "check", Self::Paused => "paused", Self::Ready => "ready", Self::Waiting => "waiting" } }
+    pub fn from_key(k: &str) -> Option<Self> { [Self::Done, Self::Running, Self::NeedsYou, Self::Failed, Self::Check, Self::Paused, Self::Ready, Self::Waiting].into_iter().find(|s| s.key() == k) }
+}
+
+/// What a restart must not forget about a board (saved in `board-auto.json` next to the queue): the last settled look, so a step that
+/// became startable while the dashboard was closed or restarting still starts by itself; and the steps whose chat was seen working, so
+/// one that finished meanwhile still gets its check. Sorted by step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedLook { pub prev: Vec<(u32, TaskState)>, pub worked: Vec<u32>, pub follow: Vec<u32> }
+
 /// How the chat started for a step is doing, as far as the board cares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatState { Busy, NeedsYou, Finished, Failed, LimitHit }
@@ -102,11 +114,12 @@ pub fn override_until<'a>(pause: Option<Pause>, held: impl IntoIterator<Item = &
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resume { pub session: String, pub seen: f64, pub at: Option<f64>, pub sent: bool }
 
-/// What the automation remembers about one board while the dashboard runs. Only `gates` (`board-checks.json`) and the queue
-/// (`held` + the continue times of `resume`, `board-auto.json`) are saved: the rest is rebuilt by the first look after a restart.
+/// What the automation remembers about one board while the dashboard runs. Only `gates` (`board-checks.json`), the queue
+/// (`held` + the continue times of `resume`) and the last look (`prev`, `worked`, `follow`: `SavedLook`) are saved (`board-auto.json`):
+/// the rest is rebuilt by the first look after a restart.
 #[derive(Clone, Debug, Default)]
 pub struct AutoMem {
-    /// `prev` holds a reading from this run.
+    /// `prev` holds a reading from this run, or the one saved before the restart (`restore_look`).
     baseline: bool,
     /// A 5-hour pause was in effect at the last look (the edge that queues the ready steps is its start).
     paused5: bool,
@@ -117,7 +130,8 @@ pub struct AutoMem {
     resume: std::collections::HashMap<u32, Resume>,
     /// Steps that just became startable and weren't acted on yet: their ids, and when they were first seen.
     advance: Option<(Vec<u32>, f64)>,
-    /// Steps whose chat was seen working in this run (so a chat that was already finished at a restart isn't checked again).
+    /// Steps whose chat was seen working and hasn't been gated since (kept over a restart: a chat that finished while the dashboard was
+    /// closed is still checked; one whose check already fired isn't in it, so it isn't checked again).
     worked: std::collections::HashSet<u32>,
     /// Steps that were already [x] when their chat's current turn was first seen working: a follow-up in a finished step's chat.
     /// The reviewer leaves those alone (its last message is about something else, and a "review" would open a finished step again).
@@ -188,6 +202,20 @@ impl AutoMem {
     pub fn restore_queue(&mut self, held: Vec<Held>, resume: Vec<(u32, Resume)>) {
         for h in held { self.hold(h); }
         for (id, r) in resume { self.resume.entry(id).or_insert(r); }
+    }
+    /// The last look, to save (empty before this run's first look).
+    pub fn saved_look(&self) -> SavedLook {
+        let sorted = |s: &std::collections::HashSet<u32>| { let mut v: Vec<u32> = s.iter().copied().collect(); v.sort(); v };
+        let mut prev: Vec<(u32, TaskState)> = if self.baseline { self.prev.iter().map(|(id, t)| (*id, *t)).collect() } else { vec![] };
+        prev.sort_by_key(|x| x.0);
+        SavedLook { prev, worked: sorted(&self.worked), follow: sorted(&self.follow) }
+    }
+    /// Put the last look back (loaded from `board-auto.json`): the first look after the restart then compares with it as with any
+    /// other look, instead of only recording. A 5-hour pause showing at that look counts as already seen (it queued its steps before).
+    pub fn restore_look(&mut self, l: SavedLook) {
+        if !l.prev.is_empty() { self.prev = l.prev.into_iter().collect(); self.baseline = true; self.paused5 = true; }
+        self.worked.extend(l.worked);
+        self.follow.extend(l.follow);
     }
 }
 
@@ -830,5 +858,43 @@ mod shared_tests {
         m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
         assert!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3).is_empty(), "the settle time starts once the check is through");
         assert_eq!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3 + ADVANCE_SETTLE_MS), vec![AutoAct::Start(vec![Held { id: 5, auto: true, mode: None, model: None, at: None }])]);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_last_look() {
+        use ChatState as C;
+        const TWO: &str = "# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [~] 1. one\nFiles: a.rs\n\n# Stage 2: b\n## [ ] 2. two\nNeeds: 1\nFiles: b.rs\n";
+        let (before, after) = (parse(TWO), parse(&TWO.replace("## [~] 1. one", "## [x] 1. one")));
+        let tasks = |b: &Board| b.tasks(|_| None);
+        let busy = std::collections::HashMap::from([(1u32, C::Busy)]);
+        let fin = std::collections::HashMap::from([(1u32, C::Finished)]);
+        // Before the restart: step 1 works, step 2 waits for its stage.
+        let mut m = AutoMem::default();
+        assert!(auto_step(&mut m, &before, &tasks(&before), true, None, false, 0.0).is_empty());
+        assert!(gate_look(&mut m, &before, &busy, true, 0.0).is_empty());
+        let saved = m.saved_look();
+        assert_eq!((saved.prev.clone(), saved.worked.clone()), (vec![(1, TaskState::Running), (2, TaskState::Waiting)], vec![1]));
+        assert_eq!(TaskState::from_key(TaskState::NeedsYou.key()), Some(TaskState::NeedsYou));
+        // While the dashboard was closed, step 1 was ticked off: step 2 starts by itself after the restart (it didn't before).
+        let start = |m: &mut AutoMem| { auto_step(m, &after, &tasks(&after), true, None, false, 1e6); auto_step(m, &after, &tasks(&after), true, None, false, 1e6 + ADVANCE_SETTLE_MS) };
+        let mut fresh = AutoMem::default();
+        assert!(start(&mut fresh).is_empty(), "without the saved look the first look only records");
+        let mut m2 = AutoMem::default();
+        m2.restore_look(saved.clone());
+        assert_eq!(start(&mut m2), vec![AutoAct::Start(vec![Held { id: 2, auto: true, mode: None, model: None, at: None }])]);
+        // Step 1's chat finished while the dashboard was closed: its check still runs.
+        let check = |m: &mut AutoMem| { gate_look(m, &before, &fin, true, 1e6); gate_look(m, &before, &fin, true, 1e6 + GATE_SETTLE_MS) };
+        assert!(check(&mut AutoMem::default()).is_empty());
+        let mut m3 = AutoMem::default();
+        m3.restore_look(saved);
+        assert_eq!(check(&mut m3), vec![GateAct::Check { id: 1, command: "cargo test".into() }]);
+        assert!(m3.saved_look().worked.is_empty(), "gated once: not again after the next restart");
+        // A 5-hour pause showing at the first look after the restart doesn't queue anything by itself.
+        let mut m4 = AutoMem::default();
+        m4.restore_look(m.saved_look());
+        let hot = Some(Pause { pct: 95.0, weekly: false, until: Some(5e6) });
+        let ready = parse(&TWO.replace("## [~] 1. one", "## [x] 1. one"));
+        auto_step(&mut m4, &ready, &tasks(&ready), true, hot, false, 1e6);
+        assert!(m4.held.iter().all(|h| h.at.is_some()), "held for the reset, if at all");
     }
 }

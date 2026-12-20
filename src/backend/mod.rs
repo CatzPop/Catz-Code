@@ -990,6 +990,17 @@ mod tests {
     }
 
     #[test]
+    fn look_json_round_trips_and_skips_what_it_cannot_read() {
+        use crate::board::{SavedLook, TaskState as T};
+        use super::{json, look_from_json, look_to_json};
+        let look = SavedLook { prev: vec![(2, T::Waiting), (3016, T::Running), (3017, T::Check)], worked: vec![3016], follow: vec![] };
+        assert_eq!(look_from_json(&look_to_json(&look)), look);
+        let l = look_from_json(&json!({ "prev": { "1": "ready", "x": "ready", "2": "bogus", "3": 4 }, "worked": [5, "6"] }));
+        assert_eq!(l, SavedLook { prev: vec![(1, T::Ready)], worked: vec![5], follow: vec![] });
+        assert_eq!(look_from_json(&json!(null)), SavedLook::default(), "an older board-auto.json has no look");
+    }
+
+    #[test]
     fn board_chat_states() {
         use crate::board::ChatState as C;
         use super::{board_chat_state, is_limit_stop, Level};
