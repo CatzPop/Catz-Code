@@ -362,7 +362,7 @@ impl Shot {
             let args: Vec<String> = std::env::args().collect();
             match args.iter().position(|a| a == "--dock").and_then(|i| args.get(i + 1)).map(String::as_str) { Some("tabs") => ui.panes.arrange(ui::panes::Arrange::Tabs), Some("rows") => ui.panes.arrange(ui::panes::Arrange::Rows), Some("grid") => ui.panes.arrange(ui::panes::Arrange::Grid), _ => {} }
             self.started = std::time::Instant::now() - std::time::Duration::from_secs(2); // give the feed a moment
-            if ui.demo.is_some() { // toasts only live in memory and expire after 4-7 s; the shot is taken ~2.5 s from now
+            if ui.demo.is_some() && std::env::var_os("SHOT_NO_TOASTS").is_none() { // toasts only live in memory and expire after 4-7 s; the shot is taken ~2.5 s from now. SHOT_NO_TOASTS: none (README pictures)
                 b.toast("Session id copied", false);
                 b.toast("That session is still open in another window. Reply there or use the claude.ai link.", true);
             }
