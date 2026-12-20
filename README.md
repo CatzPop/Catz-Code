@@ -12,33 +12,52 @@ answer Claude from your phone.
 ![Catz Code home view (demo data)](docs/screenshot.png)
 
 ## Features
-- **Home view:** every Claude Code session as a tree, project -> area -> chat, with lines showing which chats
-  need you (permission prompts, questions), which are working and which are done. Search, status filters and
-  J/K keys to move through it. Finished chats are filed into areas by title and first message.
-- **Inspector:** pick a chat to answer its question or approval right there, reply, or open it. Tabs for
-  **Activity** (last action, model, tokens, context, branch), **Console** (the shell commands it ran, with what
-  is running now pinned on top) and **Plan** (a plan per area, with a "plan next part" prompt).
+- **Home view:** every Claude Code session as a tree, project -> area -> chat. Each row shows its state (needs
+  you, working, waiting on something, done, stopped early), model, tokens or cost and running agents. Projects show
+  a git pill (changed, to push, to pull), unseen finished chats get a green dot, and projects with no chats fold
+  into a row of chips. Search, status filters, J/K keys, group-by and text size in the ••• menu.
+- **Your turn:** a line on top of the sidebar for every chat that waits on you, with Allow / Answer / Reply / Open
+  right there. Chats end each turn with a hidden state line, so "needs you" vs "waiting on a PR" vs "done" is
+  what the chat says, not a guess.
 - **Chats:** start and continue chats from the app. It runs your own `claude` CLI (`claude -p`, stream-json),
-  with model, effort, permission mode and extra folders per chat. Each chat runs in its own small host
-  process, so restarting or updating Catz Code never stops a running chat.
+  with model (plus your own model names), effort, permission mode and extra folders per chat. Each chat runs in
+  its own small host process, so restarting or updating Catz Code never stops a running chat. Attach files,
+  folders and images by dropping them on the window. A message sent to a working chat goes into the turn at once
+  and gets a quick side reply. Past 150k context a Compact button shows up.
+- **Chat tabs:** **Chat**, **Code** (every file the chat wrote or edited, with a diff; the code streams in live
+  while Claude types) and **Console** (its shell commands and their output, drawn as a terminal).
+- **Dock:** split, tab and resize panes by dragging, or pop a pane out into its own window.
+- **Terminals:** real terminals (ConPTY) that survive restarts. Chats get a `terminal` MCP server, so the commands
+  they run show up in a terminal you can watch and type into.
+- **Git pane:** changes and history, commit a subset of files (message drafted from the diff if you set an API
+  key), push and pull, switch or create branches, and merge in a side worktree with a preview of conflicts.
 - **Linked chats:** let two chats talk to each other, with a message budget so they can't loop forever.
-- **Dev board:** a per-project task board kept in `<project>/BOARD.md`, drawn as a metro map. Steps are grouped
-  in stages; each step can list the steps it `Needs`, the `Files` it edits and its `Effort`. With
-  "Runs by itself" on, the board starts every step whose needs are done and whose files are free, each in its
-  own chat, side by side, and pauses when your 5-hour limit runs low. A step can name a `Check:` command: when its
-  chat finishes the board runs it, sends failures back to the same chat as a fix prompt, retries one effort level
-  up, then pauses for you. `Worktree: yes` runs a step in its own git worktree: its branch is merged when the check
-  passes, and the worktree and branch are removed once you delete the finished step's chat. Steps and areas show
-  their token totals.
-- **Changed files:** each chat lists the files it touched (flagging those outside its step's `Files`) with a diff.
+- **Dev board:** a per-project task board kept in `<project>/BOARD.md`, drawn as a metro map (Done / Now / Next /
+  Later). Plans are `# Feature` headings with stages and steps (refs like `7.2`); each step can list the steps it
+  `Needs`, the `Files` it edits, its `Effort`, and a `Not-before:` date. With "Runs by itself" on, the board starts
+  every step whose needs are done and whose files are free, each in its own chat, side by side. A step can name a
+  `Check:` command: when its chat finishes the board runs it, sends failures back to the same chat as a fix
+  prompt, retries one effort level up (then on Opus), then pauses for you. `Checks: shared` runs one slow check at
+  a time for every step waiting on it. `Worktree: yes` runs a step in its own git worktree, merged when the check
+  passes. Step chats past the board's context cap are told to wrap up and hand the rest to a new step.
+- **Optional API key helpers** (Settings > API key, off without a key): a reviewer that decides whether a finished
+  step is done, triage of failed checks, a short note on each finished turn, filing chats into areas, stage
+  wrap-ups and commit message drafts. A local spend meter with a monthly cap stops them before you overspend. Chats
+  can also run on API credit instead of your plan, per chat or by default.
+- **MCP servers per project:** pick which of your user MCP servers dashboard chats start (Auto = only those the
+  project's chats actually used lately), instead of every chat starting all of them.
 - **Saved prompts and search:** prompt chips per project, and full-text search across every chat.
-- **Plan limits and usage:** slim 5-hour, weekly and per-model meters in the top bar (click for the full ring
-  tiles), a heads-up when you're on pace to hit one, and a Usage view with token history (hourly chart,
-  totals up to the last 12 months) that outlives Claude Code's transcript cleanup.
-- **Phone remote:** projects, chats, answers and approvals, new chats, boards (run, retry, plan, check results),
-  areas, links, console, changed files, saved prompts, search and usage history from your phone on the same Wi-Fi.
-  Optional alerts through [ntfy](https://ntfy.sh) (off by default; messages are generic unless you turn on names).
-- **Single small exe**, Rust + egui, no Electron, no background service.
+- **Plan limits and usage:** slim 5-hour, weekly and per-model meters in the top bar, a heads-up when you're on
+  pace to hit one, and a Usage view with token history (hourly chart, totals up to the last 12 months) that
+  outlives Claude Code's transcript cleanup. Each chat can show its cost at API prices or its token count.
+- **Phone remote:** projects, chats (Chat / Code / Console), answers and approvals, new chats with attachments,
+  boards, areas, links, saved prompts, search and usage from your phone on the same Wi-Fi or over
+  [Tailscale](https://tailscale.com). Optional alerts through [ntfy](https://ntfy.sh) (off by default; messages are
+  generic unless you turn on names).
+- **Extras:** colour themes (Catz, Midnight, Forest, Grape, Rose, Teal & gold, Graphite), Start with Windows, and
+  Water Mode, a tongue-in-cheek per-chat tab with a sourced estimate of the water your tokens used.
+- **Single small exe**, Rust + egui, no Electron, no background service. All chat hosts share one Windows job with
+  a memory cap and below-normal priority, so a runaway chat can't take the PC down.
 
 ![Dev board drawn as a metro map (demo data)](docs/board.png)
 
@@ -71,17 +90,21 @@ The script also prints a short status line in your terminal, so you keep one.
 The phone page is plain HTTP on your local network (port 4788), protected by a random key in the link.
 **Anyone on the same network who has the link can read your chats, start chats and approve tool use on your PC.**
 Use it only on a network you trust, don't share the link or QR code, and turn the phone server off from the tray
-when you don't need it. Windows Firewall asks once whether to allow it on private networks.
+when you don't need it. Windows Firewall asks once whether to allow it on private networks. If you use Tailscale,
+peers on your tailnet are accepted too, and the pair page shows a second QR code for that address.
 
 ## Your data
 App state lives in `~/.claude/dashboard/native/`, and the status-line data in `~/.claude/dashboard/status/`.
-Catz Code sends nothing anywhere itself; everything goes through your own `claude` CLI.
+Catz Code sends nothing anywhere itself; everything goes through your own `claude` CLI. The one exception is the
+optional API key: if you add one, the helpers above call the Anthropic API with it directly. The key is stored only
+in `~/.claude/dashboard/native/api-key.json` and never shown in full, logged or sent to the phone.
 
 ## Development
 - `cargo check`, `cargo test`
 - Screenshot without touching a running copy: `catz-code.exe --shot out.png --view home --demo home`
 - Self-checks that spend no tokens: `catz-code.exe --phone-selftest`, `--board-selftest`, `--update-selftest`,
-  `--host-selftest`
+  `--host-selftest`, `--term-selftest`, `--termmcp-selftest`
+- Code is hand-formatted; please don't run `cargo fmt` on it.
 - The app icon is `assets/cat.svg`; `python scripts/make_icon.py` renders the PNG and ICO files from it.
 
 ## License
