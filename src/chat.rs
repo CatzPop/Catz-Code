@@ -190,6 +190,9 @@ pub struct Chat {
     /// Extra folders Claude can use besides `cwd` (`--add-dir`, fixed for the life of the process).
     pub add_dirs: Vec<String>,
     pub error: Option<String>,
+    /// The last turn ended with an error, or the process died: the work stopped there. `error` also holds notes that say nothing of the kind
+    /// (a model switch that didn't work, the credit cap).
+    pub died: bool,
     /// Request ids of our `set_model` calls still waiting for an answer.
     model_reqs: Vec<String>,
     /// Permission request id -> its tool_use id (when Claude sends one), so a later tool result clears the prompt.
@@ -381,7 +384,7 @@ impl Chat {
     fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
         out: Option<Sender<ClientMsg>>, host_id: String, host_pid: u32) -> Chat {
         Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
-            error: None, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0 }
+            error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0 }
     }
 
     /// Send a message you typed. Mid-turn it goes to Claude at once (not queued): the running turn picks it up at its next tool
@@ -441,6 +444,7 @@ impl Chat {
         if self.busy { self.queue.push_back(content); return Ok(()); }
         self.busy = true;
         self.error = None;
+        self.died = false;
         if !self.write(&json!({ "type": "user", "message": { "role": "user", "content": content } })) {
             self.busy = false;
             return Err("Claude for this chat has stopped. Send again to restart it.".into());
@@ -492,6 +496,16 @@ impl Chat {
     pub fn kill(&mut self) {
         self.stopping = true;
         if let Some(t) = &self.out { let _ = t.send(ClientMsg::Kill); }
+    }
+
+    /// The process is gone (`failed` = it wasn't a clean exit). `err_file` = the host's stderr file, else what came over the connection.
+    fn ended(&mut self, failed: bool, err_file: &str) {
+        let unsent = self.queue.len();
+        self.alive = false; self.busy = false; self.pending.clear(); self.draft.clear(); self.live_tool = None; self.queue.clear(); self.out = None; self.drop_asides();
+        if self.stopping { return; }
+        let stderr = if err_file.trim().is_empty() { self.stderr.trim() } else { err_file.trim() };
+        if failed { self.died = true; self.error = Some(clip(if stderr.is_empty() { "Claude exited unexpectedly" } else { stderr }, 400)); }
+        if unsent > 0 { let e = format!("{unsent} queued message{} not sent.", if unsent > 1 { "s were" } else { " was" }); self.error = Some(match &self.error { Some(x) => format!("{x}\n{e}"), None => e }); }
     }
 
     /// One stdout line from Claude. `replay` = an old line from the host's log, read again after a dashboard restart:
@@ -586,7 +600,8 @@ impl Chat {
                 self.tool_ids.clear();
                 // The final message answered what was sent into the turn: a side call still waiting or running is dropped.
                 self.drop_asides();
-                if m["is_error"].as_bool() == Some(true) { if let Some(r) = vstr(m, "result") { self.error = Some(clip(r, 400)); } }
+                self.died = m["is_error"].as_bool() == Some(true);
+                if self.died { if let Some(r) = vstr(m, "result") { self.error = Some(clip(r, 400)); } }
                 if !replay && self.credit && self.cap_hit {
                     // Past the monthly cap nothing more starts on the key: queued messages wait, and the next send restarts this chat on the plan.
                     let q = self.queue.len();
@@ -729,15 +744,7 @@ impl Chats {
             // Ended. Read the host's stderr file (it has what came before we attached) before taking the lock.
             let err_file = std::fs::read_to_string(chathost::err_path(&dir, &host_id)).unwrap_or_default();
             let failed = match end { chathost::ClientEnd::Exit(code) => code.is_some_and(|x| x != 0), chathost::ClientEnd::HostGone => true };
-            let mut c = chat.lock().unwrap();
-            let unsent = c.queue.len();
-            c.alive = false; c.busy = false; c.pending.clear(); c.draft.clear(); c.live_tool = None; c.queue.clear(); c.out = None; c.drop_asides();
-            if !c.stopping {
-                let stderr = if err_file.trim().is_empty() { c.stderr.clone() } else { err_file };
-                if failed { c.error = Some(clip(if stderr.trim().is_empty() { "Claude exited unexpectedly" } else { stderr.trim() }, 400)); }
-                if unsent > 0 { let e = format!("{unsent} queued message{} not sent.", if unsent > 1 { "s were" } else { " was" }); c.error = Some(match &c.error { Some(x) => format!("{x}\n{e}"), None => e }); }
-            }
-            drop(c);
+            chat.lock().unwrap().ended(failed, &err_file);
             caught.store(true, Ordering::SeqCst);
             on_change();
             // The chat is over: its host files are no longer needed (best effort; the host removes `<id>.json` itself).
@@ -962,6 +969,36 @@ mod tests {
         assert_eq!(c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>(), ["a"]);
         c.on_message(&json!({ "type": "result" }), false);
         assert!(c.pending.is_empty() && !c.busy);
+    }
+
+    /// `died` is about the turn and the process; a note in `error` alone doesn't set it, and the next turn clears it.
+    #[test]
+    fn only_a_failed_turn_or_process_counts_as_died() {
+        let (tx, _rx) = channel::<ClientMsg>();
+        let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
+        c.model_reqs.push("m1".into());
+        c.on_message(&json!({ "type": "control_response", "response": { "subtype": "error", "request_id": "m1", "error": "no such model" } }), false);
+        assert!(c.error.is_some() && !c.died, "a model switch that failed");
+        c.credit = true; c.cap_hit = true;
+        c.on_message(&json!({ "type": "result", "is_error": false }), false);
+        assert!(c.error.as_deref().is_some_and(|e| e.contains("cap")) && !c.died, "the credit cap note");
+        // Also from the log after a restart; a good turn after it clears it, and so does the next message.
+        c.on_message(&json!({ "type": "result", "is_error": true, "result": "API Error: 500" }), true);
+        assert!(c.died);
+        c.on_message(&json!({ "type": "result", "is_error": false }), true);
+        assert!(!c.died);
+        c.on_message(&json!({ "type": "result", "is_error": true }), false);
+        assert!(c.died, "an error without a text");
+        c.send(json!("again")).unwrap();
+        assert!(!c.died);
+        // The process ends.
+        c.ended(false, "");
+        assert!(!c.died && !c.alive);
+        c.ended(true, "boom");
+        assert!(c.died && c.error.as_deref() == Some("boom"));
+        c.died = false; c.error = None; c.stopping = true;
+        c.ended(true, "");
+        assert!(!c.died && c.error.is_none(), "we stopped it");
     }
 
     /// A credit chat past the monthly cap never starts a queued message on the key; a plan chat (or a credit chat under the cap) still does.

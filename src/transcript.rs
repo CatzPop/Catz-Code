@@ -44,6 +44,10 @@ pub struct Summary {
     /// The closing reply of the turn before the last prompt (start and end of it when long): when the last turn only answered a
     /// question typed into the chat, this is the report the reviewer should still see. None when that turn ended on a tool call.
     pub reply_before: Option<String>,
+    /// The last turn never got to its end: the transcript stops at a prompt, a tool call or its result, a text Claude meant to go on
+    /// after, an interruption, or an API error. False when it finished, and when there is nothing to tell it by.
+    #[serde(default)]
+    pub cut_off: bool,
 }
 
 /// Told to every dashboard chat (`board::note_file`): end each turn with a state line. `split_state` takes it back out of the text.
@@ -570,10 +574,12 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         if m.is_null() { continue; }
         // isMeta = text Claude Code injected (skill bodies, hook context), not something you typed.
         if ty == "user" && e["isMeta"].as_bool() != Some(true) {
+            // A compaction's summary is no prompt: the turn is as far as it was before it.
+            let prompt = e["isCompactSummary"].as_bool() != Some(true);
             if let Some(c) = m["content"].as_str() {
                 if !is_noise(c) {
                     s.last_user_prompt = Some(clip(c, 300));
-                    s.api_error = None; if last_text.is_some() { before = last_text.take(); }
+                    s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
                     feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: None, done: false });
                 }
             } else if let Some(arr) = m["content"].as_array() {
@@ -582,12 +588,12 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 let mut tag = (imgs > 0).then(|| if imgs == 1 { "[image attached]".to_string() } else { format!("[{imgs} images attached]") });
                 for c in arr {
                     match vstr(c, "type") {
-                        Some("tool_result") => { if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); if c["is_error"].as_bool() == Some(true) { bg_open.remove(id); } else if bg_open.contains_key(id) { if let Some(task) = bg_task_id(&c["content"]) { bg_task.insert(task, id.into()); } } } } // a denied/failed background call never started, so no notification will close it
+                        Some("tool_result") => { s.cut_off = true; if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); if c["is_error"].as_bool() == Some(true) { bg_open.remove(id); } else if bg_open.contains_key(id) { if let Some(task) = bg_task_id(&c["content"]) { bg_task.insert(task, id.into()); } } } } // a denied/failed background call never started, so no notification will close it
                         Some("text") => {
                             let t = vstr(c, "text").unwrap_or("");
                             if !is_noise(t) {
                                 s.last_user_prompt = Some(clip(t, 300));
-                                s.api_error = None; if last_text.is_some() { before = last_text.take(); }
+                                s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
                                 let body = cut(t, if full { 6000 } else { 600 });
                                 let text = match tag.take() { Some(g) => format!("{g}
 
@@ -600,7 +606,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 }
                 if let Some(g) = tag {
                     s.last_user_prompt = Some(g.clone());
-                    s.api_error = None; if last_text.is_some() { before = last_text.take(); }
+                    s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
                     feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: None, done: false });
                 }
             }
@@ -609,7 +615,17 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
             if e["isApiErrorMessage"].as_bool() == Some(true) {
                 let t = m["content"].as_array().into_iter().flatten().find_map(|c| vstr(c, "text")).unwrap_or("");
                 s.api_error = Some((vstr(e, "error").unwrap_or("").to_string(), clip(t, 200)));
-            } else if vstr(m, "model") != Some("<synthetic>") { s.api_error = None; }
+                s.cut_off = true;
+            } else if vstr(m, "model") != Some("<synthetic>") {
+                s.api_error = None;
+                // `stop_reason` says whether the turn ends with this message; null = the message never completed. A line without one: a text ends it.
+                let last = m["content"].as_array().and_then(|a| a.last());
+                s.cut_off = match m.get("stop_reason") {
+                    Some(Value::String(r)) => matches!(r.as_str(), "tool_use" | "pause_turn" | "max_tokens"),
+                    Some(_) => last.and_then(|c| vstr(c, "text")).is_none_or(|t| split_state(t).1.is_none()),
+                    None => last.is_none_or(|c| vstr(c, "type") != Some("text")),
+                };
+            }
             let mid = vstr(m, "id").unwrap_or("");
             for c in m["content"].as_array().into_iter().flatten() {
                 let ct = vstr(c, "type").unwrap_or("");
@@ -791,6 +807,59 @@ mod tests {
             println!("-- told={told:?}\n   {}", text.replace('\n', " / "));
         }
         let _ = fs::remove_file(&note);
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_off_is_told_from_a_finished_one() {
+        let user = |t: &str| format!(r#"{{"type":"user","message":{{"role":"user","content":"{t}"}}}}"#);
+        let claude = |id: &str, stop: &str, block: &str| format!(r#"{{"type":"assistant","message":{{"id":"{id}","role":"assistant","model":"claude","stop_reason":{stop},"content":[{block}]}}}}"#);
+        let text = |id: &str, stop: &str, t: &str| claude(id, stop, &format!(r#"{{"type":"text","text":"{t}"}}"#));
+        let call = |id: &str| claude(id, r#""tool_use""#, &format!(r#"{{"type":"tool_use","id":"t{id}","name":"Bash","input":{{"command":"ls"}}}}"#));
+        let result = |id: &str| format!(r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t{id}","content":"ok"}}]}}}}"#);
+        let end = r#""end_turn""#;
+        let go = user("Do step 1");
+        let done = format!("{go}\n{}\n{}\n{}", call("a"), result("a"), text("b", end, "Step done."));
+        let error = r#"{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","message":{"id":"e","role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your limit"}]}}"#;
+        let resumed = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Continue from where you left off."}}
+{"type":"assistant","message":{"id":"r","role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"No response requested."}]}}"#;
+        let summary = r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"}}"#;
+        let cases = [
+            ("finished", done.clone(), false),
+            ("only-state-line", format!("{go}\n{}", text("b", end, "<state>done</state>")), false),
+            ("prompt", go.clone(), true),
+            ("tool-running", format!("{go}\n{}", call("a")), true),
+            ("tool-result", format!("{go}\n{}\n{}", call("a"), result("a")), true),
+            // Text before a tool call that was never written, and text whose message never completed.
+            ("text-before-tool", format!("{go}\n{}", text("a", r#""tool_use""#, "Let me look.")), true),
+            ("half-a-message", format!("{go}\n{}", text("a", "null", "Found the cause; checking")), true),
+            ("thinking", format!("{go}\n{}", claude("a", "null", r#"{"type":"thinking","thinking":"hm"}"#)), true),
+            ("interrupted", format!("{go}\n{}\n{}", text("a", "null", "Looking"), user("[Request interrupted by user]")), true),
+            ("api-error", format!("{go}\n{}\n{}\n{error}", call("a"), result("a")), true),
+            ("next-prompt", format!("{done}\n{}", user("One more thing")), true),
+            // A call the first process never answered stays unanswered after the chat was picked up again and finished.
+            ("picked-up", format!("{go}\n{}\n{}\n{}", call("a"), user("Carry on with board step 1"), text("b", end, "Step done.")), false),
+            ("resumed-only", format!("{go}\n{}\n{resumed}", call("a")), true),
+            ("resumed-finished", format!("{done}\n{resumed}"), false),
+            // Not a turn of its own: a background task's notice, a slash command, a compaction (by hand after a turn, or in the middle of one).
+            ("notice", format!("{done}\n{}", user("<task-notification>\\n<task-id>a</task-id>")), false),
+            ("compacted", format!("{done}\n{summary}\n{}\n{}", user("<command-name>/compact</command-name>"), user("<local-command-stdout>Compacted </local-command-stdout>")), false),
+            ("compacted-midturn", format!("{go}\n{}\n{}\n{summary}", call("a"), result("a")), true),
+            ("subagent", format!(r#"{done}
+{{"type":"user","isSidechain":true,"message":{{"role":"user","content":"Look into it"}}}}"#), false),
+            // Nothing to tell it by.
+            ("empty", String::new(), false),
+            ("no-stop-reason", format!(r#"{go}
+{{"type":"assistant","message":{{"id":"m","role":"assistant","model":"claude","content":[{{"type":"text","text":"Step done."}}]}}}}"#), false),
+        ];
+        let mut wrong = vec![];
+        for (tag, body, want) in cases {
+            let p = std::env::temp_dir().join(format!("catz-transcript-cut-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, body).unwrap();
+            let s = summarize_file(&p, 8, 900, 0.0);
+            let _ = fs::remove_file(&p);
+            if s.cut_off != want { wrong.push(tag); }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
