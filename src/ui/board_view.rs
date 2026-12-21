@@ -32,24 +32,34 @@ impl Ui {
             // One line that scrolls sideways (wheel or drag) instead of wrapping; boards with work left first, finished ones after.
             let mut chips: Vec<&(usize, &Project, &Arc<crate::board::Board>)> = with.iter().filter(|x| !x.2.steps.is_empty() || x.1.path == cur).collect();
             chips.sort_by_key(|x| !x.2.steps.is_empty() && x.2.done() >= x.2.steps.len());
-            egui::ScrollArea::horizontal().id_salt("board_chips").max_width((ui.max_rect().right() - ui.cursor().left() - 44.0).max(60.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                // Bring the open board's chip into view when the open board changes (picked from elsewhere, e.g. the sidebar).
-                let seen_id = egui::Id::unique(("board_chips_seen", me.cur_pane));
-                let moved = ui.ctx().data(|d| d.get_temp::<String>(seen_id)).as_deref() != Some(cur.as_str());
-                if moved { ui.ctx().data_mut(|d| d.insert_temp(seen_id, cur.clone())); }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (i, p, b) in chips.iter().map(|x| **x) {
-                        let r = board_chip(ui, &p.name, color(i), b.done(), b.steps.len(), p.path == cur, badge_of(&p.path)).on_hover_text(&p.path);
-                        if r.clicked() { go = Some(p.path.clone()); }
-                        if p.path == cur && moved { r.scroll_to_me(None); }
-                    }
-                    // A project without a board, picked to plan one: lit so the bar still says where you are.
-                    if !cur.is_empty() && !with.iter().any(|x| x.1.path == cur) { board_chip(ui, &pname, *DIM2, 0, 0, true, None).on_hover_text(&cur); }
+            // Name, done/total (None: no board yet), open, badge, path. The strip gets its size first: a fixed 30 px high rect, so the chips
+            // sit on the title's line (a scroll area in the row starts at the text's height, which put them 4 px low).
+            let mut strip: Vec<(&str, Option<(usize, usize)>, bool, Option<(usize, Color32)>, &str)> = chips.iter().map(|(_, p, b)| (p.name.as_str(), Some((b.done(), b.steps.len())), p.path == cur, badge_of(&p.path), p.path.as_str())).collect();
+            // A project without a board, picked to plan one: lit so the bar still says where you are.
+            if !cur.is_empty() && !with.iter().any(|x| x.1.path == cur) { strip.push((&pname, None, true, None, &cur)); }
+            let room = (ui.max_rect().right() - ui.cursor().left() - 44.0).max(60.0);
+            let need = strip.iter().map(|c| head_chip_size(ui, c.0, c.1, c.2, c.3) + 4.0).sum::<f32>() - 4.0;
+            if !strip.is_empty() {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(need.min(room), 30.0), Sense::hover());
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("board_chips").layout(Layout::left_to_right(Align::Center)));
+                egui::ScrollArea::horizontal().id_salt("board_chips").max_width(rect.width()).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut ui, |ui| {
+                    // Bring the open board's chip into view when the open board changes (picked from elsewhere, e.g. the sidebar).
+                    let seen_id = egui::Id::unique(("board_chips_seen", me.cur_pane));
+                    let moved = ui.ctx().data(|d| d.get_temp::<String>(seen_id)).as_deref() != Some(cur.as_str());
+                    if moved { ui.ctx().data_mut(|d| d.insert_temp(seen_id, cur.clone())); }
+                    ui.spacing_mut().interact_size.y = 30.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (name, count, on, badge, path) in &strip {
+                            let r = head_chip(ui, name, *count, *on, *badge).on_hover_text(*path);
+                            if r.clicked() && count.is_some() { go = Some(path.to_string()); }
+                            if *on && moved { r.scroll_to_me(None); }
+                        }
+                    });
                 });
-            });
+            }
             let empty: Vec<&(usize, &Project, &Arc<crate::board::Board>)> = with.iter().filter(|x| x.2.steps.is_empty() && x.1.path != cur).collect();
-            let r = board_chip(ui, "", *DIM2, 0, 0, false, None).on_hover_text("Start a new board, open an empty one or reopen a closed one");
+            let r = head_chip(ui, "", None, false, None).on_hover_text("Start a new board, open an empty one or reopen a closed one");
             let mut reopen: Option<String> = None;
             egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -214,7 +224,6 @@ impl Ui {
         let mut intro = b.intro.lines();
         let plan = intro.next().unwrap_or("").trim_start_matches("Board:").trim();
         let notes = intro.collect::<Vec<_>>().join("\n");
-        let pcol = PROJECT_COLORS[snap.projects.iter().position(|x| x.path == p.path).unwrap_or(0) % PROJECT_COLORS.len()];
         let (done, total) = (b.done(), b.steps.len());
         let count = |f: &dyn Fn(T) -> bool| b.steps.iter().filter(|s| f(state(s.id))).count();
         let run_n = count(&|t| t == T::Running);
@@ -266,11 +275,11 @@ impl Ui {
                 if wide && button(ui, "+ Plan steps", if plan_open { Btn::Normal } else { Btn::Ghost }, true).on_hover_text("Describe more work; Claude adds the steps to this board (it won't start them)").clicked() { plan_open = !plan_open; }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 9.0;
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, pcol);
                     let w = ui.available_width();
+                    let cw = ui.painter().layout_no_wrap(format!("{done}/{total}"), semibold(12.5), *DIM).size().x + 9.0;
                     ui.scope(|ui| {
-                        ui.set_max_width((w * 0.4).max(90.0));
+                        // Narrow: the name gets all the room the controls leave (the lists say what runs and what waits for you).
+                        ui.set_max_width(if lists { (w - cw).max(24.0) } else { (w * 0.4).max(90.0) });
                         let t = ui.add(egui::Label::new(RichText::new(if plan.is_empty() { p.name.as_str() } else { plan }).font(bold(15.0)).color(TEXT)).truncate());
                         t.on_hover_text(if notes.trim().is_empty() { p.path.clone() } else { format!("{}\n\n{}", p.path, notes.trim()) });
                     });
@@ -292,7 +301,7 @@ impl Ui {
                     let mut part = |t: String, c: Color32| job.append(&t, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: c, ..Default::default() });
                     if run_n > 0 { part(format!("{run_n} running"), BUSY); }
                     if you_n > 0 { if run_n > 0 { part("  ·  ".into(), *DIM2); } part(format!("{you_n} need{} you", if you_n == 1 { "s" } else { "" }), YOU); }
-                    if run_n + you_n > 0 { ui.add(egui::Label::new(job).truncate()); }
+                    if run_n + you_n > 0 && (!lists || ui.painter().layout_job(job.clone()).size().x <= ui.available_width()) { ui.add(egui::Label::new(job).truncate()); }
                 });
             });
         });
@@ -1038,6 +1047,40 @@ fn section(ts: crate::board::TaskState, pending: bool, startable: bool, part: u8
         T::Ready if startable => Sect::Start,
         _ => match part { 0 | 1 => Sect::Now, 2 => Sect::Next, _ => Sect::Later },
     }
+}
+
+/// What a board's chip in the pane's header holds: its name, "3/14", and its width with the badge.
+fn head_chip_parts(ui: &egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: bool) -> (Arc<egui::Galley>, Arc<egui::Galley>, f32) {
+    let g = ui.painter().layout_no_wrap(name.to_string(), if on { semibold(13.0) } else { egui::FontId::proportional(13.0) }, *TEXT);
+    let cg = ui.painter().layout_no_wrap(count.map(|(d, t)| format!("{d}/{t}")).unwrap_or_default(), egui::FontId::proportional(12.0), *DIM);
+    let w = 12.0 + g.size().x + if count.is_some() { 7.0 + cg.size().x } else { 0.0 } + if badge { 24.0 } else { 0.0 } + 12.0;
+    (g, cg, w)
+}
+fn head_chip_size(ui: &egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: Option<(usize, Color32)>) -> f32 { head_chip_parts(ui, name, count, on, badge.is_some()).2 }
+
+/// A board's chip in the pane's header, neutral: the open one is lit, only the badge has a colour. No name = the "+" at the end.
+fn head_chip(ui: &mut egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: Option<(usize, Color32)>) -> egui::Response {
+    let (g, cg, w) = head_chip_parts(ui, name, count, on, badge.is_some());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(if name.is_empty() { 30.0 } else { w }, 30.0), Sense::click());
+    let (p, hov, y) = (ui.painter(), resp.hovered(), rect.center().y);
+    if on || hov { p.rect_filled(rect, 8.0, white(if on { 0.12 } else { 0.05 })); }
+    let col = if on || hov { *TEXT } else { *DIM };
+    if name.is_empty() {
+        let (c, s) = (rect.center(), Stroke::new(1.5, col));
+        p.line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)], s);
+        p.line_segment([egui::pos2(c.x, c.y - 4.5), egui::pos2(c.x, c.y + 4.5)], s);
+    }
+    let (x, cw) = (rect.left() + 12.0, cg.size().x);
+    let cx = x + g.size().x + 7.0;
+    p.galley_with_override_text_color(egui::pos2(x, y - g.size().y / 2.0), g, col);
+    p.galley(egui::pos2(cx, y - cg.size().y / 2.0), cg, *DIM);
+    if let Some((n, c)) = badge {
+        let r = egui::Rect::from_min_size(egui::pos2(cx + cw + 7.0, y - 8.5), Vec2::splat(17.0));
+        p.rect_filled(r, 8.5, c);
+        p.text(r.center(), egui::Align2::CENTER_CENTER, n.min(99).to_string(), bold(10.5), Color32::from_rgb(0x14, 0x10, 0x06));
+    }
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
 }
 
 /// Under this inner width the board is lists (`Ui::list_view`) instead of the map.
