@@ -28,10 +28,15 @@ pub struct Geom {
     /// A station's pill (ring, number, name and state word inside); it is also the click rect and what other lines must not touch.
     pub pill_w: f32,
     pub pill_h: f32,
+    /// `FOLD`'s own, narrower pill; a column that holds only that one is as narrow.
+    pub fold_w: f32,
 }
 impl Default for Geom {
-    fn default() -> Self { Geom { col_w: 286.0, row_h: 40.0, x0: 132.0, y0: 20.0, pill_w: 250.0, pill_h: 28.0 } }
+    fn default() -> Self { Geom { col_w: 286.0, row_h: 40.0, x0: 132.0, y0: 20.0, pill_w: 250.0, pill_h: 28.0, fold_w: 104.0 } }
 }
+
+/// The station that stands for all folded finished steps ("3 done"); never a step's id.
+pub const FOLD: u32 = u32::MAX;
 
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -63,6 +68,8 @@ pub struct Metro {
     pub bad: Vec<(u32, u32)>,
     /// `(part, first column, last column)` of each part that has a step, left to right (`build_parts`; one part 0 from `build`).
     pub parts: Vec<(u8, usize, usize)>,
+    /// `(left edge, width)` of each column's pills.
+    pub cols: Vec<(f32, f32)>,
 }
 
 impl Metro {
@@ -91,6 +98,26 @@ impl Metro {
         }
         n
     }
+}
+
+/// `build_parts` with the pills as wide as a pane of `avail` points allows: the whole map when its pills keep a readable width, else the
+/// columns up to part 2 (now and next) with the edge of what follows, else (many columns) the narrowest pill and the map scrolls.
+/// Finished steps the user unfolded (part 0) come on top: they don't make the pills narrower.
+pub fn build_fit(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, avail: f32) -> Metro {
+    let (gap, margin, peek) = (44.0f32, 4.0f32, 26.0f32);
+    let (min, good, max) = (250.0f32, 330.0f32, 440.0f32);
+    let base = Geom { pill_h: 30.0, ..Default::default() };
+    let geom = |w: f32| Geom { pill_w: w, col_w: w + gap, x0: margin + w / 2.0, ..base };
+    let m = build_parts(steps, part, &geom(min));
+    let folded = m.cols.first().is_some_and(|c| c.1 < min);
+    let count = |to: u8| m.parts.iter().filter(|p| p.0 >= 1 && p.0 <= to).map(|p| p.2 + 1 - p.1).sum::<usize>();
+    let (all, near) = (count(3), count(2));
+    let room = avail - 2.0 * margin - if folded { base.fold_w + gap } else { 0.0 };
+    let fit = |n: usize, rest: f32| (room - rest - (n as f32 - 1.0) * gap) / n as f32;
+    let w = if all == 0 { fit(m.cols.len().max(1), 0.0) }
+        else if near == 0 || near == all || fit(all, 0.0) >= good { fit(all, 0.0) }
+        else { fit(near, gap + peek) };
+    build_parts(steps, part, &geom(w.clamp(min, max).floor()))
 }
 
 struct Place<'a> {
@@ -267,11 +294,17 @@ pub fn build_parts(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, g: &Geom
     let maxr = *rows.iter().max().unwrap_or(&0);
     let gap = p.gap.clone();
 
-    let cx = |c: usize| g.x0 + c as f32 * g.col_w;
+    let room = (g.col_w - g.pill_w).max(4.0);
+    let mut cols: Vec<(f32, f32)> = vec![];
+    for c in 0..=maxc {
+        let w = if (0..n).any(|i| col[i] == c && ids[i] != FOLD) { g.pill_w } else { g.fold_w };
+        cols.push((cols.last().map_or(g.x0 - g.pill_w / 2.0, |l| l.0 + l.1 + room), w));
+    }
     let cy = |r: usize| g.y0 + r as f32 * g.row_h;
     let nodes: Vec<Node> = (0..n).map(|i| {
-        let center = pos2(cx(col[i]), cy(rows[i]));
-        Node { id: ids[i], col: col[i], row: rows[i], center, hit: Rect::from_center_size(center, vec2(g.pill_w, g.pill_h)) }
+        let w = if ids[i] == FOLD { g.fold_w } else { g.pill_w };
+        let center = pos2(cols[col[i]].0 + w / 2.0, cy(rows[i]));
+        Node { id: ids[i], col: col[i], row: rows[i], center, hit: Rect::from_center_size(center, vec2(w, g.pill_h)) }
     }).collect();
     // Rails: one per (gap, step whose lines turn there), side by side across the gap in the order of their step's row.
     let turn = |nd: usize, s: usize| rows[nd] != rows[s];
@@ -279,11 +312,10 @@ pub fn build_parts(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, g: &Geom
     let mut rails: HashMap<usize, Vec<usize>> = HashMap::new();
     for s in 0..n { for &nd in &needs[s] { if turn(nd, s) { let v = rails.entry(gap_of(nd, s)).or_default(); if !v.contains(&nd) { v.push(nd); } } } }
     for v in rails.values_mut() { v.sort_by_key(|&nd| (rows[nd], nd)); }
-    let room = (g.col_w - g.pill_w).max(4.0);
     let rail_x = |gp: usize, nd: usize| {
         let v = &rails[&gp];
         let k = v.iter().position(|&x| x == nd).unwrap_or(0);
-        cx(gp) + g.pill_w / 2.0 + room * (k + 1) as f32 / (v.len() + 1) as f32
+        cols[gp].0 + cols[gp].1 + room * (k + 1) as f32 / (v.len() + 1) as f32
     };
     let mut edges = vec![];
     for s in 0..n {
@@ -294,8 +326,9 @@ pub fn build_parts(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, g: &Geom
             edges.push(Edge { from: ids[nd], to: ids[s], path });
         }
     }
-    let size = vec2(2.0 * g.x0 + maxc as f32 * g.col_w, 2.0 * g.y0 + maxr as f32 * g.row_h);
-    Metro { nodes, edges, size, bad, parts }
+    let end = cols.last().map_or(0.0, |l| l.0 + l.1);
+    let size = vec2(end + g.x0 - g.pill_w / 2.0, 2.0 * g.y0 + maxr as f32 * g.row_h);
+    Metro { nodes, edges, size, bad, parts, cols }
 }
 
 /// Drops every need that another need of the same step already leads to (3 -> 5 -> 9 makes "9 needs 3" a repeat), so a board on the
@@ -512,6 +545,38 @@ mod tests {
         let m = build_parts(&[(1, vec![]), (2, vec![]), (3, vec![2])], &|id| id as u8 - 1, &g);
         assert_eq!(m.nodes.len(), 3);
         assert_eq!(m.lines_through_stations(), vec![]);
+    }
+
+    #[test]
+    fn pills_take_the_width_of_the_pane() {
+        // 1-3 folded away; 4-8 now, 9 next, 11 later
+        let part = |id: u32| match id { FOLD => 0, 4..=8 => 1, 9 => 2, _ => 3 };
+        let mut steps: Vec<(u32, Vec<u32>)> = vec![(FOLD, vec![])];
+        steps.extend((4..=8).map(|i| (i, vec![FOLD])));
+        steps.extend([(9, vec![4, 5, 7]), (11, vec![9])]);
+        for avail in [700.0, 900.0, 1107.0, 1400.0, 2400.0] {
+            let m = build_fit(&steps, &part, avail);
+            assert_eq!(m.parts, vec![(0, 0, 0), (1, 1, 1), (2, 2, 2), (3, 3, 3)]);
+            // now and next are in view, and what is later shows at least its edge (from 770 on: below, the smallest pills fill the pane)
+            assert!(m.node(9).unwrap().hit.right() < avail, "{avail}");
+            if avail >= 770.0 { assert!(m.node(11).unwrap().hit.left() < avail, "{avail}"); }
+            // the folded pill is narrow and so is its column; the rails and arrows keep their room
+            assert!(m.node(FOLD).unwrap().hit.width() < 110.0);
+            for w in m.cols.windows(2) { assert!(w[1].0 - (w[0].0 + w[0].1) >= 40.0); }
+            assert_eq!(m.lines_through_stations(), vec![]);
+            for e in &m.edges { assert_eq!((e.path[0].x, e.path.last().unwrap().x), (m.node(e.from).unwrap().hit.right(), m.node(e.to).unwrap().hit.left())); }
+        }
+        // room for all of it: no sideways scrolling, and the pills are wider than the smallest
+        let m = build_fit(&steps, &part, 1400.0);
+        assert!(m.size.x <= 1400.0 && m.nodes[1].hit.width() > 330.0);
+        // a map with only finished steps, folded or not, and an empty one
+        assert_eq!(build_fit(&[(FOLD, vec![])], &|_| 0, 900.0).nodes.len(), 1);
+        assert_eq!(build_fit(&[(1, vec![]), (2, vec![1])], &|_| 0, 900.0).nodes.len(), 2);
+        assert!(build_fit(&[], &|_| 0, 900.0).nodes.is_empty());
+        // a long chain keeps the smallest pill and scrolls
+        let chain: Vec<(u32, Vec<u32>)> = (1..=20).map(|i| (i, if i == 1 { vec![] } else { vec![i - 1] })).collect();
+        let m = build_fit(&chain, &|_| 1, 900.0);
+        assert!(m.nodes[0].hit.width() == 250.0 && m.size.x > 900.0);
     }
 
     #[test]
