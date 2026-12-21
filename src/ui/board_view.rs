@@ -142,7 +142,8 @@ impl Ui {
                 self.b.board_plan(&target, goal.trim(), mode.clone(), model.clone());
                 sent = true;
             }
-            ui.label(RichText::new("Uses the model and permission mode picked on the new-chat screen.").size(11.5).color(DIM2));
+            // Wraps beside the button: in a narrow pane one line would run past the right edge.
+            ui.add(egui::Label::new(RichText::new("Uses the model and permission mode picked on the new-chat screen.").size(11.5).color(DIM2)).wrap());
         });
         sent
     }
@@ -988,7 +989,8 @@ fn parts_of(b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskSt
 }
 
 /// The steps the map draws, with their needs. Unless `shown`, the finished ones fold into one station (`board_metro::FOLD`), except
-/// `keep` (a finished step the user clicked). A "now" step (or `keep`) that needs a folded one gets its line from that station.
+/// `keep` (a finished step the user clicked). A "now" step (or `keep`) that needs a folded one gets its line from that station. A finished step gets no
+/// line from an open one (it was started anyway or ticked off by hand): that would move it out of "Done", and "Hide" with it.
 fn map_steps(b: &crate::board::Board, part: &HashMap<u32, u8>, shown: bool, keep: Option<u32>) -> Vec<(u32, Vec<u32>)> {
     use crate::board_metro::FOLD;
     let part = |id: u32| part.get(&id).copied().unwrap_or(3);
@@ -997,6 +999,7 @@ fn map_steps(b: &crate::board::Board, part: &HashMap<u32, u8>, shown: bool, keep
     if b.steps.iter().any(|s| hidden(s.id)) { out.push((FOLD, vec![])); }
     for s in b.steps.iter().filter(|s| !hidden(s.id)) {
         let (folded, mut needs): (Vec<u32>, Vec<u32>) = b.needs(s.id).into_iter().partition(|n| hidden(*n));
+        if part(s.id) == 0 { needs.retain(|n| part(*n) == 0); }
         if !folded.is_empty() && part(s.id) <= 1 { needs.insert(0, FOLD); }
         out.push((s.id, needs));
     }
@@ -1168,6 +1171,19 @@ mod tests {
         assert_eq!(super::map_steps(&b, &p.part, false, Some(2)), vec![(FOLD, vec![]), (2, vec![FOLD]), (3, vec![2]), (4, vec![3]), (5, vec![4]), (6, vec![2])]);
         assert_eq!(super::map_steps(&b, &p.part, true, None).len(), 6);
         assert!(super::map_steps(&b, &p.part, true, None).iter().all(|s| s.0 != FOLD));
+    }
+
+    /// A step finished before one it needs (started anyway, or ticked off by hand) stays under "Done": that caption holds "Hide".
+    #[test]
+    fn a_done_step_that_needs_an_open_one_stays_in_done() {
+        let (b, st) = board("# Stage 1: A\n## [~] 1. a\nFiles: none\nArea: X\n## [x] 2. b\nNeeds: 1\nFiles: none\nArea: X\n## [ ] 3. c\nNeeds: 2\nFiles: none\nArea: X\n", 20261221);
+        let p = super::parts_of(&b, &|id| st[&id]);
+        for (shown, keep) in [(true, None), (false, Some(2))] {
+            let steps = super::map_steps(&b, &p.part, shown, keep);
+            let m = crate::board_metro::build_fit(&steps, &|id| p.part.get(&id).copied().unwrap_or(0), 900.0);
+            assert_eq!(m.parts.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 1, 2]);
+            assert_eq!(m.node(2).unwrap().col, 0);
+        }
     }
 
     #[test]
