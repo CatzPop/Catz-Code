@@ -63,7 +63,7 @@ impl DockCx<'_> {
         let mut ctl = Ctl::default();
         egui::Frame::new().inner_margin(if side { Margin::symmetric(0, 6) } else { Margin::symmetric(14, 10) }).show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin { left: if side { 8 } else { 0 }, right: if side { 6 } else { 0 }, top: 0, bottom: 2 }).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                look::row(ui, 28.0, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let mut drag = dock && drag_grip(ui);
                     drag |= ui.add(egui::Label::new(RichText::new("Projects").font(look::semibold(12.0)).color(crate::ui::DIM)).selectable(false).sense(if dock { egui::Sense::drag() } else { egui::Sense::hover() })).is_pointer_button_down_on() && dock;
@@ -119,6 +119,27 @@ pub fn pane_ctl(ui: &mut egui::Ui, moves: (bool, bool), close: bool, pop: Option
             if look::chevron_button(ui, -1, moves.0).on_hover_text("Move the sidebar one place left").clicked() { o.mv = -1; }
         }
     }
+    o
+}
+
+/// Header rows narrower than this fold ‹ › and pop-out into a ••• menu (`pane_ctl_menu`).
+pub const CTL_COMPACT_W: f32 = 520.0;
+
+/// `pane_ctl` for a narrow docked or popped-out view: ✕ and a ••• menu with the same moves. Call inside a right-to-left layout.
+pub fn pane_ctl_menu(ui: &mut egui::Ui, moves: (bool, bool), float: bool) -> Ctl {
+    use crate::home_inspector::{head_icon, menu_row};
+    let mut o = Ctl::default();
+    ui.spacing_mut().item_spacing.x = 2.0;
+    if head_icon(ui, true).on_hover_text("Close (Esc)").clicked() { o.close = true; }
+    let r = head_icon(ui, false).on_hover_text("Move or pop out this pane");
+    egui::Popup::menu(&r).show(|ui| {
+        ui.set_min_width(200.0);
+        if menu_row(ui, if float { "Dock back into Catz Code" } else { "Pop out into its own window" }, true) { o.pop = true; }
+        if !float {
+            if menu_row(ui, "Move pane left", moves.0) { o.mv = -1; }
+            if menu_row(ui, "Move pane right", moves.1) { o.mv = 1; }
+        }
+    });
     o
 }
 
@@ -225,7 +246,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     let mut acts: Vec<HomeAction> = vec![];
 
     egui::Panel::top("home_bar").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(14, 16, 22, 178)).inner_margin(Margin::symmetric(18, 8))).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        look::row(ui, 30.0, |ui| {
             ui.label(RichText::new("Catz Code").size(16.0).strong().color(TEXT));
             ui.add_space(14.0);
             // The app's search box and All / Needs me / Working (Group by, text size, chat density, hide closed and the project filter are in its ••• menu).

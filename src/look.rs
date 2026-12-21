@@ -190,7 +190,13 @@ pub fn model_pill(ui: &mut egui::Ui, text: &str) -> Response {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Btn { Normal, Primary, Ghost, Danger }
+pub enum Btn { Normal, Primary, Ghost, Danger, /** amber: an action the user is being waited on for ("your turn": Allow, Answer, Retry) */ You, /** neutral and lit: the view this button opens is open now */ On }
+
+/// A row `h` px high whose items share one centre line. (`ui.horizontal` starts at the text's height, so a title before 30 px tabs sits too high.)
+pub fn row<R>(ui: &mut egui::Ui, h: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(Vec2::new(w, h), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.set_min_size(Vec2::new(w, h)); add(ui) }).inner
+}
 
 /// Button (gradient primary, soft bordered normal, borderless ghost).
 pub fn button(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool) -> Response {
@@ -324,7 +330,7 @@ pub fn popout_button(ui: &mut egui::Ui, docked_out: bool) -> Response {
 pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> Response { button_pad(ui, text, Btn::Normal, true, Vec2::new(7.0, 1.0)) }
 
 fn button_pad(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool, pad: Vec2) -> Response {
-    let font = if kind == Btn::Primary { semibold(if small { 12.5 } else { 14.0 }) } else { FontId::proportional(if small { 12.5 } else { 14.0 }) };
+    let font = if matches!(kind, Btn::Primary | Btn::You) { semibold(if small { 12.5 } else { 14.0 }) } else { FontId::proportional(if small { 12.5 } else { 14.0 }) };
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, *TEXT);
     let size = galley.size() + pad * 2.0;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -344,6 +350,14 @@ fn button_pad(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool, pad: Vec2) 
         Btn::Ghost => {
             if hovered { p.rect(rect, r, white(0.05), Stroke::new(1.0, LINE2), egui::StrokeKind::Inside); }
             *if hovered { TEXT } else { DIM }
+        }
+        Btn::You => {
+            p.rect_filled(rect, r, if hovered { YOU } else { Color32::from_rgb(0xdc, 0xa9, 0x3b) });
+            Color32::from_rgb(0x1d, 0x15, 0x03)
+        }
+        Btn::On => {
+            p.rect(rect, r, white(if hovered { 0.16 } else { 0.12 }), Stroke::new(1.0, white(0.28)), egui::StrokeKind::Inside);
+            *TEXT
         }
         Btn::Normal | Btn::Danger => {
             let border = if hovered { alpha(if kind == Btn::Danger { BAD } else { *ACCENT }, 0.65) } else { LINE2 };
@@ -375,14 +389,14 @@ pub fn theme_swatch(ui: &mut egui::Ui, t: &crate::theme::Theme, on: bool) -> Res
 /// Pill-shaped toggle chip (CSS .chip). `count` shows in a small inner pill.
 pub fn chip(ui: &mut egui::Ui, text: &str, on: bool, count: Option<usize>) -> Response {
     let font = if on { semibold(13.0) } else { FontId::proportional(13.0) };
-    let fg = if on { *ON_ACCENT } else { *DIM };
+    let fg = if on { *TEXT } else { *DIM };
     let g = ui.painter().layout_no_wrap(text.to_string(), font, fg);
     let cg = count.filter(|n| *n > 0).map(|n| ui.painter().layout_no_wrap(n.to_string(), FontId::proportional(11.5), if on { fg } else { *TEXT }));
     let cw = cg.as_ref().map_or(0.0, |c| c.size().x + 12.0 + 6.0);
     let size = Vec2::new(g.size().x + 26.0 + cw, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
-    if on { gradient_rrect(p, rect, 15.0, *ACCENT, *ACCENT2); }
+    if on { p.rect(rect, 15.0, white(0.12), Stroke::new(1.0, white(0.28)), egui::StrokeKind::Inside); } // lit but neutral: orange is for the main action
     else { p.rect(rect, 15.0, white(if resp.hovered() { 0.07 } else { 0.03 }), Stroke::new(1.0, if resp.hovered() { white(0.2) } else { LINE2 }), egui::StrokeKind::Inside); }
     let fg = if !on && resp.hovered() { *TEXT } else { fg };
     let gy = rect.center().y - g.size().y / 2.0;

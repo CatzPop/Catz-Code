@@ -220,7 +220,7 @@ pub fn chat_head(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, menu: impl Fn
         let all = ui.available_width();
         let one_row = all - fixed - tabs_w >= tw.min(120.0);
         let title_w = tw.min((all - fixed - if one_row { tabs_w } else { 0.0 }).max(40.0));
-        ui.horizontal(|ui| {
+        look::row(ui, 30.0, |ui| {
             ui.spacing_mut().item_spacing.x = SP;
             let mut drag = grip && crate::home::drag_grip(ui);
             let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
@@ -277,7 +277,7 @@ fn head_tabs(ui: &mut egui::Ui, h: &Head, active: Option<Tab>, o: &mut HeadOut) 
 }
 
 /// A 30 px header button painted as a shape (glyphs render flat grey): ✕ (`close`) or ⋯.
-fn head_icon(ui: &mut egui::Ui, close: bool) -> egui::Response {
+pub fn head_icon(ui: &mut egui::Ui, close: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
     let hot = resp.hovered();
     if hot { ui.painter().rect_filled(rect, 7.0, look::white(0.08)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }

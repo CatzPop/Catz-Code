@@ -613,15 +613,16 @@ impl Ui {
         let mut ctl = crate::home::Ctl::default();
         egui::Panel::top("pane_head").show_separator_line(false).frame(egui::Frame::new().fill(HEAD_FILL).inner_margin(Margin { left: if float { 16 } else { 8 }, right: 10, top: 5, bottom: 5 })).show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                let w = (ui.available_width() - 124.0).max(60.0);
+                let compact = ui.available_width() < crate::home::CTL_COMPACT_W;
+                let w = (ui.available_width() - if compact { 68.0 } else { 124.0 }).max(60.0);
                 let mut drag = false;
-                ui.allocate_ui_with_layout(Vec2::new(w, 26.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                ui.allocate_ui_with_layout(Vec2::new(w, 30.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     if !float { drag = crate::home::drag_grip(ui); }
                     drag |= ui.add(egui::Label::new(RichText::new(title).font(semibold(14.0)).color(TEXT)).selectable(false).sense(if float { Sense::hover() } else { Sense::drag() })).is_pointer_button_down_on() && !float;
                     extra(self, ui);
                 });
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| { ctl = crate::home::pane_ctl(ui, moves, true, Some(float)); });
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| { ctl = if compact { crate::home::pane_ctl_menu(ui, moves, float) } else { crate::home::pane_ctl(ui, moves, true, Some(float)) }; });
                 ctl.grab = drag;
             });
         });
@@ -698,11 +699,11 @@ impl Ui {
         let working = self.b.busy_chat_count();
         if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, true).on_hover_text("Stop every chat that is working right now").clicked() { self.confirm_pause_all = true; }
         let on = self.panes.find(&Sel::Usage);
-        if button(ui, "Usage", if on.is_some() { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { match on { Some(i) => self.set_pane(i, Sel::None), None => self.select(Sel::Usage) } }
+        if button(ui, "Usage", if on.is_some() { Btn::On } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { match on { Some(i) => self.set_pane(i, Sel::None), None => self.select(Sel::Usage) } }
         let on = self.panes.find(&Sel::Board(String::new()));
         let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b.steps.len() - b.done()).sum();
         let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
-        if button(ui, &label, if on.is_some() { Btn::Primary } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
+        if button(ui, &label, if on.is_some() { Btn::On } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
             match on { Some(i) => self.set_pane(i, Sel::None), None => { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); } }
         }
         ui.add_space(6.0);
