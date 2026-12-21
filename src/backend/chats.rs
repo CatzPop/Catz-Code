@@ -79,13 +79,14 @@ pub(super) fn ask_turn_state(question: &str) -> Option<Wait> {
 // One call on the API key with no tools. Its answer only ever ticks the step off or pauses it for the user (`gate::Verdict`): it plans nothing
 // and never edits the board's text. Off (`judge_on` false) = boards work as they do without it.
 
-const JUDGE_PROMPT: &str = "You review whether a coding assistant finished ONE step of a project task board. You get the step's text, the assistant's last message, and facts the dashboard measured itself (the check's result, the files changed, the board). You cannot ask for more. Answer with ONE line and nothing else, in one of these two forms:
+const JUDGE_PROMPT: &str = "You review whether a coding assistant finished ONE step of a project task board. You get the step's text, the assistant's last message, and facts the dashboard measured itself (the check's result, the files changed, the board). You cannot ask for more. Answer with ONE line and nothing else, in one of these three forms:
 done
+done, unverified: <what was not verified, at most 15 words>
 review: <why a person should look, at most 15 words>
 Rules:
-1. done = the last message plainly reports that the whole step was carried out, and nothing in the message or the facts contradicts it. Notes about things only a person can try by hand, things it says it could not verify (unless the step's text names that very verification as required), optional suggestions, things it left alone on purpose, and work that belongs to other steps all still count as done.
+1. done = the last message plainly reports that the whole step was carried out, and nothing in the message or the facts contradicts it. Notes about things only a person can try by hand, things it says it could not verify, optional suggestions, things it left alone on purpose, and work that belongs to other steps all still count as plain done. Only when the step's text itself asks for a verification (a test, a measurement, a look at a screenshot, a try on a device) and the message says that very one was not made, answer \"done, unverified:\" and name it: the work is all there, one check the step asked for is missing. Work that is missing, or a check that was made and failed, is never \"done, unverified\" but a review.
 2. Also done = it could not finish everything, says so, and what is left was handed over: the facts list a follow-up step on the board that needs this one (done or not). The step is then closed with a Done/Left note on purpose.
-3. review = any of: part of the step was skipped, stubbed, failed, blocked or left for later with no follow-up step in the facts; it reports failing tests, checks or errors it did not fix; it asks the user something, waits on something, or wants a go-ahead; the step calls for changes and neither the facts nor the message show any change; the message is about something other than this step; the message only says it is done without saying what was done.
+3. review = any of: part of the step was skipped, stubbed, failed, blocked or left for later with no follow-up step in the facts (a verification that was merely not made falls under rule 1); it reports failing tests, checks or errors it did not fix; it asks the user something, waits on something, or wants a go-ahead; the step calls for changes and neither the facts nor the message show any change; the message is about something other than this step; the message only says it is done without saying what was done.
 4. Trust the measured facts over the message, with one limit: the list of files its chat edited is incomplete (shell redirects, scripts, subagents and MCP tools are not seen), so a file the message says it changed or committed that is missing from that list does not contradict it.
 5. Files changed outside the step's own: fine when no open step owns them. When the facts say a changed file belongs to another step that isn't done, answer review and name that step and file, unless the message explains the edit: a small necessary touch (an import, a registration line, a shared type or constant, a line or section in a shared doc or changelog), or a temporary edit it undid.
 6. When you cannot tell, answer review.
@@ -315,8 +316,22 @@ pub(super) fn parse_judge(out: &str) -> Option<crate::gate::Verdict> {
         if low.starts_with("review") {
             let why = clip(l.split_once(':').map_or("", |(_, w)| w).trim().trim_matches(|c: char| "*`\"'<> ".contains(c)), 160);
             Some(crate::gate::Verdict::Review(if why.is_empty() { "it gave no reason".into() } else { why }))
-        } else if low.starts_with("done") { Some(crate::gate::Verdict::Done) } else { None }
+        } else if low.starts_with("done") { Some(unverified_part(l).map_or(crate::gate::Verdict::Done, crate::gate::Verdict::Unverified)) } else { None }
     })
+}
+
+/// "done, unverified: <what>", also "Done (unverified: <what>)" and "done; unverified <what>" -> what. None = plain done, also for
+/// "unverified: none" and for a line that only mentions the word ("done. Nothing is unverified").
+fn unverified_part(l: &str) -> Option<String> {
+    const WORD: &str = "unverified";
+    let low = l.to_ascii_lowercase(); // same byte positions as `l`
+    let at = low.find(WORD)?;
+    let between = low[..at].strip_prefix("done")?;
+    if !["", "but"].contains(&between.trim_matches(|c: char| !c.is_alphanumeric())) { return None; }
+    let junk = |c: char| "*`\"'<>. ".contains(c);
+    let what = l[at + WORD.len()..].trim_start_matches(|c: char| ":,;-–—*`\"'<> ".contains(c)).trim_end_matches(junk);
+    let what = if between.contains('(') { what.strip_suffix(')').unwrap_or(what).trim_end_matches(junk) } else { what };
+    match what.to_lowercase().as_str() { "none" | "nothing" | "n/a" => None, "" => Some("it didn't say what".into()), _ => Some(clip(what, 160)) }
 }
 
 /// One call to the reviewer (blocks, up to 60 s: never on the UI or the state thread). A call that fails is `Unavailable`, never "done".

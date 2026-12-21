@@ -128,6 +128,16 @@ pub(super) fn scope_facts(board: &crate::board::Board, id: u32, out: &[String]) 
     v
 }
 
+/// What the reviewer said was left unverified in a step it called done, from the step's chat's meta (`board_review` writes it; null = cleared).
+pub(super) fn unverified_of(meta: &Value) -> Option<String> { meta["unverified"].as_str().filter(|s| !s.trim().is_empty()).map(String::from) }
+
+/// A step's note for the stage's wrap-up, with what the reviewer called unverified as its last line.
+pub(super) fn unverified_note(note: String, what: Option<&str>) -> String {
+    let Some(what) = what.map(str::trim).filter(|w| !w.is_empty()) else { return note };
+    let note = note.trim_end();
+    if note.is_empty() { format!("Unverified: {what}") } else { format!("{note}\nUnverified: {what}") }
+}
+
 /// What a stage's wrap-up note is kept under: the project, the stage's step ids and a hash of their titles (a new plan that reuses the
 /// numbers after "Clear all" is another stage).
 pub(super) fn wrap_id(project: &str, b: &crate::board::Board, i: usize) -> String {
@@ -278,9 +288,10 @@ impl Backend {
             for (path, i) in wrap_asks {
                 let (Some(b), Some(stage)) = (boards.get(&path), boards.get(&path).and_then(|b| b.stages.get(i))) else { continue };
                 let steps: Vec<(String, String, String)> = stage.steps.iter().filter_map(|id| b.step(*id)).map(|st| {
-                    let sess = chats.get(&path).and_then(|c| c.get(&st.id)).and_then(|c| sessions.iter().find(|s| s.session_id == c.0));
+                    let sid = chats.get(&path).and_then(|c| c.get(&st.id)).map(|c| c.0.as_str());
+                    let sess = sid.and_then(|id| sessions.iter().find(|s| s.session_id == id));
                     let note = sess.and_then(|s| s.recap.clone()).or_else(|| sess.and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(&s.session_id, 8, 900, Duration::from_secs(20))).and_then(|x| x.reply_end.as_deref().map(|r| clip(r, 700)))).unwrap_or_default();
-                    (b.step_ref(st.id), st.title.clone(), note)
+                    (b.step_ref(st.id), st.title.clone(), unverified_note(note, sid.and_then(|id| unverified_of(&chat_meta(id))).as_deref()))
                 }).collect();
                 let q = wrap_question(b.intro.lines().next().unwrap_or("").trim_start_matches("Board:").trim(), if stage.title.is_empty() { "(untitled)" } else { &stage.title }, &steps);
                 self.extras.lock().unwrap().get_or_queue(ExtraKind::Wrap, &wrap_id(path.as_str(), b, i), reply_key(&q), true, || q.clone());
@@ -555,9 +566,15 @@ impl Backend {
         let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
         let step = board.step(id)?;
         let vouched = !command.trim().is_empty() || step.worktree || step.status == Status::Done;
-        if !judge_on() { return (!vouched).then(|| V::Unavailable("the API key is off".into())); }
         // A follow-up in the chat of a step that was already done (its check ran again, as always): its last message isn't about finishing the step.
         if step.status == Status::Done && self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.follow_up(id)) { return None; }
+        // What an earlier review left unverified no longer stands once the step finishes again, read by a reviewer or not.
+        let clear = |sid: Option<&String>| if let Some(s) = sid.filter(|s| unverified_of(&chat_meta(s)).is_some()) { chat_meta_set(s, json!({ "unverified": null })); };
+        if !judge_on() {
+            let snap = self.snapshot.read().unwrap().clone();
+            clear(snap.board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.as_ref()));
+            return (!vouched).then(|| V::Unavailable("the API key is off".into()));
+        }
         // Its gate is gone or no longer running (the step was started afresh, or paused meanwhile): nothing to review, and nothing ticked off unread.
         if !self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| m.gate_reviewing(id, now_ms())) { return (!vouched).then(|| V::Unavailable("the step changed while it was being checked".into())); }
         self.board_checks_save();
@@ -565,6 +582,7 @@ impl Backend {
         self.wake();
         let snap = self.snapshot.read().unwrap().clone();
         let sid = snap.board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+        clear(sid.as_ref());
         let sum = sid.as_ref().and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(s, 8, 900, Duration::ZERO));
         let mut facts = vec![];
         facts.push(if command.trim().is_empty() { "The step has no check command.".to_string() } else { format!("The check `{command}` was run by the dashboard just now and passed.") });
@@ -587,6 +605,8 @@ impl Backend {
             // The chat gets the reviewer's doubt first (`gate::MAX_ASKS`), unless it said itself that it waits on the user.
             V::Review(why) if !told.is_some_and(|t| t.starts_with("reply") || t.starts_with("decision")) => Some(V::Doubt(why)),
             V::Unavailable(why) if vouched => { self.toast(format!("Board step {} was not reviewed ({why}); it goes by its check alone", step_name(&board, id)), true); None }
+            // The step is ticked off all the same; what was not verified stays with its chat (chat-meta `unverified`).
+            V::Unverified(what) => { if let Some(s) = &sid { chat_meta_set(s, json!({ "unverified": what })); } Some(V::Unverified(what)) }
             v => Some(v),
         }
     }

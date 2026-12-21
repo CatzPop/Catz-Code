@@ -387,6 +387,8 @@ pub const MAX_RERUNS: u32 = 1;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     Done,
+    /// Done, but something the step's text asked to verify was not (what, one line): ticked off as `Done`; the text is kept with the step's chat.
+    Unverified(String),
     /// A person should look (why, one line): the step waits for the user at once.
     Review(String),
     /// The reviewer answered "review" (why) and the chat isn't waiting on the user: the chat gets the doubt first (`MAX_ASKS` times),
@@ -426,7 +428,7 @@ fn reviewed(i: &Input) -> Action {
         Some(Verdict::Doubt(why)) => Action::Pause { reason: format!("{REVIEW_SAYS}{why}") },
         Some(Verdict::Review(why)) => Action::Pause { reason: format!("{REVIEW_SAYS}{why}") },
         Some(Verdict::Unavailable(why)) => Action::Pause { reason: format!("the reviewer could not be asked ({why}); look at it yourself, then use \"Mark done\" or \"Review again\"") },
-        Some(Verdict::Done) | None => Action::Done,
+        Some(Verdict::Done | Verdict::Unverified(_)) | None => Action::Done,
     }
 }
 
@@ -503,6 +505,11 @@ mod tests {
         let with = |r: Option<&CheckResult>, v: &Verdict| decide(&Input { verdict: Some(v), ..input(End::Finished, r, &a, None, false) });
         assert_eq!(with(Some(&ok), &Verdict::Done), Action::Done);
         assert_eq!(with(None, &Verdict::Done), Action::Done);
+        // Done with something unverified is still done: ticked off, never opened again.
+        let un = Verdict::Unverified("the click".into());
+        assert_eq!((with(Some(&ok), &un), with(None, &un)), (Action::Done, Action::Done));
+        assert!(matches!(with(Some(&bad), &un), Action::Fix { .. }));
+        assert!(!reopens(&Action::Done, Some(&un), None, false) && !reopens(&Action::Pause { reason: "x".into() }, Some(&un), None, false));
         assert_eq!(with(Some(&ok), &Verdict::Review("tests were skipped".into())), Action::Pause { reason: format!("{REVIEW_SAYS}tests were skipped") });
         assert!(matches!(with(Some(&ok), &Verdict::Unavailable("this month's API cap is reached".into())), Action::Pause { reason } if reason.contains("API cap") && !reason.starts_with(REVIEW_SAYS)), "never done on a reviewer that didn't answer");
         // A failing check is the chat's to fix first: the reviewer isn't what decides.

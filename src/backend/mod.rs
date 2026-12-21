@@ -1054,6 +1054,22 @@ mod tests {
         assert_eq!(p("review"), Some(V::Review("it gave no reason".into())));
         assert_eq!(p("I think it is probably fine."), None, "anything else is no answer, so never done");
         assert_eq!(p(""), None);
+        // The third answer: done, but something the step asked to verify was not verified.
+        let un = |s: &str| Some(V::Unverified(s.into()));
+        assert_eq!(p("done, unverified: the swipe on a real phone"), un("the swipe on a real phone"));
+        assert_eq!(p("**Done, unverified: the swipe on a real phone.**"), un("the swipe on a real phone"));
+        assert_eq!(p("Done (unverified: the click (step 3))."), un("the click (step 3)"));
+        assert_eq!(p("done, unverified: the click (step 3)"), un("the click (step 3)"), "its own bracket stays");
+        assert_eq!(p("done; unverified the frame time"), un("the frame time"));
+        assert_eq!(p("done, but unverified: ratio 16:9 on İstanbul's screen"), un("ratio 16:9 on İstanbul's screen"));
+        assert_eq!(p("done, unverified: none of the gestures were tried"), un("none of the gestures were tried"));
+        assert_eq!(p("done, unverified"), un("it didn't say what"));
+        for s in ["done, unverified: none", "done (unverified: nothing)", "Done, unverified: N/A.", "done. Nothing is unverified.", "done: all of it"] { assert_eq!(p(s), Some(V::Done), "{s}"); }
+        assert_eq!(p("review: done, unverified: the save"), Some(V::Review("done, unverified: the save".into())));
+        // It reaches the stage's wrap-up on the step's note, also when there is no note.
+        use super::board_ops::unverified_note as n;
+        assert_eq!(n("Added the menu.\n".into(), Some("the click")), "Added the menu.\nUnverified: the click");
+        assert_eq!((n(String::new(), Some("the click")), n("Added.".into(), None), n("Added.".into(), Some(" "))), ("Unverified: the click".to_string(), "Added.".to_string(), "Added.".to_string()));
         let q = judge_question(7, "Save menu", "Add a save menu.\n", None, None, None, &[]);
         assert!(q.contains("Step 7: Save menu\nAdd a save menu.") && q.contains("(it ended without a closing message)") && q.contains("- (none)") && !q.contains("turn before"));
         let q = judge_question(7, "Save menu", "", Some(" All done. "), Some("done"), None, &["The step has no check command.".into()]);
