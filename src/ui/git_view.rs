@@ -51,6 +51,13 @@ fn tkey(project: &str, path: &str) -> String { format!("{project}\0{path}") }
 fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 }
 fn plural(n: usize, one: &str) -> String { format!("{n} {one}{}", if n == 1 { "" } else { "s" }) }
 
+/// Which of the repo's changed files (indexes into `st.files`) are `paths`: full paths, or relative to `project`, in any case and with
+/// either slash. A path outside the project matches nothing.
+pub(super) fn files_to_tick(st: &Status, project: &str, paths: &[String]) -> Vec<usize> {
+    let rel: Vec<String> = paths.iter().map(|p| crate::code::short_path(p, project).to_lowercase()).collect();
+    crate::changes::group_files(&st.files, &st.prefix, &[&rel]).into_iter().find(|g| g.chat == Some(0)).map(|g| g.files).unwrap_or_default()
+}
+
 /// The commit a "Commit" click asks for: every change of the repo when all are picked (also renames), else exactly the picked paths.
 pub(super) fn commit_op(msg: &str, paths: Vec<String>, total: usize) -> GitOp {
     if paths.len() == total { GitOp::Commit(msg.trim().to_string()) } else { GitOp::CommitPaths(msg.trim().to_string(), paths) }
@@ -256,6 +263,15 @@ impl Ui {
         if !p.is_empty() && snap.git.contains_key(p) { return p.to_string(); }
         let first = |f: &dyn Fn(&Status) -> bool| snap.projects.iter().find(|x| snap.git.get(&x.path).is_some_and(f)).map(|x| x.path.clone());
         first(&needs_something).or_else(|| first(&|_| true)).unwrap_or_else(|| p.to_string())
+    }
+
+    /// Open the Git pane's Changes on `project` with only `paths` ticked (as "only these" does). Does nothing when none of them is changed any more.
+    pub(super) fn git_commit_files(&mut self, project: &str, st: &Status, paths: &[String]) {
+        let on = files_to_tick(st, project, paths);
+        if on.is_empty() { return; }
+        for (i, f) in st.files.iter().enumerate() { let k = tkey(project, f); if on.contains(&i) { self.git.unticked.remove(&k); } else { self.git.unticked.insert(k); } }
+        self.git.history = false;
+        self.select(Sel::Git(project.to_string()));
     }
 
     pub(super) fn git_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot, project: &str) {
@@ -901,6 +917,18 @@ mod tests {
         assert_eq!(diff_rows("No changes."), vec![DRow::Note("No changes.".into())]);
         let folder = diff_rows("new folder, 2 files:\n+ a.md\n+ b.md");
         assert!(folder.iter().all(|r| matches!(r, DRow::Note(_))), "{folder:?}");
+    }
+
+    #[test]
+    fn files_to_tick_finds_the_turns_files() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let st = Status { files: v(&["readme.md", "src/a.rs", "src/b.rs", "docs/"]), ..Default::default() };
+        assert_eq!(files_to_tick(&st, "C:\\P", &v(&["c:/p/src/b.rs", "C:\\P\\Docs\\new.md", "c:/p/gone.rs"])), [2, 3], "an untracked folder holds its files");
+        assert_eq!(files_to_tick(&st, "C:\\P", &v(&["src\\A.rs"])), [1], "a relative path");
+        assert!(files_to_tick(&st, "C:\\P", &v(&["c:/other/src/a.rs", "c:/p2/readme.md"])).is_empty(), "outside the project");
+        assert!(files_to_tick(&st, "C:\\P", &[]).is_empty());
+        let sub = Status { files: v(&["src/a.rs", "app/src/a.rs"]), prefix: "app/".into(), ..Default::default() };
+        assert_eq!(files_to_tick(&sub, "C:\\P\\app", &v(&["c:/p/app/src/a.rs"])), [1], "a project in a folder of the repo");
     }
 
     #[test]
