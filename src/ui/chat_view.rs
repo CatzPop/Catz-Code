@@ -126,7 +126,9 @@ impl Ui {
         });
 
         if let Some(t) = active {
-            let out = crate::home_inspector::show_tab(ui, cx.snap, cx.asks, cx.st, cx.l, id, t, cx.now);
+            // Public mode: the home view's own demo snapshot lacks the made-up edits (`public_code`).
+            let tab_snap = if self.prefs.public && self.demo.is_none() { snap } else { cx.snap };
+            let out = crate::home_inspector::show_tab(ui, tab_snap, cx.asks, cx.st, cx.l, id, t, cx.now);
             cx.acts.extend(out);
             return;
         }
