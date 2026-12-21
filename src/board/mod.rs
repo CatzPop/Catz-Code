@@ -845,7 +845,9 @@ Check: x
             ("src/phone.*", "src/phone.rs", true), ("src/phone.*", "src/phone.html", true), ("src/phone.*", "src/home.rs", false), ("src/phone.*", "src", true),
             ("*.rs", "src", true), ("assets/*", "src", false), ("src/*/tests", "src/a/tests/x.rs", true), ("src/*", "src/a/b.rs", true),
             ("src/h*", "src/p*", false), ("src/*", "src/a*", true), ("*.rs", "src/a.md", false), ("*.rs", "src/a.rs", true),
-            ("ui.rs", "src/ui.rs", true), ("ui.rs", "src/look.rs", false), ("phone.*", "src/phone.rs", true), ("phone.*", "src/home.rs", false), ("ui.rs", "src", true), ("ui.rs", "look.rs", false)] {
+            ("ui.rs", "src/ui.rs", true), ("ui.rs", "src/look.rs", false), ("phone.*", "src/phone.rs", true), ("phone.*", "src/home.rs", false), ("ui.rs", "look.rs", false),
+            // A bare name is a file of that name, not every file a listed folder might hold (user, 2026-12-21: `README.md` held `server/src/`).
+            ("ui.rs", "src", false), ("readme.md", "server/src", false), ("phone.*", "src", false), ("cargo.toml", "server/cargo.toml", true), ("ui.rs", "src/*", true), ("ui.rs", "ui.rs", true)] {
             assert_eq!(paths_overlap(a, b), want, "{a} {b}");
             assert_eq!(paths_overlap(b, a), want, "{b} {a}");
         }

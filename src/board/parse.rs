@@ -245,9 +245,10 @@ pub(super) fn glob(p: &[u8], s: &[u8], prefix: bool) -> bool {
 }
 
 /// Two `Files:` paths can name the same file: equal, one is a folder holding the other, or a pattern reaches it. A bare name (no `/`)
-/// is that name in any folder. Two patterns are compared by the text before their first `*` (may say yes when they don't really meet: safe side).
+/// is that name in any folder: it meets a path or pattern naming such a file, not a folder that might hold one (else a root `README.md`
+/// holds every step listing a folder). Two patterns are compared by the text before their first `*` (may say yes when they don't really meet: safe side).
 pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
-    let anywhere = |x: &str, y: &str| !x.contains('/') && x.contains(['.', '*']) && overlap_at(&format!("*/{x}"), y);
+    let anywhere = |x: &str, y: &str| !x.contains('/') && x.contains(['.', '*']) && { let p = format!("*/{x}"); if y.contains('*') { overlap_at(&p, y) } else { glob(p.as_bytes(), y.as_bytes(), false) } };
     overlap_at(a, b) || anywhere(a, b) || anywhere(b, a)
 }
 
