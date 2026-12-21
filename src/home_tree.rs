@@ -393,7 +393,10 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let git_w = [0, 1].map(|i| words[i].as_ref().map_or(0.0, |w| git_galleys(&p, w, k).1 + 5.0 * k));
         let row_end = r.max.x - 5.0 * k;
         // a narrow row: numbers only, so the name shows whole (else keeps ~60 px); narrower still: no pills (the dot keeps the colour, the hover lists the counts)
-        let (pill_fit, git_short) = project_fit(row_end - new_w - nx - chev_w - 6.0 * k, name_w, 60.0 * k, [pills_w(false).1, pills_w(true).1], git_w);
+        // the git words are picked as if the pointer were elsewhere (hovering must not shrink them and slide "+ chat" under it); only the pills give way on hover
+        let (room, pws) = (row_end - nx - 6.0 * k, [pills_w(false).1, pills_w(true).1]);
+        let git_short = project_fit(room - if pb.folded { 14.0 * k } else { 0.0 }, name_w, 60.0 * k, pws, git_w).1;
+        let pill_fit = project_fit(room - new_w - chev_w, name_w, 60.0 * k, pws, [git_w[git_short as usize]; 2]).0;
         let (pills, pw) = pill_fit.map_or((vec![], 0.0), pills_w);
         let mut pills_right = row_end;
         if let Some(w) = &words[git_short as usize] {
