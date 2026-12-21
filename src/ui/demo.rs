@@ -182,6 +182,26 @@ pub(super) fn demo_max(snap: &mut Snapshot) {
     for (i, s) in snap.sessions.iter_mut().enumerate() { s.cwd = paths[i % paths.len()].clone(); }
 }
 
+/// The file a public demo chat works on: the one its activity line names, else `src/main.rs`.
+fn public_target(act: &str) -> String { act.split_whitespace().last().filter(|w| w.contains('/') || w.contains('.')).unwrap_or("src/main.rs").to_string() }
+
+/// Public mode: the finished edit of every demo chat (step `demo-t5` of its `public_feed`, +24 -6) for `Snapshot.code`. The first
+/// project's git status gets a `src/main.rs`, the file its chats without a named one edit, so theirs is there to commit.
+pub(super) fn public_code(snap: &mut Snapshot) {
+    use crate::code::{Edit, Hunk, State};
+    const LINES: [&str; 33] = [" /// The entries to show, newest first.", "-pub fn visible(items: &[Item]) -> Vec<Item> {", "-    let mut out = items.to_vec();", "-    out.retain(|x| !x.hidden);", "-    out.sort_by_key(|x| x.when);", "-    out.reverse();", "-    out",
+        "+pub fn visible(items: &[Item], limit: usize) -> Vec<Row> {", "+    let mut seen = HashSet::new();", "+    let mut out = Vec::with_capacity(items.len().min(limit));", "+    for it in items.iter().rev() {", "+        if it.hidden {", "+            continue;", "+        }", "+        // The same name twice: only the newest one shows.", "+        if !seen.insert(it.name.to_lowercase()) {", "+            continue;", "+        }", "+        out.push(Row::from(it));", "+        if out.len() == limit {", "+            break;", "+        }", "+    }", "+    out",
+        " }", " ", "+impl From<&Item> for Row {", "+    fn from(it: &Item) -> Self {", "+        Row { id: it.id, label: it.name.clone() }", "+    }", "+}", "+", "+pub const PAGE: usize = 12;"];
+    let start = now_ms() - 15.0 * 60e3; // where `public_feed` puts the step
+    let hunks = vec![Hunk { old_start: 41, new_start: 41, lines: LINES.iter().map(|l| l.to_string()).collect() }];
+    snap.code = Arc::new(snap.sessions.iter().map(|s| {
+        let path = format!("{}\\{}", s.cwd.trim_end_matches('\\'), public_target(s.last_activity.as_deref().unwrap_or_default()).replace('/', "\\"));
+        (s.session_id.clone(), Arc::new(vec![Edit { tool_id: "demo-t5".into(), tool: "Edit".into(), path, hunks: hunks.clone(), state: State::Done, ts_start: Some(start), ts_end: Some(start + 2800.0), ..Default::default() }]))
+    }).collect());
+    let Some(first) = snap.projects.first().map(|p| p.path.clone()) else { return };
+    if let Some(f) = Arc::make_mut(&mut snap.git).get_mut(&first).and_then(|g| g.files.iter_mut().find(|f| *f == "src/audio/mixer.rs")) { *f = "src/main.rs".into(); }
+}
+
 /// Public mode: a made-up conversation for a demo chat (`home_demo` ids), built from its title and activity line. Drawn only.
 pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
     use crate::transcript::{tool_cat, FeedItem, FeedKind, ToolCat};
@@ -189,7 +209,7 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
     let act = s.last_activity.clone().unwrap_or_default();
     let now = now_ms();
     let t0 = now - 20.0 * 60e3; // starts 20 min before "now"
-    let target = act.split_whitespace().last().filter(|w| w.contains('/') || w.contains('.')).unwrap_or("src/main.rs").to_string();
+    let target = public_target(&act);
     // The tool line for the activity ("Running cargo test" -> "Bash: cargo test").
     let live_tool = if let Some(c) = act.strip_prefix("Running ") { Some(format!("Bash: {c}")) } else if act.starts_with("Editing ") { Some(format!("Edit: {target}")) } else if act.starts_with("Writing ") { Some(format!("Write: {target}")) } else if act.starts_with("Reading ") { Some(format!("Read: {target}")) } else { None };
     let mut items: Vec<FeedItem> = vec![];
@@ -352,4 +372,24 @@ pub(crate) fn demo_git_log(now: f64) -> Vec<crate::git::Commit> {
     [("feat(world): erosion stops after MAX_STEPS and drops its sediment", "Drops could run forever on flat ground; they now give up after MAX_STEPS and leave what they carry.", 12, false),
      ("fix(player): wall jump keeps its height on slopes", "", 95, true), ("feat(ui): inventory grid with drag and drop", "", 260, true), ("chore: bump noise to 0.9", "", 1500, true), ("docs: how world gen works", "", 3000, true)]
         .iter().enumerate().map(|(i, (s, b, min, pushed))| crate::git::Commit { sha: format!("demo{i}"), short: format!("{:07x}", 0x3f2a1c4 + i * 977), subject: s.to_string(), body: b.to_string(), author: "CatzPop".into(), at: now - min * 60_000, parents: 1, pushed: *pushed }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_code_matches_the_feed_and_git() {
+        let (mut d, _) = crate::home_demo::demo_by_name("home").unwrap();
+        let before = d.git[&d.projects[0].path].files.len();
+        public_code(&mut d);
+        for s in &d.sessions {
+            let (feed, e) = (public_feed(&d, &s.session_id), &d.code[&s.session_id][0]);
+            let step = feed.feed.iter().find(|m| m.tool_id.as_deref() == Some(e.tool_id.as_str())).unwrap();
+            assert_eq!(step.text, format!("Edit: {}", crate::code::short_path(&e.path, &s.cwd)));
+            assert_eq!(e.counts(), (24, 6));
+        }
+        let st = &d.git[&d.projects[0].path];
+        assert_eq!(st.files.len(), before);
+        assert_eq!(git_view::files_to_tick(st, &d.projects[0].path, &[d.code["home-2"][0].path.clone()]).len(), 1, "home-2's file can be committed");
+    }
 }

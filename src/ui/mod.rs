@@ -443,7 +443,7 @@ impl Ui {
         // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
         let public = self.prefs.public && self.demo.is_none();
         if public {
-            if let Some((mut d, _)) = crate::home_demo::demo_by_name("home") { d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone(); snap = Arc::new(d); }
+            if let Some((mut d, _)) = crate::home_demo::demo_by_name("home") { d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone(); public_code(&mut d); snap = Arc::new(d); }
             for i in self.panes.open() { let v = &self.panes.views[i]; if self.panes.is_float(i) || matches!(v, Sel::New(_) | Sel::Board(_) | Sel::Git(_) | Sel::Term(_)) || matches!(v, Sel::Session(s) | Sel::Tab(s, _) if !s.starts_with("home-")) { self.set_pane(i, Sel::None); } }
         }
         ui.ctx().request_repaint_after(Duration::from_secs(30)); // keep "5m ago" labels fresh
