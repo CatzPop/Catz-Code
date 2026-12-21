@@ -682,6 +682,41 @@ fn folds(feed: &[FeedItem], failed: &HashSet<&str>, open: &HashSet<String>, unde
 /// A message that starts a turn (`done` on one marks an aside, sent while Claude was working).
 fn turn_start(m: &FeedItem) -> bool { m.kind == FeedKind::User && !m.done }
 
+/// The files one turn of the feed changed. `end` = the turn's last feed index; `id` = the tool id of its last edit (a cut feed loses the
+/// first ones, so this one stays the same); `files` = (path in lower case with `/`, lines added, removed), the file edited first on top;
+/// `more` = the turn changed more than is known here ("6+ files").
+#[derive(Clone, Debug, PartialEq)]
+struct TurnFiles { end: usize, id: String, files: Vec<(String, usize, usize)>, more: bool }
+
+/// The turns of a feed that changed files, in order. `edits` = the chat's `Snapshot.code`, oldest first; only finished ones count.
+/// The feed may have lost its older steps: when the chat has had a single prompt every edit is that turn's; otherwise the first turn says `more`.
+fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, edits: &[crate::code::Edit]) -> Vec<TurnFiles> {
+    use crate::transcript::{tool_cat, ToolCat};
+    // (tool id -> turn, each turn's last feed index); steps before the first prompt left in the feed are a turn too.
+    let mut turn_of: HashMap<&str, usize> = HashMap::new();
+    let mut ends: Vec<usize> = vec![];
+    for (i, m) in feed.iter().enumerate() {
+        if i == 0 || turn_start(m) { ends.push(i); }
+        let t = ends.len() - 1;
+        ends[t] = i;
+        if let Some(id) = m.tool_id.as_deref() { turn_of.insert(id, t); }
+    }
+    if ends.is_empty() { return vec![]; }
+    let only = stats.prompts == 1 && ends.len() == 1;
+    let shown = feed.iter().filter(|m| m.kind == FeedKind::Tool && tool_cat(&m.text) == ToolCat::Edit).count();
+    let more = edits.len() >= crate::code::KEEP_EDITS || (!only && stats.edits > shown);
+    let mut turns: Vec<TurnFiles> = ends.into_iter().enumerate().map(|(t, end)| TurnFiles { end, id: String::new(), files: vec![], more: more && t == 0 }).collect();
+    for e in edits.iter().filter(|e| e.state == crate::code::State::Done && !e.path.is_empty()) {
+        let Some(t) = (if only { Some(0) } else { turn_of.get(e.tool_id.as_str()).copied() }) else { continue };
+        let (path, (added, removed)) = (e.path.replace('\\', "/").to_lowercase(), e.counts());
+        let turn = &mut turns[t];
+        turn.id = e.tool_id.clone();
+        match turn.files.iter_mut().find(|f| f.0 == path) { Some(f) => { f.1 += added; f.2 += removed; } None => turn.files.push((path, added, removed)) }
+    }
+    turns.retain(|t| !t.files.is_empty());
+    turns
+}
+
 /// What a fold line says about its steps: "Edited 2 files, ran 1 command · 15s". Kinds in the order they first came; a file read or
 /// edited twice counts once. The time only when it is known for every step.
 fn fold_text(steps: &[(&str, Option<f64>)]) -> String {
@@ -760,6 +795,39 @@ mod tests {
         assert!(folds(&feed, &HashSet::from(["b", "c"]), &none, false).is_empty(), "one ok step left: nothing to fold");
         assert!(folds(&feed, &HashSet::new(), &HashSet::from(["e".to_string()]), false)[0].open, "any step of the run opens it");
         assert!(folds(&[], &HashSet::new(), &none, true).is_empty());
+    }
+    fn edit(id: &str, path: &str, added: usize, removed: usize) -> crate::code::Edit {
+        let lines = std::iter::repeat_n("+x".to_string(), added).chain(std::iter::repeat_n("-x".to_string(), removed)).collect();
+        crate::code::Edit { tool_id: id.into(), tool: "Edit".into(), path: path.into(), hunks: vec![crate::code::Hunk { old_start: 1, new_start: 1, lines }], state: crate::code::State::Done, ..Default::default() }
+    }
+    fn edit_step(id: &str) -> FeedItem { item(FeedKind::Tool, "Edit: x", id, true) }
+    fn stats(prompts: usize, edits: usize) -> crate::transcript::Stats { crate::transcript::Stats { prompts, edits, ..Default::default() } }
+    #[test]
+    fn turn_files_sums_each_turn() {
+        use crate::code::State;
+        let feed = [user(), edit_step("a"), edit_step("b"), item(FeedKind::User, "aside", "", true), edit_step("c"), say(), user(), say(), user(), edit_step("d"), edit_step("e"), edit_step("f"), say()];
+        let edits = [edit("a", "C:\\P\\src\\B.rs", 2, 1), edit("b", "C:\\P\\a.rs", 1, 0), edit("c", "c:/p/src/b.rs", 3, 4), edit("d", "C:\\P\\a.rs", 5, 0),
+            crate::code::Edit { state: State::Failed, ..edit("e", "C:\\P\\no.rs", 9, 9) }, crate::code::Edit { state: State::Running, ..edit("f", "C:\\P\\no.rs", 9, 9) }];
+        assert_eq!(turn_files(&feed, &stats(3, 6), &edits), [
+            TurnFiles { end: 5, id: "c".into(), files: vec![("c:/p/src/b.rs".into(), 5, 5), ("c:/p/a.rs".into(), 1, 0)], more: false },
+            TurnFiles { end: 12, id: "d".into(), files: vec![("c:/p/a.rs".into(), 5, 0)], more: false },
+        ], "an aside stays in its turn, a turn without edits has no line, failed and running edits don't count");
+        assert!(turn_files(&[], &stats(1, 1), &edits).is_empty());
+    }
+    #[test]
+    fn turn_files_of_a_cut_feed() {
+        let edits = [edit("a", "a.rs", 1, 0), edit("b", "b.rs", 1, 0), edit("c", "c.rs", 1, 0)];
+        let n = |t: &[TurnFiles]| t.iter().map(|t| (t.end, t.id.clone(), t.files.len(), t.more)).collect::<Vec<_>>();
+        // One prompt: every edit is this turn's, also "a", which the feed dropped.
+        assert_eq!(n(&turn_files(&[user(), edit_step("b"), edit_step("c")], &stats(1, 3), &edits)), [(2, "c".into(), 3, false)]);
+        // More prompts: whose "a" was isn't known; the feed starts in the middle of a turn.
+        let feed = [edit_step("b"), say(), user(), edit_step("c")];
+        assert_eq!(n(&turn_files(&feed, &stats(4, 3), &edits)), [(1, "b".into(), 1, true), (3, "c".into(), 1, false)]);
+        // The first turn shows no edit: the turn after it doesn't take over its `more`.
+        assert_eq!(n(&turn_files(&[user(), say(), user(), edit_step("c")], &stats(4, 3), &edits)), [(3, "c".into(), 1, false)]);
+        // A full list has dropped edits, also of a chat with one prompt.
+        let full: Vec<_> = (0..crate::code::KEEP_EDITS).map(|i| edit(&format!("e{i}"), "a.rs", 1, 0)).collect();
+        assert_eq!(n(&turn_files(&[user(), say()], &stats(1, 900), &full)), [(1, format!("e{}", full.len() - 1), 1, true)]);
     }
     #[test]
     fn last_run_stays_open_while_the_turn_runs() {
