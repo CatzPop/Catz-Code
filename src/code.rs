@@ -214,7 +214,7 @@ pub fn files(edits: &[Edit]) -> Vec<FileSum> {
 pub fn short_path(path: &str, cwd: &str) -> String {
     let (p, c) = (path.replace('\\', "/"), cwd.replace('\\', "/"));
     let c = c.trim_end_matches('/');
-    if !c.is_empty() && p.len() > c.len() + 1 && p[..c.len()].eq_ignore_ascii_case(c) && p.as_bytes()[c.len()] == b'/' { p[c.len() + 1..].to_string() } else { p }
+    if !c.is_empty() && p.len() > c.len() + 1 && p.get(..c.len()).is_some_and(|h| h.eq_ignore_ascii_case(c)) && p.as_bytes()[c.len()] == b'/' { p[c.len() + 1..].to_string() } else { p }
 }
 
 #[cfg(test)]
@@ -282,6 +282,7 @@ mod tests {
 
     #[test]
     fn short_paths() {
+        assert_eq!(short_path("C:\\Users\\José\\a.rs", "D:/Projects/x"), "C:/Users/José/a.rs", "the folder's length falls inside the é");
         assert_eq!(short_path("D:\\Proj\\src\\a.rs", "d:\\proj"), "src/a.rs");
         assert_eq!(short_path("D:\\Projx\\a.rs", "D:\\Proj"), "D:/Projx/a.rs");
         assert_eq!(short_path("E:/o.rs", ""), "E:/o.rs");
