@@ -57,6 +57,7 @@ impl Ui {
                 let Some(s) = &s else { return };
                 if menu_row(ui, "Open folder", !s.cwd.is_empty()) { self.b.open_folder(&s.cwd); }
                 if menu_row(ui, "Copy id", true) { ui.ctx().copy_text(s.session_id.clone()); self.b.toast("Session id copied", false); }
+                if let Some(cur) = s.branch.as_deref().filter(|_| s.is_our_chat || !s.live) { self.git_rows(ui, id, &s.cwd, cur); }
                 if alive && menu_row(ui, "Stop chat (type to it again to pick it back up)", true) { self.b.chat_close(id); }
             });
             // A click on a tab shows it here, in place of the feed ("Chat" brings the feed back); a copy of that tab pulled out
@@ -75,9 +76,10 @@ impl Ui {
                 None => {}
             }
             self.take_ctl(ctl);
-            // The chat's own controls (model, folders, git) belong to the Chat tab; a live terminal session has none (no empty row then).
+            // A background run's or closed terminal session's own buttons, on the Chat tab; any other chat has none (no empty row then).
             if active.is_some() { return; }
-            if let Some(s) = s.as_ref().filter(|s| s.bg_id.is_some() || s.is_our_chat || !s.live) {
+            let to_type = |s: &SessionView| s.is_our_chat || !s.live;
+            if let Some(s) = s.as_ref().filter(|s| s.bg_id.is_some() || (!s.live && !s.is_our_chat) || (s.remote_url.is_some() && to_type(s))) {
                 egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -88,38 +90,8 @@ impl Ui {
                         if button(ui, "📜 Terminal output", Btn::Normal, false).on_hover_text("Terminal output of this background run").clicked() { self.logs = Some(bg.clone()); self.b.fetch_logs(bg); }
                         if s.live && button(ui, "■ Stop", Btn::Danger, false).clicked() { self.b.stop_bg(bg); }
                     }
-                    if let Some(u) = s.remote_url.as_ref().filter(|_| s.is_our_chat || !s.live) { if button(ui, "Reply on claude.ai", Btn::Normal, false).on_hover_text("Reply to this terminal session from the browser").clicked() { self.b.open_url(u); } }
+                    if let Some(u) = s.remote_url.as_ref().filter(|_| to_type(s)) { if button(ui, "Reply on claude.ai", Btn::Normal, false).on_hover_text("Reply to this terminal session from the browser").clicked() { self.b.open_url(u); } }
                     if !s.live && !s.is_our_chat && button(ui, "⌨ Resume in terminal", Btn::Normal, false).clicked() { self.b.resume_in_terminal(&s.session_id, &s.cwd, &s.name); }
-                    if s.is_our_chat || !s.live {
-                        // Model: a running chat switches live from its next turn; otherwise it's used when the chat starts again.
-                        let cur = chat.as_ref().and_then(|c| c.model.clone()).or(s.saved_model.clone()).unwrap_or_default();
-                        // The picked entry: a saved choice that's in the list as typed (custom names, opusplan), else the alias of the running model.
-                        let cur_alias = s.saved_model.clone().filter(|m| !m.is_empty() && crate::models::known(m)).unwrap_or_else(|| crate::models::entry_for(&cur));
-                        let ml = if cur_alias.is_empty() && !cur.is_empty() { pretty_model(&cur) } else { if cur_alias.is_empty() { default_model_label(&s.cwd) } else { crate::models::label(&cur_alias) } };
-                        let dflt = default_model_label(&s.cwd);
-                        let (r, pick) = model_combo(ui, "chat_model", ml, &cur_alias, &dflt, None);
-                        if let Some(v) = pick.filter(|v| *v != cur_alias) { self.b.set_chat_model(id, &v); }
-                        r.on_hover_text("Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.");
-                        let cur_eff = s.saved_effort.clone().unwrap_or_default();
-                        let el = EFFORTS.iter().find(|e| e.0 == cur_eff).map_or("Default effort", |e| e.1);
-                        egui::ComboBox::from_id_salt("chat_effort").selected_text(el).show_ui(ui, |ui| {
-                            for (v, l) in EFFORTS { if ui.selectable_label(cur_eff == v, l).clicked() && cur_eff != v { self.b.set_chat_effort(id, v); } }
-                        }).response.on_hover_text("How hard Claude thinks. An idle chat restarts to apply it (the conversation carries on); a busy one uses it from its next start.");
-                        // Where this chat runs: its own choice, else the "New chats run on" default of the API key menu.
-                        let pref = s.saved_billing.clone().unwrap_or_default();
-                        let run_label = match pref.as_str() { "credit" => "Run on: API credit", "plan" => "Run on: Plan", _ => if self.api_chat_credit { "Run on: default (API credit)" } else { "Run on: default (Plan)" } };
-                        egui::ComboBox::from_id_salt("chat_billing").selected_text(run_label).show_ui(ui, |ui| {
-                            for (v, l) in [("", "Default (the API key menu's \"New chats run on\")"), ("plan", "Plan"), ("credit", "API credit")] { if ui.selectable_label(pref == v, l).clicked() && pref != v { self.b.set_chat_billing(id, v); } }
-                        }).response.on_hover_text("Plan: your subscription. API credit: this chat uses the saved API key and bills your API credit, until the monthly cap. An idle chat restarts to apply it (the conversation carries on).");
-                        if s.credit { ui.label(RichText::new("API credit").size(12.0).color(crate::home_inspector::GOLD)).on_hover_text("This chat runs on your API key and bills API credit, not your plan"); }
-                        let mut main = s.cwd.clone();
-                        match folders_combo(ui, "chat_dirs", &mut main, &s.add_dirs, &snap.projects, false) {
-                            DirAct::Add => self.pick_folders(ui.ctx(), Some(id.to_string())),
-                            DirAct::Set(_, l) => self.b.set_chat_dirs(id, l),
-                            DirAct::None => {}
-                        }
-                    }
-                    if let Some(cur) = s.branch.clone().filter(|_| s.is_our_chat || !s.live) { self.git_buttons(ui, id, &s.cwd, &cur); }
                 });
                 });
             }
@@ -141,6 +113,7 @@ impl Ui {
 
         // Composer + pending prompts at the bottom.
         let under_head = ui.available_height();
+        let narrow = ui.available_width() < crate::home::CTL_COMPACT_W;
         let project = cx.l.chat(id).map(|c| c.project.clone()).unwrap_or_default();
         egui::Panel::bottom("composer").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 14 })).show(ui, |ui| {
             if let Some(c) = &chat {
@@ -190,17 +163,19 @@ impl Ui {
             if can_type {
                 // The project's saved prompts as "Next:" chips: a click fills the box.
                 if let Some(t) = crate::home_inspector::next_chips(ui, &project) { self.drafts.insert(id.to_string(), t); self.focus_composer = true; }
-                // The permission mode sits in the box's bar, next to Send, where it takes effect (picked here, applied after the borrow of self).
-                let mode = chat.as_ref().map(|c| c.permission_mode.clone());
-                let mut mode_pick: Option<&str> = None;
-                let sent = self.composer(ui, id, busy, busy, |ui| {
-                    let Some(m) = &mode else { return };
-                    let short = match m.as_str() { "auto" => "Auto", "manual" => "Ask first", "acceptEdits" => "Edits ok", "plan" => "Plan only", m => m };
-                    egui::ComboBox::from_id_salt("chat_mode").selected_text(short).show_ui(ui, |ui| {
-                        for (v, l) in MODES { if ui.selectable_label(m == v, l).clicked() { mode_pick = Some(v); } }
-                    }).response.on_hover_text("Permissions for this chat");
-                });
-                if let Some(v) = mode_pick.filter(|v| mode.as_deref() != Some(*v)) { self.b.set_chat_mode(id, v); }
+                // The chat's pickers sit in the box's bar, next to Send, where they take effect (picked here, applied after the borrow of self).
+                let pickers = ChatPickers { id, mode: chat.as_ref().map(|c| c.permission_mode.clone()), s: s.as_ref(), running_model: chat.as_ref().and_then(|c| c.model.clone()), default_credit: self.api_chat_credit, projects: &snap.projects };
+                let mut pick = None;
+                let sent = self.composer(ui, id, busy, busy, |ui| pick = pickers.show(ui, narrow));
+                match pick {
+                    Some(ChatPick::Mode(v)) => self.b.set_chat_mode(id, v),
+                    Some(ChatPick::Model(v)) => self.b.set_chat_model(id, &v),
+                    Some(ChatPick::Effort(v)) => self.b.set_chat_effort(id, v),
+                    Some(ChatPick::Billing(v)) => self.b.set_chat_billing(id, v),
+                    Some(ChatPick::Dirs(DirAct::Add)) => self.pick_folders(ui.ctx(), Some(id.to_string())),
+                    Some(ChatPick::Dirs(DirAct::Set(_, l))) => self.b.set_chat_dirs(id, l),
+                    Some(ChatPick::Dirs(DirAct::None)) | None => {}
+                }
                 if sent {
                     let text = self.drafts.remove(id).unwrap_or_default();
                     let text = self.with_paths(id, text);

@@ -950,41 +950,45 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
     }
 }
 
-/// Model drop-down: every choice (built-ins, then the user's own names with a remove button) and a field to add another name.
-/// `cur` = the value shown as picked, `dflt` = label for the "" entry. Returns the value picked this frame.
+/// Model drop-down (`model_list`). Returns the value picked this frame.
 fn model_combo(ui: &mut egui::Ui, salt: &str, text: String, cur: &str, dflt: &str, width: Option<f32>) -> (egui::Response, Option<String>) {
-    let mut pick = None;
     let mut cb = egui::ComboBox::from_id_salt(salt).selected_text(text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     if let Some(w) = width { cb = cb.width(w); }
-    let r = cb.show_ui(ui, |ui| {
-        let mut drop = None;
-        for (v, l) in crate::models::list() {
-            let custom = crate::models::is_custom(&v);
-            // Full-width row (the combo's justified layout), so the space right of a short name is clickable too; ✕ sits on top at the right.
-            let r = ui.add(egui::Button::selectable(cur == v, if v.is_empty() { dflt } else { l.as_str() }).min_size(Vec2::new(0.0, 26.0)));
-            if r.clicked() { pick = Some(v.clone()); }
-            if custom {
-                let x = egui::Rect::from_center_size(r.rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(20.0));
-                if ui.put(x, egui::Button::new("✕").small()).on_hover_text("Remove this name from the list").clicked() { drop = Some(v.clone()); }
-            }
+    let r = cb.show_ui(ui, |ui| model_list(ui, cur, dflt));
+    (r.response, r.inner.flatten())
+}
+
+/// The list in a model picker: every choice (built-ins, then the user's own names with a remove button) and a field to add another name.
+/// `cur` = the value shown as picked, `dflt` = label for the "" entry. Returns the value picked this frame (and closes the popup).
+fn model_list(ui: &mut egui::Ui, cur: &str, dflt: &str) -> Option<String> {
+    let mut pick = None;
+    let mut drop = None;
+    for (v, l) in crate::models::list() {
+        let custom = crate::models::is_custom(&v);
+        // Full-width row (the combo's justified layout), so the space right of a short name is clickable too; ✕ sits on top at the right.
+        let r = ui.add(egui::Button::selectable(cur == v, if v.is_empty() { dflt } else { l.as_str() }).min_size(Vec2::new(0.0, 26.0)));
+        if r.clicked() { pick = Some(v.clone()); }
+        if custom {
+            let x = egui::Rect::from_center_size(r.rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(20.0));
+            if ui.put(x, egui::Button::new("✕").small()).on_hover_text("Remove this name from the list").clicked() { drop = Some(v.clone()); }
         }
-        if let Some(d) = drop { crate::models::remove(&d); }
-        ui.separator();
-        let (tid, eid) = (ui.scope_id().with("other_model"), ui.scope_id().with("other_model_err"));
-        let mut t: String = ui.data(|d| d.get_temp(tid).unwrap_or_default());
-        let mut go = false;
-        ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut t).hint_text("Other model, e.g. claude-opus-4-7").desired_width(210.0));
-            go = (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) | ui.button("Add").on_hover_text("Any name `claude --model` takes: a full model id, a [1m] variant, or a name your proxy knows").clicked();
-        });
-        if go {
-            match crate::models::add(&t) { Ok(m) => { pick = Some(m); t.clear(); ui.data_mut(|d| d.remove::<String>(eid)); } Err(e) => { ui.data_mut(|d| { d.insert_temp(eid, e); }); } }
-        }
-        if let Some(e) = ui.data(|d| d.get_temp::<String>(eid)) { ui.label(RichText::new(e).size(11.5).color(BAD)); }
-        ui.data_mut(|d| d.insert_temp(tid, t));
-        if pick.is_some() { ui.close(); }
+    }
+    if let Some(d) = drop { crate::models::remove(&d); }
+    ui.separator();
+    let (tid, eid) = (ui.scope_id().with("other_model"), ui.scope_id().with("other_model_err"));
+    let mut t: String = ui.data(|d| d.get_temp(tid).unwrap_or_default());
+    let mut go = false;
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut t).hint_text("Other model, e.g. claude-opus-4-7").desired_width(210.0));
+        go = (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) | ui.button("Add").on_hover_text("Any name `claude --model` takes: a full model id, a [1m] variant, or a name your proxy knows").clicked();
     });
-    (r.response, pick)
+    if go {
+        match crate::models::add(&t) { Ok(m) => { pick = Some(m); t.clear(); ui.data_mut(|d| d.remove::<String>(eid)); } Err(e) => { ui.data_mut(|d| { d.insert_temp(eid, e); }); } }
+    }
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(eid)) { ui.label(RichText::new(e).size(11.5).color(BAD)); }
+    ui.data_mut(|d| d.insert_temp(tid, t));
+    if pick.is_some() { ui.close(); }
+    pick
 }
 
 fn same_dir(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }

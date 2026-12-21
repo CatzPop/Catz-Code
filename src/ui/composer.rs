@@ -1,4 +1,4 @@
-// Message box, attachments, the folder picker and the git buttons of a chat.
+// Message box, attachments, the chat's pickers (mode, model, effort, billing, folders) and its push menus.
 use super::*;
 
 impl Ui {
@@ -228,18 +228,13 @@ impl Ui {
         send
     }
 
-    /// "Push to branch…" and "Push & merge to main": each sends Claude a message asking it to do that git work.
-    pub(super) fn git_buttons(&mut self, ui: &mut egui::Ui, id: &str, cwd: &str, cur: &str) {
-        let r = button(ui, "⬆ Push to branch…", Btn::Normal, false).on_hover_text(format!("Tell Claude to commit and push this chat's work to a branch (now on {cur})"));
-        let mut send = egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.push_branch_body(ui, id, cur)).and_then(|p| p.inner);
-        let on_main = on_main(cur);
-        // Not inside add_enabled_ui: a scope breaks the wrapped toolbar row and the button runs off the edge.
-        if on_main {
-            button(ui, "⇪ Push & merge to main", Btn::Ghost, false)
-                .on_hover_text(if cur.starts_with("detached") { "No branch is checked out (detached HEAD)".to_string() } else { format!("Already on {cur}. Use Push to branch… to push it.") });
-        }
-        let r = if on_main { None } else { Some(button(ui, "⇪ Push & merge to main", Btn::Normal, false).on_hover_text(format!("Tell Claude to push {cur} and merge it into main"))) };
-        if let Some(r) = r { send = egui::Popup::menu(&r).show(|ui| push_merge_body(ui, cur)).and_then(|p| p.inner).or(send); }
+    /// The chat's ⋯ menu rows "Push to branch" and "Push & merge to main": each sends Claude a message asking it to do that git work.
+    pub(super) fn git_rows(&mut self, ui: &mut egui::Ui, id: &str, cwd: &str, cur: &str) {
+        let mut send = sub_menu(ui, "Push to branch", None, true, |ui| self.push_branch_body(ui, id, cur)).flatten();
+        if on_main(cur) {
+            ui.add_enabled(false, egui::Button::new("Push & merge to main").min_size(Vec2::new(ui.available_width(), 30.0)))
+                .on_disabled_hover_text(if cur.starts_with("detached") { "No branch is checked out (detached HEAD)".to_string() } else { format!("Already on {cur}. Use Push to branch to push it.") });
+        } else { send = sub_menu(ui, "Push & merge to main", None, true, |ui| push_merge_body(ui, cur)).flatten().or(send); }
         if let Some(text) = send { self.send_push(id, cwd, &text); }
     }
 
@@ -274,53 +269,219 @@ pub(super) fn push_merge_body(ui: &mut egui::Ui, cur: &str) -> Option<String> {
 /// Add = open the folder dialog; Set(main, extras) = the new checked set.
 pub(super) enum DirAct { None, Add, Set(String, Vec<String>) }
 
-/// The 📁 folder dropdown: a checkbox per project (plus any other checked folder). `main` is the folder
+const FOLDERS_HINT: &str = "Folders Claude works in. The main one is where the chat runs; the others are added with --add-dir. Changing them restarts an idle chat; the conversation carries on.";
+
+fn folder_name(projects: &[Project], p: &str) -> String { projects.iter().find(|x| same_dir(&x.path, p)).map(|x| x.name.clone()).unwrap_or_else(|| basename(p)) }
+
+/// The 📁 folder dropdown (`folders_list`).
+pub(super) fn folders_combo(ui: &mut egui::Ui, salt: &str, main: &mut String, extras: &[String], projects: &[Project], main_movable: bool) -> DirAct {
+    let mut text = if main.is_empty() { "📁 Pick a project".to_string() } else { format!("📁 {}", folder_name(projects, main)) };
+    if !extras.is_empty() { text.push_str(&format!("  +{}", extras.len())); }
+    let r = egui::ComboBox::from_id_salt(salt).selected_text(text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| folders_list(ui, main, extras, projects, main_movable));
+    r.response.on_hover_text(FOLDERS_HINT);
+    r.inner.unwrap_or(DirAct::None)
+}
+
+/// The list in a folder picker: a checkbox per project (plus any other checked folder). `main` is the folder
 /// the chat runs in; the other checked ones go to --add-dir. `main_movable` (new chat only): unchecking
 /// main hands it to the next checked folder; in a running chat main is fixed.
-pub(super) fn folders_combo(ui: &mut egui::Ui, salt: &str, main: &mut String, extras: &[String], projects: &[Project], main_movable: bool) -> DirAct {
+fn folders_list(ui: &mut egui::Ui, main: &mut String, extras: &[String], projects: &[Project], main_movable: bool) -> DirAct {
     let mut act = DirAct::None;
-    let name_of = |p: &str| projects.iter().find(|x| same_dir(&x.path, p)).map(|x| x.name.clone()).unwrap_or_else(|| basename(p));
-    let mut text = if main.is_empty() { "📁 Pick a project".to_string() } else { format!("📁 {}", name_of(main)) };
-    if !extras.is_empty() { text.push_str(&format!("  +{}", extras.len())); }
     // Rows: every project, then checked folders that aren't projects.
     let mut rows: Vec<(String, String)> = projects.iter().map(|p| (p.path.clone(), p.name.clone())).collect();
     for d in std::iter::once(&*main).chain(extras) { if !d.is_empty() && !rows.iter().any(|r| same_dir(&r.0, d)) { rows.push((d.clone(), basename(d))); } }
-    let r = egui::ComboBox::from_id_salt(salt).selected_text(text).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
-        ui.set_min_width(280.0);
-        ui.label(RichText::new("Check every folder Claude should work in").size(11.5).color(DIM));
-        for (path, name) in &rows {
-            let is_main = !main.is_empty() && same_dir(path, main);
-            let mut on = is_main || extras.iter().any(|d| same_dir(d, path));
-            // The whole row is the hit target (not just the checkbox and its text); the row is registered first so the checkbox keeps its own click.
-            let enabled = !is_main || main_movable;
-            let (rect, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
-            if enabled && row.hovered() { ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill); }
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(4.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            {
-                let ui = &mut child;
-                let r = ui.add_enabled(enabled, egui::Checkbox::new(&mut on, RichText::new(name).color(TEXT)));
-                if is_main { ui.label(RichText::new("main").size(10.5).color(DIM)); }
-                let mut changed = r.on_hover_text(path).changed();
-                if row.on_hover_text(path).clicked() { on = !on; changed = true; }
-                if changed {
-                    let mut list: Vec<String> = extras.to_vec();
-                    let mut m = main.clone();
-                    if on {
-                        if m.is_empty() { m = path.clone(); } else { list.push(path.clone()); }
-                    } else if is_main {
-                        if list.is_empty() { continue; } // keep at least one folder
-                        m = list.remove(0);
-                    } else {
-                        list.retain(|d| !same_dir(d, path));
-                    }
-                    *main = m.clone();
-                    act = DirAct::Set(m, list);
+    ui.set_min_width(280.0);
+    ui.label(RichText::new("Check every folder Claude should work in").size(11.5).color(DIM));
+    for (path, name) in &rows {
+        let is_main = !main.is_empty() && same_dir(path, main);
+        let mut on = is_main || extras.iter().any(|d| same_dir(d, path));
+        // The whole row is the hit target (not just the checkbox and its text); the row is registered first so the checkbox keeps its own click.
+        let enabled = !is_main || main_movable;
+        let (rect, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        if enabled && row.hovered() { ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill); }
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(4.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        {
+            let ui = &mut child;
+            let r = ui.add_enabled(enabled, egui::Checkbox::new(&mut on, RichText::new(name).color(TEXT)));
+            if is_main { ui.label(RichText::new("main").size(10.5).color(DIM)); }
+            let mut changed = r.on_hover_text(path).changed();
+            if row.on_hover_text(path).clicked() { on = !on; changed = true; }
+            if changed {
+                let mut list: Vec<String> = extras.to_vec();
+                let mut m = main.clone();
+                if on {
+                    if m.is_empty() { m = path.clone(); } else { list.push(path.clone()); }
+                } else if is_main {
+                    if list.is_empty() { continue; } // keep at least one folder
+                    m = list.remove(0);
+                } else {
+                    list.retain(|d| !same_dir(d, path));
                 }
+                *main = m.clone();
+                act = DirAct::Set(m, list);
             }
         }
-        ui.separator();
-        if ui.add(egui::Button::new("Other folder…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { act = DirAct::Add; ui.close(); }
-    });
-    r.response.on_hover_text("Folders Claude works in. The main one is where the chat runs; the others are added with --add-dir. Changing them restarts an idle chat; the conversation carries on.");
+    }
+    ui.separator();
+    if ui.add(egui::Button::new("Other folder…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { act = DirAct::Add; ui.close(); }
     act
+}
+
+// ---------- the pickers in an open chat's message box
+/// What was picked there this frame; `detail` applies it once the composer is drawn.
+pub(super) enum ChatPick { Mode(&'static str), Model(String), Effort(&'static str), Billing(&'static str), Dirs(DirAct) }
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq)]
+enum Picker { Mode, Model, Effort, Billing, Folders }
+
+/// The chat's own settings as quiet pickers: permission mode, model, effort, plan or API credit, folders.
+pub(super) struct ChatPickers<'a> {
+    pub id: &'a str,
+    /// None = the chat has no process or saved state yet: no mode picker.
+    pub mode: Option<String>,
+    /// None = the chat isn't in the snapshot yet: only the mode picker.
+    pub s: Option<&'a SessionView>,
+    /// The model it runs on now, when a process says so.
+    pub running_model: Option<String>,
+    /// "New chats run on" is API credit.
+    pub default_credit: bool,
+    pub projects: &'a [Project],
+}
+
+const BILLING: [(&str, &str); 3] = [("", "Default (the API key menu's \"New chats run on\")"), ("plan", "Plan"), ("credit", "API credit")];
+
+impl ChatPickers<'_> {
+    /// Draws the pickers in the box's bottom row; `narrow` = one menu with a submenu per picker.
+    pub fn show(&self, ui: &mut egui::Ui, narrow: bool) -> Option<ChatPick> {
+        let all = [Picker::Mode, Picker::Model, Picker::Effort, Picker::Billing, Picker::Folders];
+        let shown: Vec<Picker> = all.into_iter().filter(|p| if *p == Picker::Mode { self.mode.is_some() } else { self.s.is_some() }).collect();
+        let mut pick = None;
+        if narrow && self.s.is_some() {
+            let mut text = self.text(Picker::Model);
+            if self.mode.is_some() { text = format!("{text}, {}", self.text(Picker::Mode).to_lowercase()); }
+            let r = quiet_picker(ui, egui::Id::unique(("chat_pick", self.id, "all")), &text, *DIM);
+            egui::Popup::menu(&r).show(|ui| {
+                ui.set_min_width(230.0);
+                for p in shown {
+                    let value = RichText::new(self.text(p)).color(*DIM);
+                    if let Some(x) = sub_menu(ui, p.name(), Some(value), p.stays_open(), |ui| self.list(ui, p)).flatten() { pick = Some(x); }
+                }
+            });
+            r.on_hover_text("This chat's permissions, model, effort, plan or API credit, and folders");
+        } else {
+            for p in shown {
+                let col = if p == Picker::Billing && self.on_credit() { crate::home_inspector::GOLD } else { *DIM };
+                let r = quiet_picker(ui, egui::Id::unique(("chat_pick", self.id, p)), &self.text(p), col);
+                let close = if p.stays_open() { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
+                if let Some(x) = egui::Popup::menu(&r).close_behavior(close).show(|ui| self.list(ui, p)).and_then(|o| o.inner) { pick = Some(x); }
+                r.on_hover_text(p.hint());
+            }
+        }
+        // The mark that this chat costs real money; a wide row's picker already says it (in gold) unless another choice was just made.
+        if self.on_credit() && (narrow || self.text(Picker::Billing) != "API credit") {
+            ui.label(RichText::new("API credit").size(12.0).color(crate::home_inspector::GOLD)).on_hover_text("This chat runs on your API key and bills API credit, not your plan");
+        }
+        pick
+    }
+
+    fn on_credit(&self) -> bool { self.s.is_some_and(|s| s.credit) }
+
+    /// The model list's picked entry: a saved choice that's in the list as typed (custom names, opusplan), else the alias of the running model.
+    fn model(&self) -> (String, String) {
+        let saved = self.s.and_then(|s| s.saved_model.clone());
+        let cur = self.running_model.clone().or(saved.clone()).unwrap_or_default();
+        (saved.filter(|m| !m.is_empty() && crate::models::known(m)).unwrap_or_else(|| crate::models::entry_for(&cur)), cur)
+    }
+
+    /// The short words on the picker itself.
+    fn text(&self, p: Picker) -> String {
+        let Some(s) = self.s.filter(|_| p != Picker::Mode) else {
+            return match self.mode.as_deref().unwrap_or_default() { "auto" => "Auto", "manual" => "Ask first", "acceptEdits" => "Edits ok", "plan" => "Plan only", m => m }.to_string();
+        };
+        match p {
+            Picker::Model => {
+                let (alias, cur) = self.model();
+                let label = if !alias.is_empty() { crate::models::label(&alias) } else if !cur.is_empty() { pretty_model(&cur) } else { default_model_label(&s.cwd) };
+                clip(if alias.chars().any(|c| c.is_ascii_digit()) { &label } else { short_model(&label) }, 24)
+            }
+            Picker::Effort => { let e = s.saved_effort.as_deref().unwrap_or_default(); EFFORTS.iter().find(|x| x.0 == e).map_or("Default effort", |x| x.1).to_string() }
+            Picker::Billing => match s.saved_billing.as_deref() { Some("credit") => "API credit", Some("plan") => "Plan", _ => if self.default_credit { "API credit" } else { "Plan" } }.to_string(),
+            _ => { let n = clip(&folder_name(self.projects, &s.cwd), 24); if s.add_dirs.is_empty() { n } else { format!("{n} +{}", s.add_dirs.len()) } }
+        }
+    }
+
+    /// The choices of one picker; what was clicked, if it changes anything.
+    fn list(&self, ui: &mut egui::Ui, p: Picker) -> Option<ChatPick> {
+        ui.set_min_width(200.0);
+        let choose = |ui: &mut egui::Ui, l: &[(&'static str, &'static str)], cur: &str| { let mut v = None; for (k, t) in l { if pick_row(ui, *k == cur, t) && *k != cur { v = Some(*k); } } v };
+        if p == Picker::Mode { return choose(ui, &MODES, self.mode.as_deref()?).map(ChatPick::Mode); }
+        let s = self.s?;
+        match p {
+            Picker::Effort => choose(ui, &EFFORTS, s.saved_effort.as_deref().unwrap_or_default()).map(ChatPick::Effort),
+            Picker::Billing => choose(ui, &BILLING, s.saved_billing.as_deref().unwrap_or_default()).map(ChatPick::Billing),
+            // These two can be long.
+            Picker::Model => egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                let (alias, _) = self.model();
+                model_list(ui, &alias, &default_model_label(&s.cwd)).filter(|v| *v != alias).map(ChatPick::Model)
+            }).inner,
+            _ => egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| match folders_list(ui, &mut s.cwd.clone(), &s.add_dirs, self.projects, false) { DirAct::None => None, a => Some(ChatPick::Dirs(a)) }).inner,
+        }
+    }
+}
+
+impl Picker {
+    fn name(self) -> &'static str { match self { Picker::Mode => "Permissions", Picker::Model => "Model", Picker::Effort => "Effort", Picker::Billing => "Run on", Picker::Folders => "Folders" } }
+    /// A list with a text field or checkboxes: a click inside doesn't close it.
+    fn stays_open(self) -> bool { matches!(self, Picker::Model | Picker::Folders) }
+    fn hint(self) -> &'static str {
+        match self {
+            Picker::Mode => "Permissions for this chat",
+            Picker::Model => "Switch this chat's model. A running chat keeps its conversation and uses the new model from your next message.",
+            Picker::Effort => "How hard Claude thinks. An idle chat restarts to apply it (the conversation carries on); a busy one uses it from its next start.",
+            Picker::Billing => "Plan: your subscription. API credit: this chat uses the saved API key and bills your API credit, until the monthly cap. An idle chat restarts to apply it (the conversation carries on).",
+            Picker::Folders => FOLDERS_HINT,
+        }
+    }
+}
+
+/// "Opus 5.6" -> "Opus": the header already names the version. Anything that isn't a name and a version stays as it is.
+fn short_model(label: &str) -> &str {
+    match label.split_once(' ') { Some((n, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.') => n, _ => label }
+}
+
+/// A picker without fill or border, 30 px high: dim words and a small triangle, lit under the pointer. `id`: stable, so its open list survives rows coming and going around it.
+fn quiet_picker(ui: &mut egui::Ui, id: egui::Id, text: &str, color: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(13.5), color);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 32.0, 30.0), Sense::hover());
+    let r = ui.interact(rect, id, Sense::click());
+    let lit = r.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
+    if lit { ui.painter().rect_filled(rect, 7.0, white(0.07)); }
+    if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    let col = if lit && color == *DIM { *TEXT } else { color };
+    ui.painter().galley_with_override_text_color(egui::pos2(rect.left() + 9.0, rect.center().y - galley.size().y / 2.0), galley, col);
+    let c = egui::pos2(rect.right() - 12.0, rect.center().y + 1.0);
+    ui.painter().add(egui::Shape::convex_polygon(vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(4.0, -2.0), c + Vec2::new(0.0, 2.5)], alpha(col, 0.7), Stroke::NONE));
+    r
+}
+
+/// One 30 px entry of a picker's list.
+fn pick_row(ui: &mut egui::Ui, on: bool, text: &str) -> bool { ui.add(egui::Button::selectable(on, text).min_size(Vec2::new(ui.available_width(), 30.0))).clicked() }
+
+/// A 30 px menu row that opens a submenu; `value` = the current choice, dim at its right end. `stay`: only a click outside closes it (it holds a text field or checkboxes).
+fn sub_menu<R>(ui: &mut egui::Ui, text: &str, value: Option<RichText>, stay: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    use egui::containers::menu::{MenuConfig, SubMenuButton};
+    let close = if stay { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
+    ui.push_id(text, |ui| {
+        let b = egui::Button::new(text).min_size(Vec2::new(ui.available_width(), 30.0));
+        let b = match value { Some(v) => b.right_text((v, SubMenuButton::arrow_atom(None))), None => b.right_text(SubMenuButton::arrow_atom(None)) };
+        SubMenuButton::from_button(b).config(MenuConfig::new().close_behavior(close)).ui(ui, add).1.map(|p| p.inner)
+    }).inner
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn short_model_drops_only_a_version() {
+        for (l, want) in [("Opus 5.6", "Opus"), ("Opus", "Opus"), ("Opus plan, Sonnet build", "Opus plan, Sonnet build"), ("Default model", "Default model"), ("my-proxy 4x", "my-proxy 4x")] { assert_eq!(super::short_model(l), want); }
+    }
 }
