@@ -329,7 +329,10 @@ fn unverified_part(l: &str) -> Option<String> {
     let between = low[..at].strip_prefix("done")?;
     if !["", "but"].contains(&between.trim_matches(|c: char| !c.is_alphanumeric())) { return None; }
     let junk = |c: char| "*`\"'<>. ".contains(c);
-    let what = l[at + WORD.len()..].trim_start_matches(|c: char| ":,;-–—*`\"'<> ".contains(c)).trim_end_matches(junk);
+    let lead = |c: char| ":,;*`\"'<> ".contains(c);
+    let what = l[at + WORD.len()..].trim_start_matches(lead);
+    // A dash is a separator only with a space after it: `--shot` keeps its own.
+    let what = ["- ", "– ", "— "].iter().find_map(|d| what.strip_prefix(d)).unwrap_or(what).trim_start_matches(lead).trim_end_matches(junk);
     let what = if between.contains('(') { what.strip_suffix(')').unwrap_or(what).trim_end_matches(junk) } else { what };
     match what.to_lowercase().as_str() { "none" | "nothing" | "n/a" => None, "" => Some("it didn't say what".into()), _ => Some(clip(what, 160)) }
 }
