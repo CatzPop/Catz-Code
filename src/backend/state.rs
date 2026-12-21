@@ -908,8 +908,9 @@ impl Backend {
             let mut listed: HashSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
             let open: HashSet<String> = self.selected.lock().unwrap().iter().cloned().collect();
             listed.extend(open.iter().cloned());
-            let save = { let mut t = self.transcripts.lock().unwrap(); t.trim(&looked, &listed, &open); if PASSIVE.load(Ordering::Relaxed) { None } else { t.title_scan_bytes() } };
+            let (save, sums) = { let mut t = self.transcripts.lock().unwrap(); t.trim(&looked, &listed, &open); if PASSIVE.load(Ordering::Relaxed) { (None, None) } else { (t.title_scan_bytes(), t.summary_scan_save()) } };
             if let Some((path, bytes)) = save { let _ = write_atomic(&path, &bytes); }
+            if let Some(s) = sums { if let Some(bytes) = s.bytes() { let _ = write_atomic(&s.path, &bytes); } }
         }
         prof.mark("kept+notices+trim");
         let f = self.fable.lock().unwrap().clone();

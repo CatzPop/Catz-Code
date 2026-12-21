@@ -459,7 +459,7 @@ impl Backend {
             notices: Mutex::new(vec![]),
             selected: Mutex::new(vec![]),
             chats: Chats::default(),
-            transcripts: Mutex::new(Transcripts::with_title_store(crate::transcript::title_scan_file())),
+            transcripts: Mutex::new(Transcripts::with_title_store(crate::transcript::title_scan_file()).with_summary_store(crate::transcript::summary_scan_file())),
             usage: Mutex::new(UsageScanner::default()),
             usage_last: Mutex::new(Default::default()),
             history: Mutex::new(Arc::new(Default::default())),

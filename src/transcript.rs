@@ -6,10 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FeedKind { User, Claude, Tool }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FeedItem {
     pub kind: FeedKind,
     pub text: String,
@@ -18,7 +18,7 @@ pub struct FeedItem {
     pub done: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub file: PathBuf,
     pub last_user_prompt: Option<String>,
@@ -195,6 +195,33 @@ struct TitleScan { o: u64, #[serde(default, skip_serializing_if = "Option::is_no
 /// The saved title scans: `<data>/title-scan.json`.
 pub fn title_scan_file() -> PathBuf { data_dir().join("title-scan.json") }
 
+/// The saved list summaries: `<data>/summary-scan.json`. Without it a start read and parsed a 256 KB tail of every listed
+/// transcript (~1000: 2 s warm, 9 s after a reboot).
+pub fn summary_scan_file() -> PathBuf { data_dir().join("summary-scan.json") }
+
+/// The summary limits the list asks for (`summarize_ttl(id, 8, 900, ..)`): only these are saved, never the open chat's big ones.
+const LIST_KEY: usize = 8 * 100_000 + 900;
+
+/// The build that wrote saved summaries (exe size + mtime): another build may read transcripts differently, so it starts over.
+fn build_stamp() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::env::current_exe().ok().and_then(|p| fs::metadata(p).ok()).map(|m| format!("{}-{}", m.len(), mtime_ms(&m))).unwrap_or_default())
+}
+
+#[derive(serde::Deserialize)]
+struct SummaryScanIn { stamp: String, s: HashMap<String, (u64, f64, Summary)> }
+#[derive(serde::Serialize)]
+struct SummaryScanOut<'a> { stamp: &'a str, s: HashMap<&'a str, (u64, f64, &'a Summary)> }
+
+/// The list summaries to save, taken under the lock; `bytes` serializes them outside it.
+pub struct SummarySave { pub path: PathBuf, stamp: String, items: Vec<(String, u64, f64, Arc<Summary>)> }
+impl SummarySave {
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        let s = self.items.iter().map(|(id, size, mt, v)| (id.as_str(), (*size, *mt, &**v))).collect();
+        serde_json::to_vec(&SummaryScanOut { stamp: &self.stamp, s }).ok()
+    }
+}
+
 #[derive(Default)]
 pub struct Transcripts {
     /// Where the title scans are saved (None = memory only: tests, and nothing given). Read on the first `titles` call.
@@ -205,6 +232,10 @@ pub struct Transcripts {
     paths: HashMap<String, PathBuf>,
     /// (size, mtime, summary, last asked for), by (session, limits).
     summaries: HashMap<(String, usize), (u64, f64, Arc<Summary>, std::time::Instant)>,
+    /// Where the list's summaries (`LIST_KEY`) are saved (None = memory only). Read on the first `summarize_ttl` call.
+    sum_store: Option<PathBuf>,
+    /// (loaded, changed since the last save, last save).
+    sum_state: (bool, bool, Option<std::time::Instant>),
     prompts: HashMap<PathBuf, Prompts>,
     sub_tails: HashMap<PathBuf, (f64, Option<String>, Option<String>)>,
     stats: HashMap<PathBuf, StatsAcc>,
@@ -255,13 +286,48 @@ impl Transcripts {
 
     /// `summarize` that trusts the last size + mtime for `ttl` (for chats that aren't running).
     pub fn summarize_ttl(&mut self, session_id: &str, max_items: usize, text_limit: usize, ttl: std::time::Duration) -> Option<Arc<Summary>> {
+        self.load_summaries();
         let (file, size, mt) = self.locate(session_id, ttl)?;
         let key = (session_id.to_string(), max_items * 100_000 + text_limit);
         let now = std::time::Instant::now();
-        if let Some((s, m, v, used)) = self.summaries.get_mut(&key) { if *s == size && *m == mt { *used = now; return Some(v.clone()); } }
+        // Within a microsecond: a saved mtime may come back from JSON one bit off.
+        if let Some((s, m, v, used)) = self.summaries.get_mut(&key) { if *s == size && (*m - mt).abs() < 1e-3 && v.file == file { *used = now; return Some(v.clone()); } }
         let v = Arc::new(summarize_file(&file, max_items, text_limit, mt));
+        if key.1 == LIST_KEY { self.sum_state.1 = true; }
         self.summaries.insert(key, (size, mt, v.clone(), now));
         Some(v)
+    }
+
+    /// Saves the list summaries in `store` (`summary_scan_file()`), read on the first `summarize_ttl` call.
+    pub fn with_summary_store(mut self, store: PathBuf) -> Self { self.sum_store = Some(store); self }
+
+    fn load_summaries(&mut self) {
+        if self.sum_state.0 { return; }
+        self.sum_state.0 = true;
+        let Some(store) = &self.sum_store else { return };
+        let Ok(text) = fs::read_to_string(store) else { return };
+        match serde_json::from_str::<SummaryScanIn>(text.trim_start_matches('\u{feff}')) {
+            Ok(m) if m.stamp == build_stamp() => {
+                let now = std::time::Instant::now();
+                // One with background tasks open is read again: `bg_running` ages out by the clock when it was made.
+                for (id, (size, mt, v)) in m.s.into_iter().filter(|x| x.1.2.bg_running == 0) { self.summaries.entry((id, LIST_KEY)).or_insert((size, mt, Arc::new(v), now)); }
+            }
+            Ok(_) => {} // another build's: read the transcripts again, the next save replaces it
+            // Never overwrite a file we couldn't read: move it aside (a torn copy).
+            Err(_) if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) => {}
+            Err(_) => { let _ = fs::rename(store, store.with_file_name(format!("summary-scan.bad-{}.json", now_ms() as u64))); }
+        }
+    }
+
+    /// The list summaries to save, when they changed and the last save is 5 minutes old (the first one at once): running chats
+    /// change all the time, and the file is a few MB. Call `bytes` and write outside the lock.
+    pub fn summary_scan_save(&mut self) -> Option<SummarySave> {
+        let path = self.sum_store.clone()?;
+        if !self.sum_state.1 || self.sum_state.2.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300)) { return None; }
+        let items = self.summaries.iter().filter(|(k, _)| k.1 == LIST_KEY).map(|(k, v)| (k.0.clone(), v.0, v.1, v.2.clone())).collect();
+        self.sum_state.1 = false;
+        self.sum_state.2 = Some(std::time::Instant::now());
+        Some(SummarySave { path, stamp: build_stamp().to_string(), items })
     }
 
     /// Title scans saved in `store` (`title_scan_file()`), read lazily on a backend thread.
@@ -769,6 +835,46 @@ mod tests {
             let _ = fs::remove_file(&p);
             assert_eq!(s.asks_you, asks, "{tag}");
         }
+    }
+
+    /// The list's summaries are saved: a new start (another `Transcripts`) with the file unchanged (same size, mtime) reads none
+    /// of it; a changed file, another build's save and the open chat's big summary are read again; an unreadable save is moved aside.
+    #[test]
+    fn list_summaries_are_saved_and_reused() {
+        let dir = std::env::temp_dir().join(format!("catz-summary-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (p, store) = (dir.join("s.jsonl"), dir.join("summary-scan.json"));
+        let zero = std::time::Duration::ZERO;
+        let line = "{\"type\":\"user\",\"timestamp\":\"2026-12-21T10:00:00.123Z\",\"message\":{\"content\":\"hello there\"}}\n";
+        fs::write(&p, line).unwrap();
+        let fresh = || { let mut t = Transcripts::default().with_summary_store(store.clone()); t.paths.insert("s".into(), p.clone()); t };
+        let mut t = fresh();
+        assert_eq!(t.summarize_ttl("s", 8, 900, zero).unwrap().last_user_prompt.as_deref(), Some("hello there"));
+        t.summarize("s", 400, 6000);
+        let save = t.summary_scan_save().expect("first save at once");
+        assert!(t.summary_scan_save().is_none(), "nothing new to save");
+        assert_eq!(save.items.len(), 1, "only the list's summary");
+        fs::write(&save.path, save.bytes().unwrap()).unwrap();
+        // Junk the bytes but keep the size and mtime: the saved summary must come back without reading them.
+        let mt = fs::metadata(&p).unwrap().modified().unwrap();
+        fs::write(&p, "x".repeat(line.len())).unwrap();
+        fs::File::options().write(true).open(&p).unwrap().set_modified(mt).unwrap();
+        let mut t = fresh();
+        assert_eq!(t.summarize_ttl("s", 8, 900, zero).unwrap().last_user_prompt.as_deref(), Some("hello there"));
+        assert_eq!(t.summarize("s", 400, 6000).unwrap().last_user_prompt, None, "the big one isn't saved");
+        // Another build's save: read again.
+        let other = String::from_utf8(fs::read(&store).unwrap()).unwrap().replacen(build_stamp(), "other-build", 1);
+        fs::write(&store, other).unwrap();
+        assert_eq!(fresh().summarize_ttl("s", 8, 900, zero).unwrap().last_user_prompt, None);
+        // Changed file: read again.
+        fs::write(&p, line.replace("hello", "bye")).unwrap();
+        assert_eq!(t.summarize_ttl("s", 8, 900, zero).unwrap().last_user_prompt.as_deref(), Some("bye there"));
+        // A save it can't read is moved aside.
+        fs::write(&store, "not json").unwrap();
+        assert_eq!(fresh().summarize_ttl("s", 8, 900, zero).unwrap().last_user_prompt.as_deref(), Some("bye there"));
+        assert!(!store.exists() && fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("summary-scan.bad-")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `titles` is saved by size: a new start (another `Transcripts`) reads only what was appended, a rewritten file from the
