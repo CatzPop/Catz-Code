@@ -76,7 +76,7 @@ impl Ui {
             self.take_ctl(ctl);
             // The chat's own controls (model, folders, git) belong to the Chat tab; a live terminal session has none (no empty row then).
             if active.is_some() { return; }
-            if let Some(s) = s.as_ref().filter(|s| s.bg_id.is_some() || s.remote_url.is_some() || s.is_our_chat || !s.live) {
+            if let Some(s) = s.as_ref().filter(|s| s.bg_id.is_some() || s.is_our_chat || !s.live) {
                 egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -87,7 +87,7 @@ impl Ui {
                         if button(ui, "📜 Terminal output", Btn::Normal, false).on_hover_text("Terminal output of this background run").clicked() { self.logs = Some(bg.clone()); self.b.fetch_logs(bg); }
                         if s.live && button(ui, "■ Stop", Btn::Danger, false).clicked() { self.b.stop_bg(bg); }
                     }
-                    if let Some(u) = &s.remote_url { if button(ui, "Open / reply on claude.ai ↗", Btn::Primary, false).on_hover_text("Reply to this terminal session from the browser").clicked() { self.b.open_url(u); } }
+                    if let Some(u) = s.remote_url.as_ref().filter(|_| s.is_our_chat || !s.live) { if button(ui, "Reply on claude.ai", Btn::Normal, false).on_hover_text("Reply to this terminal session from the browser").clicked() { self.b.open_url(u); } }
                     if !s.live && !s.is_our_chat && button(ui, "⌨ Resume in terminal", Btn::Normal, false).clicked() { self.b.resume_in_terminal(&s.session_id, &s.cwd, &s.name); }
                     if s.is_our_chat || !s.live {
                         // Model: a running chat switches live from its next turn; otherwise it's used when the chat starts again.
@@ -215,28 +215,31 @@ impl Ui {
                     else { self.b.chat_send(Some(id), &text, images, cwd, None, None, vec![], id); }
                 }
             } else if let Some(s) = &s {
-                let msg = if s.bg_id.is_some() { "⚙ This is running in the background. Click Continue here to move it into the dashboard so you can type to it. Its conversation carries over." }
-                    else { "⌨ This session is open in a terminal window, and two Claudes can't share one conversation at once. Reply in that window, or use Open / reply on claude.ai to type from the browser. Once you close that window you can type to it here." };
-                egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(13, 11)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(msg).size(12.5).color(DIM));
+                let (msg, why) = if s.bg_id.is_some() { ("Running in the background. Continue here to type to it.", "Continue here (top of this chat) moves it into Catz Code; its conversation carries over.") }
+                    else { ("Open in a terminal window. Type there, or close it to reply here.", "Two Claudes can't share one conversation at once. Once you close that window you can type to it here.") };
+                egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE2)).corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 14, right: 8, top: 7, bottom: 7 }).show(ui, |ui| {
+                    // One row: the button right, the text left of it (wraps in a narrow pane; the row grows with it).
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if let Some(u) = &s.remote_url { if button(ui, "Reply on claude.ai", Btn::Normal, false).on_hover_text("Reply to this terminal session from the browser").clicked() { self.b.open_url(u); } }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| { ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(DIM)).wrap()).on_hover_text(why); });
+                    });
                 });
             }
         });
 
-        // Subagents
-        // A prompt waiting for an answer comes first: with too little room left above it the list is left out instead of drawn over it.
+        // Subagents: one line above the card / message box; a click opens the list over it.
+        // A prompt waiting for an answer comes first: with too little room left above it the line is left out.
         let over_composer = ui.available_height();
         if ready_feed && !feed.subagents.is_empty() && over_composer >= 90.0 {
-            egui::Panel::top("agents").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 0, bottom: 6 })).show(ui, |ui| {
-                egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let running = feed.subagents.iter().filter(|a| a.state == "running").count();
-                    let title = if running > 0 { format!("🤖 Subagents · {running} running · {} total", feed.subagents.len()) } else { format!("🤖 Subagents · {}", feed.subagents.len()) };
-                    let r = egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(if running > 0 { BUSY } else { *DIM })).id_salt("agents_hdr").open(Some(self.agents_open)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height((over_composer - 66.0).clamp(24.0, 160.0)).id_salt("agents_scroll").show(ui, |ui| {
+            egui::Panel::bottom("agents").show_separator_line(false).frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 4, bottom: 0 })).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if self.agents_open {
+                    egui::Frame::new().fill(white(0.025)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical().max_height((over_composer - 66.0).clamp(24.0, 200.0)).id_salt(("agents_scroll", id)).show(ui, |ui| {
                             for a in &feed.subagents {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     let col = match a.state { "running" => BUSY, "done" => OK, _ => DONE };
                                     dot(ui, col, a.state == "running");
                                     ui.label(RichText::new(&a.description).size(12.5).color(TEXT));
@@ -250,8 +253,8 @@ impl Ui {
                             }
                         });
                     });
-                    if r.header_response.clicked() { self.agents_open = !self.agents_open; }
-                });
+                }
+                if agents_line(ui, id, &feed.subagents, self.agents_open).clicked() { self.agents_open = !self.agents_open; }
             });
         }
 
@@ -359,50 +362,48 @@ impl Ui {
     }
 
     pub(super) fn pending_card(&mut self, ui: &mut egui::Ui, id: &str, p: &Pending) {
-        egui::Frame::new().fill(Color32::from_rgb(0x24, 0x22, 0x1e)).stroke(Stroke::new(1.0, alpha(YOU, 0.55))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(13, 11))
-            .shadow(Shadow { offset: [0, 0], blur: 24, spread: 0, color: alpha(YOU, 0.15) }).show(ui, |ui| {
+        egui::Frame::new().fill(Color32::from_rgb(0x1b, 0x19, 0x12)).stroke(Stroke::new(1.0, alpha(YOU, 0.5))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if p.tool == "AskUserQuestion" {
                 let qs: Vec<Value> = p.input["questions"].as_array().cloned().unwrap_or_default();
-                ui.label(RichText::new(if qs.len() > 1 { format!("💬 Claude has {} questions", qs.len()) } else { "💬 Claude has a question".into() }).font(semibold(14.0)).color(TEXT));
                 let sel = self.qsel.entry(p.request_id.clone()).or_insert_with(|| vec![HashSet::new(); qs.len()]);
                 let single = qs.len() == 1 && qs[0]["multiSelect"].as_bool() != Some(true);
                 let mut quick: Option<String> = None;
                 for (qi, q) in qs.iter().enumerate() {
-                    ui.add_space(8.0);
+                    if qi > 0 { ui.add_space(12.0); }
+                    // The question is the heading; "Pick any" goes on its own line when it doesn't fit behind it.
                     ui.horizontal_wrapped(|ui| {
-                        if let Some(h) = vstr(q, "header") { caps(ui, h, YOU); }
-                        ui.label(RichText::new(vstr(q, "question").unwrap_or("")).color(TEXT));
-                        if q["multiSelect"].as_bool() == Some(true) { ui.label(RichText::new("(pick any)").size(11.5).color(DIM)); }
+                        ui.label(RichText::new(vstr(q, "question").unwrap_or("")).font(semibold(15.0)).color(TEXT));
+                        if q["multiSelect"].as_bool() == Some(true) { ui.label(RichText::new("Pick any").size(12.5).color(DIM)); }
                     });
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for (oi, o) in q["options"].as_array().into_iter().flatten().enumerate() {
+                    ui.add_space(3.0);
+                    // Answers in columns of one width, as tall as the tallest of their row; one column in a narrow pane.
+                    let opts: Vec<&Value> = q["options"].as_array().into_iter().flatten().collect();
+                    let (gap, pad) = (8.0, Vec2::new(12.0, 8.0));
+                    let full = ui.available_width();
+                    let cols = answer_cols(full, opts.len());
+                    let w = ((full - gap * (cols - 1) as f32) / cols as f32).floor();
+                    for (ri, line) in opts.chunks(cols).enumerate() {
+                        let texts: Vec<_> = line.iter().map(|o| {
+                            let l = ui.painter().layout(vstr(o, "label").unwrap_or("").to_string(), semibold(13.5), *TEXT, w - pad.x * 2.0);
+                            let d = vstr(o, "description").filter(|d| !d.is_empty()).map(|d| ui.painter().layout(d.to_string(), egui::FontId::proportional(12.5), *DIM, w - pad.x * 2.0));
+                            (l, d)
+                        }).collect();
+                        let h = texts.iter().map(|(l, d)| l.size().y + d.as_ref().map_or(0.0, |d| d.size().y + 2.0)).fold(0.0, f32::max) + pad.y * 2.0;
+                        let (area, _) = ui.allocate_exact_size(Vec2::new(full, h.max(34.0)), Sense::hover());
+                        for (ci, (o, (l, d))) in line.iter().zip(texts).enumerate() {
+                            let oi = ri * cols + ci;
                             let on = sel[qi].contains(&oi);
                             let label = vstr(o, "label").unwrap_or("");
-                            let oid = egui::Id::unique(("opt", &p.request_id, qi, oi));
-                            let hov = ui.ctx().read_response(oid).is_some_and(|r| r.hovered());
-                            let mut fr = egui::Frame::new().fill(if on { alpha(YOU, 0.18) } else { white(if hov { 0.06 } else { 0.04 }) })
-                                .stroke(Stroke::new(1.0, if on { YOU } else if hov { alpha(*ACCENT, 0.65) } else { LINE2 }))
-                                .corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(11, 5));
-                            if on { fr = fr.shadow(Shadow { offset: [0, 0], blur: 0, spread: 1, color: YOU }); }
-                            // Measure first so the option wraps to the next row as a whole (CSS .opt, max-width 260px).
-                            let desc = vstr(o, "description");
-                            let lw = ui.painter().layout_no_wrap(label.to_string(), semibold(13.0), *TEXT).size().x;
-                            let dw = desc.map_or(0.0, |d| ui.painter().layout_no_wrap(d.to_string(), egui::FontId::proportional(11.5), *DIM).size().x);
-                            let inner_w = lw.max(dw).min(238.0).ceil() + 1.0;
-                            if oi > 0 && ui.available_width() < inner_w + 24.0 { ui.end_row(); }
-                            let rect = fr.show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(inner_w);
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.add(egui::Label::new(RichText::new(label).font(semibold(13.0)).color(TEXT)).wrap().selectable(false));
-                                    if let Some(d) = desc { ui.add(egui::Label::new(RichText::new(d).size(11.5).color(DIM)).wrap().selectable(false)); }
-                                });
-                            }).response.rect;
-                            let r = ui.interact(rect, oid, Sense::click());
-                            if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                            let rect = egui::Rect::from_min_size(area.min + Vec2::new((w + gap) * ci as f32, 0.0), Vec2::new(w, area.height()));
+                            let r = ui.interact(rect, egui::Id::unique(("opt", &p.request_id, qi, oi)), Sense::click());
+                            let hov = r.hovered();
+                            ui.painter().rect(rect, 9.0, if on { alpha(YOU, 0.13) } else { white(if hov { 0.07 } else { 0.035 }) }, Stroke::new(1.0, if on { YOU } else if hov { alpha(YOU, 0.5) } else { LINE2 }), egui::StrokeKind::Inside);
+                            let at = rect.min + pad;
+                            let below = at + Vec2::new(0.0, l.size().y + 2.0);
+                            ui.painter().galley(at, l, *TEXT);
+                            if let Some(d) = d { ui.painter().galley(below, d, *DIM); }
+                            if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             if r.clicked() {
                                 if single {
                                     // Sends right away; keep anything typed in the answer box as a note.
@@ -415,7 +416,7 @@ impl Ui {
                                 else { sel[qi].clear(); sel[qi].insert(oi); }
                             }
                         }
-                    });
+                    }
                 }
                 if let Some(msg) = quick {
                     self.qsel.remove(&p.request_id); self.answers.remove(&p.request_id); self.answered.insert(p.request_id.clone());
@@ -430,7 +431,7 @@ impl Ui {
                     let focused = ui.memory(|m| m.has_focus(aid));
                     let label = if qs.len() > 1 { "Send answers" } else { "Send answer" };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, label, Btn::Primary, false).clicked() { go = true; }
+                        if button(ui, label, Btn::You, false).clicked() { go = true; }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             input_frame(focused, 9, Margin::symmetric(9, 4)).show(ui, |ui| {
                                 let r = ui.add(egui::TextEdit::singleline(ans).id(aid).frame(egui::Frame::NONE).hint_text(if single { "Or type your own answer" } else { "Add a note, or type your own answer" }).desired_width(f32::INFINITY));
@@ -459,13 +460,10 @@ impl Ui {
                 }
                 return;
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                icon_box(ui, &p.tool);
-                ui.label(RichText::new(format!("Claude wants to use {}", p.tool)).font(semibold(14.0)).color(TEXT));
-                if let Some(d) = &p.description { ui.label(RichText::new(format!("· {d}")).color(DIM)); }
-            });
-            let detail = vstr(&p.input, "command").map(String::from)
+            ui.add(egui::Label::new(RichText::new(perm_title(&p.tool)).font(semibold(15.0)).color(TEXT)).wrap());
+            if let Some(d) = p.description.as_deref().filter(|d| !d.is_empty()) { ui.add(egui::Label::new(RichText::new(d).size(12.5).color(DIM)).wrap()); }
+            let command = vstr(&p.input, "command").map(String::from);
+            let detail = command.clone()
                 .or(vstr(&p.input, "content").map(|c| cut(c, 1500)))
                 .or(vstr(&p.input, "new_string").map(|c| cut(c, 1500)))
                 .unwrap_or_else(|| cut(&serde_json::to_string_pretty(&p.input).unwrap_or_default(), 1500));
@@ -473,8 +471,9 @@ impl Ui {
             egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 77)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(9, 7)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(170.0).id_salt(("perm", &p.request_id)).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(&p.summary).family(egui::FontFamily::Monospace).size(12.0).color(TEXT)).wrap().selectable(true));
-                    if !p.summary.contains(&detail.chars().take(60).collect::<String>()) {
+                    // A command is shown whole; anything else as its short form plus what would be written.
+                    ui.add(egui::Label::new(RichText::new(command.as_ref().unwrap_or(&p.summary)).family(egui::FontFamily::Monospace).size(12.5).color(TEXT)).wrap().selectable(true));
+                    if command.is_none() && !p.summary.contains(&detail.chars().take(60).collect::<String>()) {
                         ui.add_space(4.0);
                         ui.add(egui::Label::new(RichText::new(&detail).family(egui::FontFamily::Monospace).size(12.0).color(DIM)).wrap().selectable(true));
                     }
@@ -483,18 +482,22 @@ impl Ui {
             ui.add_space(6.0);
             let ans = self.answers.entry(p.request_id.clone()).or_default();
             let mut act: Option<(bool, bool, Option<String>)> = None;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if button(ui, "✓ Allow", Btn::Primary, false).clicked() { act = Some((true, false, None)); }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
+                if button(ui, "Allow", Btn::You, false).clicked() { act = Some((true, false, None)); }
                 if button(ui, "Always allow", Btn::Normal, false).on_hover_text("Don't ask again for this kind of action in this chat").clicked() { act = Some((true, true, None)); }
                 if button(ui, "Deny", Btn::Normal, false).clicked() { act = Some((false, false, None)); }
+            });
+            ui.add_space(4.0);
+            // The text field has its own row; Reply shows once there is something to send.
+            ui.horizontal(|ui| {
                 let aid = egui::Id::unique(("ans", &p.request_id));
                 let focused = ui.memory(|m| m.has_focus(aid));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, "Reply", Btn::Normal, false).clicked() && !ans.trim().is_empty() { act = Some((false, false, Some(ans.clone()))); }
+                    if !ans.trim().is_empty() && button(ui, "Reply", Btn::Normal, false).clicked() { act = Some((false, false, Some(ans.clone()))); }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        input_frame(focused, 9, Margin::symmetric(9, 4)).show(ui, |ui| {
-                            let r = ui.add(egui::TextEdit::singleline(ans).id(aid).frame(egui::Frame::NONE).hint_text("…or tell Claude what to do instead").desired_width(f32::INFINITY));
+                        input_frame(focused, 9, Margin::symmetric(9, 6)).show(ui, |ui| {
+                            let r = ui.add(egui::TextEdit::singleline(ans).id(aid).frame(egui::Frame::NONE).hint_text("Or tell Claude what to do instead").desired_width(f32::INFINITY));
                             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !ans.trim().is_empty() { act = Some((false, false, Some(ans.clone()))); }
                         });
                     });
@@ -502,6 +505,50 @@ impl Ui {
             });
             if let Some((allow, always, msg)) = act { self.answers.remove(&p.request_id); self.answered.insert(p.request_id.clone()); self.b.chat_answer(id, &p.request_id, allow, always, msg.as_deref()); }
         });
+    }
+}
+
+/// The subagents line: dot, "2 subagents working", what they do (cut at the pane's edge). The whole row is the button.
+fn agents_line(ui: &mut egui::Ui, id: &str, agents: &[crate::transcript::Subagent], open: bool) -> egui::Response {
+    let running: Vec<&str> = agents.iter().filter(|a| a.state == "running").map(|a| a.description.as_str()).collect();
+    let n = if running.is_empty() { agents.len() } else { running.len() };
+    let title = format!("{n} subagent{}{}", if n == 1 { "" } else { "s" }, if running.is_empty() { ", none working" } else { " working" });
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+    let r = ui.interact(rect, egui::Id::unique(("agents_line", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if r.hovered() { p.rect_filled(rect, 8.0, white(0.05)); }
+    let y = rect.center().y;
+    p.circle_filled(egui::pos2(rect.left() + 11.0, y), 4.5, if running.is_empty() { DONE } else { BUSY });
+    let t = p.layout_no_wrap(title, egui::FontId::proportional(13.0), if running.is_empty() { *DIM } else { *TEXT });
+    let mut x = rect.left() + 24.0;
+    p.galley(egui::pos2(x, y - t.size().y / 2.0), t.clone(), *TEXT);
+    x += t.size().x + 10.0;
+    // A small chevron at the end: down = click opens the list, up = it is open.
+    let (cx, d) = (rect.right() - 14.0, if open { -2.0 } else { 2.0 });
+    p.add(egui::Shape::line(vec![egui::pos2(cx - 4.0, y - d), egui::pos2(cx, y + d), egui::pos2(cx + 4.0, y - d)], Stroke::new(1.4, *DIM)));
+    let room = cx - 14.0 - x;
+    if !running.is_empty() && room > 60.0 {
+        let mut job = egui::text::LayoutJob::simple_singleline(running.join(", "), egui::FontId::proportional(13.0), *DIM);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        let g = p.layout_job(job);
+        p.galley(egui::pos2(x, y - g.size().y / 2.0), g, *DIM);
+    }
+    r.on_hover_text(if open { "Hide the subagents" } else { "Show the subagents and what each one is doing" })
+}
+
+/// Columns for `n` answers in a card `w` px wide: all beside each other when each gets 190 px, else as many as fit (four go 2 x 2, not 3 + 1).
+fn answer_cols(w: f32, n: usize) -> usize {
+    let fit = (((w + 8.0) / 198.0) as usize).max(1);
+    if n <= fit { n.max(1) } else if n == 4 && fit == 3 { 2 } else { fit }
+}
+
+/// The heading of a permission card.
+fn perm_title(tool: &str) -> String {
+    match tool {
+        "Bash" | "PowerShell" => "Run a command?".into(),
+        "Edit" | "MultiEdit" | "NotebookEdit" => "Edit a file?".into(),
+        "Write" => "Write a file?".into(),
+        t => format!("Use {t}?"),
     }
 }
 
@@ -590,6 +637,13 @@ mod tests {
         assert!(turn_running(None, Some((true, Level::Busy))), "outside chat working");
         assert!(!turn_running(None, Some((false, Level::Busy))));
         assert!(!turn_running(None, None));
+    }
+    #[test]
+    fn answers_share_even_columns() {
+        assert_eq!([1, 2, 3, 4].map(|n| answer_cols(1060.0, n)), [1, 2, 3, 4]);
+        assert_eq!([2, 3, 4].map(|n| answer_cols(620.0, n)), [2, 3, 2], "four go 2 x 2");
+        assert_eq!([1, 3].map(|n| answer_cols(320.0, n)), [1, 1], "a narrow pane stacks them");
+        assert_eq!(answer_cols(-5.0, 0), 1);
     }
 }
 
@@ -698,14 +752,6 @@ pub(super) fn now_card(ui: &mut egui::Ui, current: Option<&str>, since: Option<f
         sweep(ui, r);
         av.center()
     }).inner
-}
-
-/// Tool glyph in a tinted box, coloured like its timeline node.
-pub(super) fn icon_box(ui: &mut egui::Ui, tool: &str) {
-    let (col, _) = tool_style(tool);
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-    ui.painter().rect(r, 6.0, alpha(col, 0.2), Stroke::new(1.0, alpha(col, 0.6)), egui::StrokeKind::Inside);
-    tool_icon(ui.painter(), r.center(), tool, col.lerp_to_gamma(Color32::WHITE, 0.45));
 }
 
 /// Rounded suggestion pill on the new-chat screen (CSS .suggest button).
