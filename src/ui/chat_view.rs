@@ -65,7 +65,7 @@ impl Ui {
             let slot = self.cur_pane;
             match out.tab {
                 Some(None) => { self.chat_tab.remove(&slot); }
-                Some(Some(t)) => { self.chat_tab.insert(slot, t); if let Some(j) = self.panes.find(&Sel::Tab(id.to_string(), t)) { self.set_pane(j, Sel::None); } }
+                Some(Some(t)) => self.show_tab_here(id, t),
                 None => {}
             }
             let mut ctl = out.ctl;
@@ -267,6 +267,7 @@ impl Ui {
         let cwd = s.as_ref().map(|s| s.cwd.clone()).unwrap_or_default();
         // Not `asking_you`: that is also true after a finished turn that ended on a question.
         let under_way = working || chat.as_ref().is_some_and(|c| !c.pending.is_empty()) || s.as_ref().is_some_and(|s| s.wait == Wait::Ok);
+        let mut files_act: Option<FilesAct> = None; // a click on a "files changed" line
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 10, top: 4, bottom: 0 })).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(("feed", id)).stick_to_bottom(true).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                 ui.set_width(ui.available_width() - 8.0);
@@ -295,14 +296,19 @@ impl Ui {
                 let mut fold: Option<&Fold> = None;
                 let secs_of = |m: &FeedItem| m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied();
                 let note = |i: usize, s: &mut Option<(usize, usize)>| *s = Some(s.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
+                // What each finished turn changed: a line under it, so before the item that follows its last one.
+                let turns = self.turns_of(id, &feed, snap.code.get(id));
+                let mut next_turn = turns.iter().peekable();
                 for (i, m) in feed.feed.iter().enumerate() {
+                    // Two automatic ids at every item, line or not (as for the fold lines below).
+                    match next_turn.next_if(|t| t.end + 1 == i) { Some(t) => files_act = self.files_line(ui, snap, id, s.as_ref(), t, maxw).or(files_act.take()), None => ui.skip_ahead_auto_ids(2) }
                     let (is_tool, is_user) = (matches!(m.kind, FeedKind::Tool), matches!(m.kind, FeedKind::User));
                     // Tool steps stay tight; text gets air around it, most of it around what the user said.
                     // A quick side reply (`done` on a Claude line, `Backend::with_asides`) sits close under the message it answers.
                     let side_reply = m.done && m.kind == FeedKind::Claude && prev_user;
                     if i > 0 { ui.add_space(if is_tool && prev_tool { 0.0 } else if side_reply { 10.0 } else if is_user || prev_user { 22.0 } else { 10.0 }); }
                     (prev_tool, prev_user) = (is_tool, is_user);
-                    // Every item uses up two automatic ids, drawn or not: folding a run must not change the ids of the rows after it
+                    // Every item uses up two more automatic ids, drawn or not: folding a run must not change the ids of the rows after it
                     // (a text selection there would be lost).
                     if fold.is_some_and(|f| !f.run.contains(&i)) { fold = None; }
                     match next_fold.next_if(|f| f.run.start == i) {
@@ -342,6 +348,7 @@ impl Ui {
                     self.row_cache.insert(key, (out.response.rect.height(), node.map(|(p, c)| (p - top, c))));
                     nodes.push(node);
                 }
+                if let Some(t) = next_turn.next().filter(|_| !under_way) { files_act = self.files_line(ui, snap, id, s.as_ref(), t, maxw).or(files_act.take()); }
                 // Selecting: widen what the selection may span by what is on screen now. Not selecting: start from what is on screen.
                 let span = match (sel, seen) { (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))), (a, b) => a.or(b) };
                 ui.data_mut(|d| match span { Some(s) => { d.insert_temp(sel_key, s); } None => { d.remove::<(usize, usize)>(sel_key); } });
@@ -376,6 +383,92 @@ impl Ui {
                 ui.add_space(14.0);
             });
         });
+        match files_act {
+            Some(FilesAct::Review) => self.show_tab_here(id, crate::home_layout::Tab::Code),
+            Some(FilesAct::Commit(project, paths)) => if let Some(st) = snap.git.get(&project) { self.git_commit_files(&project, st, &paths); },
+            Some(FilesAct::Push(text)) => self.send_push(id, &cwd, &text),
+            None => {}
+        }
+    }
+
+    /// Show the chat's tab `t` in the pane being drawn, in place of the feed; a copy of that tab pulled out earlier comes back with it.
+    fn show_tab_here(&mut self, id: &str, t: crate::home_layout::Tab) {
+        self.chat_tab.insert(self.cur_pane, t);
+        if let Some(j) = self.panes.find(&Sel::Tab(id.to_string(), t)) { self.set_pane(j, Sel::None); }
+    }
+
+    /// `turn_files` of the feed in the pane being drawn, counted again only when the feed or the chat's edits changed.
+    fn turns_of(&mut self, id: &str, feed: &FeedView, edits: Option<&Arc<Vec<crate::code::Edit>>>) -> Arc<Vec<TurnFiles>> {
+        let Some(edits) = edits else { self.turn_files.remove(&self.cur_pane); return Arc::default() };
+        if let Some(c) = self.turn_files.get(&self.cur_pane).filter(|c| c.chat == id && c.version == feed.version && Arc::ptr_eq(&c.edits, edits)) { return c.turns.clone(); }
+        let turns = Arc::new(turn_files(&feed.feed, &feed.stats, edits));
+        self.turn_files.insert(self.cur_pane, TurnFilesOf { chat: id.to_string(), version: feed.version, edits: edits.clone(), turns: turns.clone() });
+        turns
+    }
+
+    /// The line under a finished turn: how many files it changed, which, and what to do with them. Its height depends on the width alone,
+    /// and it uses up two automatic ids of `ui`, on screen or not.
+    fn files_line(&mut self, ui: &mut egui::Ui, snap: &Snapshot, id: &str, s: Option<&SessionView>, t: &TurnFiles, maxw: f32) -> Option<FilesAct> {
+        const BTN_H: f32 = 30.0;
+        ui.add_space(14.0);
+        let w = YOU_INDENT + you_w(maxw) + 26.0 - TEXT_X; // to the right edge of your message's box (its margins and border: 26)
+        let wide = w >= 520.0;
+        let (row, _) = ui.allocate_exact_size(Vec2::new(maxw, if wide { 46.0 } else { 78.0 }), Sense::hover());
+        let rect = egui::Rect::from_min_size(row.min + Vec2::new(TEXT_X, 0.0), Vec2::new(w, row.height()));
+        if !ui.is_rect_visible(rect) { ui.skip_ahead_auto_ids(1); return None; }
+        ui.painter().rect(rect, 10.0, *PANEL, Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);
+        let mut act = None;
+
+        // The buttons: at the right end, or in a row of their own.
+        let (left, right) = (rect.left() + 14.0, rect.right() - 9.0);
+        let line_y = if wide { rect.center().y } else { rect.top() + 20.0 };
+        let btn_y = if wide { rect.center().y } else { rect.bottom() - 10.0 - BTN_H / 2.0 };
+        let btns = egui::Rect::from_min_max(egui::pos2(left, btn_y - BTN_H / 2.0), egui::pos2(right, btn_y + BTN_H / 2.0));
+        let cid = egui::Id::unique(("turn_files", self.cur_pane, id, &t.id));
+        let layout = if wide { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
+        let mut c = ui.new_child(egui::UiBuilder::new().id(cid).max_rect(btns).layout(layout));
+        c.spacing_mut().item_spacing.x = 8.0;
+        let btn = |ui: &mut egui::Ui, text: &str| { let tw = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), *TEXT).size().x; git_view::sized_button(ui, text, false, Vec2::new((tw + 26.0).ceil(), BTN_H)) };
+        for b in if wide { [2, 1, 0] } else { [0, 1, 2] } { match b {
+            0 => if btn(&mut c, "Review").on_hover_text("See this chat's changes in its Code tab").clicked() { act = Some(FilesAct::Review); },
+            1 => {
+                let project = s.and_then(|s| project_key(&snap.projects, &s.cwd)).unwrap_or_default();
+                let worktree = s.is_some_and(|s| chat_worktree(&project, &s.cwd, s.board_step).is_some());
+                let paths: Vec<String> = t.files.iter().map(|f| f.0.clone()).collect();
+                let why = git_view::commit_block(snap.git.get(&project), &project, worktree, &paths);
+                let r = c.add_enabled_ui(why.is_none(), |ui| btn(ui, "Commit").on_hover_text("Open Git with these files ticked").on_disabled_hover_text(why.unwrap_or_default())).inner;
+                if r.clicked() { act = Some(FilesAct::Commit(project, paths)); }
+            }
+            _ => if let Some(cur) = s.filter(|s| s.is_our_chat || !s.live).and_then(|s| s.branch.as_deref()) {
+                let r = btn(&mut c, "Push…").on_hover_text(format!("Tell Claude to commit and push this chat's work (now on {cur})"));
+                let send = egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.push_body(ui, id, cur)).and_then(|p| p.inner);
+                if let Some(text) = send { act = Some(FilesAct::Push(text)); }
+            }
+        } }
+
+        // How many, + and −, and the paths as far as they fit; all of them in the hover.
+        let end = if wide { c.min_rect().left() - 12.0 } else { right - 5.0 };
+        let cwd = s.map_or("", |s| s.cwd.as_str());
+        let (n, plus) = (t.files.len(), if t.more { "+" } else { "" });
+        let (added, removed) = t.files.iter().fold((0, 0), |a, f| (a.0 + f.1, a.1 + f.2));
+        let mono = egui::FontId::monospace(12.0);
+        let names = t.files.iter().map(|f| crate::code::short_path(&f.0, cwd)).collect::<Vec<_>>().join(", ");
+        let mut x = left;
+        for (text, font, col, gap) in [(format!("{n}{plus} file{} changed", if n == 1 && !t.more { "" } else { "s" }), semibold(13.5), *TEXT, 10.0), (format!("+{added}"), mono.clone(), OK, 8.0), (format!("−{removed}"), mono.clone(), BAD, 10.0), (names, mono, *DIM, 0.0)] {
+            if end - x < 24.0 { break; }
+            let g = git_view::fit(ui, &text, font, col, end - x);
+            let gw = g.size().x;
+            ui.painter().galley(egui::pos2(x, line_y - g.size().y / 2.0), g, col);
+            x += gw + gap;
+        }
+        let hit = egui::Rect::from_min_max(egui::pos2(left, line_y - 14.0), egui::pos2(x.min(end), line_y + 14.0));
+        ui.interact(hit, cid.with("files"), Sense::hover()).on_hover_ui(|ui| {
+            const MAX: usize = 25;
+            for (path, a, d) in t.files.iter().take(MAX) { ui.label(RichText::new(format!("{}  +{a} −{d}", crate::code::short_path(path, cwd))).family(egui::FontFamily::Monospace).size(12.0)); }
+            if n > MAX { ui.label(RichText::new(format!("and {} more", n - MAX)).size(12.0).color(DIM)); }
+            if t.more { ui.label(RichText::new("The start of this turn is no longer loaded: it may have changed more files").size(12.0).color(DIM)); }
+        });
+        act
     }
 
     /// What Claude said: plain text on the page (no bubble, no avatar), in a reading column.
@@ -601,14 +694,11 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
         cut.as_str()
     } else { text };
     // Your lines sit in a tinted box with a "You" tag, so they never read like Claude's plain text.
-    const INDENT: f32 = 64.0;
-    let w = (maxw.min(MSG_COL) - 24.0).max(120.0);
-    let shift = INDENT;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(shift);
+        ui.add_space(YOU_INDENT);
         egui::Frame::new().fill(*PANEL2).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
-            ui.set_width((w - 24.0 - shift).max(100.0));
+            ui.set_width(you_w(maxw));
             // The frame inherits the row's horizontal layout: stack the tag above the text.
             ui.vertical(|ui| {
                 ui.label(RichText::new("YOU").family(egui::FontFamily::Monospace).size(10.5).color(DIM));
@@ -618,6 +708,10 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
         });
     });
 }
+
+/// Where the box of your message starts, and how wide the text in it is.
+const YOU_INDENT: f32 = 64.0;
+fn you_w(maxw: f32) -> f32 { ((maxw.min(MSG_COL) - 24.0).max(120.0) - 24.0 - YOU_INDENT).max(100.0) }
 
 /// Tool ids of the chat's steps known to have failed: its edits and its commands (the feed doesn't say, so a failed read or search isn't known).
 fn failed_steps<'a>(snap: &'a Snapshot, id: &str) -> HashSet<&'a str> {
@@ -685,10 +779,16 @@ fn folds(feed: &[FeedItem], failed: &HashSet<&str>, open: &HashSet<String>, unde
 fn turn_start(m: &FeedItem) -> bool { m.kind == FeedKind::User && !m.done }
 
 /// The files one turn of the feed changed. `end` = the turn's last feed index; `id` = the tool id of its last edit (a cut feed loses the
-/// first ones, so this one stays the same); `files` = (path in lower case with `/`, lines added, removed), the file edited first on top;
+/// first ones, so this one stays the same); `files` = (path with `/`, lines added, removed), the file edited first on top;
 /// `more` = the turn changed more than is known here ("6+ files").
 #[derive(Clone, Debug, PartialEq)]
-struct TurnFiles { end: usize, id: String, files: Vec<(String, usize, usize)>, more: bool }
+pub(super) struct TurnFiles { end: usize, id: String, files: Vec<(String, usize, usize)>, more: bool }
+
+/// A pane's `turn_files` with what they were counted from: the chat, its feed's version and its edits (held, so their address can't be reused).
+pub(super) struct TurnFilesOf { chat: String, version: u64, edits: Arc<Vec<crate::code::Edit>>, turns: Arc<Vec<TurnFiles>> }
+
+/// A click on a turn's "files changed" line; done once the feed is drawn. Commit = (project, the turn's files), Push = the message to Claude.
+enum FilesAct { Review, Commit(String, Vec<String>), Push(String) }
 
 /// The turns of a feed that changed files, in order. `edits` = the chat's `Snapshot.code`, oldest first; only finished ones count.
 /// The feed may have lost its older steps: when the chat has had a single prompt every edit is that turn's; otherwise the first turn says `more`.
@@ -710,10 +810,10 @@ fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, edits: &[crat
     let mut turns: Vec<TurnFiles> = ends.into_iter().enumerate().map(|(t, end)| TurnFiles { end, id: String::new(), files: vec![], more: more && t == 0 }).collect();
     for e in edits.iter().filter(|e| e.state == crate::code::State::Done && !e.path.is_empty()) {
         let Some(t) = (if only { Some(0) } else { turn_of.get(e.tool_id.as_str()).copied() }) else { continue };
-        let (path, (added, removed)) = (e.path.replace('\\', "/").to_lowercase(), e.counts());
+        let (path, (added, removed)) = (e.path.replace('\\', "/"), e.counts());
         let turn = &mut turns[t];
         turn.id = e.tool_id.clone();
-        match turn.files.iter_mut().find(|f| f.0 == path) { Some(f) => { f.1 += added; f.2 += removed; } None => turn.files.push((path, added, removed)) }
+        match turn.files.iter_mut().find(|f| f.0.to_lowercase() == path.to_lowercase()) { Some(f) => { f.1 += added; f.2 += removed; } None => turn.files.push((path, added, removed)) }
     }
     turns.retain(|t| !t.files.is_empty());
     turns
@@ -811,8 +911,8 @@ mod tests {
         let edits = [edit("a", "C:\\P\\src\\B.rs", 2, 1), edit("b", "C:\\P\\a.rs", 1, 0), edit("c", "c:/p/src/b.rs", 3, 4), edit("d", "C:\\P\\a.rs", 5, 0),
             crate::code::Edit { state: State::Failed, ..edit("e", "C:\\P\\no.rs", 9, 9) }, crate::code::Edit { state: State::Running, ..edit("f", "C:\\P\\no.rs", 9, 9) }];
         assert_eq!(turn_files(&feed, &stats(3, 6), &edits), [
-            TurnFiles { end: 5, id: "c".into(), files: vec![("c:/p/src/b.rs".into(), 5, 5), ("c:/p/a.rs".into(), 1, 0)], more: false },
-            TurnFiles { end: 12, id: "d".into(), files: vec![("c:/p/a.rs".into(), 5, 0)], more: false },
+            TurnFiles { end: 5, id: "c".into(), files: vec![("C:/P/src/B.rs".into(), 5, 5), ("C:/P/a.rs".into(), 1, 0)], more: false },
+            TurnFiles { end: 12, id: "d".into(), files: vec![("C:/P/a.rs".into(), 5, 0)], more: false },
         ], "an aside stays in its turn, a turn without edits has no line, failed and running edits don't count");
         assert!(turn_files(&[], &stats(1, 1), &edits).is_empty());
     }

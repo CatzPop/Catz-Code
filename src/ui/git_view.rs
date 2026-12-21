@@ -58,6 +58,17 @@ pub(super) fn files_to_tick(st: &Status, project: &str, paths: &[String]) -> Vec
     crate::changes::group_files(&st.files, &st.prefix, &[&rel]).into_iter().find(|g| g.chat == Some(0)).map(|g| g.files).unwrap_or_default()
 }
 
+/// Why the files a chat changed can't be committed from its feed (None = they can). `st` = the git status of the chat's project `project`,
+/// `worktree` = the chat works in its own git worktree (`chat_worktree`), so its files are not the ones the Git pane shows.
+pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, paths: &[String]) -> Option<&'static str> {
+    match st {
+        _ if worktree => Some("This chat works in its own git worktree, which the Git pane doesn't show"),
+        None => Some("This chat's folder is not in a git repository"),
+        Some(st) if files_to_tick(st, project, paths).is_empty() => Some("Nothing to commit: none of these files has changes any more"),
+        Some(_) => None,
+    }
+}
+
 /// The commit a "Commit" click asks for: every change of the repo when all are picked (also renames), else exactly the picked paths.
 pub(super) fn commit_op(msg: &str, paths: Vec<String>, total: usize) -> GitOp {
     if paths.len() == total { GitOp::Commit(msg.trim().to_string()) } else { GitOp::CommitPaths(msg.trim().to_string(), paths) }
@@ -119,7 +130,7 @@ fn caret(p: &egui::Painter, c: egui::Pos2, col: Color32, up: bool) {
     p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
 }
 /// One line, cut with "…" to `w`.
-fn fit(ui: &egui::Ui, t: &str, font: egui::FontId, c: Color32, w: f32) -> Arc<egui::Galley> {
+pub(super) fn fit(ui: &egui::Ui, t: &str, font: egui::FontId, c: Color32, w: f32) -> Arc<egui::Galley> {
     let mut j = LayoutJob::single_section(t.to_string(), TextFormat { font_id: font, color: c, ..Default::default() });
     j.wrap = egui::text::TextWrapping { max_width: w.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     ui.fonts_mut(|f| f.layout_job(j))
@@ -164,7 +175,7 @@ fn pick_button(ui: &mut egui::Ui, text: &str, font: egui::FontId, max_w: f32, op
     resp
 }
 /// `look::button` at a given size (the commit buttons share one row in halves); a text that doesn't fit is cut.
-fn sized_button(ui: &mut egui::Ui, text: &str, primary: bool, size: Vec2) -> egui::Response {
+pub(super) fn sized_button(ui: &mut egui::Ui, text: &str, primary: bool, size: Vec2) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let hot = resp.hovered();
     if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -927,6 +938,11 @@ mod tests {
         assert_eq!(files_to_tick(&st, "C:\\P", &v(&["src\\A.rs"])), [1], "a relative path");
         assert!(files_to_tick(&st, "C:\\P", &v(&["c:/other/src/a.rs", "c:/p2/readme.md"])).is_empty(), "outside the project");
         assert!(files_to_tick(&st, "C:\\P", &[]).is_empty());
+        let block = |st, worktree, p: &str| commit_block(st, "C:\\P", worktree, &v(&[p])).map(|w| w.split(' ').next().unwrap());
+        assert_eq!(block(Some(&st), false, "c:/p/src/b.rs"), None);
+        assert_eq!(block(Some(&st), true, "c:/p/src/b.rs"), Some("This"), "a worktree chat's files are elsewhere");
+        assert_eq!(block(Some(&st), false, "c:/p/gone.rs"), Some("Nothing"));
+        assert_eq!(block(None, false, "c:/p/src/b.rs"), Some("This"), "no repo");
         let sub = Status { files: v(&["src/a.rs", "app/src/a.rs"]), prefix: "app/".into(), ..Default::default() };
         assert_eq!(files_to_tick(&sub, "C:\\P\\app", &v(&["c:/p/app/src/a.rs"])), [1], "a project in a folder of the repo");
     }

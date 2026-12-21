@@ -232,7 +232,7 @@ impl Ui {
     pub(super) fn git_buttons(&mut self, ui: &mut egui::Ui, id: &str, cwd: &str, cur: &str) {
         let r = button(ui, "⬆ Push to branch…", Btn::Normal, false).on_hover_text(format!("Tell Claude to commit and push this chat's work to a branch (now on {cur})"));
         let mut send = egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.push_branch_body(ui, id, cur)).and_then(|p| p.inner);
-        let on_main = cur == "main" || cur == "master" || cur.starts_with("detached");
+        let on_main = on_main(cur);
         // Not inside add_enabled_ui: a scope breaks the wrapped toolbar row and the button runs off the edge.
         if on_main {
             button(ui, "⇪ Push & merge to main", Btn::Ghost, false)
@@ -240,9 +240,23 @@ impl Ui {
         }
         let r = if on_main { None } else { Some(button(ui, "⇪ Push & merge to main", Btn::Normal, false).on_hover_text(format!("Tell Claude to push {cur} and merge it into main"))) };
         if let Some(r) = r { send = egui::Popup::menu(&r).show(|ui| push_merge_body(ui, cur)).and_then(|p| p.inner).or(send); }
-        if let Some(text) = send { self.b.chat_send(Some(id), &text, vec![], Some(cwd), None, None, vec![], id); }
+        if let Some(text) = send { self.send_push(id, cwd, &text); }
     }
+
+    /// The one "Push…" popup of a "files changed" line: push to a branch and, on a branch other than main, push and merge.
+    pub(super) fn push_body(&mut self, ui: &mut egui::Ui, id: &str, cur: &str) -> Option<String> {
+        let send = self.push_branch_body(ui, id, cur);
+        if on_main(cur) { return send; }
+        ui.separator();
+        push_merge_body(ui, cur).or(send)
+    }
+
+    /// Send Claude the message of a push popup.
+    pub(super) fn send_push(&mut self, id: &str, cwd: &str, text: &str) { self.b.chat_send(Some(id), text, vec![], Some(cwd), None, None, vec![], id); }
 }
+
+/// Nothing to merge into main from here: `cur` is main itself, or no branch is checked out.
+fn on_main(cur: &str) -> bool { cur == "main" || cur == "master" || cur.starts_with("detached") }
 
 /// The "Push & merge to main" popup for a chat on branch `cur`: the message to send Claude once "Yes" is clicked.
 pub(super) fn push_merge_body(ui: &mut egui::Ui, cur: &str) -> Option<String> {
