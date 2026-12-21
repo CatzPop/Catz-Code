@@ -223,6 +223,7 @@ button.chip { cursor:pointer; }
 #dock { position:fixed; left:0; right:0; bottom:0; z-index:7; background:rgba(11,13,18,.97); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px);
   border-top:1px solid var(--line); padding:8px 10px calc(8px + env(safe-area-inset-bottom)); display:none; }
 .sub-mode #dock { display:block; }
+#dock, #nav, .jump { transform:translateY(var(--vvshift, 0px)); }
 #pend { max-height:55vh; overflow-y:auto; }
 .pcard { background:rgba(245,185,66,.05); border:1px solid rgba(245,185,66,.5); border-radius:11px; padding:11px 12px; margin-bottom:8px; }
 .pcard .ptitle { font-weight:650; margin-bottom:6px; }
@@ -412,6 +413,16 @@ function route() { let h = ""; try { h = decodeURIComponent(location.hash.slice(
   if (h === "new" || h.startsWith("new:")) return { v: "new", project: h.slice(4) }; return { v: "chat", id: h }; }
 function setFootPad() { const d = $("dock"); const h = document.body.classList.contains("sub-mode") && d.style.display !== "none" ? d.offsetHeight : 0; document.documentElement.style.setProperty("--foot", h + "px"); $("main").style.paddingBottom = (h + 24) + "px"; }
 new ResizeObserver(setFootPad).observe($("dock"));
+// Home-screen app on iOS: after the keyboard closes WebKit can leave position:fixed bars where the keyboard's top was (mid-screen).
+// Measure where the bottom bars really sit and shift them onto the visible bottom edge (visualViewport), and nudge the scroll on blur.
+const standalone = navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+let vvShift = 0;
+function fixFixed() { const v = window.visualViewport; if (!standalone || !v) return; const d = $("dock"), n = $("nav"); const bar = d.offsetHeight ? d : n.offsetHeight && !wideMq.matches ? n : null;
+  if (!bar) { if (vvShift) { vvShift = 0; document.documentElement.style.setProperty("--vvshift", "0px"); } return; }
+  const natural = bar.getBoundingClientRect().bottom - vvShift, want = v.offsetTop + v.height, s = Math.round(want - natural); if (Math.abs(s - vvShift) < 2) return;
+  vvShift = Math.abs(s) < 2 ? 0 : s; document.documentElement.style.setProperty("--vvshift", vvShift + "px"); }
+if (standalone && window.visualViewport) { window.visualViewport.addEventListener("resize", fixFixed); window.visualViewport.addEventListener("scroll", fixFixed); window.addEventListener("scroll", fixFixed, { passive: true });
+  document.addEventListener("focusout", () => { window.scrollTo(window.scrollX, window.scrollY); for (const ms of [60, 300, 700]) setTimeout(fixFixed, ms); }); window.addEventListener("resize", fixFixed); document.addEventListener("visibilitychange", () => setTimeout(fixFixed, 100)); }
 const selects = (items, cur, onchange) => { const s = el("select"); for (const it of items) { const o = el("option", null, it.l); o.value = it.v; if (it.v === cur) o.selected = true; s.append(o); } s.onchange = () => onchange(s.value); return s; };
 
 // ---------- navigation ----------
