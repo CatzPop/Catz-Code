@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 const WEEK: f64 = 7.0 * 24.0 * 3600e3;
 
-struct Ev { ts: f64, model: String, sid: String, inp: u64, out: u64, cr: u64, cc: u64 }
+struct Ev { ts: f64, model: String, sid: String, /** folder it was written in (`history::line_dir`), "" = not known (read by an older version) */ dir: String, inp: u64, out: u64, cr: u64, cc: u64 }
 #[derive(Default)]
 struct FileRec { offset: u64, events: Vec<Ev>, /** sid -> (what its lines would cost on the API in USD, `pricing::price_line`; the new tokens they stand for, `pricing::line_tokens`) over the whole file (not cut to a week) */ totals: HashMap<String, (f64, u64)>, /** message ids (hashed) counted from this file, freed if it is rewritten */ ids: Vec<u64>,
     /** hash of the file's first `fp_len` bytes: a saved state is only trusted for a file that still starts the same */ fp_len: u32, fp: u64 }
@@ -152,7 +152,9 @@ fn watch_loop(dir: &DirHandle, changes: &Mutex<Changes>, stop: &AtomicBool, root
     }
 }
 
-const MAGIC: &[u8; 4] = b"CTU4";
+const MAGIC: &[u8; 4] = b"CTU5";
+/// CTU5 without the events' folders: still read, only the last hour's split misses them (for an hour).
+const MAGIC_V4: &[u8; 4] = b"CTU4";
 /// Formats before per-chat totals were (USD, new tokens without cache reads; CTU3 counted cache reads): dropped, and every transcript is read again once.
 const MAGIC_OLD: [&[u8; 4]; 3] = [b"CTU1", b"CTU2", b"CTU3"];
 /// How many leading bytes of a transcript identify it across restarts.
@@ -189,6 +191,8 @@ pub struct UsageSummary {
     pub hourly: [u64; 24],
     /// The last hour in 5-minute slices, oldest first.
     pub last_hour: [Window; 12],
+    /// `last_hour` by project and by model (the longer ranges: `TokenHistory`).
+    pub last_hour_by: crate::history::Split,
 }
 
 // DirEntry::metadata is free on Windows (it comes with the directory listing), so no extra stat per file.
@@ -219,6 +223,7 @@ impl UsageScanner {
             if size == rec.offset { continue; }
             self.feed.grew(&file, mtime);
             let seen = &mut self.seen;
+            let folder = crate::history::transcript_folder(root, &file);
             let start = rec.offset;
             let Some(new_off) = read_lines_from(&file, start, size, |text| { for line in text.split('\n') {
                 if !line.contains("\"usage\"") || !line.contains("\"assistant\"") { continue; }
@@ -233,7 +238,7 @@ impl UsageScanner {
                 let t = rec.totals.entry(vstr(&e, "sessionId").unwrap_or("").to_string()).or_default();
                 t.0 += crate::pricing::price_line(vstr(m, "model").unwrap_or(""), u); t.1 += crate::pricing::line_tokens(u);
                 if ts < cutoff { continue; }
-                rec.events.push(Ev { ts, model: vstr(m, "model").unwrap_or("?").to_string(), sid: vstr(&e, "sessionId").unwrap_or("").to_string(),
+                rec.events.push(Ev { ts, model: vstr(m, "model").unwrap_or("?").to_string(), sid: vstr(&e, "sessionId").unwrap_or("").to_string(), dir: crate::history::line_dir(vstr(&e, "cwd").unwrap_or(""), &folder),
                     inp: n("input_tokens"), out: n("output_tokens"), cr: n("cache_read_input_tokens"), cc: n("cache_creation_input_tokens") });
             } true }) else { continue };
             rec.offset = new_off;
@@ -287,7 +292,7 @@ impl UsageScanner {
         let mut strs: Vec<&str> = vec![];
         let mut idx: HashMap<&str, u32> = HashMap::new();
         for rec in self.files.values() {
-            for ev in &rec.events { for s in [ev.model.as_str(), ev.sid.as_str()] { if !idx.contains_key(s) { idx.insert(s, strs.len() as u32); strs.push(s); } } }
+            for ev in &rec.events { for s in [ev.model.as_str(), ev.sid.as_str(), ev.dir.as_str()] { if !idx.contains_key(s) { idx.insert(s, strs.len() as u32); strs.push(s); } } }
             for sid in rec.totals.keys() { if !idx.contains_key(sid.as_str()) { idx.insert(sid.as_str(), strs.len() as u32); strs.push(sid.as_str()); } }
         }
         let mut o = Vec::with_capacity(1 << 20);
@@ -307,7 +312,7 @@ impl UsageScanner {
             for id in &rec.ids { put64(&mut o, *id); }
             put32(&mut o, rec.events.len() as u32);
             for ev in &rec.events {
-                put64(&mut o, ev.ts.to_bits()); put32(&mut o, idx[ev.model.as_str()]); put32(&mut o, idx[ev.sid.as_str()]);
+                put64(&mut o, ev.ts.to_bits()); put32(&mut o, idx[ev.model.as_str()]); put32(&mut o, idx[ev.sid.as_str()]); put32(&mut o, idx[ev.dir.as_str()]);
                 for v in [ev.inp, ev.out, ev.cr, ev.cc] { put64(&mut o, v); }
             }
         }
@@ -334,7 +339,10 @@ impl UsageScanner {
                     p.0 += ev.out; p.1 += ev.inp + ev.cc + ev.cr;
                 }
                 let slice = ((now - ev.ts) / 300e3).floor() as i64;
-                if (0..12).contains(&slice) { add(&mut s.last_hour[11 - slice as usize]); }
+                if (0..12).contains(&slice) {
+                    add(&mut s.last_hour[11 - slice as usize]);
+                    s.last_hour_by.add(&ev.dir, &ev.model, &Window { input: ev.inp, output: ev.out, cache_read: ev.cr, cache_write: ev.cc, requests: 1 });
+                }
                 let h_ago = ((now - ev.ts) / 3600e3).floor() as i64;
                 if (0..24).contains(&h_ago) { s.hourly[23 - h_ago as usize] += ev.out; }
             }
@@ -357,7 +365,8 @@ fn decode(b: &[u8]) -> Option<UsageScanner> {
     let mut r = R { b, i: 0 };
     let magic = r.take(4)?;
     if MAGIC_OLD.iter().any(|m| magic == *m) { return Some(UsageScanner { read_all: true, dirty: true, ..Default::default() }); }
-    if magic != MAGIC { return None; }
+    let v4 = magic == MAGIC_V4;
+    if magic != MAGIC && !v4 { return None; }
     let mut strs = vec![];
     for _ in 0..r.u32()? { strs.push(r.str()?); }
     let s = |i: u32| strs.get(i as usize).cloned();
@@ -370,7 +379,8 @@ fn decode(b: &[u8]) -> Option<UsageScanner> {
         for _ in 0..r.u32()? {
             let ts = f64::from_bits(r.u64()?);
             let (model, sid) = (s(r.u32()?)?, s(r.u32()?)?);
-            rec.events.push(Ev { ts, model, sid, inp: r.u64()?, out: r.u64()?, cr: r.u64()?, cc: r.u64()? });
+            let dir = if v4 { String::new() } else { s(r.u32()?)? };
+            rec.events.push(Ev { ts, model, sid, dir, inp: r.u64()?, out: r.u64()?, cr: r.u64()?, cc: r.u64()? });
         }
         out.files.insert(path, rec);
     }
@@ -525,7 +535,7 @@ pub(crate) mod tests {
         fs::write(&a, "{\"x\":1}\n{\"x\":2}\n").unwrap();
         fs::write(&b, "other file\n").unwrap();
         let mut s = UsageScanner::default();
-        let ev = |ts: f64, sid: &str| Ev { ts, model: "claude-x".into(), sid: sid.into(), inp: 1, out: 2, cr: 3, cc: 4 };
+        let ev = |ts: f64, sid: &str| Ev { ts, model: "claude-x".into(), sid: sid.into(), dir: r"d:\a".into(), inp: 1, out: 2, cr: 3, cc: 4 };
         let mut ra = FileRec { offset: 16, events: vec![ev(now_ms(), "s1"), ev(now_ms(), "s2")], ids: vec![fnv("m1"), fnv("m2")], fp_len: 16, fp: fingerprint(&a, 16).unwrap(), ..Default::default() };
         ra.totals.insert("s1".into(), (0.07, 7)); ra.totals.insert("s2".into(), (0.09, 9));
         s.files.insert(a.clone(), ra);
@@ -549,6 +559,21 @@ pub(crate) mod tests {
         assert!(l2.files.is_empty());
         // Garbage / truncated files don't decode.
         assert!(decode(&bytes[..bytes.len() - 3]).is_none() && decode(b"nope").is_none());
+        // The last hour's split adds up to its slices.
+        let out = |p: Vec<crate::history::Part>| p.iter().map(|p| p.w.output).sum::<u64>();
+        assert_eq!(y.last_hour.iter().map(|w| w.output).sum::<u64>(), 4);
+        assert_eq!((out(y.last_hour_by.by_project(&[], false)), out(y.last_hour_by.by_model(false))), (4, 4));
+        // CTU4 (no folder on the events) keeps its events and offsets.
+        let mut v4 = b"CTU4".to_vec();
+        let p32 = |o: &mut Vec<u8>, v: u32| o.extend(v.to_le_bytes());
+        let p64 = |o: &mut Vec<u8>, v: u64| o.extend(v.to_le_bytes());
+        p32(&mut v4, 2); for s in ["claude-x", "s1"] { p32(&mut v4, s.len() as u32); v4.extend(s.as_bytes()); }
+        p32(&mut v4, 1); p32(&mut v4, 3); v4.extend(b"a.j"); p64(&mut v4, 16); p32(&mut v4, 0); p64(&mut v4, 0);
+        p32(&mut v4, 0); p32(&mut v4, 0); p32(&mut v4, 1);
+        p64(&mut v4, now_ms().to_bits()); p32(&mut v4, 0); p32(&mut v4, 1); for v in [1, 2, 3, 4] { p64(&mut v4, v); }
+        let o = decode(&v4).unwrap();
+        assert!(!o.read_all && o.files[Path::new("a.j")].offset == 16);
+        assert_eq!(o.summary().last_hour_by.by_project(&[], false)[0].name, "Unknown");
         // The format before USD totals: nothing kept, every transcript read again once.
         for m in MAGIC_OLD { let mut old = bytes.clone(); old[..4].copy_from_slice(m);
             let o = decode(&old).unwrap();

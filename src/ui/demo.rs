@@ -306,6 +306,20 @@ pub(super) fn demo_git(snap: &mut Snapshot) {
     *snap = d;
 }
 
+/// `--demo usage`: the home demo's projects with made-up token totals for every range (`draw` in ui/mod.rs has to call it: the usage view's step).
+#[allow(dead_code)]
+pub(super) fn demo_usage(snap: &mut Snapshot) {
+    let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };
+    d.limits = snap.limits.clone(); d.usage = snap.usage.clone(); d.history = Arc::new(crate::history::demo());
+    d.usage.last_hour_by = Default::default();
+    for (i, w) in d.usage.last_hour.iter_mut().enumerate() {
+        let out = 9_000 + (i as u64 * 7_919) % 21_000;
+        *w = crate::usage::Window { input: out / 9, output: out, cache_read: out * 60, cache_write: out * 3, requests: out / 900 + 1 };
+        for (dir, model, p) in crate::history::demo_parts(w) { d.usage.last_hour_by.add(dir, model, &p); }
+    }
+    *snap = d;
+}
+
 /// The demo repo's branches (branch menu, merge card).
 pub(crate) fn demo_git_branches(now: f64) -> Vec<crate::git::Branch> {
     let b = |name: &str, remote: bool, h: f64, current: bool, upstream: bool| crate::git::Branch { name: name.into(), remote, at: (now - h * 3_600_000.0) as u64, current, upstream };
