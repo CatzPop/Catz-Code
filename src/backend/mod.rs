@@ -1191,7 +1191,7 @@ mod tests {
         assert!(wrap.as_deref().is_some_and(|w| w.lines().count() <= 5 && w.to_lowercase().contains("stub")), "{wrap:?}");
     }
 
-    /// Spends tokens (seven small Sonnet calls on the saved key; ask first): `cargo test reviewer_live -- --ignored --nocapture`.
+    /// Spends tokens (eight small Sonnet calls on the saved key; ask first): `cargo test reviewer_live -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn reviewer_live() {
@@ -1213,6 +1213,13 @@ mod tests {
         let heads = ask_judge(&judge_question(3, "Save button", body, Some("Thanks, noted: draw.rs is yours, I didn't touch it."), Some("done"), Some(("Heads-up from step 4's chat: I'm editing src/ui/draw.rs, keep out of it.", "Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass.")), &facts("src/ui/windows.rs")));
         // Still a review: part of the step left over with no follow-up step.
         let budget = ask_judge(&judge_question(9, "Mesher budget", "Make level-0 meshing fit in 1 ms per chunk and check seams between levels.", Some("Meshing is now 1.6 ms per chunk at level 0, down from 3 ms; I couldn't get it under 1 ms. Seams not checked yet. cargo test passes."), Some("done"), None, &facts("src/mesh.rs")));
+        // Studio code: no list and no commit can show it. The commit that is listed is another chat's.
+        let mut studio = facts("");
+        studio.push(super::board_ops::studio_fact(&["studio/serverscriptservice/waves.luau".to_string()], std::path::Path::new("no-such-folder")).unwrap());
+        studio.push(super::board_ops::commits_fact(&[super::board_ops::Commit { id: "a1b2c3d".into(), at: 0.0, subject: "feat(map): new spawn island".into(), files: vec!["docs/map.md".into()] }], None).unwrap());
+        let in_studio = ask_judge(&judge_question(12, "Enemy waves", "Add enemy waves that get faster each round. Files: studio/ServerScriptService/Waves.luau", Some("Added ServerScriptService.Waves in Studio: ten waves, each 8% faster than the last. Playtested three rounds: the enemies spawn and speed up, no errors in the output."), Some("done"), None, &studio));
+        println!("work in Roblox Studio -> {in_studio:?}");
+        assert_eq!(in_studio, V::Done);
         // The work is all there, but the look the step's text asked for was not taken.
         let unseen = ask_judge(&judge_question(3, "Save button", "Add a Save button to the settings window that writes ui-prefs.json. Take a --shot of the window and check that the button isn't cut off. Files: src/ui/windows.rs", Some("Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass (302 tests). Not verified: I took no --shot, so whether the button is cut off is unchecked."), Some("done"), None, &facts("src/ui/windows.rs")));
         println!("asked-for look not taken -> {unseen:?}");

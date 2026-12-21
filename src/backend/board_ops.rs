@@ -128,6 +128,111 @@ pub(super) fn scope_facts(board: &crate::board::Board, id: u32, out: &[String]) 
     v
 }
 
+/// One commit, as the reviewer hears about it. `files` are relative to the folder git was asked in, lower case (a rename = its old and its new path).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Commit { pub id: String, /** ms */ pub at: f64, pub subject: String, pub files: Vec<String> }
+
+/// What git shows about the folder a step's chat worked in: its state right now and the commits since a moment (newest first).
+pub(super) struct GitFacts { dir: std::path::PathBuf, status: crate::git::Status, pub commits: Vec<Commit> }
+
+impl GitFacts {
+    /// Asks git (three short calls: the check's thread only). None = there is nothing to go by: `since` (ms) is unknown, no repo, or git failed.
+    pub(super) fn read(dir: &str, since: f64) -> Option<GitFacts> {
+        if since <= 0.0 { return None; }
+        let git = |args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
+            c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(["--no-optional-locks", "-c", "core.quotePath=false"]).args(args);
+            match run_timeout(c, None, 30) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
+        };
+        let prefix = crate::git::locate(dir)?.prefix;
+        // Every untracked file by its own name: a new folder's ignored files, and paths that never existed, must not pass for changed ones.
+        let raw = git(&["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all", "--", "."])?;
+        let mut status = crate::git::parse(&raw);
+        status.prefix = prefix;
+        // (Before the first commit `git log` is an error.)
+        let log = if raw.contains("# branch.oid (initial)") { String::new() } else {
+            git(&["log", &format!("--since={}", (since / 1000.0).floor() as u64), "--no-renames", "--no-color", "--no-show-signature", "--relative", "--name-only", "--format=%x1e%h%x1f%ct%x1f%s"])?
+        };
+        let commits = log.split('\x1e').filter_map(|rec| {
+            let mut lines = rec.lines();
+            let mut head = lines.next()?.splitn(3, '\x1f');
+            let (id, at, subject) = (head.next()?.to_string(), head.next()?.parse::<f64>().ok()? * 1000.0, head.next()?.to_string());
+            Some(Commit { id, at, subject, files: lines.filter(|l| !l.is_empty()).map(str::to_lowercase).collect() })
+        }).filter(|c| !c.files.is_empty()).collect(); // no files: a merge, or a commit elsewhere in the repo
+        Some(GitFacts { dir: dir.into(), status, commits })
+    }
+
+    /// Whether `path` (as in `ChatChanges`) really changed since `start` (ms): it is in a commit since then, or it has uncommitted changes and
+    /// was written after it (one that is gone has no time and counts). Not a path outside the folder, an ignored file or an existing folder.
+    pub(super) fn changed(&self, path: &str, start: f64) -> bool {
+        let low = path.to_lowercase();
+        if low.is_empty() || low.contains(':') || low.starts_with('/') || low.split('/').any(|p| p == "..") { return false; }
+        let meta = fs::metadata(self.dir.join(path)).ok();
+        if meta.as_ref().is_some_and(|m| m.is_dir()) { return false; }
+        // A folder that was deleted or moved away: the files that were in it.
+        // `src/*.rs` (from an `rm` or a `sed -i`): the files it names; without a `/` only those right in this folder.
+        let wild = meta.is_none() && low.contains('*');
+        let hit = |f: &str| f == low || (meta.is_none() && f.strip_prefix(low.as_str()).is_some_and(|r| r.starts_with('/')))
+            || (wild && (low.contains('/') || !f.contains('/')) && crate::gate::in_scope(f, std::slice::from_ref(&low)));
+        // (Commit times are whole seconds.)
+        if self.commits.iter().any(|c| c.at >= (start / 1000.0).floor() * 1000.0 && c.files.iter().any(|f| hit(f))) { return true; }
+        // Copied or moved here: the file keeps its old modified time, but not (a copy) its created time.
+        let fresh = |m: &fs::Metadata| [m.modified(), m.created()].into_iter().flatten().filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).any(|t| t.as_secs_f64() * 1000.0 >= start);
+        match &meta {
+            Some(m) => self.status.dirty(&low) && fresh(m),
+            // Other wildcards can't be matched here: such a path stays, as without git.
+            None => self.status.files.iter().filter_map(|f| f.strip_prefix(self.status.prefix.as_str())).any(|f| hit(f) && fs::metadata(self.dir.join(f)).map_or(true, |m| fresh(&m)))
+                || low.contains(['?', '[', '{']),
+        }
+    }
+
+    /// `ch` without the out-of-scope paths that did not really change (`touched` is partly guessed from shell commands). The step's own files stay.
+    pub(super) fn real(&self, ch: &ChatChanges, start: f64) -> ChatChanges {
+        let (out_of_scope, dropped): (Vec<String>, Vec<String>) = ch.out_of_scope.iter().cloned().partition(|p| self.changed(p, start));
+        ChatChanges { touched: ch.touched.iter().filter(|t| !dropped.contains(t)).cloned().collect(), out_of_scope }
+    }
+
+    /// How many of these paths have changes that aren't committed.
+    pub(super) fn uncommitted(&self, touched: &[String]) -> usize { touched.iter().filter(|t| self.status.dirty(&t.to_lowercase())).count() }
+}
+
+/// What the reviewer is told about the commits made since the step's chat started, those with the step's own files (`own`) first. None = no commits.
+pub(super) fn commits_fact(commits: &[Commit], own: Option<&[String]>) -> Option<String> {
+    const COMMITS: usize = 10;
+    const FILES: usize = 6;
+    if commits.is_empty() { return None; }
+    let is_own = |f: &String| own.is_some_and(|o| crate::gate::in_scope(f, o));
+    let (mine, rest): (Vec<&Commit>, Vec<&Commit>) = commits.iter().partition(|c| c.files.iter().any(is_own));
+    let one = |c: &&Commit| {
+        let (a, b): (Vec<&String>, Vec<&String>) = c.files.iter().partition(|f| is_own(f));
+        let files: Vec<&str> = a.into_iter().chain(b).take(FILES).map(String::as_str).collect();
+        format!("{} \"{}\" ({}{})", c.id, clip(&c.subject, 90), files.join(", "), if c.files.len() > FILES { format!(" and {} more", c.files.len() - FILES) } else { String::new() })
+    };
+    let list: Vec<String> = mine.iter().chain(&rest).take(COMMITS).map(one).collect();
+    Some(format!("Commits made in this folder since the step's chat started ({}; other chats' commits may be among them), with their files: {}{}", commits.len(), list.join("; "),
+        if commits.len() > COMMITS { format!("; and {} more commits", commits.len() - COMMITS) } else { String::new() }))
+}
+
+/// What the reviewer is told when the step's own files (`own`) are Roblox Studio code: named `studio/...`, with no such folder in `dir`.
+pub(super) fn studio_fact(own: &[String], dir: &std::path::Path) -> Option<String> {
+    let v: Vec<&str> = own.iter().map(String::as_str).filter(|f| *f == "studio" || f.starts_with("studio/")).collect();
+    if v.is_empty() || dir.join("studio").is_dir() { return None; }
+    Some(format!("Of the step's own files, these are Roblox Studio code: {}. They live in the Studio place, not on disk and not in git, so no fact here can show whether they changed.", v.join(", ")))
+}
+
+/// When a chat started (ms): `started_at` is set anew each time its process starts again, so the first time in its transcript counts when that is earlier.
+pub(super) fn chat_start(started_at: f64, first: Option<f64>) -> Option<f64> {
+    [Some(started_at), first].into_iter().flatten().filter(|t| *t > 0.0).min_by(f64::total_cmp)
+}
+
+/// The first time (ms) written in a transcript. Reads only its first lines.
+pub(super) fn first_stamp(transcript: &std::path::Path) -> Option<f64> {
+    use std::io::BufRead;
+    let f = std::io::BufReader::new(fs::File::open(transcript).ok()?);
+    f.lines().take(200).map_while(Result::ok).find_map(|l| crate::util::parse_iso(serde_json::from_str::<Value>(&l).ok()?["timestamp"].as_str()?))
+}
+
 /// What the reviewer said was left unverified in a step it called done, from the step's chat's meta (`board_review` writes it; null = cleared).
 pub(super) fn unverified_of(meta: &Value) -> Option<String> { meta["unverified"].as_str().filter(|s| !s.trim().is_empty()).map(String::from) }
 
@@ -586,13 +691,26 @@ impl Backend {
         let sum = sid.as_ref().and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(s, 8, 900, Duration::ZERO));
         let mut facts = vec![];
         facts.push(if command.trim().is_empty() { "The step has no check command.".to_string() } else { format!("The check `{command}` was run by the dashboard just now and passed.") });
-        if let Some(ch) = sid.as_ref().and_then(|s| snap.changes.get(s)) {
+        // What git shows since the step's first chat started. (A step's chat = as in `build_state`; numbers repeat across projects.)
+        let run = step_run_dir(project, id);
+        let start_of = |s: &SessionView| { let path = self.transcripts.lock().unwrap().find(&s.session_id); chat_start(s.started_at, path.as_deref().and_then(first_stamp)) };
+        let starts: Vec<(&SessionView, f64)> = snap.sessions.iter().filter(|s| s.board_step == Some(id) && !s.board_gone && (same_path(&s.cwd, project) || chat_worktree(project, &s.cwd, s.board_step).is_some()))
+            .filter_map(|s| Some((s, start_of(s)?))).collect();
+        let git = starts.iter().map(|x| x.1).min_by(f64::total_cmp).and_then(|t| GitFacts::read(&run, t));
+        // Its chat's paths can be held against git only where that chat worked (not once its worktree is gone).
+        let judged = git.as_ref().zip(starts.iter().find(|(s, _)| Some(&s.session_id) == sid.as_ref() && same_path(&s.cwd, &run)).map(|x| x.1));
+        let changes = sid.as_ref().and_then(|s| snap.changes.get(s)).map(|ch| judged.map_or_else(|| ch.clone(), |(g, start)| g.real(ch, start)));
+        if let Some(ch) = &changes {
             let list = |v: &[String]| { let mut l = v.iter().take(30).cloned().collect::<Vec<_>>().join(", "); if v.len() > 30 { l += &format!(" and {} more", v.len() - 30); } l };
             facts.push(changed_fact(&list(&ch.touched), ch.touched.len()));
             facts.extend(scope_facts(&board, id, &ch.out_of_scope));
         } else { facts.push(changed_fact("", 0)); }
         if let Some(f) = &step.files { facts.push(format!("The step's own files: {}", if f.is_empty() { "none (it edits no files)".to_string() } else { f.join(", ") })); }
-        if let Some(n) = sid.as_ref().and_then(|s| snap.uncommitted.get(s)).filter(|n| **n > 0) { facts.push(format!("{n} of the files it changed are not committed yet.")); }
+        facts.extend(step.files.as_ref().and_then(|f| studio_fact(f, std::path::Path::new(&run))));
+        facts.extend(git.as_ref().and_then(|g| commits_fact(&g.commits, step.files.as_deref())));
+        // (The snapshot's count still has the dropped paths in it.)
+        let uncommitted = sid.as_ref().and_then(|s| snap.uncommitted.get(s)).map(|n| match (judged, &changes) { (Some((g, _)), Some(ch)) => g.uncommitted(&ch.touched), _ => *n });
+        if let Some(n) = uncommitted.filter(|n| *n > 0) { facts.push(format!("{n} of the files it changed are not committed yet.")); }
         facts.push(heading_fact(step.status));
         // A follow-up that is already finished still took the leftover work over.
         let follow: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.needs.as_ref().is_some_and(|n| n.contains(&id))).map(|s| format!("{} ({}){}", board.step_ref(s.id), s.title, if s.status == Status::Done { ", already done" } else { "" })).collect();
@@ -982,6 +1100,124 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
 mod tests {
     use super::*;
     use crate::gate::Triage;
+
+    // ---- what git shows about a step's work ----
+    use std::path::{Path, PathBuf};
+    /// The commit times of these tests: long ago, and the start of the step's chat between them.
+    const OLD: u64 = 1_700_000_000;
+    const NEW: u64 = 1_700_200_000;
+    const START: f64 = 1_700_100_000_500.0;
+
+    fn git(d: &Path, at: u64, args: &[&str]) {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(d).args(args).env("GIT_COMMITTER_DATE", format!("@{at} +0000")).env("GIT_AUTHOR_DATE", format!("@{at} +0000"));
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    fn write(d: &Path, p: &str) { let f = d.join(p); fs::create_dir_all(f.parent().unwrap()).unwrap(); fs::write(f, format!("{p} {}\n", crate::util::new_uuid())).unwrap(); }
+    fn commit(d: &Path, at: u64, msg: &str) { git(d, at, &["add", "-A"]); git(d, at, &["commit", "-q", "-m", msg]); }
+    fn repo(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("catz-review-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        git(&d, OLD, &["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] { git(&d, OLD, &["config", k, v]); }
+        d
+    }
+    fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn git_facts_keep_only_files_that_changed_since_the_chat_started() {
+        let d = repo("keep");
+        fs::write(d.join(".gitignore"), "*.log\n").unwrap();
+        for p in ["src/Own.rs", "src/Old.rs", "src/Clean.rs", "src/Gone.rs", "src/From.rs", "dead/a.rs", "dead/b.rs"] { write(&d, p); }
+        commit(&d, OLD, "init");
+        write(&d, "src/Old.rs"); commit(&d, OLD + 10, "before the chat");
+        write(&d, "src/Committed.rs"); commit(&d, NEW, "since the chat");
+        git(&d, NEW, &["mv", "src/From.rs", "src/To.rs"]);
+        fs::remove_file(d.join("src/Gone.rs")).unwrap();
+        fs::remove_dir_all(d.join("dead")).unwrap();
+        for p in ["src/Clean.rs", "fresh/Größe.rs", "fresh/x.log"] { write(&d, p); }
+        let g = GitFacts::read(d.to_str().unwrap(), START).unwrap();
+        for p in ["src/committed.rs", "src/clean.rs", "src/gone.rs", "src/from.rs", "src/to.rs", "fresh/größe.rs", "dead", "dead/a.rs"] { assert!(g.changed(p, START), "{p} changed"); }
+        for (p, why) in [("src/old.rs", "its commit is older than the chat"), ("src/own.rs", "never changed"), ("fresh/x.log", "ignored, in a new folder"), ("fresh/never.rs", "never existed"),
+            ("src", "a folder"), ("fresh", "a new folder"), ("../other/x.rs", "outside"), ("c:/other/x.rs", "outside"), ("/tmp/x.rs", "outside")] { assert!(!g.changed(p, START), "{p}: {why}"); }
+        // A shell wildcard stands for the files it names; one that can't be matched here is left as it was.
+        for p in ["src/cl*.rs", "src/gon*.rs", "dead/*", "src/comm*.rs", "src/{own,clean}.rs"] { assert!(g.changed(p, START), "{p} changed"); }
+        for p in ["src/ow*.rs", "src/ol*.rs", "*.rs", "fresh/*.log"] { assert!(!g.changed(p, START), "{p}"); }
+        assert!(!g.changed("src/cl*.rs", now_ms() + 60e3), "written before the chat started");
+        // Dirty, but last written before the chat started: somebody else's change (a deleted file has no time and still counts).
+        let later = now_ms() + 60e3;
+        assert!(!g.changed("src/clean.rs", later) && !g.changed("fresh/größe.rs", later) && g.changed("src/gone.rs", later));
+        // Only out-of-scope paths are judged: what the step owns stays in the list, whatever git says.
+        let ch = ChatChanges { touched: strs(&["src/own.rs", "src/old.rs", "src/clean.rs", "c:/other/x.rs"]), out_of_scope: strs(&["src/old.rs", "src/clean.rs", "c:/other/x.rs"]) };
+        assert_eq!(g.real(&ch, START), ChatChanges { touched: strs(&["src/own.rs", "src/clean.rs"]), out_of_scope: strs(&["src/clean.rs"]) });
+        assert_eq!(g.uncommitted(&strs(&["src/own.rs", "src/clean.rs", "src/gone.rs", "src/committed.rs", "fresh/x.log"])), 2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn git_facts_in_a_subfolder_a_new_repo_and_no_repo() {
+        let d = repo("sub");
+        // No commit yet: everything is new, and git has no log to show.
+        write(&d, "App/a.rs");
+        let g = GitFacts::read(d.to_str().unwrap(), START).unwrap();
+        assert!(g.commits.is_empty() && g.changed("app/a.rs", START));
+        commit(&d, OLD, "init");
+        // The project is a folder of the repo: paths are named from there, and commits elsewhere in the repo are not its.
+        write(&d, "App/a.rs"); commit(&d, NEW, "app");
+        write(&d, "Other/b.rs"); commit(&d, NEW + 5, "other");
+        write(&d, "App/c.rs");
+        let g = GitFacts::read(d.join("App").to_str().unwrap(), START).unwrap();
+        assert_eq!(g.commits.iter().map(|c| (c.subject.as_str(), c.at, c.files.clone())).collect::<Vec<_>>(), [("app", NEW as f64 * 1000.0, strs(&["a.rs"]))]);
+        assert!(g.changed("a.rs", START) && g.changed("c.rs", START) && !g.changed("b.rs", START));
+        // A commit in the very second the chat started counts; one a second earlier doesn't.
+        assert_eq!(GitFacts::read(d.to_str().unwrap(), NEW as f64 * 1000.0 + 900.0).unwrap().commits.len(), 2);
+        assert_eq!(GitFacts::read(d.to_str().unwrap(), NEW as f64 * 1000.0 + 1000.0).unwrap().commits.len(), 1);
+        assert!(GitFacts::read(d.to_str().unwrap(), 0.0).is_none(), "start unknown: nothing to go by");
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        assert!(GitFacts::read(d.to_str().unwrap(), START).is_none(), "no repo");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn commits_fact_names_the_steps_own_first_and_is_capped() {
+        let c = |i: usize, files: &[&str]| Commit { id: format!("c{i:02}"), at: 0.0, subject: format!("feat: number {i}"), files: strs(files) };
+        assert_eq!(commits_fact(&[], None), None);
+        let mut v: Vec<Commit> = (0..20).map(|i| c(i, &["docs/x.md"])).collect();
+        v.push(c(20, &["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs", "src/own.rs"]));
+        let f = commits_fact(&v, Some(&strs(&["src/own.rs"]))).unwrap();
+        let at = |s: &str| f.find(s).unwrap_or_else(|| panic!("{s} not in {f}"));
+        assert!(f.contains("other chats' commits may be among them") && at("c20 \"feat: number 20\"") < at("c00") && at("src/own.rs") < at("a.rs"), "{f}");
+        assert!(!f.contains("g.rs") && f.contains("and 2 more") && !f.contains("c19") && f.contains("and 11 more commits"), "{f}");
+        assert!(f.contains("(21;") && !f.contains('\n'), "{f}");
+    }
+
+    #[test]
+    fn studio_files_are_said_to_be_out_of_gits_sight() {
+        let d = std::env::temp_dir().join(format!("catz-studio-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let f = studio_fact(&strs(&["studio/serverscriptservice/waves.luau", "docs/x.md"]), &d).unwrap();
+        assert!(f.contains("studio/serverscriptservice/waves.luau") && f.contains("Roblox Studio") && !f.contains("docs/x.md"), "{f}");
+        assert_eq!(studio_fact(&strs(&["src/studio/x.rs", "studios/x.rs"]), &d), None);
+        fs::create_dir_all(d.join("studio")).unwrap();
+        assert_eq!(studio_fact(&strs(&["studio/x.luau"]), &d), None, "a real folder: git and the disk show it");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_chat_starts_at_its_first_transcript_line_not_at_its_last_restart() {
+        let f = std::env::temp_dir().join(format!("catz-first-stamp-{}.jsonl", std::process::id()));
+        fs::write(&f, "{\"type\":\"session-owner\"}\n{\"type\":\"file-history-snapshot\",\"snapshot\":{\"timestamp\":\"2020-01-01T00:00:00Z\"}}\n{\"type\":\"user\",\"timestamp\":\"2026-12-16T10:00:00.500Z\"}\n{\"type\":\"user\",\"timestamp\":\"2026-12-16T11:00:00Z\"}\n").unwrap();
+        let first = first_stamp(&f);
+        let _ = fs::remove_file(&f);
+        assert_eq!(first, crate::util::parse_iso("2026-12-16T10:00:00.500Z"));
+        assert_eq!(first_stamp(&f), None);
+        let t = first.unwrap();
+        assert_eq!((chat_start(t + 5e6, first), chat_start(t - 5.0, first), chat_start(0.0, first), chat_start(t, None), chat_start(0.0, None)), (Some(t), Some(t - 5.0), Some(t), Some(t), None));
+    }
 
     #[test]
     fn failed_shared_run_parts() {
