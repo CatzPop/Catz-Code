@@ -417,12 +417,14 @@ new ResizeObserver(setFootPad).observe($("dock"));
 // Measure where the bottom bars really sit and shift them onto the visible bottom edge (visualViewport), and nudge the scroll on blur.
 const standalone = navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
 let vvShift = 0;
-function fixFixed() { const v = window.visualViewport; if (!standalone || !v) return; const d = $("dock"), n = $("nav"); const bar = d.offsetHeight ? d : n.offsetHeight && !wideMq.matches ? n : null;
+// While a text field has focus the keyboard is up and iOS pans the page to the field itself: shifting then pushes the composer off screen.
+const typing = () => { const a = document.activeElement; return !!a && (a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable || (a.tagName === "INPUT" && !/^(button|checkbox|radio|file|submit|reset|range|color)$/.test(a.type))); };
+function fixFixed() { const v = window.visualViewport; if (!standalone || !v) return; const d = $("dock"), n = $("nav"); const bar = typing() ? null : d.offsetHeight ? d : n.offsetHeight && !wideMq.matches ? n : null;
   if (!bar) { if (vvShift) { vvShift = 0; document.documentElement.style.setProperty("--vvshift", "0px"); } return; }
   const natural = bar.getBoundingClientRect().bottom - vvShift, want = v.offsetTop + v.height, s = Math.round(want - natural); if (Math.abs(s - vvShift) < 2) return;
   vvShift = Math.abs(s) < 2 ? 0 : s; document.documentElement.style.setProperty("--vvshift", vvShift + "px"); }
 if (standalone && window.visualViewport) { window.visualViewport.addEventListener("resize", fixFixed); window.visualViewport.addEventListener("scroll", fixFixed); window.addEventListener("scroll", fixFixed, { passive: true });
-  document.addEventListener("focusout", () => { window.scrollTo(window.scrollX, window.scrollY); for (const ms of [60, 300, 700]) setTimeout(fixFixed, ms); }); window.addEventListener("resize", fixFixed); document.addEventListener("visibilitychange", () => setTimeout(fixFixed, 100)); }
+  document.addEventListener("focusin", fixFixed); document.addEventListener("focusout", () => { window.scrollTo(window.scrollX, window.scrollY); for (const ms of [60, 300, 700]) setTimeout(fixFixed, ms); }); window.addEventListener("resize", fixFixed); document.addEventListener("visibilitychange", () => setTimeout(fixFixed, 100)); }
 const selects = (items, cur, onchange) => { const s = el("select"); for (const it of items) { const o = el("option", null, it.l); o.value = it.v; if (it.v === cur) o.selected = true; s.append(o); } s.onchange = () => onchange(s.value); return s; };
 
 // ---------- navigation ----------
