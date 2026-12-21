@@ -5,13 +5,13 @@ use super::*;
 const TOAST_BOTTOM: f32 = 140.0;
 
 /// The Settings window's content: four theme swatches wide, and tall enough for the whole General tab.
-const SET_W: f32 = 568.0;
+pub(super) const SET_W: f32 = 568.0;
 const SET_H: f32 = 640.0;
 /// A Settings row's height (its controls are 28-34 px high).
 const SET_ROW: f32 = 36.0;
 
 /// A Settings group: a line across, then its title.
-fn set_section(ui: &mut egui::Ui, title: &str) {
+pub(super) fn set_section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(8.0);
     let y = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, LINE));
@@ -21,7 +21,7 @@ fn set_section(ui: &mut egui::Ui, title: &str) {
 }
 
 /// A Settings row: label left, control(s) right; `tip` shows when you point at the label. `add` runs right to left: the rightmost control first.
-fn set_row<R>(ui: &mut egui::Ui, label: impl Into<RichText>, tip: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(super) fn set_row<R>(ui: &mut egui::Ui, label: impl Into<RichText>, tip: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     row(ui, SET_ROW, |ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let out = add(ui);
@@ -51,7 +51,7 @@ fn set_switch(ui: &mut egui::Ui, on: bool, label: &str, tip: &str) -> bool {
 }
 
 /// Two choices in one box (inside a `set_row`), choice `on` lit. The choice newly clicked; `second_ok` false greys the second one out.
-fn set_seg(ui: &mut egui::Ui, names: [&str; 2], tips: [&str; 2], on: usize, second_ok: bool) -> Option<usize> {
+pub(super) fn set_seg(ui: &mut egui::Ui, names: [&str; 2], tips: [&str; 2], on: usize, second_ok: bool) -> Option<usize> {
     let mut out = None;
     egui::Frame::new().fill(WELL_FILL).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(2)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -252,7 +252,7 @@ impl Ui {
             egui::ScrollArea::vertical().id_salt(("settings_scroll", tab)).auto_shrink([false, false]).max_height(h).min_scrolled_height(h).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0; // the rows bring their own height
-                ui.push_id(("settings_tab", tab), |ui| match tab { 0 => self.settings_general(ui, snap), 1 => self.settings_phone(ui), _ => self.settings_api(ui) });
+                ui.push_id(("settings_tab", tab), |ui| match tab { 0 => self.settings_general(ui, snap), 1 => self.settings_phone(ui), _ => self.api_key_menu(ui) }); // the key's tab lives in ui/mod.rs: only that UI file may touch the key (a test checks)
             });
         });
         self.settings = open.then_some(tab);
@@ -332,63 +332,6 @@ impl Ui {
         if set_switch(ui, self.notify.show_names, "Show project and chat names", "Off: the push only says \"A chat needs you\". Names leave this PC when on.") { self.notify.show_names = !self.notify.show_names; }
         if set_switch(ui, self.notify.boards, "Also alert on dev board problems", "") { self.notify.boards = !self.notify.boards; }
         if self.notify != before && !passive { crate::notify::save(&self.notify); }
-    }
-
-    /// The "API key" tab: what jobs and new chats run on, the key, spend and cap. (`Ui::api_key_menu` is the older layout of the same, drawn only by `--demo apikey`.)
-    fn settings_api(&mut self, ui: &mut egui::Ui) {
-        let has_key = self.api_key_tail.is_some();
-        set_section(ui, "Runs on");
-        let tip = "The small API calls of this app (chat titles, turn-state check). With the key, a reviewer also decides when a board step is done or needs review, and small helpers write turn notes, stage wrap-ups and commit drafts, sort out failed checks and file chats (they stop at 80% of the cap).";
-        if let Some(i) = set_row(ui, "Background jobs", tip, |ui| set_seg(ui, ["Plan (claude -p)", "API key"], [tip; 2], usize::from(crate::anthropic::use_api()), has_key)) {
-            if let Err(e) = crate::anthropic::set_use_api(i == 1) { self.b.toast(e, true); }
-        }
-        let tip = "On API credit, chats use the saved key and bill your Anthropic API credit instead of your plan, until this month's cap below. They show a ◆ marker, cost real credit (a long chat can be several dollars) and don't load claude.ai connectors. A chat's own \"Run on\" menu overrides this.";
-        if let Some(i) = set_row(ui, "New chats", tip, |ui| set_seg(ui, ["Plan", "API credit"], [tip; 2], usize::from(self.api_chat_credit), has_key)) {
-            match crate::anthropic::set_chats_default_credit(i == 1) { Ok(()) => self.api_chat_credit = i == 1, Err(e) => self.b.toast(e, true) }
-        }
-
-        set_section(ui, "Key");
-        let saved = match &self.api_key_tail { Some(t) => RichText::new(format!("Saved key ends in …{t}")).color(OK), None => RichText::new("No key saved").color(DIM) };
-        set_row(ui, saved, "", |ui| {
-            if ui.add_enabled_ui(has_key, |ui| button(ui, "Remove", Btn::Normal, true)).inner.clicked() { crate::anthropic::remove_key(); self.api_key_tail = None; self.b.toast("API key removed", false); }
-            if ui.add_enabled_ui(has_key, |ui| button(ui, "Test", Btn::Normal, true)).inner.on_hover_text("One tiny Haiku call (about $0.0001)").clicked() { self.b.api_key_test(); }
-        });
-        set_row(ui, if has_key { "Replace key" } else { "Add key" }, "Paste an Anthropic API key", |ui| {
-            let save = ui.add_enabled_ui(!self.api_key_input.trim().is_empty(), |ui| button(ui, "Save", Btn::Normal, true)).inner.clicked();
-            let r = ui.add(egui::TextEdit::singleline(&mut self.api_key_input).id_salt("set_api_key").password(true).desired_width((ui.available_width() - 110.0).clamp(80.0, 280.0)).hint_text("sk-ant-… (paste a key)"));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (save || enter) && !self.api_key_input.trim().is_empty() {
-                match crate::anthropic::save_key(&self.api_key_input) { Ok(()) => { self.api_key_tail = crate::anthropic::key_tail(); self.b.toast("API key saved", false); } Err(e) => self.b.toast(e, true) }
-                self.api_key_input.clear();
-            }
-        });
-
-        if self.api_spend.as_ref().is_none_or(|(t, _)| t.elapsed().as_secs() >= 2) {
-            let first = self.api_spend.is_none();
-            let v = crate::anthropic::spend_summary();
-            if first { self.api_cap_input = format!("{:.2}", v.2); self.api_credit_input = crate::anthropic::credit_start().map(|c| format!("{c:.2}")).unwrap_or_default(); }
-            self.api_spend = Some((std::time::Instant::now(), v));
-        }
-        let (spent, calls, cap, credit) = self.api_spend.as_ref().map(|s| s.1).unwrap_or_default();
-        set_section(ui, "Spend");
-        set_row(ui, "Spent this month", "A local tally from token counts and list prices, UTC months. Calls are refused at the cap.", |ui| {
-            ui.label(RichText::new(format!("${spent:.2} of ${cap:.2} · {calls} call{}", if calls == 1 { "" } else { "s" })).size(13.5).color(if spent >= cap { ACCENT } else { DIM }));
-        });
-        set_row(ui, "Monthly cap", "Calls on the key are refused once this month's spend reaches it", |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.api_cap_input).id_salt("set_api_cap").desired_width(80.0));
-            ui.label(RichText::new("$").color(DIM));
-            if r.lost_focus() { match self.api_cap_input.trim().trim_start_matches('$').parse::<f64>().map_err(|_| "The cap must be a dollar amount".to_string()).and_then(crate::anthropic::set_cap) { Ok(()) => self.api_spend = None, Err(e) => self.b.toast(e, true) } }
-        });
-        set_row(ui, "Credit at start", "What your API credit was when you started; used to estimate what is left. Optional.", |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.api_credit_input).id_salt("set_api_credit").desired_width(80.0).hint_text("optional"));
-            ui.label(RichText::new("$").color(DIM));
-            if r.lost_focus() {
-                let t = self.api_credit_input.trim().trim_start_matches('$');
-                let v = if t.is_empty() { Ok(None) } else { t.parse::<f64>().map(Some).map_err(|_| "The credit must be a dollar amount".to_string()) };
-                match v.and_then(crate::anthropic::set_credit_start) { Ok(()) => self.api_spend = Some((std::time::Instant::now() - std::time::Duration::from_secs(5), self.api_spend.as_ref().map(|s| s.1).unwrap_or_default())), Err(e) => self.b.toast(e, true) }
-            }
-        });
-        if let Some(c) = credit { set_row(ui, "Credit left", "Estimate: the start figure minus this tally", |ui| { ui.label(RichText::new(format!("≈ ${c:.2}")).size(13.5).color(DIM)); }); }
     }
 
     pub(super) fn logs_window(&mut self, ui: &mut egui::Ui) {
