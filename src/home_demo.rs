@@ -75,7 +75,7 @@ fn session(i: usize, r: &Row, paths: &[Project]) -> SessionView {
         label: match level { Level::You => "Needs you", Level::Busy => "Working", Level::Ready => "Done", Level::Done => "Closed", Level::Failed => "Limit hit" }.into(),
         wait: demo_wait(name, level),
         last_activity: Some(act.into()), last_ts: NOW - ago * 1000.0, started_at: NOW - (ago + 900.0) * 1000.0,
-        tokens_today: Some(((i as u64 * 7919) % 190 * 1000 + 12_000, 20_000)), cost_usd: Some(((i as u64 * 7919) % 190) as f64 * 0.21 + 0.65), tokens_total: Some((i as u64 * 7919) % 190 * 110_000 + 400_000), model: Some(if matches!(name, "Recipe format" | "Restic nightly") { "claude-sonnet-5-5" } else { "claude-opus-5-5" }.into()),
+        tokens_today: Some(((i as u64 * 7919) % 190 * 1000 + 12_000, 20_000)), cost_usd: Some(((i as u64 * 7919) % 190) as f64 * 0.21 + 0.65), tokens_total: Some((i as u64 * 7919) % 190 * 110_000 + 400_000), model: Some(if matches!(name, "Recipe format" | "Restic nightly") { "claude-sonnet-5-6" } else { "claude-opus-5-6" }.into()),
         agents_running: if name == "Inventory UI" { 8 } else { 0 }, context_pct: Some(((i * 13) % 80 + 5) as f64), is_our_chat: true, saved_model: None, saved_effort: None, credit: i % 4 == 1 && live, saved_billing: if i % 4 == 1 { Some("credit".into()) } else { None }, add_dirs: vec![], branch: Some("main".into()), board_step: None, board_gone: false, recap: (i == 0).then(|| "Reworked the hull damage model so shields absorb hits before armour.\ncargo test passes; looked at a screenshot of the damage overlay.\nNot tried by hand: damage while docked.".into()),
     }
 }

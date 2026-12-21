@@ -149,7 +149,7 @@ pub(super) fn demo_sessions(snap: &mut Snapshot) {
         ("Lobby music loop", Level::Done, false, "Finished 5h ago", 18000.0),
         ("Clip auto-tagger", Level::Busy, true, "Running Bash: python tag.py --batch 40", 11.0),
     ];
-    let models = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"];
+    let models = ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"];
     snap.sessions = items.iter().enumerate().map(|(i, (name, level, live, act, ago_s))| SessionView {
         session_id: format!("demo-{i}"), bg_id: None, remote_url: None,
         kind: (if i % 5 == 3 { "interactive" } else if i % 7 == 2 { "background" } else { "dashboard" }).into(),

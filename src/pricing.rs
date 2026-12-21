@@ -2,14 +2,15 @@
 //! and `anthropic.rs` prices its own calls and the API-credit chats' turns.
 use serde_json::Value;
 
-/// USD per million tokens: (input, output, cache read), first-party list prices (claude-api skill, 2026-11). Cache writes cost 1.25x input
-/// (5 min) or 2x (1 hour). Unknown models are priced like the dearest one, so the tally errs high and the cap errs safe.
+/// USD per million tokens: (input, output, cache read), first-party list prices (platform.claude.com pricing page, 2026-12-21: Opus 5.6 and
+/// Sonnet 5.6 cost what their 5.5 did). Cache writes cost 1.25x input (5 min) or 2x (1 hour). Unknown models are priced like the dearest one,
+/// so the tally errs high and the cap errs safe.
 pub fn per_mtok(model: &str) -> (f64, f64, f64) {
     let m = model.to_ascii_lowercase();
     let has = |s: &str| m.contains(s);
     if has("haiku") { if has("haiku-4") || has("haiku-3") { (1.0, 5.0, 0.10) } else { (0.10, 0.50, 0.01) } }
-    else if has("sonnet") { if has("sonnet-5-5") { (2.0, 10.0, 0.10) } else if has("sonnet-5") { (2.0, 10.0, 0.20) } else { (3.0, 15.0, 0.30) } }
-    else if has("opus") { if has("opus-5-5") { (4.0, 20.0, 0.20) } else if has("opus-4-1") || m.starts_with("claude-opus-4-2025") { (15.0, 75.0, 1.50) } else { (5.0, 25.0, 0.50) } }
+    else if has("sonnet") { if has("sonnet-5-5") || has("sonnet-5-6") { (2.0, 10.0, 0.10) } else if has("sonnet-5") { (2.0, 10.0, 0.20) } else { (3.0, 15.0, 0.30) } }
+    else if has("opus") { if has("opus-5-5") || has("opus-5-6") { (4.0, 20.0, 0.20) } else if has("opus-4-1") || m.starts_with("claude-opus-4-2025") { (15.0, 75.0, 1.50) } else { (5.0, 25.0, 0.50) } }
     else if has("fable-5-1") || has("mythos-5-1") || ((has("fable-5") || has("mythos-5")) && !has("-5-")) { (10.0, 50.0, 1.0) }
     else { (8.0, 40.0, 0.20) } // fable / mythos 5.2 and anything unknown
 }
@@ -65,6 +66,11 @@ mod tests {
         let out = json!({ "output_tokens": 1_000_000 });
         for (m, want) in [("claude-opus-4-8", 25.0), ("claude-opus-4-1-20250805", 75.0), ("claude-haiku-4-5", 5.0), ("claude-fable-5-1", 50.0), ("claude-fable-5", 50.0), ("claude-fable-5-2", 40.0), ("claude-sonnet-4-6", 15.0), ("claude-sonnet-5", 10.0)] {
             assert!(close(price_line(m, &out), want), "{m}");
+        }
+        // Opus 5.6 / Sonnet 5.6 (2026-12-21): the 5.5 prices, cache reads included (Sonnet 5's are 0.20)
+        let read = json!({ "cache_read_input_tokens": 1_000_000 });
+        for (m, out_want, read_want) in [("claude-opus-5-6", 20.0, 0.20), ("claude-sonnet-5-6", 10.0, 0.10), ("claude-opus-5-6[1m]", 20.0, 0.20)] {
+            assert!(close(price_line(m, &out), out_want) && close(price_line(m, &read), read_want), "{m}");
         }
         assert_eq!(price_line("<synthetic>", &json!({})), 0.0);
         // the advisor's calls ride in `iterations` at their own model's prices; the executor's own iterations are already in the line's counts
