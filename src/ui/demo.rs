@@ -69,6 +69,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     use crate::board::{parse, Task, TaskState as T};
     snap.boards.clear();
     snap.board_tasks.clear();
+    snap.board_unverified.clear();
     if which == "board-none" { return; }
     let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
     let raw = match which {
@@ -93,6 +94,8 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
         snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) });
         snap.board_auto.held.insert(p.clone(), vec![1007]);
         snap.board_auto.resume_at.insert(p.clone(), [(1003, until)].into());
+        // Step 1.1 is ticked off with a part nobody verified.
+        snap.board_unverified.insert(p.clone(), HashMap::from([(1001, "bullets despawning off screen in a real run".to_string())]));
         // The helpers' notes: step 1.6's chat and the stage it is in.
         if let Some(s) = snap.sessions.iter_mut().find(|s| s.session_id == "demo-8") { s.recap = Some("Added rapid fire and the shield as drops; every tenth enemy leaves one.\ncargo test passes (14 tests).\nThe wave timer in the drop code is still a stub.".into()); }
         if let Some(i) = b.stage_of(1006) { snap.board_auto.wraps.insert(p.clone(), HashMap::from([(crate::board::stage_key(&b, i), "Shooting, collisions and power-ups are in; score counts up.\nNot tried by hand: power-up pickup while the shield is up.\nThe next stage needs the wave timer finished before the boss fight.".to_string())])); }

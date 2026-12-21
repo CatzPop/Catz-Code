@@ -128,6 +128,8 @@ pub struct Snapshot {
     pub boards: HashMap<String, Arc<crate::board::Board>>,
     /// What each board step is doing (its status + the chat started for it): project path -> step id.
     pub board_tasks: HashMap<String, HashMap<u32, crate::board::Task>>,
+    /// What the reviewer said was not verified in a step it called done (its chat's meta): project path -> step id.
+    pub board_unverified: HashMap<String, HashMap<u32, String>>,
     pub board_auto: BoardAuto,
     /// Claude Code agents (`board::agents`) a chat can run as, for each project with a board.
     pub agents: HashMap<String, Vec<String>>,
@@ -1316,6 +1318,22 @@ mod tests {
         assert_eq!(areas["Dev/Board"].output, 10);
         assert_eq!(areas["Dev"].output, 110, "a chat counts in its area and every parent above it");
         assert!(!t.by_step.contains_key("E:/other") && !t.by_area.contains_key("E:/other"));
+    }
+
+    #[test]
+    fn a_ticked_step_shows_what_was_not_verified() {
+        use {crate::board::{parse, Task, TaskState as T}, std::{collections::HashMap, sync::Arc}};
+        let shown = |heads: [char; 2], chat: Option<&str>, meta: serde_json::Value| {
+            let b = parse(&format!("# Board: X\n\n## [{}] 1. A\nx\n\n## [{}] 2. B\ny\n", heads[0], heads[1]));
+            let tasks = HashMap::from([(1, Task { state: T::Done, session: chat.map(String::from) })]);
+            super::state::unverified_steps(&HashMap::from([("D:/p".to_string(), Arc::new(b))]), &HashMap::from([("D:/p".to_string(), tasks)]), &meta).remove("D:/p").and_then(|m| m.get(&1).cloned())
+        };
+        // Only the board file and the chat-meta file go in, so it is the same after a restart.
+        let meta = || serde_json::json!({ "old": { "boardStep": 1, "unverified": "the click" }, "new": { "boardStep": 1 }, "blank": { "unverified": " " }, "cleared": { "unverified": null } });
+        assert_eq!(shown(['x', ' '], Some("old"), meta()).as_deref(), Some("the click"));
+        assert_eq!(shown([' ', 'x'], Some("old"), meta()), None, "put back to do");
+        assert_eq!(shown(['~', 'x'], Some("old"), meta()), None, "being worked on again");
+        for chat in [Some("new"), Some("blank"), Some("cleared"), Some("unknown"), None] { assert_eq!(shown(['x', ' '], chat, meta()), None, "{chat:?}"); }
     }
 
     #[test]

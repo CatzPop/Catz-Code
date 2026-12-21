@@ -17,6 +17,17 @@ fn board_level(shown: Level, live: bool, died: bool, sum: Option<&Summary>) -> (
     (Level::Failed, sum.and_then(|x| x.api_error.as_ref()).is_some_and(|(kind, text)| is_limit_stop(kind, text)))
 }
 
+/// What the reviewer said was not verified in each ticked step, from the meta (`meta` = the whole file) of the step's chat: a step
+/// started afresh has a new chat without it.
+pub(super) fn unverified_steps(boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, meta: &Value) -> HashMap<String, HashMap<u32, String>> {
+    boards.iter().filter_map(|(path, b)| {
+        let chats = tasks.get(path)?;
+        let m: HashMap<u32, String> = b.steps.iter().filter(|s| s.status == crate::board::Status::Done)
+            .filter_map(|s| Some((s.id, super::board_ops::unverified_of(&meta[chats.get(&s.id)?.session.as_ref()?])?))).collect();
+        (!m.is_empty()).then(|| (path.clone(), m))
+    }).collect()
+}
+
 /// What a finished step chat shows while the dashboard still checks or reviews its step (it reads as working, not done), or None.
 /// Shown only: the boards keep seeing the chat as finished.
 pub(super) fn checking_label(level: Level, state: crate::board::TaskState, check: Option<&crate::board::StepCheck>) -> Option<&'static str> {
@@ -992,6 +1003,7 @@ impl Backend {
             .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at)))
             .map(|s| (st.id, (s.session_id.clone(), board_chat_state(board_levels.get(&s.session_id).copied().unwrap_or(s.level), limit_stopped.contains(&s.session_id)))))).collect())).collect();
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
+        let board_unverified = unverified_steps(&boards, &board_tasks, &all_meta);
         let limits = plan_limits();
         prof.mark("board-tasks");
         let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold);
@@ -1090,7 +1102,7 @@ impl Backend {
                 eprintln!("startup: {} {:.1} s after start ({} chats, this pass {:.1} s)", if quick { "list shown" } else { "titles filled" }, START.elapsed().as_secs_f64(), out.len(), prof.t0.elapsed().as_secs_f64());
             }
         }
-        let snap = Snapshot { project_used, mcp_servers, mcp_set, mcp_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
+        let snap = Snapshot { project_used, mcp_servers, mcp_set, mcp_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_unverified, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
             use std::hash::{Hash, Hasher};
@@ -1105,7 +1117,8 @@ impl Backend {
             for s in &snap.sessions { (&s.session_id, &s.name, &s.model, &s.kind, &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.recap.hash(&mut h); s.credit.hash(&mut h); s.saved_billing.hash(&mut h); } cut!("sess");
             for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); } cut!("limits");
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h); cut!("usage");
-            let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h); cut!("boards");
+            let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);
+            let mut un: Vec<_> = snap.board_unverified.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w))).collect(); un.sort(); un.hash(&mut h); cut!("boards");
             let a = &snap.board_auto;
             let mut on: Vec<_> = a.on.iter().collect(); on.sort(); on.hash(&mut h);
             a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);

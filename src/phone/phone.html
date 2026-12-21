@@ -955,6 +955,8 @@ function boardTab(m) {
     for (const s of st.steps) {
       const key = b.path + "#" + s.id, held = (b.held || []).includes(s.id);
       const wait = s.needs || [], c = el("div", "step" + ((wait.length || s.startsOn) && s.status === "todo" ? " dim" : "")), top = el("div", "top"); const pos = s.label && st.feature != null ? (s.label.match(/(\d+\/\d+)$/) || [])[1] : null; top.append(el("span", "n", "#" + (s.ref || s.id) + (pos ? " · " + pos : "")), el("span", "tt", s.title), el("span", "pill " + (held ? "paused" : s.pending ? "running" : s.state), held ? "Waits for limit" : s.pending ? "Checking" : WORD[s.state] || s.state)); c.append(top);
+      // Ticked off, but the reviewer named a part nobody verified.
+      if (s.unverified) { const u = el("div", "sub", "Unverified: " + s.unverified); u.style.color = "var(--you)"; c.append(u); }
       // A `Not-before:` date still to come: "Starts Dec 28" (and what else it waits on).
       if (s.startsOn && s.status === "todo") c.append(el("div", "sub", "Starts " + s.startsOn));
       if (wait.length && s.status === "todo") c.append(el("div", "sub", "Waits on " + (s.waits ? s.waits.split(", ").map(w => /^\d/.test(w) ? "#" + w : w).join(", ") : (s.needRefs || wait).map(n => "#" + n).join(", "))));

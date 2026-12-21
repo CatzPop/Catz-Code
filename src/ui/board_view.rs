@@ -193,6 +193,8 @@ impl Ui {
                 T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, *DIM),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), *DIM),
                 T::Waiting => (wait_note(b, id), *DIM2),
+                // Ticked off, but the reviewer named a part nobody verified.
+                T::Done => (unverified(snap, &p.path, id).map(|w| format!("Unverified: {w}")).unwrap_or_default(), YOU),
                 _ => (String::new(), *DIM),
             };
             let mut acts: Vec<StepAct> = match ts {
@@ -521,6 +523,8 @@ impl Ui {
                 let spent = snap.tokens.step_total(&p.path, st.id);
                 let mut tip = step_tip(b, st, ts, spent);
                 if act.is_some() { tip += &format!("\n{}", task_word(ts)); }
+                let unv = unverified(snap, &p.path, st.id);
+                if let Some(w) = unv { tip += &format!("\nUnverified: {w}"); }
                 // The row first, its button after it: the button gets its own clicks.
                 let r = ui.interact(rect, salt, Sense::click()).on_hover_text(tip);
                 if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -529,7 +533,7 @@ impl Ui {
                 let right = match act {
                     Some(a) => { let (x, go) = end_button(ui, rect, salt, a, writable); if go { *hit = Some((st.id, a.2)); } x }
                     None => {
-                        let (word, wc, font) = state_word(b, st.id, ts, pending(st.id), held.contains(&st.id), spent, parts, today, &|t, f| ui.painter().layout_no_wrap(t.into(), f, *DIM).size().x <= w * 0.42);
+                        let (word, wc, font) = state_word(b, st.id, ts, unv.is_some(), pending(st.id), held.contains(&st.id), spent, parts, today, &|t, f| ui.painter().layout_no_wrap(t.into(), f, *DIM).size().x <= w * 0.42);
                         let gl = ui.painter().layout_no_wrap(word, font, wc);
                         let x = rect.right() - gl.size().x;
                         ui.painter().galley(pos2(x, rect.center().y - gl.size().y / 2.0), gl, wc);
@@ -677,7 +681,10 @@ impl Ui {
                 let r = ui.interact(pr, ui.id().with(("metro", n.id)), Sense::click());
                 if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 let spent = snap.tokens.step_total(&p.path, n.id);
-                if r.clone().on_hover_text(step_tip(b, st, ts, spent)).clicked() { clicked = Some(n.id); }
+                let mut tip = step_tip(b, st, ts, spent);
+                let unv = unverified(snap, &p.path, n.id);
+                if let Some(w) = unv { tip += &format!("\nUnverified: {w}"); }
+                if r.clone().on_hover_text(tip).clicked() { clicked = Some(n.id); }
                 // The pill: quiet for done, outlined in the state colour when picked.
                 let quiet = matches!(ts, T::Done | T::Waiting);
                 let rad = pr.height() / 2.0;
@@ -695,7 +702,7 @@ impl Ui {
                 // Right end: what it waits on, or a quiet state word (done: its tokens).
                 let mut right_w = 0.0;
                 let rx = pr.right() - 13.0;
-                let (word, wc, font) = state_word(b, n.id, ts, pending(n.id), held.contains(&n.id), spent, parts, today, &|t, f| painter.layout_no_wrap(t.into(), f, *DIM).size().x <= pr.width() * 0.42);
+                let (word, wc, font) = state_word(b, n.id, ts, unv.is_some(), pending(n.id), held.contains(&n.id), spent, parts, today, &|t, f| painter.layout_no_wrap(t.into(), f, *DIM).size().x <= pr.width() * 0.42);
                 if !word.is_empty() {
                     let gl = painter.layout_no_wrap(word, font, d(wc));
                     right_w = gl.size().x + 10.0;
@@ -1022,12 +1029,16 @@ fn wait_words(b: &crate::board::Board, id: u32, waits: &[(u32, bool)], today: u3
 /// Where "the finished steps are shown" is kept, shared by the map and the lists.
 fn done_shown_id(path: &str) -> egui::Id { egui::Id::unique(("metro-done-shown", path)) }
 
-/// The quiet word at the right end of a step's pill or row, with its colour and font (done: its tokens). `fits` = the text has room.
+/// What the reviewer said was not verified in a ticked step.
+fn unverified<'a>(snap: &'a Snapshot, path: &str, id: u32) -> Option<&'a str> { snap.board_unverified.get(path)?.get(&id).map(String::as_str) }
+
+/// The quiet word at the right end of a step's pill or row, with its colour and font (done: its tokens, or "unverified"). `fits` = the text has room.
 #[allow(clippy::too_many_arguments)]
-fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, pending: bool, held: bool, spent: u64, parts: &Parts, today: u32, fits: &dyn Fn(&str, egui::FontId) -> bool) -> (String, Color32, egui::FontId) {
+fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unverified: bool, pending: bool, held: bool, spent: u64, parts: &Parts, today: u32, fits: &dyn Fn(&str, egui::FontId) -> bool) -> (String, Color32, egui::FontId) {
     use crate::board::TaskState as T;
     let (plain, strong) = (egui::FontId::proportional(12.0), semibold(12.0));
     match ts {
+        T::Done if unverified => ("unverified".into(), YOU, plain),
         T::Done => (if spent > 0 { crate::util::fmt_tokens(spent) } else { String::new() }, *DIM2, plain),
         T::Waiting => (wait_words(b, id, parts.waits.get(&id).map_or(&[], |w| w.as_slice()), today, &|t| fits(t, plain.clone())), *DIM, plain),
         T::Ready => (if held { "held up" } else { "ready" }.into(), *DIM, plain),
