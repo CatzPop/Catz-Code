@@ -3,7 +3,8 @@
 use crate::usage::Window;
 use crate::util::*;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -161,7 +162,7 @@ pub fn line_dir(cwd: &str, folder: &str) -> String {
 fn project_of(projects: &[crate::backend::Project], dir: &str) -> Option<String> {
     let (dir, folder) = dir.split_once('|').unwrap_or((dir, ""));
     crate::backend::project_key(projects, dir).or_else(|| {
-        projects.iter().map(|p| (folder_name(&p.path), p)).filter(|(n, _)| within(folder, n)).max_by_key(|(n, _)| n.len()).map(|(_, p)| p.path.clone())
+        projects.iter().map(|p| (folder_name(&p.path), p)).find(|(n, _)| n == folder).map(|(_, p)| p.path.clone())
     })
 }
 
@@ -188,7 +189,8 @@ impl History {
     /// Count one message; false if its id was already counted. `stem` = its chat when the line names none.
     fn add(&mut self, l: &Line, stem: Option<&str>) -> bool {
         let h = (l.ts / HOUR).floor() as i64;
-        if let Some(id) = &l.id { if self.ids.insert(fnv(id), h).is_some() { return false; } }
+        // A message's later lines never move it: one written across an hour's end stays in the hour it was counted in.
+        if let Some(id) = &l.id { match self.ids.entry(fnv(id)) { Entry::Occupied(_) => return false, Entry::Vacant(v) => { v.insert(h); } } }
         add_to(self.hours.entry(h).or_default(), &l.w);
         self.add_part(h, &l.dir, &l.model, &l.w);
         if let Some(sid) = l.sid.as_deref().or(stem) { add_to(self.sessions.entry(sid.to_string()).or_default(), &l.w); }
@@ -221,20 +223,25 @@ impl History {
         let v1 = self.backfill == 1;
         let (mut seen, mut left, mut skipped) = (HashSet::new(), self.hours.clone(), (0, 0));
         let ids_from = (now_ms() / HOUR).floor() as i64 - KEEP_IDS_H + 24; // every message counted since then still has its id here
-        for (path, size, _) in found {
+        // (transcript, where to go on reading, tried before). One that can't be read up to its saved offset (locked for a moment) is
+        // tried again after the others, for about a minute in all: this runs once, what it misses stays "Unknown".
+        let (mut todo, mut retries) = (found.iter().map(|f| (f, 0, false)).collect::<VecDeque<_>>(), 30);
+        while let Some((f @ (path, size, _), from, again)) = todo.pop_front() {
+            if again { std::thread::sleep(std::time::Duration::from_millis(if cfg!(test) { 100 } else { 2000 })); }
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
             let folder = transcript_folder(root, path);
             let off = self.files.get(&*path.to_string_lossy()).copied().filter(|o| o <= size);
-            read_lines_from(path, 0, off.unwrap_or(*size), |text| {
+            let got = read_lines_from(path, from, off.unwrap_or(*size), |text| {
                 for line in text.split('\n') {
                     let Some(l) = parse_line(line, &folder) else { continue };
                     let id = l.id.as_deref().map(fnv);
-                    let counted = id.and_then(|i| self.ids.get(&i).copied()); // the hour it was counted in
+                    let counted = id.is_some_and(|i| self.ids.contains_key(&i));
                     // `scan` will read a file without a (valid) offset from the start: it adds every line whose id it doesn't know.
-                    if off.is_none() && counted.is_none() { continue; }
+                    if off.is_none() && !counted { continue; }
                     if id.is_some_and(|i| !seen.insert(i)) { continue; }
-                    let h = counted.unwrap_or((l.ts / HOUR).floor() as i64);
-                    if id.is_some() && counted.is_none() && h >= ids_from { skipped.0 += 1; continue; }
+                    // Its own hour, not the one saved with its id: old versions moved that to the message's last line.
+                    let h = (l.ts / HOUR).floor() as i64;
+                    if id.is_some() && !counted && h >= ids_from { skipped.0 += 1; continue; }
                     if let Some(left) = left.get_mut(&h) {
                         let w = Window { input: l.w.input.min(left.input), output: l.w.output.min(left.output), cache_read: l.w.cache_read.min(left.cache_read), cache_write: l.w.cache_write.min(left.cache_write), requests: l.w.requests.min(left.requests) };
                         take_from(left, &w);
@@ -244,7 +251,8 @@ impl History {
                     if v1 { if let Some(sid) = l.sid.as_deref().or(stem.as_deref()) { add_to(self.sessions.entry(sid.to_string()).or_default(), &l.w); } }
                 }
                 true
-            });
+            }).unwrap_or(from);
+            if off.is_some_and(|o| got < o) && retries > 0 && path.exists() { retries -= 1; todo.push_back((f, got, true)); }
         }
         self.backfill = 0;
         self.dirty = true;
@@ -583,6 +591,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A message written across an hour's end stays in the hour it was counted in, also when an old file saved its last line's hour with
+    /// its id; a transcript that is locked when the upgrade starts is read once it is free.
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_message_over_two_hours_and_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("catz-history-hr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("D--Game");
+        fs::create_dir_all(&dir).unwrap();
+        let line = |id: &str, ts: &str, out: u64| format!("{{\"type\":\"assistant\",\"sessionId\":\"s1\",\"cwd\":\"D:\\\\Game\",\"timestamp\":\"2026-12-20T{ts}Z\",\"message\":{{\"id\":\"{id}\",\"model\":\"claude-opus-5-6\",\"usage\":{{\"output_tokens\":{out}}}}}}}\n");
+        let f = dir.join("s1.jsonl");
+        fs::write(&f, line("m1", "10:59:59.000", 10) + &line("m1", "11:00:01.000", 10) + &line("m2", "11:30:00.000", 20)).unwrap();
+        let mut h = History::default();
+        h.scan_in(&root);
+        let first = (parse_iso("2026-12-20T10:00:00.000Z").unwrap() / HOUR) as i64;
+        assert_eq!((h.ids[&fnv("m1")], h.hours[&first].output, h.hours[&(first + 1)].output), (first, 10, 20));
+        h.ids.insert(fnv("m1"), first + 1); // what the old versions saved
+        let mut up = decode(&old_file(&h, 2)).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        assert!(fs::File::open(&f).is_err());
+        let free = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(350)); drop(lock); });
+        up.scan_in(&root);
+        free.join().unwrap();
+        let parts = |h: &History| h.parts.iter().map(|((hr, _, _), w)| (*hr, w.output)).collect::<Vec<_>>();
+        assert_eq!(parts(&up), [(first, 10), (first + 1, 20)]);
+        assert_eq!(parts(&up), parts(&h));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// '-' in a transcript folder may be a hyphen: D:\Game-2 is not in D:\Game.
+    #[test]
+    fn transcript_folder_names_only_its_own_project() {
+        let ps = [proj("Game", r"D:\Game")];
+        assert_eq!(project_of(&ps, &line_dir(r"C:\tmp", "d--game")), Some(r"D:\Game".into()));
+        assert_eq!(project_of(&ps, &line_dir(r"C:\tmp", "d--game-2")), None);
+        assert_eq!(project_of(&ps, &line_dir(r"D:\Game\src", "d--game-src")), Some(r"D:\Game".into()));
+    }
+
     #[test]
     fn demo_splits_add_up() {
         let ps = crate::home_demo::demo_by_name("home").unwrap().0.projects;
@@ -669,7 +716,7 @@ fn real_scan() {
     if std::env::var_os("CATZ_HISTORY_WRITE").is_some() { assert!(h.save(&file())); } // seed the real file (the app would write the same)
 }
 
-/// Upgrades a copy of a real v2 file in memory (nothing is written), reading only the newest transcripts:
+/// Upgrades a copy of a real v2 file in memory (nothing is written), reading every transcript (over 10 GB, about a minute):
 /// `CATZ_HISTORY_COPY=<file> cargo test real_upgrade -- --ignored --nocapture`.
 #[cfg(test)]
 #[test]
@@ -679,9 +726,7 @@ fn real_upgrade() {
     let mut h = decode(&fs::read(std::env::var("CATZ_HISTORY_COPY").unwrap()).unwrap()).unwrap();
     let mut found = vec![];
     crate::usage::walk(&projects_dir(), &mut found);
-    found.retain(|f| f.1 < 20 << 20);
     found.sort_by(|a, b| b.2.total_cmp(&a.2));
-    found.truncate(400);
     let t = std::time::Instant::now();
     let (uncounted, over) = h.fill_missing(&projects_dir(), &found);
     let split: u64 = h.parts.values().map(|w| amount(w, true)).sum();
@@ -701,6 +746,9 @@ fn real_upgrade() {
     let t = std::time::Instant::now();
     let rows = v.months12_by.by_project(&ps, false);
     println!("{} hours, {} names, {} parts, by_project {:?}", h.hours.len(), h.names.len(), h.parts.len(), t.elapsed());
+    let (dec, mut late, mut unknown) = (days_from_civil(2026, 12, 1) * 24, 0, 0);
+    for (&hr, w) in h.hours.range(dec..) { late += amount(w, true); unknown += amount(w, true) - h.parts.range((hr, 0, 0)..(hr + 1, 0, 0)).map(|(_, x)| amount(x, true)).sum::<u64>(); }
+    println!("since December: {unknown} of {late} tokens unknown ({:.3}%)", unknown as f64 * 100.0 / late.max(1) as f64);
     for p in rows.iter().chain(&v.days7_by.by_model(false)) { println!("  {:<18} {}", p.name, p.w.output); }
     for (bars, by) in [(&v.hours24, &v.hours24_by), (&v.days7, &v.days7_by), (&v.days30, &v.days30_by), (&v.months12, &v.months12_by)] {
         for rows in [by.by_project(&ps, true), by.by_model(true)] { assert_eq!(rows.iter().map(|p| amount(&p.w, true)).sum::<u64>(), amount(&total(bars), true)); }
