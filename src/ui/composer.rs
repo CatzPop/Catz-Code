@@ -208,26 +208,30 @@ impl Ui {
         if let Some(i) = remove_path { if let Some(a) = self.att_paths.get_mut(key) { if i < a.len() { a.remove(i); } } }
     }
 
+    /// The "Push to branch…" popup for a chat on branch `cur`: the message to send Claude once its button is clicked.
+    pub(super) fn push_branch_body(&mut self, ui: &mut egui::Ui, id: &str, cur: &str) -> Option<String> {
+        let mut send = None;
+        ui.set_min_width(280.0);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new(format!("Working on branch: {cur}")).font(semibold(12.5)).color(TEXT));
+        ui.label(RichText::new("Push to branch:").size(12.0).color(DIM));
+        let name = self.push_branch.entry(id.to_string()).or_insert_with(|| if cur.starts_with("detached") { String::new() } else { cur.to_string() });
+        let te = ui.add(egui::TextEdit::singleline(name).hint_text("branch name").desired_width(260.0));
+        let target = name.trim().to_string();
+        let ok = !target.is_empty() && !target.chars().any(|c| c.is_whitespace() || "~^:?*[\\`'\"".contains(c));
+        let go = ui.add_enabled(ok, egui::Button::new(format!("Tell Claude to push to {}", if target.is_empty() { "…" } else { &target }))).clicked()
+            || (ok && te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        if go {
+            send = Some(format!("Push our work to the git branch `{target}`. Commit any uncommitted changes from this session first (one-line conventional commit message). If `{target}` doesn't exist yet, create it from where we are now (currently on `{cur}`). You have my go-ahead to push to `{target}`. Don't merge into the repo's default branch (the one `origin/HEAD` points to), don't touch other branches, and never force-push. No Co-Authored-By trailer and no AI attribution in commit messages. When done, tell me the branch and the commit you pushed."));
+            ui.close();
+        }
+        send
+    }
+
     /// "Push to branch…" and "Push & merge to main": each sends Claude a message asking it to do that git work.
     pub(super) fn git_buttons(&mut self, ui: &mut egui::Ui, id: &str, cwd: &str, cur: &str) {
         let r = button(ui, "⬆ Push to branch…", Btn::Normal, false).on_hover_text(format!("Tell Claude to commit and push this chat's work to a branch (now on {cur})"));
-        let mut send: Option<String> = None;
-        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(280.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(RichText::new(format!("Working on branch: {cur}")).font(semibold(12.5)).color(TEXT));
-            ui.label(RichText::new("Push to branch:").size(12.0).color(DIM));
-            let name = self.push_branch.entry(id.to_string()).or_insert_with(|| if cur.starts_with("detached") { String::new() } else { cur.to_string() });
-            let te = ui.add(egui::TextEdit::singleline(name).hint_text("branch name").desired_width(260.0));
-            let target = name.trim().to_string();
-            let ok = !target.is_empty() && !target.chars().any(|c| c.is_whitespace() || "~^:?*[\\`'\"".contains(c));
-            let go = ui.add_enabled(ok, egui::Button::new(format!("Tell Claude to push to {}", if target.is_empty() { "…" } else { &target }))).clicked()
-                || (ok && te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if go {
-                send = Some(format!("Push our work to the git branch `{target}`. Commit any uncommitted changes from this session first (one-line conventional commit message). If `{target}` doesn't exist yet, create it from where we are now (currently on `{cur}`). You have my go-ahead to push to `{target}`. Don't merge into the repo's default branch (the one `origin/HEAD` points to), don't touch other branches, and never force-push. No Co-Authored-By trailer and no AI attribution in commit messages. When done, tell me the branch and the commit you pushed."));
-                ui.close();
-            }
-        });
+        let mut send = egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.push_branch_body(ui, id, cur)).and_then(|p| p.inner);
         let on_main = cur == "main" || cur == "master" || cur.starts_with("detached");
         // Not inside add_enabled_ui: a scope breaks the wrapped toolbar row and the button runs off the edge.
         if on_main {
@@ -235,17 +239,22 @@ impl Ui {
                 .on_hover_text(if cur.starts_with("detached") { "No branch is checked out (detached HEAD)".to_string() } else { format!("Already on {cur}. Use Push to branch… to push it.") });
         }
         let r = if on_main { None } else { Some(button(ui, "⇪ Push & merge to main", Btn::Normal, false).on_hover_text(format!("Tell Claude to push {cur} and merge it into main"))) };
-        if let Some(r) = r { egui::Popup::menu(&r).show(|ui| {
-            ui.set_min_width(260.0);
-            ui.label(RichText::new(format!("Push {cur} and merge it into main?")).font(semibold(12.5)).color(TEXT));
-            ui.label(RichText::new("Claude will commit, push the branch, merge into main and push main. It stops on conflicts.").size(12.0).color(DIM));
-            if ui.button("Yes, push and merge").clicked() {
-                send = Some(format!("Push the branch `{cur}` and merge it into the repo's default branch (find it with `git symbolic-ref refs/remotes/origin/HEAD`; don't assume `main`): commit any uncommitted changes from this session first (one-line conventional commit message, no Co-Authored-By trailer and no AI attribution), push `{cur}`, then merge `{cur}` into the default branch and push it. You have my go-ahead for these pushes and the merge. If there's a merge conflict, failing check, or the default branch is protected, stop and tell me instead of forcing anything. Never force-push. When done, tell me the merge commit and that the default branch is pushed."));
-                ui.close();
-            }
-        }); }
+        if let Some(r) = r { send = egui::Popup::menu(&r).show(|ui| push_merge_body(ui, cur)).and_then(|p| p.inner).or(send); }
         if let Some(text) = send { self.b.chat_send(Some(id), &text, vec![], Some(cwd), None, None, vec![], id); }
     }
+}
+
+/// The "Push & merge to main" popup for a chat on branch `cur`: the message to send Claude once "Yes" is clicked.
+pub(super) fn push_merge_body(ui: &mut egui::Ui, cur: &str) -> Option<String> {
+    let mut send = None;
+    ui.set_min_width(260.0);
+    ui.label(RichText::new(format!("Push {cur} and merge it into main?")).font(semibold(12.5)).color(TEXT));
+    ui.label(RichText::new("Claude will commit, push the branch, merge into main and push main. It stops on conflicts.").size(12.0).color(DIM));
+    if ui.button("Yes, push and merge").clicked() {
+        send = Some(format!("Push the branch `{cur}` and merge it into the repo's default branch (find it with `git symbolic-ref refs/remotes/origin/HEAD`; don't assume `main`): commit any uncommitted changes from this session first (one-line conventional commit message, no Co-Authored-By trailer and no AI attribution), push `{cur}`, then merge `{cur}` into the default branch and push it. You have my go-ahead for these pushes and the merge. If there's a merge conflict, failing check, or the default branch is protected, stop and tell me instead of forcing anything. Never force-push. When done, tell me the merge commit and that the default branch is pushed."));
+        ui.close();
+    }
+    send
 }
 
 /// Add = open the folder dialog; Set(main, extras) = the new checked set.
