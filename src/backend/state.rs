@@ -9,6 +9,12 @@ pub(super) fn board_chat_state(level: Level, limit: bool) -> crate::board::ChatS
     match level { Level::Busy => C::Busy, Level::You => C::NeedsYou, Level::Failed => if limit { C::LimitHit } else { C::Failed }, Level::Ready | Level::Done => C::Finished }
 }
 
+/// The level the boards see a chat by, from the one shown. A chat whose process is gone shows as closed either way; `error` = it
+/// ended with an error (`Chat::error`), so it died and its step isn't finished.
+fn board_level(shown: Level, live: bool, error: bool) -> Level {
+    if !live && error { Level::Failed } else { shown }
+}
+
 /// What a finished step chat shows while the dashboard still checks or reviews its step (it reads as working, not done), or None.
 /// Shown only: the boards keep seeing the chat as finished.
 pub(super) fn checking_label(level: Level, state: crate::board::TaskState, check: Option<&crate::board::StepCheck>) -> Option<&'static str> {
@@ -125,6 +131,48 @@ impl ClosedScan {
         let m: serde_json::Map<String, Value> = self.files.iter().map(|(k, (mt, v))| (k.to_string_lossy().into_owned(), json!([mt, v]))).collect();
         self.dirty = false; self.saved = Some(Instant::now());
         serde_json::to_vec(&m).ok()
+    }
+}
+
+#[cfg(test)]
+mod dead_chat_tests {
+    use super::*;
+    use crate::board::{gate_look, parse, AutoMem, ChatState as C, GateAct, GATE_SETTLE_MS};
+
+    /// What the board makes of a step chat, the way `build_state` works it out.
+    fn state(status: &str, live: bool, error: bool, limit: bool) -> C {
+        let s = Sess { session_id: "s1".into(), pid: 0, cwd: "C:\\x".into(), kind: "dashboard".into(), bg_id: None, live, status: status.into(), name: None, started_at: 0.0, bridge: None, chat: None };
+        board_chat_state(board_level(level_of(&s, None).0, live, error), limit)
+    }
+    /// What happens to step 1 once its working chat has ended up in `end`.
+    fn acts(end: C) -> Vec<GateAct> {
+        let b = parse("# Board: t\nCheck: cargo test\n\n## [~] 1. one\nFiles: a.rs\n");
+        let mut m = AutoMem::default();
+        let one = |c: C| HashMap::from([(1u32, c)]);
+        assert!(gate_look(&mut m, &b, &one(C::Busy), true, 0.0).is_empty() && gate_look(&mut m, &b, &one(end), true, 1.0).is_empty());
+        gate_look(&mut m, &b, &one(end), true, 2.0 + GATE_SETTLE_MS)
+    }
+
+    #[test]
+    fn a_step_chat_that_died_failed_and_its_check_does_not_run() {
+        let dead = state("closed", false, true, false);
+        assert_eq!(dead, C::Failed);
+        assert_eq!(acts(dead), [GateAct::Stopped(1)]);
+        // Its turn had stopped on the usage limit before the process went: still continued after the reset.
+        assert_eq!(state("closed", false, true, true), C::LimitHit);
+    }
+
+    #[test]
+    fn a_step_chat_that_finished_and_was_closed_is_finished() {
+        let closed = state("closed", false, false, false);
+        assert_eq!(closed, C::Finished);
+        assert_eq!(acts(closed), [GateAct::Check { id: 1, command: "cargo test".into() }]);
+    }
+
+    /// An error note on a chat that still runs (a model switch that didn't work) says nothing about its turn.
+    #[test]
+    fn an_error_on_a_running_chat_changes_nothing() {
+        assert_eq!([state("idle", true, true, false), state("busy", true, true, false), state("needs permission", true, true, false)], [C::Finished, C::Busy, C::NeedsYou]);
     }
 }
 
@@ -805,6 +853,12 @@ impl Backend {
             let agents_running = if s.live { prof.time("subagents", || self.transcripts.lock().unwrap().subagents(&s.session_id, true, false).iter().filter(|a| a.state == "running").count()) } else { 0 };
             let (mut level, mut label) = level_of(s, sum.as_deref());
             if level == Level::Ready { if let Some((kind, text)) = sum.as_ref().and_then(|x| x.api_error.as_ref()) { level = Level::Failed; label = stop_label(kind, text); if is_limit_stop(kind, text) { limit_stopped.insert(s.session_id.clone()); } } }
+            // A chat that died is not a finished step. Stopped on the usage limit before that: still continued after the reset.
+            let seen = board_level(level, s.live, s.chat.as_ref().is_some_and(|c| c.lock().unwrap().error.is_some()));
+            if seen != level {
+                board_levels.insert(s.session_id.clone(), seen);
+                if sum.as_ref().and_then(|x| x.api_error.as_ref()).is_some_and(|(kind, text)| is_limit_stop(kind, text)) { limit_stopped.insert(s.session_id.clone()); }
+            }
             // What it waits on. A permission prompt or an open question comes from the chat itself; in-process waits (subagents, background tasks) keep it Busy.
             let mut wait = Wait::None;
             if level == Level::You {
