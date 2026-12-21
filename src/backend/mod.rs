@@ -443,6 +443,7 @@ pub static REATTACH: AtomicBool = AtomicBool::new(false);
 
 impl Backend {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        let _ = *state::START; // the clock of the `startup:` lines
         if !PASSIVE.load(Ordering::Relaxed) { import_web_titles(); }
         crate::models::init(); // custom model names load on a worker thread
         let (tx, rx) = channel();
@@ -458,7 +459,7 @@ impl Backend {
             notices: Mutex::new(vec![]),
             selected: Mutex::new(vec![]),
             chats: Chats::default(),
-            transcripts: Mutex::new(Transcripts::default()),
+            transcripts: Mutex::new(Transcripts::with_title_store(crate::transcript::title_scan_file())),
             usage: Mutex::new(UsageScanner::default()),
             usage_last: Mutex::new(Default::default()),
             history: Mutex::new(Arc::new(Default::default())),

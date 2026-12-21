@@ -187,8 +187,21 @@ pub struct Subagent {
     pub last_activity: Option<String>,
 }
 
+/// A transcript's custom + AI title so far and the byte read up to (`Transcripts::titles`). Saved by size so a start reads only
+/// what was appended: reading every kept chat's whole transcript again cost GBs of disk after each reboot.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct TitleScan { o: u64, #[serde(default, skip_serializing_if = "Option::is_none")] c: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] a: Option<String> }
+
+/// The saved title scans: `<data>/title-scan.json`.
+pub fn title_scan_file() -> PathBuf { data_dir().join("title-scan.json") }
+
 #[derive(Default)]
 pub struct Transcripts {
+    /// Where the title scans are saved (None = memory only: tests, and nothing given). Read on the first `titles` call.
+    title_store: Option<PathBuf>,
+    title_scan: HashMap<PathBuf, TitleScan>,
+    /// (loaded, changed since the last save, last save).
+    title_state: (bool, bool, Option<std::time::Instant>),
     paths: HashMap<String, PathBuf>,
     /// (size, mtime, summary, last asked for), by (session, limits).
     summaries: HashMap<(String, usize), (u64, f64, Arc<Summary>, std::time::Instant)>,
@@ -251,11 +264,57 @@ impl Transcripts {
         Some(v)
     }
 
-    /// (custom title, AI title) from `prompts`, without copying every prompt; trusts the last size for `ttl`.
+    /// Title scans saved in `store` (`title_scan_file()`), read lazily on a backend thread.
+    pub fn with_title_store(store: PathBuf) -> Self { Transcripts { title_store: Some(store), ..Default::default() } }
+
+    fn load_title_scan(&mut self) {
+        if self.title_state.0 { return; }
+        self.title_state.0 = true;
+        let Some(store) = &self.title_store else { return };
+        let Ok(text) = fs::read_to_string(store) else { return };
+        match serde_json::from_str::<HashMap<String, TitleScan>>(text.trim_start_matches('\u{feff}')) {
+            Ok(m) => self.title_scan = m.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect(),
+            // Never overwrite a file we couldn't read: move it aside (a newer build's format, or a torn copy).
+            Err(_) => { let _ = fs::rename(store, store.with_file_name(format!("title-scan.bad-{}.json", now_ms() as u64))); }
+        }
+    }
+
+    /// The title scans to save, when they changed and the last save is a minute old (the first one at once). Write them outside the lock.
+    pub fn title_scan_bytes(&mut self) -> Option<(PathBuf, Vec<u8>)> {
+        let store = self.title_store.clone()?;
+        if !self.title_state.1 || self.title_state.2.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) { return None; }
+        let m: HashMap<String, &TitleScan> = self.title_scan.iter().map(|(k, v)| (k.to_string_lossy().into_owned(), v)).collect();
+        let bytes = serde_json::to_vec(&m).ok()?;
+        self.title_state.1 = false;
+        self.title_state.2 = Some(std::time::Instant::now());
+        Some((store, bytes))
+    }
+
+    /// (custom title, AI title) of a transcript: the whole file once (then saved), later only new bytes; trusts the last size for `ttl`.
     pub fn titles(&mut self, file: &Path, ttl: std::time::Duration) -> (Option<String>, Option<String>) {
-        if let Some((size, _)) = self.stat(file, ttl) { if let Some(r) = self.prompts.get(file).filter(|r| r.offset == size) { return (r.custom_title.clone(), r.ai_title.clone()); } }
-        let r = self.prompts(file);
-        (r.custom_title, r.ai_title)
+        self.load_title_scan();
+        let Some((size, _)) = self.stat(file, ttl) else { return (None, None) };
+        let r = self.title_scan.entry(file.to_path_buf()).or_default();
+        let mut changed = false;
+        if size < r.o { *r = TitleScan::default(); changed = true; } // rewritten
+        if size > r.o {
+            let read = read_lines_from(file, r.o, size, |text| {
+                for l in text.split('\n') {
+                    if !l.contains("-title\"") { continue; }
+                    let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
+                    match vstr(&e, "type") {
+                        Some("ai-title") => if let Some(t) = vstr(&e, "aiTitle") { r.a = Some(t.into()); },
+                        Some("custom-title") => if let Some(t) = vstr(&e, "customTitle") { r.c = Some(t.into()); },
+                        _ => {}
+                    }
+                }
+                true
+            });
+            if let Some(off) = read { r.o = off; changed = true; }
+        }
+        let out = (r.c.clone(), r.a.clone());
+        if changed { self.title_state.1 = true; }
+        out
     }
 
     /// Every prompt you typed in a session; reads the whole file once, then only new bytes.
@@ -376,6 +435,8 @@ impl Transcripts {
         let open_files: HashSet<&PathBuf> = open.iter().filter_map(|id| self.paths.get(id)).collect();
         let sub_dirs: HashSet<PathBuf> = files.iter().map(|f| f.with_extension("").join("subagents")).collect();
         self.prompts.retain(|f, _| files.contains(f));
+        // Saved title scans go only once loaded (a first pass that never asked for titles drops nothing).
+        if self.title_state.0 { self.title_scan.retain(|f, _| files.contains(f)); }
         self.stats.retain(|f, a| files.contains(f) && (open_files.contains(f) || a.used.is_none_or(|u| u.elapsed() < STATS_IDLE)));
         self.stat_at.retain(|f, _| files.contains(f));
         self.sub_tails.retain(|jf, _| jf.parent().is_some_and(|p| sub_dirs.contains(p)));
@@ -707,6 +768,44 @@ mod tests {
             let _ = fs::remove_file(&p);
             assert_eq!(s.asks_you, asks, "{tag}");
         }
+    }
+
+    /// `titles` is saved by size: a new start (another `Transcripts`) reads only what was appended, a rewritten file from the
+    /// start, and an unreadable save is moved aside instead of overwritten.
+    #[test]
+    fn title_scan_is_saved_and_read_incrementally() {
+        let dir = std::env::temp_dir().join(format!("catz-title-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (p, store) = (dir.join("s.jsonl"), dir.join("title-scan.json"));
+        let zero = std::time::Duration::ZERO;
+        fs::write(&p, "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"ai-title\",\"aiTitle\":\"Fix it\"}\n").unwrap();
+        let mut t = Transcripts::with_title_store(store.clone());
+        assert_eq!(t.titles(&p, zero), (None, Some("Fix it".into())));
+        let (path, bytes) = t.title_scan_bytes().expect("first save at once");
+        assert!(t.title_scan_bytes().is_none(), "nothing new to save");
+        fs::write(&path, &bytes).unwrap();
+        // A restart: the custom title appended since is read from the saved offset on (the bytes before it are replaced by junk
+        // to prove they aren't read again).
+        let size = fs::metadata(&p).unwrap().len() as usize;
+        let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        use std::io::Write;
+        writeln!(f, "{{\"type\":\"custom-title\",\"customTitle\":\"Mine\"}}").unwrap();
+        drop(f);
+        let mut raw = fs::read(&p).unwrap();
+        raw[..size - 1].copy_from_slice(&vec![b'x'; size - 1]);
+        fs::write(&p, &raw).unwrap();
+        let mut t = Transcripts::with_title_store(store.clone());
+        assert_eq!(t.titles(&p, zero), (Some("Mine".into()), Some("Fix it".into())));
+        // Rewritten shorter: read again from the start.
+        fs::write(&p, "{\"type\":\"ai-title\",\"aiTitle\":\"New\"}\n").unwrap();
+        assert_eq!(t.titles(&p, zero), (None, Some("New".into())));
+        // A save it can't read is moved aside; the title is read from the transcript.
+        fs::write(&store, "not json").unwrap();
+        let mut t = Transcripts::with_title_store(store.clone());
+        assert_eq!(t.titles(&p, zero), (None, Some("New".into())));
+        assert!(!store.exists() && fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("title-scan.bad-")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `prompts` and `stats` read in pieces, then only what was appended; a half-written last line waits for its newline.

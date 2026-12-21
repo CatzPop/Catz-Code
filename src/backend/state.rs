@@ -100,6 +100,33 @@ pub fn last_action_line(console: Option<&[crate::console::Entry]>, activity: Opt
 }
 
 /// `CATZ_PROF=1`: each `build_state` / `console_tick` pass writes where its time went to stderr (the log; a `--shot` copy's stderr).
+/// When the backend started (`startup:` lines in crash.log).
+pub(super) static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+/// `recent_closed`'s per-transcript result by mtime, saved to `closed-scan.json`.
+#[derive(Default)]
+pub(super) struct ClosedScan { files: HashMap<std::path::PathBuf, (f64, Option<Value>)>, dirty: bool, saved: Option<Instant> }
+pub(super) fn closed_scan_file() -> std::path::PathBuf { data_dir().join("closed-scan.json") }
+impl ClosedScan {
+    /// `{ path: [mtime, entry or null] }`; a file that can't be read is moved aside, never overwritten.
+    pub(super) fn load(path: &std::path::Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else { return Self::default() };
+        let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+            let _ = fs::rename(path, path.with_file_name(format!("closed-scan.bad-{}.json", now_ms() as u64)));
+            return Self::default();
+        };
+        let files = m.into_iter().filter_map(|(k, v)| { let a = v.as_array()?; Some((std::path::PathBuf::from(k), (a.first()?.as_f64()?, a.get(1).filter(|x| x.is_object()).cloned()))) }).collect();
+        ClosedScan { files, dirty: false, saved: None }
+    }
+    /// Bytes to save when changed and the last save is a minute old (the first at once).
+    pub(super) fn take_bytes(&mut self) -> Option<Vec<u8>> {
+        if !self.dirty || self.saved.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return None; }
+        let m: serde_json::Map<String, Value> = self.files.iter().map(|(k, (mt, v))| (k.to_string_lossy().into_owned(), json!([mt, v]))).collect();
+        self.dirty = false; self.saved = Some(Instant::now());
+        serde_json::to_vec(&m).ok()
+    }
+}
+
 pub(super) struct Prof { on: bool, t0: Instant, last: Instant, parts: Vec<(&'static str, Duration)> }
 impl Prof {
     pub(super) fn new() -> Self {
@@ -647,10 +674,12 @@ impl Backend {
         if c.0.elapsed() < Duration::from_secs(15) { return c.1.clone(); }
         // 30 days (Claude Code's own transcript cleanup); per-file results are cached by mtime so the 15 s rescan stays cheap.
         let cutoff = now_ms() - 30.0 * 24.0 * 3600e3;
-        static CACHE: std::sync::OnceLock<Mutex<HashMap<std::path::PathBuf, (f64, Option<Value>)>>> = std::sync::OnceLock::new();
-        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+        // Saved (`closed-scan.json`, by mtime) so a start doesn't read a 64 KB tail of every transcript of the month again.
+        static CACHE: std::sync::OnceLock<Mutex<ClosedScan>> = std::sync::OnceLock::new();
+        let mut cache = CACHE.get_or_init(|| Mutex::new(ClosedScan::load(&closed_scan_file()))).lock().unwrap();
         let kept: HashSet<String> = self.kept.lock().unwrap().kept.clone(); // kept chats skip the 30-day cut
         let mut list = vec![];
+        let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
         for d in fs::read_dir(projects_dir()).into_iter().flatten().flatten() {
             for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
                 let p = f.path();
@@ -658,20 +687,29 @@ impl Backend {
                 let Ok(md) = f.metadata() else { continue };
                 let mt = mtime_ms(&md);
                 if mt < cutoff && !p.file_stem().is_some_and(|s| kept.contains(&*s.to_string_lossy())) { continue; }
-                if let Some((m, v)) = cache.get(&p) { if *m == mt { if let Some(v) = v { list.push(v.clone()); } continue; } }
+                seen.insert(p.clone());
+                if let Some((m, v)) = cache.files.get(&p) { if *m == mt { if let Some(v) = v { list.push(v.clone()); } continue; } }
+                cache.dirty = true;
                 let tail = read_tail(&p, 64 * 1024);
-                let Some(cwd) = tail.iter().rev().find_map(|e| vstr(e, "cwd")) else { cache.insert(p, (mt, None)); continue };
+                let Some(cwd) = tail.iter().rev().find_map(|e| vstr(e, "cwd")) else { cache.files.insert(p, (mt, None)); continue };
                 let low = cwd.to_lowercase();
-                if low.contains("appdata") || low.contains("\\temp") { cache.insert(p, (mt, None)); continue; }
+                if low.contains("appdata") || low.contains("\\temp") { cache.files.insert(p, (mt, None)); continue; }
                 let title = tail.iter().rev().find(|e| matches!(vstr(e, "type"), Some("custom-title" | "ai-title" | "summary")));
                 let name = title.and_then(|t| vstr(t, "customTitle").or(vstr(t, "aiTitle")).or(vstr(t, "title")).or(vstr(t, "summary")));
                 let born = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
                 let v = json!({ "sessionId": p.file_stem().unwrap().to_string_lossy(), "cwd": cwd, "name": name, "startedAt": born });
-                cache.insert(p, (mt, Some(v.clone())));
+                cache.files.insert(p, (mt, Some(v.clone())));
                 list.push(v);
             }
         }
+        let before = cache.files.len();
+        cache.files.retain(|p, _| seen.contains(p));
+        if cache.files.len() != before { cache.dirty = true; }
+        let save = if PASSIVE.load(Ordering::Relaxed) { None } else { cache.take_bytes() };
+        drop(cache);
         *c = (Instant::now(), list.clone());
+        drop(c);
+        if let Some(bytes) = save { let _ = write_atomic(&closed_scan_file(), &bytes); }
         list
     }
 
@@ -831,7 +869,8 @@ impl Backend {
             let mut listed: HashSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
             let open: HashSet<String> = self.selected.lock().unwrap().iter().cloned().collect();
             listed.extend(open.iter().cloned());
-            self.transcripts.lock().unwrap().trim(&looked, &listed, &open);
+            let save = { let mut t = self.transcripts.lock().unwrap(); t.trim(&looked, &listed, &open); if PASSIVE.load(Ordering::Relaxed) { None } else { t.title_scan_bytes() } };
+            if let Some((path, bytes)) = save { let _ = write_atomic(&path, &bytes); }
         }
         prof.mark("kept+notices+trim");
         let f = self.fable.lock().unwrap().clone();
@@ -934,6 +973,14 @@ impl Backend {
         let project_used = project_used(&projects, &out);
         prof.mark("project_used");
         let (mcp_servers, mcp_set, mcp_used) = (crate::mcp::user_servers(), crate::mcp::load_choices(), crate::mcp::used().map(Arc::new));
+        // How long a start took to fill the window (first pass) and the titles (second), in crash.log: the slow part after a reboot.
+        {
+            static LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let stage = if quick { 1 } else { 2 };
+            if LOGGED.fetch_max(stage, Ordering::Relaxed) < stage && (!PASSIVE.load(Ordering::Relaxed) || prof.on) {
+                eprintln!("startup: {} {:.1} s after start ({} chats, this pass {:.1} s)", if quick { "list shown" } else { "titles filled" }, START.elapsed().as_secs_f64(), out.len(), prof.t0.elapsed().as_secs_f64());
+            }
+        }
         let snap = Snapshot { project_used, mcp_servers, mcp_set, mcp_used, ready: true, sessions: out, projects, usage, history, limits, fable_checking: f.0, fable_error: f.1, boards, board_tasks, board_auto, agents, links, console, code, topics, chat_topics, plans, last_action, stopped_early, changes, git, uncommitted, tokens };
         // Repaint only if something you could see changed.
         let sig = {
