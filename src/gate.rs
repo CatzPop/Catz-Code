@@ -653,7 +653,7 @@ mod tests {
         assert_eq!(up(Some("xhigh"), None), Some(("xhigh".into(), Some("opus".into()))));
         assert_eq!(up(Some("xhigh"), Some("sonnet")), Some(("xhigh".into(), Some("opus".into()))));
         assert_eq!(up(Some("xhigh"), Some("opus")), None);
-        assert_eq!(up(Some("xhigh"), Some("claude-opus-5-5")), None);
+        assert_eq!(up(Some("xhigh"), Some("claude-opus-5-6")), None);
         assert_eq!(up(Some("xhigh"), Some("fable")), None);
         // Opus below xhigh still climbs the effort first.
         assert_eq!(up(Some("low"), Some("opus")), Some(("medium".into(), Some("opus".into()))));

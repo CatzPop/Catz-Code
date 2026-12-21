@@ -833,9 +833,9 @@ mod tests {
     #[test]
     fn side_call_args_and_answer() {
         use super::chats::{aside_args, parse_aside};
-        let a = aside_args("sid-1", Some("claude-opus-5-5"));
+        let a = aside_args("sid-1", Some("claude-opus-5-6"));
         let has = |pair: [&str; 2]| a.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
-        assert!(has(["--resume", "sid-1"]) && has(["--tools", ""]) && has(["--model", "claude-opus-5-5"]) && has(["--output-format", "json"]));
+        assert!(has(["--resume", "sid-1"]) && has(["--tools", ""]) && has(["--model", "claude-opus-5-6"]) && has(["--output-format", "json"]));
         for f in ["--fork-session", "--no-session-persistence", "--strict-mcp-config", "--append-system-prompt"] { assert!(a.iter().any(|x| x == f), "{f}"); }
         assert!(!aside_args("s", None).iter().any(|x| x == "--model"), "no model: Claude Code's default");
         assert!(a.iter().all(|x| !x.contains('\n')), "nothing a claude.cmd shim would mangle");

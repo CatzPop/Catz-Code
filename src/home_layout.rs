@@ -234,7 +234,7 @@ pub fn row_wait_text(c: &ChatBox) -> String {
     c.wait_short.clone()
 }
 
-/// The dim number at a sidebar chat row's right end: the model (`row_model`), then the spend without " tokens" ("Sonnet 5.5 · 1.2M", "$0.84"; "" = none).
+/// The dim number at a sidebar chat row's right end: the model (`row_model`), then the spend without " tokens" ("Sonnet 5.6 · 1.2M", "$0.84"; "" = none).
 pub fn row_spend(c: &ChatBox) -> String {
     let spend = c.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s));
     c.row_model.as_deref().into_iter().chain(spend).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")

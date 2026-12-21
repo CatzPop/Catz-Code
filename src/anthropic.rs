@@ -11,7 +11,7 @@ const VERSION: &str = "2023-06-01";
 /// The cheapest model, used by the Test button.
 pub const TEST_MODEL: &str = "claude-haiku-5-5";
 /// The board's reviewer (`backend/chats.rs` `ask_judge`): decides whether a finished step is done, so it is a step up from the cheapest.
-pub const JUDGE_MODEL: &str = "claude-sonnet-5-5";
+pub const JUDGE_MODEL: &str = "claude-sonnet-5-6";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage { pub input_tokens: u64, pub output_tokens: u64, pub cache_read_tokens: u64, pub cache_write_tokens: u64 }
@@ -83,10 +83,10 @@ pub fn price_usd(model: &str, u: &Usage) -> f64 {
     (u.input_tokens as f64 * i + u.output_tokens as f64 * o + u.cache_read_tokens as f64 * cr + u.cache_write_tokens as f64 * i * 1.25) / 1e6
 }
 
-/// The most a call can cost: the prompt at ~1 token per 2 characters (high on purpose) plus all of `max_tokens` as output.
+/// The most a call can cost: the prompt at ~1 token per 2 characters (high on purpose) plus all of `max_tokens` (and `thinking_room`) as output.
 pub fn worst_case_usd(model: &str, prompt_chars: usize, max_tokens: u32) -> f64 {
     let tokens_in = (prompt_chars as u64).div_ceil(2) + 16;
-    price_usd(model, &Usage { input_tokens: tokens_in, output_tokens: max_tokens as u64, ..Default::default() })
+    price_usd(model, &Usage { input_tokens: tokens_in, output_tokens: (max_tokens + thinking_room(model)) as u64, ..Default::default() })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,11 +148,18 @@ pub fn credit_start() -> Option<f64> { read_ledger(&spend_path()).credit_start }
 pub fn build_request(model: &str, system: &str, user: &str, max_tokens: u32) -> Value {
     let mut v = json!({ "model": model, "max_tokens": max_tokens, "messages": [{ "role": "user", "content": user }] });
     if !system.is_empty() { v["system"] = json!(system); }
-    // Haiku 5.5 / Sonnet 5.5 think by default: on these tiny caps (30-80 tokens) the thinking ate the whole cap and the reply had no text.
+    // Haiku 5.5 / Sonnet 5.x think by default: on these tiny caps (30-260 tokens) the thinking ate the whole cap and the reply had no text.
     // Haiku takes "disabled" (its default effort is medium, allowed); Sonnet 5.5 rejects "disabled" and takes "between_tools" (default effort high, allowed).
+    // Sonnet / Opus 5.6 reject both (thinking always on): low effort plus `thinking_room` on the cap, as their migration guide says for classifiers.
     if model.starts_with("claude-haiku-5") { v["thinking"] = json!({ "type": "disabled" }); }
     else if model.starts_with("claude-sonnet-5-5") { v["thinking"] = json!({ "type": "between_tools" }); }
+    else if thinking_room(model) > 0 { v["output_config"] = json!({ "effort": "low" }); v["max_tokens"] = json!(max_tokens + thinking_room(model)); }
     v
+}
+
+/// Output tokens added to a call's cap for a model whose thinking can't be turned off (Sonnet / Opus 5.6), so the reply still has room.
+pub fn thinking_room(model: &str) -> u32 {
+    if model.starts_with("claude-sonnet-5-6") || model.starts_with("claude-opus-5-6") { 1024 } else { 0 }
 }
 
 /// Parse a Messages API body: the text of all text blocks plus the token usage, or the API's error type.
@@ -294,7 +301,12 @@ mod tests {
         assert_eq!(v["messages"][0]["content"], "hi");
         assert!(build_request("m", "", "hi", 1).get("system").is_none(), "an empty system prompt is left out");
         assert_eq!(v["thinking"]["type"], "disabled", "Haiku 5.5 thinks by default; a small cap would go to thinking and return no text");
-        assert_eq!(build_request(JUDGE_MODEL, "", "hi", 80)["thinking"]["type"], "between_tools", "Sonnet 5.5 rejects disabled");
+        assert_eq!(build_request("claude-sonnet-5-5", "", "hi", 80)["thinking"]["type"], "between_tools", "Sonnet 5.5 rejects disabled");
+        let j = build_request(JUDGE_MODEL, "", "hi", 80);
+        assert!(j.get("thinking").is_none(), "Sonnet 5.6 rejects disabled and between_tools");
+        assert_eq!(j["output_config"]["effort"], "low");
+        assert_eq!(j["max_tokens"], 80 + 1024, "room for the thinking that can't be turned off");
+        assert!(worst_case_usd(JUDGE_MODEL, 0, 80) > worst_case_usd("claude-sonnet-5-5", 0, 80), "the cap check counts the room");
         assert!(build_request("m", "", "hi", 1).get("thinking").is_none());
     }
 

@@ -124,7 +124,7 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .cr { flex:0 0 auto; max-width:58%; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--c); }
 .cr.age { color:var(--faint); flex:none; }
 .cb { flex:none; font-size:11.5px; font-weight:700; color:var(--you); } .cb.lk { color:var(--gold); }
-/* the PC row: "$1.24 · Opus 5.5" right after the name (cut from its end), a green dot for a finished chat not looked at yet */
+/* the PC row: "$1.24 · Opus 5.6" right after the name (cut from its end), a green dot for a finished chat not looked at yet */
 .cl1.inf .cname { flex:0 1 auto; } .rinfo { flex:1 1 0; min-width:0; font-size:11.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .udot { width:8px; height:8px; border-radius:50%; background:var(--ok); flex:none; } .crow.unseen .cname { color:var(--text); }
 .pnew { color:var(--ok); font-size:12.5px; font-weight:700; flex:none; }
@@ -508,7 +508,7 @@ function age(ts) {
   const m = Math.max(0, (Date.now() - ts) / 60000);
   return m < 1 ? "now" : m < 60 ? Math.floor(m) + "m" : m < 1440 ? Math.floor(m / 60) + "h" : Math.floor(m / 1440) + "d";
 }
-// The PC's token count (home_layout::tokens_label: 950, 212k, 1.5M) and "$1.24 · Opus 5.5" / "12.4M tokens · Opus 5.5" (home_inspector::head_info;
+// The PC's token count (home_layout::tokens_label: 950, 212k, 1.5M) and "$1.24 · Opus 5.6" / "12.4M tokens · Opus 5.6" (home_inspector::head_info;
 // `spend` comes formatted from the PC, cost or tokens as picked in its Settings).
 function tokLabel(n) { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.floor(n / 1e3) + "k" : String(n); }
 function headInfo(spend, model) { const v = []; if (spend) v.push(spend); if (model) v.push(model); return v.join(" · "); }
@@ -1086,7 +1086,7 @@ function renderBar(f) {
   let txt = failed ? "Stopped early" : h.wait && h.wait.line ? cap(h.wait.line.split(" · ")[0]) : h.level === "you" ? "Needs your answer" : (h.label || LABEL[h.level] || "");
   if (h.level === "busy" && h.agents) txt += " · " + h.agents + " agent" + (h.agents > 1 ? "s" : "");
   const pill = el("span", "spill", txt); pill.style.setProperty("--c", failed ? "var(--bad)" : SCOL[st]); pill.title = h.wait && h.wait.line ? h.wait.line : txt; chips.append(pill);
-  const info = headInfo(h.spend, h.model); if (info) chips.append(el("span", "info2", info)); // the PC's "$1.24 · Opus 5.5" beside the title
+  const info = headInfo(h.spend, h.model); if (info) chips.append(el("span", "info2", info)); // the PC's "$1.24 · Opus 5.6" beside the title
   if (h.branch) chips.append(el("span", "chip br", "branch: " + h.branch));
   if (h.credit) { const c = el("span", "chip gold", "◆ API credit"); c.title = "Billed to your API key, not your plan"; chips.append(c); }
   if (h.topic) chips.append(el("span", "chip", areaLabel(h.topic)));

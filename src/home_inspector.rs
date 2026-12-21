@@ -173,7 +173,7 @@ pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, S
     v
 }
 
-/// The chat header's dim facts line: "Project Hole › UI and sound  ·  Opus 5.5  ·  5% ctx  ·  $0.52" (`spend`: `util::chat_spend`;
+/// The chat header's dim facts line: "Project Hole › UI and sound  ·  Opus 5.6  ·  5% ctx  ·  $0.52" (`spend`: `util::chat_spend`;
 /// parts that are unknown are left out).
 pub fn head_facts(project: &str, area: &str, model: Option<&str>, ctx_pct: Option<f64>, spend: Option<String>) -> String {
     let place = if area.is_empty() || project.is_empty() { project.to_string() } else { format!("{project} › {area}") };
