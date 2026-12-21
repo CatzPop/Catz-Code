@@ -148,15 +148,33 @@ pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GitLine { pub branch: String, pub changed: usize, pub ahead: u32, pub behind: u32, /** false = the branch tracks no remote */ pub upstream: bool }
 impl GitLine {
-    /// Counts of the one git pill, left to right: changed files, commits to push, commits to pull (empty = in sync: a check).
-    pub fn parts(&self) -> Vec<u32> { [self.changed as u32, self.ahead, self.behind].into_iter().filter(|n| *n > 0).collect() }
-    /// Width the git pill of this line needs at the right end of a project row (an estimate, a little generous: the painter draws the real pill).
+    /// Width the git words of this line ("6 files ↑1 ↓3", a check when in sync) need at the right end of a project row (an estimate, a little generous: the painter measures the real text).
     pub fn zone_w(&self) -> f32 {
-        let parts = self.parts();
-        if parts.is_empty() { return 10.0 + 18.0 + 4.0; } // the check alone
-        let digits = |n: u32| n.to_string().len() as f32;
-        10.0 + 10.0 + parts.iter().map(|n| 8.0 + 2.0 + 6.5 * digits(*n)).sum::<f32>() + 5.0 * (parts.len() as f32 - 1.0) + 4.0
+        let files = if self.changed > 0 { vec![5.6 * files_word(self.changed, false).chars().count() as f32] } else { vec![] };
+        let parts: Vec<f32> = files.into_iter().chain([self.ahead, self.behind].into_iter().filter(|n| *n > 0).map(|n| 10.0 + 6.5 * n.to_string().len() as f32)).collect();
+        if parts.is_empty() { return 8.0 + 8.0; } // the check alone
+        parts.iter().sum::<f32>() + GIT_GAP * (parts.len() as f32 - 1.0) + 8.0
     }
+}
+/// Gap between the git words of a project row (times the sidebar's size factor).
+pub const GIT_GAP: f32 = 5.0;
+/// "3 files" / "1 file"; `short` = the number alone (a tight row).
+pub fn files_word(n: usize, short: bool) -> String { if short { n.to_string() } else if n == 1 { "1 file".into() } else { format!("{n} files") } }
+
+/// How a project row's words fit in `room` (name + pills + git words): `(pills, git)`, each `Some(short)` or, for the pills, None = left out.
+/// `pills` / `git` = their widths as [words, numbers only]. The words shrink (files first, then the pills) before the name (`name` wide) is cut;
+/// with numbers only the pills stay while the name keeps `name_min`.
+pub fn project_fit(room: f32, name: f32, name_min: f32, pills: [f32; 2], git: [f32; 2]) -> (Option<bool>, bool) {
+    for (ps, gs) in [(false, false), (false, true), (true, true)] { if room - pills[ps as usize] - git[gs as usize] >= name { return (Some(ps), gs); } }
+    (if room - pills[1] - git[1] >= name_min { Some(true) } else { None }, true)
+}
+
+/// How a chat row's words fit in `room` (name + everything right of it but the agents): `(files as a number only, which of `nums`)`.
+/// `rest` = what always shows (credit diamond, "new"), `files` = [words, number only], `nums` = [model · spend, spend, nothing], `wait` = [whole, least].
+/// "3 files" goes to "3" before the name is cut; the model, then the spend, go only when the name would keep less than `name_min`.
+pub fn chat_fit(room: f32, name: f32, name_min: f32, rest: f32, files: [f32; 2], nums: [f32; 3], wait: [f32; 2]) -> (bool, usize) {
+    let n = (0..2).find(|i| room - rest - files[1] - nums[*i] - wait[1] >= name_min.min(name)).unwrap_or(2);
+    (room - rest - files[0] - nums[n] - wait[0] < name, n)
 }
 
 #[derive(Clone, Debug)]
@@ -164,10 +182,12 @@ pub struct ProjectBox { pub path: String, pub name: String, /** the project's ro
 impl ProjectBox {
     fn k(&self) -> f32 { if self.scale > 0.0 { self.scale } else { 1.0 } }
     fn git_w(&self) -> f32 { self.git.as_ref().map_or(0.0, |g| g.zone_w() * self.k()) }
-    /// Room the git pill takes, just left of the "+ chat" pill (the painter right-aligns the pill in it and puts the "needs you" / "working" pills left of it; the hit area in tests).
-    pub fn git_rect(&self) -> Option<Rect> { let k = self.k(); self.git.as_ref().map(|_| { let r = self.rect.max.x - new_chat_reserve() * k; Rect::from_min_max(pos2(r - self.git_w(), self.rect.min.y), pos2(r, self.rect.max.y)) }) }
-    /// The "+ chat" pill (new chat in this project), at the row's right end (shown while the pointer is on the row).
-    pub fn new_chat_rect(&self) -> Rect { let k = self.k(); let r = self.rect.max.x - 6.0 * k; Rect::from_min_size(pos2(r - PILL_NEW_W * k, self.rect.center().y - PILL_H * k / 2.0), vec2(PILL_NEW_W * k, PILL_H * k)) }
+    /// Room the git words take at the row's right end (the painter right-aligns them 4 px inside it; the hit area in tests). They never move, so a click on them can't land on "+ chat".
+    pub fn git_rect(&self) -> Option<Rect> { let k = self.k(); self.git.as_ref().map(|_| { let r = self.rect.max.x - k; Rect::from_min_max(pos2(r - self.git_w(), self.rect.min.y), pos2(r, self.rect.max.y)) }) }
+    /// The "+ chat" pill (new chat in this project), left of the git words. It shows, and takes room from the "needs you" / "working" pills, only while the pointer is on the row.
+    pub fn new_chat_rect(&self) -> Rect { self.new_chat_rect_at(self.git_rect().map_or(self.rect.max.x - 6.0 * self.k(), |g| g.min.x - 2.0 * self.k())) }
+    /// The "+ chat" pill with its right end at `right` (the painter knows the real width of the git words).
+    pub fn new_chat_rect_at(&self, right: f32) -> Rect { let k = self.k(); Rect::from_min_size(pos2(right - PILL_NEW_W * k, self.rect.center().y - PILL_H * k / 2.0), vec2(PILL_NEW_W * k, PILL_H * k)) }
 }
 
 #[derive(Clone, Debug)]
@@ -207,9 +227,9 @@ pub struct ChatBox {
     pub linked: bool,
     /// Files this chat touched that are still uncommitted (0 = none: no badge).
     pub changed: usize,
-    /// The chat runs on the API credit (its process has the key): a small gold diamond on the card.
+    /// The chat runs on the API credit (its process has the key): a small grey diamond on the card.
     pub credit: bool,
-    /// Finished since the user last looked at it: a green dot and a bright title.
+    /// Finished since the user last looked at it: a green "new" and a bright title.
     pub unseen: bool,
     /// Subagents it has running right now (`SessionView.agents_running`): "8 agents" on the sidebar row.
     pub agents: usize,
@@ -247,8 +267,6 @@ pub fn row_agents(c: &ChatBox) -> String { match c.agents { 0 => String::new(), 
 pub const PPILL_FONT: f32 = 10.0;
 pub const PPILL_PAD: f32 = 6.0;
 pub const PPILL_GAP: f32 = 4.0;
-/// Room the project row keeps at its right end for the "+ chat" pill (shown while the pointer is on the row).
-pub fn new_chat_reserve() -> f32 { 6.0 + PILL_NEW_W + 4.0 }
 
 /// The labelled pills of a sidebar project row, at most two: needs you, working (the rest is in the row's hover). `short` = numbers only (a narrow row).
 pub fn project_pills(p: &ProjectBox, short: bool) -> Vec<(String, Status)> {
@@ -339,7 +357,7 @@ pub struct QuietBar { pub rect: Rect, pub count: usize, pub folded: bool }
 #[derive(Clone, Debug)]
 pub struct QuietChip { pub project: String, pub name: String, pub rect: Rect }
 
-/// A cubic bezier from `from` to `to` (control points already set), for glowing fibres and gold links.
+/// A cubic bezier from `from` to `to` (control points already set), for glowing fibres and chat links.
 #[derive(Clone, Debug)]
 pub struct Fibre { pub from: Pos2, pub c1: Pos2, pub c2: Pos2, pub to: Pos2, pub kind: FibreKind }
 impl Fibre {
@@ -751,7 +769,7 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
     match st.mode { Mode::Tree => { tree(&mut l, &ctx, &order, &by_proj, &d); l.turns = turn_lines(snap, asks); } Mode::Status => status(&mut l, &ctx, &order, &by_proj, avail_w) }
     for a in &mut l.areas { if !a.path.is_empty() { a.tokens = snap.tokens.area_total(&a.project, &a.path); } }
 
-    // gold links between visible chats
+    // links between visible chats
     let mut lanes: Vec<(f32, f32, usize)> = vec![]; // (y_min, y_max, lane) of links placed so far
     let mut pips_at: HashMap<String, usize> = HashMap::new(); // sidebar: pips already beside a chat's dot
     for lk in &snap.links {
@@ -854,16 +872,16 @@ pub fn fit_width(l: &Layout, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
     // the same pieces the painter (home_tree::show) puts on each row
     let small = |t: &str, gap: f32| if t.is_empty() { 0.0 } else { gap * k + measure(t, 10.0 * k, false) };
     for c in &l.chats {
-        let badge = if c.changed > 0 { 30.0 * k } else { 0.0 } + if c.credit { 14.0 * k } else { 0.0 } + if c.unseen { 12.0 * k } else { 0.0 };
-        let extra = small(&row_agents(c), 7.0) + small(&row_spend(c), 7.0) + small(&row_wait_text(c), 6.0);
-        w = w.max(c.rect.min.x + 19.0 * k + measure(&c.title, 12.0 * k, false) + extra + badge + (5.0 + SIDE_X) * k);
+        let badge = if c.changed > 0 { small(&files_word(c.changed, false), 7.0) } else { 0.0 } + if c.credit { 14.0 * k } else { 0.0 } + if c.unseen { 7.0 * k + measure("new", 10.0 * k, true) } else { 0.0 };
+        let extra = small(&row_agents(c), 7.0) + small(&row_spend(c), 7.0) + small(&row_wait_text(c), 7.0);
+        w = w.max(c.rect.min.x + 19.0 * k + measure(&c.title, 12.0 * k, false) + extra + badge + (5.0 + SIDE_X) * k + 1.0);
     }
     for a in &l.areas { w = w.max(a.rect.min.x + 2.0 * k + measure(&a.label, 10.0 * k, false) + 20.0 * k + SIDE_X * k); }
     for p in &l.projects {
         let pills: f32 = project_pills(p, false).iter().map(|(t, _)| measure(t, PPILL_FONT * k, true) + (2.0 * PPILL_PAD + PPILL_GAP) * k).sum();
         let name = if p.name.is_empty() { "Other" } else { &p.name };
-        let git = p.git.as_ref().map_or(0.0, |g| g.zone_w() * k);
-        w = w.max(p.rect.min.x + 22.0 * k + measure(name, 12.5 * k, true) + 20.0 * k + pills + git + (new_chat_reserve() + SIDE_X) * k);
+        let git = p.git.as_ref().map_or(0.0, |g| (g.zone_w() + 4.0) * k);
+        w = w.max(p.rect.min.x + 22.0 * k + measure(name, 12.5 * k, true) + 20.0 * k + pills + git + (6.0 + SIDE_X) * k + 1.0);
     }
     for q in &l.quiet { w = w.max(q.rect.min.x + 13.0 * k + measure(if q.name.is_empty() { "Other" } else { &q.name }, 10.5 * k, false) + (6.0 + SIDE_X) * k); }
     w
@@ -1122,7 +1140,7 @@ mod tests {
                 if p.path.is_empty() { continue; }
                 assert!((p.new_chat_rect().height() - PILL_H * scale).abs() < 0.01 && p.rect.contains_rect(p.new_chat_rect()));
                 assert_eq!(l.hit(p.new_chat_rect().center()), Hit::New(p.path.clone()));
-                if let Some(g) = p.git_rect() { assert!((g.width() - p.git.as_ref().unwrap().zone_w() * scale).abs() < 0.01); assert_eq!(l.hit(g.center()), Hit::Git(p.path.clone())); assert!(g.max.x <= p.new_chat_rect().min.x + 0.01); }
+                if let Some(g) = p.git_rect() { assert!((g.width() - p.git.as_ref().unwrap().zone_w() * scale).abs() < 0.01); assert_eq!(l.hit(g.center()), Hit::Git(p.path.clone())); assert!(p.new_chat_rect().max.x <= g.min.x + 0.01); }
             }
             for q in &l.quiet { assert_eq!(l.hit(q.rect.center()), Hit::Quiet(q.project.clone())); }
         }
@@ -1196,6 +1214,25 @@ mod tests {
             assert!(a.rect.max.y <= rows[0].rect.min.y && rows.windows(2).all(|w| w[0].rect.max.y <= w[1].rect.min.y));
             assert_eq!(a.count, rows.len());
         }
+    }
+
+    #[test]
+    fn words_shrink_before_names_are_cut() {
+        assert_eq!((files_word(1, false), files_word(3, false), files_word(3, true)), ("1 file".into(), "3 files".into(), "3".into()));
+        // project row: name 60 wide, pills 150 / 40, git 50 / 20
+        let p = |room| project_fit(room, 60.0, 30.0, [150.0, 40.0], [50.0, 20.0]);
+        assert_eq!(p(260.0), (Some(false), false));
+        assert_eq!(p(259.0), (Some(false), true), "the files go to a number first");
+        assert_eq!(p(229.0), (Some(true), true));
+        assert_eq!(p(119.0), (Some(true), true), "numbers stay while the name keeps its least");
+        assert_eq!(p(89.0), (None, true));
+        // chat row: name 100 (least 60), files 40 / 15, model + spend 80 / 30, waits 50 / 30
+        let c = |room| chat_fit(room, 100.0, 60.0, 0.0, [40.0, 15.0], [80.0, 30.0, 0.0], [50.0, 30.0]);
+        assert_eq!(c(270.0), (false, 0));
+        assert_eq!(c(269.0), (true, 0), "3 files goes to 3 while the name is still whole");
+        assert_eq!(c(185.0), (true, 0), "the model stays while the name keeps its least");
+        assert_eq!(c(184.0), (true, 1));
+        assert_eq!(c(100.0), (true, 2));
     }
 
     #[test]

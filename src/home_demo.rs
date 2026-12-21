@@ -145,11 +145,19 @@ pub fn demo_asks() -> HashMap<String, Ask> {
     ].into_iter().collect()
 }
 
-/// `--demo` names for the home view: "home" (full), "home-empty", "home-one" (just the big project).
+/// `--demo` names for the home view: "home" (full), "home-empty", "home-one" (just the big project), "home-long" (long chat and project names).
 pub fn demo_by_name(name: &str) -> Option<(Snapshot, HashMap<String, Ask>)> {
     match name {
         "home" => Some((demo_snapshot(), demo_asks())),
         "home-empty" => Some((Snapshot { ready: true, ..Default::default() }, HashMap::new())),
+        "home-long" => {
+            let mut s = demo_snapshot();
+            for (from, to) in [("Erosion pass", "Takeover of the erosion working session"), ("Spawn tables", "Spawn tables for every biome and depth"), ("Cave noise", "Cave noise, tunnels and hidden rooms"), ("Library grid", "Library grid with covers and filters")] {
+                if let Some(x) = s.sessions.iter_mut().find(|x| x.name == from) { x.name = to.into(); }
+            }
+            s.projects[2].name = "Homelab and media server".into();
+            Some((s, demo_asks()))
+        }
         "home-one" => {
             let mut s = demo_snapshot();
             let keep = s.projects[0].clone();

@@ -1,5 +1,5 @@
 // Home view, tree part: paints the `home_layout::Layout` (columns, glowing fibres with moving light, cards, inline
-// Allow/Answer on needs-you rows, status-mode columns, gold dashed chat links) and turns clicks and the link drag
+// Allow/Answer on needs-you rows, status-mode columns, grey dashed chat links) and turns clicks and the link drag
 // into `HomeAction`s. Never blocks, never touches the backend: the caller applies the actions (`HomeState::apply`
 // for view-only ones, backend commands for the rest). Spec: mockups/redesign-7.html.
 // Unverified without synthetic input: hover, click, drag from the left dot, Esc cancel (see the tests for the pure parts).
@@ -11,8 +11,10 @@ use eframe::egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Galley, Key,
 use eframe::egui::text::LayoutJob;
 use std::sync::Arc;
 
-/// Colour of the chat links and the drag line.
+/// Colour of what is being dragged (a chat link, a project) and where it would land. Nothing at rest is gold: amber means "your turn".
 pub const GOLD: Color32 = Color32::from_rgb(0xe6, 0xbf, 0x5e);
+/// Colour of the chat links at rest: rings, message counts, dashes.
+pub const LINK: Color32 = Color32::from_rgb(0x9a, 0xa3, 0xb8);
 const FIBRE_STEPS: usize = 28;
 
 // ---------- pure helpers (tested)
@@ -122,67 +124,54 @@ fn chevron(p: &Painter, at: Pos2, open: bool, col: Color32, k: f32) {
 
 fn poly(p: &Painter, pts: Vec<Pos2>, stroke: Stroke) { p.add(Shape::line(pts, stroke)); }
 
-/// The small drawn signs of a git badge: changed files, commits to push, commits to pull, in sync.
+/// The small drawn signs of the git words: commits to push, commits to pull, in sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark { Dot, Up, Down, Check }
-/// Colour of the three git counts (the same in the tree and the popover).
-pub const GIT_CHANGED: Color32 = YOU;
+pub enum Mark { Up, Down, Check }
+/// Colours of the three git counts in the Git pane's project list (the sidebar writes the changed files in the theme's own grey).
+pub const GIT_CHANGED: Color32 = LINK;
 pub const GIT_PUSH: Color32 = BUSY;
 pub const GIT_PULL: Color32 = MAYBE;
-/// A tinted count badge (sign + number, several in one for "diverged") whose right edge is at `right`. Returns its width.
-/// `k` = the sidebar's size factor (1.0 = the base size).
-pub fn git_badge(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>)], col: Color32, k: f32) -> f32 {
-    let parts: Vec<(Mark, Option<u32>, Color32)> = parts.iter().map(|(m, n)| (*m, *n, col)).collect();
-    git_pill(p, right, cy, &parts, alpha(col, 0.14), k)
+/// One git word: a drawn sign and / or a text, in its colour.
+type GitWord = (Option<Mark>, String, Color32);
+/// A project row's git words, left to right: "6 files" in grey (`short` = "6"), commits to push (blue), to pull (purple), both red when the branch has diverged, or a check when in sync.
+pub fn git_words(g: &GitLine, short: bool) -> Vec<GitWord> {
+    let diverged = g.ahead > 0 && g.behind > 0;
+    let mut v = vec![];
+    if g.changed > 0 { v.push((None, files_word(g.changed, short), *DIM)); }
+    if g.ahead > 0 { v.push((Some(Mark::Up), g.ahead.to_string(), if diverged { BAD } else { GIT_PUSH })); }
+    if g.behind > 0 { v.push((Some(Mark::Down), g.behind.to_string(), if diverged { BAD } else { GIT_PULL })); }
+    if v.is_empty() { v.push((Some(Mark::Check), String::new(), OK)); }
+    v
 }
-/// Grey fill of the project row's git pill (red-tinted when the branch has diverged).
-pub const GIT_FILL: Color32 = Color32::from_rgb(0x1b, 0x1f, 0x2a);
-/// A count pill like `git_badge` whose parts each have their own colour, on `fill`. Returns its width.
-pub fn git_pill(p: &Painter, right: f32, cy: f32, parts: &[(Mark, Option<u32>, Color32)], fill: Color32, k: f32) -> f32 {
-    let (gs, w) = git_pill_galleys(p, parts, k);
-    let r = Rect::from_min_size(pos2(right - w, cy - 7.5 * k), vec2(w, 15.0 * k));
-    p.rect_filled(r, 5.0 * k, fill);
-    let mut x = r.min.x + 5.0 * k;
-    for ((m, _, col), g) in parts.iter().zip(gs) {
-        let (col, s) = (*col, Stroke::new(1.3 * k.sqrt(), *col));
-        let c = pos2(x + 4.0 * k, cy);
-        let v = |dx: f32, dy: f32| pos2(c.x + dx * k, c.y + dy * k);
-        match m {
-            Mark::Dot => { p.circle_filled(c, 2.6 * k, col); }
-            Mark::Up => { p.line_segment([v(0.0, 3.5), v(0.0, -3.5)], s); poly(p, vec![v(-2.6, -0.9), v(0.0, -3.5), v(2.6, -0.9)], s); }
-            Mark::Down => { p.line_segment([v(0.0, -3.5), v(0.0, 3.5)], s); poly(p, vec![v(-2.6, 0.9), v(0.0, 3.5), v(2.6, 0.9)], s); }
-            Mark::Check => { poly(p, vec![v(-3.0, 0.0), v(-0.8, 2.4), v(3.2, -2.6)], s); }
+/// The texts of some git words and the width they take together (nothing painted). `k` = the sidebar's size factor (1.0 = the base size).
+fn git_galleys(p: &Painter, words: &[GitWord], k: f32) -> (Vec<Arc<Galley>>, f32) {
+    let gs: Vec<Arc<Galley>> = words.iter().map(|(m, t, c)| p.layout_no_wrap(t.clone(), if m.is_some() { semibold(10.0 * k) } else { FontId::proportional(10.0 * k) }, *c)).collect();
+    let w = words.iter().zip(&gs).map(|((m, _, _), g)| g.size().x + if m.is_some() { 8.0 * k } else { 0.0 }).sum::<f32>() + GIT_GAP * k * (words.len() as f32 - 1.0).max(0.0);
+    (gs, w)
+}
+/// Paint git words whose right edge is at `right`. Returns their width.
+fn paint_git(p: &Painter, right: f32, cy: f32, words: &[GitWord], k: f32) -> f32 {
+    let (gs, w) = git_galleys(p, words, k);
+    let mut x = right - w;
+    for ((m, _, col), g) in words.iter().zip(gs) {
+        if let Some(m) = m {
+            let s = Stroke::new(1.3 * k.sqrt(), *col);
+            let v = |dx: f32, dy: f32| pos2(x + (3.5 + dx) * k, cy + dy * k);
+            match m {
+                Mark::Up => { p.line_segment([v(0.0, 3.5), v(0.0, -3.5)], s); poly(p, vec![v(-2.6, -0.9), v(0.0, -3.5), v(2.6, -0.9)], s); }
+                Mark::Down => { p.line_segment([v(0.0, -3.5), v(0.0, 3.5)], s); poly(p, vec![v(-2.6, 0.9), v(0.0, 3.5), v(2.6, 0.9)], s); }
+                Mark::Check => { poly(p, vec![v(-3.0, 0.0), v(-0.8, 2.4), v(3.2, -2.6)], s); }
+            }
+            x += 8.0 * k;
         }
-        x += 8.0 * k;
-        if let Some(g) = g { let gw = g.size().x; p.galley(pos2(x + 2.0 * k, cy - g.size().y / 2.0), g, col); x += gw + 2.0 * k; }
-        x += 5.0 * k;
+        let sz = g.size();
+        p.galley(pos2(x, cy - sz.y / 2.0), g, *col);
+        x += sz.x + GIT_GAP * k;
     }
     w
 }
-/// The count texts of a `git_pill` and the pill's width.
-fn git_pill_galleys(p: &Painter, parts: &[(Mark, Option<u32>, Color32)], k: f32) -> (Vec<Option<Arc<Galley>>>, f32) {
-    let font = semibold(10.0 * k);
-    let gs: Vec<Option<Arc<Galley>>> = parts.iter().map(|(_, n, c)| n.map(|n| p.layout_no_wrap(n.to_string(), font.clone(), *c))).collect();
-    let w: f32 = (10.0 + 8.0 * parts.len() as f32 + 2.0 * gs.iter().flatten().count() as f32 + 5.0 * (parts.len() as f32 - 1.0).max(0.0)) * k + gs.iter().flatten().map(|g| g.size().x).sum::<f32>();
-    (gs, w)
-}
-/// Width `git_pill` will take for `parts` (nothing painted).
-pub fn git_pill_w(p: &Painter, parts: &[(Mark, Option<u32>, Color32)], k: f32) -> f32 { git_pill_galleys(p, parts, k).1 }
-/// The parts of a project row's git pill, left to right (changed, to push, to pull, or a check when in sync) and its fill: grey, red-tinted when diverged.
-pub fn git_pill_parts(g: &GitLine) -> (Vec<(Mark, Option<u32>, Color32)>, Color32) {
-    let diverged = g.ahead > 0 && g.behind > 0;
-    let mut v = vec![];
-    if g.changed > 0 { v.push((Mark::Dot, Some(g.changed as u32), GIT_CHANGED)); }
-    if g.ahead > 0 { v.push((Mark::Up, Some(g.ahead), if diverged { BAD } else { GIT_PUSH })); }
-    if g.behind > 0 { v.push((Mark::Down, Some(g.behind), if diverged { BAD } else { GIT_PULL })); }
-    if v.is_empty() { v.push((Mark::Check, None, OK)); }
-    (v, if diverged { alpha(BAD, 0.14) } else { GIT_FILL })
-}
-/// A git line as one pill whose right edge is at `right`. Returns its width.
-pub fn git_badges(p: &Painter, right: f32, cy: f32, g: &GitLine, k: f32) -> f32 {
-    let (parts, fill) = git_pill_parts(g);
-    git_pill(p, right, cy, &parts, fill, k)
-}
+/// The API credit sign: a small grey diamond.
+fn diamond(p: &Painter, c: Pos2, r: f32) { p.add(Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], *DIM, Stroke::NONE)); }
 
 fn draw_fibre(p: &Painter, f: &Fibre, phase: f32, time: f32, animate: &mut bool, k: f32) {
     let col = fibre_color(f.kind);
@@ -251,6 +240,8 @@ pub fn row_tip(c: &ChatBox) -> String {
     let mut v = vec![c.title.clone()];
     if !c.area.is_empty() { v.push(format!("Area: {}", c.area)); }
     if !c.wait.is_empty() { v.push(c.wait.clone()); }
+    if c.agents > 0 { v.push(format!("{} running", row_agents(c))); }
+    if c.changed > 0 { v.push(format!("{} it changed, not committed yet", files_word(c.changed, false))); }
     let sub = card_sub(c, false);
     if !sub.is_empty() { v.push(sub); }
     if c.age != "now" { v.push(format!("last active {} ago", c.age)); }
@@ -385,33 +376,37 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if pb.selected || hot { p.rect_filled(r, 6.0 * k, white(if pb.selected { 0.08 } else { 0.045 })); }
         if pb.needs > 0 { p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 7.0 * k, alpha(top, 0.14)); }
         p.circle_filled(pos2(r.min.x + (TRUNK_X - SIDE_X) * k, cy), 4.0 * k, top);
-        // right end: the git pill in its zone (left of the "+ chat" room), then the "needs you" / "working" pills right-aligned before it
-        let mut pills_right = rr(pb.new_chat_rect()).min.x - 4.0 * k;
-        if let (Some(g), Some(gz)) = (&pb.git, pb.git_rect()) {
-            let gz = rr(gz);
-            let hl = p.add(Shape::Noop); // the hover highlight goes under the pill: its size is known once the pill is painted
-            let gw = git_badges(&p, gz.max.x - 4.0 * k, cy, g, k);
-            let gr = Rect::from_min_max(pos2(gz.max.x - 4.0 * k - gw, cy - 7.5 * k), pos2(gz.max.x - 4.0 * k, cy + 7.5 * k)).expand(2.0 * k);
-            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Git: files changed, commits to push, commits to pull. Click to open the Git pane");
-            let open = st.git_open.as_deref() == Some(pb.path.as_str());
-            if grsp.hovered() || open { p.set(hl, Shape::rect_filled(gr, 6.0 * k, white(if open { 0.12 } else { 0.08 }))); }
-            if grsp.clicked() { if let Some(a) = layout.action_for(&Hit::Git(pb.path.clone())) { out.push(a); } }
-            pills_right = gr.min.x - 2.0 * k;
-        }
+        // right end: the git words, then ("+ chat" while the pointer is on the row, then) the "needs you" / "working" pills right-aligned before them.
+        // The git words stay put on hover: moving them would put "+ chat" under a click meant for them.
         let name = if pb.name.is_empty() { "Other" } else { &pb.name };
         let nx = r.min.x + 22.0 * k;
         let chev_w = if pb.folded || hot { 14.0 * k } else { 0.0 };
+        let name_w = p.layout_no_wrap(name.to_string(), semibold(12.5 * k), *TEXT).size().x + 1.0;
         let pill_font = semibold(PPILL_FONT * k);
         let pills_w = |short: bool| -> (Vec<(Arc<Galley>, Color32)>, f32) {
             let gs: Vec<(Arc<Galley>, Color32)> = project_pills(pb, short).into_iter().map(|(t, s)| { let c = status_color(s, false); (p.layout_no_wrap(t, pill_font.clone(), c), c) }).collect();
             let w = gs.iter().map(|(g, _)| g.size().x + (2.0 * PPILL_PAD + PPILL_GAP) * k).sum();
             (gs, w)
         };
-        let (mut pills, mut pw) = pills_w(false);
-        // a narrow row: numbers only, so the name keeps ~60 px; narrower still: no pills (the dot keeps the colour, the hover lists the counts)
-        let name_short = |pw: f32| pills_right - pw - nx - chev_w - 8.0 * k < 60.0 * k;
-        if name_short(pw) { (pills, pw) = pills_w(true); }
-        if name_short(pw) { (pills, pw) = (vec![], 0.0); }
+        let new_w = if hot && !pb.path.is_empty() { pb.new_chat_rect().width() + 4.0 * k } else { 0.0 };
+        let words = [false, true].map(|short| pb.git.as_ref().map(|g| git_words(g, short)));
+        let git_w = [0, 1].map(|i| words[i].as_ref().map_or(0.0, |w| git_galleys(&p, w, k).1 + 5.0 * k));
+        let row_end = r.max.x - 5.0 * k;
+        // a narrow row: numbers only, so the name shows whole (else keeps ~60 px); narrower still: no pills (the dot keeps the colour, the hover lists the counts)
+        let (pill_fit, git_short) = project_fit(row_end - new_w - nx - chev_w - 6.0 * k, name_w, 60.0 * k, [pills_w(false).1, pills_w(true).1], git_w);
+        let (pills, pw) = pill_fit.map_or((vec![], 0.0), pills_w);
+        let mut pills_right = row_end;
+        if let Some(w) = &words[git_short as usize] {
+            let gr = Rect::from_min_max(pos2(row_end - git_w[git_short as usize] + 5.0 * k, cy - 7.5 * k), pos2(row_end, cy + 7.5 * k)).expand(2.0 * k);
+            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Git: files changed, commits to push, commits to pull. Click to open the Git pane");
+            let open = st.git_open.as_deref() == Some(pb.path.as_str());
+            if grsp.hovered() || open { p.rect_filled(gr, 6.0 * k, white(if open { 0.12 } else { 0.08 })); }
+            paint_git(&p, row_end, cy, w, k);
+            if grsp.clicked() { if let Some(a) = layout.action_for(&Hit::Git(pb.path.clone())) { out.push(a); } }
+            pills_right = row_end - git_w[git_short as usize];
+        }
+        let new_right = pills_right;
+        pills_right -= new_w;
         let mut x = pills_right;
         for (g, c) in pills.into_iter().rev() {
             let w = g.size().x + 2.0 * PPILL_PAD * k;
@@ -425,7 +420,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         if pb.folded || hot { chevron(&p, pos2(nx + nw + 6.0 * k, cy), !pb.folded, alpha(*DIM, if pb.folded { 0.9 } else { 0.6 }), k); }
         // "+ chat" shows while the pointer is on the row
         if hot && !pb.path.is_empty() {
-            for (rect, label, tip, hit) in [(pb.new_chat_rect(), "+ chat", "Start a new chat in this project", Hit::New(pb.path.clone()))] {
+            for (rect, label, tip, hit) in [(pb.new_chat_rect_at(new_right - off.x), "+ chat", "Start a new chat in this project", Hit::New(pb.path.clone()))] {
                 let br = rr(rect);
                 let bsp = ui.interact(br, idb.with(("pill", &pb.path, label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
                 let hv = bsp.hovered();
@@ -493,7 +488,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         }
     }
 
-    // gold links under the cards' dots (drawn before cards so the cards stay readable)
+    // links under the cards' dots (drawn before cards so the cards stay readable)
     let pointer = ui.input(|i| i.pointer.hover_pos());
     // in the sidebar a long route crosses other rows' vines and labels, so it shows only while one of its ends (or its pip) is hovered or selected
     let mut link_pips: Vec<(Rect, &LinkRoute)> = vec![];
@@ -506,8 +501,8 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let route = Fibre { from: at(lk.route.from), c1: at(lk.route.c1), c2: at(lk.route.c2), to: at(lk.route.to), kind: lk.route.kind };
         if !fibre_bounds(&route).intersects(clip) { continue; }
         let pts = flatten(&route, FIBRE_STEPS);
-        poly(&p, pts.clone(), Stroke::new(5.0 * k, alpha(GOLD, 0.06)));
-        draw_dashed_k(&p, &pts, alpha(GOLD, 0.8), 1.5 * k.sqrt(), 0.0, k);
+        poly(&p, pts.clone(), Stroke::new(5.0 * k, alpha(LINK, 0.06)));
+        draw_dashed_k(&p, &pts, alpha(LINK, 0.8), 1.5 * k.sqrt(), 0.0, k);
     }
 
     // chats
@@ -531,8 +526,6 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             // measured first, so a narrow row drops the right things: the odd model, then the number, before the name (kept to ~90 px) and the wait words (~40 px) get cut
             let small = FontId::proportional(10.0 * k);
             let small_w = |t: &str| if t.is_empty() { 0.0 } else { p.layout_no_wrap(t.to_string(), small.clone(), *DIM).size().x };
-            let chg = [(Mark::Dot, Some(cb.changed as u32), GIT_CHANGED)];
-            let badges_w = if cb.changed > 0 { git_pill_w(&p, &chg, k) + 5.0 * k } else { 0.0 } + if cb.credit { 14.0 * k } else { 0.0 } + if cb.unseen { 12.0 * k } else { 0.0 };
             let (wait, wc) = row_wait(cb);
             let wait_full = small_w(&wait);
             let wait_min = if wait.is_empty() { 0.0 } else { wait_full.min(40.0 * k) + 7.0 * k };
@@ -540,26 +533,28 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let title_w = p.layout_no_wrap(cb.title.clone(), title_font.clone(), *TEXT).size().x;
             let name_min = title_w.min(90.0 * k);
             let spend_only = cb.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s).to_string()).unwrap_or_default();
-            let mut num = row_spend(cb);
+            let nums = [row_spend(cb), spend_only, String::new()];
             let num_w = |t: &str| if t.is_empty() { 0.0 } else { small_w(t) + 6.0 * k };
-            let squeezed = |num: &str| right - nx - badges_w - num_w(num) - wait_min < name_min;
-            if squeezed(&num) { num = spend_only; }
-            if squeezed(&num) { num.clear(); }
-            if !num.is_empty() { right -= rline(&p, right, cy, &num, small.clone(), alpha(*DIM, 0.85), 100.0 * k) + 6.0 * k; }
-            if cb.changed > 0 { right -= git_pill(&p, right, cy, &chg, alpha(GIT_CHANGED, 0.14), k) + 5.0 * k; }
+            let new_font = semibold(10.0 * k);
+            let new_w = if cb.unseen { p.layout_no_wrap("new".into(), new_font.clone(), OK).size().x + 7.0 * k } else { 0.0 };
+            let files_w = [false, true].map(|short| if cb.changed > 0 { small_w(&files_word(cb.changed, short)) + 7.0 * k } else { 0.0 });
+            let wait_whole = if wait.is_empty() { 0.0 } else { wait_full + 7.0 * k };
+            let (files_short, n) = chat_fit(right - nx, title_w, name_min, new_w + if cb.credit { 14.0 * k } else { 0.0 }, files_w, [num_w(&nums[0]), num_w(&nums[1]), 0.0], [wait_whole, wait_min]);
+            if !nums[n].is_empty() { right -= rline(&p, right, cy, &nums[n], small.clone(), alpha(*DIM, 0.85), 100.0 * k) + 6.0 * k; }
+            // files this chat changed that aren't committed yet ("3 files", on a tight row "3"; the row's hover says it in full)
+            if cb.changed > 0 { right -= rline(&p, right, cy, &files_word(cb.changed, files_short), small.clone(), *DIM, 100.0 * k) + 7.0 * k; }
             if cb.credit {
-                // API credit chat: a gold diamond (hover says what it is)
+                // API credit chat: a grey diamond (hover says what it is)
                 let c0 = pos2(right - 5.0 * k, cy);
-                p.add(eframe::egui::Shape::convex_polygon(vec![c0 + vec2(0.0, -4.0 * k), c0 + vec2(4.0 * k, 0.0), c0 + vec2(0.0, 4.0 * k), c0 + vec2(-4.0 * k, 0.0)], GOLD, Stroke::NONE));
+                diamond(&p, c0, 4.0 * k);
                 ui.interact(Rect::from_center_size(c0, vec2(12.0, 12.0) * k), idb.with(("credit", &cb.id)), Sense::hover()).on_hover_text("Runs on API credit (billed to your API key, not your plan)");
                 right -= 14.0 * k;
             }
             if cb.unseen {
-                // finished since the user last looked at it: a green dot (opening the chat clears it)
-                let c0 = pos2(right - 4.0 * k, cy);
-                p.circle_filled(c0, 3.5 * k, OK);
-                ui.interact(Rect::from_center_size(c0, vec2(12.0, 12.0) * k), idb.with(("unseen", &cb.id)), Sense::hover()).on_hover_text("Finished, not looked at yet");
-                right -= 12.0 * k;
+                // finished since the user last looked at it (opening the chat clears it)
+                let w = rline(&p, right, cy, "new", new_font, OK, 100.0 * k);
+                ui.interact(Rect::from_min_max(pos2(right - w, r.min.y), pos2(right, r.max.y)), idb.with(("unseen", &cb.id)), Sense::hover()).on_hover_text("Finished, not looked at yet");
+                right -= new_w;
             }
             // the wait words: all the room the whole name leaves, and when both don't fit, up to ~45% of the row (never less than ~40 px)
             if !wait.is_empty() {
@@ -585,17 +580,17 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let orb = pos2(r.min.x + 20.0, r.center().y);
             if cb.status == Status::Work && !cb.waiting { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(orb, 6.5 + pulse * 1.5, alpha(c, 0.10 + 0.08 * pulse)); }
             p.circle_filled(orb, 3.6, c);
-            if cb.unseen { p.circle_filled(orb + vec2(5.0, -6.0), 3.0, OK); } // finished, not looked at yet
             let one = r.height() < 30.0;
             let ty = if one { r.center().y } else { r.min.y + 13.0 };
             line(&p, right - 30.0, ty, &cb.age, FontId::proportional(10.0), alpha(*DIM, 0.75), 30.0);
-            // files this chat changed that aren't committed yet, left of its age
-            let chg_w = if cb.changed > 0 { git_badge(&p, right - 36.0, ty, &[(Mark::Dot, Some(cb.changed as u32))], GIT_CHANGED, k) + 6.0 } else { 0.0 };
-            // API credit chat: a gold diamond left of the badges (hover says what it is)
+            // files this chat changed that aren't committed yet, left of its age, then "new" (finished, not looked at yet)
+            let mut chg_w = if cb.changed > 0 { rline(&p, right - 36.0, ty, &files_word(cb.changed, r.width() < 260.0), FontId::proportional(10.0), *DIM, 60.0) + 6.0 } else { 0.0 };
+            if cb.unseen { chg_w += rline(&p, right - 36.0 - chg_w, ty, "new", semibold(10.0), OK, 60.0) + 6.0; }
+            // API credit chat: a grey diamond left of them (hover says what it is)
             let cr_w = if cb.credit { 14.0 } else { 0.0 };
             if cb.credit {
                 let c0 = pos2(right - 36.0 - chg_w - 7.0, ty);
-                p.add(eframe::egui::Shape::convex_polygon(vec![c0 + vec2(0.0, -4.5), c0 + vec2(4.5, 0.0), c0 + vec2(0.0, 4.5), c0 + vec2(-4.5, 0.0)], GOLD, Stroke::NONE));
+                diamond(&p, c0, 4.5);
                 ui.interact(Rect::from_center_size(c0, vec2(14.0, 14.0)), idb.with(("credit", &cb.id)), Sense::hover()).on_hover_text("Runs on API credit (billed to your API key, not your plan)");
             }
             let tw = right - 34.0 - (r.min.x + 34.0) - chg_w - cr_w - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
@@ -720,10 +715,10 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     for (pip, lk) in &link_pips {
         let rsp = ui.interact(*pip, idb.with(("link", &lk.a, &lk.b)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let hot = rsp.hovered();
-        p.rect_filled(*pip, 9.0 * k, Color32::from_rgb(0x1a, 0x16, 0x0c));
-        p.rect_stroke(*pip, 9.0 * k, Stroke::new(1.0, alpha(GOLD, if hot { 1.0 } else { 0.7 })), StrokeKind::Inside);
+        p.rect_filled(*pip, 9.0 * k, Color32::from_rgb(0x14, 0x17, 0x1f));
+        p.rect_stroke(*pip, 9.0 * k, Stroke::new(1.0, alpha(LINK, if hot { 1.0 } else { 0.7 })), StrokeKind::Inside);
         let label = if hot { "×".to_string() } else { format!("{}", lk.budget) };
-        p.text(pip.center(), Align2::CENTER_CENTER, label, semibold((if pip.width() < 20.0 * k { 9.5 } else { 10.5 }) * k), GOLD);
+        p.text(pip.center(), Align2::CENTER_CENTER, label, semibold((if pip.width() < 20.0 * k { 9.5 } else { 10.5 }) * k), LINK);
         let rsp = rsp.on_hover_text(format!("Chats talking with each other · {} of {} messages left. Click to remove the link.", lk.budget, lk.max_budget));
         if rsp.clicked() { out.push(HomeAction::RemoveLink { a: lk.a.clone(), b: lk.b.clone() }); }
     }
@@ -743,16 +738,17 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         }
         let is_src = st.drag.as_ref().is_some_and(|d| d.from == cb.id);
         let hot = dr.hovered() || is_src || drop_target.as_deref() == Some(cb.id.as_str());
+        let ring = if st.drag.is_some() { GOLD } else { LINK }; // gold only while a link is being dragged
         if side {
             let col = status_color(cb.status, cb.failed);
             if cb.status == Status::Work && !cb.waiting { animate = true; let pulse = 0.5 + 0.5 * (time * 3.0).sin(); p.circle_filled(c_, (5.5 + pulse * 1.5) * k, alpha(col, 0.10 + 0.08 * pulse)); }
-            if hot { p.circle_filled(c_, 8.0 * k, alpha(GOLD, 0.16)); }
+            if hot { p.circle_filled(c_, 8.0 * k, alpha(ring, 0.16)); }
             p.circle_filled(c_, (if hot { 4.4 } else { 3.6 }) * k, col);
-            if cb.linked || hot { p.circle_stroke(c_, 5.6 * k, Stroke::new(1.3 * k.sqrt(), GOLD)); }
+            if cb.linked || hot { p.circle_stroke(c_, 5.6 * k, Stroke::new(1.3 * k.sqrt(), if hot { ring } else { LINK })); }
         } else {
             let r = if hot { 5.5 } else { 3.6 };
-            if hot { p.circle_filled(c_, 9.0, alpha(GOLD, 0.16)); }
-            p.circle_filled(c_, r, if cb.linked || hot { GOLD } else { Color32::from_rgb(0x1a, 0x1d, 0x26) });
+            if hot { p.circle_filled(c_, 9.0, alpha(ring, 0.16)); }
+            p.circle_filled(c_, r, if hot { ring } else if cb.linked { LINK } else { Color32::from_rgb(0x1a, 0x1d, 0x26) });
             if !(cb.linked || hot) { p.circle_stroke(c_, r, Stroke::new(1.2, white(0.4))); }
         }
     }
@@ -853,6 +849,27 @@ mod tests {
         let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), spend: Some("$1.50".into()), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false, agents: 0, wait_short: String::new(), row_model: None };
         assert_eq!(card_sub(&c, false), "ui · opus · $1.50");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · $1.50");
+    }
+
+    #[test]
+    fn git_words_are_grey_and_shrink() {
+        let g = |changed, ahead, behind| GitLine { branch: "main".into(), changed, ahead, behind, upstream: true };
+        let t = |g: &GitLine, short| git_words(g, short).into_iter().map(|w| (w.1, w.2)).collect::<Vec<_>>();
+        assert_eq!(t(&g(6, 0, 3), false), [("6 files".to_string(), *DIM), ("3".to_string(), GIT_PULL)]);
+        assert_eq!(t(&g(1, 2, 0), false), [("1 file".to_string(), *DIM), ("2".to_string(), GIT_PUSH)]);
+        assert_eq!(t(&g(6, 1, 2), true), [("6".to_string(), *DIM), ("1".to_string(), BAD), ("2".to_string(), BAD)]);
+        assert_eq!(git_words(&g(0, 0, 0), false)[0].0, Some(Mark::Check));
+    }
+
+    #[test]
+    fn narrow_sidebar_with_long_names_paints() {
+        let ctx = egui::Context::default();
+        let (snap, asks) = crate::home_demo::demo_by_name("home-long").unwrap();
+        for (scale, width) in [(1.0, SIDE_W_MIN), (1.2, 210.0), (1.8, SIDE_W_MIN), (1.2, 324.0)] {
+            let mut st = HomeState { unseen: snap.sessions.iter().map(|s| s.session_id.clone()).collect(), ..Default::default() };
+            let layout = build_dims(&snap, &asks, &st, 1400.0, 0.0, &Dims { scale, width });
+            let mut fo = ctx.run_ui(egui::RawInput::default(), |ui| { assert!(show(ui, &layout, &mut st).is_empty()); }); fo.textures_delta.clear();
+        }
     }
 
     #[test]
