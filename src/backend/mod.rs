@@ -537,6 +537,21 @@ impl Backend {
                 if idle && !b.live_ids.lock().unwrap().is_empty() { break; }
             }
         }); }
+        // Claude Code's own model list for the pickers: soon after the start, then every 6 hours (sooner after a failed try).
+        if !PASSIVE.load(Ordering::Relaxed) { let b = self.clone(); std::thread::spawn(move || {
+            let mut wait = 15;
+            loop {
+                for _ in 0..wait { std::thread::sleep(Duration::from_secs(1)); if b.quitting.load(Ordering::Relaxed) { return; } }
+                wait = match crate::models::fetch() {
+                    Some((changed, new)) => {
+                        if !new.is_empty() { b.toast(format!("New in the model list: {}", new.join(", ")), false); }
+                        if changed { b.poke(); }
+                        6 * 3600
+                    }
+                    None => 1800,
+                };
+            }
+        }); }
         // Saved gallery of pictures: read once, off the UI thread.
         // Token usage: incremental scan of every transcript. The state is saved (at most once a minute; a `--shot` copy only
         // reads it) so a start reads only what was appended since, not the whole week again.

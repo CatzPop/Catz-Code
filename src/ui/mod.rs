@@ -947,12 +947,6 @@ At your pace so far this window: ~{}% when it resets.", p.round() as i64),
     }
 }
 
-/// Built-in alias ("opus", ...) for a model id like "claude-opus-5-6"; "" if unknown or default.
-fn model_alias(m: &str) -> &'static str {
-    let low = m.to_lowercase();
-    crate::models::BUILTIN.iter().map(|x| x.0).find(|a| !a.is_empty() && low.contains(a)).unwrap_or("")
-}
-
 /// Model drop-down: every choice (built-ins, then the user's own names with a remove button) and a field to add another name.
 /// `cur` = the value shown as picked, `dflt` = label for the "" entry. Returns the value picked this frame.
 fn model_combo(ui: &mut egui::Ui, salt: &str, text: String, cur: &str, dflt: &str, width: Option<f32>) -> (egui::Response, Option<String>) {

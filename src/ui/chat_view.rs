@@ -93,7 +93,7 @@ impl Ui {
                         // Model: a running chat switches live from its next turn; otherwise it's used when the chat starts again.
                         let cur = chat.as_ref().and_then(|c| c.model.clone()).or(s.saved_model.clone()).unwrap_or_default();
                         // The picked entry: a saved choice that's in the list as typed (custom names, opusplan), else the alias of the running model.
-                        let cur_alias = s.saved_model.clone().filter(|m| !m.is_empty() && crate::models::known(m)).unwrap_or_else(|| model_alias(&cur).to_string());
+                        let cur_alias = s.saved_model.clone().filter(|m| !m.is_empty() && crate::models::known(m)).unwrap_or_else(|| crate::models::entry_for(&cur));
                         let ml = if cur_alias.is_empty() && !cur.is_empty() { pretty_model(&cur) } else { if cur_alias.is_empty() { default_model_label(&s.cwd) } else { crate::models::label(&cur_alias) } };
                         let dflt = default_model_label(&s.cwd);
                         let (r, pick) = model_combo(ui, "chat_model", ml, &cur_alias, &dflt, None);
