@@ -99,9 +99,10 @@ pub fn last_action_line(console: Option<&[crate::console::Entry]>, activity: Opt
     activity.filter(|a| !a.is_empty()).map(|a| clip(a, 120))
 }
 
-/// `CATZ_PROF=1`: each `build_state` / `console_tick` pass writes where its time went to stderr (the log; a `--shot` copy's stderr).
 /// When the backend started (`startup:` lines in crash.log).
 pub(super) static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+/// The startup passes logged so far: 1 = the list shown, 2 = the titles filled.
+static STARTUP_LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `recent_closed`'s per-transcript result by mtime, saved to `closed-scan.json`.
 #[derive(Default)]
@@ -112,7 +113,7 @@ impl ClosedScan {
     pub(super) fn load(path: &std::path::Path) -> Self {
         let Ok(text) = fs::read_to_string(path) else { return Self::default() };
         let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
-            let _ = fs::rename(path, path.with_file_name(format!("closed-scan.bad-{}.json", now_ms() as u64)));
+            if !PASSIVE.load(Ordering::Relaxed) { let _ = fs::rename(path, path.with_file_name(format!("closed-scan.bad-{}.json", now_ms() as u64))); }
             return Self::default();
         };
         let files = m.into_iter().filter_map(|(k, v)| { let a = v.as_array()?; Some((std::path::PathBuf::from(k), (a.first()?.as_f64()?, a.get(1).filter(|x| x.is_object()).cloned()))) }).collect();
@@ -127,6 +128,41 @@ impl ClosedScan {
     }
 }
 
+#[cfg(test)]
+mod closed_scan_tests {
+    use super::*;
+    /// Saved and loaded again, every entry still matches its file's real mtime (so a start reads no tails), and the throttle holds.
+    #[test]
+    fn closed_scan_round_trips_real_mtimes() {
+        let dir = std::env::temp_dir().join(format!("catz-closed-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut c = ClosedScan::default();
+        for i in 0..50 {
+            let p = dir.join(format!("{i}.jsonl"));
+            fs::write(&p, "{}\n").unwrap();
+            let mt = mtime_ms(&fs::metadata(&p).unwrap());
+            c.files.insert(p.clone(), (mt, (i % 2 == 0).then(|| json!({ "sessionId": i.to_string(), "cwd": "C:\\x", "name": null, "startedAt": mt }))));
+        }
+        c.dirty = true;
+        let store = dir.join("closed-scan.json");
+        fs::write(&store, c.take_bytes().expect("first save at once")).unwrap();
+        c.dirty = true;
+        assert!(c.take_bytes().is_none(), "at most once a minute");
+        let back = ClosedScan::load(&store);
+        assert_eq!(back.files.len(), 50);
+        for (p, (mt, v)) in &back.files {
+            let real = mtime_ms(&fs::metadata(p).unwrap());
+            assert!((mt - real).abs() < 1e-3, "{p:?}: {mt} vs {real}");
+            // The entry's own floats may come back one bit off too (harmless for a start time): compare the rest.
+            let id = |v: &Option<Value>| v.as_ref().map(|v| (v["sessionId"].clone(), v["cwd"].clone()));
+            assert_eq!(id(v), id(&c.files[p].1));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// `CATZ_PROF=1`: each `build_state` / `console_tick` pass writes where its time went to stderr (the log; a `--shot` copy's stderr).
 pub(super) struct Prof { on: bool, t0: Instant, last: Instant, parts: Vec<(&'static str, Duration)> }
 impl Prof {
     pub(super) fn new() -> Self {
@@ -688,7 +724,8 @@ impl Backend {
                 let mt = mtime_ms(&md);
                 if mt < cutoff && !p.file_stem().is_some_and(|s| kept.contains(&*s.to_string_lossy())) { continue; }
                 seen.insert(p.clone());
-                if let Some((m, v)) = cache.files.get(&p) { if *m == mt { if let Some(v) = v { list.push(v.clone()); } continue; } }
+                // Within a microsecond: a saved mtime may come back from JSON one bit off.
+                if let Some((m, v)) = cache.files.get(&p) { if (*m - mt).abs() < 1e-3 { if let Some(v) = v { list.push(v.clone()); } continue; } }
                 cache.dirty = true;
                 let tail = read_tail(&p, 64 * 1024);
                 let Some(cwd) = tail.iter().rev().find_map(|e| vstr(e, "cwd")) else { cache.files.insert(p, (mt, None)); continue };
@@ -728,6 +765,8 @@ impl Backend {
     /// `hold`: a first look taken before the chat hosts are reattached; shows it but starts nothing on the boards.
     pub(super) fn build_state(&self, hold: bool) {
         let mut prof = Prof::new();
+        // The first two passes of the real app write where their time went to crash.log (a slow start after a reboot shows its cause).
+        if !PASSIVE.load(Ordering::Relaxed) && STARTUP_LOGGED.load(Ordering::Relaxed) < 2 { prof.on = true; }
         let sessions = self.collect_sessions();
         prof.mark("collect");
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
@@ -975,9 +1014,8 @@ impl Backend {
         let (mcp_servers, mcp_set, mcp_used) = (crate::mcp::user_servers(), crate::mcp::load_choices(), crate::mcp::used().map(Arc::new));
         // How long a start took to fill the window (first pass) and the titles (second), in crash.log: the slow part after a reboot.
         {
-            static LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
             let stage = if quick { 1 } else { 2 };
-            if LOGGED.fetch_max(stage, Ordering::Relaxed) < stage && (!PASSIVE.load(Ordering::Relaxed) || prof.on) {
+            if STARTUP_LOGGED.fetch_max(stage, Ordering::Relaxed) < stage && (!PASSIVE.load(Ordering::Relaxed) || prof.on) {
                 eprintln!("startup: {} {:.1} s after start ({} chats, this pass {:.1} s)", if quick { "list shown" } else { "titles filled" }, START.elapsed().as_secs_f64(), out.len(), prof.t0.elapsed().as_secs_f64());
             }
         }

@@ -275,6 +275,7 @@ impl Transcripts {
         match serde_json::from_str::<HashMap<String, TitleScan>>(text.trim_start_matches('\u{feff}')) {
             Ok(m) => self.title_scan = m.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect(),
             // Never overwrite a file we couldn't read: move it aside (a newer build's format, or a torn copy).
+            Err(_) if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) => {}
             Err(_) => { let _ = fs::rename(store, store.with_file_name(format!("title-scan.bad-{}.json", now_ms() as u64))); }
         }
     }
