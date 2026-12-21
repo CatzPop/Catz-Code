@@ -274,7 +274,7 @@ pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project
 Optional: when one of the project's Claude Code agents (`.claude/agents/*.md` or `~/.claude/agents/*.md`) fits a step, put `Agent: <its name>` as the first line under that step's heading; the dashboard starts the step's chat as that agent. Use only agents that exist; leave the line out otherwise.\n\n\
 Every step has a `Files:` line (any line of its text, not the last): the files and folders it will edit, separated by commas, and nothing else on that line, e.g. `Files: src/board.rs, src/backend.rs, assets/icons/, src/phone.*` (paths from the project folder; a bare name like `ui.rs` means that name in any folder; a folder covers everything in it, `*` matches any characters, case doesn't matter; `Files: none` = it edits no files). The dashboard reads it to decide what may run together: a step with this line waits only for its `Needs:` steps and for unfinished steps whose files overlap its own (a started step holds its files until it is [x]; of two that overlap, the one earlier on the board goes first). Only paths go on that line: a line with words, brackets or notes in it (`ui.rs` if needed, not `look.rs`) can't be read and counts as touching every file, and a step without a readable line waits for every step of the stages before its own. Put notes about files on another line.\n\n\
 Every step also has an `Effort: low|medium|high|xhigh` line (any line of its text, not the last): the effort its chat starts with. low = docs/board/config edits, lookups; medium = clear-spec feature; high = multi-file change or debugging; xhigh = bug that survived a fix, or a design decision.\n\n\
-Optional: `Check: <shell command>` in the board's notes (above the first step) is the check run for every step; the same line in a step overrides it for that step; `Check: none` skips it. `Worktree: yes` on a step runs its chat in its own git worktree. Neither line is part of the step's prompt. For a slow check that builds and runs the project, `Checks: shared` in the notes makes the checks take turns, one run standing for every step that waits with the same command (so put one `Check:` line in the notes, none on the steps), and `Check-timeout: 25m` there sets how long a check may run (without it 10 minutes; a shared check that has passed before gets three times its usual time, up to an hour).
+Optional: `Check: <shell command>` in the board's notes (above the first step) is the check run for every step; the same line in a step overrides it for that step; `Check: none` skips it. A `Check:` line is always run as a shell command: what to look at or accept goes in words on a line that doesn't start with `Check:` (e.g. `Done when: ...`). `Worktree: yes` on a step runs its chat in its own git worktree. Neither line is part of the step's prompt. For a slow check that builds and runs the project, `Checks: shared` in the notes makes the checks take turns, one run standing for every step that waits with the same command (so put one `Check:` line in the notes, none on the steps), and `Check-timeout: 25m` there sets how long a check may run (without it 10 minutes; a shared check that has passed before gets three times its usual time, up to an hour).
 
 Optional: `Needs: 3, 5` (any line of the step's text, not the last) lists the steps whose finished result this one uses: they must be done before it starts. It is the only way to say that: sharing files is not a need (the `Files:` lines handle that), so a step with a readable `Files:` line and no `Needs:` line can start at once. Without it, a step with no readable `Files:` line waits for every step of the stages before its own; when it really needs only some of them, write the line (`Needs: none` = it can start at once). Ids must exist and not wait on each other.\n\n\
 Optional: `Not-before: 2026-12-28` (YYYY-MM-DD, any line of the step's text, not the last) holds the step until 00:00 local time of that day, for work that must wait for a date (measure after a week): until then the board shows it as waiting and doesn't start it, and its stage isn't done. Steps that don't need it are not held up (as with `Needs:`, a step without a readable `Files:` line waits for every step of the stages before its own). It is not part of the step's prompt. A date that can't be read is a board error.\n\n\
@@ -303,7 +303,7 @@ When asked to plan work that will take several sessions, write the steps to the 
 
 /// What a chat does with a step it can't finish (step prompts and `system_note`). A step left [~] reads as "to check" and stalls auto-advance;
 /// [x] written together with the new stage is what starts the next stage early. Keep the wording in line with the Manager's hooks/board-guard.js.
-pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number of this step's feature, or of the steps above the feature headings for a step there; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage (in the same feature), written so a fresh chat can start from it, with a `Files:` line listing the files it will still edit and a `Needs: <this step's number as written in its heading>` line (so it doesn't hold up the steps after it), AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage is in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
+pub const UNFINISHED: &str = "If you can't finish a step and need nothing from the user: commit what works; then, in ONE write to BOARD.md (re-read it right before), add what is left as a new step (next unused number of this step's feature, or of the steps above the feature headings for a step there; a duplicate number blocks the whole board) under a new `# Stage <n>: <title>` heading placed right after this step's stage (in the same feature), written so a fresh chat can start from it, with a `Files:` line listing the files it will still edit and a `Needs: <this step's number as written in its heading>` line (so it doesn't hold up the steps after it); in every other step that isn't [x] yet, whose `Needs:` lists this step and which uses the unfinished part, put the new step's number in its place (otherwise it starts with nothing built; a step that uses only the finished part keeps its line); AND change this step's heading to [x] with a short \"Done:\" / \"Left:\" note. Never mark [x] before the new stage and the changed `Needs:` lines are in the file. Leave it [~] only when you are blocked on a decision only the user can make: then end your message with that one question. Otherwise never end a message with a question mark.";
 
 /// `system_note()` saved under the app's data folder, for `--append-system-prompt-file`. None if it can't be written.
 /// `board` = the chat's folder has a BOARD.md: the board note comes first. Every chat gets `transcript::STATE_NOTE` (how it tells the dashboard what its turn ended on).
@@ -349,6 +349,31 @@ mod tests {
         assert!(n.contains("The step's prompt says who marks it [x]") && n.contains("if it says the dashboard does, leave the heading alone"));
         // The can't-finish split rule and the `<state>`-free board format stay as they were.
         assert!(n.ends_with(UNFINISHED) && n.contains(FORMAT) && !n.contains("<state>"));
+    }
+
+    #[test]
+    fn handing_off_a_step_repoints_the_steps_that_need_it() {
+        // One write: the new stage, the repointed `Needs:` lines, the [x].
+        let at = |s: &str| UNFINISHED.find(s).unwrap_or_else(|| panic!("missing: {s}"));
+        let (write, add, repoint, tick) = (at("in ONE write to BOARD.md"), at("add what is left as a new step"), at("in every other step that isn't [x] yet, whose `Needs:` lists this step and which uses the unfinished part, put the new step's number in its place"), at("AND change this step's heading to [x]"));
+        assert!(write < add && add < repoint && repoint < tick);
+        at("Never mark [x] before the new stage and the changed `Needs:` lines are in the file.");
+        // What the text asks for, on a board: step 1 handed off to 3. Step 2 starts too early with its old line, waits with the new one.
+        let board = |needs: &str| parse(&format!("# Feature 4: F\n\n# Stage 1: A\n## [x] 1. a\nFiles: a.rs\n\n# Stage 2: Rest of a\n## [ ] 3. rest\nNeeds: 1\nFiles: a.rs\n\n# Stage 3: B\n## [ ] 2. b\nNeeds: {needs}\nFiles: b.rs\n"));
+        for (needs, want) in [("1", TaskState::Ready), ("3", TaskState::Waiting), ("4.3", TaskState::Waiting)] {
+            let b = board(needs);
+            assert!(b.errors.is_empty(), "{:?}", b.errors);
+            let t = b.tasks(|_| None);
+            assert_eq!((t[&4003].state, t[&4002].state), (TaskState::Ready, want), "Needs: {needs}");
+        }
+    }
+
+    #[test]
+    fn format_says_a_check_line_is_a_command_not_prose() {
+        assert!(FORMAT.contains("A `Check:` line is always run as a shell command") && FORMAT.contains("on a line that doesn't start with `Check:`"));
+        // Why: prose there becomes the step's command; under another word it stays in the prompt.
+        let b = parse("## [ ] 1. a\nCheck: the list scrolls\n## [ ] 2. b\nDone when: the list scrolls\n");
+        assert_eq!((b.check_for(1), b.check_for(2), b.steps[1].body.as_str()), (Some("the list scrolls"), None, "Done when: the list scrolls"));
     }
 
     const SAMPLE: &str = "# Board: Space game\nA small shooter.\n\n## [x] 1. Set up the project\nMake a window.\n\n## [~] 2) Player ship\nMove with WASD.\nShoot.\n## [ ] 3: Enemies\n";
