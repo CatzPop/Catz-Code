@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::process::Command;
 
 /// Paths a chat touched, from transcript / stream-json lines (the same lines `console.rs` reads): `file_path` / `notebook_path` of
-/// Edit, Write, MultiEdit, NotebookEdit, plus a guess from Bash / PowerShell commands (`rm`, `mv`, `cp`, `sed -i`, `git mv|rm`, `Remove-Item`...).
+/// Edit, Write, MultiEdit, NotebookEdit, plus a guess from Bash / PowerShell commands (`rm`, `mv`, `cp`, `sed -i`, `git mv|rm`, `Remove-Item`...), seen from the folder the command ran in.
 /// Paths inside `project` come out relative, lower case, with `/`; others stay absolute (same form). In first-seen order, no duplicates.
 #[cfg(test)] // the one-shot form of `add_touched`
 pub fn touched(lines: &[Value], project: &str) -> Vec<String> {
@@ -24,7 +24,8 @@ pub fn add_touched(out: &mut Vec<String>, e: &Value, project: &str) -> bool {
         match c["name"].as_str().unwrap_or("") {
             "Edit" | "Write" | "MultiEdit" => if let Some(p) = inp["file_path"].as_str() { add(p); },
             "NotebookEdit" => if let Some(p) = inp["notebook_path"].as_str() { add(p); },
-            "Bash" | "PowerShell" => for p in command_paths(inp["command"].as_str().unwrap_or("")) { add(&p); },
+            // The line's `cwd` is the folder the command starts in.
+            t @ ("Bash" | "PowerShell") => for p in command_paths(inp["command"].as_str().unwrap_or(""), e["cwd"].as_str().filter(|c| !c.is_empty()).unwrap_or(project), t == "PowerShell") { add(&p); },
             _ => {}
         }
     }
@@ -47,32 +48,208 @@ fn norm(p: &str, project: &str) -> String {
     p.trim_end_matches('/').to_string()
 }
 
-/// Guess at the files a shell command changes. Only the obvious forms; anything else is ignored.
-fn command_paths(cmd: &str) -> Vec<String> {
+/// One word of a shell command, quotes taken off. `None` = its text can't be known (`$x`, `$(...)`, backticks, `~`).
+type Word = Option<String>;
+enum Tok { Cmd(Vec<Word>), /** `(` and `)`: a Bash subshell, its `cd` ends with it */ Open, Close }
+
+/// Split a Bash / PowerShell (`ps`) command text into its simple commands. Redirects, comments, heredoc bodies and here-strings are left out.
+/// `nested` = inside a `$(`: ends after the `)` that closes it.
+#[allow(unused_assignments)] // the macros reset the word's state also where nothing reads it again
+fn lex(c: &[char], i: &mut usize, ps: bool, nested: bool) -> Vec<Tok> {
     let mut out = vec![];
-    let flat = cmd.replace("&&", ";").replace("||", ";").replace(['\n', '|'], ";");
-    for seg in flat.split(';') {
-        let toks: Vec<&str> = seg.split_whitespace().collect();
-        let Some(&first) = toks.first() else { continue };
-        let first = first.to_ascii_lowercase();
-        let (kind, rest): (&str, &[&str]) = match first.as_str() {
-            "rm" | "mv" | "cp" | "touch" | "remove-item" | "move-item" | "copy-item" | "del" | "ri" | "mi" | "ci" => (first.as_str(), &toks[1..]),
-            "git" if matches!(toks.get(1), Some(&"mv") | Some(&"rm")) => (toks[1], &toks[2..]),
-            "sed" if toks.iter().any(|t| t.starts_with("-i") || *t == "--in-place" || t.starts_with("--in-place=")) => ("sed", &toks[1..]),
+    let mut words: Vec<Word> = vec![];
+    let (mut w, mut open, mut known) = (String::new(), false, true); // the word being read
+    let mut redirect = false; // the next word is a redirect's target
+    let mut heredocs: Vec<String> = vec![];
+    let mut depth = 0;
+    macro_rules! word { () => {{ if open { let t = std::mem::take(&mut w); if !std::mem::take(&mut redirect) { words.push(known.then_some(t)); } open = false; known = true; } }} }
+    macro_rules! end { () => {{ word!(); redirect = false; if !words.is_empty() { out.push(Tok::Cmd(std::mem::take(&mut words))); } }} }
+    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+    while *i < c.len() {
+        let ch = c[*i];
+        *i += 1;
+        match ch {
+            '\'' if ps && w == "@" => { // @' ... '@
+                while *i < c.len() && !(c[*i - 1] == '\n' && c[*i] == '\'' && at(*i + 1) == '@') { *i += 1; }
+                *i = (*i + 2).min(c.len()); known = false;
+            }
+            '"' if ps && w == "@" => {
+                while *i < c.len() && !(c[*i - 1] == '\n' && c[*i] == '"' && at(*i + 1) == '@') { *i += 1; }
+                *i = (*i + 2).min(c.len()); known = false;
+            }
+            '\'' => { open = true; while *i < c.len() && c[*i] != '\'' { w.push(c[*i]); *i += 1; } *i += 1; }
+            '"' => {
+                open = true;
+                while *i < c.len() && c[*i] != '"' {
+                    let q = c[*i];
+                    *i += 1;
+                    match q {
+                        '$' => { known = false; if at(*i) == '(' { *i += 1; lex(c, i, ps, true); } }
+                        '`' if !ps => { known = false; while *i < c.len() && c[*i] != '`' { *i += 1; } *i += 1; }
+                        '\\' if !ps && matches!(at(*i), '"' | '\\' | '$' | '`') => { w.push(c[*i]); *i += 1; }
+                        '`' if *i < c.len() => { w.push(c[*i]); *i += 1; }
+                        _ => w.push(q),
+                    }
+                }
+                *i += 1;
+            }
+            '$' => {
+                open = true; known = false;
+                if at(*i) == '(' { *i += 1; lex(c, i, ps, true); }
+                else if at(*i) == '{' { while *i < c.len() && c[*i] != '}' { *i += 1; } *i += 1; }
+            }
+            '`' if !ps => { open = true; known = false; while *i < c.len() && c[*i] != '`' { *i += 1; } *i += 1; }
+            '\\' | '`' if (ch == '`') == ps && matches!(at(*i), '\n' | '\r') => { if at(*i) == '\r' { *i += 1; } if at(*i) == '\n' { *i += 1; } } // the line goes on
+            // An escape; before a letter it is a Windows path's own `\`.
+            '\\' if !ps && *i < c.len() && !c[*i].is_alphanumeric() && !matches!(c[*i], '.' | '_' | '-') => { open = true; w.push(c[*i]); *i += 1; }
+            '`' if *i < c.len() => { open = true; w.push(c[*i]); *i += 1; }
+            '#' if !open => while *i < c.len() && c[*i] != '\n' { *i += 1; },
+            '\n' => {
+                end!();
+                for d in heredocs.drain(..) {
+                    // No end line (`1 << 2`): it was no heredoc.
+                    let mut j = *i;
+                    while j < c.len() {
+                        let e = c[j..].iter().position(|x| *x == '\n').map_or(c.len(), |n| j + n);
+                        let hit = c[j..e].iter().collect::<String>().trim() == d;
+                        j = (e + 1).min(c.len());
+                        if hit { *i = j; break; }
+                    }
+                }
+            }
+            '<' if !ps && at(*i) == '<' && at(*i + 1) != '<' => {
+                word!();
+                *i += 1;
+                if at(*i) == '-' { *i += 1; }
+                while matches!(at(*i), ' ' | '\t') { *i += 1; }
+                let mut d = String::new();
+                while *i < c.len() && !c[*i].is_whitespace() && !matches!(c[*i], ';' | '&' | '|' | ')' | '<' | '>') { if !matches!(c[*i], '\'' | '"' | '\\') { d.push(c[*i]); } *i += 1; }
+                if !d.is_empty() { heredocs.push(d); }
+            }
+            '>' | '<' => {
+                if w.chars().all(|x| x.is_ascii_digit() || x == '*') { w.clear(); open = false; } // `2>`: a stream, not a word
+                word!();
+                while matches!(at(*i), '>' | '<' | '&' | '|') { *i += 1; }
+                redirect = true;
+            }
+            '&' if at(*i) == '>' => word!(),
+            ';' | '|' | '&' => end!(),
+            '{' | '}' if ps => end!(),
+            '(' => { end!(); depth += 1; out.push(Tok::Open); }
+            ')' => { end!(); if depth == 0 && nested { return out; } depth -= 1; out.push(Tok::Close); }
+            ',' if ps => word!(),
+            _ if ch.is_whitespace() => word!(),
+            _ => { if ch == '~' && !open { known = false; } open = true; w.push(ch); }
+        }
+    }
+    end!();
+    out
+}
+
+/// `p` as a full path with `/`, seen from the folder `cwd` (`None` = not known): `/f/x` (Git Bash) is `f:/x`, `.` and `..` are worked out.
+fn resolve(cwd: Option<&str>, p: &str) -> Option<String> {
+    let p = p.replace('\\', "/");
+    let b = p.as_bytes();
+    let drive = |b: &[u8]| b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let full = if drive(b) { p }
+        else if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' { format!("{}:{}", b[1] as char, &p[2..]) }
+        else if p.starts_with('/') { p }
+        else { format!("{}/{p}", cwd?.replace('\\', "/")) };
+    let mut parts: Vec<&str> = vec![];
+    for s in full.split('/').skip(full.starts_with('/') as usize) {
+        match s { "" | "." => {} ".." => if parts.len() > 1 || full.starts_with('/') { parts.pop(); }, _ => parts.push(s) }
+    }
+    Some(format!("{}{}", if full.starts_with('/') { "/" } else { "" }, parts.join("/")))
+}
+
+/// Guess at the files a shell command changes, as full paths; `cwd` = the folder it starts in, `cd` in it is followed. Only the obvious
+/// forms; anything else is ignored, and so is a path that can't be known (`$x/a`, a relative one after `cd $x`).
+fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> {
+    let mut out = vec![];
+    let mut cwd: Option<String> = Some(cwd.to_string());
+    let (mut subshells, mut pushed) = (vec![], vec![]);
+    let chars: Vec<char> = cmd.chars().collect();
+    for tok in lex(&chars, &mut 0, ps, false) {
+        let words = match tok {
+            Tok::Cmd(w) => w,
+            Tok::Open => { subshells.push(cwd.clone()); continue; }
+            Tok::Close => { if let Some(c) = subshells.pop() { if !ps { cwd = c; } } continue; }
+        };
+        // `do cp a b`, `X=1 cp a b`: the command is the word after.
+        let env = |w: &str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let skip = words.iter().take_while(|w| w.as_deref().is_some_and(|w| matches!(w, "do" | "then" | "else" | "if" | "while" | "{" | "!") || env(w))).count();
+        let words = &words[skip..];
+        let Some(Some(first)) = words.first() else { continue };
+        let (mut kind, mut rest) = (first.to_ascii_lowercase(), &words[1..]);
+        let mut dir = cwd.clone(); // where this one command runs
+        if kind == "git" {
+            while let Some(f) = rest.first().and_then(|w| w.as_deref()).filter(|f| f.starts_with('-')) {
+                let val = matches!(f, "-C" | "-c");
+                if f == "-C" { dir = rest.get(1).and_then(|w| w.as_deref()).and_then(|p| resolve(dir.as_deref(), p)); }
+                rest = rest.get(1 + val as usize..).unwrap_or(&[]);
+            }
+            kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
+            rest = &rest[1..];
+        }
+        let kind = match kind.as_str() {
+            "cd" | "chdir" | "sl" | "set-location" => "cd",
+            "pushd" | "push-location" => "pushd",
+            "popd" | "pop-location" => { cwd = pushed.pop().flatten(); continue; }
+            "cp" | "copy-item" | "ci" => "cp",
+            "mv" | "move-item" | "mi" => "mv",
+            "rm" | "remove-item" | "del" | "ri" => "rm",
+            "touch" => "touch",
+            "sed" => "sed",
             _ => continue,
         };
-        let mut args: Vec<&str> = vec![];
-        let mut has_e = false;
-        for t in rest {
-            if t.starts_with('-') && t.len() > 1 { if kind == "sed" && (*t == "-e" || *t == "-f") { has_e = true; } continue; }
-            if t.starts_with('$') || t.contains(['>', '<', '`']) { continue; }
-            args.push(t);
+        // A bundle of sed's one-letter options, as in `-Ei`, `-ne`; after an `i` comes the backup's suffix.
+        let bundle = |f: &str, l: char| f.strip_prefix('-').is_some_and(|f| f.trim_start_matches(['n', 'E', 'r', 's', 'u', 'z']).starts_with(l));
+        if kind == "sed" && !rest.iter().flatten().any(|t| bundle(t, 'i') || t == "--in-place" || t.starts_with("--in-place=")) { continue; }
+        let mut args: Vec<&Word> = vec![];
+        let mut target: Option<&Word> = None; // given by name
+        let mut script = false;
+        let mut it = rest.iter();
+        while let Some(t) = it.next() {
+            let Some(f) = t.as_deref().filter(|f| f.starts_with('-') && f.len() > 1) else { args.push(t); continue };
+            let l = f.to_ascii_lowercase();
+            match (kind, l.as_str()) {
+                ("sed", _) if bundle(f, 'e') || bundle(f, 'f') || matches!(f, "--expression" | "--file") => { script = true; it.next(); }
+                ("sed", _) if f.starts_with("--expression=") || f.starts_with("--file=") => script = true,
+                ("cp" | "mv", "-destination") => target = it.next(),
+                ("cp" | "mv", _) if !ps && matches!(f, "-t" | "--target-directory") => target = it.next(),
+                ("touch", _) if matches!(f, "-d" | "-r" | "-t") => { it.next(); }
+                (_, "-erroraction" | "-ea" | "-filter" | "-include" | "-exclude") => { it.next(); }
+                _ => {}
+            }
         }
-        if kind == "sed" && !has_e && !args.is_empty() { args.remove(0); } // the script
-        if kind == "cp" || kind == "copy-item" || kind == "ci" { if let Some(l) = args.last() { out.push(l.to_string()); } continue; } // a copy changes only its target
-        out.extend(args.into_iter().map(|a| a.to_string()));
+        match kind {
+            "cd" | "pushd" => {
+                if kind == "pushd" { pushed.push(cwd.clone()); }
+                cwd = match args.last() { Some(Some(p)) => resolve(cwd.as_deref(), p), _ => None }; // `cd`, `cd -`, `cd $x`
+                continue;
+            }
+            "sed" if !script && !args.is_empty() => { args.remove(0); }
+            _ => {}
+        }
+        let mut names: Vec<String> = vec![];
+        if kind == "cp" || kind == "mv" {
+            let target = target.or_else(|| args.pop());
+            if kind == "mv" { names.extend(args.iter().filter_map(|a| (*a).clone())); } // a copy changes only its target
+            if let Some(Some(t)) = target {
+                // Into a folder: the files in it, when they are known; never all of a folder that is only `.`.
+                let dots = matches!(t.rsplit(['/', '\\']).next(), Some("." | ".."));
+                let into: Option<Vec<String>> = args.iter().map(|a| a.as_deref().filter(|a| !a.contains(['*', '?'])).and_then(|a| a.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()).filter(|n| !matches!(*n, "" | "." | "..")).map(|n| format!("{t}/{n}"))).collect();
+                match into { Some(v) if (dots || t.ends_with(['/', '\\'])) && !v.is_empty() => names.extend(v), _ if dots => {} _ => names.push(t.clone()) }
+            }
+        } else { names.extend(args.iter().filter_map(|a| (*a).clone())); }
+        for n in names {
+            if n.is_empty() || n.contains(['\n', '<', '>']) { continue; }
+            let Some(p) = resolve(dir.as_deref(), &n) else { continue };
+            // `/q` is a flag, `/dev/null` no file; a `:` that isn't the drive's is `Env:X`.
+            if p.starts_with('/') && !p.contains('.') || p.char_indices().any(|(i, c)| c == ':' && i != 1) { continue; }
+            out.push(p);
+        }
     }
-    out.retain(|p| !p.is_empty() && !p.starts_with(['-', '/']) || p.len() > 1 && p.as_bytes().get(1) == Some(&b':') || p.starts_with('/') && p.len() > 1 && p.contains('.'));
     out
 }
 
@@ -152,14 +329,73 @@ mod tests {
         assert_eq!(touched(&l, "D:/Proj"), vec!["src/a.rs", "b.md", "/tmp/n.ipynb"]);
     }
 
+    /// What one command touches, run in `cwd` (the transcript line's) by a chat of the project `F:\Project Beyond`.
+    fn sh(tool: &str, cwd: &str, cmd: &str) -> Vec<String> {
+        let mut l = tu(tool, json!({"command":cmd}));
+        if !cwd.is_empty() { l["cwd"] = json!(cwd); }
+        touched(&[l], "F:\\Project Beyond")
+    }
+    const ROOT: &str = "F:\\Project Beyond";
+
     #[test]
     fn guesses_bash() {
-        assert_eq!(command_paths("rm -rf a/b.txt && mv x.rs y.rs"), vec!["a/b.txt", "x.rs", "y.rs"]);
-        assert_eq!(command_paths("sed -i 's/a/b/' src/q.rs"), vec!["src/q.rs"]);
-        assert_eq!(command_paths("cp a.txt b.txt; ls src"), vec!["b.txt"]);
-        assert_eq!(command_paths("git rm old.rs"), vec!["old.rs"]);
-        assert!(command_paths("cargo build | tail -3").is_empty());
-        assert_eq!(command_paths("echo hi > out.txt"), Vec::<String>::new());
+        let t = |c: &str| sh("Bash", "", c);
+        assert_eq!(t("rm -rf a/b.txt && mv x.rs y.rs"), ["a/b.txt", "x.rs", "y.rs"]);
+        assert_eq!(t("sed -i 's/a/b/' src/q.rs"), ["src/q.rs"]);
+        assert_eq!(t("cp a.txt b.txt; ls src"), ["b.txt"]);
+        assert_eq!(t("git rm old.rs"), ["old.rs"]);
+        assert!(t("cargo build | tail -3").is_empty());
+        assert!(t("echo hi > out.txt").is_empty());
+    }
+
+    #[test]
+    fn shell_paths_start_at_the_commands_folder() {
+        // f156aae0: a scratch copy is not the repo's client/scene/default.level
+        assert_eq!(sh("Bash", "F:\\Project Beyond\\local\\scratch\\s3-2\\client", "cd \"F:/Project Beyond/local/scratch/s3-2\"; cp cabin.level client/scene/default.level"), ["local/scratch/s3-2/client/scene/default.level"]);
+        // no `cd`: the line's own folder
+        assert_eq!(sh("Bash", "F:\\Project Beyond\\client", "rm classes/a.rs ../docs/b.md"), ["client/classes/a.rs", "docs/b.md"]);
+        // fe8d00de: a worktree, by its Git Bash path
+        assert_eq!(sh("Bash", ROOT, "cd \"/f/Project Beyond/local/worktrees/s397\" && cp /tmp/fl.toml client/flight/Cargo.toml"), ["local/worktrees/s397/client/flight/cargo.toml"]);
+        // the chat's root is the worktree and it steps out to the main tree: another file
+        let mut l = tu("Bash", json!({"command":"rm a.rs; cd '/f/Project Beyond' && rm a.rs"}));
+        l["cwd"] = json!("F:\\Project Beyond--worktrees\\b1");
+        assert_eq!(touched(&[l], "F:\\Project Beyond--worktrees\\b1"), ["a.rs", "f:/project beyond/a.rs"]);
+        assert_eq!(sh("Bash", ROOT, "(cd client && rm a.rs); rm b.rs"), ["client/a.rs", "b.rs"], "a subshell's cd ends with it");
+        assert_eq!(sh("Bash", ROOT, "pushd client; rm a.rs; popd; rm b.rs; git -C game rm c.rs"), ["client/a.rs", "b.rs", "game/c.rs"]);
+        assert_eq!(sh("Bash", ROOT, "cd $W && rm a.rs \"F:/Project Beyond/b.rs\""), ["b.rs"], "an unknown folder: only full paths count");
+        assert_eq!(sh("Bash", ROOT, "for d in a b; do cd $d; rm x.rs; done"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unknown_target_names_nothing() {
+        // d5b8f5dc
+        assert_eq!(sh("Bash", ROOT, "S=local/scratch/s3-14; cp client/scene/default.level $S/scene/; cp -r client/classes $S/classes 2>/dev/null"), Vec::<String>::new());
+        assert_eq!(sh("Bash", ROOT, "cp $P/client.exe local/client.exe.before 2>/dev/null"), ["local/client.exe.before"]);
+        assert_eq!(sh("Bash", ROOT, "cp a.txt \"$(dirname \"$f\")/b c.txt\"; mv x.rs `pwd`/y.rs"), ["x.rs"]);
+        assert_eq!(sh("Bash", ROOT, "cp docs/a.txt client/; cd client; cp ../b.txt ."), ["client/a.txt", "client/b.txt"], "a copy into a folder changes one file of it");
+    }
+
+    #[test]
+    fn quoted_scripts_and_heredocs_are_not_files() {
+        // 22e6584f
+        assert_eq!(sh("Bash", ROOT, "f=local/NOTES.md; sed -i 's/the scratch client has none, so/the project has one (pak | rm x.rs)/; s/    halve exactly/ halve/' $f; sed -n 1p $f"), Vec::<String>::new());
+        assert_eq!(sh("Bash", ROOT, "sed -i 's/a client/b; rm c/' docs/x.md"), ["docs/x.md"]);
+        assert_eq!(sh("Bash", ROOT, "sed -Ei -e 's/a b/c/' -e \"s/$x y/z/\" docs/x.md"), ["docs/x.md"]);
+        assert_eq!(sh("Bash", ROOT, "python - <<'EOF'\n# don't\nrm no.rs\nEOF\nrm yes.rs"), ["yes.rs"]);
+        assert_eq!(sh("Bash", ROOT, "git commit -m \"$(cat <<'EOF'\nit's (one\nrm no.rs\nEOF\n)\" && rm yes.rs # don't rm no.rs"), ["yes.rs"]);
+    }
+
+    #[test]
+    fn git_bash_paths_and_spaces() {
+        assert_eq!(sh("Bash", ROOT, "rm '/f/Project Beyond/docs/My Notes.md' \"docs/b c.md\" docs/d\\ e.md"), ["docs/my notes.md", "docs/b c.md", "docs/d e.md"]);
+        assert_eq!(sh("Bash", ROOT, "rm -f /tmp/x.txt /d/other/y.txt"), ["/tmp/x.txt", "d:/other/y.txt"]);
+    }
+
+    #[test]
+    fn powershell_forms() {
+        assert_eq!(sh("PowerShell", ROOT, "Set-Location 'F:\\Project Beyond\\client'; Copy-Item \"C:\\a b\\x.exe\" target\\x.exe -Force -ErrorAction SilentlyContinue"), ["client/target/x.exe"]);
+        assert_eq!(sh("PowerShell", ROOT, "Copy-Item -Destination docs\\b.md -Path a.md; Copy-Item docs\\a.md $tmp -Force; if (Test-Path a) { Remove-Item a.rs,b.rs }"), ["docs/b.md", "a.rs", "b.rs"]);
+        assert_eq!(sh("PowerShell", ROOT, "Remove-Item Env:FOO -ErrorAction SilentlyContinue; $x = @'\nit's\nrm no.rs\n'@\nrm yes.rs"), ["yes.rs"]);
     }
 
     #[test]
