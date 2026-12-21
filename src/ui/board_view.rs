@@ -250,7 +250,7 @@ impl Ui {
                     let mut paused: Vec<u32> = auto.checks.get(&p.path).map(|m| m.iter().filter(|(_, c)| matches!(c.phase, crate::board::CheckPhase::Paused(_))).map(|(id, _)| *id).collect()).unwrap_or_default();
                     paused.sort();
                     if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
-                    if auto.pause.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started (after a restart the board doesn't start them by itself) and runs paused checks again.\nAlso starts steps in a stage with a failed or to-check step.").clicked() {
+                    if auto.pause.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started now (the board starts them by itself within a minute, but not one whose start didn't take, whose old chat stopped, or that sits in a stage with a failed or to-check step) and runs paused checks again.").clicked() {
                         if !stuck.is_empty() { self.b.board_start_many(&p.path, stuck, mode.clone(), model.clone()); }
                         for id in paused { self.b.board_check_rerun(&p.path, id); }
                     }

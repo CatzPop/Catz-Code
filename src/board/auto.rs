@@ -128,8 +128,10 @@ pub struct AutoMem {
     pub held: Vec<Held>,
     /// Limit-stopped steps, by step id.
     resume: std::collections::HashMap<u32, Resume>,
-    /// Steps that just became startable and weren't acted on yet: their ids, and when they were first seen.
+    /// Steps that are startable and weren't acted on yet: their ids, and when this set was first seen.
     advance: Option<(Vec<u32>, f64)>,
+    /// Steps auto-advance asked to start that still read as ready (memory only): tried once; one whose start didn't take waits for Resume.
+    tried: std::collections::HashSet<u32>,
     /// Steps whose chat was seen working and hasn't been gated since (kept over a restart: a chat that finished while the dashboard was
     /// closed is still checked; one whose check already fired isn't in it, so it isn't checked again).
     worked: std::collections::HashSet<u32>,
@@ -223,7 +225,8 @@ impl AutoMem {
 pub enum AutoAct { Start(Vec<Held>), Continue(u32) }
 
 /// One look at a board. `auto` = its auto-advance toggle; `pause` = what the limits say; `overridden` = "Start now anyway" was pressed.
-/// - Auto-advance fires on the edge: only when this run saw the current stage move forward. The first look just records where the board is.
+/// - Auto-advance starts every ready step that has no chat once the board has looked the same for `ADVANCE_SETTLE_MS` (also the ones that
+///   were ready before the toggle went on or the dashboard restarted). The first look of a run just records where the board is.
 /// - Held steps (auto-advance, or a start clicked while paused) are returned once, when nothing is paused.
 /// - A limit-stopped chat is continued once, after the reset that was showing when it stopped; a stop with no such reset waits for the user.
 pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap<u32, Task>, auto: bool, pause: Option<Pause>, overridden: bool, now: f64) -> Vec<AutoAct> {
@@ -236,23 +239,22 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting));
     // ...and a start that was about to happen before the check began doesn't count any more: it waits out the settle time again afterwards.
     if gating { settled = false; mem.advance = None; }
+    // A tried step that started (or got locked again) is forgotten: if it is ever ready with no chat again, it may be started again.
+    // Switching the toggle off and on again tries them all once more.
+    mem.tried.retain(|id| auto && now_state.get(id) == Some(&T::Ready));
     if mem.baseline && auto && !gating {
-        // Just startable: to do with every need done now, and waiting at the last look (or new on the board, in a stage that is new as a whole:
-        // a step added to a stage that already began is never started by itself).
-        let cand: Vec<u32> = b.steps.iter().map(|x| x.id).filter(|id| now_state.get(id) == Some(&T::Ready) && match mem.prev.get(id) {
-            Some(p) => *p == T::Waiting,
-            None => b.stage_of(*id).is_some_and(|i| b.stages[i].steps.iter().all(|o| o == id || !mem.prev.contains_key(o))),
-        }).collect();
+        // Startable: to do with every need done and no chat yet (a step whose chat stopped while it was still [ ] is the user's to look at),
+        // not queued or tried already, and not in a stage with a failed or to-check task (the user's to sort out first; it is picked up
+        // as soon as that is sorted out).
+        let cand: Vec<u32> = b.steps.iter().map(|x| x.id).filter(|id| tasks.get(id).is_some_and(|t| t.state == T::Ready && t.session.is_none())
+            && !mem.tried.contains(id) && !mem.held.iter().any(|h| h.id == *id)
+            && b.stage_of(*id).is_some_and(|i| !b.stages[i].steps.iter().any(|o| matches!(state(*o), Some(T::Failed | T::Check))))).collect();
         if !cand.is_empty() {
             // Same set as last look? Else the settle time starts over.
             let since = match &mem.advance { Some((ids, t)) if *ids == cand => *t, _ => { mem.advance = Some((cand.clone(), now)); now } };
             if now - since < ADVANCE_SETTLE_MS { settled = false; }
             else {
-                for id in cand {
-                    // A stage with a failed or to-check task is the user's to sort out first.
-                    let sorted_out = b.stage_of(id).is_some_and(|i| !b.stages[i].steps.iter().any(|o| matches!(state(*o), Some(T::Failed | T::Check))));
-                    if sorted_out { mem.hold(Held { id, auto: true, mode: None, model: None, at: queue_time(pause) }); }
-                }
+                for id in cand { mem.tried.insert(id); mem.hold(Held { id, auto: true, mode: None, model: None, at: queue_time(pause) }); }
             }
         }
     }

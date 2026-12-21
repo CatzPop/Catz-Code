@@ -925,7 +925,7 @@ function boardTab(m) {
   const curStage = b.current != null ? b.stages[b.current] : null;
   const ready = curStage ? curStage.steps.filter(s => s.state === "ready" && !stepStarting[b.path + "#" + s.id]) : [];
   if (left) {
-    const ctl = el("div", "bctl"); const sw = el("div", "sw"), tx = el("div", "tx"); tx.append(el("b", null, "Runs by itself"), el("small", null, b.auto ? "On: when a stage is done, the next one starts." : "Off: you start each stage."));
+    const ctl = el("div", "bctl"); const sw = el("div", "sw"), tx = el("div", "tx"); tx.append(el("b", null, "Runs by itself"), el("small", null, b.auto ? "On: every ready step starts by itself." : "Off: you start each stage."));
     const tg = el("button", "tog" + (b.auto ? " on" : "")); tg.setAttribute("aria-label", "Runs by itself"); tg.onclick = () => { tg.disabled = true; act("/api/board", Object.assign(bopt(), { op: "auto", on: !b.auto }), b.auto ? "The board waits for you now" : "The board runs by itself now"); };
     sw.append(tx, tg); ctl.append(sw);
     const o = el("div", "bopts"); o.append(selects(state.models, prefs.bmodel || "", v => { prefs.bmodel = v; savePrefs(); }), selects(state.modes, prefs.bmode || "auto", v => { prefs.bmode = v; savePrefs(); })); o.style.marginTop = "10px"; ctl.append(o);

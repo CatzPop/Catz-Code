@@ -96,11 +96,34 @@ Needs: none
     check("needs: only what has its needs done is ready", [1, 3, 4, 5].map(|i| n0_t[&i].state) == [T::Ready, T::Waiting, T::Waiting, T::Ready]);
     let mut m = AutoMem::default();
     auto_step(&mut m, &n0, &n0_t, true, None, false, now);
-    check("needs: nothing moves while nothing finished", auto_step(&mut m, &n0, &n0_t, true, None, false, now + s).is_empty());
-    check("needs: step 1 done -> its dependant waits for the board to settle", auto_step(&mut m, &n1, &n1_t, true, None, false, now + s).is_empty());
-    let a = auto_step(&mut m, &n1, &n1_t, true, None, false, now + 2.0 * s);
+    // User, 2026-12-21: having to press Resume / Run board "for no reason". Steps already ready when the board is first seen start too.
+    check("needs: the steps ready from the start wait for the board to settle", auto_step(&mut m, &n0, &n0_t, true, None, false, now + s).is_empty());
+    check("...then start, though nothing finished", ids(&auto_step(&mut m, &n0, &n0_t, true, None, false, now + 2.0 * s)) == [1, 5]);
+    check("...once, though they still read as ready", auto_step(&mut m, &n0, &n0_t, true, None, false, now + 4.0 * s).is_empty());
+    check("needs: step 1 done -> its dependant waits for the board to settle", auto_step(&mut m, &n1, &n1_t, true, None, false, now + 4.0 * s).is_empty());
+    let a = auto_step(&mut m, &n1, &n1_t, true, None, false, now + 5.0 * s);
     check("...then starts alone while step 2 still runs, and not the step needing the whole stage", n1_t[&4].state == T::Waiting && ids(&a) == [3] && matches!(&a[0], A::Start(h) if h.iter().all(|h| h.auto)));
-    check("...once", auto_step(&mut m, &n1, &n1_t, true, None, false, now + 3.0 * s).is_empty());
+    check("...once", auto_step(&mut m, &n1, &n1_t, true, None, false, now + 6.0 * s).is_empty());
+    {
+        // A ready step whose start didn't take is tried once; switching the toggle off and on tries it again.
+        let mut m = AutoMem::default();
+        for k in 0..3 { auto_step(&mut m, &n0, &n0_t, true, None, false, now + k as f64 * s); }
+        check("needs: a start that didn't take isn't repeated", (3..6).all(|k| auto_step(&mut m, &n0, &n0_t, true, None, false, now + k as f64 * s).is_empty()));
+        auto_step(&mut m, &n0, &n0_t, false, None, false, now + 6.0 * s);
+        auto_step(&mut m, &n0, &n0_t, true, None, false, now + 7.0 * s);
+        check("...until the toggle goes off and on", ids(&auto_step(&mut m, &n0, &n0_t, true, None, false, now + 8.0 * s)) == [1, 5]);
+        // A [ ] step whose chat stopped reads as ready, but its chat is the user's to look at: never a second chat by itself.
+        let stopped_t = n0.tasks(chats(&[(1, C::Failed), (5, C::Finished)]));
+        let mut m = AutoMem::default();
+        check("needs: a ready step with a stopped chat isn't started again", stopped_t[&1].state == T::Ready && (0..4).all(|k| auto_step(&mut m, &n0, &stopped_t, true, None, false, now + k as f64 * s).is_empty()));
+        // Ready steps behind a failed step of their stage start once it is sorted out (no edge needed).
+        let hold = parse("# Stage 1: A\n## [~] 1. a\nFiles: a.rs\n## [ ] 2. b\nFiles: b.rs\n");
+        let (bad_t, fixed_t) = (hold.tasks(chats(&[(1, C::Failed)])), hold.tasks(chats(&[(1, C::Busy)])));
+        let mut m = AutoMem::default();
+        check("needs: a ready step beside a failed one waits", (0..4).all(|k| auto_step(&mut m, &hold, &bad_t, true, None, false, now + k as f64 * s).is_empty()));
+        auto_step(&mut m, &hold, &fixed_t, true, None, false, now + 4.0 * s);
+        check("...and starts once the failed one is running again", ids(&auto_step(&mut m, &hold, &fixed_t, true, None, false, now + 5.0 * s)) == [2]);
+    }
     let cyc = parse("# Stage 1: A
 ## [x] 1. a
 ## [ ] 2. b
@@ -122,7 +145,7 @@ Needs: 2
         auto_step(&mut m, &b, &eve, true, None, false, now);
         check("not-before: nothing starts the day before", auto_step(&mut m, &b, &eve, true, None, false, now + 2.0 * s).is_empty() && m.held.is_empty());
         check("not-before: on the day it waits for the board to settle", auto_step(&mut m, &b, &day, true, None, false, now + 3.0 * s).is_empty());
-        check("...then starts by itself", ids(&auto_step(&mut m, &b, &day, true, None, false, now + 4.0 * s)) == [2]);
+        check("...then starts by itself (with the undated step 3, ready all along)", ids(&auto_step(&mut m, &b, &day, true, None, false, now + 4.0 * s)) == [2, 3]);
         check("not-before: a date that can't be read is a board error and starts nothing", { let bad = parse("## [ ] 1. a\nNot-before: 2026-02-30\n"); !bad.errors.is_empty() && auto_step(&mut AutoMem::default(), &bad, &bad.tasks(|_| None), true, None, false, now).is_empty() });
     }
 
@@ -151,8 +174,10 @@ Files: `ui.rs` if needed
     let f1_t = f1.tasks(|_| None);
     let mut m = AutoMem::default();
     auto_step(&mut m, &f0, &f0_t, true, None, false, now);
-    auto_step(&mut m, &f1, &f1_t, true, None, false, now);
-    let a = auto_step(&mut m, &f1, &f1_t, true, None, false, now + s);
+    auto_step(&mut m, &f0, &f0_t, true, None, false, now + s);
+    check("files: the steps no one holds start", ids(&auto_step(&mut m, &f0, &f0_t, true, None, false, now + 2.0 * s)) == [3, 5]);
+    auto_step(&mut m, &f1, &f1_t, true, None, false, now + 2.0 * s);
+    let a = auto_step(&mut m, &f1, &f1_t, true, None, false, now + 3.0 * s);
     check("files: the holder done -> the held step starts by itself, alone", ids(&a) == [2]);
     let f2 = fb(['x', '~', ' ']);
     let f2_t = f2.tasks(chats(&[(3, C::Failed)]));
