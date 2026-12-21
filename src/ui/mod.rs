@@ -592,11 +592,7 @@ impl Ui {
                 self.pane_head(ui, "Terminal", |_, ui| { ui.label(RichText::new(&name).size(12.0).color(DIM)); });
                 egui::Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| { let out = terminal_view::show(ui, &mut cx.st.terms, &p, &name); cx.acts.extend(out); });
             }
-            Sel::Git(p) => {
-                let title = { let p = self.git_project(snap, &p); snap.projects.iter().find(|x| x.path == p).map_or("Git".to_string(), |x| format!("Git · {}", x.name)) };
-                self.pane_head(ui, &title, |_, _| {});
-                self.git_view(ui, snap, &p);
-            }
+            Sel::Git(p) => self.git_view(ui, snap, &p),
             Sel::Tab(id, t) => {
                 let name = cx.snap.sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "(untitled chat)".into());
                 self.pane_head(ui, t.label(), |me, ui| { if ui.add(egui::Label::new(RichText::new(&name).size(12.0).color(DIM)).truncate().selectable(false).sense(Sense::click())).on_hover_text("Open this chat").clicked() { me.pane_open = Some(Sel::Session(id.clone())); } });
