@@ -1,5 +1,6 @@
 // An open chat: its feed, pending permission/question cards, the HUD and the "now" card.
 use super::*;
+use crate::transcript::FeedItem;
 
 impl Ui {
     // ---------- session detail ----------
@@ -262,6 +263,8 @@ impl Ui {
         let live_file = cx.st.code_live.get(id).filter(|l| working && crate::ui::code_view::writes_file(l)).cloned();
         if live_file.is_none() && !cx.st.code_live.contains_key(id) { cx.st.code.forget_typed(id); }
         let cwd = s.as_ref().map(|s| s.cwd.clone()).unwrap_or_default();
+        // Not `asking_you`: that is also true after a finished turn that ended on a question.
+        let under_way = working || chat.as_ref().is_some_and(|c| !c.pending.is_empty()) || s.as_ref().is_some_and(|s| s.wait == Wait::Ok);
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(Margin { left: 18, right: 10, top: 4, bottom: 0 })).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(("feed", id)).stick_to_bottom(true).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                 ui.set_width(ui.available_width() - 8.0);
@@ -283,6 +286,12 @@ impl Ui {
                 let mut seen: Option<(usize, usize)> = None;
                 let on_screen = |y: f32, h: f32| y < viewport.max.y && y + h > viewport.min.y;
                 let keep = |i: usize| sel.is_some_and(|(lo, hi)| (lo..=hi).contains(&i));
+                // Finished runs of tool steps are one line each (a click opens it).
+                let failed = failed_steps(snap, id);
+                let folds = folds(&feed.feed, &failed, &self.steps_open, under_way);
+                let mut next_fold = folds.iter().peekable();
+                let mut fold: Option<&Fold> = None;
+                let secs_of = |m: &FeedItem| m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied();
                 let note = |i: usize, s: &mut Option<(usize, usize)>| *s = Some(s.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
                 for (i, m) in feed.feed.iter().enumerate() {
                     let (is_tool, is_user) = (matches!(m.kind, FeedKind::Tool), matches!(m.kind, FeedKind::User));
@@ -291,7 +300,25 @@ impl Ui {
                     let side_reply = m.done && m.kind == FeedKind::Claude && prev_user;
                     if i > 0 { ui.add_space(if is_tool && prev_tool { 0.0 } else if side_reply { 10.0 } else if is_user || prev_user { 22.0 } else { 10.0 }); }
                     (prev_tool, prev_user) = (is_tool, is_user);
-                    let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); let secs = m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied();
+                    // Every item uses up two automatic ids, drawn or not: folding a run must not change the ids of the rows after it
+                    // (a text selection there would be lost).
+                    if fold.is_some_and(|f| !f.run.contains(&i)) { fold = None; }
+                    match next_fold.next_if(|f| f.run.start == i) {
+                        Some(f) => {
+                            fold = Some(f);
+                            let first = f.run.clone().find_map(|k| feed.feed[k].tool_id.as_deref()).unwrap_or_default();
+                            let text = || fold_text(&f.done.iter().map(|&k| (feed.feed[k].text.as_str(), secs_of(&feed.feed[k]))).collect::<Vec<_>>());
+                            let r = fold_line(ui, egui::Id::unique(("steps", self.cur_pane, id, first)), text, f.open, maxw);
+                            if r.clicked() {
+                                for t in f.run.clone().filter_map(|k| feed.feed[k].tool_id.as_ref()) { if f.open { self.steps_open.remove(t); } else { self.steps_open.insert(t.clone()); } }
+                                // At the end of the feed the view sticks there, and the opened steps would push the line out of sight.
+                                ui.scroll_to_rect(r.rect, None);
+                            }
+                        }
+                        None => ui.skip_ahead_auto_ids(1),
+                    }
+                    if fold.is_some_and(|f| !f.open && f.done.contains(&i)) { ui.skip_ahead_auto_ids(1); nodes.push(None); continue; }
+                    let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); let secs = secs_of(m);
                         (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user, secs.map(f64::to_bits)).hash(&mut h); h.finish() };
                     // Known height and well outside the viewport: reserve the space instead of laying it out (and parsing its Markdown) every frame.
                     let y = ui.cursor().top() - origin;
@@ -306,7 +333,7 @@ impl Ui {
                     let out = ui.push_id(i, |ui| { if hide { ui.set_clip_rect(egui::Rect::EVERYTHING); ui.set_opacity(0.0); ui.disable(); } match m.kind {
                         FeedKind::User => { term_user(ui, &m.text, maxw); None }
                         FeedKind::Claude => { self.claude_text(ui, &m.text, maxw); None }
-                        FeedKind::Tool => { term_tool(ui, &m.text, m.done, working, m.tool_id.as_ref().and_then(|t| chat.as_ref().and_then(|c| c.tool_secs.get(t))).copied(), maxw); None }
+                        FeedKind::Tool => { let bad = m.tool_id.as_deref().is_some_and(|t| failed.contains(t)); term_tool(ui, &m.text, m.done, bad, working, secs_of(m), if fold.is_some() { TEXT_X + 10.0 } else { 0.0 }, maxw); None }
                     } });
                     if on_screen(y, out.response.rect.height()) { note(i, &mut seen); }
                     let (node, top) = (out.inner, out.response.rect.min);
@@ -590,14 +617,21 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
     });
 }
 
-/// Terminal look: one tool step as `  ⎿ Verb detail`, with ✓ when done and a blinking dot while it runs.
-fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Option<f64>, maxw: f32) {
+/// Tool ids of the chat's steps known to have failed: its edits and its commands (the feed doesn't say, so a failed read or search isn't known).
+fn failed_steps<'a>(snap: &'a Snapshot, id: &str) -> HashSet<&'a str> {
+    let code = snap.code.get(id).into_iter().flat_map(|v| v.iter()).filter(|e| e.state == crate::code::State::Failed).map(|e| e.tool_id.as_str());
+    let console = snap.console.get(id).into_iter().flat_map(|v| v.iter()).filter(|e| matches!(e.state, crate::console::State::Failed(_))).map(|e| e.tool_id.as_str());
+    code.chain(console).collect()
+}
+
+/// Terminal look: one tool step as `  ⎿ Verb detail`, with ✓ when done (✕ = it failed) and a blinking dot while it runs. `indent`: under a fold line.
+fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, failed: bool, working: bool, secs: Option<f64>, indent: f32, maxw: f32) {
     let (col, verb) = tool_style(text);
     let running = !done && working;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(maxw, 18.0), Sense::hover());
     let p = ui.painter().clone();
     let f = egui::FontId::monospace(12.5);
-    let mut x = rect.left() + 4.0;
+    let mut x = rect.left() + 4.0 + indent;
     let g = p.layout_no_wrap("⎿ ".into(), f.clone(), *DIM2);
     let y = rect.center().y;
     p.galley(egui::Pos2::new(x, y - g.size().y / 2.0), g.clone(), *DIM2); x += g.size().x;
@@ -615,10 +649,85 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, working: bool, secs: Opt
     p.galley(egui::Pos2::new(x, y - dg.size().y / 2.0), dg, *DIM);
     if let Some(g) = tg { p.galley(egui::Pos2::new(rect.right() - 20.0 - g.size().x, y - g.size().y / 2.0), g, *DIM2); }
     let r = egui::Pos2::new(rect.right() - 10.0, y);
-    if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", egui::FontId::proportional(12.0), OK); }
+    if failed { let d = 3.5; for s in [1.0, -1.0] { p.line_segment([r + Vec2::new(-d, -d * s), r + Vec2::new(d, d * s)], Stroke::new(1.5, BAD)); } }
+    else if done { p.text(r, egui::Align2::CENTER_CENTER, "✓", egui::FontId::proportional(12.0), OK); }
     else if running { if blink(ui, rect) { p.circle_filled(r, 3.0, TERM_ACC); } }
     resp.on_hover_text(text);
 }
+
+/// A run of neighbouring tool steps folded into one line: `run` = the feed indexes it spans, `done` = the finished, successful steps the
+/// line stands for (hidden while it is closed). Failed and unfinished steps of the run always show under it.
+#[derive(Clone, Debug, PartialEq)]
+struct Fold { run: std::ops::Range<usize>, done: Vec<usize>, open: bool }
+
+/// The folds of a feed, in order. A run with fewer than two finished ok steps stays as it is. So does the last run of a turn that is
+/// `under_way`: its steps show as they come and fold when the turn ends or the next run begins. `failed` / `open` hold tool ids
+/// (feed indexes shift): a run is open when any of its steps is in `open`.
+fn folds(feed: &[FeedItem], failed: &HashSet<&str>, open: &HashSet<String>, under_way: bool) -> Vec<Fold> {
+    let mut out = vec![];
+    let last = if under_way { feed.iter().rposition(|m| m.kind == FeedKind::Tool || turn_start(m)).filter(|&i| feed[i].kind == FeedKind::Tool) } else { None };
+    let mut i = 0;
+    while i < feed.len() {
+        let start = i;
+        while i < feed.len() && feed[i].kind == FeedKind::Tool { i += 1; }
+        if i == start { i += 1; continue; }
+        if last.is_some_and(|l| (start..i).contains(&l)) { continue; }
+        let id = |k: usize| feed[k].tool_id.as_deref();
+        let done: Vec<usize> = (start..i).filter(|&k| feed[k].done && id(k).is_some_and(|t| !failed.contains(t))).collect();
+        if done.len() >= 2 { out.push(Fold { run: start..i, done, open: (start..i).any(|k| id(k).is_some_and(|t| open.contains(t))) }); }
+    }
+    out
+}
+
+/// A message that starts a turn (`done` on one marks an aside, sent while Claude was working).
+fn turn_start(m: &FeedItem) -> bool { m.kind == FeedKind::User && !m.done }
+
+/// What a fold line says about its steps: "Edited 2 files, ran 1 command · 15s". Kinds in the order they first came; a file read or
+/// edited twice counts once. The time only when it is known for every step.
+fn fold_text(steps: &[(&str, Option<f64>)]) -> String {
+    use crate::transcript::{tool_cat, ToolCat};
+    let mut kinds: Vec<(ToolCat, Vec<&str>)> = vec![];
+    for (text, _) in steps {
+        let (name, detail) = text.split_once(": ").unwrap_or((text, ""));
+        let cat = if name == "run" { ToolCat::Command } else { tool_cat(text) }; // `run`: the terminal MCP server's command tool
+        let k = match kinds.iter().position(|k| k.0 == cat) { Some(k) => k, None => { kinds.push((cat, vec![])); kinds.len() - 1 } };
+        if matches!(cat, ToolCat::Read | ToolCat::Edit) && !detail.is_empty() && kinds[k].1.contains(&detail) { continue; }
+        kinds[k].1.push(detail);
+    }
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let times = |n: usize| if n == 1 { "once".to_string() } else { format!("{n} times") };
+    let parts: Vec<String> = kinds.iter().map(|(cat, v)| { let n = v.len(); match cat {
+        ToolCat::Read => format!("read {n} file{}", s(n)), ToolCat::Edit => format!("edited {n} file{}", s(n)), ToolCat::Command => format!("ran {n} command{}", s(n)),
+        ToolCat::Search => format!("searched {}", times(n)), ToolCat::Web => format!("used the web {}", times(n)), ToolCat::Agent => format!("sent {n} agent{}", s(n)),
+        ToolCat::Other => format!("{n} other step{}", s(n)),
+    } }).collect();
+    let mut t = parts.join(", ");
+    if let Some(c) = t.get(..1).map(str::to_uppercase) { t.replace_range(..1, &c); }
+    if let Some(sum) = steps.iter().map(|x| x.1).sum::<Option<f64>>() { t.push_str(&format!("  ·  {}", fmt_secs(sum))); }
+    t
+}
+
+/// The line of a folded run, 30 px high: a triangle and what the steps were. `id` is its own, so a click survives the feed shifting.
+fn fold_line(ui: &mut egui::Ui, id: egui::Id, text: impl FnOnce() -> String, open: bool, maxw: f32) -> egui::Response {
+    let (row, _) = ui.allocate_exact_size(Vec2::new(maxw, FOLD_H), Sense::hover());
+    let left = row.left() + TEXT_X;
+    if !ui.is_rect_visible(row) { return ui.interact(egui::Rect::from_min_size(egui::pos2(left - 9.0, row.top()), Vec2::new(60.0, FOLD_H)), id, Sense::click()); }
+    let mut job = egui::text::LayoutJob::simple_singleline(text(), egui::FontId::proportional(13.5), *DIM);
+    job.wrap = egui::text::TextWrapping { max_width: (row.right() - left - 22.0).max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    let hit = egui::Rect::from_min_max(egui::pos2(left - 9.0, row.top()), egui::pos2(left + 13.0 + g.size().x + 9.0, row.bottom()));
+    let resp = ui.interact(hit, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if resp.hovered() { p.rect_filled(hit, 7.0, PANEL); }
+    let c = egui::pos2(left + 3.0, row.center().y);
+    let tri = if open { [Vec2::new(-4.5, -2.5), Vec2::new(4.5, -2.5), Vec2::new(0.0, 3.0)] } else { [Vec2::new(-2.5, -4.5), Vec2::new(3.0, 0.0), Vec2::new(-2.5, 4.5)] };
+    p.add(egui::Shape::convex_polygon(tri.map(|v| c + v).to_vec(), *DIM, Stroke::NONE));
+    p.galley(egui::pos2(left + 13.0, row.center().y - g.size().y / 2.0), g, *DIM);
+    resp.on_hover_text(if open { "Hide these steps" } else { "Show these steps" })
+}
+/// Height of a fold line, and where the text of a reply starts (after its bullet).
+const FOLD_H: f32 = 30.0;
+const TEXT_X: f32 = 19.0;
 
 /// Is a turn under way? Our own chat's turn state wins (`chat_busy`); the session's level only stands in without one
 /// (outside chats, or before the feed is loaded). A finished step chat whose check is running is `Level::Busy` ("Checking")
@@ -637,6 +746,39 @@ mod tests {
         assert!(turn_running(None, Some((true, Level::Busy))), "outside chat working");
         assert!(!turn_running(None, Some((false, Level::Busy))));
         assert!(!turn_running(None, None));
+    }
+    fn item(kind: FeedKind, text: &str, id: &str, done: bool) -> FeedItem { FeedItem { kind, text: text.into(), ts: 0.0, tool_id: (!id.is_empty()).then(|| id.to_string()), done } }
+    fn tool(id: &str, done: bool) -> FeedItem { item(FeedKind::Tool, "Bash: x", id, done) }
+    fn user() -> FeedItem { item(FeedKind::User, "go", "", false) }
+    fn say() -> FeedItem { item(FeedKind::Claude, "ok", "", false) }
+    #[test]
+    fn steps_fold_two_or_more_finished() {
+        let none = HashSet::new();
+        let feed = [user(), tool("a", true), say(), tool("b", true), tool("c", true), tool("d", true), tool("e", false), say()];
+        let f = folds(&feed, &HashSet::from(["c"]), &none, false);
+        assert_eq!(f, [Fold { run: 3..7, done: vec![3, 5], open: false }], "a lone step stays; the failed and the unfinished one show");
+        assert!(folds(&feed, &HashSet::from(["b", "c"]), &none, false).is_empty(), "one ok step left: nothing to fold");
+        assert!(folds(&feed, &HashSet::new(), &HashSet::from(["e".to_string()]), false)[0].open, "any step of the run opens it");
+        assert!(folds(&[], &HashSet::new(), &none, true).is_empty());
+    }
+    #[test]
+    fn last_run_stays_open_while_the_turn_runs() {
+        let none = HashSet::new();
+        let mut feed = vec![user(), tool("a", true), tool("b", true), say(), tool("c", true), tool("d", true), say()];
+        let runs = |feed: &[FeedItem], under_way| folds(feed, &HashSet::new(), &none, under_way).iter().map(|f| f.run.clone()).collect::<Vec<_>>();
+        assert_eq!(runs(&feed, true), [1..3], "text after it doesn't end the turn");
+        assert_eq!(runs(&feed, false), [1..3, 4..6]);
+        feed.push(item(FeedKind::User, "also this", "", true));
+        assert_eq!(runs(&feed, true), [1..3], "an aside doesn't start a turn");
+        feed.push(user());
+        assert_eq!(runs(&feed, true), [1..3, 4..6], "a new turn without steps yet: the old ones stay folded");
+    }
+    #[test]
+    fn fold_line_says_what_ran() {
+        assert_eq!(fold_text(&[("Read: src/main.rs", Some(0.4)), ("Grep: biome in src/", Some(1.2))]), "Read 1 file, searched once  ·  1.6s");
+        assert_eq!(fold_text(&[("Edit: src/main.rs", Some(2.8)), ("Bash: cargo test", Some(12.3))]), "Edited 1 file, ran 1 command  ·  15s");
+        assert_eq!(fold_text(&[("Read: a", Some(1.0)), ("Read: a", None), ("Read: b", Some(1.0)), ("Glob: *", None), ("Grep: x", None)]), "Read 2 files, searched 2 times", "no time unless every step has one");
+        assert_eq!(fold_text(&[("run: cargo test", None), ("Skill", None), ("TodoWrite", None), ("WebFetch: u", None), ("Agent: a", None)]), "Ran 1 command, 2 other steps, used the web once, sent 1 agent");
     }
     #[test]
     fn answers_share_even_columns() {
