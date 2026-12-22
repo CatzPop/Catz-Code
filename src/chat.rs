@@ -183,7 +183,18 @@ pub struct Chat {
     /// Tokens of the turn under way (kept after it ends until the next one starts).
     pub turn_tokens: TurnTokens,
     pub pending: Vec<Pending>,
+    /// Messages waiting for the turn to end, saved in `hosts/<host_id>.queue` (`save_queue` after every change), so a restart keeps them.
     pub queue: VecDeque<Value>,
+    /// Queued messages on their way to the host, with the number of their stdin line: gone from here once the host has them (`delivered`).
+    sending: VecDeque<(u64, Value)>,
+    /// What an earlier dashboard left in `sending`: it may have reached Claude, so it is handed back instead of sent.
+    leftover: Vec<Value>,
+    /// The queue went to another process (`take_queue`): who took it looks after the saved file.
+    queue_moved: bool,
+    /// The saved queue couldn't be read at reattach (locked): the outbox must not write over it.
+    queue_unread: bool,
+    /// Stdin lines written so far. The client numbers them the same way (`ClientMsg::Stdin.seq`, from 1 in sending order).
+    lines: u64,
     pub started_at: f64,
     pub permission_mode: String,
     pub model: Option<String>,
@@ -201,8 +212,9 @@ pub struct Chat {
     answered: HashSet<String>,
     stderr: String,
     stopping: bool,
-    /// To the connection thread (stdin lines, kill). Sending never does IO, so it is fine under the chat lock. None = ended.
-    out: Option<Sender<ClientMsg>>,
+    /// To the outbox thread (`run_outbox`). Sending never does IO, so it is fine under the chat lock. None = ended.
+    /// The only sender: the outbox ends when this one goes, so never clone it.
+    out: Option<Sender<Out>>,
     /// The host's own id (`hosts/<host_id>.json`), fixed for its life; not the session id, which can be remapped.
     host_id: String,
     host_pid: u32,
@@ -223,6 +235,35 @@ pub struct Chats { pub map: Arc<Mutex<HashMap<String, ChatRef>>> }
 /// Called as `(old_id, new_id)` when Claude's init message reports a different session id than we started with.
 pub type OnRemap = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Messages Claude never got, or may not have got. Also what `hosts/<host_id>.queue` holds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Unsent {
+    #[serde(default)] pub session_id: String,
+    /// Never sent (message contents, oldest first).
+    #[serde(default)] pub queue: Vec<Value>,
+    /// Given to the connection, but the host hasn't said it has them: they may have reached Claude. Older than `queue`.
+    #[serde(default)] pub sending: Vec<Value>,
+}
+impl Unsent { pub fn is_empty(&self) -> bool { self.queue.is_empty() && self.sending.is_empty() } }
+/// Called (no locks held) with messages that will not be sent, to give them back to the user. false = not taken (quitting):
+/// the saved file then stays for the next start.
+pub type OnUnsent = Arc<dyn Fn(&Unsent) -> bool + Send + Sync>;
+
+/// What a chat gives its outbox thread, in order.
+enum Out { Msg(ClientMsg), Queue(Unsent) }
+
+/// A chat's outbox: saves the queue and passes messages on to the connection, in the order they came, so a queued message is
+/// marked as `sending` on disk before its line goes out. Ends when the chat has ended and everything is through.
+/// `unread`: the file holds an earlier queue nobody could read; nothing is saved until that one is out of the way. Returned: it still isn't.
+fn run_outbox(rx: std::sync::mpsc::Receiver<Out>, to: Sender<ClientMsg>, dir: &Path, host_id: &str, mut unread: bool) -> bool {
+    for o in rx {
+        match o {
+            Out::Msg(m) => { let _ = to.send(m); }
+            Out::Queue(u) => { unread = unread && !set_queue_aside(dir, host_id); if !unread { write_queue(dir, host_id, &u); } }
+        }
+    }
+    unread && !set_queue_aside(dir, host_id)
+}
 pub struct StartOpts {
     pub session_id: String, pub resume: bool, pub cwd: String, pub name: Option<String>, pub permission_mode: String, pub model: Option<String>,
     /// `--effort` level (low|medium|high|xhigh|max); None = Claude Code's default.
@@ -238,6 +279,7 @@ pub struct StartOpts {
     /// User-scope MCP servers this chat must not start (`mcp::denied`), passed as a `--settings` file.
     pub deny_mcp: Vec<String>,
     pub on_remap: Option<OnRemap>,
+    pub on_unsent: Option<OnUnsent>,
 }
 
 /// What the dashboard saves next to a host's files (`hosts/<host_id>.chat.json`), so a restarted dashboard knows
@@ -286,7 +328,48 @@ fn tally_result(dir: &Path, id: &str, m: &Value) -> bool {
     }
     crate::anthropic::cap_reached()
 }
-/// Every file the dashboard or the host keeps for host `id` (the host removes `<id>.json` itself when it ends).
+pub fn queue_path(dir: &Path, id: &str) -> PathBuf { dir.join(format!("{id}.queue")) }
+/// A few tries, 50 ms apart: a virus scanner or indexer can hold a file for a moment. Short, because a `{kill}` waits behind a save.
+fn few_tries<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..4 { match f() { Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)), r => return r } }
+    f()
+}
+/// Save what host `id`'s chat still has to send; nothing = no file. A save that fails removes the file: an old one could send a message twice.
+pub fn write_queue(dir: &Path, id: &str, u: &Unsent) {
+    if u.is_empty() { return remove_queue(dir, id); }
+    let data = serde_json::to_vec(u).unwrap_or_default();
+    if let Err(e) = few_tries(|| write_atomic(&queue_path(dir, id), &data)) { eprintln!("chat host {id}: the queue could not be saved: {e}"); remove_queue(dir, id); }
+}
+pub fn remove_queue(dir: &Path, id: &str) {
+    if let Err(e) = few_tries(|| std::fs::remove_file(queue_path(dir, id))) { if e.kind() != std::io::ErrorKind::NotFound { eprintln!("chat host {id}: the saved queue could not be removed: {e}"); } }
+}
+/// The saved queue of host `id` (none = empty). A damaged file is moved aside (`<id>.queue.bad-<ms>`).
+/// Err = the file is still there and can't be used now (locked): it must not be written over or removed (`set_queue_aside`).
+fn read_queue(dir: &Path, id: &str) -> Result<Unsent, String> {
+    let p = queue_path(dir, id);
+    let e = match few_tries(|| std::fs::read(&p)) {
+        Ok(b) => match serde_json::from_slice::<Unsent>(&b) {
+            Ok(u) => return Ok(u),
+            Err(e) => match std::fs::rename(&p, dir.join(format!("{id}.queue.bad-{}", now_ms() as u64))) { Ok(()) => { eprintln!("chat host {id}: the saved queue is damaged ({e}), moved aside"); return Ok(Unsent::default()); } Err(e) => e },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unsent::default()),
+        Err(e) => e,
+    };
+    eprintln!("chat host {id}: the saved queue can't be read now: {e}");
+    Err(e.to_string())
+}
+/// Give a saved queue that couldn't be read a name of its own (`<id>-<ms>.queue`, no host), so the next start hands it back (`dead_queues`).
+fn set_queue_aside(dir: &Path, id: &str) -> bool {
+    match std::fs::rename(queue_path(dir, id), dir.join(format!("{id}-{}.queue", now_ms() as u64))) { Ok(()) => true, Err(e) => e.kind() == std::io::ErrorKind::NotFound }
+}
+/// Saved queues of hosts that are gone (no `<id>.json`; call after `scan_hosts`): host id and what was left.
+pub fn dead_queues(dir: &Path) -> Vec<(String, Unsent)> {
+    dir_files(dir).iter().filter_map(|n| n.strip_suffix(".queue")).filter(|id| !chathost::info_path(dir, id).exists())
+        .filter_map(|id| Some((id.to_string(), read_queue(dir, id).ok()?))).collect()
+}
+
+/// Every file the dashboard or the host keeps for host `id` (the host removes `<id>.json` itself when it ends), except its
+/// `<id>.queue`: that holds messages you wrote, and goes only once they are sent or handed back (`dead_queues`).
 fn remove_host_files(dir: &Path, id: &str) {
     for p in [chathost::info_path(dir, id), chathost::log_path(dir, id), chathost::err_path(dir, id), chathost::exit_path(dir, id), chat_path(dir, id), answered_path(dir, id), cost_path(dir, id)] { let _ = std::fs::remove_file(p); }
 }
@@ -357,7 +440,7 @@ fn scan_hosts_with(dir: &Path, alive: &dyn Fn(&HostInfo) -> bool, ping: &dyn Fn(
     let now = std::time::SystemTime::now();
     for n in &names {
         let Some((id, ext)) = n.split_once('.') else { continue };
-        if !matches!(ext, "out" | "err" | "exit" | "chat.json" | "answered" | "cost") || chathost::info_path(dir, id).exists() { continue; }
+        if !(matches!(ext, "out" | "err" | "exit" | "chat.json" | "answered" | "cost") || ext.starts_with("queue.tmp")) || chathost::info_path(dir, id).exists() { continue; }
         let old = std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > ORPHAN_AGE);
         if old { let _ = std::fs::remove_file(dir.join(n)); }
     }
@@ -382,8 +465,8 @@ pub fn ping_host(info: &HostInfo) -> bool {
 impl Chat {
     #[allow(clippy::too_many_arguments)]
     fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
-        out: Option<Sender<ClientMsg>>, host_id: String, host_pid: u32) -> Chat {
-        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), started_at, permission_mode, model, add_dirs,
+        out: Option<Sender<Out>>, host_id: String, host_pid: u32) -> Chat {
+        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
             error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0 }
     }
 
@@ -435,13 +518,69 @@ impl Chat {
 
     /// Queue one stdin line for the host. false = this chat has ended.
     fn write(&mut self, v: &Value) -> bool {
-        self.out.as_ref().is_some_and(|t| t.send(ClientMsg::stdin(v.to_string())).is_ok())
+        let ok = self.out.as_ref().is_some_and(|t| t.send(Out::Msg(ClientMsg::stdin(v.to_string()))).is_ok());
+        if ok { self.lines += 1; }
+        ok
+    }
+
+    /// Everything that isn't known to have reached the host.
+    fn unsent(&self) -> Unsent {
+        Unsent { session_id: self.session_id.clone(), queue: self.queue.iter().cloned().collect(), sending: self.leftover.iter().chain(self.sending.iter().map(|s| &s.1)).cloned().collect() }
+    }
+    /// Have the outbox save the queue as it is now (no IO here). After every change to `queue`, `sending`, `leftover` or the session id.
+    fn save_queue(&self) { if let Some(t) = &self.out { let _ = t.send(Out::Queue(self.unsent())); } }
+
+    /// Send the oldest queued message. It is saved as `sending` before its line goes out, so a crash in between never sends it twice.
+    fn send_next(&mut self) {
+        let Some(next) = self.queue.pop_front() else { return };
+        self.sending.push_back((self.lines + 1, next.clone()));
+        self.save_queue();
+        if let Err(e) = self.send(next.clone()) { self.sending.pop_back(); self.queue.push_front(next); self.save_queue(); self.error = Some(e); }
+    }
+
+    /// The host has stdin line `seq` (and every one before it).
+    fn delivered(&mut self, seq: u64) {
+        let n = self.sending.len();
+        self.sending.retain(|s| s.0 > seq);
+        if self.sending.len() != n { self.save_queue(); }
+    }
+
+    /// A turn is over: the next queued message starts, unless the month's credit cap holds this chat.
+    fn turn_over(&mut self) {
+        if self.credit && self.cap_hit {
+            // Past the monthly cap nothing more starts on the key: queued messages wait, and the next send restarts this chat on the plan.
+            let q = self.queue.len();
+            let note = format!("This month's API credit cap is reached. {}Your next message continues this chat on the plan.", if q > 0 { format!("{q} queued message{} wait{}. ", if q > 1 { "s" } else { "" }, if q > 1 { "" } else { "s" }) } else { String::new() });
+            self.error = Some(match self.error.take() { Some(e) => format!("{e}\n{note}"), None => note });
+        } else { self.send_next(); }
+    }
+
+    /// The replay is through. If its last turn is over, no live line will release what is queued, so it goes now.
+    fn release_after_replay(&mut self) { if !self.busy && self.pending.is_empty() && !self.queue.is_empty() { self.turn_over(); } }
+
+    /// What an earlier dashboard may already have sent, to hand back; `leftover_taken` once that is done.
+    fn leftover(&self) -> Option<Unsent> { (!self.leftover.is_empty()).then(|| Unsent { session_id: self.session_id.clone(), queue: vec![], sending: self.leftover.clone() }) }
+    fn leftover_taken(&mut self) { self.leftover.clear(); self.save_queue(); }
+
+    /// Take the waiting messages for another process of this chat. The saved file (host id returned) still holds them: the caller
+    /// removes it once they have a new place.
+    pub fn take_queue(&mut self) -> (String, Vec<Value>) {
+        self.queue_moved = !self.queue.is_empty();
+        (self.host_id.clone(), self.queue.drain(..).collect())
+    }
+
+    /// Take over messages from another process of this chat: the first one starts now, the rest queue. Returns them if this chat has ended.
+    pub fn send_all(&mut self, msgs: Vec<Value>) -> Vec<Value> {
+        if self.out.is_none() { return msgs; }
+        self.queue.extend(msgs);
+        if self.busy { self.save_queue(); } else { self.send_next(); }
+        vec![]
     }
 
     /// Send (or queue, if Claude is mid-turn) a user message.
     /// `content` is a plain string or a list of content blocks (text + images).
     pub fn send(&mut self, content: Value) -> Result<(), String> {
-        if self.busy { self.queue.push_back(content); return Ok(()); }
+        if self.busy { self.queue.push_back(content); self.save_queue(); return Ok(()); }
         self.busy = true;
         self.error = None;
         self.died = false;
@@ -477,7 +616,7 @@ impl Chat {
     }
 
     pub fn interrupt(&mut self) {
-        self.queue.clear();
+        if !self.queue.is_empty() { self.queue.clear(); self.save_queue(); }
         self.write(&json!({ "type": "control_request", "request_id": new_uuid(), "request": { "subtype": "interrupt" } }));
     }
 
@@ -495,17 +634,20 @@ impl Chat {
     /// Ask the host to end `claude` (queued; the connection thread sends it, reconnecting if needed).
     pub fn kill(&mut self) {
         self.stopping = true;
-        if let Some(t) = &self.out { let _ = t.send(ClientMsg::Kill); }
+        if let Some(t) = &self.out { let _ = t.send(Out::Msg(ClientMsg::Kill)); }
     }
 
     /// The process is gone (`failed` = it wasn't a clean exit). `err_file` = the host's stderr file, else what came over the connection.
-    fn ended(&mut self, failed: bool, err_file: &str) {
-        let unsent = self.queue.len();
-        self.alive = false; self.busy = false; self.pending.clear(); self.draft.clear(); self.live_tool = None; self.queue.clear(); self.out = None; self.drop_asides();
-        if self.stopping { return; }
+    /// Returns what was not sent, to hand back.
+    fn ended(&mut self, failed: bool, err_file: &str) -> Unsent {
+        let (left, unsent) = (self.unsent(), self.queue.len());
+        self.alive = false; self.busy = false; self.pending.clear(); self.draft.clear(); self.live_tool = None; self.out = None; self.drop_asides();
+        self.queue.clear(); self.sending.clear(); self.leftover.clear();
+        if self.stopping { return left; }
         let stderr = if err_file.trim().is_empty() { self.stderr.trim() } else { err_file.trim() };
         if failed { self.died = true; self.error = Some(clip(if stderr.is_empty() { "Claude exited unexpectedly" } else { stderr }, 400)); }
         if unsent > 0 { let e = format!("{unsent} queued message{} not sent.", if unsent > 1 { "s were" } else { " was" }); self.error = Some(match &self.error { Some(x) => format!("{x}\n{e}"), None => e }); }
+        left
     }
 
     /// One stdout line from Claude. `replay` = an old line from the host's log, read again after a dashboard restart:
@@ -602,12 +744,7 @@ impl Chat {
                 self.drop_asides();
                 self.died = m["is_error"].as_bool() == Some(true);
                 if self.died { if let Some(r) = vstr(m, "result") { self.error = Some(clip(r, 400)); } }
-                if !replay && self.credit && self.cap_hit {
-                    // Past the monthly cap nothing more starts on the key: queued messages wait, and the next send restarts this chat on the plan.
-                    let q = self.queue.len();
-                    let note = format!("This month's API credit cap is reached. {}Your next message continues this chat on the plan.", if q > 0 { format!("{q} queued message{} wait{}. ", if q > 1 { "s" } else { "" }, if q > 1 { "" } else { "s" }) } else { String::new() });
-                    self.error = Some(match self.error.take() { Some(e) => format!("{e}\n{note}"), None => note });
-                } else if !replay { if let Some(next) = self.queue.pop_front() { if let Err(e) = self.send(next) { self.error = Some(e); } } }
+                if !replay { self.turn_over(); }
             }
             _ => {}
         }
@@ -674,10 +811,10 @@ impl Chats {
         // Which chat this host runs, for a dashboard that restarts while it lives.
         let hc = HostChat { session_id: o.session_id.clone(), cwd: o.cwd.clone(), started_at: now_ms(), permission_mode: Some(o.permission_mode.clone()), model: o.model.clone(), credit: o.credit };
         write_host_chat(&dir, &host_id, &hc);
-        let (tx, rx) = channel::<ClientMsg>();
+        let (tx, rx) = channel::<Out>();
         let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, hc.started_at, Some(tx), host_id, host_pid);
         chat.credit = o.credit;
-        Ok(self.attach(chat, rx, dir, hc, 0, o.on_remap, on_change).0)
+        Ok(self.attach(chat, rx, dir, hc, 0, o.on_remap, o.on_unsent, on_change).0)
     }
 
     /// A host found by `scan_hosts` after a dashboard restart: rebuild its chat (name, mode, model and folders from `o`,
@@ -686,26 +823,37 @@ impl Chats {
     pub fn reattach(&self, dir: &Path, h: &FoundHost, hc: HostChat, o: StartOpts, on_change: Arc<dyn Fn() + Send + Sync>) -> ChatRef {
         let replay_to = std::fs::metadata(chathost::log_path(dir, &h.host_id)).map(|m| m.len()).unwrap_or(0);
         let answered: HashSet<String> = std::fs::read_to_string(answered_path(dir, &h.host_id)).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-        let (tx, rx) = channel::<ClientMsg>();
+        let (tx, rx) = channel::<Out>();
         let started = if hc.started_at > 0.0 { hc.started_at } else { now_ms() };
         let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, started, Some(tx), h.host_id.clone(), h.info.pid);
         chat.answered = answered;
         chat.credit = hc.credit;
-        let (c, caught_up) = self.attach(chat, rx, dir.to_path_buf(), hc, replay_to, o.on_remap, on_change);
+        // Messages the earlier dashboard still had to send: the queue goes on (`release_after_replay`), the ones it may have sent are handed back.
+        match read_queue(dir, &h.host_id) { Ok(u) => { chat.queue = u.queue.into(); chat.leftover = u.sending; } Err(_) => chat.queue_unread = true }
+        if replay_to == 0 {
+            // Nothing to replay, so nothing in `attach` would do this.
+            chat.cap_hit = chat.credit && crate::anthropic::cap_reached();
+            chat.release_after_replay();
+            if chat.leftover().is_some_and(|u| o.on_unsent.as_ref().is_some_and(|f| f(&u))) { chat.leftover_taken(); }
+        }
+        let (c, caught_up) = self.attach(chat, rx, dir.to_path_buf(), hc, replay_to, o.on_remap, o.on_unsent, on_change);
         let t = Instant::now();
         while !caught_up.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(20)); }
         c
     }
 
-    /// Put `chat` in the map and run its connection thread. Lines before byte `replay_to` of the log are a replay.
+    /// Put `chat` in the map and run its outbox and connection threads. Lines before byte `replay_to` of the log are a replay.
     /// Returns the chat and a flag set once the replay is through (or the chat ended).
     #[allow(clippy::too_many_arguments)]
-    fn attach(&self, chat: Chat, rx: std::sync::mpsc::Receiver<ClientMsg>, dir: PathBuf, mut hc: HostChat, replay_to: u64, on_remap: Option<OnRemap>,
-        on_change: Arc<dyn Fn() + Send + Sync>) -> (ChatRef, Arc<AtomicBool>) {
-        let (sid, host_id, host_pid, credit) = (chat.session_id.clone(), chat.host_id.clone(), chat.host_pid, chat.credit);
+    fn attach(&self, chat: Chat, out_rx: std::sync::mpsc::Receiver<Out>, dir: PathBuf, mut hc: HostChat, replay_to: u64, on_remap: Option<OnRemap>,
+        on_unsent: Option<OnUnsent>, on_change: Arc<dyn Fn() + Send + Sync>) -> (ChatRef, Arc<AtomicBool>) {
+        let (sid, host_id, host_pid, credit, unread) = (chat.session_id.clone(), chat.host_id.clone(), chat.host_pid, chat.credit, chat.queue_unread);
         let chat = Arc::new(Mutex::new(chat));
         self.map.lock().unwrap().insert(sid, chat.clone());
         let caught_up = Arc::new(AtomicBool::new(replay_to == 0));
+        let (tx, rx) = channel::<ClientMsg>();
+        let outbox = { let (dir, host_id) = (dir.clone(), host_id.clone()); std::thread::spawn(move || run_outbox(out_rx, tx, &dir, &host_id, unread)) };
+        let hand_back = move |u: &Unsent| on_unsent.as_ref().is_some_and(|f| f(u));
 
         // The connection: attach from offset 0, one JSON message per stdout line, reattach on a drop while the host lives.
         { let chat = chat.clone(); let map = self.map.clone(); let caught = caught_up.clone();
@@ -722,7 +870,7 @@ impl Chats {
                     let new_id = chat.lock().unwrap().on_message(&m, replay);
                     if let Some(nid) = new_id {
                         // Never hold a chat lock while taking the map lock (stop_all locks map -> chat).
-                        let old = { let mut c = chat.lock().unwrap(); std::mem::replace(&mut c.session_id, nid.clone()) };
+                        let old = { let mut c = chat.lock().unwrap(); let old = std::mem::replace(&mut c.session_id, nid.clone()); if !c.unsent().is_empty() { c.save_queue(); } old };
                         // Only our own entry goes: a newer chat may already be stored under the old id.
                         { let mut mp = map.lock().unwrap(); if mp.get(&old).is_some_and(|c| Arc::ptr_eq(c, &chat)) { mp.remove(&old); } mp.insert(nid.clone(), chat.clone()); }
                         hc.session_id = nid.clone();
@@ -731,7 +879,13 @@ impl Chats {
                     }
                 }
                 // Replayed lines are shown once, when the replay is through; live lines right away.
-                if replay { if seen >= replay_to && !caught.swap(true, Ordering::SeqCst) { on_change(); } } else { caught.store(true, Ordering::SeqCst); on_change(); }
+                let through = !caught.load(Ordering::SeqCst) && (!replay || seen >= replay_to);
+                if through {
+                    let hit = credit && crate::anthropic::cap_reached(); // a file read, so before the lock
+                    let mut c = chat.lock().unwrap(); c.cap_hit = hit; c.release_after_replay();
+                }
+                if !replay || through { caught.store(true, Ordering::SeqCst); on_change(); }
+                if through { let left = chat.lock().unwrap().leftover(); if left.is_some_and(|u| hand_back(&u)) { chat.lock().unwrap().leftover_taken(); } }
             };
             // stderr: keep the last few KB for error messages.
             let mut on_err = |text: &str| {
@@ -739,14 +893,20 @@ impl Chats {
                 c.stderr.push_str(text);
                 if c.stderr.len() > 4000 { let cut = c.stderr.len() - 4000; let cut = (cut..c.stderr.len()).find(|i| c.stderr.is_char_boundary(*i)).unwrap_or(0); c.stderr.drain(..cut); }
             };
-            let mut on_sent = |m: &ClientMsg| record_answered(&dir, &host_id, m);
+            let mut on_sent = |m: &ClientMsg| {
+                record_answered(&dir, &host_id, m);
+                if let ClientMsg::Stdin { seq, .. } = m { chat.lock().unwrap().delivered(*seq); }
+            };
             let end = chathost::run_client(&dir, &host_id, host_pid, &rx, &stopping, &mut on_line, &mut on_err, &mut on_sent);
             // Ended. Read the host's stderr file (it has what came before we attached) before taking the lock.
             let err_file = std::fs::read_to_string(chathost::err_path(&dir, &host_id)).unwrap_or_default();
             let failed = match end { chathost::ClientEnd::Exit(code) => code.is_some_and(|x| x != 0), chathost::ClientEnd::HostGone => true };
-            chat.lock().unwrap().ended(failed, &err_file);
+            let (left, moved) = { let mut c = chat.lock().unwrap(); (c.ended(failed, &err_file), c.queue_moved) };
             caught.store(true, Ordering::SeqCst);
             on_change();
+            // What was not sent goes back to the user. The outbox first: it may still be saving, and would write the file again.
+            let unread = outbox.join().unwrap_or(false);
+            if (left.is_empty() || hand_back(&left)) && !moved && !unread { remove_queue(&dir, &host_id); }
             // The chat is over: its host files are no longer needed (best effort; the host removes `<id>.json` itself).
             for p in [chathost::log_path(&dir, &host_id), chathost::err_path(&dir, &host_id), chathost::exit_path(&dir, &host_id), chat_path(&dir, &host_id), answered_path(&dir, &host_id)] { let _ = std::fs::remove_file(p); }
           }); }
@@ -754,6 +914,8 @@ impl Chats {
     }
 
     pub fn all(&self) -> Vec<ChatRef> { self.map.lock().unwrap().values().cloned().collect() }
+    /// A chat of this dashboard runs (or ran) in host `host_id`, so it looks after that host's files.
+    pub fn runs_host(&self, host_id: &str) -> bool { self.all().iter().any(|c| c.lock().unwrap().host_id == host_id) }
 
     /// Stop every chat now (quitting). Besides the queued kill, each live host gets `{kill}` on a direct connection,
     /// because the process may exit before a connection thread sends it; a host that can't be reached is ended by pid.
@@ -900,7 +1062,7 @@ mod tests {
         let chats = Chats::default();
         let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ch = changes.clone();
-        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, deny_mcp: vec![], on_remap: None };
+        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, deny_mcp: vec![], on_remap: None, on_unsent: None };
         let c = chats.reattach(&dir, &found[0], hc, opts, Arc::new(move || { ch.fetch_add(1, Ordering::SeqCst); }));
         { let g = c.lock().unwrap();
           assert!(g.alive && g.busy, "replayed turn start");
@@ -920,7 +1082,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, deny_mcp: vec![], on_remap: None } }
+    fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, deny_mcp: vec![], on_remap: None, on_unsent: None } }
 
     /// A chat host in this process running a fake claude: prints `lines`, then echoes each stdin line and answers it with a `result`.
     /// Returns once the log holds them all.
@@ -946,7 +1108,6 @@ mod tests {
 
     /// Messages an earlier dashboard left queued go out after a restart: in order, one per turn, each once.
     #[test]
-    #[ignore = "fails until queued messages are saved and released (BOARD.md feature 5, queue step)"]
     fn a_saved_queue_is_sent_once_after_a_restart() {
         let dir = temp_dir("queue-restart");
         let host = fake_host(&dir, "h1", &[init_line("sid"), turn_start(), turn_end()]); // the turn ended while no dashboard ran
@@ -965,7 +1126,6 @@ mod tests {
 
     /// A message queued while the replay still reads busy goes out when the replay ends idle (nothing live would ever release it).
     #[test]
-    #[ignore = "fails until queued messages are saved and released (BOARD.md feature 5, queue step)"]
     fn a_message_queued_during_the_replay_is_released() {
         let dir = temp_dir("queue-replay");
         // The init with another id calls `on_remap` in the middle of the replay, when the old turn still reads as running.
@@ -981,6 +1141,155 @@ mod tests {
         assert_eq!(got(&dir, "h1", "typed early"), 1);
         stop_fake(&c, host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn saved(dir: &Path, id: &str) -> Option<Unsent> { serde_json::from_slice(&std::fs::read(queue_path(dir, id)).ok()?).ok() }
+    /// An `on_unsent` hook that keeps what it gets, and takes it (or not).
+    fn taker(take: bool) -> (Option<OnUnsent>, Arc<Mutex<Vec<Unsent>>>) {
+        let got = Arc::new(Mutex::new(vec![]));
+        let g = got.clone();
+        (Some(Arc::new(move |u: &Unsent| { g.lock().unwrap().push(u.clone()); take })), got)
+    }
+
+    /// A message the last dashboard was sending may have reached Claude: it is handed back, not sent again; the queue behind it goes on.
+    /// Both with a log to replay and with an empty one.
+    #[test]
+    fn a_message_that_may_have_gone_is_handed_back_not_sent() {
+        for (tag, lines) in [("replay", vec![init_line("sid"), turn_start(), turn_end()]), ("empty", vec![])] {
+            let dir = temp_dir(&format!("queue-sending-{tag}"));
+            let host = fake_host(&dir, "h1", &lines);
+            put(&dir, "h1.queue", r#"{"session_id":"sid","queue":["next"],"sending":["maybe sent"]}"#);
+            let f = found_host(&dir);
+            let (mut o, (hook, back)) = (opts(false), taker(true));
+            o.on_unsent = hook;
+            let hc = HostChat { session_id: "sid".into(), ..Default::default() };
+            let c = Chats::default().reattach(&dir, &f, hc, o, Arc::new(|| {}));
+            wait_for("the queued message", || got(&dir, "h1", "next") == 1);
+            wait_for("the queue file to go", || !dir.join("h1.queue").exists());
+            stop_fake(&c, host);
+            assert_eq!(got(&dir, "h1", "maybe sent"), 0, "{tag}");
+            assert_eq!(*back.lock().unwrap(), [Unsent { session_id: "sid".into(), queue: vec![], sending: vec![json!("maybe sent")] }], "{tag}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Queued messages are on disk while they wait, under the session id Claude reports, and Stop removes them there too.
+    #[test]
+    fn stop_clears_the_saved_queue() {
+        let dir = temp_dir("queue-stop");
+        let host = fake_host(&dir, "h1", &[init_line("sid2"), turn_start()]);
+        put(&dir, "h1.queue", r#"{"session_id":"sid","queue":["kept"]}"#);
+        let c = Chats::default().reattach(&dir, &found_host(&dir), HostChat { session_id: "sid".into(), ..Default::default() }, opts(false), Arc::new(|| {}));
+        wait_for("the new session id in the file", || saved(&dir, "h1").is_some_and(|u| u.session_id == "sid2" && u.queue == [json!("kept")]));
+        c.lock().unwrap().send(json!("typed later")).unwrap();
+        wait_for("the second message", || saved(&dir, "h1").is_some_and(|u| u.queue == [json!("kept"), json!("typed later")]));
+        c.lock().unwrap().interrupt();
+        wait_for("the queue file to go", || !dir.join("h1.queue").exists());
+        wait_for("the stopped turn", || !c.lock().unwrap().busy);
+        assert_eq!((got(&dir, "h1", "kept"), got(&dir, "h1", "typed later")), (0, 0));
+        stop_fake(&c, host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The process ends with messages queued: they are handed back once and the file goes; not taken (quitting), the file stays.
+    #[test]
+    fn a_chat_that_ends_hands_its_queue_back() {
+        for take in [true, false] {
+            let dir = temp_dir("queue-ended");
+            let host = fake_host(&dir, "h1", &[init_line("sid"), turn_start()]);
+            let (mut o, (hook, back)) = (opts(false), taker(take));
+            o.on_unsent = hook;
+            let c = Chats::default().reattach(&dir, &found_host(&dir), HostChat { session_id: "sid".into(), ..Default::default() }, o, Arc::new(|| {}));
+            c.lock().unwrap().send(json!("waiting")).unwrap();
+            stop_fake(&c, host);
+            let want = Unsent { session_id: "sid".into(), queue: vec![json!("waiting")], sending: vec![] };
+            wait_for("the hand-back", || !back.lock().unwrap().is_empty());
+            wait_for("the clean-up", || !chathost::log_path(&dir, "h1").exists()); // the thread's last step
+            assert_eq!(*back.lock().unwrap(), [want.clone()]);
+            assert_eq!(saved(&dir, "h1"), (!take).then_some(want), "taken: {take}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A dead host's files go, its saved queue doesn't: `dead_queues` finds it. A live host's queue is left to its chat, a damaged file moves aside.
+    #[test]
+    fn a_dead_hosts_queue_is_found_and_kept() {
+        let dir = temp_dir("queue-dead");
+        let body = r#"{"session_id":"s","queue":["a"],"sending":["b"]}"#;
+        for (id, pid) in [("dead", 200), ("live", 100)] {
+            put(&dir, &format!("{id}.json"), &serde_json::to_string(&info(pid, chathost::PROTOCOL)).unwrap());
+            put(&dir, &format!("{id}.queue"), body);
+        }
+        put(&dir, "gone.queue", "{ half"); age(&dir, "gone.queue", 3600);
+        put(&dir, "gone.queue.tmp9-1", "x"); age(&dir, "gone.queue.tmp9-1", 3600);
+        assert_eq!(scan_hosts_with(&dir, &|i: &HostInfo| i.pid != 200, &|_| true).len(), 1);
+        assert!(!dir.join("dead.json").exists() && !dir.join("gone.queue.tmp9-1").exists());
+        let mut dead = dead_queues(&dir); dead.sort_by(|a, b| a.0.cmp(&b.0));
+        // The damaged one holds nothing we can use: an empty entry, its file kept aside.
+        assert_eq!(dead, [("dead".to_string(), Unsent { session_id: "s".into(), queue: vec![json!("a")], sending: vec![json!("b")] }), ("gone".to_string(), Unsent::default())]);
+        let mut left = dir_files(&dir); left.sort();
+        assert_eq!(left.iter().map(|n| n.split("bad-").next().unwrap()).collect::<Vec<_>>(), ["dead.queue", "gone.queue.", "live.json", "live.queue"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A saved queue that is locked while the chat is reattached is never written over: once it is free it gets a name of its own,
+    /// under which the next start finds it, and saving goes on.
+    #[test]
+    fn a_locked_queue_file_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("queue-locked");
+        let host = fake_host(&dir, "h1", &[init_line("sid"), turn_start()]);
+        let f = found_host(&dir);
+        let old = r#"{"session_id":"sid","queue":["old"]}"#;
+        put(&dir, "h1.queue", old);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(queue_path(&dir, "h1")).unwrap();
+        let c = Chats::default().reattach(&dir, &f, HostChat { session_id: "sid".into(), ..Default::default() }, opts(false), Arc::new(|| {}));
+        c.lock().unwrap().send(json!("new 1")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+        assert_eq!(std::fs::read_to_string(queue_path(&dir, "h1")).unwrap(), old);
+        c.lock().unwrap().send(json!("new 2")).unwrap();
+        wait_for("the new queue", || saved(&dir, "h1").is_some_and(|u| u.queue == [json!("new 1"), json!("new 2")]));
+        let dead = dead_queues(&dir);
+        assert!(dead.len() == 1 && dead[0].0.starts_with("h1-") && dead[0].1.queue == [json!("old")], "{dead:?}");
+        stop_fake(&c, host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The release after a replay: a credit chat at the cap holds its queue. Else the message is saved as `sending` before its line goes out,
+    /// and leaves the file once the host has it. Then: handing a queue over to another process of the chat.
+    #[test]
+    fn release_after_a_replay_keeps_the_cap_and_saves_before_it_sends() {
+        let chat = || { let (tx, rx) = channel::<Out>(); (Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0), rx) };
+        let (mut c, rx) = chat();
+        c.queue.extend([json!("one"), json!("two")]);
+        c.credit = true; c.cap_hit = true;
+        c.release_after_replay();
+        assert!(!c.busy && c.queue.len() == 2 && rx.try_recv().is_err(), "held at the cap");
+        assert!(c.error.as_deref().is_some_and(|e| e.contains("2 queued messages wait")), "{:?}", c.error);
+        c.cap_hit = false;
+        c.pending.push(Pending { request_id: "r".into(), tool: "Bash".into(), summary: String::new(), input: json!({}), description: None, suggestions: None });
+        c.release_after_replay();
+        assert!(rx.try_recv().is_err(), "a prompt still waits for an answer");
+        c.pending.clear();
+        c.write(&json!({ "type": "control_request" })); let _ = rx.try_recv(); // another line before it: not the message
+        c.release_after_replay();
+        assert!(c.busy && c.error.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Out::Queue(u)) if u.sending == [json!("one")] && u.queue == [json!("two")]), "saved first");
+        assert!(matches!(rx.try_recv(), Ok(Out::Msg(ClientMsg::Stdin { line, .. })) if line.contains("one")), "then sent");
+        c.release_after_replay();
+        c.delivered(1);
+        assert!(rx.try_recv().is_err(), "one per turn, and line 1 was not the message");
+        c.delivered(2);
+        assert!(matches!(rx.try_recv(), Ok(Out::Queue(u)) if u.sending.is_empty() && u.queue == [json!("two")]));
+
+        c.busy = false;
+        let (host, moved) = c.take_queue();
+        assert!(host == "h" && c.queue_moved && c.ended(false, "").is_empty() && rx.try_recv().is_err(), "the saved file stays until the messages have a new place");
+        assert_eq!(c.send_all(moved.clone()), moved, "an ended chat takes none");
+        let (mut n, rx) = chat();
+        assert!(n.send_all(vec![json!("two"), json!("three")]).is_empty() && n.busy && n.queue == [json!("three")]);
+        assert!(matches!(rx.try_recv(), Ok(Out::Queue(u)) if u.sending == [json!("two")] && u.queue == [json!("three")]));
     }
 
     #[test]
@@ -1035,7 +1344,7 @@ mod tests {
     /// `died` is about the turn and the process; a note in `error` alone doesn't set it, and the next turn clears it.
     #[test]
     fn only_a_failed_turn_or_process_counts_as_died() {
-        let (tx, _rx) = channel::<ClientMsg>();
+        let (tx, _rx) = channel::<Out>();
         let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
         c.model_reqs.push("m1".into());
         c.on_message(&json!({ "type": "control_response", "response": { "subtype": "error", "request_id": "m1", "error": "no such model" } }), false);
@@ -1065,7 +1374,7 @@ mod tests {
     /// A credit chat past the monthly cap never starts a queued message on the key; a plan chat (or a credit chat under the cap) still does.
     #[test]
     fn credit_chat_at_the_cap_holds_its_queue() {
-        let (tx, rx) = channel::<ClientMsg>();
+        let (tx, rx) = channel::<Out>();
         let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
         let queued = |c: &mut Chat| { c.busy = true; c.queue.push_back(json!("next")); };
         // credit, cap reached: held, and the chat says why
@@ -1078,13 +1387,13 @@ mod tests {
         c.on_message(&json!({ "type": "result", "is_error": false }), true);
         assert_eq!(c.queue.len(), 1); assert!(c.error.is_none());
         // credit, under the cap: the queue goes on as usual
-        let (tx2, _rx2) = channel::<ClientMsg>();
+        let (tx2, _rx2) = channel::<Out>();
         let mut c2 = Chat::new("s2".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx2), "h".into(), 0);
         c2.credit = true; queued(&mut c2);
         c2.on_message(&json!({ "type": "result", "is_error": false }), false);
         assert!(c2.queue.is_empty() && c2.busy, "the queued message started");
         // plan chat: the cap flag is irrelevant
-        let (tx3, _rx3) = channel::<ClientMsg>();
+        let (tx3, _rx3) = channel::<Out>();
         let mut c3 = Chat::new("s3".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx3), "h".into(), 0);
         c3.cap_hit = true; queued(&mut c3);
         c3.on_message(&json!({ "type": "result", "is_error": false }), false);
@@ -1095,9 +1404,9 @@ mod tests {
     /// a side call that hasn't answered; an idle chat sends as before and starts none.
     #[test]
     fn mid_turn_message_goes_in_now_and_gets_one_side_call_at_a_time() {
-        let (tx, rx) = channel::<ClientMsg>();
+        let (tx, rx) = channel::<Out>();
         let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
-        let sent = |rx: &std::sync::mpsc::Receiver<ClientMsg>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        let sent = |rx: &std::sync::mpsc::Receiver<Out>| std::iter::from_fn(|| rx.try_recv().ok()).filter(|o| matches!(o, Out::Msg(_))).count();
         // idle: a plain send, no side call
         assert_eq!(c.inject(json!("hi"), "hi"), Ok(false));
         assert!(c.busy && c.asides.is_empty() && sent(&rx) == 1);
@@ -1140,9 +1449,9 @@ mod tests {
     /// The board's context-cap note goes into a running turn only: never queued, never a new turn, no aside (so no side call either).
     #[test]
     fn nudge_goes_only_into_a_running_turn() {
-        let (tx, rx) = channel::<ClientMsg>();
+        let (tx, rx) = channel::<Out>();
         let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
-        let sent = |rx: &std::sync::mpsc::Receiver<ClientMsg>| std::iter::from_fn(|| rx.try_recv().ok()).count();
+        let sent = |rx: &std::sync::mpsc::Receiver<Out>| std::iter::from_fn(|| rx.try_recv().ok()).filter(|o| matches!(o, Out::Msg(_))).count();
         assert!(!c.nudge("wrap up") && !c.busy && sent(&rx) == 0, "idle: nothing sent, no turn started");
         c.busy = true;
         assert!(!c.nudge("wrap up") && sent(&rx) == 0, "busy but no API call seen yet in this turn");

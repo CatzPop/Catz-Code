@@ -1,6 +1,35 @@
 use super::*;
+use crate::chat::{OnUnsent, Unsent};
 
 pub(super) fn is_mid_turn(c: &ChatRef) -> bool { let g = c.lock().unwrap(); g.busy || !g.pending.is_empty() || !g.queue.is_empty() }
+
+/// Unsent messages (contents as `attach::content` makes them) as one draft: the texts, oldest first, the images, and how many images can't be read.
+fn unsent_draft(u: &Unsent) -> (String, Vec<crate::attach::Image>, usize) {
+    use base64::Engine;
+    let (mut texts, mut images, mut lost) = (vec![], vec![], 0);
+    for m in u.sending.iter().chain(&u.queue) {
+        if let Some(t) = m.as_str() { texts.push(t); }
+        for b in m.as_array().into_iter().flatten() {
+            match vstr(b, "type") {
+                Some("text") => texts.push(vstr(b, "text").unwrap_or("")),
+                Some("image") => match vstr(&b["source"], "data").and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()).and_then(|d| crate::attach::from_bytes(&d, "image").ok()) { Some(i) => images.push(i), None => lost += 1 },
+                _ => {}
+            }
+        }
+    }
+    (texts.join("\n\n"), images, lost)
+}
+
+/// The toast for `unsent_draft`.
+fn unsent_note(name: &str, u: &Unsent, lost: usize) -> String {
+    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    let mut s = format!("{name}: ");
+    if !u.queue.is_empty() { s.push_str(&n(u.queue.len(), "queued message was not sent. ", "queued messages were not sent. ")); }
+    if !u.sending.is_empty() { s.push_str(&n(u.sending.len(), "message may or may not have reached Claude: look in the chat before you send it again. ", "messages may or may not have reached Claude: look in the chat before you send them again. ")); }
+    s.push_str("The text is back in the chat's message box.");
+    if lost > 0 { s.push_str(&format!(" {} could not be put back.", n(lost, "image", "images"))); }
+    s
+}
 // ---------- AI titles ----------
 pub(super) const TITLE_STEPS: [usize; 4] = [1, 3, 8, 20];
 pub(super) fn title_step(n: usize) -> usize { TITLE_STEPS.iter().rev().find(|&&x| n >= x).copied().unwrap_or(0) }
@@ -586,8 +615,8 @@ impl Backend {
             crate::anthropic::Resolved::CapReached => self.toast("This month's API credit cap is reached, so this chat runs on your plan. Raise the cap in the API key menu to use credit again.", true),
             _ => {}
         }
-        let (on_change, on_remap) = self.chat_hooks();
-        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), deny_mcp: self.deny_mcp_for(cwd), on_remap: Some(on_remap) }, on_change)
+        let (on_change, on_remap, on_unsent) = self.chat_hooks();
+        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), deny_mcp: self.deny_mcp_for(cwd), on_remap: Some(on_remap), on_unsent: Some(on_unsent) }, on_change)
     }
 
     /// User-scope MCP servers a chat started in `cwd` must not load: the project's Off ones and the Auto ones it hasn't used lately (`mcp.rs`).
@@ -631,14 +660,28 @@ impl Backend {
     /// Restart a chat on the billing chosen now (same session, the conversation carries on). Messages queued behind a cap-held turn are
     /// handed to the new process in order. Not for a chat that is mid-turn.
     pub(super) fn switch_billing(&self, id: &str, c: &ChatRef) -> Result<ChatRef, String> {
-        let queued: Vec<Value> = c.lock().unwrap().queue.drain(..).collect();
-        match self.restart_chat(id, c) {
-            Ok(n) => {
-                { let mut g = n.lock().unwrap(); let mut left = queued.len(); for q in queued { if let Err(e) = g.send(q) { g.error = Some(format!("{e}\n{left} queued message{} not sent.", if left == 1 { " was" } else { "s were" })); break; } left -= 1; } }
-                Ok(n)
-            }
-            Err(e) => { c.lock().unwrap().queue.extend(queued); Err(e) }
+        let (host, queued) = c.lock().unwrap().take_queue();
+        let r = self.restart_chat(id, c);
+        if queued.is_empty() { return r; }
+        // The old host's saved queue still holds them, in case this app ends here. It goes before the first one is sent, so none is sent twice.
+        let dir = crate::chathost::hosts_dir();
+        let left = match &r { Ok(n) => { crate::chat::remove_queue(&dir, &host); n.lock().unwrap().send_all(queued) } Err(_) => queued };
+        if !left.is_empty() {
+            let u = Unsent { session_id: id.into(), queue: left, sending: vec![] };
+            if self.hand_back(&u) { crate::chat::remove_queue(&dir, &host); } else { crate::chat::write_queue(&dir, &host, &u); }
         }
+        r
+    }
+
+    /// Messages a chat never got to send go back into its message box, with a toast. false = quitting: the window won't pick them
+    /// up any more, so their file has to stay for the next start. Not on the UI thread (decodes images, reads chat-meta).
+    pub(super) fn hand_back(&self, u: &Unsent) -> bool {
+        let (text, images, lost) = unsent_draft(u);
+        let name = vstr(&chat_meta(&u.session_id), "name").map(|n| clip(n, 40)).unwrap_or_else(|| "A chat".into());
+        if self.quitting.load(Ordering::Relaxed) { return false; }
+        self.failed_sends.lock().unwrap().push((u.session_id.clone(), text, images));
+        self.toast(unsent_note(&name, u, lost), true);
+        true
     }
 
     /// The chat can be restarted now: nothing running or waiting on you (a queue only waits when the cap is holding it).
@@ -675,8 +718,8 @@ impl Backend {
         });
     }
 
-    /// What a chat calls when it changes / when its session id is remapped.
-    pub(super) fn chat_hooks(&self) -> (Arc<dyn Fn() + Send + Sync>, OnRemap) {
+    /// What a chat calls when it changes / when its session id is remapped / with messages it could not send.
+    pub(super) fn chat_hooks(&self) -> (Arc<dyn Fn() + Send + Sync>, OnRemap, OnUnsent) {
         let me = self.me.clone();
         // Every streamed line of every running chat lands here: the fast lane looks (at most ~30 times a second) and wakes the window
         // only when an open chat's feed, a running tool call (`live_code`, any chat's) or the busy count / pending requests moved.
@@ -684,15 +727,22 @@ impl Backend {
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { if let Some(b) = me.upgrade() { b.skip_wake(); b.live_poke(); } });
         let me = self.me.clone();
         let on_remap: OnRemap = Arc::new(move |old: &str, new: &str| { if let Some(b) = me.upgrade() { b.on_remap(old, new); } });
-        (on_change, on_remap)
+        let me = self.me.clone();
+        let on_unsent: OnUnsent = Arc::new(move |u: &Unsent| me.upgrade().is_some_and(|b| b.hand_back(u)));
+        (on_change, on_remap, on_unsent)
     }
 
     /// Dashboard start: find the chat hosts still running (`hosts/*.json`), drop the files of dead ones, and reattach
     /// the rest as dashboard chats with their saved chat-meta (name, mode, model, folders; the board step is read from
-    /// chat-meta by `build_state` as for any chat). Runs on the state thread before its first rebuild.
+    /// chat-meta by `build_state` as for any chat). Messages still queued in a host that is gone go back to their message box.
+    /// Runs on its own thread beside the state thread's first pass, which waits for it before the first rebuild.
     pub(super) fn reattach_hosts(&self) {
         let dir = crate::chathost::hosts_dir();
-        for h in crate::chat::scan_hosts(&dir, &pid_alive, &crate::chat::ping_host) {
+        let hosts = crate::chat::scan_hosts(&dir, &pid_alive, &crate::chat::ping_host);
+        for (host, u) in crate::chat::dead_queues(&dir) {
+            if !self.chats.runs_host(&host) && (u.is_empty() || self.hand_back(&u)) { crate::chat::remove_queue(&dir, &host); }
+        }
+        for h in hosts {
             let Some(hc) = h.chat.clone() else { eprintln!("chat host {} runs a chat that can't be identified; left alone", h.host_id); continue };
             if self.chats.get(&hc.session_id).is_some() { continue; }
             let meta = chat_meta(&hc.session_id);
@@ -700,8 +750,8 @@ impl Backend {
             let mode = vstr(&meta, "permissionMode").map(String::from).or(hc.permission_mode.clone()).unwrap_or_else(|| "auto".into());
             let model = vstr(&meta, "model").map(String::from).or(hc.model.clone()).filter(|m| !m.is_empty());
             let add_dirs: Vec<String> = meta_dirs(&meta).into_iter().filter(|d| !same_path(d, &cwd)).collect();
-            let (on_change, on_remap) = self.chat_hooks();
-            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, deny_mcp: vec![], on_remap: Some(on_remap) };
+            let (on_change, on_remap, on_unsent) = self.chat_hooks();
+            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, deny_mcp: vec![], on_remap: Some(on_remap), on_unsent: Some(on_unsent) };
             self.chats.reattach(&dir, &h, hc, opts, on_change);
         }
     }
@@ -1053,6 +1103,24 @@ impl Backend {
         self.start_chat(id, true, &cwd, name, Some(mode), None, None)
     }
 
+}
+
+#[cfg(test)]
+mod unsent_tests {
+    use super::*;
+
+    /// Handed-back messages become one draft in the order they were written, images included, and the toast says which may have gone out.
+    #[test]
+    fn unsent_messages_become_one_draft() {
+        let png = crate::attach::from_bytes(&crate::attach::test_png([1, 2, 3]), "a.png").unwrap();
+        let u = Unsent { session_id: "s".into(), queue: vec![crate::attach::content("look", &[png]), json!([{ "type": "image", "source": { "data": "!" } }])], sending: vec![json!("first")] };
+        let (text, images, lost) = unsent_draft(&u);
+        assert_eq!((text.as_str(), images.len(), lost), ("first\n\nlook", 1, 1));
+        let note = unsent_note("Fix it", &u, lost);
+        assert!(note.starts_with("Fix it: 2 queued messages were not sent. 1 message may or may not") && note.ends_with("1 image could not be put back."), "{note}");
+        let note = unsent_note("Fix it", &Unsent { sending: vec![], queue: vec![json!("x")], ..u }, 0);
+        assert_eq!(note, "Fix it: 1 queued message was not sent. The text is back in the chat's message box.");
+    }
 }
 
 #[cfg(test)]
