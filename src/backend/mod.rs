@@ -315,7 +315,16 @@ pub struct Toast { pub text: String, pub error: bool, pub at: Instant }
 #[derive(Clone, Debug)]
 pub struct Notice { pub session_id: String, pub level: Level }
 
-type Job = Box<dyn FnOnce(&Backend) + Send>;
+type Job = JobFor<Backend>;
+type JobFor<T> = Box<dyn FnOnce(&T) + Send>;
+/// How long quitting waits for the action worker. It blocks the window, and a restarted copy waits 20 s for this process to end.
+const JOBS_WAIT: Duration = Duration::from_secs(2);
+/// Wait (blocking, never from a job itself) until every job sent before this call has run. false = they took longer than `max`; true also when the worker is gone.
+fn flush_jobs<T>(jobs: &Mutex<Sender<JobFor<T>>>, max: Duration) -> bool {
+    let (tx, rx) = channel::<()>();
+    let _ = jobs.lock().unwrap().send(Box::new(move |_| { let _ = tx.send(()); }));
+    rx.recv_timeout(max) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+}
 
 /// A thread with a name (a debugger, a profiler and a panic in the log show it).
 fn named(name: &str, f: impl FnOnce() + Send + 'static) { std::thread::Builder::new().name(name.into()).spawn(f).expect("start a thread"); }
@@ -873,6 +882,8 @@ impl Backend {
     pub fn shutdown(&self, stop_chats: bool) {
         self.quitting.store(true, Ordering::Relaxed);
         let index = crate::search::quit(); // the search thread saves its index while the rest here goes on
+        // First: a message you sent just before may still wait behind another job, and what it saves is flushed below.
+        if !flush_jobs(&self.jobs, JOBS_WAIT) { eprintln!("quit: the action worker was still busy after {JOBS_WAIT:?}; a message waiting behind it is not sent"); }
         chat_meta_flush();
         // Before `stop_all`: a chat that ends has no outbox to ask any more.
         if !self.chats.flush(Duration::from_secs(1)) { eprintln!("quit: a chat's queue was still being saved after 1 s"); }
@@ -906,6 +917,32 @@ mod tests {
         assert!(write_later_flush(max));
         assert_eq!(read_json(&f), Some(json!({ "n": 49 })));
         let _ = fs::remove_file(&f);
+    }
+
+    /// Quitting waits for a send behind a slow job, but not past the limit, and not for a worker that is gone.
+    #[test]
+    fn quitting_waits_for_a_send_behind_a_slow_job_up_to_the_limit() {
+        use super::*;
+        let (tx, rx) = channel::<JobFor<Mutex<Vec<&str>>>>();
+        let sent = Arc::new(Mutex::new(vec![]));
+        let worker = { let sent = sent.clone(); std::thread::spawn(move || for job in rx { job(&sent); }) };
+        let jobs = Mutex::new(tx);
+        let (go, gate) = channel::<()>();
+        jobs.lock().unwrap().send(Box::new(move |_| { let _ = gate.recv(); })).unwrap();
+        jobs.lock().unwrap().send(Box::new(|s| s.lock().unwrap().push("typed just before Quit"))).unwrap();
+        let t = Instant::now();
+        assert!(!flush_jobs(&jobs, Duration::from_millis(50)), "the slow job is not through");
+        assert!(t.elapsed() >= Duration::from_millis(50) && t.elapsed() < Duration::from_secs(10), "gave up at the limit: {:?}", t.elapsed());
+        assert!(sent.lock().unwrap().is_empty());
+        let opener = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); go.send(()).unwrap(); });
+        assert!(flush_jobs(&jobs, Duration::from_secs(20)));
+        assert_eq!(*sent.lock().unwrap(), ["typed just before Quit"]);
+        opener.join().unwrap();
+        let (gone, rx) = channel::<JobFor<()>>();
+        drop(rx);
+        assert!(flush_jobs(&Mutex::new(gone), Duration::ZERO), "no worker, nothing to wait for");
+        drop(jobs);
+        worker.join().unwrap();
     }
 
     /// Mid-turn messages and their side replies land in the feed by time; a message the transcript already shows isn't doubled.

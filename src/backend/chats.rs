@@ -30,6 +30,12 @@ fn unsent_note(name: &str, u: &Unsent, lost: usize) -> String {
     if lost > 0 { s.push_str(&format!(" {} could not be put back.", n(lost, "image", "images"))); }
     s
 }
+/// Quitting: keep a message that was not sent for the next start, which puts it back in message box `key` (`dead_queues`, `hand_back`).
+/// Saved like the queue of a host that is gone, under an id of its own.
+fn keep_unsent(dir: &std::path::Path, key: &str, text: &str, images: &[crate::attach::Image]) {
+    let _ = fs::create_dir_all(dir);
+    crate::chat::write_queue(dir, &new_uuid(), &Unsent { session_id: key.into(), queue: vec![crate::attach::content(text, images)], sending: vec![] });
+}
 // ---------- AI titles ----------
 pub(super) const TITLE_STEPS: [usize; 4] = [1, 3, 8, 20];
 pub(super) fn title_step(n: usize) -> usize { TITLE_STEPS.iter().rev().find(|&&x| n >= x).copied().unwrap_or(0) }
@@ -697,7 +703,7 @@ impl Backend {
     /// up any more, so their file has to stay for the next start. Not on the UI thread (decodes images, reads chat-meta).
     pub(super) fn hand_back(&self, u: &Unsent) -> bool {
         let (text, images, lost) = unsent_draft(u);
-        let name = vstr(&chat_meta(&u.session_id), "name").map(|n| clip(n, 40)).unwrap_or_else(|| "A chat".into());
+        let name = vstr(&chat_meta(&u.session_id), "name").map(|n| clip(n, 40)).unwrap_or_else(|| if u.session_id == "new" { "New chat" } else { "A chat" }.into());
         if self.quitting.load(Ordering::Relaxed) { return false; }
         self.failed_sends.lock().unwrap().push((u.session_id.clone(), text, images));
         self.toast(unsent_note(&name, u, lost), true);
@@ -829,16 +835,24 @@ impl Backend {
     fn chat_send_job(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, terminal: bool, draft_key: &str, aside: bool) {
         if session_id.is_some_and(|i| self.demo_chat(i)) || cwd.is_some_and(|c| c.starts_with(r"C:\demo\")) { return; }
         let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
-        self.job(move |b| match b.chat_send_now_x(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true, aside) {
+        self.job(move |b| {
+          // Quitting: no Claude is started any more (it can take longer than the app waits, and "stop chats" would end it at once).
+          let running = || sid.as_deref().and_then(|i| b.chats.get(i)).is_some_and(|c| c.lock().unwrap().alive);
+          let r = if b.quitting.load(Ordering::Relaxed) && !running() { Err("Catz Code is quitting".to_string()) }
+              else { b.chat_send_now_x(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true, aside) };
+          match r {
             Ok(id) => {
                 if sid.is_none() && !area.is_empty() { if let Some(p) = cwd.as_deref() { b.chat_set_topic(&id, p, &area); } }
                 b.user_spoke(&id); b.wake() // a new chat's id is already in select_queue
             }
+            // The window won't pick up a failed send any more.
+            Err(_) if b.quitting.load(Ordering::Relaxed) && !PASSIVE.load(Ordering::Relaxed) => keep_unsent(&crate::chathost::hosts_dir(), &key, &orig, &images),
             Err(e) => {
                 b.failed_sends.lock().unwrap().push((key, orig, images));
                 b.toast(e, true);
                 b.wake();
             }
+          }
         });
     }
 
@@ -1141,6 +1155,20 @@ impl Backend {
 #[cfg(test)]
 mod unsent_tests {
     use super::*;
+
+    /// A new chat's first message, sent while quitting, comes back whole at the next start, for the box it was typed in.
+    #[test]
+    fn a_message_kept_while_quitting_is_found_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("catz-keep-unsent-{}", new_uuid()));
+        let png = crate::attach::from_bytes(&crate::attach::test_png([1, 2, 3]), "a.png").unwrap();
+        keep_unsent(&dir, "new", "build me a game", &[png]);
+        keep_unsent(&dir, "s1", "and this", &[]);
+        let mut dead = crate::chat::dead_queues(&dir);
+        dead.sort_by(|a, b| a.1.session_id.cmp(&b.1.session_id));
+        let got: Vec<_> = dead.iter().map(|(_, u)| { let (text, images, lost) = unsent_draft(u); (u.session_id.as_str(), text, images.len(), lost) }).collect();
+        assert_eq!(got, [("new", "build me a game".to_string(), 1, 0), ("s1", "and this".to_string(), 0, 0)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Handed-back messages become one draft in the order they were written, images included, and the toast says which may have gone out.
     #[test]
