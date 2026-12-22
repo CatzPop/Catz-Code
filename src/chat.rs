@@ -185,7 +185,7 @@ pub struct Chat {
     pub pending: Vec<Pending>,
     /// Messages waiting for the turn to end, saved in `hosts/<host_id>.queue` (`save_queue` after every change), so a restart keeps them.
     pub queue: VecDeque<Value>,
-    /// Queued messages on their way to the host, with the number of their stdin line: gone from here once the host has them (`delivered`).
+    /// Messages on their way to the host, with the number of their stdin line: gone from here once the host has them (`delivered`).
     sending: VecDeque<(u64, Value)>,
     /// What an earlier dashboard left in `sending`: it may have reached Claude, so it is handed back instead of sent.
     leftover: Vec<Value>,
@@ -252,7 +252,7 @@ pub type OnUnsent = Arc<dyn Fn(&Unsent) -> bool + Send + Sync>;
 /// What a chat gives its outbox thread, in order. `Flush` is answered once everything before it is through (`Chats::flush`).
 enum Out { Msg(ClientMsg), Queue(Unsent), Flush(Sender<()>) }
 
-/// A chat's outbox: saves the queue and passes messages on to the connection, in the order they came, so a queued message is
+/// A chat's outbox: saves the queue and passes messages on to the connection, in the order they came, so a message is
 /// marked as `sending` on disk before its line goes out. Ends when the chat has ended and everything is through.
 /// `unread`: the file holds an earlier queue nobody could read; nothing is saved until that one is out of the way. Returned: it still isn't.
 fn run_outbox(rx: std::sync::mpsc::Receiver<Out>, to: Sender<ClientMsg>, dir: &Path, host_id: &str, mut unread: bool) -> bool {
@@ -477,9 +477,7 @@ impl Chat {
     pub fn inject(&mut self, content: Value, text: &str) -> Result<bool, String> {
         // A credit chat past the month's cap adds nothing to a turn on the key: it waits in the queue like before.
         if !self.busy || (self.credit && self.cap_hit) { return self.send(content).map(|_| false); }
-        if !self.write(&json!({ "type": "user", "message": { "role": "user", "content": content } })) {
-            return Err("Claude for this chat has stopped. Send again to restart it.".into());
-        }
+        if !self.write_message(content) { return Err("Claude for this chat has stopped. Send again to restart it.".into()); }
         self.aside_seq += 1;
         let text = if text.trim().is_empty() { "(image)".to_string() } else { text.trim().to_string() };
         self.asides.push(Aside { id: self.aside_seq, text, ts: now_ms(), state: AsideState::Waiting, reply: None });
@@ -524,6 +522,17 @@ impl Chat {
         ok
     }
 
+    /// Write a user message. It is saved as `sending` before its line goes out and until the host has it: if this app ends in between, the
+    /// next start hands it back, and never sends it twice. false = this chat has ended.
+    fn write_message(&mut self, content: Value) -> bool {
+        let line = json!({ "type": "user", "message": { "role": "user", "content": &content } });
+        self.sending.push_back((self.lines + 1, content));
+        self.save_queue();
+        let ok = self.write(&line);
+        if !ok { self.sending.pop_back(); }
+        ok
+    }
+
     /// Everything that isn't known to have reached the host.
     fn unsent(&self) -> Unsent {
         Unsent { session_id: self.session_id.clone(), queue: self.queue.iter().cloned().collect(), sending: self.leftover.iter().chain(self.sending.iter().map(|s| &s.1)).cloned().collect() }
@@ -531,12 +540,10 @@ impl Chat {
     /// Have the outbox save the queue as it is now (no IO here). After every change to `queue`, `sending`, `leftover` or the session id.
     fn save_queue(&self) { if let Some(t) = &self.out { let _ = t.send(Out::Queue(self.unsent())); } }
 
-    /// Send the oldest queued message. It is saved as `sending` before its line goes out, so a crash in between never sends it twice.
+    /// Send the oldest queued message.
     fn send_next(&mut self) {
         let Some(next) = self.queue.pop_front() else { return };
-        self.sending.push_back((self.lines + 1, next.clone()));
-        self.save_queue();
-        if let Err(e) = self.send(next.clone()) { self.sending.pop_back(); self.queue.push_front(next); self.save_queue(); self.error = Some(e); }
+        if let Err(e) = self.send(next.clone()) { self.queue.push_front(next); self.save_queue(); self.error = Some(e); }
     }
 
     /// The host has stdin line `seq` (and every one before it).
@@ -585,7 +592,7 @@ impl Chat {
         self.busy = true;
         self.error = None;
         self.died = false;
-        if !self.write(&json!({ "type": "user", "message": { "role": "user", "content": content } })) {
+        if !self.write_message(content) {
             self.busy = false;
             return Err("Claude for this chat has stopped. Send again to restart it.".into());
         }
@@ -920,9 +927,17 @@ impl Chats {
     pub fn runs_host(&self, host_id: &str) -> bool { self.all().iter().any(|c| c.lock().unwrap().host_id == host_id) }
 
     /// Wait (blocking, up to `limit` for all chats together) until every live chat's outbox has saved what its queue was at this call.
-    /// No lock is held while waiting. false = one was still at it after `limit`.
+    /// Messages on their way to a host then get up to half of `limit` to arrive, so the next start doesn't hand back one that did; one that
+    /// doesn't arrive stays saved. No lock is held while waiting. false = a save was still under way after `limit`.
     pub fn flush(&self, limit: Duration) -> bool {
-        let end = Instant::now() + limit;
+        let (end, arrive_by) = (Instant::now() + limit, Instant::now() + limit / 2);
+        if !self.flush_saves(end) { return false; }
+        let on_the_way = || self.all().iter().any(|c| { let c = c.lock().unwrap(); c.out.is_some() && !c.sending.is_empty() });
+        if !on_the_way() { return true; }
+        while on_the_way() && Instant::now() < arrive_by { std::thread::sleep(Duration::from_millis(10)); }
+        self.flush_saves(end) // what arrived leaves the file
+    }
+    fn flush_saves(&self, end: Instant) -> bool {
         let (tx, rx) = channel::<()>();
         let asked = self.all().iter().filter(|c| c.lock().unwrap().out.as_ref().is_some_and(|o| o.send(Out::Flush(tx.clone())).is_ok())).count();
         drop(tx); // an outbox that is gone then ends the wait instead of using up the limit
@@ -1294,6 +1309,63 @@ mod tests {
         opener.join().unwrap();
         c.lock().unwrap().out = None;
         outbox.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A message sent straight to Claude (to an idle chat, or into a running turn) is in the saved queue until the host has acked it, so
+    /// quitting while the host can't be reached doesn't lose it. The host here is attached but silent until it is let go.
+    #[test]
+    fn a_direct_send_is_saved_until_the_host_has_it() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = temp_dir("direct-send");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = std::process::id();
+        let i = HostInfo { port: l.local_addr().unwrap().port(), token: "tok".into(), pid: me, version: "x".into(), protocol: chathost::PROTOCOL, started: chathost::process_started(me).unwrap() };
+        put(&dir, "h1.json", &serde_json::to_string(&i).unwrap());
+        let (go, gate) = channel::<()>();
+        // Says hello once let go, then acks each numbered line (the first message only once let go again), and ends on the kill.
+        let host = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            gate.recv().unwrap();
+            let say = |m: Value| { let _ = (&s).write_all(format!("{m}\n").as_bytes()); };
+            say(json!({ "t": "hello", "protocol": chathost::PROTOCOL, "version": "x", "claude_pid": 1, "log_len": 0, "acks": true }));
+            let mut texts = vec![];
+            for line in BufReader::new(&s).lines().map_while(Result::ok).skip(1) { // the token
+                match chathost::parse_client(&line) {
+                    Ok(ClientMsg::Stdin { line, seq }) => {
+                        texts.push(serde_json::from_str::<Value>(&line).unwrap()["message"]["content"].clone());
+                        if texts.len() == 2 { gate.recv().unwrap(); }
+                        say(json!({ "t": "ack", "seq": seq }));
+                    }
+                    Ok(ClientMsg::Kill) => { say(json!({ "t": "exit", "code": 0 })); break; }
+                    _ => {}
+                }
+            }
+            texts
+        });
+        let chats = Chats::default();
+        let hc = HostChat { session_id: "sid".into(), ..Default::default() };
+        let c = chats.reattach(&dir, &FoundHost { host_id: "h1".into(), info: i, chat: Some(hc.clone()) }, hc, opts(false), Arc::new(|| {}));
+        let on_disk = |sending: &[Value]| assert_eq!(saved(&dir, "h1"), Some(Unsent { session_id: "sid".into(), queue: vec![], sending: sending.to_vec() }));
+        assert!(c.lock().unwrap().write(&json!({ "type": "control_request" }))); // line 1 is not a message
+        c.lock().unwrap().send(json!("to an idle chat")).unwrap();
+        assert!(chats.flush(Duration::from_millis(400)), "saved, though the host has nothing yet");
+        on_disk(&[json!("to an idle chat")]);
+        assert_eq!(c.lock().unwrap().inject(json!("mid-turn"), "mid-turn"), Ok(true));
+        assert!(chats.flush(Duration::from_millis(400)));
+        on_disk(&[json!("to an idle chat"), json!("mid-turn")]);
+        // The host takes the lines but acks only line 1: that clears neither message.
+        go.send(()).unwrap();
+        assert!(chats.flush(Duration::from_millis(400)));
+        on_disk(&[json!("to an idle chat"), json!("mid-turn")]);
+        // Acked while the flush waits: when it returns the file is gone, so the next start hands nothing back.
+        let opener = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); go.send(()).unwrap(); });
+        assert!(chats.flush(Duration::from_secs(20)));
+        assert!(!queue_path(&dir, "h1").exists(), "{:?}", saved(&dir, "h1"));
+        opener.join().unwrap();
+        c.lock().unwrap().kill();
+        assert_eq!(host.join().unwrap(), [Value::Null, json!("to an idle chat"), json!("mid-turn")]);
+        wait_for("the end", || !c.lock().unwrap().alive);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
