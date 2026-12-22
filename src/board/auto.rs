@@ -127,8 +127,8 @@ pub fn override_until<'a>(pause: Option<Pause>, held: impl IntoIterator<Item = &
 pub struct Resume { pub session: String, pub seen: f64, pub at: Option<f64>, pub sent: bool }
 
 /// What the automation remembers about one board while the dashboard runs. Only `gates` (`board-checks.json`), the queue
-/// (`held` + the continue times of `resume`) and the last look (`prev`, `worked`, `follow`: `SavedLook`) are saved (`board-auto.json`):
-/// the rest is rebuilt by the first look after a restart.
+/// (`held` + the continue times of `resume`) and the last look (`prev`, `worked`, `follow`: `SavedLook`) are saved (`board-auto.json`),
+/// and what still waits for BOARD.md (`undone`, `reopen`, `starts`: `SavedOwed`, in `board-checks.json`): the rest is rebuilt by the first look after a restart.
 #[derive(Clone, Debug, Default)]
 pub struct AutoMem {
     /// `prev` holds a reading from this run, or the one saved before the restart (`restore_look`).
@@ -168,11 +168,36 @@ pub struct AutoMem {
     ran: std::collections::HashMap<u32, u64>,
     /// `Checks: shared`: how long the last passing runs took (seconds, newest last, at most `PASS_KEPT`). Saved in `board-checks.json`.
     pub pass_secs: Vec<u32>,
-    /// What the gate decided that couldn't be carried out yet (BOARD.md locked or malformed), by step (memory only).
+    /// What the gate decided that couldn't be carried out yet (BOARD.md locked or malformed), by step. Saved with its gate.
     undone: std::collections::HashMap<u32, Undone>,
-    /// Steps whose [x] has to come off again and couldn't yet: the next try (ms; infinite while one is under way) and the last wait (memory only).
+    /// Steps whose [x] has to come off again and couldn't yet: the next try (ms; infinite while one is under way) and the last wait. Saved with its gate.
     reopen: std::collections::HashMap<u32, (f64, f64)>,
+    /// Steps whose chat was started and whose [~] couldn't be written yet. Saved in `board-checks.json`.
+    starts: std::collections::HashMap<u32, StartMark>,
 }
+
+/// The [~] of a started step that is tried again until it is in the file.
+#[derive(Clone, Copy, Debug)]
+struct StartMark {
+    /// The next try (ms; infinite while one is under way). Written: until when a look may still go by the board from before.
+    next: f64,
+    /// How long the last wait was (ms).
+    wait: f64,
+    written: bool,
+}
+
+/// What the gate still owes one step because BOARD.md couldn't be read or written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Owed {
+    /// The action to carry out, and whether the step's worktree is merged already.
+    pub action: Option<(crate::gate::Action, bool)>,
+    /// Its [x] has to come off.
+    pub reopen: bool,
+}
+
+/// All that waits for BOARD.md on one board, to save: per step with a gate, and the started steps that still read [ ] (both sorted).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedOwed { pub gates: Vec<(u32, Owed)>, pub starts: Vec<u32> }
 
 /// An action of the gate that is tried again until it works, for as long as its gate stands as it did (`at`).
 #[derive(Clone, Debug)]
@@ -597,7 +622,7 @@ impl AutoMem {
         if let Some(g) = self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { g.phase = CheckPhase::Waiting; g.result = Some(result); g.at = now; }
     }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
-    pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); }
+    pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
     /// `action` for step `id` couldn't be carried out: keep it for `undone_due`. `at` = the gate's `at` when it was tried: a gate that
@@ -646,6 +671,55 @@ impl AutoMem {
         due.sort();
         due
     }
+    /// Step `id`'s chat was started and its [~] couldn't be written: `starts_due` hands it out again. True = the first time (tell the user).
+    pub fn keep_start(&mut self, id: u32, now: f64) -> bool {
+        let last = self.starts.get(&id).map(|s| s.wait);
+        let wait = last.map_or(UNDONE_MS, |w| (w * 2.0).min(UNDONE_MAX_MS));
+        self.starts.insert(id, StartMark { next: now + wait, wait, written: false });
+        last.is_none()
+    }
+    /// Its [~] is in the file. Remembered a moment longer: a look that still has the board from before must not take the step for "to do".
+    pub fn start_written(&mut self, id: u32, now: f64) { if let Some(s) = self.starts.get_mut(&id) { s.written = true; s.next = now + UNDONE_MS; } }
+    /// The user set step `id`'s status: that stands.
+    pub fn start_over(&mut self, id: u32) { self.starts.remove(&id); }
+    /// Step `id`'s [~] still has to be written.
+    pub fn start_stands(&self, id: u32) -> bool { self.starts.get(&id).is_some_and(|s| !s.written) }
+    /// The started steps to try to mark [~] now. Forgotten: one that is gone or isn't "to do" any more. One whose chat isn't listed waits.
+    pub fn starts_due(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> Vec<u32> {
+        if !b.errors.is_empty() { return vec![]; }
+        self.starts.retain(|id, s| b.step(*id).is_some_and(|x| x.status == Status::Todo) && !(s.written && now >= s.next));
+        let mut due: Vec<u32> = self.starts.iter_mut().filter(|(id, s)| !s.written && now >= s.next && chats.contains_key(id)).map(|(id, s)| { s.next = f64::INFINITY; *id }).collect();
+        due.sort();
+        due
+    }
+    /// What waits for BOARD.md, to save. Not an action whose gate a restart turns into a pause anyway (its check runs, waits or goes again).
+    pub fn saved_owed(&self) -> SavedOwed {
+        let cut = |id: u32| self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting));
+        let mut ids: Vec<u32> = self.undone.keys().chain(self.reopen.keys()).copied().collect();
+        ids.sort();
+        ids.dedup();
+        let gates = ids.into_iter().map(|id| (id, Owed { action: self.undone.get(&id).filter(|_| self.undone_stands(id) && !cut(id)).map(|u| (u.action.clone(), u.merged)), reopen: self.reopen_stands(id) }))
+            .filter(|(_, o)| *o != Owed::default()).collect();
+        let mut starts: Vec<u32> = self.starts.keys().copied().filter(|id| self.start_stands(*id)).collect();
+        starts.sort();
+        SavedOwed { gates, starts }
+    }
+    /// Put that back (after the gates): all of it is due at the first look. What a step without a gate owed is dropped.
+    pub fn restore_owed(&mut self, o: SavedOwed) {
+        for (id, o) in o.gates {
+            let Some(at) = self.gates.get(&id).map(|g| g.at) else { continue };
+            if let Some((action, merged)) = o.action { self.undone.insert(id, Undone { action, merged, at, next: 0.0, wait: UNDONE_MS }); }
+            if o.reopen { self.reopen.insert(id, (0.0, UNDONE_MS)); }
+        }
+        for id in o.starts { self.starts.entry(id).or_insert(StartMark { next: 0.0, wait: UNDONE_MS, written: false }); }
+    }
+    /// Gates that were read late go under the ones this run has, each with what it owes.
+    pub fn merge_gates(&mut self, saved: AutoMem) {
+        let mut owed = saved.saved_owed();
+        owed.gates.retain(|(id, _)| !self.gates.contains_key(id));
+        for (id, g) in saved.gates { self.gates.entry(id).or_insert(g); }
+        self.restore_owed(owed);
+    }
     /// A start that `auto_step` handed out couldn't be tried (BOARD.md locked or malformed): auto-advance finds the step again by itself,
     /// a start that was clicked goes back in the queue.
     pub fn start_again(&mut self, id: u32, mode: Option<String>, model: Option<String>, now: f64) {
@@ -690,6 +764,8 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
             Some(c @ (C::Finished | C::Failed)) if mem.worked.contains(&s.id) => {
                 let since = *mem.fin.entry(s.id).or_insert(now);
                 if now - since < GATE_SETTLE_MS { continue; }
+                // Started, but its [~] isn't in the file yet: its turn to be checked comes once it is.
+                if s.status == Status::Todo && mem.starts.contains_key(&s.id) { continue; }
                 mem.worked.remove(&s.id);
                 mem.fin.remove(&s.id);
                 // Not a step to check: reset to "to do", its check running right now, or one that passed and is done (a follow-up question in its chat).
@@ -829,6 +905,43 @@ mod shared_tests {
         m.keep_undone(1, crate::gate::Action::Pause { reason: "x".into() }, false, 2e3, 3e3);
         assert!(!m.keep_reopen(1, 3e3), "its undone action was told already");
         assert!(!AutoMem::default().keep_reopen(1, 3e3), "no gate: nothing kept");
+    }
+
+    /// A chat that finishes before the [~] of its step could be written is checked once it is.
+    #[test]
+    fn a_started_step_that_could_not_be_marked_is_marked_later_and_checked() {
+        let board = |c: char| parse(&format!("# Board: t\nCheck: cargo test\n## [{c}] 1. one\n"));
+        let (todo, working) = (board(' '), board('~'));
+        let chat = |s: ChatState| std::collections::HashMap::from([(1, s)]);
+        let mut m = AutoMem::default();
+        assert!(m.keep_start(1, 0.0), "told");
+        assert!(m.starts_due(&todo, &chat(ChatState::Busy), UNDONE_MS - 1.0).is_empty());
+        assert!(m.starts_due(&todo, &Default::default(), 1e5).is_empty(), "no chat listed: it waits");
+        assert_eq!(m.starts_due(&todo, &chat(ChatState::Busy), 1e5), [1]);
+        assert!(m.starts_due(&todo, &chat(ChatState::Busy), 1e6).is_empty(), "one try at a time");
+        assert!(!m.keep_start(1, 1e6), "told once");
+        // Its chat finishes meanwhile.
+        gate_look(&mut m, &todo, &chat(ChatState::Busy), true, 1e6);
+        for t in [2e6, 2e6 + GATE_SETTLE_MS, 3e6] { assert!(gate_look(&mut m, &todo, &chat(ChatState::Finished), true, t).is_empty()); }
+        // Written; a look that still has the old board changes nothing.
+        m.start_written(1, 3e6);
+        assert!(!m.start_stands(1) && m.saved_owed() == SavedOwed::default());
+        assert!(gate_look(&mut m, &todo, &chat(ChatState::Finished), true, 3e6 + 1.0).is_empty());
+        assert!(m.starts_due(&todo, &chat(ChatState::Finished), 3e6 + 1.0).is_empty());
+        assert_eq!(gate_look(&mut m, &working, &chat(ChatState::Finished), true, 3e6 + 2.0), [GateAct::Check { id: 1, command: "cargo test".into() }]);
+        assert!(m.starts_due(&working, &chat(ChatState::Finished), 3e6 + 2.0).is_empty() && m.starts.is_empty());
+        // Forgotten: ticked off or gone meanwhile, set by hand, started afresh.
+        for text in ["# Board: t\n## [x] 1. one\n", "# Board: t\n## [ ] 2. two\n"] {
+            let mut m = AutoMem::default();
+            m.keep_start(1, 0.0);
+            assert!(m.starts_due(&parse(text), &chat(ChatState::Busy), 1e5).is_empty() && !m.start_stands(1));
+        }
+        for f in [AutoMem::start_over, AutoMem::gate_reset] { let mut m = AutoMem::default(); m.keep_start(1, 0.0); f(&mut m, 1); assert!(!m.start_stands(1)); }
+        // Set back to "to do" right after it was written: not held for good.
+        let mut m = AutoMem::default();
+        m.keep_start(1, 0.0);
+        m.start_written(1, 1e3);
+        assert!(m.starts_due(&todo, &chat(ChatState::Busy), 1e3 + UNDONE_MS).is_empty() && m.starts.is_empty());
     }
 
     #[test]

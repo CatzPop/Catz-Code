@@ -301,6 +301,12 @@ pub(super) fn reopen_step(project: &str, id: u32) -> Result<(), String> {
     if !gate_board(project, id)?.is_some_and(|b| b.step(id).is_some_and(|s| s.status == Status::Done)) { return Ok(()); }
     crate::board::set_status(project, id, Status::Working)
 }
+/// Mark step `id`, whose chat was started, [~] when it still reads [ ].
+pub(super) fn mark_started(project: &str, id: u32) -> Result<(), String> {
+    use crate::board::Status;
+    if !gate_board(project, id)?.is_some_and(|b| b.step(id).is_some_and(|s| s.status == Status::Todo)) { return Ok(()); }
+    crate::board::set_status(project, id, Status::Working)
+}
 /// Chats of `project` (in the project or their step's worktree) started for a step that's no longer on its board stop counting
 /// as that step's chats, so a later step with the same number starts clean. Also catches boards cleared before this existed.
 pub(super) fn board_detach(b: &Backend, project: &str) {
@@ -369,7 +375,7 @@ impl Backend {
             }
             // Chats that just finished: their check runs, or (stopped early) the step is retried one level up; after an API error the same chat goes on.
             let states: HashMap<u32, crate::board::ChatState> = chats.get(path).map(|c| c.iter().map(|(id, x)| (*id, x.1)).collect()).unwrap_or_default();
-            let before = m.gates.clone();
+            let (before, owed_before) = (m.gates.clone(), m.saved_owed());
             for g in crate::board::gate_look_j(m, b, &states, on.contains_key(path), judge, now) {
                 let id = match &g { crate::board::GateAct::Check { id, .. } => *id, crate::board::GateAct::Stopped(id) => *id };
                 let Some(step) = b.step(id) else { continue };
@@ -395,6 +401,11 @@ impl Backend {
                 // (As for `Act`: ticked off by hand or checked again while this waited for the job worker.)
                 let open: Vec<u32> = b.board_mem.lock().unwrap().get(&path).map_or(vec![], |m| open.into_iter().filter(|id| m.reopen_stands(*id)).collect());
                 b.board_reopen(&path, &open)
+            }); }
+            // And for a started step whose [~] couldn't be written.
+            let marks = m.starts_due(b, &states, now);
+            if !marks.is_empty() { let path = path.clone(); self.job(move |b| for id in marks {
+                if b.board_mem.lock().unwrap().get(&path).is_some_and(|m| m.start_stands(id)) { b.board_started(&path, id, mark_started(&path, id)); }
             }); }
             if b.shared_checks && b.errors.is_empty() {
                 // A step set back to "to do" has nothing waiting any more. One whose check line was taken out while it waited goes the
@@ -426,7 +437,7 @@ impl Backend {
                 if overdue && !r.warned { r.warned = true; slow.push((path.clone(), secs / 60, usual.unwrap_or(0))); }
                 view.runs.insert(path.clone(), CheckRun { steps: r.steps.iter().map(|s| s.0).collect(), started: r.started, usual, limit: r.limit_secs, overdue });
             }
-            gates_changed |= m.gates != before;
+            gates_changed |= m.gates != before || m.saved_owed() != owed_before;
             queue_changed |= m.saved_look() != look_before;
             for i in m.newly_done(b) { wrap_asks.push((path.clone(), i)); }
             if !m.gates.is_empty() { view.checks.insert(path.clone(), m.gates.clone()); }
@@ -716,11 +727,27 @@ impl Backend {
     /// Open these steps again when they are ticked off: their work is unproven, so nothing after them may start. One whose [x] can't be
     /// taken off now (BOARD.md locked or malformed) holds what depends on it, and `board_auto_tick` tries again until it works. Runs on the job worker.
     pub(super) fn board_reopen(&self, project: &str, ids: &[u32]) {
+        let before = self.board_owed(project);
         for &id in ids {
             let r = reopen_step(project, id);
             let tell = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| match r { Ok(()) => { m.reopen_over(id); None } Err(e) => m.keep_reopen(id, now_ms()).then_some(e) });
             if let Some(e) = tell { self.toast(format!("Board step {}: {e}. The dashboard keeps trying", sref(id)), true); }
         }
+        if self.board_owed(project) != before { self.board_checks_write(); }
+        self.poke();
+    }
+
+    /// What waits for `project`'s BOARD.md: a change is saved, so a restart knows it too.
+    fn board_owed(&self, project: &str) -> crate::board::SavedOwed { self.board_mem.lock().unwrap().get(project).map(|m| m.saved_owed()).unwrap_or_default() }
+
+    /// How writing the [~] of step `id` went, whose chat was started. One that couldn't be written is tried again by `board_auto_tick`
+    /// until it is: a step that stays [ ] is never checked. Runs on the job worker.
+    fn board_started(&self, project: &str, id: u32, r: Result<(), String>) {
+        let before = self.board_owed(project);
+        let tell = { let mut mem = self.board_mem.lock().unwrap(); let m = mem.entry(project.to_string()).or_default();
+            match r { Ok(()) => { m.start_written(id, now_ms()); None } Err(e) => m.keep_start(id, now_ms()).then_some(e) } };
+        if let Some(e) = tell { self.toast(format!("Board step {} is started but still reads \"to do\": {e}. The dashboard keeps trying", sref(id)), true); }
+        if self.board_owed(project) != before { self.board_checks_write(); }
         self.poke();
     }
 
@@ -825,11 +852,13 @@ impl Backend {
     /// Carry out what `gate::decide` said about step `id` (job worker). What can't be done now (BOARD.md locked or malformed) is kept, and
     /// `board_auto_tick` hands it out again until it works (`AutoMem::keep_undone`).
     pub(super) fn board_gate_apply(&self, project: &str, id: u32, action: crate::gate::Action) {
+        let before = self.board_owed(project);
         let (at, merged) = self.board_mem.lock().unwrap().get(project).map_or((None, false), |m| m.try_begin(id));
         let left = self.board_gate_try(project, id, action.clone(), merged);
         // (No memory of the project any more: it was removed, there is nothing to carry it out on.)
         let tell = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| { let why = left.as_ref().map(|l| l.1.clone()); m.try_end(id, action, at, left.map(|l| l.0), now_ms()).then_some(why).flatten() });
         if let Some(why) = tell { self.toast(format!("Board step {}: {why}. The dashboard keeps trying", sref(id)), true); }
+        if self.board_owed(project) != before { self.board_checks_write(); }
         self.poke();
         self.wake();
     }
@@ -972,12 +1001,17 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
         self.job(move |b| {
-            if let Err(e) = crate::board::set_status(&project, id, status) { b.toast(e, true); }
+            let before = b.board_owed(&project);
+            let set = crate::board::set_status(&project, id, status);
+            // The user's word goes over a [~] that still had to be written.
+            if set.is_ok() { if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.start_over(id); } }
+            if let Err(e) = set { b.toast(e, true); }
             // Ticked off by hand: the user has looked, so a pause the reviewer asked for is settled.
             else if status == crate::board::Status::Done {
                 let cleared = b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| { m.reopen_over(id); let r = matches!(m.gates.get(&id).map(|g| &g.phase), Some(crate::board::CheckPhase::Paused(w)) if w.starts_with("the reviewer")); if r { m.gates.remove(&id); } r });
                 if cleared { b.board_checks_save(); }
             }
+            if b.board_owed(&project) != before { b.board_checks_write(); }
             b.poke();
         });
     }
@@ -1030,7 +1064,7 @@ impl Backend {
                     if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
                     let stage = board.stage_of(id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
                     b.file_step_chat(&project, step, stage, &sid, remapped.as_deref());
-                    if step.status == crate::board::Status::Todo { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } }
+                    if step.status == crate::board::Status::Todo { b.board_started(&project, id, mark_started(&project, id)); }
                 }
                 Err(e) => b.toast(e, true),
             }
@@ -1106,6 +1140,7 @@ impl Backend {
             match session {
                 Some(sid) => {
                     match b.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&dir), None, None, vec![], None, false) {
+                        Ok(_) if step.status == crate::board::Status::Todo => b.board_started(&project, id, mark_started(&project, id)),
                         Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
                         Err(e) => b.toast(e, true),
                     }
@@ -1143,7 +1178,7 @@ impl Backend {
                 chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
                 let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();
                 if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
-                if let Err(e) = crate::board::set_status(project, id, crate::board::Status::Working) { self.toast(e, true); }
+                self.board_started(project, id, crate::board::set_status(project, id, crate::board::Status::Working));
                 // File it: the step's `Area:` line, else the stage title's best match, else General. A step without a line is flagged.
                 self.file_step_chat(project, step, stage, &sid, remapped.as_deref());
                 true
@@ -1318,6 +1353,30 @@ mod tests {
         assert!(m.reopen_due(&copy, 1e9).is_empty());
         reopen_step(&p, 1).unwrap(); // open already: nothing to do
         reopen_step(&p, 7).unwrap(); // gone: the same
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The [~] of a step whose chat was started while BOARD.md couldn't be written: kept, tried again, written once.
+    #[test]
+    fn a_started_step_on_a_locked_board_is_marked_once_it_can_be() {
+        let text = "# Board: t\n## [ ] 1. a\n";
+        let (d, p, copy) = locked("started", text);
+        let chats = HashMap::from([(1, crate::board::ChatState::Busy)]);
+        let mut m = crate::board::AutoMem::default();
+        assert!(mark_started(&p, 1).is_err());
+        assert!(m.keep_start(1, 1e3), "told");
+        unlock(&p, text);
+        assert_eq!(m.starts_due(&copy, &chats, 1e6), [1]);
+        mark_started(&p, 1).unwrap();
+        m.start_written(1, 1e6);
+        let read = || fs::read_to_string(crate::board::path_for(&p)).unwrap();
+        assert_eq!(read(), "# Board: t\n## [~] 1. a\n");
+        assert!(m.starts_due(&copy, &chats, 1e9).is_empty());
+        // Its chat ticked it off before the try: that stays. Gone: nothing to do.
+        unlock(&p, "# Board: t\n## [x] 1. a\n");
+        mark_started(&p, 1).unwrap();
+        mark_started(&p, 7).unwrap();
+        assert_eq!(read(), "# Board: t\n## [x] 1. a\n");
         let _ = fs::remove_dir_all(&d);
     }
 

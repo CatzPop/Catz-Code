@@ -105,13 +105,68 @@ pub(super) fn check_from_json(v: &Value) -> Option<crate::board::StepCheck> {
     })
 }
 
+/// An action of the gate that waits for BOARD.md, saved as "owed" in its step's gate. None = one that a restart drops (`AutoMem::saved_owed`).
+fn owed_to_json(a: &crate::gate::Action, merged: bool) -> Option<Value> {
+    use crate::gate::Action as A;
+    let mut v = match a {
+        A::Done => json!({ "do": "done" }),
+        A::Fix { prompt } => json!({ "do": "fix", "prompt": prompt }),
+        A::Ask { prompt } => json!({ "do": "ask", "prompt": prompt }),
+        A::Retry { effort, model } => json!({ "do": "retry", "effort": effort, "model": model }),
+        A::Resume => json!({ "do": "resume" }),
+        A::Pause { reason } => json!({ "do": "pause", "reason": reason }),
+        A::WaitForSiblings | A::Recheck => return None,
+    };
+    v["merged"] = json!(merged);
+    Some(v)
+}
+
+fn owed_from_json(v: &Value) -> Option<(crate::gate::Action, bool)> {
+    use crate::gate::Action as A;
+    let s = |k: &str| vstr(v, k).map(String::from);
+    let a = match vstr(v, "do")? {
+        "done" => A::Done, "fix" => A::Fix { prompt: s("prompt")? }, "ask" => A::Ask { prompt: s("prompt")? },
+        "retry" => A::Retry { effort: s("effort")?, model: s("model") }, "resume" => A::Resume, "pause" => A::Pause { reason: s("reason")? },
+        _ => return None,
+    };
+    Some((a, v["merged"].as_bool().unwrap_or(false)))
+}
+
+/// `board-checks.json`: every step's gate with what it still owes ("owed", "reopen"), how long the shared runs took ("times"), and the
+/// started steps whose [~] isn't in BOARD.md yet ("starts").
+pub(super) fn board_checks_json(mem: &HashMap<String, crate::board::AutoMem>) -> Value {
+    let (mut projects, mut times, mut starts) = (serde_json::Map::new(), serde_json::Map::new(), serde_json::Map::new());
+    for (path, m) in mem {
+        let owed = m.saved_owed();
+        if !m.gates.is_empty() {
+            let mut steps: serde_json::Map<String, Value> = m.gates.iter().map(|(id, c)| (id.to_string(), check_to_json(c))).collect();
+            for (id, o) in &owed.gates {
+                let Some(g) = steps.get_mut(&id.to_string()) else { continue };
+                if let Some(a) = o.action.as_ref().and_then(|(a, merged)| owed_to_json(a, *merged)) { g["owed"] = a; }
+                if o.reopen { g["reopen"] = json!(true); }
+            }
+            projects.insert(path.clone(), Value::Object(steps));
+        }
+        if !m.pass_secs.is_empty() { times.insert(path.clone(), json!(m.pass_secs)); }
+        if !owed.starts.is_empty() { starts.insert(path.clone(), json!(owed.starts)); }
+    }
+    json!({ "projects": projects, "times": times, "starts": starts })
+}
+
 /// The saved checks (`v` = `board-checks.json`) and queues (`auto` = `board-auto.json`), one `AutoMem` per project that has any (the rest
 /// of an `AutoMem` is memory only).
 pub(super) fn board_mem_from(v: &Value, auto: &Value) -> HashMap<String, crate::board::AutoMem> {
     let mut mem: HashMap<String, crate::board::AutoMem> = v["projects"].as_object().into_iter().flatten().filter_map(|(path, steps)| {
         let gates: HashMap<u32, crate::board::StepCheck> = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, check_from_json(c)?))).collect();
-        (!gates.is_empty()).then(|| (path.clone(), crate::board::AutoMem::with_gates(gates)))
+        // What a gate still owes (missing = nothing, as in a file from before this was saved).
+        let owed = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, crate::board::Owed { action: owed_from_json(&c["owed"]), reopen: c["reopen"].as_bool().unwrap_or(false) }))).collect();
+        (!gates.is_empty()).then(|| { let mut m = crate::board::AutoMem::with_gates(gates); m.restore_owed(crate::board::SavedOwed { gates: owed, starts: vec![] }); (path.clone(), m) })
     }).collect();
+    // Started steps whose [~] still has to be written.
+    for (path, t) in v["starts"].as_object().into_iter().flatten() {
+        let starts: Vec<u32> = t.as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect();
+        if !starts.is_empty() { mem.entry(path.clone()).or_default().restore_owed(crate::board::SavedOwed { gates: vec![], starts }); }
+    }
     // How long each project's shared check runs took (`Checks: shared`).
     for (path, t) in v["times"].as_object().into_iter().flatten() {
         let secs: Vec<u32> = t.as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect();
@@ -133,8 +188,8 @@ pub(super) fn merge_board_mem(mem: &mut HashMap<String, crate::board::AutoMem>, 
         let ((held, resume), look) = (s.saved_queue(), s.saved_look());
         m.restore_queue(held, resume);
         if m.saved_look() == crate::board::SavedLook::default() { m.restore_look(look); }
-        if m.pass_secs.is_empty() { m.pass_secs = s.pass_secs; }
-        for (id, g) in s.gates { m.gates.entry(id).or_insert(g); }
+        if m.pass_secs.is_empty() { m.pass_secs = s.pass_secs.clone(); }
+        m.merge_gates(s);
     }
 }
 /// A board file couldn't be read yet: the automation waits (without its gates and queue it would check and start steps again).
@@ -402,12 +457,13 @@ impl Backend {
     /// Save every step's check state (`board-checks.json`) on the job worker.
     pub(super) fn board_checks_save(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        self.job(move |b| {
-        let all: serde_json::Map<String, Value> = b.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty())
-            .map(|(k, m)| (k.clone(), Value::Object(m.gates.iter().map(|(id, c)| (id.to_string(), check_to_json(c))).collect()))).collect();
-        let times: serde_json::Map<String, Value> = b.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.pass_secs.is_empty()).map(|(k, m)| (k.clone(), json!(m.pass_secs))).collect();
-        write_json(&board_checks_file(), &json!({ "projects": all, "times": times }));
-        });
+        self.job(|b| b.board_checks_write());
+    }
+    /// The same at once, for a job that is on the worker already (at a quit nothing queued after it is waited for).
+    pub(super) fn board_checks_write(&self) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let v = board_checks_json(&self.board_mem.lock().unwrap());
+        write_json(&board_checks_file(), &v);
     }
 
     /// Files that couldn't be read at the start (`load_or_mark`): tried again until they can, then what they hold goes under what this run
@@ -696,5 +752,63 @@ mod saved_file_tests {
         let why = |p: &str, id: u32| match &m[p].gates[&id].phase { crate::board::CheckPhase::Paused(w) => w.clone(), _ => String::new() };
         assert_eq!((why("P", 1), why("P", 2), why("Q", 3)), ("new".into(), "old".into(), "old".into()));
         assert_eq!((m["P"].pass_secs.clone(), m["P"].held.len(), m["P"].saved_look().worked), (vec![60], 1, vec![7]));
+        // A gate brings along what it owes, but not to a step that has a newer gate; nor does a started step need one.
+        let owes = |why: &str| json!({ "phase": "paused", "reason": why, "reopen": true });
+        let mut m = board_mem_from(&json!({ "projects": { "P": { "1": gate("new") } } }), &json!({}));
+        merge_board_mem(&mut m, mem(json!({ "projects": { "P": { "1": owes("old"), "2": owes("old") } }, "starts": { "P": [5] } })));
+        assert_eq!(m["P"].saved_owed(), crate::board::SavedOwed { gates: vec![(2, crate::board::Owed { action: None, reopen: true })], starts: vec![5] });
+    }
+
+    /// What still waited for BOARD.md at the quit is due at the first look after the start.
+    #[test]
+    fn what_waits_for_the_board_survives_a_restart() {
+        use crate::{board::{AutoMem, ChatState, GateCtx, Owed, SavedOwed}, gate::{Action, CheckResult, End, Outcome}};
+        let b = crate::board::parse("# Board: t\n## [~] 1. a\n## [~] 2. b\nWorktree: yes\n## [x] 3. c\n## [~] 4. d\n## [ ] 5. e\n## [~] 6. f\n");
+        let ctx = GateCtx { effort: None, model: None, files: None, command: "cargo test" };
+        let restart = |m: &AutoMem| {
+            let saved = board_checks_json(&HashMap::from([("P".to_string(), m.clone())])).to_string();
+            board_mem_from(&serde_json::from_str(&saved).unwrap(), &json!({})).remove("P").unwrap()
+        };
+        let at = 1766400000123.456; // (a real time has a fraction, which JSON may round)
+        let mut m = AutoMem::default();
+        for (id, merged) in [(1, false), (2, true)] {
+            m.gate_begin(id, &ctx, at);
+            assert_eq!(m.gate_decide(id, End::Finished, Some(CheckResult { outcome: Outcome::Exited(0), tail: String::new(), files: vec![] }), &ctx, at), Action::Done);
+            m.keep_undone(id, Action::Done, merged, at, at);
+        }
+        m.gate_begin(3, &ctx, at);
+        m.gate_pause(3, "the reviewer asks for a look", at);
+        m.keep_reopen(3, at);
+        m.gate_begin(4, &ctx, at);
+        let fix = m.gate_decide(4, End::Finished, Some(CheckResult { outcome: Outcome::Exited(1), tail: "boom".into(), files: vec![] }), &ctx, at);
+        assert!(matches!(fix, Action::Fix { .. }));
+        m.keep_undone(4, fix.clone(), false, at, at);
+        m.keep_start(5, at);
+        // Its check goes again: a restart pauses it, so nothing is left to do.
+        m.gate_begin(6, &ctx, at);
+        m.keep_undone(6, Action::Recheck, false, at, at);
+        let chats = HashMap::from([(5, ChatState::Busy)]);
+        // Also when each was just being tried.
+        let mut trying = m.clone();
+        trying.undone_due(&b, 1e15); trying.reopen_due(&b, 1e15); trying.starts_due(&b, &chats, 1e15);
+        for old in [m, trying] {
+            let mut m = restart(&restart(&old));
+            assert_eq!((m.undone_merged(1), m.undone_merged(2)), (false, true));
+            assert_eq!(m.undone_due(&b, at), [(1, Action::Done), (2, Action::Done), (4, fix.clone())]);
+            assert_eq!((m.reopen_due(&b, at), m.starts_due(&b, &chats, at)), (vec![3], vec![5]));
+            // Done: the next restart has none of it.
+            for id in [1, 2, 4] { m.undone_over(id); }
+            m.reopen_over(3);
+            m.start_written(5, at);
+            assert_eq!(restart(&m).saved_owed(), SavedOwed::default());
+        }
+        // A file from before: a passed gate on a [~] step owes nothing (the user may have reopened it).
+        let mut old = board_mem_from(&json!({ "projects": { "P": { "1": { "phase": "passed", "at": 5.0 } } } }), &json!({})).remove("P").unwrap();
+        assert!(old.undone_due(&b, 1e15).is_empty() && old.reopen_due(&b, 1e15).is_empty());
+        // Every action that is kept comes back as it was.
+        for a in [Action::Done, fix, Action::Ask { prompt: "p".into() }, Action::Retry { effort: "high".into(), model: None }, Action::Retry { effort: "high".into(), model: Some("opus".into()) }, Action::Resume, Action::Pause { reason: "r".into() }] {
+            assert_eq!(owed_from_json(&owed_to_json(&a, true).unwrap()), Some((a, true)));
+        }
+        assert_eq!(Owed { action: owed_from_json(&json!({ "do": "later" })), reopen: false }, Owed::default());
     }
 }
