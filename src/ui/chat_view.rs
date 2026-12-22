@@ -125,7 +125,7 @@ impl Ui {
                     egui::ScrollArea::vertical().id_salt(("pending", id)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                         for p in &pending {
                             self.req_owner.insert(p.request_id.clone(), id.to_string());
-                            self.pending_card(ui, id, p); ui.add_space(9.0);
+                            self.pending_card(ui, id, p, max_h); ui.add_space(9.0);
                         }
                     });
                 }
@@ -458,7 +458,8 @@ impl Ui {
         });
     }
 
-    pub(super) fn pending_card(&mut self, ui: &mut egui::Ui, id: &str, p: &Pending) {
+    /// `max_h`: the height the cards may take; long questions scroll inside the card so its answer row stays in view.
+    pub(super) fn pending_card(&mut self, ui: &mut egui::Ui, id: &str, p: &Pending, max_h: f32) {
         egui::Frame::new().fill(Color32::from_rgb(0x1b, 0x19, 0x12)).stroke(Stroke::new(1.0, alpha(YOU, 0.5))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if p.tool == "AskUserQuestion" {
@@ -466,7 +467,7 @@ impl Ui {
                 let sel = self.qsel.entry(p.request_id.clone()).or_insert_with(|| vec![HashSet::new(); qs.len()]);
                 let single = qs.len() == 1 && qs[0]["multiSelect"].as_bool() != Some(true);
                 let mut quick: Option<String> = None;
-                for (qi, q) in qs.iter().enumerate() {
+                egui::ScrollArea::vertical().id_salt(("questions", &p.request_id)).max_height((max_h - 90.0).max(60.0)).auto_shrink([false, true]).show(ui, |ui| for (qi, q) in qs.iter().enumerate() {
                     if qi > 0 { ui.add_space(12.0); }
                     // The question is the heading; "Pick any" goes on its own line when it doesn't fit behind it.
                     ui.horizontal_wrapped(|ui| {
@@ -514,7 +515,7 @@ impl Ui {
                             }
                         }
                     }
-                }
+                });
                 if let Some(msg) = quick {
                     self.qsel.remove(&p.request_id); self.answers.remove(&p.request_id); self.answered.insert(p.request_id.clone());
                     self.b.chat_answer(id, &p.request_id, false, false, Some(&msg));

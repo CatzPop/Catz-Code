@@ -76,8 +76,8 @@ impl Ui {
                 let r = button(ui, "📎 Attach", Btn::Ghost, false).on_hover_text("Attach files, folders or images. You can also drop them on the window, or paste an image with Ctrl+V.");
                 egui::Popup::menu(&r).show(|ui| {
                     ui.set_min_width(150.0);
-                    if ui.add(egui::Button::new("Files…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { pick = Some(false); ui.close(); }
-                    if ui.add(egui::Button::new("Folder…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { pick = Some(true); ui.close(); }
+                    if ui.add(egui::Button::new("Files…").min_size(Vec2::new(0.0, 30.0))).clicked() { pick = Some(false); ui.close(); }
+                    if ui.add(egui::Button::new("Folder…").min_size(Vec2::new(0.0, 30.0))).clicked() { pick = Some(true); ui.close(); }
                 });
                 extra(ui);
                 // (a wrapping row reports the whole row as available: measure what is left of this line)
@@ -232,7 +232,7 @@ impl Ui {
     pub(super) fn git_rows(&mut self, ui: &mut egui::Ui, id: &str, cwd: &str, cur: &str) {
         let mut send = sub_menu(ui, "Push to branch", None, true, |ui| self.push_branch_body(ui, id, cur)).flatten();
         if on_main(cur) {
-            ui.add_enabled(false, egui::Button::new("Push & merge to main").min_size(Vec2::new(ui.available_width(), 30.0)))
+            ui.add_enabled(false, egui::Button::new("Push & merge to main").min_size(Vec2::new(0.0, 30.0)))
                 .on_disabled_hover_text(if cur.starts_with("detached") { "No branch is checked out (detached HEAD)".to_string() } else { format!("Already on {cur}. Use Push to branch to push it.") });
         } else { send = sub_menu(ui, "Push & merge to main", None, true, |ui| push_merge_body(ui, cur)).flatten().or(send); }
         if let Some(text) = send { self.send_push(id, cwd, &text); }
@@ -291,13 +291,15 @@ fn folders_list(ui: &mut egui::Ui, main: &mut String, extras: &[String], project
     let mut rows: Vec<(String, String)> = projects.iter().map(|p| (p.path.clone(), p.name.clone())).collect();
     for d in std::iter::once(&*main).chain(extras) { if !d.is_empty() && !rows.iter().any(|r| same_dir(&r.0, d)) { rows.push((d.clone(), basename(d))); } }
     ui.set_min_width(280.0);
+    // While the popup measures itself, "available" is egui's 600 px default: ask only for what the longest name needs.
+    let row_w = if ui.is_sizing_pass() { rows.iter().map(|r| ui.painter().layout_no_wrap(r.1.clone(), egui::TextStyle::Button.resolve(ui.style()), *TEXT).size().x + 80.0).fold(280.0, f32::max).min(560.0) } else { ui.available_width() };
     ui.label(RichText::new("Check every folder Claude should work in").size(11.5).color(DIM));
     for (path, name) in &rows {
         let is_main = !main.is_empty() && same_dir(path, main);
         let mut on = is_main || extras.iter().any(|d| same_dir(d, path));
         // The whole row is the hit target (not just the checkbox and its text); the row is registered first so the checkbox keeps its own click.
         let enabled = !is_main || main_movable;
-        let (rect, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        let (rect, row) = ui.allocate_exact_size(Vec2::new(row_w, 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
         if enabled && row.hovered() { ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill); }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(4.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         {
@@ -323,7 +325,7 @@ fn folders_list(ui: &mut egui::Ui, main: &mut String, extras: &[String], project
         }
     }
     ui.separator();
-    if ui.add(egui::Button::new("Other folder…").min_size(Vec2::new(ui.available_width(), 30.0))).clicked() { act = DirAct::Add; ui.close(); }
+    if ui.add(egui::Button::new("Other folder…").min_size(Vec2::new(0.0, 30.0))).clicked() { act = DirAct::Add; ui.close(); }
     act
 }
 
@@ -464,15 +466,15 @@ fn quiet_picker(ui: &mut egui::Ui, id: egui::Id, text: &str, color: Color32) -> 
     r
 }
 
-/// One 30 px entry of a picker's list.
-fn pick_row(ui: &mut egui::Ui, on: bool, text: &str) -> bool { ui.add(egui::Button::selectable(on, text).min_size(Vec2::new(ui.available_width(), 30.0))).clicked() }
+/// One 30 px entry of a picker's list. (Menus are justified: a row fills the width by itself; asking for the available width would make every menu 600 px wide.)
+fn pick_row(ui: &mut egui::Ui, on: bool, text: &str) -> bool { ui.add(egui::Button::selectable(on, text).min_size(Vec2::new(0.0, 30.0))).clicked() }
 
 /// A 30 px menu row that opens a submenu; `value` = the current choice, dim at its right end. `stay`: only a click outside closes it (it holds a text field or checkboxes).
 fn sub_menu<R>(ui: &mut egui::Ui, text: &str, value: Option<RichText>, stay: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
     use egui::containers::menu::{MenuConfig, SubMenuButton};
     let close = if stay { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
     ui.push_id(text, |ui| {
-        let b = egui::Button::new(text).min_size(Vec2::new(ui.available_width(), 30.0));
+        let b = egui::Button::new(text).min_size(Vec2::new(0.0, 30.0));
         let b = match value { Some(v) => b.right_text((v, SubMenuButton::arrow_atom(None))), None => b.right_text(SubMenuButton::arrow_atom(None)) };
         SubMenuButton::from_button(b).config(MenuConfig::new().close_behavior(close)).ui(ui, add).1.map(|p| p.inner)
     }).inner
