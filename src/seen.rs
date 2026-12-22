@@ -107,7 +107,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("seen-chats.json");
-        let now = now_ms();
+        let now = now_ms().floor(); // whole ms: serde_json can change the last digit of a fraction on its way through the file
         let old = json!({ "since": 100.0, "at": { "a": now - 5.0, "b": now - 5.0 } });
         std::fs::write(&f, old.to_string()).unwrap();
         let read = || serde_json::from_slice::<Value>(&std::fs::read(&f).unwrap()).unwrap();
