@@ -378,7 +378,7 @@ pub struct Backend {
     /// Saved token totals per chat (`History::per_session`), refreshed with `history`.
     history_sessions: Mutex<Arc<HashMap<String, crate::history::Tokens>>>,
     bg_list: Mutex<Vec<Value>>,
-    closed: Mutex<(Instant, Vec<Value>)>,
+    closed: Mutex<state::Closed>,
     titles: Mutex<Titles>,
     turn_states: Mutex<TurnStates>,
     /// Unfiled chats whose area word match (`Topics::suggest`) found nothing, by a hash of what it read; forgotten every few minutes.
@@ -496,7 +496,7 @@ impl Backend {
             history: Mutex::new(Arc::new(Default::default())),
             history_sessions: Mutex::new(Arc::new(HashMap::new())),
             bg_list: Mutex::new(vec![]),
-            closed: Mutex::new((Instant::now() - Duration::from_secs(3600), vec![])),
+            closed: Mutex::new(state::Closed(Instant::now() - Duration::from_secs(3600), vec![], vec![])),
             titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
             turn_states: Mutex::new(TurnStates::load()),
             no_area_match: Mutex::new((Instant::now(), HashMap::new())),
@@ -724,7 +724,14 @@ impl Backend {
     }
 
     /// What a chat did over its whole session (the PC header's facts), for the phone. Incremental, like the PC's.
-    pub fn phone_stats(&self, id: &str) -> crate::transcript::Stats { self.transcripts.lock().unwrap().stats(id) }
+    /// A long transcript's first read goes piece by piece, so the state pass and the open chats get `transcripts` in between.
+    pub fn phone_stats(&self, id: &str) -> crate::transcript::Stats {
+        loop {
+            let (stats, more) = self.transcripts.lock().unwrap().stats_step(id, crate::transcript::STATS_PIECE);
+            if !more { return stats; }
+            std::thread::sleep(Duration::from_millis(1)); // the lock isn't fair: taken again at once, nobody waiting would get it
+        }
+    }
     /// Feed for the phone page: read straight from the transcript, without touching which chat the PC has open.
     /// Same cache key as `build_feed`, so it's cheap. Returns (summary, chat busy, pending approvals).
     pub fn phone_feed(&self, id: &str) -> (Option<Arc<Summary>>, Option<PhoneChat>) {

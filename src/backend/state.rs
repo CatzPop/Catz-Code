@@ -126,6 +126,35 @@ pub(super) static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new
 /// The startup passes logged so far: 1 = the list shown, 2 = the titles filled.
 static STARTUP_LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// The closed sessions `recent_closed` lists: when they were last scanned, the list, and the chats closed since that scan began
+/// (it may have missed them).
+pub(super) struct Closed(pub(super) Instant, pub(super) Vec<Value>, pub(super) Vec<Value>);
+impl Closed {
+    /// A chat just closed: listed at once, and kept through a scan that is running.
+    pub(super) fn add(&mut self, entry: Value) { for l in [&mut self.1, &mut self.2] { put_closed(l, entry.clone()); } }
+}
+fn put_closed(list: &mut Vec<Value>, entry: Value) { list.retain(|s| s["sessionId"] != entry["sessionId"]); list.push(entry); }
+/// The list, scanned again when it is over 15 s old. `closed` is free while `scan` reads (closing a chat takes it on the UI thread);
+/// a chat closed meanwhile is in the new list too. One scan at a time: the caller holds the scan cache.
+fn scan_closed(closed: &Mutex<Closed>, scan: impl FnOnce() -> Vec<Value>) -> Vec<Value> {
+    { let mut c = closed.lock().unwrap(); if c.0.elapsed() < Duration::from_secs(15) { return c.1.clone(); } c.2.clear(); }
+    let mut list = scan();
+    let mut c = closed.lock().unwrap();
+    for e in &c.2 { put_closed(&mut list, e.clone()); }
+    c.0 = Instant::now();
+    c.1 = list.clone();
+    list
+}
+
+/// Marks `key` as what chat `id`'s feed shows, before it is built and with `keys` let go: a `clear()` during the build then still forces the
+/// next one (marked after, it would be lost). False = the feed shows it already.
+fn claim_key(keys: &Mutex<HashMap<String, String>>, id: &str, key: &str) -> bool {
+    let mut k = keys.lock().unwrap();
+    if k.get(id).is_some_and(|x| x == key) { return false; }
+    k.insert(id.into(), key.into());
+    true
+}
+
 /// `recent_closed`'s per-transcript result by mtime, saved to `closed-scan.json`.
 #[derive(Default)]
 pub(super) struct ClosedScan { files: HashMap<std::path::PathBuf, (f64, Option<Value>)>, dirty: bool, saved: Option<Instant> }
@@ -710,7 +739,9 @@ impl Backend {
 
     /// Apply a topic structure edit to everything that stores topic paths: chat-meta (every chat of the project) and the plan areas.
     pub(super) fn apply_topic_remap(&self, project: &str, r: &crate::topics::Remap) {
-        for (id, new) in remap_meta_topics(&chat_meta_all(), project, r) { chat_meta_set(&id, json!({ "topic": new })); }
+        let mut by_topic: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, new) in remap_meta_topics(&chat_meta_all(), project, r) { by_topic.entry(new).or_default().push(id); }
+        for (new, ids) in by_topic { chat_meta_set_many(&ids, json!({ "topic": new })); }
         { let mut p = self.plans.lock().unwrap(); Arc::make_mut(&mut p).remap(project, r); }
         self.save_plans();
     }
@@ -834,17 +865,28 @@ impl Backend {
 
     /// Sessions whose terminal was closed, from transcripts touched in the last 30 days.
     pub(super) fn recent_closed(&self) -> Vec<Value> {
-        let mut c = self.closed.lock().unwrap();
-        if c.0.elapsed() < Duration::from_secs(15) { return c.1.clone(); }
-        // 30 days (Claude Code's own transcript cleanup); per-file results are cached by mtime so the 15 s rescan stays cheap.
-        let cutoff = now_ms() - 30.0 * 24.0 * 3600e3;
         // Saved (`closed-scan.json`, by mtime) so a start doesn't read a 64 KB tail of every transcript of the month again.
         static CACHE: std::sync::OnceLock<Mutex<ClosedScan>> = std::sync::OnceLock::new();
         let mut cache = CACHE.get_or_init(|| Mutex::new(ClosedScan::load(&closed_scan_file()))).lock().unwrap();
-        let kept: HashSet<String> = self.kept.lock().unwrap().kept.clone(); // kept chats skip the 30-day cut
+        let (mut listed, mut save) = (vec![], None);
+        let list = scan_closed(&self.closed, || {
+            let kept: HashSet<String> = self.kept.lock().unwrap().kept.clone();
+            let list = Self::read_closed(&mut cache, &kept, &mut listed);
+            if !PASSIVE.load(Ordering::Relaxed) { save = cache.take_bytes(); }
+            list
+        });
+        drop(cache);
+        self.transcripts.lock().unwrap().seed(&listed);
+        if let Some(bytes) = save { let _ = write_atomic(&closed_scan_file(), &bytes); }
+        list
+    }
+
+    /// Goes over every transcript for `recent_closed` (`kept` chats skip the 30-day cut); `listed` gets each file's size and mtime.
+    fn read_closed(cache: &mut ClosedScan, kept: &HashSet<String>, listed: &mut Vec<(std::path::PathBuf, u64, f64)>) -> Vec<Value> {
+        // 30 days (Claude Code's own transcript cleanup); per-file results are cached by mtime so the 15 s rescan stays cheap.
+        let cutoff = now_ms() - 30.0 * 24.0 * 3600e3;
         let mut list = vec![];
         let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
-        let mut listed: Vec<(std::path::PathBuf, u64, f64)> = vec![];
         for d in fs::read_dir(projects_dir()).into_iter().flatten().flatten() {
             for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
                 let p = f.path();
@@ -872,12 +914,6 @@ impl Backend {
         let before = cache.files.len();
         cache.files.retain(|p, _| seen.contains(p));
         if cache.files.len() != before { cache.dirty = true; }
-        let save = if PASSIVE.load(Ordering::Relaxed) { None } else { cache.take_bytes() };
-        drop(cache);
-        *c = (Instant::now(), list.clone());
-        drop(c);
-        self.transcripts.lock().unwrap().seed(&listed);
-        if let Some(bytes) = save { let _ = write_atomic(&closed_scan_file(), &bytes); }
         list
     }
 
@@ -1244,6 +1280,10 @@ impl Backend {
     fn build_feed_of(&self, id: &str) -> String {
         let id = id.to_string();
         let sum = self.transcripts.lock().unwrap().summarize(&id, 400, 6000);
+        // One piece a build, before the key: `partial` is in it, so a long transcript's feed shows at once with the last full counts and
+        // once more when all of it is read, not for every piece.
+        let (stats, more) = self.transcripts.lock().unwrap().stats_step(&id, crate::transcript::STATS_PIECE);
+        if more { self.live_poke(); }
         let chat = self.chats.get(&id);
         let live = match &chat { Some(c) => c.lock().unwrap().alive, None => self.live_ids.lock().unwrap().contains(&id) };
         let subagents = self.transcripts.lock().unwrap().subagents(&id, live, true);
@@ -1255,21 +1295,54 @@ impl Backend {
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));
-        let key = format!("{id}|{}|{}|{:?}|{}|{}|{}",
+        let key = format!("{id}|{}|{}|{}|{:?}|{}|{}|{}", stats.partial,
             sum.as_ref().map_or(0.0, |s| s.mtime), sum.as_ref().map_or(0, |s| s.feed.len()),
             cv.as_ref().map(chat_view_sig),
             subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default(),
             asides.iter().map(|a| format!("{}{}", a.id, a.reply.is_some())).collect::<String>());
-        let mut fk = self.feed_key.lock().unwrap();
-        if fk.get(&id) == Some(&key) { return key; }
+        if !claim_key(&self.feed_key, &id, &key) { return key; }
         let version = self.feed_version.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let stats = self.transcripts.lock().unwrap().stats(&id);
         let mut feed = sum.map(|s| s.feed.clone()).unwrap_or_default();
         Self::with_asides(&mut feed, &asides);
         let fv = FeedView { session_id: id.clone(), feed, chat: cv, model, subagents, stats, version };
-        self.feeds.write().unwrap().insert(id.clone(), Arc::new(fv));
-        fk.insert(id, key.clone());
+        self.feeds.write().unwrap().insert(id, Arc::new(fv));
         key
     }
 
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// A `clear()` while a feed is being built (the lock is free then) makes the next look build again, though nothing else changed.
+    #[test]
+    fn a_clear_during_a_build_forces_another() {
+        let keys = Mutex::new(HashMap::new());
+        let mut built = 0;
+        let mut look = |during: &dyn Fn()| if claim_key(&keys, "a", "k") { during(); built += 1; };
+        look(&|| keys.try_lock().expect("held during the build").clear());
+        look(&|| {}); // the clear was not lost
+        look(&|| {}); // nothing new
+        assert_eq!(built, 2);
+        assert!(claim_key(&keys, "a", "k2") && claim_key(&keys, "b", "k2"));
+    }
+
+    /// A chat closed while the transcripts are scanned stays in the list, once, and only for that scan.
+    #[test]
+    fn a_chat_closed_during_a_scan_stays_listed() {
+        let e = |id: &str, name: &str| json!({ "sessionId": id, "name": name });
+        let old = || Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let closed = Mutex::new(Closed(old(), vec![e("gone", "")], vec![e("before", "")]));
+        let list = scan_closed(&closed, || {
+            let mut c = closed.try_lock().expect("held during the scan");
+            c.add(e("new", "")); c.add(e("both", "closed"));
+            vec![e("disk", ""), e("both", "scanned")]
+        });
+        assert_eq!(list, [e("disk", ""), e("new", ""), e("both", "closed")]);
+        assert_eq!(closed.lock().unwrap().1, list);
+        assert_eq!(scan_closed(&closed, || panic!("scanned again within 15 s")), list);
+        closed.lock().unwrap().0 = old();
+        assert_eq!(scan_closed(&closed, || vec![e("disk", "")]), [e("disk", "")]);
+    }
 }

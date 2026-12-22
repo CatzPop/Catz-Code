@@ -79,7 +79,7 @@ pub fn split_state(t: &str) -> (&str, Option<&str>) {
 }
 
 /// What Claude did in a session, counted over its whole transcript (subagent side-chains excluded).
-/// `partial` stays false here; it's for counts that only cover part of a session.
+/// `partial`: more of the transcript is still to be read; the counts are those of the last complete read (zeros before the first), never half ones.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub commands: usize, pub reads: usize, pub edits: usize, pub searches: usize, pub web: usize, pub agents: usize, pub other: usize,
@@ -104,10 +104,18 @@ pub fn tool_cat(text: &str) -> ToolCat {
 
 
 /// Running totals for a whole transcript, fed only the bytes appended since last time.
+/// `full` = the totals when the whole file was last read; `reading` = `st` is past them but not at the end yet.
 #[derive(Default)]
-struct StatsAcc { offset: u64, seen: HashSet<String>, read: HashSet<String>, changed: HashSet<String>, st: Stats, used: Option<std::time::Instant> }
+struct StatsAcc { offset: u64, seen: HashSet<String>, read: HashSet<String>, changed: HashSet<String>, st: Stats, full: Stats, reading: bool, used: Option<std::time::Instant> }
+
+/// How much of a transcript one `stats_step` reads: the lock around it is held for one piece, not for a 150 MB file.
+pub const STATS_PIECE: u64 = 4 << 20;
 
 impl StatsAcc {
+    /// The end is reached: these are the full counts now.
+    fn finished(&mut self) -> Stats { self.full = self.st.clone(); self.shown() }
+    fn shown(&self) -> Stats { Stats { partial: self.reading, ..self.full.clone() } }
+
     fn add(&mut self, kind: FeedKind, text: &str, ts: f64, file: Option<&str>) {
         let st = &mut self.st;
         if st.first_ts == 0.0 && ts > 0.0 { st.first_ts = ts; }
@@ -504,22 +512,40 @@ impl Transcripts {
         list
     }
 
-    /// Drop caches for transcripts we no longer look at (keeps a long-running app small).
-    /// What Claude did over the whole session (for the chat HUD). Reads the file once, then only new bytes.
-    pub fn stats(&mut self, session_id: &str) -> Stats {
-        let Some(file) = self.find(session_id) else { return Stats::default() };
-        let size = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+    /// What Claude did over the whole session (for the chat HUD). Reads the file once, then only new bytes: at most `piece` of them a call
+    /// (more only for a line longer than that). Returns the counts and whether to call again now for the next piece; until the end is
+    /// reached the counts are `partial`.
+    pub fn stats_step(&mut self, session_id: &str, piece: u64) -> (Stats, bool) {
+        let Some(file) = self.find(session_id) else { return (Stats::default(), false) };
         let acc = self.stats.entry(file.clone()).or_default();
-        if size < acc.offset { *acc = StatsAcc::default(); } // rewritten
         acc.used = Some(std::time::Instant::now());
-        if size > acc.offset {
-            // In pieces of at most 16 MB (see `prompts`).
-            let from = acc.offset;
-            if let Some(off) = read_lines_from(&file, from, size, |text| { for l in text.split('\n') { if let Ok(v) = serde_json::from_str::<Value>(l) { acc.feed_line(&v); } } true }) { acc.offset = off; }
+        let Ok(size) = fs::metadata(&file).map(|m| m.len()) else { return (acc.shown(), false) };
+        if size < acc.offset { *acc = StatsAcc { used: acc.used, ..Default::default() }; } // rewritten
+        acc.reading = false;
+        let mut want = piece.max(1);
+        while acc.offset < size {
+            let end = acc.offset.saturating_add(want).min(size);
+            match read_from(&file, acc.offset, end) {
+                Some((text, off)) => {
+                    for l in text.split('\n') { if let Ok(v) = serde_json::from_str::<Value>(l) { acc.feed_line(&v); } }
+                    acc.offset = off;
+                    acc.reading = end < size;
+                    break;
+                }
+                None if end < size => want = want.saturating_mul(2), // no whole line in it: one longer than the piece
+                // Nothing whole up to the end: a last line still being written (all there is was read), or a file that can't be read now
+                // (not the end; no "call again", the next look tries it).
+                None => { acc.reading = fs::File::open(&file).is_err(); return (if acc.reading { acc.shown() } else { acc.finished() }, false); }
+            }
         }
-        acc.st.clone()
+        if acc.reading { (acc.shown(), true) } else { (acc.finished(), false) }
     }
 
+    /// `stats_step` to the end.
+    #[cfg(test)]
+    fn stats(&mut self, session_id: &str) -> Stats { loop { let (s, more) = self.stats_step(session_id, STATS_PIECE); if !more { return s; } } }
+
+    /// Drop caches for transcripts we no longer look at (keeps a long-running app small).
     /// `keep` = sessions whose summaries stay; `listed` = every session still listed (or open): the per-file caches
     /// (paths, prompts, stats, stat times, subagent tails) of any other session are dropped so a long run stays small.
     /// `open` = chats open in a pane: everything of theirs stays. Of other chats, the large feed summaries (a closed pane's, the
@@ -1056,6 +1082,52 @@ mod tests {
         t.trim(&ids, &ids, &HashSet::new());
         assert!(!t.stats.contains_key(&p) && t.summaries.is_empty(), "closed");
         let _ = fs::remove_file(&p);
+    }
+
+    /// `stats_step` in small pieces: no half counts on the way, a line longer than a piece is read whole, a half-written last line
+    /// and a file that can't be read end the loop, and later only what was appended is read.
+    #[test]
+    fn stats_are_read_in_pieces() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join(format!("catz-transcript-pieces-{}.jsonl", std::process::id()));
+        let user = |t: &str| format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{t}\"}}}}\n");
+        const PIECE: u64 = 200;
+        let long = user(&"x".repeat(5000)); // many pieces long
+        fs::write(&p, format!("{}{long}{}{{\"type\":\"user\",\"mess", user("one").repeat(10), user("two").repeat(400))).unwrap();
+        let mut t = Transcripts::default();
+        t.paths.insert("s".into(), p.clone());
+        let run = |t: &mut Transcripts, before: usize| {
+            let mut calls = 1;
+            loop {
+                let from = t.stats.get(&p).map_or(0, |a| a.offset);
+                let (s, more) = t.stats_step("s", PIECE);
+                assert_eq!(s.partial, more);
+                if !more { return (s.prompts, calls); }
+                assert_eq!(s.prompts, before, "half counts");
+                let read = t.stats[&p].offset - from;
+                assert!(read > 0 && read <= 3 * long.len() as u64, "{read}: the long line took the rest of the file with it");
+                calls += 1;
+                assert!(calls < 1000, "never ends");
+            }
+        };
+        let (n, calls) = run(&mut t, 0);
+        assert_eq!(n, 411);
+        assert!(calls > 50, "{calls} calls");
+        assert_eq!(run(&mut t, 411), (411, 1), "the half line waits for its end");
+        let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        write!(f, "age\":{{\"content\":\"three\"}}}}\n{}", user("four").repeat(10)).unwrap();
+        drop(f);
+        let (n, calls) = run(&mut t, 411);
+        assert!(n == 422 && calls > 1, "{n} {calls}");
+        // The long line as the last one.
+        let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        write!(f, "{long}").unwrap();
+        drop(f);
+        assert_eq!(run(&mut t, 422).0, 423);
+        // Gone: the last full counts, and no "call again".
+        fs::remove_file(&p).unwrap();
+        let (s, more) = t.stats_step("s", PIECE);
+        assert!(!more && (s.prompts == 423 || s.prompts == 0), "{s:?}");
     }
 
     #[test]

@@ -731,7 +731,6 @@ impl Chat {
                 }
             }
             "control_cancel_request" => { let id = vstr(m, "request_id").unwrap_or(""); self.pending.retain(|p| p.request_id != id); self.tool_ids.remove(id); }
-            "rate_limit_event" if !replay => { let w = &m["rate_limit_info"]["unifiedWindows"]; if !w.is_null() { save_stream_limits(w); } }
             "result" => {
                 self.busy = false;
                 self.turn_tokens.open = false;
@@ -867,6 +866,8 @@ impl Chats {
                     // A credit chat's finished turn goes into the monthly tally first (file IO, so not under the chat lock); the cap it may have reached
                     // is in place before `on_message` decides whether a queued message may start.
                     if credit && vstr(&m, "type") == Some("result") { let hit = tally_result(&dir, &host_id, &m); chat.lock().unwrap().cap_hit = hit; }
+                    // The plan limits go to their shared file, also before the lock.
+                    if !replay && vstr(&m, "type") == Some("rate_limit_event") { let w = &m["rate_limit_info"]["unifiedWindows"]; if !w.is_null() { save_stream_limits(w); } }
                     let new_id = chat.lock().unwrap().on_message(&m, replay);
                     if let Some(nid) = new_id {
                         // Never hold a chat lock while taking the map lock (stop_all locks map -> chat).

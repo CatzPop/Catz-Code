@@ -564,22 +564,30 @@ impl Backend {
                         parse_title(&String::from_utf8_lossy(&stdout))
                     })
             };
+            // Every file is read and written with `titles` let go (the state pass takes it for each chat); `busy` stays set until the write is
+            // done, so writes keep their order.
+            let named = vstr(&chat_meta(&id), "name").map(String::from);
             let mut tl = me.titles.lock().unwrap();
             let prev = tl.mine.get(&id).cloned().unwrap_or(json!({}));
             if !tl.mine.is_object() { tl.mine = json!({}); }
-            match res {
+            match &res {
                 Some(title) => {
                     let mut hist: Vec<Value> = prev["history"].as_array().cloned().unwrap_or_default();
-                    if let Some(n) = vstr(&chat_meta(&id), "name") { hist.push(json!(n)); }
+                    if let Some(n) = named { hist.push(json!(n)); }
                     hist.push(json!(title));
                     let n = hist.len(); let hist: Vec<Value> = hist.into_iter().skip(n.saturating_sub(12)).collect();
                     tl.mine[&id] = json!({ "title": title, "step": step, "at": now_ms(), "history": hist });
-                    if let Some(c) = me.chats.get(&id) { c.lock().unwrap().name = Some(title.clone()); }
-                    if chat_meta(&id).get("name").is_some() { chat_meta_set(&id, json!({ "name": title })); }
                 }
                 None => { let mut p = prev; if !p.is_object() { p = json!({}); } p["failedAt"] = json!(now_ms()); tl.mine[&id] = p; }
             }
-            write_json(&titles_file(), &tl.mine);
+            let mine = tl.mine.clone();
+            drop(tl);
+            if let Some(title) = res {
+                if let Some(c) = me.chats.get(&id) { c.lock().unwrap().name = Some(title.clone()); }
+                if chat_meta(&id).get("name").is_some() { chat_meta_set(&id, json!({ "name": title })); }
+            }
+            write_json(&titles_file(), &mine);
+            let mut tl = me.titles.lock().unwrap();
             tl.queue.retain(|q| q.0 != id);
             tl.busy = false;
             drop(tl);
@@ -939,31 +947,37 @@ impl Backend {
     /// Remove a chat from the dashboard (home view ✕): stops it if it is ours, then hides it until it has new activity.
     /// The transcript stays on disk.
     pub fn chat_delete(&self, id: &str) {
-        if let Some(name) = self.chat_delete_quiet(id) { self.toast(format!("Deleted \"{}\" from the dashboard (its transcript stays on disk)", clip(&name, 40)), false); }
+        if let Some(name) = self.chats_delete_quiet(&[id.to_string()]).pop() { self.toast(format!("Deleted \"{}\" from the dashboard (its transcript stays on disk)", clip(&name, 40)), false); }
     }
 
     /// The sidebar's "Clear done": delete every one of these chats, one toast for all.
     pub fn chat_delete_many(&self, ids: &[String]) {
-        let n = ids.iter().filter(|id| self.chat_delete_quiet(id).is_some()).count();
+        let n = self.chats_delete_quiet(ids).len();
         if n > 0 { self.toast(format!("Deleted {n} finished chat{} from the dashboard (transcripts stay on disk)", if n == 1 { "" } else { "s" }), false); }
     }
 
-    /// Deletes the chat without a toast; Some(its name) when it did (None for a demo chat).
-    fn chat_delete_quiet(&self, id: &str) -> Option<String> {
-        if self.demo_chat(id) { return None; }
-        let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).unwrap_or_default();
-        // The board step's git worktree this chat ran in, if it did: read before the chat is dropped from the list.
-        let worktree = { let snap = self.snapshot.read().unwrap().clone(); snap.sessions.iter().find(|s| s.session_id == id).and_then(|s| { let p = project_key(&snap.projects, &s.cwd)?; chat_worktree(&p, &s.cwd, s.board_step).map(|n| (p, n)) }) };
-        if self.chats.get(id).is_some() { self.chat_close_quiet(id); }
-        { let mut k = self.kept.lock().unwrap(); k.kept.remove(id); k.deleted.insert(id.to_string(), now_ms()); }
-        let peers: Vec<(String, String)> = self.links.lock().unwrap().links.iter().filter(|l| l.a == id || l.b == id).map(|l| (l.a.clone(), l.b.clone())).collect();
+    /// Deletes the chats without a toast, with one copy of the snapshot and one save for all; returns their names (demo chats are left out).
+    fn chats_delete_quiet(&self, ids: &[String]) -> Vec<String> {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).filter(|id| !self.demo_chat(id)).collect();
+        if ids.is_empty() { return vec![]; }
+        let (mut names, mut worktrees) = (vec![], vec![]);
+        let snap = self.snapshot.read().unwrap().clone();
+        for id in &ids {
+            let s = snap.sessions.iter().find(|s| s.session_id == *id);
+            names.push(s.map(|s| s.name.clone()).unwrap_or_default());
+            // The board step's git worktree this chat ran in, if it did: read before the chat is dropped from the list.
+            worktrees.extend(s.and_then(|s| { let p = project_key(&snap.projects, &s.cwd)?; chat_worktree(&p, &s.cwd, s.board_step).map(|n| (p, n)) }));
+            self.chat_stop(id);
+        }
+        { let mut k = self.kept.lock().unwrap(); for id in &ids { k.kept.remove(*id); k.deleted.insert(id.to_string(), now_ms()); } }
+        let peers: Vec<(String, String)> = self.links.lock().unwrap().links.iter().filter(|l| ids.contains(l.a.as_str()) || ids.contains(l.b.as_str())).map(|l| (l.a.clone(), l.b.clone())).collect();
         // File IO (kept list, links) off the UI thread.
         self.job(move |b| { b.save_kept(); for (x, y) in peers { b.link_remove(&x, &y); } });
-        { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone(); snap.sessions.retain(|s| s.session_id != id); *w = Arc::new(snap); }
+        { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone(); snap.sessions.retain(|s| !ids.contains(s.session_id.as_str())); *w = Arc::new(snap); }
         self.wake();
         self.poke();
-        if let Some((project, step)) = worktree { self.worktree_cleanup(project, step); }
-        Some(name)
+        for (project, step) in worktrees { self.worktree_cleanup(project, step); }
+        names
     }
 
     /// A chat of board step `step` was deleted from the dashboard: remove the step's git worktree and its merged branch when the board is
@@ -1002,13 +1016,18 @@ impl Backend {
         self.poke();
     }
 
-    pub(super) fn chat_close_quiet(&self, id: &str) {
+    /// Ends the chat's process if it is ours and lists it as closed; the snapshot still shows it as it was.
+    fn chat_stop(&self, id: &str) {
         let removed = self.chats.map.lock().unwrap().remove(id); // map guard dropped here, before we lock the chat
         let mut entry = None;
         if let Some(c) = removed { let mut g = c.lock().unwrap(); entry = Some(json!({ "sessionId": id, "cwd": g.cwd, "name": g.name, "startedAt": g.started_at })); g.kill(); }
         // Put it straight into the cached closed list instead of forcing a full transcript rescan per close:
         // closing many chats in a row used to rescan every project folder each time and the rows flickered.
-        if let Some(e) = entry { let mut c = self.closed.lock().unwrap(); c.1.retain(|s| vstr(s, "sessionId") != Some(id)); c.1.push(e); }
+        if let Some(e) = entry { self.closed.lock().unwrap().add(e); }
+    }
+
+    pub(super) fn chat_close_quiet(&self, id: &str) {
+        self.chat_stop(id);
         // Show it closed right away; the full state rebuild (slow) confirms it a moment later.
         { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone();
           if let Some(s) = snap.sessions.iter_mut().find(|s| s.session_id == id) { s.live = false; s.is_our_chat = false; s.level = Level::Done; s.label = "Closed".into(); s.agents_running = 0; }
