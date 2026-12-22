@@ -925,7 +925,12 @@ impl Backend {
     /// `meta` = this session's chat-meta entry (the caller already has the whole file loaded).
     /// `quick` (the first snapshot): skip reading whole transcripts for titles; the next rebuild fills them in.
     pub(super) fn best_title(&self, id: &str, sum: Option<&Summary>, fallback: String, meta: &Value, quick: bool, ttl: Duration) -> String {
-        let up = sum.filter(|_| !quick).map(|s| self.transcripts.lock().unwrap().titles(&s.file, ttl)).unwrap_or_default();
+        // Piece by piece, so the open chat's feed gets `transcripts` in between.
+        let up = sum.filter(|_| !quick).map(|s| loop {
+            let (up, more) = self.transcripts.lock().unwrap().titles_step(&s.file, ttl, crate::transcript::STATS_PIECE);
+            if !more { break up; }
+            std::thread::sleep(Duration::from_millis(1)); // the lock isn't fair (see `phone_stats`)
+        }).unwrap_or_default();
         let custom = sum.and_then(|s| s.custom_title.clone()).or(up.0);
         let ai = sum.and_then(|s| s.ai_title.clone()).or(up.1);
         let t = self.titles.lock().unwrap().entry(id);

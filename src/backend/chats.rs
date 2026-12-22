@@ -517,16 +517,22 @@ impl Backend {
     // ---------- titles ----------
     pub(super) fn want_title(&self, id: &str, sum: &Summary) {
         if PASSIVE.load(Ordering::Relaxed) || is_unread(&titles_file()) { return; } // saved titles not read yet: asking again costs tokens
-        let up = self.transcripts.lock().unwrap().prompts(&sum.file);
+        // A long transcript's first read goes piece by piece, so the open chat's feed gets `transcripts` in between.
+        let up = loop {
+            let (up, more) = self.transcripts.lock().unwrap().prompts_step(&sum.file, crate::transcript::STATS_PIECE);
+            if more { std::thread::sleep(Duration::from_millis(1)); continue; } // the lock isn't fair (see `phone_stats`)
+            let Some(up) = up else { return }; // can't be read now: the next pass tries again
+            break up;
+        };
         let ai = sum.ai_title.clone().or(up.ai_title.clone());
         let custom = sum.custom_title.clone().or(up.custom_title.clone());
+        let meta = if custom.is_some() { chat_meta(id) } else { Value::Null }; // a file read: before `titles` is taken
         let mut t = self.titles.lock().unwrap();
         if t.queue.iter().any(|q| q.0 == id) { return; }
         let entry = t.entry(id);
         if ai.is_some() && entry.is_null() { return; } // Claude Code already named it
         if let Some(c) = &custom {
             let hist: Vec<&str> = entry["history"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
-            let meta = chat_meta(id);
             if !hist.contains(&c.as_str()) && Some(c.as_str()) != vstr(&meta, "firstName") && Some(c.as_str()) != vstr(&meta, "name") { return; } // you named it
         }
         if up.count == 0 || !sum.feed.iter().any(|f| f.kind == FeedKind::Claude) { return; }

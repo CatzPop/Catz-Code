@@ -108,8 +108,33 @@ pub fn tool_cat(text: &str) -> ToolCat {
 #[derive(Default)]
 struct StatsAcc { offset: u64, seen: HashSet<String>, read: HashSet<String>, changed: HashSet<String>, st: Stats, full: Stats, reading: bool, used: Option<std::time::Instant> }
 
-/// How much of a transcript one `stats_step` reads: the lock around it is held for one piece, not for a 150 MB file.
+/// How much of a transcript one `stats_step`, `prompts_step` or `titles_step` reads: the lock around it is held for one piece, not for a
+/// 150 MB file.
 pub const STATS_PIECE: u64 = 4 << 20;
+
+/// What the next piece of a transcript held.
+enum Piece {
+    /// Whole lines, the offset after them, and whether there is more to read now.
+    Lines(String, u64, bool),
+    /// Nothing whole left: all is read, or a last line is still being written.
+    End,
+    /// The file can't be read now: not the end, but no reason to ask again at once.
+    Unreadable,
+}
+
+/// The whole lines in the next `piece` bytes from `offset` (more bytes only for a line longer than that).
+fn read_piece(file: &Path, offset: u64, size: u64, piece: u64) -> Piece {
+    let mut want = piece.max(1);
+    while offset < size {
+        let end = offset.saturating_add(want).min(size);
+        match read_from(file, offset, end) {
+            Some((text, off)) => return Piece::Lines(text, off, end < size),
+            None if end < size => want = want.saturating_mul(2), // no whole line in it: one longer than the piece
+            None => return if fs::File::open(file).is_err() { Piece::Unreadable } else { Piece::End },
+        }
+    }
+    Piece::End
+}
 
 impl StatsAcc {
     /// The end is reached: these are the full counts now.
@@ -202,7 +227,9 @@ pub struct Subagent {
 /// A transcript's custom + AI title so far and the byte read up to (`Transcripts::titles`). Saved by size so a start reads only
 /// what was appended: reading every kept chat's whole transcript again cost GBs of disk after each reboot.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-struct TitleScan { o: u64, #[serde(default, skip_serializing_if = "Option::is_none")] c: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] a: Option<String> }
+struct TitleScan { o: u64, #[serde(default, skip_serializing_if = "Option::is_none")] c: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] a: Option<String>,
+    /// More was there after the last piece: `c` and `a` may be old ones.
+    #[serde(skip)] half: bool }
 
 /// The saved title scans: `<data>/title-scan.json`.
 pub fn title_scan_file() -> PathBuf { data_dir().join("title-scan.json") }
@@ -397,14 +424,16 @@ impl Transcripts {
     }
 
     /// (custom title, AI title) of a transcript: the whole file once (then saved), later only new bytes; trusts the last size for `ttl`.
-    pub fn titles(&mut self, file: &Path, ttl: std::time::Duration) -> (Option<String>, Option<String>) {
+    /// At most `piece` bytes a call, like `stats_step`; also returns whether to call again now. No titles until the end is reached.
+    pub fn titles_step(&mut self, file: &Path, ttl: std::time::Duration, piece: u64) -> ((Option<String>, Option<String>), bool) {
         self.load_title_scan();
-        let Some((size, _)) = self.stat(file, ttl) else { return (None, None) };
+        let Some((size, _)) = self.stat(file, ttl) else { return ((None, None), false) };
         let r = self.title_scan.entry(file.to_path_buf()).or_default();
         let mut changed = false;
         if size < r.o { *r = TitleScan::default(); changed = true; } // rewritten
-        if size > r.o {
-            let read = read_lines_from(file, r.o, size, |text| {
+        let mut more = false;
+        match read_piece(file, r.o, size, piece) {
+            Piece::Lines(text, off, m) => {
                 for l in text.split('\n') {
                     if !l.contains("-title\"") { continue; }
                     let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
@@ -414,48 +443,57 @@ impl Transcripts {
                         _ => {}
                     }
                 }
-                true
-            });
-            if let Some(off) = read { r.o = off; changed = true; }
+                (r.o, r.half, more, changed) = (off, m, m, true);
+            }
+            Piece::End => r.half = false,
+            Piece::Unreadable => {} // what was known at the last end still counts, a half read doesn't
         }
-        let out = (r.c.clone(), r.a.clone());
+        let out = if r.half { (None, None) } else { (r.c.clone(), r.a.clone()) };
         if changed { self.title_state.1 = true; }
-        out
+        (out, more)
     }
 
-    /// Every prompt you typed in a session; reads the whole file once, then only new bytes.
-    pub fn prompts(&mut self, file: &Path) -> Prompts {
+    /// `titles_step` to the end.
+    #[cfg(test)]
+    fn titles(&mut self, file: &Path, ttl: std::time::Duration) -> (Option<String>, Option<String>) { loop { let (t, more) = self.titles_step(file, ttl, STATS_PIECE); if !more { return t; } } }
+
+    /// Every prompt you typed in a session; reads the whole file once, then only new bytes: at most `piece` of them a call, like
+    /// `stats_step`. (None, true) = call again now for the next piece; (None, false) = it can't be read now.
+    pub fn prompts_step(&mut self, file: &Path, piece: u64) -> (Option<Prompts>, bool) {
         let r = self.prompts.entry(file.to_path_buf()).or_default();
-        let Ok(size) = fs::metadata(file).map(|m| m.len()) else { return r.clone() };
-        if size < r.offset { *r = Prompts::default(); }
-        if size == r.offset { return r.clone(); }
-        // In pieces of at most 16 MB: a first look at a 150 MB transcript must not hold all of it at once.
-        let from = r.offset;
-        let read = read_lines_from(file, from, size, |text| {
-            for l in text.split('\n') {
-                if !l.contains("\"type\":\"user\"") && !l.contains("-title\"") { continue; }
-                let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
-                let ty = vstr(&e, "type").unwrap_or("");
-                if ty == "ai-title" { if let Some(t) = vstr(&e, "aiTitle") { r.ai_title = Some(t.into()); } }
-                if ty == "custom-title" { if let Some(t) = vstr(&e, "customTitle") { r.custom_title = Some(t.into()); } }
-                if ty != "user" || e["isSidechain"].as_bool() == Some(true) || e["isMeta"].as_bool() == Some(true) { continue; }
-                let c = &e["message"]["content"];
-                let texts: Vec<&str> = if let Some(s) = c.as_str() { vec![s] } else if let Some(a) = c.as_array() {
-                    a.iter().filter(|b| vstr(b, "type") == Some("text")).filter_map(|b| vstr(b, "text")).collect()
-                } else { vec![] };
-                for t in texts {
-                    if t.trim().is_empty() || is_noise(t) { continue; }
-                    r.count += 1;
-                    if r.first.len() < 2 { r.first.push(clip(t, 350)); }
-                    r.last.push(clip(t, 350));
-                    if r.last.len() > 6 { r.last.remove(0); }
-                }
+        let Ok(size) = fs::metadata(file).map(|m| m.len()) else { return (None, false) };
+        if size < r.offset { *r = Prompts::default(); } // rewritten
+        let (text, off, more) = match read_piece(file, r.offset, size, piece) {
+            Piece::Lines(text, off, more) => (text, off, more),
+            Piece::End => return (Some(r.clone()), false),
+            Piece::Unreadable => return (None, false),
+        };
+        for l in text.split('\n') {
+            if !l.contains("\"type\":\"user\"") && !l.contains("-title\"") { continue; }
+            let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
+            let ty = vstr(&e, "type").unwrap_or("");
+            if ty == "ai-title" { if let Some(t) = vstr(&e, "aiTitle") { r.ai_title = Some(t.into()); } }
+            if ty == "custom-title" { if let Some(t) = vstr(&e, "customTitle") { r.custom_title = Some(t.into()); } }
+            if ty != "user" || e["isSidechain"].as_bool() == Some(true) || e["isMeta"].as_bool() == Some(true) { continue; }
+            let c = &e["message"]["content"];
+            let texts: Vec<&str> = if let Some(s) = c.as_str() { vec![s] } else if let Some(a) = c.as_array() {
+                a.iter().filter(|b| vstr(b, "type") == Some("text")).filter_map(|b| vstr(b, "text")).collect()
+            } else { vec![] };
+            for t in texts {
+                if t.trim().is_empty() || is_noise(t) { continue; }
+                r.count += 1;
+                if r.first.len() < 2 { r.first.push(clip(t, 350)); }
+                r.last.push(clip(t, 350));
+                if r.last.len() > 6 { r.last.remove(0); }
             }
-            true
-        });
-        if let Some(off) = read { r.offset = off; }
-        r.clone()
+        }
+        r.offset = off;
+        if more { (None, true) } else { (Some(r.clone()), false) }
     }
+
+    /// `prompts_step` to the end.
+    #[cfg(test)]
+    fn prompts(&mut self, file: &Path) -> Prompts { loop { let (p, more) = self.prompts_step(file, STATS_PIECE); if !more { return p.unwrap(); } } }
 
     pub fn subagents(&mut self, session_id: &str, session_live: bool, detail: bool) -> Vec<Subagent> {
         let Some(file) = self.find(session_id) else { return vec![] };
@@ -522,21 +560,13 @@ impl Transcripts {
         let Ok(size) = fs::metadata(&file).map(|m| m.len()) else { return (acc.shown(), false) };
         if size < acc.offset { *acc = StatsAcc { used: acc.used, ..Default::default() }; } // rewritten
         acc.reading = false;
-        let mut want = piece.max(1);
-        while acc.offset < size {
-            let end = acc.offset.saturating_add(want).min(size);
-            match read_from(&file, acc.offset, end) {
-                Some((text, off)) => {
-                    for l in text.split('\n') { if let Ok(v) = serde_json::from_str::<Value>(l) { acc.feed_line(&v); } }
-                    acc.offset = off;
-                    acc.reading = end < size;
-                    break;
-                }
-                None if end < size => want = want.saturating_mul(2), // no whole line in it: one longer than the piece
-                // Nothing whole up to the end: a last line still being written (all there is was read), or a file that can't be read now
-                // (not the end; no "call again", the next look tries it).
-                None => { acc.reading = fs::File::open(&file).is_err(); return (if acc.reading { acc.shown() } else { acc.finished() }, false); }
+        match read_piece(&file, acc.offset, size, piece) {
+            Piece::Lines(text, off, more) => {
+                for l in text.split('\n') { if let Ok(v) = serde_json::from_str::<Value>(l) { acc.feed_line(&v); } }
+                (acc.offset, acc.reading) = (off, more);
             }
+            Piece::End => {}
+            Piece::Unreadable => { acc.reading = true; return (acc.shown(), false); }
         }
         if acc.reading { (acc.shown(), true) } else { (acc.finished(), false) }
     }
@@ -1128,6 +1158,68 @@ mod tests {
         fs::remove_file(&p).unwrap();
         let (s, more) = t.stats_step("s", PIECE);
         assert!(!more && (s.prompts == 423 || s.prompts == 0), "{s:?}");
+    }
+
+    /// `prompts_step` and `titles_step` in small pieces end up with what one go gives, hand out nothing half read on the way, and read a
+    /// line longer than a piece whole without the rest of the file.
+    #[test]
+    fn prompts_and_titles_are_read_in_pieces() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join(format!("catz-transcript-prompt-pieces-{}.jsonl", std::process::id()));
+        let user = |t: &str| format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{t}\"}}}}\n");
+        let ai = |t: &str| format!("{{\"type\":\"ai-title\",\"aiTitle\":\"{t}\"}}\n");
+        let custom = |t: &str| format!("{{\"type\":\"custom-title\",\"customTitle\":\"{t}\"}}\n");
+        const PIECE: u64 = 200;
+        const ZERO: std::time::Duration = std::time::Duration::ZERO;
+        let long = user(&"long ".repeat(1000)); // many pieces long
+        let many = |n: usize| (0..n).map(|i| user(&format!("p{i}"))).collect::<String>();
+        let append = |s: &str| fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(s.as_bytes()).unwrap();
+        fs::write(&p, format!("{}{}{}{long}{}{}{}{{\"type\":\"user\",\"mess", user("one"), ai("Old"), custom("Old mine"), many(100), ai("New"), custom("Mine"))).unwrap();
+        let mut t = Transcripts::default();
+        // Both to the end; the number of `prompts_step` calls.
+        let run = |t: &mut Transcripts| {
+            let mut calls = 0;
+            let r = loop {
+                let from = t.prompts.get(&p).map_or(0, |r| r.offset);
+                let (r, more) = t.prompts_step(&p, PIECE);
+                calls += 1;
+                let read = t.prompts[&p].offset - from;
+                assert!(read <= 3 * long.len() as u64, "{read}: the long line took the rest of the file with it");
+                if !more { break r.expect("read to the end"); }
+                assert!(r.is_none() && read > 0 && calls < 1000, "half a result, or no end");
+            };
+            let mut n = 0;
+            let titles = loop {
+                let (x, more) = t.titles_step(&p, ZERO, PIECE);
+                n += 1;
+                if !more { break x; }
+                assert!(x == (None, None) && n < 1000, "half a result, or no end");
+            };
+            let mut whole = Transcripts::default();
+            assert_eq!(format!("{r:?}"), format!("{:?}", whole.prompts(&p)), "not what one go gives");
+            assert_eq!(titles, whole.titles(&p, ZERO));
+            (r, titles, calls)
+        };
+        let (r, titles, calls) = run(&mut t);
+        assert!(calls > 20, "{calls} calls");
+        assert_eq!((r.count, r.first[0].as_str(), r.last.len(), r.last[5].as_str()), (102, "one", 6, "p99"));
+        assert_eq!((r.custom_title.as_deref(), r.ai_title.as_deref()), (Some("Mine"), Some("New")));
+        assert_eq!(titles, (Some("Mine".into()), Some("New".into())));
+        assert_eq!(run(&mut t).2, 1, "the half line waits for its end");
+        // Its end, more after it, and the long line as the last one.
+        append(&format!("age\":{{\"content\":\"three\"}}}}\n{}{}{long}", many(20), ai("Newest")));
+        let (r, titles, _) = run(&mut t);
+        assert_eq!((r.count, titles.1.as_deref()), (124, Some("Newest")));
+        // Gone in the middle of a read: nothing, and no "call again".
+        append(&many(100));
+        assert!(t.prompts_step(&p, PIECE).1 && t.titles_step(&p, ZERO, PIECE).1);
+        let size = fs::metadata(&p).unwrap().len();
+        fs::remove_file(&p).unwrap();
+        assert!(matches!(t.prompts_step(&p, PIECE), (None, false)));
+        assert_eq!(t.titles_step(&p, ZERO, PIECE), ((None, None), false));
+        // The same when its size is still trusted (`ttl`), so the read itself fails.
+        t.stat_at.insert(p.clone(), (std::time::Instant::now(), size, 0.0));
+        assert_eq!(t.titles_step(&p, std::time::Duration::from_secs(60), PIECE), ((None, None), false));
     }
 
     #[test]
