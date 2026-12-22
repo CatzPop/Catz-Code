@@ -391,7 +391,11 @@ impl Backend {
             for (id, action) in m.undone_due(b, now) { gate_work.push(GateWork::Act { project: path.clone(), id, action, again: true }); }
             // The same for a step whose [x] has to come off again.
             let open = m.reopen_due(b, now);
-            if !open.is_empty() { let path = path.clone(); self.job(move |b| b.board_reopen(&path, &open)); }
+            if !open.is_empty() { let path = path.clone(); self.job(move |b| {
+                // (As for `Act`: ticked off by hand or checked again while this waited for the job worker.)
+                let open: Vec<u32> = b.board_mem.lock().unwrap().get(&path).map_or(vec![], |m| open.into_iter().filter(|id| m.reopen_stands(*id)).collect());
+                b.board_reopen(&path, &open)
+            }); }
             if b.shared_checks && b.errors.is_empty() {
                 // A step set back to "to do" has nothing waiting any more. One whose check line was taken out while it waited goes the
                 // plain way when something else still has to happen to it (its worktree's merge, the reviewer), else its gate goes.

@@ -625,12 +625,16 @@ impl AutoMem {
     }
     /// Step `id` is open again, or needn't be.
     pub fn reopen_over(&mut self, id: u32) { self.reopen.remove(&id); }
+    /// Step `id` still has to be opened again: nothing settled it, and it isn't being checked again and didn't pass since.
+    pub fn reopen_stands(&self, id: u32) -> bool {
+        self.reopen.contains_key(&id) && self.gates.get(&id).is_some_and(|g| !matches!(g.phase, CheckPhase::Queued | CheckPhase::Running | CheckPhase::Reviewing | CheckPhase::Passed))
+    }
     /// The steps to try to open again now. Forgotten: one that is gone, and one that is being checked again or passed since.
     /// (Its status isn't asked: `b` may be the copy from before its chat ticked it off.)
     pub fn reopen_due(&mut self, b: &Board, now: f64) -> Vec<u32> {
         if !b.errors.is_empty() { return vec![]; }
-        let gates = &self.gates;
-        self.reopen.retain(|id, _| b.step(*id).is_some() && gates.get(id).is_some_and(|g| !matches!(g.phase, CheckPhase::Queued | CheckPhase::Running | CheckPhase::Reviewing | CheckPhase::Passed)));
+        let over: Vec<u32> = self.reopen.keys().copied().filter(|id| b.step(*id).is_none() || !self.reopen_stands(*id)).collect();
+        for id in over { self.reopen.remove(&id); }
         let mut due: Vec<u32> = self.reopen.iter_mut().filter(|(_, r)| now >= r.0).map(|(id, r)| { r.0 = f64::INFINITY; *id }).collect();
         due.sort();
         due
@@ -800,6 +804,16 @@ mod shared_tests {
         assert_eq!(m.reopen_due(&parse("# Board: t\n## [~] 1. one\n"), 20e3 + 2.0 * UNDONE_MS), [1], "the copy may be from before its chat ticked it off");
         m.reopen_over(1);
         assert!(m.reopen_due(&b, 1e9).is_empty());
+        // Handed out, and settled before the job worker got to it.
+        let mut m = paused();
+        m.keep_reopen(1, 3e3);
+        assert_eq!(m.reopen_due(&b, 1e5), [1]);
+        assert!(m.reopen_stands(1));
+        let mut by_hand = m.clone();
+        by_hand.reopen_over(1);
+        assert!(!by_hand.reopen_stands(1), "ticked off by hand");
+        m.gate_begin(1, &ctx("cargo test"), 2e5);
+        assert!(!m.reopen_stands(1), "checked again");
         let mut m = paused();
         m.keep_reopen(1, 3e3);
         m.gate_begin(1, &ctx("cargo test"), 4e3);
