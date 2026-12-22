@@ -310,14 +310,14 @@ pub(super) fn demo_chat_terms(project: &str) -> Vec<terminal_view::TermItem> {
 }
 
 /// `--demo git`: the home demo's data with one big repo (Beyond: 21 changed files from three chats and nobody, a commit to push),
-/// for `--shot --view git`. Never touches git.
-pub(super) fn demo_git(snap: &mut Snapshot) {
+/// for `--shot --view git`. Never touches git. `gone` (`--demo git-gone`): nothing changed, and the branch was deleted on the remote.
+pub(super) fn demo_git(snap: &mut Snapshot, gone: bool) {
     let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };
     d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone();
     let Some(path) = d.projects.first().map(|p| p.path.clone()) else { return };
     let files: Vec<String> = ["src/world/erosion.rs", "src/world/mod.rs", "assets/noise.png", "examples/erosion.rs", "src/player/jump.rs", "src/player/mod.rs", "tests/movement.rs",
         "src/ui/inventory.rs", "src/ui/hud.rs", "src/ui/mod.rs", "src/data/recipes.rs", "cargo.lock", "cargo.toml", "readme.md", "docs/"].iter().map(|s| s.to_string()).collect();
-    if let Some(g) = Arc::make_mut(&mut d.git).get_mut(&path) { g.files = files; g.branch = "master".into(); g.ahead = 1; g.behind = 0; }
+    if let Some(g) = Arc::make_mut(&mut d.git).get_mut(&path) { g.files = files; g.branch = "master".into(); g.ahead = 1; g.behind = 0; if gone { g.files.clear(); g.untracked = 0; g.conflicts = 0; g.ahead = 0; g.upstream = true; g.gone = true; } }
     let touch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let id = |d: &Snapshot, t: &str| d.sessions.iter().find(|s| s.name == t).map(|s| s.session_id.clone());
     let mut set: Vec<(String, Vec<String>)> = vec![];

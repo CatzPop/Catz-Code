@@ -48,7 +48,28 @@ pub struct GitUi {
     rows: Option<(Arc<String>, bool, Arc<Vec<DRow>>)>,
 }
 fn tkey(project: &str, path: &str) -> String { format!("{project}\0{path}") }
-fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 }
+fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 || s.gone }
+/// Where the branch stands against GitHub in a few words; true = something is in the way (drawn red).
+fn sync_say(st: &Status) -> (String, bool) {
+    let dv = st.diverged();
+    if !st.upstream { ("No remote to push to".into(), false) }
+    else if st.gone { ("Branch not on the remote".into(), false) }
+    else if dv && st.changed() > 0 { (format!("Commit first, then merge {} ↓ {} ↑", st.behind, st.ahead), true) }
+    else if dv { ("Both sides have new commits".into(), true) }
+    else if st.behind > 0 { (format!("{} on GitHub", plural(st.behind as usize, "new commit")), false) }
+    else if st.ahead > 0 { (format!("{} not on GitHub", plural(st.ahead as usize, "commit")), false) }
+    else { ("Up to date with GitHub".into(), false) }
+}
+/// The next step's button (label, what it runs, hover); None = nothing to do, or commit first.
+fn sync_step(st: &Status) -> Option<(String, GitOp, &'static str)> {
+    let dv = st.diverged();
+    if !st.upstream || (dv && st.changed() > 0) { None }
+    else if st.gone { Some(("Push".into(), GitOp::Push, "Put this branch on the remote (never forced)")) }
+    else if dv { Some((format!("Merge {} ↓ {} ↑", st.behind, st.ahead), GitOp::Merge, "Merge the remote's commits into yours (undone if they conflict), then push")) }
+    else if st.behind > 0 { Some((format!("Pull {} ↓", st.behind), GitOp::Pull, "Fetch, then move the branch forward to the remote's")) }
+    else if st.ahead > 0 { Some((format!("Push {} ↑", st.ahead), GitOp::Push, "Send your commits to the remote (never forced)")) }
+    else { None }
+}
 fn plural(n: usize, one: &str) -> String { format!("{n} {one}{}", if n == 1 { "" } else { "s" }) }
 
 /// Which of the repo's changed files (indexes into `st.files`) are `paths`: full paths, or relative to `project`, in any case and with
@@ -364,19 +385,9 @@ impl Ui {
 
         // Where the branch stands against GitHub in a few words, and the next step's button when there is one (Pull / Push / Merge; Fetch is in •••).
         let dv = st.diverged();
-        let (sync_txt, sync_col): (String, Color32) = if let Some(b) = busy { (b.to_string(), *DIM) }
-            else if !st.upstream { ("No remote to push to".into(), *DIM) }
-            else if dv && st.changed() > 0 { (format!("Commit first, then merge {} ↓ {} ↑", st.behind, st.ahead), BAD) }
-            else if dv { ("Both sides have new commits".into(), BAD) }
-            else if st.behind > 0 { (format!("{} on GitHub", plural(st.behind as usize, "new commit")), *DIM) }
-            else if st.ahead > 0 { (format!("{} not on GitHub", plural(st.ahead as usize, "commit")), *DIM) }
-            else { ("Up to date with GitHub".into(), *DIM) };
+        let (sync_txt, sync_col): (String, Color32) = match busy { Some(b) => (b.to_string(), *DIM), None => { let (t, bad) = sync_say(&st); (t, if bad { BAD } else { *DIM }) } };
         let checked = if st.upstream && busy.is_none() { format!(", checked {}", crate::git::ago(now, st.fetched)) } else { String::new() };
-        let sync: Option<(String, GitOp, &str)> = if !idle || !st.upstream || (dv && st.changed() > 0) { None }
-            else if dv { Some((format!("Merge {} ↓ {} ↑", st.behind, st.ahead), GitOp::Merge, "Merge the remote's commits into yours (undone if they conflict), then push")) }
-            else if st.behind > 0 { Some((format!("Pull {} ↓", st.behind), GitOp::Pull, "Fetch, then move the branch forward to the remote's")) }
-            else if st.ahead > 0 { Some((format!("Push {} ↑", st.ahead), GitOp::Push, "Send your commits to the remote (never forced)")) }
-            else { None };
+        let sync = if idle { sync_step(&st) } else { None };
         // `long`: with when GitHub was last asked. A conflict comes first; what doesn't fit is cut and in the hover.
         let sync_line = |ui: &mut egui::Ui, long: bool| {
             let mut j = LayoutJob::default();
@@ -389,7 +400,7 @@ impl Ui {
             ui.add(egui::Label::new(j).truncate().selectable(false)).on_hover_text(tip);
         };
 
-        let undo_ok = log.as_ref().and_then(|l| l.first()).is_some_and(|c| !c.pushed && c.parents == 1);
+        let undo_ok = !st.gone && log.as_ref().and_then(|l| l.first()).is_some_and(|c| !c.pushed && c.parents == 1);
         let me = &mut *self;
 
         // •••: the actions you need now and then. A narrow pane has them in its own ••• (`pane_head_menu`), else Git's bar has the button.
@@ -407,7 +418,7 @@ impl Ui {
             let ftip = if st.upstream { "Ask GitHub what's new (changes nothing here)" } else { "This branch tracks no remote branch: nothing to fetch" };
             if item(ui, "Fetch", st.upstream && idle, ftip) { *op = Some(GitOp::Fetch); ui.close(); }
             ui.separator();
-            if item(ui, "Undo last commit", undo_ok && idle, if undo_ok { "Undo the newest commit and put its changes back in the list" } else { "Only the newest commit, while it isn't pushed (and not a merge)" }) { *op = Some(GitOp::Undo); ui.close(); }
+            if item(ui, "Undo last commit", undo_ok && idle, if undo_ok { "Undo the newest commit and put its changes back in the list" } else if st.gone { "Can't tell whether the newest commit was pushed: the branch is not on the remote" } else { "Only the newest commit, while it isn't pushed (and not a merge)" }) { *op = Some(GitOp::Undo); ui.close(); }
         };
 
         // ---- top: repository ▾ · branch ▾ · sync text · its button · ••• (Merge…, Fetch, Undo): in the pane's header row (`wide`), else a row of its own
@@ -765,7 +776,9 @@ impl Ui {
             if log.is_empty() { ui.horizontal(|ui| { ui.add_space(body_l - full.left()); ui.label(RichText::new("No commits yet").size(12.0).color(DIM)); }); return; }
             let unpushed = log.iter().filter(|c| !c.pushed).count();
             let shown = if self.git.older { log.len() } else { (unpushed + OLDER_SHOWN).min(log.len()) };
-            let mut github_drawn = !st.upstream;
+            // A branch that isn't on the remote: git can't tell which commits are, so no line and no "only on this PC".
+            let tracked = st.upstream && !st.gone;
+            let mut github_drawn = !tracked;
             for (i, cm) in log[..shown].iter().map(Some).chain(std::iter::once(None)).enumerate() {
                 // The line where GitHub's copy of the branch is: everything below it is on GitHub too.
                 if !github_drawn && cm.is_none_or(|c| c.pushed) {
@@ -782,7 +795,7 @@ impl Ui {
                     ui.painter().hline(pr.right() + 6.0..=r.right() - 14.0, r.center().y, Stroke::new(1.0, alpha(OK, 0.35)));
                 }
                 let Some(cm) = cm else { break };
-                let only_here = !cm.pushed && st.upstream;
+                let only_here = !cm.pushed && tracked;
                 let open = self.git.commit.as_ref().is_some_and(|(p, s)| p == project && *s == cm.sha);
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(full.width(), 44.0), Sense::click());
                 seg(ui, r, if only_here { alpha(BUSY, 0.6) } else { LINE2 });
@@ -864,7 +877,8 @@ impl Ui {
                 if st.upstream && dv && card(ui, "Merge the remote's commits", &format!("You have {} the remote doesn't, and it has {} you don't.", plural(st.ahead as usize, "commit"), st.behind), "Merge", true) { *op = Some(GitOp::Merge); }
                 if st.upstream && !dv && st.ahead > 0 && card(ui, &format!("Push {} to the remote", plural(st.ahead as usize, "commit")), "Your commits are only on this PC until they're pushed.", "Push", true) { *op = Some(GitOp::Push); }
                 if st.upstream && !dv && st.behind > 0 && card(ui, &format!("Pull {} from the remote", plural(st.behind as usize, "commit")), "Someone (or another PC) pushed work you don't have yet.", "Pull", true) { *op = Some(GitOp::Pull); }
-                if st.upstream && st.ahead == 0 && st.behind == 0 && card(ui, "Check the remote for new commits", &format!("Last fetched {}. It's fetched by itself every few minutes too.", crate::git::ago(now, st.fetched)), "Fetch", false) { *op = Some(GitOp::Fetch); }
+                if st.gone && card(ui, &format!("Push {} to the remote", st.branch), "The branch is not on the remote: it was deleted there, or never pushed. Its commits may be only on this PC.", "Push", true) { *op = Some(GitOp::Push); }
+                if st.upstream && !st.gone && st.ahead == 0 && st.behind == 0 && card(ui, "Check the remote for new commits", &format!("Last fetched {}. It's fetched by itself every few minutes too.", crate::git::ago(now, st.fetched)), "Fetch", false) { *op = Some(GitOp::Fetch); }
                 if !st.upstream { card(ui, "This branch has no remote", "There is nothing to push to or pull from. Set one up in a terminal (or ask a chat) to sync it.", "", false); }
                 if card(ui, "Open the project folder", "Look at the files in Explorer.", "Show in Explorer", false) { self.b.open_folder(project); }
                 let busy: Vec<String> = chats.iter().filter(|c| c.0.level == Level::Busy).map(|c| if c.0.name.trim().is_empty() { "Untitled chat".to_string() } else { c.0.name.clone() }).collect();
@@ -951,6 +965,21 @@ mod tests {
         assert_eq!(block(None, false, "c:/p/src/b.rs"), Some("This"), "no repo");
         let sub = Status { files: v(&["src/a.rs", "app/src/a.rs"]), prefix: "app/".into(), ..Default::default() };
         assert_eq!(files_to_tick(&sub, "C:\\P\\app", &v(&["c:/p/app/src/a.rs"])), [1], "a project in a folder of the repo");
+    }
+
+    #[test]
+    fn sync_text_and_button_follow_the_status() {
+        let say = |st: &Status| (sync_say(st).0, sync_step(st).map(|(l, op, _)| (l, op)));
+        let up = Status { upstream: true, branch: "feat/x".into(), ..Default::default() };
+        assert_eq!(say(&Status { gone: true, ..up.clone() }), ("Branch not on the remote".into(), Some(("Push".into(), GitOp::Push))), "deleted on the remote, or never pushed");
+        assert_eq!(say(&Status { gone: true, files: vec!["a".into()], ..up.clone() }).1, Some(("Push".into(), GitOp::Push)), "changed files don't block a push");
+        assert_eq!(say(&up), ("Up to date with GitHub".into(), None));
+        assert_eq!(say(&Status::default()), ("No remote to push to".into(), None));
+        assert_eq!(say(&Status { ahead: 2, ..up.clone() }), ("2 commits not on GitHub".into(), Some(("Push 2 ↑".into(), GitOp::Push))));
+        assert_eq!(say(&Status { behind: 1, ..up.clone() }), ("1 new commit on GitHub".into(), Some(("Pull 1 ↓".into(), GitOp::Pull))));
+        let dv = Status { ahead: 1, behind: 2, ..up };
+        assert_eq!(say(&dv), ("Both sides have new commits".into(), Some(("Merge 2 ↓ 1 ↑".into(), GitOp::Merge))));
+        assert_eq!(say(&Status { files: vec!["a".into()], ..dv }), ("Commit first, then merge 2 ↓ 1 ↑".into(), None));
     }
 
     #[test]
