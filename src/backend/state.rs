@@ -1029,11 +1029,13 @@ impl Backend {
                     // (a reply ending in "?"), whatever is shown here, so nothing new can stall them.
                     let old = if x.asks_you { Level::You } else { Level::Ready };
                     let told = x.told.as_deref().and_then(parse_turn_state);
-                    if let Some(w @ (Wait::Reply(_) | Wait::Decision(_))) = told { level = Level::You; wait = w; }
-                    else if (matches!(told, Some(Wait::On(_))) || (told.is_none() && !x.asks_you)) && x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3 { level = Level::Busy; wait = Wait::On(format!("{} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" })); }
+                    let bg = x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3;
+                    if bg && (matches!(told, Some(Wait::On(_))) || (told.is_none() && !x.asks_you)) { level = Level::Busy; wait = Wait::On(format!("{} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" })); }
                     else if let Some(w) = told {
-                        // Done, or waiting on something else, in the chat's own words. A wait goes stale: nobody reports when the other chat or the PR is through.
-                        if !(matches!(w, Wait::On(_)) && now - x.last_ts > 2.0 * 3600e3) { wait = w; }
+                        // A board step has its own reviewer; any other chat that says done or waiting, but reads like it needs you, gets a second look.
+                        let (second, asking) = if m["boardStep"].is_null() { self.second_look(&s.session_id, x, &w, extras && now - x.last_ts < RECAP_FRESH_MS) } else { (None, false) };
+                        if asking && now - x.mtime < 15_000.0 { level = Level::Busy; label = "Working".into(); } // as below: the column and the notice come once
+                        else { (level, wait) = told_end(w, second, now - x.last_ts); }
                     }
                     else {
                         // A chat that doesn't say (a terminal session, or one started before chats were told to): Haiku reads how the reply ended.
@@ -1050,6 +1052,8 @@ impl Backend {
                 }
             }
             if let Some(l) = wait.label() { label = l; }
+            // A closed chat isn't always a finished one: what it said it still waited on goes with it (its label stays "Closed").
+            if !s.live && m["boardStep"].is_null() { wait = sum.as_ref().and_then(|x| x.told.as_deref()).and_then(parse_turn_state).unwrap_or_default(); }
             let fallback = s.name.clone().or(sum.as_ref().and_then(|x| x.last_user_prompt.as_ref().map(|p| clip(p, 48)))).unwrap_or_else(|| s.session_id.chars().take(8).collect());
             let chat_model = s.chat.as_ref().and_then(|c| { let g = c.lock().unwrap(); if g.busy { g.model.clone() } else { None } });
             let last_ts = sum.as_ref().map(|x| x.last_ts).unwrap_or(0.0);

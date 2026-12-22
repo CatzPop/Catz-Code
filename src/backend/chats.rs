@@ -85,7 +85,7 @@ decision: <the choice the user has to make, at most 8 words>
 waiting: <the thing it waits on, at most 6 words>
 Check them in this order and take the first that fits:
 1. decision = it asks the user to pick between options, or to approve a plan or proposal it has not carried out.
-2. reply = part of the task is still open and only the user can unblock it: it asks for a go-ahead or an OK (to push, merge, deploy, show a window), asks the user to look at, click, run or test something themselves and report back, or asks for information. Use reply even when it also waits on other things.
+2. reply = part of the task is still open and only the user can unblock it: it asks for a go-ahead or an OK (to push, merge, deploy, show a window), asks the user to look at, click, run or test something themselves and report back (also \"tell me when you're done and I'll stop the server\"), or asks for information. Use reply even when it also waits on other things.
 3. waiting = part of the task is still open and it waits on something that is not the user: another chat or session, a pull request, review or CI run by other people, a build, test or background command still running, a timer, a usage limit. Name that thing; never write none.
 4. done = everything else: the work is finished or the question answered. Notes about what was not tested or verified, things it left alone, what a later board step or another chat will do, optional offers (\"say so if you want X\", \"unless you want it fixed\") and suggestions all still count as done. A status report or an explanation is done.";
 
@@ -107,6 +107,34 @@ pub(super) fn ask_turn_state(question: &str) -> Option<Wait> {
             if !ok { return None; }
             parse_turn_state(&String::from_utf8_lossy(&stdout))
         })
+}
+
+/// A wait the chat named goes stale after this: nobody reports when the other chat or the PR is through.
+const WAIT_STALE_MS: f64 = 2.0 * 3600e3;
+
+/// How a finished turn shows, from the chat's own closing line (`told`), the second look at it (`second_look`) and the reply's age.
+/// The second look only ever turns a "done" or a "waiting" into "needs you": a guessed wait was wrong too often.
+pub(super) fn told_end(told: Wait, second: Option<Wait>, age_ms: f64) -> (Level, Wait) {
+    match (told, second) {
+        (w @ (Wait::Reply(_) | Wait::Decision(_)), _) => (Level::You, w),
+        (_, Some(w @ (Wait::Reply(_) | Wait::Decision(_)))) => (Level::You, w),
+        (Wait::On(w), _) if age_ms > WAIT_STALE_MS => (Level::Ready, Wait::On(format!("{} (2h+ ago, check it)", if w.is_empty() { "something" } else { &w }))),
+        (w, _) => (Level::Ready, w),
+    }
+}
+
+/// The second look's call: Sonnet on the API key only.
+fn ask_ending_text(question: &str) -> Option<String> { ask_small(crate::anthropic::JUDGE_MODEL, TURN_STATE_PROMPT, question, 40).filter(|t| parse_turn_state(t).is_some()) }
+#[cfg(test)]
+pub(super) fn ask_ending(question: &str) -> Option<Wait> { parse_turn_state(&ask_ending_text(question)?) }
+
+/// The end of a reply reads like it wants something from the user (cheap words only: it picks what `second_look` asks about, nothing more).
+pub(super) fn sounds_like_ask(reply: &str) -> bool {
+    let n = reply.chars().count();
+    let tail = reply.chars().skip(n.saturating_sub(500)).collect::<String>().to_lowercase().replace('’', "'");
+    tail.lines().any(|l| l.trim_end_matches(|c: char| c.is_whitespace() || "*_`\"')".contains(c)).ends_with('?'))
+        || ["tell me", "let me know", "want me to", "should i ", "say which", "say the word", "your call", "up to you", "your ok", "your go-ahead", "your word", "your decision", "your answer",
+            "until you", "once you", "when you're done", "needs you", "need you to", "you pick", "you choose", "you decide", "please "].iter().any(|k| tail.contains(k))
 }
 
 // ---- the board's reviewer: is a step whose chat finished really done? ----
@@ -196,8 +224,8 @@ pub(super) const RECAP_FRESH_MS: f64 = 2.0 * 3600e3;
 pub(super) const RECAP_SETTLE_MS: f64 = 10e3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ExtraKind { Recap, /** which of its project's areas a chat belongs in ("" = none fits) */ Area, /** a finished board stage's wrap-up (id = project path | stage key) */ Wrap }
-impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap => "recaps", ExtraKind::Area => "areas", ExtraKind::Wrap => "wraps" } } }
+pub(super) enum ExtraKind { Recap, /** which of its project's areas a chat belongs in ("" = none fits) */ Area, /** a finished board stage's wrap-up (id = project path | stage key) */ Wrap, /** how a turn really ended (`second_look`) */ Ending }
+impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap => "recaps", ExtraKind::Area => "areas", ExtraKind::Wrap => "wraps", ExtraKind::Ending => "endings" } } }
 
 /// id -> (hash of what was asked, the answer) per kind; `failed` = asked, no usable answer (not asked again for the same thing).
 #[derive(Default)]
@@ -206,7 +234,7 @@ pub(super) struct Extras { pub(super) known: HashMap<(ExtraKind, String), (u64, 
 impl Extras {
     pub(super) fn from_json(v: &Value) -> Self {
         let mut known = HashMap::new();
-        for kind in [ExtraKind::Recap, ExtraKind::Area, ExtraKind::Wrap] {
+        for kind in [ExtraKind::Recap, ExtraKind::Area, ExtraKind::Wrap, ExtraKind::Ending] {
             for (id, e) in v.get(kind.tag()).and_then(Value::as_object).into_iter().flatten() {
                 if let (Some(k), Some(t)) = (vstr(e, "k").and_then(|k| k.parse().ok()), vstr(e, "t")) { known.insert((kind, id.clone()), (k, t.to_string())); }
             }
@@ -422,6 +450,21 @@ impl Backend {
         (None, true)
     }
 
+    /// A second reading of a turn whose chat said "done" or "waiting" while its reply sounds like it needs the user: (answer, still asking).
+    /// One Sonnet call per such reply, on the API key only (never the plan). `ask` false = only a saved answer counts.
+    pub(super) fn second_look(&self, id: &str, sum: &Summary, told: &Wait, ask: bool) -> (Option<Wait>, bool) {
+        let Some(reply) = sum.reply_end.as_deref().filter(|r| matches!(told, Wait::None | Wait::On(_)) && sounds_like_ask(r)) else { return (None, false) };
+        let (key, ask) = (reply_key(reply), ask && !self.quitting.load(Ordering::Relaxed));
+        let (got, asking) = {
+            let mut x = self.extras.lock().unwrap();
+            let got = x.get_or_queue(ExtraKind::Ending, id, key, ask, || turn_state_question(sum, reply));
+            let asking = got.is_none() && x.queue.iter().any(|q| q.0 == ExtraKind::Ending && q.1 == id && q.2 == key);
+            (got, asking)
+        };
+        if asking { self.pump_extras(); }
+        (got.as_deref().and_then(parse_turn_state), asking)
+    }
+
     /// A short note on the chat's finished turn (None until it is written, or when it can't be: no closing reply, helpers off).
     /// `on` = `extras_on()`, read once per state pass by the caller.
     pub(super) fn recap(&self, id: &str, sum: &Summary, touched: Option<&[String]>, on: bool) -> Option<String> {
@@ -446,6 +489,7 @@ impl Backend {
                 ExtraKind::Recap => ask_small(crate::anthropic::TEST_MODEL, RECAP_PROMPT, &text, 140).and_then(|t| parse_recap(&t)),
                 ExtraKind::Area => ask_small(crate::anthropic::TEST_MODEL, AREA_PROMPT, &text, 30).and_then(|t| parse_area(&t)),
                 ExtraKind::Wrap => ask_small(crate::anthropic::JUDGE_MODEL, WRAP_PROMPT, &text, 260).and_then(|t| parse_wrap(&t)),
+                ExtraKind::Ending => ask_ending_text(&text),
             } } else { None };
             let shown: HashSet<String> = me.snapshot.read().unwrap().sessions.iter().map(|s| s.session_id.clone()).collect();
             let mut x = me.extras.lock().unwrap();

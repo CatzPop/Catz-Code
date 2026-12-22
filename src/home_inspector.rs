@@ -159,7 +159,7 @@ pub fn draft_key_plan(project: &str, area: &str) -> String { format!("plan:{proj
 /// (label, value) facts about one chat, in display order; empty values are left out.
 pub fn facts(s: &SessionView, failed: bool, now_ms: f64) -> Vec<(&'static str, String)> {
     let st = status_of(s);
-    let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)".to_string() } else if s.live && s.wait != crate::backend::Wait::None { s.wait.line() } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" }.to_string() })];
+    let mut v = vec![("Status", if failed { "stopped early (out of tokens or an error)".to_string() } else if s.live && s.wait != crate::backend::Wait::None { s.wait.line() } else if s.wait != crate::backend::Wait::None { format!("closed, {}", s.wait.line()) } else { match st { Status::Need => "needs you", Status::Work => "working", _ => "finished" }.to_string() })];
     if s.last_ts > 0.0 { v.push(("Last activity", age_label(now_ms, s.last_ts, st.active()))); }
     if let Some(m) = s.model.as_deref().filter(|m| !m.is_empty()) { v.push(("Model", m.to_string())); }
     if s.credit { v.push(("Runs on", "API credit (billed to your API key, not your plan)".to_string())); }
@@ -494,7 +494,11 @@ pub fn home_page(snap: &Snapshot, unseen: &HashSet<String>, closed_boards: &Hash
             let act = s.last_activity.clone().unwrap_or_default();
             let why = if s.level == Level::Failed && !s.label.is_empty() { s.label.clone() } else { act };
             if why.trim().is_empty() { "stopped early".into() } else { one_line(&why) }
-        } else { match age_label(now_ms, s.last_ts, false).as_str() { "now" => "finished just now".into(), a => format!("finished {a} ago") } };
+        } else {
+            let open = !s.live && s.wait != crate::backend::Wait::None; // closed while it still waited
+            let age = match age_label(now_ms, s.last_ts, false).as_str() { "now" => "just now".into(), a => format!("{a} ago") };
+            if open { format!("closed {age}, {}", s.wait.line()) } else { format!("finished {age}") }
+        };
         // A session that runs somewhere else (a terminal) takes no message from here.
         let button = if bad && (s.is_our_chat || !s.live) { PageAct::Continue(id.clone()) } else { PageAct::Open(id.clone()) };
         h.pick.push(ActRow { dot: Some(if bad { BAD } else { OK }), title: chat_title(s), sub: format!("{} · {why}", proj(s)), button, open: Some(PageAct::Open(id)) });
@@ -1123,6 +1127,14 @@ mod tests {
         let mut snap = demo().0;
         let act = |r: &ActRow| (r.title.clone(), r.button.label(), r.sub.clone());
         let row = |t: &str, b: &'static str, s: &str| (t.to_string(), b, s.to_string());
+        // Closed while it still waited: not "finished". Seen again as finished below.
+        let id = id_of(&snap, "Pause menu");
+        let kept = sess(&mut snap, "Pause menu").clone();
+        { let s = sess(&mut snap, "Pause menu"); s.live = false; s.level = Level::Done; s.wait = crate::backend::Wait::On("steps 10.8, 10.2".into()); }
+        let h = page_of(&snap, &["Pause menu"]);
+        assert_eq!(h.pick.iter().find(|r| r.open == Some(PageAct::Open(id.clone()))).unwrap().sub, "Beyond · closed 1d ago, waiting on steps 10.8, 10.2");
+        assert_eq!(facts(sess(&mut snap, "Pause menu"), false, home_demo::NOW)[0].1, "closed, waiting on steps 10.8, 10.2");
+        *sess(&mut snap, "Pause menu") = kept;
         // The stopped chat is unseen too: one row. A waiting, a working and an unknown chat never get one.
         let mut unseen: HashSet<String> = ["Pause menu", "Alert rules", "Spawn tables", "Biome map", "Erosion pass"].iter().map(|n| id_of(&snap, n)).collect();
         unseen.insert("gone".into());

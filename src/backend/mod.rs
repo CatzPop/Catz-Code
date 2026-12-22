@@ -1399,6 +1399,53 @@ mod tests {
         assert_ne!(super::reply_key("a"), super::reply_key("b"));
     }
 
+    #[test]
+    fn a_chats_own_closing_line_is_not_the_last_word() {
+        use super::{chats::{sounds_like_ask, told_end}, Level as L, Wait as W};
+        let (h, on, pick) = (3600e3, |t: &str| W::On(t.into()), || Some(W::Decision("pick one".into())));
+        assert_eq!(told_end(W::None, None, 0.0), (L::Ready, W::None));
+        assert_eq!(told_end(on("PR #50"), None, h), (L::Ready, on("PR #50")));
+        // An old wait is not "done".
+        assert_eq!(told_end(on("PR #50"), None, 3.0 * h), (L::Ready, on("PR #50 (2h+ ago, check it)")));
+        assert_eq!(told_end(on(""), None, 3.0 * h), (L::Ready, on("something (2h+ ago, check it)")));
+        // The second look only adds "needs you", also to an old wait.
+        assert_eq!(told_end(W::None, pick(), 0.0), (L::You, W::Decision("pick one".into())));
+        assert_eq!(told_end(on("PR #50"), pick(), 3.0 * h), (L::You, W::Decision("pick one".into())));
+        assert_eq!(told_end(W::None, Some(on("a build")), 0.0), (L::Ready, W::None));
+        assert_eq!(told_end(on("PR #50"), Some(W::None), 0.0), (L::Ready, on("PR #50")));
+        assert_eq!(told_end(W::Reply("x".into()), Some(W::None), 0.0), (L::You, W::Reply("x".into())));
+        for (reply, want) in [("It's on hold until you pick one, and so are the PC-load changes.", true), ("That would be posted publicly, so it’s your call.", true), ("**Which one?**\n\nBoth work.", true),
+            ("When you close the window, tell me and I'll stop the server.", true), ("Fixed and committed; all 312 tests pass.", false), ("A restart from the tray picks it up. Nothing is left on this step.", false)] {
+            assert_eq!(sounds_like_ask(reply), want, "{reply}");
+        }
+        assert!(!sounds_like_ask(&format!("Should I? {}", "It is done. ".repeat(60))), "only the end counts");
+    }
+
+    /// Spends tokens (nine small Sonnet calls on the saved key, about a cent or two; ask first): `cargo test second_look_live -- --ignored --nocapture`.
+    /// Endings of real chats (2026-12-19/22), shortened, with what the user should see.
+    #[test]
+    #[ignore]
+    fn second_look_live() {
+        let mut wrong = 0;
+        for (user, reply, needs_you) in [
+            ("Is the backend slow?", "Boot is 2 s faster now. The antivirus scan is the rest: the board has the options: exclusions, reporting it to Microsoft, or signing the builds. It's on hold until you pick one, and so are the PC-load changes in step 5.7.", true),
+            ("Can hot reload work with Play?", "I could add a comment to #2346 that states the goal plainly, says hot reload is blocked too, and asks whether there's an update. That would be posted publicly under your account, so it's your call.", true),
+            ("Open the game for me", "The game is open and the server is running in the background. When you close the window, tell me and I'll stop the server.", true),
+            ("Fix the thrusters", "The thrusters are fixed and the scene is open in Blender. If the thrusters look right to you, I'm done with them. If not, tell me what to change, such as bigger nozzles or smaller flames.", false),
+            ("Make me a render of the ship", "The render is saved in `art/ship.png`. If you want it in the game, tell me and I'll start on that. It would need a lighter version first.", false),
+            ("How big is the file?", "154 MB. It also contains your other two models. If you'd rather not share those, tell me and I'll make a version without them.", false),
+            ("Fix the clipped label", "Fixed and committed; cargo test passes. The last chat to finish builds the release, and a restart from the tray then picks it up. Not verified: a real mouse click.", false),
+            ("Can sculpting work here?", "Yes, up to about 5 million triangles on your card. If you want to try it, tell me what to sculpt. An asteroid would show quickly what the quality is like.", false),
+            ("Deploy the worker", "The worker is built and its tests pass. It isn't deployed: that publishes it to your account, so I need your go-ahead first.", true),
+        ] {
+            let got = super::chats::ask_ending(&format!("User's last message:\n{user}\n\nEnd of the assistant's final reply:\n{reply}\n\nLabel:"));
+            let ok = got.as_ref().is_some_and(|w| matches!(w, super::Wait::Reply(_) | super::Wait::Decision(_)) == needs_you);
+            if !ok { wrong += 1; }
+            println!("{} {got:?}  (needs you: {needs_you})\n   {reply}", if ok { "ok   " } else { "WRONG" });
+        }
+        assert_eq!(wrong, 0);
+    }
+
     /// Spends tokens (a few Haiku calls): `cargo test turn_state_live -- --ignored --nocapture` prints what Haiku says about the newest real chats.
     #[test]
     #[ignore]
