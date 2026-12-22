@@ -223,6 +223,23 @@ pub fn perm_text(tool: &str, input: &Value, summary: &str) -> (String, String) {
     (main, parts.join("\n"))
 }
 
+/// A permission request in a row's words (phone row, home view): `perm_text` in one piece, so the target (path, host) is in it, cut to 300.
+/// An edit is its whole path; what it writes is read in the chat. Allow may stand beside it only when `ask_row` says it is shown in full.
+pub fn ask_text(tool: &str, input: &Value, summary: &str) -> String {
+    if matches!(tool, "Edit" | "Write") {
+        return cut(&match vstr(input, "file_path") { Some(f) if !summary.contains(f) => format!("{tool}: {f}"), _ => summary.to_string() }, 300);
+    }
+    let (main, detail) = perm_text(tool, input, summary);
+    cut(&if detail.is_empty() { main } else { format!("{main}\n{detail}") }, 300)
+}
+
+/// What a home row shows of an `ask_text`, and whether that is all of it (same limits as the phone's row in phone.html: 150 characters, 3 lines).
+pub fn ask_row(text: &str) -> (String, bool) {
+    if text.chars().count() <= 150 && text.split('\n').count() <= 3 { return (text.to_string(), true); }
+    let head: String = text.split('\n').take(3).collect::<Vec<_>>().join("\n").chars().take(150).collect();
+    (format!("{} …", head.trim_end()), false)
+}
+
 pub fn pretty_model(m: &str) -> String {
     if m.is_empty() { return String::new(); }
     let mut x = m.trim_start_matches("claude-").to_string();
@@ -544,5 +561,16 @@ mod perm_text_tests {
         assert_eq!(t("Write", json!({ "file_path": "a.rs", "content": "hi" })), ("Write: a.rs".into(), "hi".into()));
         let deep = format!("C:/{}/end.rs", "d".repeat(200));
         assert_eq!(t("Edit", json!({ "file_path": deep, "old_string": "a", "new_string": "b" })).1, format!("{deep}\nb"));
+    }
+    #[test]
+    fn row_text_is_whole_or_says_it_is_not() {
+        let t = |tool: &str, input: Value| ask_text(tool, &input, &describe_tool(tool, &input));
+        assert_eq!(t("Edit", json!({ "file_path": "a.rs", "new_string": "b" })), "Edit: a.rs");
+        let deep = format!("C:/{}/end.rs", "d".repeat(200));
+        let e = t("Edit", json!({ "file_path": deep, "new_string": "b" }));
+        assert!(e.ends_with("/end.rs") && !ask_row(&e).1, "a long path is whole in the text and too long for a row: {e}");
+        assert_eq!(ask_row("reboot\nhost: nas"), ("reboot\nhost: nas".into(), true));
+        assert_eq!(ask_row("a\nb\nc\nd"), ("a\nb\nc …".into(), false));
+        assert!(ask_row(&"x".repeat(150)).1 && !ask_row(&"x".repeat(151)).1);
     }
 }

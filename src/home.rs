@@ -167,8 +167,7 @@ pub(crate) fn real_asks(b: &Backend, snap: &Snapshot) -> HashMap<String, Ask> {
         let mut ask = hl::derive_ask(s);
         if let Some(c) = b.chats.get(&s.session_id) {
             if let Some(p) = c.lock().unwrap().pending.first() {
-                ask.request_id = Some(p.request_id.clone());
-                if p.tool == "AskUserQuestion" { ask.kind = AskKind::Question; } else { ask.kind = AskKind::Permission; if !p.summary.is_empty() { ask.code = Some(p.summary.clone()); } }
+                fill_ask(&mut ask, p);
             }
         }
         out.insert(s.session_id.clone(), ask);
@@ -176,12 +175,27 @@ pub(crate) fn real_asks(b: &Backend, snap: &Snapshot) -> HashMap<String, Ask> {
     out
 }
 
+/// Put a chat's real pending request in its ask. `code` names the target (path, host…): `util::ask_text`.
+fn fill_ask(ask: &mut Ask, p: &crate::chat::Pending) {
+    ask.request_id = Some(p.request_id.clone());
+    if p.tool == "AskUserQuestion" { ask.kind = AskKind::Question; return; }
+    ask.kind = AskKind::Permission;
+    ask.text = match p.tool.as_str() {
+        "Bash" | "PowerShell" => "Wants to run a command".into(),
+        "Edit" | "MultiEdit" | "NotebookEdit" => "Wants to edit a file".into(),
+        "Write" => "Wants to write a file".into(),
+        t => format!("Wants to use {t}"),
+    };
+    ask.code = Some(crate::util::ask_text(&p.tool, &p.input, &p.summary)).filter(|t| !t.is_empty());
+}
+
 fn first_request(b: &Backend, chat: &str) -> Option<String> { b.chats.get(chat).and_then(|c| c.lock().unwrap().pending.first().map(|p| p.request_id.clone())) }
 
 fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
     use HomeAction::*;
     match a {
-        Allow { chat, request_id } => { if let Some(r) = request_id.or_else(|| first_request(b, &chat)) { b.chat_answer(&chat, &r, true, false, None); } }
+        // Only the request that was shown: never "whatever is first by now".
+        Allow { chat, request_id } => { if let Some(r) = request_id { b.chat_answer(&chat, &r, true, false, None); } }
         Deny { chat, request_id } => { if let Some(r) = request_id.or_else(|| first_request(b, &chat)) { b.chat_answer(&chat, &r, false, false, None); } }
         Answer { chat, request_id, text } => { if let Some(r) = request_id.or_else(|| first_request(b, &chat)) { b.chat_answer(&chat, &r, false, false, Some(&text)); } }
         SendReply { chat, text } => { let cwd = snap.sessions.iter().find(|s| s.session_id == chat).map(|s| s.cwd.clone()); b.chat_send(Some(&chat), &text, vec![], cwd.as_deref(), None, None, vec![], &chat); }
@@ -434,6 +448,30 @@ fn area_dialog(ctx: &egui::Context, st: &mut HomeState, acts: &mut Vec<HomeActio
 mod tests {
     use super::*;
     use crate::board::{Task, TaskState as T};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn asks_name_the_target_and_long_ones_only_open() {
+        let ask = |tool: &str, input: Value| {
+            let p = crate::chat::Pending { request_id: "r".into(), tool: tool.into(), summary: crate::util::describe_tool(tool, &input), input, description: None, suggestions: None };
+            let mut a = Ask { kind: AskKind::Question, text: "old words".into(), code: None, request_id: None };
+            fill_ask(&mut a, &p);
+            a
+        };
+        let write = ask("mcp__fs__write_file", json!({ "content": "hi", "path": "C:/secret/key.txt" }));
+        assert_eq!((write.text.as_str(), write.code.as_deref()), ("Wants to use mcp__fs__write_file", Some("write_file\ncontent: hi\npath: C:/secret/key.txt")));
+        assert!(write.can_allow());
+        let run = ask("mcp__ssh__run", json!({ "command": "reboot", "host": "nas" }));
+        assert_eq!(run.code.as_deref(), Some("reboot\nhost: nas"));
+        assert!(run.can_allow());
+        // too long to show in full: the target still comes first, but no Allow
+        let big = ask("mcp__fs__write_file", json!({ "content": "x".repeat(4000), "path": "C:/secret/key.txt" }));
+        assert!(big.code.as_deref().unwrap().starts_with("write_file\npath: C:/secret/key.txt\n") && !big.can_allow());
+        assert!(!ask("Bash", json!({ "command": format!("echo {} && rm x", "a".repeat(200)) })).can_allow());
+        assert!(!ask("Bash", json!({ "command": "a\nb\nc\nrm x" })).can_allow());
+        let q = ask("AskUserQuestion", json!({}));
+        assert!(q.kind == AskKind::Question && !q.can_allow());
+    }
 
     #[test]
     fn continue_retries_the_step_only_when_its_chat_stopped() {

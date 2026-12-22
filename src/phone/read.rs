@@ -143,12 +143,7 @@ pub(super) fn ask_json(b: &Backend, id: &str) -> Value {
 }
 
 /// The row's words for a request. The page offers Allow there only when they fit in full, so they must name the target (path, host) too.
-/// An edit's short form already does; what it writes is read in the chat.
-fn ask_text(p: &crate::chat::Pending) -> String {
-    if matches!(p.tool.as_str(), "Edit" | "Write") { return cut(&p.summary, 300); }
-    let (main, detail) = perm_text(&p.tool, &p.input, &p.summary);
-    cut(&if detail.is_empty() { main } else { format!("{main}\n{detail}") }, 300)
-}
+fn ask_text(p: &crate::chat::Pending) -> String { crate::util::ask_text(&p.tool, &p.input, &p.summary) }
 
 /// Saved token history for the Usage tab (24 hourly, 7 + 30 daily, 12 monthly bars).
 pub(super) fn history_json(b: &Backend) -> Value {

@@ -299,9 +299,11 @@ pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAc
         let btip = match t.kind {
             TurnKind::Allow => format!("Allow it now (the chat carries on; nothing opens){}", if t.tip.is_empty() { String::new() } else { format!(":\n{}", t.tip) }),
             TurnKind::Answer | TurnKind::Reply => "Open the chat with its reply box ready".into(),
-            TurnKind::Open => "Open the chat: it waits for your OK in its terminal".into(),
+            TurnKind::Open => format!("{}{}", open_tip(&t.request_id), if t.tip.is_empty() { String::new() } else { format!("\n{}", t.tip) }),
         };
-        let bsp = ui.interact(br, idb.with(("btn", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(btip);
+        let bsp = ui.interact(br, idb.with(("btn", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        // Allow: the request shows the moment the pointer is on the button, not after the usual delay (the line itself has no room for it)
+        let bsp = if t.kind == TurnKind::Allow { if bsp.hovered() || bsp.has_focus() { bsp.show_tooltip_text(btip); } bsp } else { bsp.on_hover_text(btip) };
         p.rect_filled(br, 6.0 * k, if bsp.hovered() { YOU } else { alpha(YOU, 0.88) });
         p.text(br.center(), Align2::CENTER_CENTER, t.kind.label(), btn_font.clone(), ink);
         if bsp.clicked() { out.push(t.action()); }
@@ -763,7 +765,13 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let rsp = ui.interact(r, idb.with(("button", &b.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         p.rect_filled(r, 8.0, alpha(YOU, if rsp.hovered() { 0.32 } else { 0.18 }));
         p.rect_stroke(r, 8.0, Stroke::new(1.0, alpha(YOU, 0.7)), StrokeKind::Inside);
-        p.text(r.center(), Align2::CENTER_CENTER, if b.kind == ButtonKind::Allow { "Allow" } else { "Answer" }, semibold(11.0), YOU);
+        p.text(r.center(), Align2::CENTER_CENTER, match b.kind { ButtonKind::Allow => "Allow", ButtonKind::Open => "Open", ButtonKind::Answer => "Answer" }, semibold(11.0), YOU);
+        // the card has no room for the request: it shows at once on hover
+        let rsp = match b.kind {
+            ButtonKind::Allow => { if rsp.hovered() || rsp.has_focus() { rsp.show_tooltip_text(format!("Allow it now:\n{}", b.tip)); } rsp }
+            ButtonKind::Open => rsp.on_hover_text(format!("{}\n{}", open_tip(&b.request_id), b.tip)),
+            ButtonKind::Answer => rsp,
+        };
         if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Button(b.chat.clone(), b.kind, b.request_id.clone())) { out.push(a); } }
     }
 

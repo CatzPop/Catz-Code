@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 use crate::backend::{Level, SessionView, Snapshot};
 use crate::console::{Entry, Shell, State};
-use crate::home_layout::{age_label, derive_ask, status_of, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
+use crate::home_layout::{age_label, derive_ask, open_tip, status_of, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
 use crate::look::{self, Btn};
 use crate::plan::PartState;
 use crate::ui::{BAD, BUSY, DIM, DIM2, OK, PANEL2, PANEL3, TEXT, YOU};
@@ -735,12 +735,14 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
         ui.set_width(ui.available_width());
         let cap = if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else if matches!(s.wait, crate::backend::Wait::Decision(_)) { "NEEDS A DECISION" } else { "ASKS YOU" };
         ui.horizontal_wrapped(|ui| { ui.label(RichText::new(cap).font(look::bold(10.5)).color(YOU)); ui.label(RichText::new(&ask.text).font(look::semibold(13.5)).color(TEXT)); });
-        if let Some(code) = &ask.code { ui.add_space(3.0); ui.label(RichText::new(code).monospace().size(12.0).color(DIM)); }
+        if let Some(code) = &ask.code { ui.add_space(3.0); ui.label(RichText::new(crate::util::ask_row(code).0).monospace().size(12.0).color(DIM)); }
         ui.add_space(5.0);
         match ask.kind {
             AskKind::Permission => { ui.horizontal(|ui| {
-                if look::button(ui, "Allow", Btn::Primary, true).clicked() { out.push(HomeAction::Allow { chat: id.clone(), request_id: ask.request_id.clone() }); }
-                if look::button(ui, "Deny", Btn::Normal, true).clicked() { out.push(HomeAction::Deny { chat: id.clone(), request_id: ask.request_id.clone() }); }
+                // A request cut short above, or one we can't answer: read it in the chat first.
+                if !ask.can_allow() { if look::button(ui, "Open", Btn::Primary, true).on_hover_text(open_tip(&ask.request_id)).clicked() { out.push(HomeAction::OpenChat(id.clone())); } }
+                else if look::button(ui, "Allow", Btn::Primary, true).clicked() { out.push(HomeAction::Allow { chat: id.clone(), request_id: ask.request_id.clone() }); }
+                if ask.request_id.is_some() && look::button(ui, "Deny", Btn::Normal, true).clicked() { out.push(HomeAction::Deny { chat: id.clone(), request_id: ask.request_id.clone() }); }
             }); }
             AskKind::Question => {
                 // Only the answer field and its button (the saved prompts are the "Next:" chips above the reply box, `next_chips`:

@@ -98,6 +98,14 @@ pub enum AskKind { Permission, Question }
 /// What a needs-you chat waits for. `request_id` is None when only the Snapshot text is known (step 53 fills it from the feed).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ask { pub kind: AskKind, pub text: String, pub code: Option<String>, pub request_id: Option<String> }
+impl Ask {
+    /// Allow may be offered here: a permission request we can answer, whose words (`code`) a row shows in full. Else the chat is opened to read it.
+    pub fn can_allow(&self) -> bool { self.kind == AskKind::Permission && self.request_id.is_some() && self.code.as_deref().is_some_and(|c| crate::util::ask_row(c).1) }
+    /// The ask for a hover: its words, then the request as far as a row shows it.
+    pub fn tip(&self) -> String { [self.text.clone(), self.code.as_deref().map(|c| crate::util::ask_row(c).0).unwrap_or_default()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n") }
+}
+/// The hover of an Open button.
+pub fn open_tip(request_id: &Option<String>) -> &'static str { if request_id.is_some() { "Open the chat: read the whole request there, then answer" } else { "Open the chat: it waits for your OK in its terminal" } }
 
 /// Fallback ask from a session's activity line ("Needs permission: Bash cargo test", "Asked you a question: ...").
 pub fn derive_ask(s: &SessionView) -> Ask {
@@ -287,14 +295,14 @@ pub fn chip_w(name: &str, k: f32) -> f32 { (19.0 + 6.0 * name.chars().count() as
 pub struct NowBox { pub chat: String, pub rect: Rect, pub status: Status, pub icon: NowIcon, pub text: String, pub ask: Option<Ask> }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ButtonKind { Allow, Answer }
-/// Inline button on a needs-you card: Allow (permission) or Answer (question).
+pub enum ButtonKind { Allow, Answer, Open }
+/// Inline button on a needs-you card: Allow (permission), Open (a permission `Ask::can_allow` says no to) or Answer (question). `tip`: the ask, for the hover.
 #[derive(Clone, Debug)]
-pub struct ActionButton { pub chat: String, pub rect: Rect, pub kind: ButtonKind, pub request_id: Option<String> }
+pub struct ActionButton { pub chat: String, pub rect: Rect, pub kind: ButtonKind, pub request_id: Option<String>, pub tip: String }
 
 /// The one button of a "Your turn" line: Allow answers a permission prompt in place; Answer / Reply / Open open the chat (its reply box gets the focus).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TurnKind { Allow, Answer, Reply, /** a permission prompt we can't answer from here (a terminal session's): open the chat */ Open }
+pub enum TurnKind { Allow, Answer, Reply, /** a permission prompt we can't answer from here (a terminal session's, or too long to show in full): open the chat */ Open }
 impl TurnKind { pub fn label(self) -> &'static str { match self { TurnKind::Allow => "Allow", TurnKind::Answer => "Answer", TurnKind::Reply => "Reply", TurnKind::Open => "Open" } } }
 
 /// Tree mode: one "Your turn" line on top of the sidebar per chat that waits on you (your OK, reply or decision; not one that stopped early).
@@ -318,7 +326,7 @@ pub fn turn_lines(snap: &Snapshot, asks: &HashMap<String, Ask>) -> Vec<TurnLine>
         let pname = snap.projects.get(pi).map(|p| p.name.clone()).unwrap_or_else(|| "Other".into());
         let ask = asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s));
         let kind = match (&ask.kind, &s.wait) {
-            (AskKind::Permission, _) => if ask.request_id.is_some() { TurnKind::Allow } else { TurnKind::Open },
+            (AskKind::Permission, _) => if ask.can_allow() { TurnKind::Allow } else { TurnKind::Open },
             (_, Wait::Reply(_)) => TurnKind::Reply,
             _ => TurnKind::Answer,
         };
@@ -328,7 +336,7 @@ pub fn turn_lines(snap: &Snapshot, asks: &HashMap<String, Ask>) -> Vec<TurnLine>
             (_, Wait::Reply(_)) => "your reply".into(),
             _ => "a question".into(),
         };
-        let tip = [ask.text.clone(), ask.code.clone().unwrap_or_default()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        let tip = ask.tip();
         v.push((pi, (-(s.started_at as i64), s.session_id.clone()), TurnLine { chat: s.session_id.clone(), title: s.name.clone(), project_name: pname, reason, kind, request_id: ask.request_id.clone(), tip }));
     }
     v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
@@ -695,6 +703,7 @@ impl Layout {
         Some(match h {
             Hit::None | Hit::Dot(_) => return None,
             Hit::Button(chat, ButtonKind::Allow, rid) => HomeAction::Allow { chat: chat.clone(), request_id: rid.clone() },
+            Hit::Button(chat, ButtonKind::Open, _) => HomeAction::OpenChat(chat.clone()),
             Hit::Button(chat, ButtonKind::Answer, _) => HomeAction::SelectChat(chat.clone()),
             Hit::Fold(p) => HomeAction::ToggleFold(p.clone()),
             Hit::New(p) => HomeAction::NewChat { project: Some(p.clone()) },
@@ -842,7 +851,7 @@ fn now_text(c: &Ctx, s: &SessionView) -> String {
 
 fn button_for(chat: &str, rect: Rect, ask: &Ask) -> ActionButton {
     let r = Rect::from_min_size(pos2(rect.max.x - BTN_W - 8.0, rect.center().y - BTN_H / 2.0), vec2(BTN_W, BTN_H));
-    ActionButton { chat: chat.into(), rect: r, kind: if ask.kind == AskKind::Permission { ButtonKind::Allow } else { ButtonKind::Answer }, request_id: ask.request_id.clone() }
+    ActionButton { chat: chat.into(), rect: r, kind: if ask.can_allow() { ButtonKind::Allow } else if ask.kind == AskKind::Permission { ButtonKind::Open } else { ButtonKind::Answer }, request_id: ask.request_id.clone(), tip: ask.tip() }
 }
 
 fn worst(a: Status, b: Status) -> Status { if a.rank() <= b.rank() { a } else { b } }
@@ -1762,8 +1771,18 @@ mod tests {
         let lf = build(&s, &a, &folded, 1600.0, home_demo::NOW);
         assert!(lf.chat(&l.turns[0].chat).is_none() && lf.turns.len() == 2);
         assert!(build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW).turns.is_empty());
-        // a permission prompt with no request to answer (a terminal session's) opens the chat instead of a blind Allow
+        // a request too long to show in full: Open, on the line and on the status card
         let ff = l.turns[1].chat.clone();
+        let short = a[&ff].code.clone();
+        a.get_mut(&ff).unwrap().code = Some(format!("echo {}; rm x", "a".repeat(200)));
+        let t = turn_lines(&s, &a).into_iter().find(|t| t.chat == ff).unwrap();
+        assert_eq!((t.kind, t.action()), (TurnKind::Open, HomeAction::OpenChat(ff.clone())));
+        assert!(t.tip.ends_with(" …"), "{}", t.tip);
+        let lb = build(&s, &a, &HomeState { mode: Mode::Status, ..Default::default() }, 1600.0, home_demo::NOW);
+        let b = lb.buttons.iter().find(|b| b.chat == ff).unwrap();
+        assert_eq!((b.kind, lb.click(b.rect.center())), (ButtonKind::Open, Some(HomeAction::OpenChat(ff.clone()))));
+        a.get_mut(&ff).unwrap().code = short;
+        // a permission prompt with no request to answer (a terminal session's) opens the chat instead of a blind Allow
         a.remove(&ff);
         let t = turn_lines(&s, &a).into_iter().find(|t| t.chat == ff).unwrap();
         assert_eq!((t.kind, t.action()), (TurnKind::Open, HomeAction::OpenChat(ff.clone())));
