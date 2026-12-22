@@ -58,7 +58,35 @@ pub fn remove_key() { let _ = std::fs::remove_file(key_path()); }
 // normal key (the cost API needs an Admin key), so the only "left" figure is the optional `creditStart` minus this tally, shown as an estimate.
 
 pub const DEFAULT_CAP_USD: f64 = 5.0;
-static SPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Guards the ledger file and holds the worst-case cost (USD) of the calls in flight. Held only for a read and a write of that small file,
+/// never through a request: the UI thread takes it too (`set_cap`).
+struct Meter(std::sync::Mutex<f64>);
+static SPEND: Meter = Meter(std::sync::Mutex::new(0.0));
+impl Meter {
+    fn lock(&self) -> std::sync::MutexGuard<'_, f64> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// Set `worst` aside for a call about to be sent. `Err(spend_cap)` when what is spent, plus every call in flight, plus this one could pass the cap.
+    fn reserve(&self, p: &Path, month: &str, worst: f64) -> Result<Hold<'_>, ApiError> {
+        let mut pending = self.lock();
+        read_ledger(p).check(month, *pending + worst)?;
+        *pending += worst;
+        Ok(Hold { meter: self, usd: worst })
+    }
+}
+/// One call's reservation. Dropped = given back (the call failed); `book` puts the real cost in its place.
+struct Hold<'a> { meter: &'a Meter, usd: f64 }
+impl Hold<'_> {
+    /// In one go under the lock, so another call never sees this one counted twice or not at all.
+    fn book(mut self, p: &Path, month: &str, usd: f64) {
+        let mut pending = self.meter.lock();
+        let mut l = read_ledger(p);
+        l.add(month, usd);
+        let _ = write_ledger(p, &l);
+        *pending = (*pending - std::mem::take(&mut self.usd)).max(0.0);
+    }
+}
+impl Drop for Hold<'_> {
+    fn drop(&mut self) { if self.usd > 0.0 { let mut pending = self.meter.lock(); *pending = (*pending - self.usd).max(0.0); } }
+}
 
 fn spend_path() -> PathBuf { data_dir().join("api-spend.json") }
 fn now_secs_i() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
@@ -129,14 +157,14 @@ pub fn spend_summary() -> (f64, u64, f64, Option<f64>) {
 }
 pub fn set_cap(usd: f64) -> Result<(), String> {
     if !usd.is_finite() || usd < 0.0 || usd > 100_000.0 { return Err("The cap must be a dollar amount".into()); }
-    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SPEND.lock();
     let p = spend_path(); let mut l = read_ledger(&p); l.cap_usd = usd;
     write_ledger(&p, &l).map_err(|e| format!("Couldn't save the cap: {e}"))
 }
 /// `None` clears the "credit at start" figure.
 pub fn set_credit_start(usd: Option<f64>) -> Result<(), String> {
     if usd.is_some_and(|c| !c.is_finite() || c < 0.0 || c > 1e7) { return Err("The credit must be a dollar amount".into()); }
-    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SPEND.lock();
     let p = spend_path(); let mut l = read_ledger(&p); l.credit_start = usd;
     write_ledger(&p, &l).map_err(|e| format!("Couldn't save: {e}"))
 }
@@ -175,25 +203,18 @@ pub fn parse_response(body: &str) -> Result<(String, Usage), ApiError> {
 }
 
 /// One Messages API call with the stored key. Blocks (up to 60 s): call it from a worker thread, never the UI.
-/// Refuses (`spend_cap`) before sending when this month's tally plus the call's worst case would pass the cap; records the cost after.
+/// Refuses (`spend_cap`) before sending when this month's tally plus the worst case of this call and of those in flight would pass the cap;
+/// records the cost after. Calls run side by side: nothing is locked while one waits for its answer.
 pub fn messages(model: &str, system: &str, user: &str, max_tokens: u32) -> Result<(String, Usage), ApiError> {
     let key = read_key_at(&key_path()).ok_or_else(|| err("no_key", "no API key saved"))?;
-    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let sp = spend_path();
-    let ledger = read_ledger(&sp);
-    let now = now_secs_i();
-    let worst = worst_case_usd(model, system.len() + user.len(), max_tokens);
-    if let Err(e) = ledger.check(&month_key(now), worst) { return Err(e); }
+    let (sp, month) = (spend_path(), month_key(now_secs_i()));
+    let hold = SPEND.reserve(&sp, &month, worst_case_usd(model, system.len() + user.len(), max_tokens))?;
     let body = build_request(model, system, user, max_tokens).to_string();
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
     let mut resp = agent.post(URL).header("x-api-key", key.as_str()).header("anthropic-version", VERSION).header("content-type", "application/json").send(body).map_err(|e| err("network", e.to_string().replace(key.as_str(), "…")))?;
     let text = resp.body_mut().read_to_string().map_err(|e| err("network", e.to_string()))?;
     let r = parse_response(&text);
-    if let Ok((_, u)) = &r {
-        let mut l = read_ledger(&sp);
-        l.add(&month_key(now), price_usd(model, u));
-        let _ = write_ledger(&sp, &l);
-    }
+    if let Ok((_, u)) = &r { hold.book(&sp, &month, price_usd(model, u)); }
     r
 }
 
@@ -262,7 +283,7 @@ pub fn resolve_chat(pref: Option<&str>) -> Resolved { resolve_run_on(pref, chats
 pub fn record_chat_cost(usd: f64) { record_cost_at(&spend_path(), &month_key(now_secs_i()), usd); }
 fn record_cost_at(sp: &Path, month: &str, usd: f64) {
     if !usd.is_finite() || usd <= 0.0 { return; }
-    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SPEND.lock();
     let mut l = read_ledger(sp);
     l.add(month, usd);
     let _ = write_ledger(sp, &l);
@@ -382,6 +403,36 @@ mod tests {
         assert_eq!(l.credit_estimate(), None, "no start figure, no estimate");
         l.credit_start = Some(10.0);
         assert!((l.credit_estimate().unwrap() - 9.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calls_in_flight_count_against_the_cap_and_hold_no_lock() {
+        let dir = std::env::temp_dir().join(format!("anthropic-hold-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, m) = (dir.join("api-spend.json"), "2026-12");
+        write_ledger(&p, &Ledger { cap_usd: 1.0, ..Default::default() }).unwrap();
+        let meter = Meter(std::sync::Mutex::new(0.0));
+        // Ten calls at once, each up to $0.25 under a $1 cap: four go.
+        let mut holds: Vec<Hold> = std::thread::scope(|s| {
+            let t: Vec<_> = (0..10).map(|_| s.spawn(|| meter.reserve(&p, m, 0.25))).collect();
+            t.into_iter().filter_map(|t| t.join().unwrap().ok()).collect()
+        });
+        assert_eq!(holds.len(), 4);
+        assert!(meter.0.try_lock().is_ok(), "a call in flight must not hold the lock: the settings take it on the UI thread");
+        assert_eq!(meter.reserve(&p, m, 0.25).err().unwrap().kind, "spend_cap");
+        // A failed call gives its share back and books nothing.
+        drop(holds.pop());
+        assert_eq!(read_ledger(&p).calls(m), 0);
+        holds.push(meter.reserve(&p, m, 0.25).unwrap());
+        // Answers book the real cost, also side by side; a cap changed meanwhile stays.
+        { let _g = meter.lock(); let mut l = read_ledger(&p); l.cap_usd = 0.75; write_ledger(&p, &l).unwrap(); }
+        std::thread::scope(|s| for h in holds { let p = &p; s.spawn(move || h.book(p, m, 0.125)); });
+        let l = read_ledger(&p);
+        assert_eq!((l.spent(m), l.calls(m), l.cap_usd), (0.5, 4, 0.75));
+        assert_eq!(*meter.lock(), 0.0, "nothing stays reserved");
+        assert!(meter.reserve(&p, m, 0.5).is_err());
+        assert!(meter.reserve(&p, m, 0.25).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

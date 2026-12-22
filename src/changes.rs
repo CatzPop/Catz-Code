@@ -295,24 +295,31 @@ pub fn group_files(files: &[String], prefix: &str, chats: &[&[String]]) -> Vec<G
     out
 }
 
+/// How long each git command of `diff` may take (seconds).
+const DIFF_SECS: u64 = 20;
+
 /// `git diff` text for `paths` in `root` against the commit `base` (`HEAD` = what isn't committed yet), plus a line per untracked file among them.
-/// Empty paths = empty text. Runs git and waits: call from a backend thread. A git failure comes back as text, not a panic.
+/// Empty paths = empty text. Runs git and waits (each of the two commands up to `DIFF_SECS`): call from a backend thread. A git failure
+/// comes back as text, not a panic.
 pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     if paths.is_empty() { return String::new(); }
     // The paths are lower case (`touched`), and git matches a path by exact case unless told otherwise.
     let specs: Vec<String> = paths.iter().map(|p| format!(":(icase,literal){p}")).collect();
-    let run = |args: &[&str]| -> String {
+    let run = |args: &[&str]| -> Result<String, String> {
         let mut c = Command::new("git");
-        c.current_dir(root).args(args).arg("--").args(&specs);
+        c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").args(args).arg("--").args(&specs);
         #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
-        match c.output() {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-            Ok(o) => format!("git failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
-            Err(e) => format!("git failed: {e}"),
+        match crate::util::run_timeout(c, None, DIFF_SECS) {
+            Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
+            Some((false, _, err)) => Err(format!("git failed: {}", String::from_utf8_lossy(&err).trim())),
+            None => Err("git failed: it couldn't be started".into()),
         }
     };
-    let mut text = run(&["diff", "--no-color", base]);
-    for f in run(&["ls-files", "--others", "--exclude-standard"]).lines().filter(|l| !l.is_empty()) { text.push_str(&format!("new file (untracked): {f}\n")); }
+    let mut text = match run(&["diff", "--no-color", base]) { Ok(t) => t, Err(e) => return e };
+    match run(&["ls-files", "--others", "--exclude-standard"]) {
+        Ok(l) => for f in l.lines().filter(|l| !l.is_empty()) { text.push_str(&format!("new file (untracked): {f}\n")); },
+        Err(e) => text.push_str(&format!("{e}\n")),
+    }
     text
 }
 
