@@ -55,7 +55,7 @@ mod util;
 use backend::{Backend, Level};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -340,12 +340,103 @@ impl FrameLog {
     fn total(&self) { look::SHOT_CALM.store(false, Ordering::Relaxed); let secs = self.all_since.elapsed().as_secs_f64(); eprintln!("frames total: {} frames in {:.0}s = {:.2} fps, ui thread {:.2}% of a core ({:.2} ms a frame)", self.all_frames, secs, self.all_frames as f64 / secs, (thread_cpu() - self.all_cpu0) / tsc_hz() / secs * 100.0, (thread_cpu() - self.all_cpu0) / tsc_hz() * 1e3 / self.all_frames.max(1) as f64); }
 }
 
+/// What a `--shot` copy waits for right now, in the order it gets there. `ShotWatch` names it when the copy is stuck.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum ShotStep { Window, Start, Frame, Popup, Snapshot, Views, Drag, Picture, Close }
+
+/// Ends a `--shot` copy that gets nowhere, from its own thread: `Shot::tick` can't, it runs in `App::ui`, which a blocked window thread
+/// or a minimized window never reaches. Only atomics, so it can't get stuck on the lock the window thread hangs on.
+struct ShotWatch { t0: std::sync::OnceLock<std::time::Instant>, step: AtomicUsize, far: AtomicUsize, moved: AtomicU64, logic: AtomicU64, ui: AtomicU64, inside: AtomicUsize }
+static SHOT_WATCH: ShotWatch = ShotWatch { t0: std::sync::OnceLock::new(), step: AtomicUsize::new(ShotStep::Window as usize), far: AtomicUsize::new(0), moved: AtomicU64::new(0), logic: AtomicU64::new(0), ui: AtomicU64::new(0), inside: AtomicUsize::new(0) };
+/// Seconds without getting a step further. The longest honest wait is the ~20 s `Shot::tick` gives the first snapshot.
+const SHOT_WAIT: u64 = 30;
+
+impl ShotWatch {
+    fn now(&self) -> u64 { self.t0.get().map_or(0, |t| t.elapsed().as_millis() as u64) }
+    /// It waits for `s` now. Only a step it had not reached before counts as getting further: one that goes back and forth must still end.
+    fn at(&self, s: ShotStep) { self.step.store(s as usize, Ordering::Relaxed); if self.far.fetch_max(s as usize, Ordering::Relaxed) < s as usize { self.alive(); } }
+    /// A wait that is meant to be long moved on (a `--frames` picture, a `--drag` frame).
+    fn alive(&self) { self.moved.store(self.now(), Ordering::Relaxed); }
+    /// The next `secs` are quiet on purpose: the hold paints only what the UI asks for, maybe nothing until its end.
+    fn alive_for(&self, secs: f32) { self.moved.store(self.now() + (secs.max(0.0) * 1000.0) as u64, Ordering::Relaxed); }
+    /// The window thread is in `App::logic` (1), `App::ui` (2) or eframe (0). The times tell a blocked thread from a window that isn't drawn.
+    fn inside(&self, w: usize) { self.inside.store(w, Ordering::Relaxed); if w > 0 { (if w == 1 { &self.logic } else { &self.ui }).store(self.now(), Ordering::Relaxed); } }
+    /// `CATZ_SHOT_WAIT=<secs>`: another limit than `SHOT_WAIT`.
+    fn start(&'static self) {
+        let _ = self.t0.set(std::time::Instant::now());
+        let max = std::env::var("CATZ_SHOT_WAIT").ok().and_then(|v| v.parse().ok()).filter(|s| *s > 0).unwrap_or(SHOT_WAIT) * 1000;
+        let cpu0 = pc_times();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let (now, get) = (self.now(), |a: &AtomicU64| a.load(Ordering::Relaxed));
+            let still = now.saturating_sub(get(&self.moved));
+            if still < max { continue; }
+            let cpu = pc_times();
+            let busy = 100 - (cpu.0 - cpu0.0) * 100 / (cpu.1 - cpu0.1).max(1);
+            eprintln!("{} (PC {busy}% busy)", shot_stuck(self.step.load(Ordering::Relaxed), now, still, now.saturating_sub(get(&self.logic)), now.saturating_sub(get(&self.ui)), self.inside.load(Ordering::Relaxed)));
+            // Not `exit`: its clean-up can wait for the very thread that hangs.
+            #[cfg(windows)] unsafe { use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess}; TerminateProcess(GetCurrentProcess(), 3); }
+            std::process::exit(3);
+        });
+    }
+}
+
+/// (idle, all) CPU time of the whole PC so far. A copy on a PC full of builds can wait 30 s for its window alone.
+fn pc_times() -> (u64, u64) {
+    #[cfg(windows)] unsafe {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetSystemTimes};
+        let mut t: [FILETIME; 3] = std::mem::zeroed(); // idle, kernel (idle included), user
+        let [i, k, u] = &mut t;
+        GetSystemTimes(i, k, u);
+        let n = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+        return (n(&t[0]), n(&t[1]) + n(&t[2]));
+    }
+    #[cfg(not(windows))] { (0, 0) }
+}
+
+/// The one line a stuck `--shot` copy ends with (times in ms: since the start, without a step, since the last `logic` and `ui`).
+fn shot_stuck(step: usize, now: u64, still: u64, logic: u64, ui: u64, inside: usize) -> String {
+    let what = ["the window and its graphics to open", "the app behind the window to start", "the first drawn frame", "the popup's picture", "the first list of chats", "the opened views to settle", "the --drag gestures", "the window to hand over the picture"];
+    let s = |ms: u64| ms / 1000;
+    let Some(what) = what.get(step) else { return format!("shot: the copy did not close by itself in {} s, ended it", s(still)) };
+    let why = if step < ShotStep::Frame as usize { String::new() }
+        else if logic > 5000 { format!("; the window thread is stuck for {} s in {}", s(logic.min(ui)), ["eframe or the graphics driver", "App::logic", "App::ui"][inside.min(2)]) }
+        else if ui > 5000 { format!("; the window was not drawn for {} s (minimized or hidden)", s(ui)) }
+        else { String::new() };
+    format!("shot: no picture after {} s: waited {} s for {what}{why}", s(now), s(still))
+}
+
+#[cfg(test)]
+mod shot_tests {
+    use super::*;
+    #[test]
+    fn a_stuck_shot_says_what_it_waited_for_and_why() {
+        let (views, picture) = (ShotStep::Views as usize, ShotStep::Picture as usize);
+        assert_eq!(shot_stuck(0, 30_100, 30_100, 30_100, 30_100, 0), "shot: no picture after 30 s: waited 30 s for the window and its graphics to open");
+        assert_eq!(shot_stuck(views, 32_000, 30_200, 90, 31_000, 0), "shot: no picture after 32 s: waited 30 s for the opened views to settle; the window was not drawn for 31 s (minimized or hidden)");
+        assert_eq!(shot_stuck(views, 32_000, 30_200, 31_050, 31_000, 2), "shot: no picture after 32 s: waited 30 s for the opened views to settle; the window thread is stuck for 31 s in App::ui");
+        assert_eq!(shot_stuck(picture, 40_000, 30_000, 90, 90, 0), "shot: no picture after 40 s: waited 30 s for the window to hand over the picture");
+        assert_eq!(shot_stuck(ShotStep::Close as usize, 40_000, 30_000, 90, 90, 0), "shot: the copy did not close by itself in 30 s, ended it");
+    }
+}
+
+/// Is there anything to draw on: a minimized window's inside is 0 wide or high.
+fn has_size(hwnd: isize) -> bool {
+    #[cfg(windows)] unsafe {
+        let mut r = std::mem::zeroed::<windows_sys::Win32::Foundation::RECT>();
+        if hwnd != 0 && windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as _, &mut r) != 0 { return r.right > 0 && r.bottom > 0; }
+    }
+    let _ = hwnd;
+    true
+}
+
 impl Shot {
-    fn tick(&mut self, ctx: &egui::Context, b: &Arc<Backend>, ui: &mut ui::Ui, ms: f64) {
+    fn tick(&mut self, ctx: &egui::Context, b: &Arc<Backend>, ui: &mut ui::Ui, ms: f64, hwnd: isize) {
         // CATZ_SHOT_HOLD=<secs>: keep the copy open that much longer before the picture (memory and CPU soak tests). While it holds,
         // the copy stops forcing 10 fps, so it paints only what the UI itself asks for, and logs those frames (`FrameLog`).
         let hold = std::env::var("CATZ_SHOT_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         let t = self.started.elapsed().as_secs_f32();
+        if hold > 0.0 && t <= 4.5 + hold { SHOT_WATCH.alive_for(4.5 + hold - t); }
         if hold > 0.0 && t > 4.5 && t <= 4.5 + hold && (self.view == "overview" || !ui.panes.open().is_empty()) {
             self.frames.get_or_insert_with(|| FrameLog::new(10.0)).frame(ctx, ms, &ui.panes);
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(4.5 + hold - t + 0.05));
@@ -353,12 +444,13 @@ impl Shot {
             if let Some(f) = self.frames.take() { f.total(); }
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.done.load(Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
+        if self.done.load(Ordering::SeqCst) { SHOT_WATCH.at(ShotStep::Close); ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
         let snap = b.snapshot.read().unwrap().clone();
         if t > 1.0 { if let Some([w, h]) = self.resize.take() { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h))); } }
         // Public mode shows demo chats, so its views open without waiting for the scan of the real ones (10-20 s on a busy PC).
         let public = ui.prefs.public && ui.demo.is_none();
-        if !snap.ready && t < 20.0 && !(public && self.view != "overview" && (!self.opened || ui.panes.open().is_empty())) { self.early = self.opened; return; }
+        if !snap.ready && t < 20.0 && !(public && self.view != "overview" && (!self.opened || ui.panes.open().is_empty())) { SHOT_WATCH.at(ShotStep::Snapshot); self.early = self.opened; return; }
+        if !self.asked { SHOT_WATCH.at(ShotStep::Views); }
         if snap.ready && std::mem::take(&mut self.early) { self.started = std::time::Instant::now() - std::time::Duration::from_secs(2); return; } // the real meters just came in
         if self.opened && public && ui.panes.open().is_empty() {
             eprintln!("shot: no picture: public mode keeps `--view {}` closed (it would show real projects). Use --demo, or --view home-home-<n>", self.view);
@@ -398,19 +490,24 @@ impl Shot {
             }
             return; // `t` above predates the reset: don't take the shot in this same frame
         }
+        if drag_script_state().is_some_and(|(_, done)| !done) { SHOT_WATCH.at(ShotStep::Drag); }
         // `--drag`: the gestures start once the views have settled, and the picture waits for them.
         match drag_script_state() {
             Some((false, _)) if t > 3.2 => { if let Some(s) = DRAG_SCRIPT.lock().unwrap().as_mut() { s.armed = true; } ctx.request_repaint(); return; }
-            Some((true, false)) => { self.started = std::time::Instant::now() - std::time::Duration::from_millis(3900); ctx.request_repaint(); return; }
+            Some((true, false)) => { SHOT_WATCH.alive(); self.started = std::time::Instant::now() - std::time::Duration::from_millis(3900); ctx.request_repaint(); return; }
             Some((false, _)) => return,
             _ => {}
         }
+        // Minimized since this frame began (`App::keep_shot_drawn` undoes it): egui panics on a picture 0 wide, and one 0 high is an empty file.
+        if t > 4.5 + hold && !has_size(hwnd) { return; }
         if t > 4.5 + hold && let Some(s) = SEQ.lock().unwrap().as_mut() {
             // `--frames`: the clock stops at t0 and steps only after each picture is written; a frame is taken only once it was drawn at its step's time.
+            SHOT_WATCH.at(ShotStep::Picture);
             let now = ctx.input(|i| i.time);
             let Some(t0) = s.t0 else { s.t0 = Some(now); ctx.request_repaint(); return };
             if !s.busy && s.i < s.n && now == t0 + s.i as f64 * s.ms / 1000.0 {
                 s.busy = true;
+                SHOT_WATCH.alive();
                 let (path, done, ctx2, last) = (format!("{}-{:03}.png", self.path.trim_end_matches(".png"), s.i), self.done.clone(), ctx.clone(), s.i + 1 == s.n);
                 ctx.request_screenshot(move |img| {
                     if let Err(e) = util::write_png(&path, img.width() as u32, img.height() as u32, &img.pixels) { eprintln!("shot: {e}"); }
@@ -424,6 +521,7 @@ impl Shot {
         }
         if t > 4.5 + hold && !self.asked {
             self.asked = true;
+            SHOT_WATCH.at(ShotStep::Picture);
             let (path, done, ctx2) = (self.path.clone(), self.done.clone(), ctx.clone());
             ctx.request_screenshot(move |img| {
                 if let Err(e) = util::write_png(&path, img.width() as u32, img.height() as u32, &img.pixels) { eprintln!("shot: {e}"); }
@@ -435,6 +533,29 @@ impl Shot {
 }
 
 impl App {
+    /// A `--shot` copy whose window got minimized (Win+D, Win+M: every copy open at that moment) comes back without being activated:
+    /// eframe doesn't draw a minimized window, so `App::ui` and `Shot::tick` never ran again and the copy hung with no picture and no word.
+    /// Its size and place go back with it: after a few minimizes Windows keeps the minimized 160 x 28 as the normal size of a window parked
+    /// at -32000 (its own spot for minimized ones). Not `SetWindowPlacement`: that moves an off-screen window onto the user's screen.
+    /// Async: this can run inside the minimize's own message, where a restore ends at 0 x 0.
+    fn keep_shot_drawn(&self, ctx: &egui::Context) {
+        #[cfg(windows)] unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, SetWindowPos, ShowWindowAsync, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE};
+            static SIZE: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+            if self.hwnd == 0 { return; }
+            let (h, mut size) = (self.hwnd as _, SIZE.lock().unwrap());
+            if IsIconic(h) == 0 && has_size(self.hwnd) {
+                let mut r = std::mem::zeroed();
+                if GetWindowRect(h, &mut r) != 0 { *size = Some((r.right - r.left, r.bottom - r.top)); }
+                return;
+            }
+            ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+            if let Some((w, t)) = *size { SetWindowPos(h, std::ptr::null_mut(), -32000, -32000, w, t, SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS); }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        #[cfg(not(windows))] { let _ = ctx; }
+    }
+
     fn notify(&mut self, ctx: &egui::Context) {
         let notices: Vec<_> = self.b.notices.lock().unwrap().drain(..).collect();
         if notices.is_empty() { return; }
@@ -531,6 +652,7 @@ fn load_window_state() -> Option<([f32; 2], Option<[f32; 2]>, bool)> {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         self.frame_t0 = std::time::Instant::now();
+        if self.shot.is_some() { SHOT_WATCH.inside(1); if SHOT_WATCH.step.load(Ordering::Relaxed) < ShotStep::Frame as usize { SHOT_WATCH.at(ShotStep::Frame); } self.keep_shot_drawn(ctx); }
         // Close button hides to the tray; chats keep running. Quit from the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -563,17 +685,22 @@ impl eframe::App for App {
             self.b.shutdown(false);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if self.shot.is_some() { SHOT_WATCH.inside(0); }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         // ui() only runs while the window is shown (except the frame in which we just hid it).
         if std::mem::take(&mut self.just_hid) { } else { self.shown = true; }
+        if self.shot.is_some() { SHOT_WATCH.inside(2); }
         self.ui.draw(ui);
         let ms = self.frame_t0.elapsed().as_secs_f64() * 1e3;
         if let Some(f) = &mut self.frame_log { f.frame(ui.ctx(), ms, &self.ui.panes); }
         if let Some((_, _, done)) = &self.popups.shot { // --view popup: the popup window takes the picture
-            if done.load(Ordering::SeqCst) { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
-        } else if let Some(shot) = &mut self.shot { shot.tick(ui.ctx(), &self.b, &mut self.ui, ms); }
+            let done = done.load(Ordering::SeqCst);
+            SHOT_WATCH.at(if done { ShotStep::Close } else { ShotStep::Popup });
+            if done { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
+        } else if let Some(shot) = &mut self.shot { shot.tick(ui.ctx(), &self.b, &mut self.ui, ms, self.hwnd); }
+        if self.shot.is_some() { SHOT_WATCH.inside(0); }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -858,6 +985,7 @@ fn main() -> eframe::Result {
     if shot_path.is_some() {
         #[cfg(windows)] unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX); }
         backend::PASSIVE.store(true, Ordering::SeqCst);
+        SHOT_WATCH.start();
     } else {
         let job = if args.iter().any(|a| a == "--quit") { None } else { leave_kill_job(&args) };
         if job == Some(true) { return Ok(()); }
@@ -895,6 +1023,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     let result = eframe::run_native("Catz Code", opts, Box::new(|cc| {
+        if shot_path.is_some() { SHOT_WATCH.at(ShotStep::Start); }
         let ctx = cc.egui_ctx.clone();
         setup_style(&ctx);
         if let Some(gl) = &cc.gl { gl_driver_workaround(gl); }
