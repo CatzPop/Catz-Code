@@ -1,7 +1,8 @@
 //! Phone alerts through ntfy (https://ntfy.sh or a self-hosted server). Off by default.
 //! Settings live under the "notify" key of `phone.json`: { enabled, url, showNames, boards }.
 //! The default message is generic ("A chat needs you"); project/title leave the LAN only with `showNames`.
-//! Posts go through `curl.exe` (ships with Windows 10+, handles https) on a worker thread, at most one per `MIN_GAP`.
+//! Posts go through `curl.exe` (ships with Windows 10+, handles https) on a worker thread, at most one per `MIN_GAP`;
+//! alerts that come sooner wait and go out joined into one when the gap is over.
 use crate::backend::Level;
 use crate::util::*;
 use serde_json::{json, Value};
@@ -41,12 +42,13 @@ pub fn save(s: &Settings) {
     let mut f = match read_json(&p) { Some(v) if v.is_object() => v, None if !p.exists() => json!({}), _ => return };
     f["notify"] = json!({ "enabled": s.enabled, "url": s.url, "showNames": s.show_names, "boards": s.boards });
     write_json(&p, &f);
-    *STATE.lock().unwrap() = None;
+    // Only the settings: the levels and the waiting alerts stay.
+    if let Some(st) = STATE.lock().unwrap().as_mut() { st.settings = Settings::from_value(&f); st.loaded = Instant::now(); }
 }
 
 /// One thing worth a push.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Alert { pub project: String, pub title: String, pub board: bool }
+pub struct Alert { /** The chat id; for a board its project. */ pub id: String, pub project: String, pub title: String, pub board: bool }
 
 /// Pure rule: an alert for every chat whose level just became `You` (it was something else before).
 /// A chat seen for the first time never alerts (so a restart or enabling doesn't flood). Ids that vanished are forgotten.
@@ -54,7 +56,7 @@ pub fn chat_alerts(prev: &mut HashMap<String, Level>, now: &[(String, String, St
     let mut out = vec![];
     for (id, project, title, level) in now {
         if *level == Level::You && prev.get(id).is_some_and(|p| *p != Level::You) {
-            out.push(Alert { project: project.clone(), title: title.clone(), board: false });
+            out.push(Alert { id: id.clone(), project: project.clone(), title: title.clone(), board: false });
         }
         prev.insert(id.clone(), *level);
     }
@@ -66,7 +68,7 @@ pub fn chat_alerts(prev: &mut HashMap<String, Level>, now: &[(String, String, St
 pub fn board_alerts(prev: &mut HashMap<String, bool>, now: &[(String, bool)]) -> Vec<Alert> {
     let mut out = vec![];
     for (project, paused) in now {
-        if *paused && prev.get(project) == Some(&false) { out.push(Alert { project: project.clone(), title: String::new(), board: true }); }
+        if *paused && prev.get(project) == Some(&false) { out.push(Alert { id: project.clone(), project: project.clone(), title: String::new(), board: true }); }
         prev.insert(project.clone(), *paused);
     }
     prev.retain(|p, _| now.iter().any(|(q, _)| q == p));
@@ -94,7 +96,7 @@ pub fn message(alerts: &[Alert], show_names: bool) -> (String, String) {
 /// Whether a post may go out now (at most one per `MIN_GAP`).
 fn gap_ok(last: Option<Instant>, now: Instant) -> bool { last.is_none_or(|l| now.duration_since(l) >= MIN_GAP) }
 
-struct State { chats: HashMap<String, Level>, boards: HashMap<String, bool>, last_post: Option<Instant>, settings: Settings, loaded: Instant }
+struct State { chats: HashMap<String, Level>, boards: HashMap<String, bool>, last_post: Option<Instant>, /** Alerts not sent yet. */ waiting: Vec<Alert>, settings: Settings, loaded: Instant }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -102,27 +104,51 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let stale = g.as_ref().is_none_or(|s| s.loaded.elapsed() > SETTINGS_TTL);
     if stale {
         let settings = load();
-        match g.as_mut() { Some(s) => { s.settings = settings; s.loaded = Instant::now(); } None => *g = Some(State { chats: HashMap::new(), boards: HashMap::new(), last_post: None, settings, loaded: Instant::now() }) }
+        match g.as_mut() { Some(s) => { s.settings = settings; s.loaded = Instant::now(); } None => *g = Some(State::new(settings)) }
     }
     f(g.as_mut().unwrap())
 }
 
-/// Call on every snapshot: (chat id, project, title, level). Remembers levels; posts once when a chat turns "needs you".
+impl State {
+    fn new(settings: Settings) -> State { State { chats: HashMap::new(), boards: HashMap::new(), last_post: None, waiting: vec![], settings, loaded: Instant::now() } }
+
+    /// Pure rule: what to post now. Inside the gap the new alerts wait; one whose chat no longer needs the user
+    /// (or whose board runs again, or that got switched off in the settings) is dropped.
+    fn due(&mut self, new: Vec<Alert>, now: Instant) -> Vec<Alert> {
+        for a in new { if !self.waiting.iter().any(|w| w.board == a.board && w.id == a.id) { self.waiting.push(a); } }
+        let State { chats, boards, waiting, settings, .. } = self;
+        let on = settings.usable();
+        waiting.retain(|a| on && if a.board { settings.boards && boards.get(&a.id) == Some(&true) } else { chats.get(&a.id) == Some(&Level::You) });
+        if self.waiting.is_empty() || !gap_ok(self.last_post, now) { return vec![]; }
+        self.last_post = Some(now);
+        std::mem::take(&mut self.waiting)
+    }
+
+    fn chats_at(&mut self, chats: &[(String, String, String, Level)], now: Instant) -> Vec<Alert> {
+        let new = chat_alerts(&mut self.chats, chats);
+        self.due(new, now)
+    }
+
+    fn boards_at(&mut self, boards: &[(String, bool)], now: Instant) -> Vec<Alert> {
+        let new = board_alerts(&mut self.boards, boards);
+        self.due(new, now)
+    }
+}
+
+/// Call on every snapshot: (chat id, project, title, level). Remembers levels; posts once when a chat turns "needs you", and what waited for the gap.
 pub fn tick(chats: &[(String, String, String, Level)]) {
-    let (alerts, s) = with_state(|st| (chat_alerts(&mut st.chats, chats), st.settings.clone()));
+    let (alerts, s) = with_state(|st| (st.chats_at(chats, Instant::now()), st.settings.clone()));
     send(alerts, &s);
 }
 
 /// Call on every snapshot: (project, board paused). Posts once when a board pauses (only if "boards" is on).
 pub fn tick_boards(boards: &[(String, bool)]) {
-    let (alerts, s) = with_state(|st| (board_alerts(&mut st.boards, boards), st.settings.clone()));
-    if s.boards { send(alerts, &s); }
+    let (alerts, s) = with_state(|st| (st.boards_at(boards, Instant::now()), st.settings.clone()));
+    send(alerts, &s);
 }
 
 fn send(alerts: Vec<Alert>, s: &Settings) {
-    if alerts.is_empty() || !s.usable() { return; }
-    let ok = with_state(|st| { let ok = gap_ok(st.last_post, Instant::now()); if ok { st.last_post = Some(Instant::now()); } ok });
-    if !ok { return; }
+    if alerts.is_empty() { return; }
     let (title, body) = message(&alerts, s.show_names);
     let url = s.url.clone();
     std::thread::spawn(move || { let _ = post(&url, &title, &body); });
@@ -169,13 +195,13 @@ mod tests {
         assert!(board_alerts(&mut p, &[("x".into(), true)]).is_empty());
     }
     #[test] fn message_is_generic_unless_names_on() {
-        let a = vec![Alert { project: "Secret".into(), title: "Plan".into(), board: false }];
+        let a = vec![Alert { id: "a".into(), project: "Secret".into(), title: "Plan".into(), board: false }];
         let (_, b) = message(&a, false);
         assert_eq!(b, "A chat needs you"); assert!(!b.contains("Secret"));
         assert!(message(&a, true).1.contains("Secret: Plan"));
         let two = vec![a[0].clone(), a[0].clone()];
         assert_eq!(message(&two, false).1, "2 chats need you");
-        let bd = vec![Alert { project: "P".into(), title: String::new(), board: true }];
+        let bd = vec![Alert { id: "P".into(), project: "P".into(), title: String::new(), board: true }];
         assert_eq!(message(&bd, false).1, "A board is paused");
     }
     #[test] fn rate_limit_gap() {
@@ -183,6 +209,54 @@ mod tests {
         assert!(gap_ok(None, t));
         assert!(!gap_ok(Some(t), t + Duration::from_secs(3)));
         assert!(gap_ok(Some(t), t + MIN_GAP));
+    }
+    fn state() -> State { State::new(Settings { enabled: true, url: "https://ntfy.sh/abc".into(), show_names: false, boards: true }) }
+    fn ids(a: Vec<Alert>) -> Vec<String> { a.into_iter().map(|a| a.id).collect() }
+
+    #[test] fn alerts_inside_the_gap_go_out_joined_when_it_is_over() {
+        use Level::*;
+        let (mut st, t) = (state(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        st.chats_at(&[row("a", Busy), row("b", Busy), row("c", Busy)], t);
+        assert_eq!(ids(st.chats_at(&[row("a", You), row("b", Busy), row("c", Busy)], t)), ["a"]);
+        assert!(st.chats_at(&[row("a", You), row("b", You), row("c", Busy)], at(3)).is_empty());
+        assert!(st.chats_at(&[row("a", You), row("b", You), row("c", You)], at(6)).is_empty());
+        let all = [row("a", You), row("b", You), row("c", You)];
+        assert_eq!(ids(st.chats_at(&all, at(10))), ["b", "c"], "nothing new, the gap is over");
+        assert!(st.chats_at(&all, at(30)).is_empty(), "sent once");
+    }
+    #[test] fn a_waiting_alert_is_dropped_when_the_chat_no_longer_needs_you() {
+        use Level::*;
+        let (mut st, t) = (state(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        st.chats_at(&[row("a", Busy), row("b", Busy), row("c", Busy), row("d", Busy)], t);
+        st.chats_at(&[row("a", You), row("b", Busy), row("c", Busy), row("d", Busy)], t);
+        st.chats_at(&[row("a", You), row("b", You), row("c", You), row("d", You)], at(2));
+        // b was answered, c is gone, d was answered and needs the user again.
+        st.chats_at(&[row("a", You), row("b", Busy), row("d", Busy)], at(4));
+        st.chats_at(&[row("a", You), row("b", Busy), row("d", You)], at(6));
+        assert_eq!(ids(st.chats_at(&[row("a", You), row("b", Busy), row("d", You)], at(10))), ["d"]);
+        // Only dropped alerts: nothing goes out and the next one doesn't wait.
+        st.chats_at(&[row("a", You), row("b", You), row("d", You)], at(12));
+        assert!(st.chats_at(&[row("a", Busy), row("b", Busy), row("d", You)], at(20)).is_empty());
+        assert_eq!(ids(st.chats_at(&[row("a", You), row("b", Busy), row("d", You)], at(21))), ["a"]);
+    }
+    #[test] fn a_board_pausing_with_a_chat_is_sent_after_the_gap() {
+        let x = |paused| [("x".to_string(), paused)];
+        for end in ["sent", "resumed", "boards off", "alerts off"] {
+            let (mut st, t) = (state(), Instant::now());
+            let at = |s: u64| t + Duration::from_secs(s);
+            st.chats_at(&[row("a", Level::Busy)], t); st.boards_at(&x(false), t);
+            assert_eq!(ids(st.chats_at(&[row("a", Level::You)], t)), ["a"]);
+            assert!(st.boards_at(&x(true), t).is_empty());
+            assert!(st.chats_at(&[row("a", Level::You)], at(4)).is_empty());
+            match end { "resumed" => { st.boards_at(&x(false), at(5)); } "boards off" => st.settings.boards = false, "alerts off" => st.settings.enabled = false, _ => {} }
+            let mut got = st.chats_at(&[row("a", Level::You)], at(10)); got.extend(st.boards_at(&x(end != "resumed"), at(10)));
+            assert_eq!(ids(got), if end == "sent" { vec!["x"] } else { vec![] }, "{end}");
+            // Turned back on later: the old alert isn't sent.
+            (st.settings.enabled, st.settings.boards) = (true, true);
+            assert!(st.chats_at(&[row("a", Level::You)], at(40)).is_empty(), "{end}");
+        }
     }
     #[test] fn settings_default_off_and_url_check() {
         let s = Settings::from_value(&json!({"token": "x"}));
