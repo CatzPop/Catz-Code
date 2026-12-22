@@ -170,6 +170,8 @@ pub struct AutoMem {
     pub pass_secs: Vec<u32>,
     /// What the gate decided that couldn't be carried out yet (BOARD.md locked or malformed), by step (memory only).
     undone: std::collections::HashMap<u32, Undone>,
+    /// Steps whose [x] has to come off again and couldn't yet: the next try (ms; infinite while one is under way) and the last wait (memory only).
+    reopen: std::collections::HashMap<u32, (f64, f64)>,
 }
 
 /// An action of the gate that is tried again until it works, for as long as its gate stands as it did (`at`).
@@ -273,7 +275,9 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     // The steps whose check is still being decided: each may yet be reopened, so what depends on it doesn't start (`waits_on_check`). A step
     // held that way isn't in the startable set, so the set changes and the settle time starts over once the check is through.
     let deciding: Vec<u32> = mem.gates.iter().filter(|(_, g)| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting)).map(|(id, _)| *id).collect();
-    let by_check = |id: u32| deciding.iter().any(|g| waits_on_check(b, id, *g));
+    // So does one the gate isn't through with because BOARD.md couldn't be written: its [x] still has to come off, or its worktree to be merged.
+    let unsettled: Vec<u32> = deciding.iter().chain(mem.undone.keys()).chain(mem.reopen.keys()).copied().collect();
+    let by_check = |id: u32| unsettled.iter().any(|g| waits_on_check(b, id, *g));
     // A failed or to-check task in stage `i` is the user's to sort out before the rest of the stage starts; one whose check is still being decided isn't.
     let sorted_out = |i: usize| !b.stages[i].steps.iter().any(|o| match state(*o) { Some(T::Failed) => true, Some(T::Check) => !deciding.contains(o), _ => false });
     // A tried step that started (or got locked again) is forgotten: if it is ever ready with no chat again, it may be started again.
@@ -600,8 +604,42 @@ impl AutoMem {
     }
     /// Step `id`'s action was carried out, or there is nothing left to do it to.
     pub fn undone_over(&mut self, id: u32) { self.undone.remove(&id); }
+    /// Step `id` has an undone action and its gate still stands as it did when that was decided.
+    pub fn undone_stands(&self, id: u32) -> bool { self.undone.get(&id).is_some_and(|u| self.gates.get(&id).is_some_and(|g| g.at == u.at)) }
     /// Step `id`'s worktree was merged by an earlier try of the action that is under way.
-    pub fn undone_merged(&self, id: u32) -> bool { self.undone.get(&id).is_some_and(|u| u.merged && self.gates.get(&id).is_some_and(|g| g.at == u.at)) }
+    pub fn undone_merged(&self, id: u32) -> bool { self.undone_stands(id) && self.undone[&id].merged }
+    /// The backend is about to carry out an action of step `id`'s gate: the gate's `at` (for `try_end`), and whether its worktree is merged already.
+    pub fn try_begin(&self, id: u32) -> (Option<f64>, bool) { (self.gates.get(&id).map(|g| g.at), self.undone_merged(id)) }
+    /// How that went: `left` = it couldn't be done yet (and whether the worktree is merged by now), None = done or nothing left to do.
+    /// True = tell the user that it is tried again.
+    pub fn try_end(&mut self, id: u32, action: crate::gate::Action, at: Option<f64>, left: Option<bool>, now: f64) -> bool {
+        match (left, at) { (Some(merged), Some(at)) => self.keep_undone(id, action, merged, at, now), _ => { self.undone_over(id); false } }
+    }
+    /// Step `id`'s [x] couldn't be taken off: `reopen_due` hands it out again. True = tell the user (once, and not when its undone action was told already).
+    pub fn keep_reopen(&mut self, id: u32, now: f64) -> bool {
+        if !self.gates.contains_key(&id) { return false; }
+        let last = self.reopen.get(&id).map(|r| r.1);
+        let wait = last.map_or(UNDONE_MS, |w| (w * 2.0).min(UNDONE_MAX_MS));
+        self.reopen.insert(id, (now + wait, wait));
+        last.is_none() && !self.undone.contains_key(&id)
+    }
+    /// Step `id` is open again, or needn't be.
+    pub fn reopen_over(&mut self, id: u32) { self.reopen.remove(&id); }
+    /// The steps to try to open again now. Forgotten: one that is gone, and one that is being checked again or passed since.
+    /// (Its status isn't asked: `b` may be the copy from before its chat ticked it off.)
+    pub fn reopen_due(&mut self, b: &Board, now: f64) -> Vec<u32> {
+        if !b.errors.is_empty() { return vec![]; }
+        let gates = &self.gates;
+        self.reopen.retain(|id, _| b.step(*id).is_some() && gates.get(id).is_some_and(|g| !matches!(g.phase, CheckPhase::Queued | CheckPhase::Running | CheckPhase::Reviewing | CheckPhase::Passed)));
+        let mut due: Vec<u32> = self.reopen.iter_mut().filter(|(_, r)| now >= r.0).map(|(id, r)| { r.0 = f64::INFINITY; *id }).collect();
+        due.sort();
+        due
+    }
+    /// A start that `auto_step` handed out couldn't be tried (BOARD.md locked or malformed): auto-advance finds the step again by itself,
+    /// a start that was clicked goes back in the queue.
+    pub fn start_again(&mut self, id: u32, mode: Option<String>, model: Option<String>, now: f64) {
+        if !self.tried.remove(&id) { self.hold(Held { id, auto: false, mode, model, at: Some(now + UNDONE_MS) }); }
+    }
     /// The undone actions to try again now, each handed out once per wait. One whose step is gone or back on "to do", or whose gate
     /// changed (checked again, started afresh, paused), is forgotten. A malformed board says nothing about its steps: they wait.
     pub fn undone_due(&mut self, b: &Board, now: f64) -> Vec<(u32, crate::gate::Action)> {
@@ -716,6 +754,104 @@ mod shared_tests {
         m.gate_begin(1, &ctx("cargo test"), 4e3);
         assert!(m.undone_due(&b, 1e9).is_empty(), "checked again");
         assert!(!m.keep_undone(1, Action::Done, false, 2e3, 5e3) && m.undone_due(&b, 1e9).is_empty(), "a late failure of the old decision isn't kept either");
+    }
+
+    /// The two halves of `Backend::board_gate_apply` around a try, over a failed tick, a "Re-run check" meanwhile and a removed gate.
+    #[test]
+    fn a_try_of_an_action_is_settled_by_the_gate_it_was_decided_for() {
+        use crate::gate::{Action, End};
+        let b = parse(BOARD);
+        let ok = || Some(CheckResult { outcome: Outcome::Exited(0), tail: String::new(), files: vec![] });
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx("cargo test"), 1e3);
+        m.gate_decide(1, End::Finished, ok(), &ctx("cargo test"), 2e3);
+        // Merged, the tick failed.
+        let (at, merged) = m.try_begin(1);
+        assert_eq!((at, merged), (Some(2e3), false));
+        assert!(m.try_end(1, Action::Done, at, Some(true), 3e3), "told");
+        assert_eq!(m.undone_due(&b, 1e5), [(1, Action::Done)]);
+        assert!(m.undone_stands(1));
+        assert_eq!(m.try_begin(1), (Some(2e3), true), "only the tick is left");
+        // The user asks for the check again while that try waits for the job worker: the old "done" isn't the new check's.
+        let mut again = m.clone();
+        again.gate_begin(1, &ctx("cargo test"), 4e3);
+        assert!(!again.undone_stands(1) && again.try_begin(1) == (Some(4e3), false));
+        // It works this time.
+        assert!(!m.try_end(1, Action::Done, Some(2e3), None, 1e5));
+        assert!(!m.undone_stands(1) && m.undone_due(&b, 1e9).is_empty());
+        // Its gate is gone: nothing is kept, and nobody is told that it is.
+        m.gate_reset(1);
+        let (at, _) = m.try_begin(1);
+        assert!(!m.try_end(1, Action::Done, at, Some(false), 2e5) && m.undone_due(&b, 1e9).is_empty());
+    }
+
+    #[test]
+    fn reopen_is_tried_again_until_it_works() {
+        let b = parse("# Board: t\n## [x] 1. one\n");
+        let paused = || { let mut m = AutoMem::default(); m.gate_begin(1, &ctx("cargo test"), 1e3); m.gate_pause(1, STOPPED, 2e3); m };
+        let mut m = paused();
+        assert!(m.keep_reopen(1, 3e3), "told");
+        assert!(m.reopen_due(&b, 3e3 + UNDONE_MS - 1.0).is_empty());
+        assert_eq!(m.reopen_due(&b, 3e3 + UNDONE_MS), [1]);
+        assert!(m.reopen_due(&b, 1e9).is_empty(), "one try at a time");
+        assert!(!m.keep_reopen(1, 20e3), "told once");
+        assert!(m.reopen_due(&b, 20e3 + UNDONE_MS).is_empty());
+        m.gate_pause(1, STOPPED, 21e3); // (its undone pause was carried out meanwhile)
+        assert_eq!(m.reopen_due(&parse("# Board: t\n## [~] 1. one\n"), 20e3 + 2.0 * UNDONE_MS), [1], "the copy may be from before its chat ticked it off");
+        m.reopen_over(1);
+        assert!(m.reopen_due(&b, 1e9).is_empty());
+        let mut m = paused();
+        m.keep_reopen(1, 3e3);
+        m.gate_begin(1, &ctx("cargo test"), 4e3);
+        assert!(m.reopen_due(&b, 1e9).is_empty(), "checked again: the new check decides");
+        let mut m = paused();
+        m.keep_undone(1, crate::gate::Action::Pause { reason: "x".into() }, false, 2e3, 3e3);
+        assert!(!m.keep_reopen(1, 3e3), "its undone action was told already");
+        assert!(!AutoMem::default().keep_reopen(1, 3e3), "no gate: nothing kept");
+    }
+
+    #[test]
+    fn a_step_that_could_not_be_reopened_or_merged_holds_what_depends_on_it() {
+        let b = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [x] 1. one\nFiles: a.rs\n\n## [ ] 2. two\nFiles: b.rs\n\n# Stage 2: b\n## [ ] 3. three\nFiles: c.rs\n");
+        let started = |acts: Vec<AutoAct>| -> Vec<u32> { acts.into_iter().flat_map(|a| match a { AutoAct::Start(v) => v.into_iter().map(|h| h.id).collect(), AutoAct::Continue(_) => vec![] }).collect() };
+        let t = b.tasks(|_| None);
+        for undone in [false, true] {
+            let mut m = AutoMem::default();
+            auto_step(&mut m, &b, &t, true, None, false, 0.0);
+            m.gate_begin(1, &ctx("cargo test"), 1.0);
+            m.gate_pause(1, STOPPED, 2.0);
+            if undone { m.keep_undone(1, crate::gate::Action::Done, false, 2.0, 3.0); } else { m.keep_reopen(1, 3.0); }
+            auto_step(&mut m, &b, &t, true, None, false, 1e3);
+            assert_eq!(started(auto_step(&mut m, &b, &t, true, None, false, 1e3 + ADVANCE_SETTLE_MS)), [2], "undone: {undone}");
+            m.undone_over(1);
+            m.reopen_over(1);
+            auto_step(&mut m, &b, &t, true, None, false, 100e3);
+            assert_eq!(started(auto_step(&mut m, &b, &t, true, None, false, 100e3 + ADVANCE_SETTLE_MS)), [3]);
+        }
+    }
+
+    #[test]
+    fn start_that_could_not_be_tried_comes_again() {
+        let b = parse("# Board: t\n## [ ] 1. one\n");
+        let t = b.tasks(|_| None);
+        let start = |acts: Vec<AutoAct>| match acts.into_iter().next() { Some(AutoAct::Start(v)) => v, _ => vec![] };
+        // By auto-advance.
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &b, &t, true, None, false, 0.0);
+        auto_step(&mut m, &b, &t, true, None, false, 1e3);
+        let at = 1e3 + ADVANCE_SETTLE_MS;
+        assert_eq!(start(auto_step(&mut m, &b, &t, true, None, false, at)).len(), 1);
+        m.start_again(1, None, None, at);
+        auto_step(&mut m, &b, &t, true, None, false, at + 1e3);
+        let h = start(auto_step(&mut m, &b, &t, true, None, false, at + 1e3 + ADVANCE_SETTLE_MS));
+        assert!(h.len() == 1 && h[0].auto, "{h:?}");
+        // Clicked while a pause held it, auto-advance off.
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &b, &t, false, None, false, 0.0);
+        m.start_again(1, Some("plan".into()), Some("opus".into()), 1e3);
+        assert!(auto_step(&mut m, &b, &t, false, None, false, 2e3).is_empty(), "not at once");
+        let h = start(auto_step(&mut m, &b, &t, false, None, false, 1e3 + UNDONE_MS));
+        assert!(h.len() == 1 && !h[0].auto && h[0].mode.as_deref() == Some("plan") && h[0].model.as_deref() == Some("opus"), "{h:?}");
     }
 
     #[test]
