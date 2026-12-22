@@ -156,11 +156,11 @@ pub struct Header { pub label: String, pub pos: Pos2, pub count: Option<usize>, 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GitLine { pub branch: String, pub changed: usize, pub ahead: u32, pub behind: u32, /** false = the branch tracks no remote */ pub upstream: bool, /** its remote branch isn't there (`git::Status::gone`): everything on it is still to push, uncounted */ pub gone: bool }
 impl GitLine {
-    /// Width the git words of this line ("6 files ↑1 ↓3", a check when in sync, an arrow alone when `gone`) need at the right end of a project row (an estimate, a little generous: the painter measures the real text).
+    /// Width the git words of this line ("6 files ↑1 ↓3", a check when in sync, a dash with no remote, an arrow alone when `gone`) need at the right end of a project row (an estimate, a little generous: the painter measures the real text).
     pub fn zone_w(&self) -> f32 {
         let files = if self.changed > 0 { vec![5.6 * files_word(self.changed, false).chars().count() as f32] } else { vec![] };
         let parts: Vec<f32> = files.into_iter().chain([self.ahead, self.behind].into_iter().filter(|n| *n > 0).map(|n| 10.0 + 6.5 * n.to_string().len() as f32)).chain((self.gone && self.ahead == 0).then_some(10.0)).collect();
-        if parts.is_empty() { return 8.0 + 8.0; } // the check alone
+        if parts.is_empty() { return 8.0 + 8.0; } // the check or dash alone
         parts.iter().sum::<f32>() + GIT_GAP * (parts.len() as f32 - 1.0) + 8.0
     }
 }

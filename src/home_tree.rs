@@ -124,16 +124,16 @@ fn chevron(p: &Painter, at: Pos2, open: bool, col: Color32, k: f32) {
 
 fn poly(p: &Painter, pts: Vec<Pos2>, stroke: Stroke) { p.add(Shape::line(pts, stroke)); }
 
-/// The small drawn signs of the git words: commits to push, commits to pull, in sync.
+/// The small drawn signs of the git words: commits to push, commits to pull, in sync, no remote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark { Up, Down, Check }
+pub enum Mark { Up, Down, Check, Dash }
 /// Colours of the three git counts in the Git pane's project list (the sidebar writes the changed files in the theme's own grey).
 pub const GIT_CHANGED: Color32 = LINK;
 pub const GIT_PUSH: Color32 = BUSY;
 pub const GIT_PULL: Color32 = MAYBE;
 /// One git word: a drawn sign and / or a text, in its colour.
 type GitWord = (Option<Mark>, String, Color32);
-/// A project row's git words, left to right: "6 files" in grey (`short` = "6"), commits to push (blue), to pull (purple), both red when the branch has diverged, or a check when in sync. A branch that isn't on the remote has the push arrow without a number (git can't count its commits).
+/// A project row's git words, left to right: "6 files" in grey (`short` = "6"), commits to push (blue), to pull (purple), both red when the branch has diverged, or a check when in sync. A branch that isn't on the remote has the push arrow without a number (git can't count its commits); one that tracks no remote is never in sync: a grey dash when nothing else shows (the place to click).
 pub fn git_words(g: &GitLine, short: bool) -> Vec<GitWord> {
     let diverged = g.ahead > 0 && g.behind > 0;
     let mut v = vec![];
@@ -141,7 +141,7 @@ pub fn git_words(g: &GitLine, short: bool) -> Vec<GitWord> {
     if g.ahead > 0 { v.push((Some(Mark::Up), g.ahead.to_string(), if diverged { BAD } else { GIT_PUSH })); }
     else if g.gone { v.push((Some(Mark::Up), String::new(), GIT_PUSH)); }
     if g.behind > 0 { v.push((Some(Mark::Down), g.behind.to_string(), if diverged { BAD } else { GIT_PULL })); }
-    if v.is_empty() { v.push((Some(Mark::Check), String::new(), OK)); }
+    if v.is_empty() { v.push(if g.upstream { (Some(Mark::Check), String::new(), OK) } else { (Some(Mark::Dash), String::new(), *DIM) }); }
     v
 }
 /// The texts of some git words and the width they take together (nothing painted). `k` = the sidebar's size factor (1.0 = the base size).
@@ -162,6 +162,7 @@ fn paint_git(p: &Painter, right: f32, cy: f32, words: &[GitWord], k: f32) -> f32
                 Mark::Up => { p.line_segment([v(0.0, 3.5), v(0.0, -3.5)], s); poly(p, vec![v(-2.6, -0.9), v(0.0, -3.5), v(2.6, -0.9)], s); }
                 Mark::Down => { p.line_segment([v(0.0, -3.5), v(0.0, 3.5)], s); poly(p, vec![v(-2.6, 0.9), v(0.0, 3.5), v(2.6, 0.9)], s); }
                 Mark::Check => { poly(p, vec![v(-3.0, 0.0), v(-0.8, 2.4), v(3.2, -2.6)], s); }
+                Mark::Dash => { p.line_segment([v(-3.0, 0.0), v(3.0, 0.0)], s); }
             }
             x += 8.0 * k;
         }
@@ -404,7 +405,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let mut pills_right = row_end;
         if let Some(w) = &words[git_short as usize] {
             let gr = Rect::from_min_max(pos2(row_end - git_w[git_short as usize] + 5.0 * k, cy - 7.5 * k), pos2(row_end, cy + 7.5 * k)).expand(2.0 * k);
-            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if pb.git.as_ref().is_some_and(|g| g.gone) { "Git: the branch is not on the remote, so its commits may be only on this PC. Click to open the Git pane" } else { "Git: files changed, commits to push, commits to pull. Click to open the Git pane" });
+            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if pb.git.as_ref().is_some_and(|g| !g.upstream) { "Git: no remote to push to or pull from, so the commits may be only on this PC. Click to open the Git pane" } else if pb.git.as_ref().is_some_and(|g| g.gone) { "Git: the branch is not on the remote, so its commits may be only on this PC. Click to open the Git pane" } else { "Git: files changed, commits to push, commits to pull. Click to open the Git pane" });
             let open = st.git_open.as_deref() == Some(pb.path.as_str());
             if grsp.hovered() || open { p.rect_filled(gr, 6.0 * k, white(if open { 0.12 } else { 0.08 })); }
             paint_git(&p, row_end, cy, w, k);
@@ -882,6 +883,16 @@ mod tests {
         // the row keeps room for the arrow (8 px drawn, 4 px off the right edge)
         let files = GitLine { gone: false, ..g(6) };
         assert!(g(0).zone_w() >= 8.0 + 4.0 && g(6).zone_w() >= files.zone_w() + 8.0 + GIT_GAP);
+    }
+
+    #[test]
+    fn git_words_of_a_branch_with_no_remote() {
+        let g = |changed| GitLine { branch: "local".into(), changed, ahead: 0, behind: 0, upstream: false, gone: false };
+        for short in [false, true] {
+            let w = git_words(&g(0), short);
+            assert!(w.len() == 1 && w.iter().all(|w| w.0.is_some() && w.0 != Some(Mark::Check)), "something to click, but not the in-sync check: {w:?}");
+        }
+        assert_eq!(git_words(&g(6), false), [(None, "6 files".to_string(), *DIM)]);
     }
 
     #[test]

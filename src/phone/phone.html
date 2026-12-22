@@ -652,6 +652,7 @@ function chatsTab(top, body, r) {
         if (gt.conflicts) { const k = el("span", "gb cf", "!" + gt.conflicts); k.title = gt.conflicts + " file" + (gt.conflicts > 1 ? "s" : "") + " with merge conflicts"; ph.append(k); }
         if (gt.changed) { const k = el("span", "gb ch", "●" + gt.changed); k.title = gt.changed + " changed file" + (gt.changed > 1 ? "s" : "") + " on " + gt.branch; ph.append(k); }
         if (gt.ahead || gt.behind) { const k = el("span", "gb " + (gt.ahead ? "up" : "dn"), (gt.ahead ? "↑" + gt.ahead : "") + (gt.ahead && gt.behind ? " " : "") + (gt.behind ? "↓" + gt.behind : "")); k.title = (gt.ahead ? gt.ahead + " to push" : "") + (gt.ahead && gt.behind ? ", " : "") + (gt.behind ? gt.behind + " to pull" : ""); ph.append(k); }
+        else if (gt.gone) { const k = el("span", "gb up", "↑"); k.title = "Branch " + gt.branch + " is not on the remote: its commits may be only on the PC"; ph.append(k); }
       }
       if (g.path) {
         const nw = el("button", "ib", "+"); nw.title = "New chat in " + g.name; nw.onclick = (e) => { e.stopPropagation(); newArea = ""; location.hash = "#new:" + encodeURIComponent(g.path); };
