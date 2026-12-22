@@ -249,8 +249,8 @@ impl Unsent { pub fn is_empty(&self) -> bool { self.queue.is_empty() && self.sen
 /// the saved file then stays for the next start.
 pub type OnUnsent = Arc<dyn Fn(&Unsent) -> bool + Send + Sync>;
 
-/// What a chat gives its outbox thread, in order.
-enum Out { Msg(ClientMsg), Queue(Unsent) }
+/// What a chat gives its outbox thread, in order. `Flush` is answered once everything before it is through (`Chats::flush`).
+enum Out { Msg(ClientMsg), Queue(Unsent), Flush(Sender<()>) }
 
 /// A chat's outbox: saves the queue and passes messages on to the connection, in the order they came, so a queued message is
 /// marked as `sending` on disk before its line goes out. Ends when the chat has ended and everything is through.
@@ -260,6 +260,7 @@ fn run_outbox(rx: std::sync::mpsc::Receiver<Out>, to: Sender<ClientMsg>, dir: &P
         match o {
             Out::Msg(m) => { let _ = to.send(m); }
             Out::Queue(u) => { unread = unread && !set_queue_aside(dir, host_id); if !unread { write_queue(dir, host_id, &u); } }
+            Out::Flush(done) => { let _ = done.send(()); }
         }
     }
     unread && !set_queue_aside(dir, host_id)
@@ -918,6 +919,16 @@ impl Chats {
     /// A chat of this dashboard runs (or ran) in host `host_id`, so it looks after that host's files.
     pub fn runs_host(&self, host_id: &str) -> bool { self.all().iter().any(|c| c.lock().unwrap().host_id == host_id) }
 
+    /// Wait (blocking, up to `limit` for all chats together) until every live chat's outbox has saved what its queue was at this call.
+    /// No lock is held while waiting. false = one was still at it after `limit`.
+    pub fn flush(&self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        let (tx, rx) = channel::<()>();
+        let asked = self.all().iter().filter(|c| c.lock().unwrap().out.as_ref().is_some_and(|o| o.send(Out::Flush(tx.clone())).is_ok())).count();
+        drop(tx); // an outbox that is gone then ends the wait instead of using up the limit
+        (0..asked).all(|_| rx.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok())
+    }
+
     /// Stop every chat now (quitting). Besides the queued kill, each live host gets `{kill}` on a direct connection,
     /// because the process may exit before a connection thread sends it; a host that can't be reached is ended by pid.
     /// Hosts of no chat we know (left by an earlier run, an older protocol, or silent) are stopped the same way: the tray item
@@ -1254,6 +1265,35 @@ mod tests {
         let dead = dead_queues(&dir);
         assert!(dead.len() == 1 && dead[0].0.starts_with("h1-") && dead[0].1.queue == [json!("old")], "{dead:?}");
         stop_fake(&c, host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Quitting waits for a queue that is still being saved, but not past the limit, and not for a chat that has ended.
+    #[test]
+    fn flush_waits_for_a_slow_save_up_to_the_limit() {
+        let dir = temp_dir("queue-flush");
+        let chats = Chats::default();
+        let add = |id: &str, out| { let c = Arc::new(Mutex::new(Chat::new(id.into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, out, id.into(), 0))); chats.map.lock().unwrap().insert(id.into(), c.clone()); c };
+        assert!(chats.flush(Duration::ZERO), "no chats");
+        add("ended", None);
+        assert!(chats.flush(Duration::ZERO), "nothing to wait for");
+        // The real outbox behind a gate: each save waits until it is let through.
+        let ((tx, slow), (pass, rx), (go, gate), (to, _conn)) = (channel::<Out>(), channel::<Out>(), channel::<()>(), channel::<ClientMsg>());
+        std::thread::spawn(move || for o in slow { if matches!(o, Out::Queue(_)) { let _ = gate.recv(); } let _ = pass.send(o); });
+        let outbox = { let dir = dir.clone(); std::thread::spawn(move || run_outbox(rx, to, &dir, "slow", false)) };
+        let c = add("slow", Some(tx));
+        c.lock().unwrap().busy = true;
+        c.lock().unwrap().send(json!("typed just before Quit")).unwrap();
+        let t = Instant::now();
+        assert!(!chats.flush(Duration::from_millis(50)), "the save is not through");
+        assert!(t.elapsed() >= Duration::from_millis(50) && t.elapsed() < Duration::from_secs(10), "gave up at the limit: {:?}", t.elapsed());
+        assert!(saved(&dir, "slow").is_none());
+        let opener = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); go.send(()).unwrap(); });
+        assert!(chats.flush(Duration::from_secs(20)));
+        assert_eq!(saved(&dir, "slow").unwrap().queue, [json!("typed just before Quit")]);
+        opener.join().unwrap();
+        c.lock().unwrap().out = None;
+        outbox.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

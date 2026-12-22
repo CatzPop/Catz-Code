@@ -864,6 +864,8 @@ impl Backend {
         self.quitting.store(true, Ordering::Relaxed);
         let index = crate::search::quit(); // the search thread saves its index while the rest here goes on
         chat_meta_flush();
+        // Before `stop_all`: a chat that ends has no outbox to ask any more.
+        if !self.chats.flush(Duration::from_secs(1)) { eprintln!("quit: a chat's queue was still being saved after 1 s"); }
         if stop_chats { self.chats.stop_all(); if !PASSIVE.load(Ordering::Relaxed) { self.terms_stop_all(); } }
         if index.is_some_and(|i| !i.wait()) { eprintln!("quit: the search index wasn't saved, the next start reads more transcripts again"); }
     }
