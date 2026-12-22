@@ -121,7 +121,7 @@ pub(super) fn tokens_json(w: &crate::history::Tokens) -> Value { json!({ "in": w
 /// A step's check for the board card: phase word, attempt, and the last result (its output tail, cut short).
 pub(super) fn check_json(c: &crate::board::StepCheck) -> Value {
     use crate::board::CheckPhase as P;
-    let (phase, why) = match &c.phase { P::Running => ("running", None), P::Queued => ("queued", None), P::Reviewing => ("reviewing", None), P::Fixing if c.result.as_ref().is_some_and(|r| r.passed()) => ("asked", None), P::Fixing => ("fixing", None), P::Retrying => ("retrying", None), P::Waiting => ("waiting", None), P::Passed => ("passed", None), P::Paused(w) => ("paused", Some(w.clone())) };
+    let (phase, why) = match &c.phase { P::Running => ("running", None), P::Queued => ("queued", None), P::Reviewing => ("reviewing", None), P::Fixing if c.result.as_ref().is_some_and(|r| r.passed()) => ("asked", None), P::Fixing => ("fixing", None), P::Retrying if c.attempt.resumes > 0 => ("resumed", None), P::Retrying => ("retrying", None), P::Waiting => ("waiting", None), P::Passed => ("passed", None), P::Paused(w) => ("paused", Some(w.clone())) };
     let result = c.result.as_ref().map(|r| {
         let t = r.tail.trim_end(); let n = t.chars().count();
         let tail: String = if n > 3000 { t.chars().skip(n - 3000).collect() } else { t.to_string() };
@@ -298,6 +298,16 @@ mod tests {
         assert_eq!(ask_text(&write).chars().count(), 301, "cut: the page offers no Allow on the row");
         assert_eq!(ask_text(&run), "reboot\nhost: nas");
         assert_eq!(ask_text(&p("Edit", json!({ "file_path": "a.rs", "new_string": "b" }))), "Edit: a.rs");
+    }
+    #[test]
+    fn check_told_to_carry_on_has_its_own_word() {
+        use crate::{board::{CheckPhase as P, StepCheck}, gate::{Attempt, CheckResult, Outcome}};
+        let word = |phase, resumes, code: Option<i32>| check_json(&StepCheck { phase, attempt: Attempt { resumes, ..Attempt::new(None, None) }, retries: 0, command: "cargo test".into(),
+            result: code.map(|c| CheckResult { outcome: Outcome::Exited(c), tail: String::new(), files: vec![] }), at: 0.0 })["phase"].as_str().unwrap_or("").to_string();
+        assert_eq!(word(P::Retrying, 1, None), "resumed");
+        assert_eq!(word(P::Retrying, 1, Some(101)), "resumed", "an older failed run doesn't change it");
+        assert_eq!(word(P::Retrying, 0, Some(101)), "retrying");
+        assert_eq!((word(P::Fixing, 1, Some(101)), word(P::Fixing, 0, Some(0))), ("fixing".into(), "asked".into()));
     }
     #[test]
     fn side_reply_shows_under_its_message_and_moves_the_key() {
