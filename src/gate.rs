@@ -331,9 +331,14 @@ pub enum End {
 }
 
 impl End {
-    /// How a chat that failed ended, by the API error its transcript stops on (`Summary::api_error`: kind, message; None = it doesn't).
+    /// How a chat that failed ended, by the API error its transcript stops on (`Summary::api_error`: kind, message; None = no error there).
     pub fn of_failed(api_error: Option<&(String, String)>) -> End {
-        match api_error { None => End::StoppedEarly, Some((kind, _)) if kind == "authentication_failed" => End::LoginNeeded, Some(_) => End::ApiError }
+        match api_error.map(|e| e.0.as_str()) {
+            // The API refuses what the chat sends (it grew too long, say): it would refuse it again, so the step needs a new chat.
+            None | Some("invalid_request") => End::StoppedEarly,
+            Some("authentication_failed") => End::LoginNeeded,
+            Some(_) => End::ApiError,
+        }
     }
 }
 
@@ -608,6 +613,7 @@ mod tests {
     fn an_api_error_carries_on_in_the_same_chat_a_few_times_then_pauses() {
         let e = |k: &str| End::of_failed(Some(&(k.to_string(), "text".to_string())));
         assert_eq!((e("server_error"), e("unknown"), e("authentication_failed"), End::of_failed(None)), (End::ApiError, End::ApiError, End::LoginNeeded, End::StoppedEarly));
+        assert_eq!(e("invalid_request"), End::StoppedEarly, "a chat the API refuses (too long) is refused again: only a new one helps");
         let mut a = Attempt::new(Some("low"), None);
         for n in 1..=MAX_RESUMES {
             let act = decide(&input(End::ApiError, None, &a, None, false));
