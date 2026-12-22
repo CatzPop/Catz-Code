@@ -560,18 +560,13 @@ impl Ui {
             }
             ui.add(egui::Label::new(RichText::new(perm_title(&p.tool)).font(semibold(15.0)).color(TEXT)).wrap());
             if let Some(d) = p.description.as_deref().filter(|d| !d.is_empty()) { ui.add(egui::Label::new(RichText::new(d).size(12.5).color(DIM)).wrap()); }
-            let command = vstr(&p.input, "command").map(String::from);
-            let detail = command.clone()
-                .or(vstr(&p.input, "content").map(|c| cut(c, 1500)))
-                .or(vstr(&p.input, "new_string").map(|c| cut(c, 1500)))
-                .unwrap_or_else(|| cut(&serde_json::to_string_pretty(&p.input).unwrap_or_default(), 1500));
+            let (main, detail) = perm_text(&p.tool, &p.input, &p.summary);
             ui.add_space(4.0);
             egui::Frame::new().fill(Color32::from_rgba_unmultiplied(0, 0, 0, 77)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(9, 7)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(170.0).id_salt(("perm", &p.request_id)).show(ui, |ui| {
-                    // A command is shown whole; anything else as its short form plus what would be written.
-                    ui.add(egui::Label::new(RichText::new(command.as_ref().unwrap_or(&p.summary)).family(egui::FontFamily::Monospace).size(12.5).color(TEXT)).wrap().selectable(true));
-                    if command.is_none() && !p.summary.contains(&detail.chars().take(60).collect::<String>()) {
+                    ui.add(egui::Label::new(RichText::new(&main).family(egui::FontFamily::Monospace).size(12.5).color(TEXT)).wrap().selectable(true));
+                    if !detail.is_empty() {
                         ui.add_space(4.0);
                         ui.add(egui::Label::new(RichText::new(&detail).family(egui::FontFamily::Monospace).size(12.0).color(DIM)).wrap().selectable(true));
                     }
@@ -648,6 +643,30 @@ fn perm_title(tool: &str) -> String {
         "Write" => "Write a file?".into(),
         t => format!("Use {t}?"),
     }
+}
+
+/// What a permission card says the tool will do: the command whole, else the short form; under it (dim) what would be written, and for
+/// tools whose fields we don't know (MCP…) every other field, so the target (path, host) is never left out. Short fields come first and
+/// each is cut on its own: a long text can't push the target out.
+fn perm_text(tool: &str, input: &Value, summary: &str) -> (String, String) {
+    let command = vstr(input, "command");
+    let main = command.unwrap_or(summary).to_string();
+    let mut parts: Vec<String> = Vec::new();
+    match tool {
+        "Bash" | "PowerShell" if command.is_some() => if input["dangerouslyDisableSandbox"].as_bool() == Some(true) { parts.push("Runs outside the sandbox".into()); },
+        "Edit" | "Write" => {
+            // The short form cuts a long path, and its end is the file's name.
+            if let Some(f) = vstr(input, "file_path").filter(|f| !main.contains(f)) { parts.push(f.into()); }
+            if let Some(c) = vstr(input, "content").or(vstr(input, "new_string")) { parts.push(cut(c, 1500)); }
+        }
+        _ => {
+            let mut fields: Vec<String> = input.as_object().into_iter().flatten().filter(|(k, _)| *k != "command" || command.is_none())
+                .map(|(k, v)| format!("{k}: {}", cut(&v.as_str().map_or_else(|| v.to_string(), String::from), 1500))).collect();
+            fields.sort_by_key(|f| f.chars().count() > 300);
+            parts = fields;
+        }
+    }
+    (main, parts.join("\n"))
 }
 
 /// Reading column of the chat feed, its text size, and the gaps around messages (user message / Claude text next to tool steps).
@@ -932,6 +951,21 @@ mod tests {
         assert_eq!([2, 3, 4].map(|n| answer_cols(620.0, n)), [2, 3, 2], "four go 2 x 2");
         assert_eq!([1, 3].map(|n| answer_cols(320.0, n)), [1, 1], "a narrow pane stacks them");
         assert_eq!(answer_cols(-5.0, 0), 1);
+    }
+    #[test]
+    fn permission_card_names_the_target() {
+        let t = |tool: &str, input: Value| perm_text(tool, &input, &crate::util::describe_tool(tool, &input));
+        let long = "x".repeat(4000);
+        let (main, d) = t("mcp__fs__write_file", json!({ "content": long, "path": "C:/secret/key.txt" }));
+        assert_eq!(main, "write_file");
+        assert!(d.starts_with("path: C:/secret/key.txt\ncontent: xxx"), "the path is above the long text: {d}");
+        assert_eq!(t("mcp__ssh__run", json!({ "command": "reboot", "host": "nas", "force": true })), ("reboot".into(), "force: true\nhost: nas".into()));
+        assert!(t("NotebookEdit", json!({ "new_source": long, "notebook_path": "a.ipynb" })).1.starts_with("notebook_path: a.ipynb"));
+        assert_eq!(t("Bash", json!({ "command": "ls", "description": "List", "timeout": 5 })), ("ls".into(), String::new()));
+        assert_eq!(t("Bash", json!({ "command": "ls", "dangerouslyDisableSandbox": true })).1, "Runs outside the sandbox");
+        assert_eq!(t("Write", json!({ "file_path": "a.rs", "content": "hi" })), ("Write: a.rs".into(), "hi".into()));
+        let deep = format!("C:/{}/end.rs", "d".repeat(200));
+        assert_eq!(t("Edit", json!({ "file_path": deep, "old_string": "a", "new_string": "b" })).1, format!("{deep}\nb"));
     }
 }
 

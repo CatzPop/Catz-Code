@@ -289,7 +289,8 @@ pub fn head_icon(ui: &mut egui::Ui, close: bool) -> egui::Response {
 
 /// One 30 px row of the header's ⋯ menu (a row that can't be used is greyed, never hidden); true when clicked (the menu closes).
 pub fn menu_row(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
-    let c = ui.add_enabled(enabled, egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0))).clicked();
+    // Menus are justified: a row fills the width by itself. Asking for the available width would make the menu 600 px wide.
+    let c = ui.add_enabled(enabled, egui::Button::new(text).min_size(egui::vec2(0.0, 30.0))).clicked();
     if c { ui.close(); }
     c
 }
