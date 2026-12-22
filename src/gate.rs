@@ -371,6 +371,40 @@ pub enum Triage {
     Flaky(String),
 }
 
+/// The program a failed build couldn't write because it is running (Windows locks a running exe): the linker's LNK1104 on an `.exe` or
+/// `.dll`, as when another chat's `cargo test` still runs the same test exe. None when the output has any other error too, and for a
+/// LNK1104 on a `.lib`/`.obj` (a missing library: that is the code's).
+pub fn locked_exe(r: &CheckResult) -> Option<&str> {
+    if !matches!(r.outcome, Outcome::Exited(c) if c != 0) { return None; }
+    let mut found = None;
+    for l in r.tail.lines().map(str::trim) {
+        if l.starts_with("error") && !l.starts_with("error: linking with") && !l.starts_with("error: could not compile") { return None; }
+        let l = l.strip_prefix("= note: ").unwrap_or(l);
+        if !l.starts_with("LINK : fatal error LNK1104:") { continue; }
+        let path = l.split('\'').nth(1)?;
+        let low = path.to_ascii_lowercase();
+        if !low.ends_with(".exe") && !low.ends_with(".dll") { return None; }
+        found = Some(path);
+    }
+    found
+}
+
+/// What `locked_exe` means for the step: nothing in its code, run the check again. No API call needed.
+pub fn locked_triage(r: &CheckResult) -> Option<Triage> {
+    let path = locked_exe(r)?;
+    Some(Triage::Flaky(format!("{} couldn't be rebuilt because it was still running, maybe in another chat's test run", path.rsplit(['\\', '/']).next().unwrap_or(path))))
+}
+
+/// How long a check that hit a locked exe waits for it before it runs again.
+pub const UNLOCK_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Wait until nothing runs `path` any more (it can be opened for writing, or is gone), at most `max` or until `stop` (blocks: the check's thread only).
+pub fn wait_unlocked(path: &str, max: Duration, stop: impl Fn() -> bool) {
+    let end = Instant::now() + max;
+    // 32 = ERROR_SHARING_VIOLATION. (Opened without truncating: the file isn't changed.)
+    while std::fs::OpenOptions::new().write(true).open(path).is_err_and(|e| e.raw_os_error() == Some(32)) && Instant::now() < end && !stop() { std::thread::sleep(Duration::from_millis(250)); }
+}
+
 /// A step its chat already ticked off goes back to "in progress" when the gate stops on it for the user with the work unproven: the reviewer
 /// asked for a look, or its check failed and wasn't sent back for a fix (a flaky failure that came twice). Else the next stage would start on it.
 pub fn reopens(action: &Action, verdict: Option<&Verdict>, triage: Option<&Triage>, check_failed: bool) -> bool {
@@ -505,6 +539,58 @@ mod tests {
         // A check that passed or couldn't start isn't triaged.
         assert_eq!(dec(&res(Outcome::Exited(0), &[]), &a, false, Some(&flaky)), Action::Done);
         assert!(matches!(dec(&res(Outcome::NotStarted("no shell".into()), &[]), &a, false, Some(&flaky)), Action::Pause { .. }));
+    }
+
+    #[test]
+    fn a_locked_test_exe_is_never_a_fix_prompt() {
+        let out = |tail: &str| CheckResult { outcome: Outcome::Exited(101), tail: tail.into(), files: vec!["src/a.rs".into()] };
+        // As cargo prints it when another `cargo test` still runs the exe.
+        let real = r#"   Compiling catz-code v0.1.0 (F:\Catz Code)
+error: linking with `link.exe` failed: exit code: 1104
+  |
+  = note: "C:\\Program Files (x86)\\Microsoft Visual Studio\\link.exe" "/NOLOGO" "<28 object files omitted>"
+  = note: some arguments are omitted. use `--verbose` to show all linker arguments
+  = note: LINK : fatal error LNK1104: cannot open file 'F:\Catz Code\target\debug\deps\catz_code-ec631b85.exe'
+
+error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous error"#;
+        let r = out(real);
+        assert_eq!(locked_exe(&r), Some(r"F:\Catz Code\target\debug\deps\catz_code-ec631b85.exe"));
+        let t = locked_triage(&r);
+        assert!(matches!(&t, Some(Triage::Flaky(w)) if w.starts_with("catz_code-ec631b85.exe ")), "{t:?}");
+        // The check runs again; still locked: the step waits for the user. No fix round is used either time.
+        let mut a = Attempt::new(Some("low"), None);
+        let files = fs(&["src/a.rs"]);
+        let dec = |a: &Attempt| decide(&Input { triage: t.as_ref(), ..input(End::Finished, Some(&r), a, Some(&files), false) });
+        assert_eq!(dec(&a), Action::Recheck);
+        a.apply(&Action::Recheck);
+        let act = dec(&a);
+        assert!(matches!(act, Action::Pause { .. }) && a.fixes == 0 && reopens(&act, None, t.as_ref(), true), "{act:?}");
+        // Not a locked exe: a missing library, another error beside it, a test that only prints the words, a run that passed or timed out.
+        assert_eq!(locked_triage(&out(&real.replace("ec631b85.exe'", "ec631b85.lib'"))), None);
+        assert_eq!(locked_triage(&out(&format!("error[E0308]: mismatched types\n --> src/a.rs:1:1\n{real}"))), None);
+        assert_eq!(locked_triage(&out("assertion failed: LINK : fatal error LNK1104: cannot open file 'x.exe'\nerror: test failed, to rerun pass `--bin x`")), None);
+        assert_eq!(locked_triage(&CheckResult { outcome: Outcome::Exited(0), ..r.clone() }), None);
+        assert_eq!(locked_triage(&CheckResult { outcome: Outcome::TimedOut, ..r.clone() }), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_exe_is_waited_for() {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::temp_dir().join(format!("catz-locked-{}.exe", std::process::id()));
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &exe).unwrap();
+        let path = exe.to_string_lossy().into_owned();
+        let mut child = Command::new(&exe).args(["-n", "30", "127.0.0.1"]).creation_flags(crate::util::CREATE_NO_WINDOW).stdout(Stdio::null()).spawn().unwrap();
+        // Still running: it waits as long as it may, and stops when told to.
+        let t = Instant::now(); wait_unlocked(&path, Duration::from_millis(600), || false); let waited = t.elapsed();
+        let t = Instant::now(); wait_unlocked(&path, Duration::from_secs(20), || true); let told = t.elapsed();
+        let _ = child.kill(); let _ = child.wait();
+        // Over, or no such file: it goes on.
+        let t = Instant::now(); wait_unlocked(&path, Duration::from_secs(20), || false); let over = t.elapsed();
+        let _ = std::fs::remove_file(&exe);
+        let t = Instant::now(); wait_unlocked(&path, Duration::from_secs(20), || false); let gone = t.elapsed();
+        assert!(waited >= Duration::from_millis(600), "{waited:?}");
+        assert!([told, over, gone].iter().all(|d| *d < Duration::from_secs(10)), "{told:?} {over:?} {gone:?}");
     }
 
     #[test]

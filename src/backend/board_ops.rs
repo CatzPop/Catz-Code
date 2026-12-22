@@ -758,9 +758,14 @@ impl Backend {
     }
 
     /// Whose failure a failed check of step `id` is, by one API call (blocks: the check's thread only). None = the helpers are off or it
-    /// gave no answer: `gate::decide` goes by its file-name rule, as without a key.
+    /// gave no answer: `gate::decide` goes by its file-name rule, as without a key. An exe that was locked by a running copy is known without
+    /// the call, also with the helpers off; it is waited for here, so the run that follows can build it.
     pub(super) fn board_triage(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult) -> Option<crate::gate::Triage> {
         use crate::{board::Status, gate::Outcome};
+        if let Some(exe) = crate::gate::locked_exe(r) {
+            crate::gate::wait_unlocked(exe, crate::gate::UNLOCK_WAIT, || self.quitting.load(Ordering::Relaxed));
+            return crate::gate::locked_triage(r);
+        }
         if !extras_on() { return None; }
         let board = self.board_of(project, id).ok().flatten()?;
         let step = board.step(id)?;
