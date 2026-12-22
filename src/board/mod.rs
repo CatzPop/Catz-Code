@@ -316,23 +316,35 @@ pub fn note_file(board: bool) -> Option<PathBuf> {
 
 /// Boards of the given projects, re-parsed only when a file's size or mtime changed. Called from the backend's state thread.
 #[derive(Default)]
-pub struct Cache(std::collections::HashMap<String, (Option<(std::time::SystemTime, u64)>, std::sync::Arc<Board>)>);
+pub struct Cache {
+    boards: std::collections::HashMap<String, (Stamp, std::sync::Arc<Board>)>,
+    unread: std::collections::HashSet<String>,
+}
+/// A file's last change and size; None = the file system doesn't say.
+type Stamp = Option<(std::time::SystemTime, u64)>;
 
 impl Cache {
     pub fn load(&mut self, projects: &[String]) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
-        self.0.retain(|k, _| projects.contains(k));
+        self.load_with(projects, &|p| std::fs::metadata(p).map(|m| m.modified().ok().map(|t| (t, m.len()))), &|p| std::fs::read_to_string(p))
+    }
+    /// The projects whose board is there but couldn't be read even once yet, so `load` leaves them out: what is remembered about them must
+    /// be kept.
+    pub fn unread(&self) -> std::collections::HashSet<String> { self.unread.clone() }
+    fn load_with(&mut self, projects: &[String], stat: &dyn Fn(&Path) -> std::io::Result<Stamp>, read: &dyn Fn(&Path) -> std::io::Result<String>) -> std::collections::HashMap<String, std::sync::Arc<Board>> {
+        self.boards.retain(|k, _| projects.contains(k));
+        self.unread.clear();
         let mut out = std::collections::HashMap::new();
         for proj in projects {
             let p = path_for(proj);
-            let Ok(m) = std::fs::metadata(&p) else { self.0.remove(proj); continue };
-            let stamp = m.modified().ok().map(|t| (t, m.len()));
-            let fresh = matches!(self.0.get(proj), Some((s, _)) if stamp.is_some() && *s == stamp);
-            if !fresh {
-                // Read errors (mid-write, locked) keep the last good copy until the next tick.
-                let Ok(raw) = std::fs::read_to_string(&p) else { if let Some((_, b)) = self.0.get(proj) { out.insert(proj.clone(), b.clone()); } continue };
-                self.0.insert(proj.clone(), (stamp, std::sync::Arc::new(parse(&raw))));
-            }
-            out.insert(proj.clone(), self.0[proj].1.clone());
+            let new = match stat(&p) {
+                // Only a file that is really gone takes its board with it.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => { self.boards.remove(proj); continue }
+                Ok(stamp) if stamp.is_some() && self.boards.get(proj).is_some_and(|b| b.0 == stamp) => None,
+                // Read errors (mid-write, locked, no access) keep the last good copy until the next tick.
+                stamp => stamp.ok().and_then(|stamp| read(&p).ok().map(|raw| (stamp, std::sync::Arc::new(parse(&raw))))),
+            };
+            if let Some(b) = new { self.boards.insert(proj.clone(), b); }
+            match self.boards.get(proj) { Some((_, b)) => { out.insert(proj.clone(), b.clone()); } None => { self.unread.insert(proj.clone()); } }
         }
         out
     }
@@ -341,6 +353,42 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_board_that_cannot_be_read_is_not_a_board_that_is_gone() {
+        use std::io::{Error, ErrorKind as K};
+        let (p, none) = (vec!["P".to_string()], Vec::<String>::new());
+        let at = |secs: u64| Some((std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs), 1));
+        let there = |secs: u64| move |_: &Path| Ok(at(secs));
+        let text = |_: &Path| Ok("# Board: t\n## [ ] 1. a\n".to_string());
+        let locked = |_: &Path| Err(Error::from(K::PermissionDenied));
+        let steps = |m: std::collections::HashMap<String, std::sync::Arc<Board>>| m.get("P").map(|b| b.steps.len());
+
+        let mut c = Cache::default();
+        assert_eq!(steps(c.load_with(&p, &there(1), &text)), Some(1));
+        assert_eq!(steps(c.load_with(&p, &there(2), &locked)), Some(1), "read fails: the last copy");
+        assert_eq!(steps(c.load_with(&p, &|_| Err(Error::from(K::PermissionDenied)), &text)), Some(1), "even its date can't be read: the last copy");
+        assert!(c.unread().is_empty(), "there is a copy to go by");
+        assert_eq!(steps(c.load_with(&p, &|_| Err(Error::from(K::NotFound)), &text)), None, "the file is gone: so is the board");
+        assert!(c.unread().is_empty());
+
+        // The first read after a start fails: no board to show, but not a project without one either.
+        for stat_fails in [false, true] {
+            let mut c = Cache::default();
+            let stat = |_: &Path| if stat_fails { Err(Error::from(K::PermissionDenied)) } else { Ok(at(1)) };
+            assert_eq!(steps(c.load_with(&p, &stat, &locked)), None);
+            assert!(c.unread().contains("P"), "stat fails: {stat_fails}");
+            assert_eq!(steps(c.load_with(&p, &there(1), &text)), Some(1), "read at last");
+            assert!(c.unread().is_empty());
+        }
+        let mut c = Cache::default();
+        c.load_with(&p, &there(1), &locked);
+        c.load_with(&p, &|_| Err(Error::from(K::NotFound)), &text);
+        assert!(c.unread().is_empty(), "deleted meanwhile");
+        c.load_with(&p, &there(1), &locked);
+        c.load_with(&none, &there(1), &locked);
+        assert!(c.unread().is_empty(), "the project was removed");
+    }
 
     #[test]
     fn note_lets_the_step_prompt_decide_who_marks_done() {

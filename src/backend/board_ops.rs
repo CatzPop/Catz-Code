@@ -299,8 +299,10 @@ impl Backend {
         }
         // With a reviewer every finished step is gated, not only the ones with a check (two small file reads, before the lock).
         let judge = !boards.is_empty() && judge_on();
+        // A board that is there but couldn't be read yet (locked at the start) keeps the gates and the queue loaded for it.
+        let unread = self.boards.lock().unwrap().unread();
         let mut mem = self.board_mem.lock().unwrap();
-        mem.retain(|k, _| boards.contains_key(k));
+        mem.retain(|k, _| boards.contains_key(k) || unread.contains(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
         // Shared runs that are well past their usual time (told once): (project, minutes so far, usual seconds).
         let mut slow: Vec<(String, u64, u32)> = vec![];
