@@ -238,6 +238,8 @@ pub struct Ui {
     /// Usage view: the range the chart shows (0 = last hour .. 4 = last 12 months), and whether it counts all tokens or output only.
     usage_range: usize,
     usage_all: bool,
+    /// The rows under the chart, kept until the counts, the range or the projects change.
+    usage_rows: Option<panels::UsageRows>,
     /// Dev board: the task whose prompt shows under the pipeline, per project path.
     board_pick: HashMap<String, u32>,
     /// Dev board: a step waiting on "Delete" confirmation (project path, step id).
@@ -289,12 +291,90 @@ fn dot(ui: &mut egui::Ui, color: Color32, pulse: bool) {
     ui.painter().circle_filled(c, 4.0, color);
 }
 
-/// Header tile around a meter (CSS .meter).
-fn meter_tile(ui: &mut egui::Ui, plain: bool, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    egui::Frame::new().fill(white(0.035)).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin { left: if plain { 12 } else { 8 }, right: 12, top: 6, bottom: 6 })
-        .show(ui, |ui| { ui.set_min_width(if plain { 140.0 } else { 150.0 }); ui.set_min_height(44.0); ui.horizontal_centered(add); }).response
+/// One tile of the meters drop-down. Every tile has the same height and four lines at the same places: label, big value, two small lines.
+struct MeterTile { ui: egui::Ui, r: egui::Response }
+const METER_H: f32 = 86.0;
+impl MeterTile {
+    /// `ring` = percent and even pace for a ring on the left; `text_w` = room for the lines.
+    fn new(ui: &mut egui::Ui, ring_at: Option<(f64, Option<f64>)>, text_w: f32) -> MeterTile {
+        let left = if ring_at.is_some() { 58.0 } else { 12.0 };
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(left + text_w + 12.0, METER_H), Sense::hover());
+        ui.painter().rect(rect, 14.0, white(0.035), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(rect.min + Vec2::new(x, y), Vec2::new(w, h));
+        if let Some((pct, even)) = ring_at { ring(&mut ui.new_child(egui::UiBuilder::new().max_rect(at(8.0, (METER_H - 42.0) / 2.0, 42.0, 42.0))), pct, 42.0, even); }
+        let ui = ui.new_child(egui::UiBuilder::new().max_rect(at(left, 7.0, text_w, METER_H - 14.0)));
+        MeterTile { ui, r }
+    }
+    /// Line `i` (0 = label, 1 = value, 2 and 3 = small lines; 2 may use the room of both).
+    fn line(&mut self, i: usize, add: impl FnOnce(&mut egui::Ui)) {
+        let (y, h) = [(0.0, 18.0), (18.0, 24.0), (42.0, 15.0), (57.0, 15.0)][i];
+        let m = self.ui.max_rect();
+        let rect = egui::Rect::from_min_size(m.min + Vec2::new(0.0, y), Vec2::new(m.width(), h));
+        let mut ui = self.ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        add(&mut ui);
+    }
+    fn small(&mut self, i: usize, text: &str, col: Color32) { self.line(i, |ui| { ui.add(egui::Label::new(RichText::new(text).size(11.0).color(col)).selectable(false).truncate()); }); }
+    fn label(&mut self, text: &str) { self.line(0, |ui| { ui.add(egui::Label::new(RichText::new(text).size(11.5).color(DIM)).selectable(false)); }); }
 }
+
+/// What a plan limit says, worded once for the meters drop-down and the usage view.
+struct LimitInfo { /** percent shown, 0..100 */ pct: i64, /** share of the window gone by: the white tick */ even: Option<f64>,
+    /** tokens left, or how the use compares with the clock */ left: String, left_col: Color32,
+    /** when it fills up at this pace, if that is before the reset */ full_in: Option<String>, reset: String, tip: String }
+
+/// `counted` = tokens counted in this window (None = not known, so no estimate of what is left).
+fn limit_info(l: &Limit, window: f64, now: f64, what: &str, counted: Option<u64>) -> LimitInfo {
+    let pace = projection(l, window, now);
+    // The server reports a little over 100% once the limit is hit (the last request overshoots); show that as "limit reached".
+    let full = !l.stale && l.pct >= 100.0;
+    // Claude doesn't report the cap in tokens: estimate it from tokens counted so far (input + output + cache writes) and the reported percentage.
+    let tokens = counted.filter(|u| !l.stale && l.pct >= 3.0 && *u > 0).map(|u| { let total = u as f64 * 100.0 / l.pct; (total - u as f64).max(0.0) as u64 });
+    let even = crate::usage::even_pace(l, window, now);
+    let mut tip = what.to_string();
+    if let Some(t) = tokens { tip += &format!("\nRoughly {} tokens left (estimated from this window's usage and the percentage).", fmt_tokens(t)); }
+    if let Some(e) = even { tip += &format!("\nWhite tick: even pace, ~{}% by now (you're at {}%).", (e * 100.0).round() as i64, l.pct.round() as i64); }
+    match pace {
+        Some(Pace::Full(t)) => tip += &format!("\nAt your pace so far this window you'll hit the limit in ~{}, before it resets.", until(t)),
+        Some(Pace::AtReset(p)) => tip += &format!("\nAt your pace so far this window: ~{}% when it resets.", p.round() as i64),
+        None => {}
+    }
+    let full_in = match pace { Some(Pace::Full(t)) => Some(until(t)), _ => None };
+    let (left, left_col) = match (tokens, even) {
+        _ if full => ("Limit reached".to_string(), BAD),
+        _ if l.stale => (String::new(), *DIM),
+        (Some(t), _) => (format!("About {} tokens left", fmt_tokens(t)), *DIM),
+        (_, Some(e)) => (if l.pct <= e * 100.0 - 10.0 { "Well under the clock" } else if l.pct <= e * 100.0 { "Under the clock" } else { "Ahead of the clock" }.to_string(), *DIM),
+        _ => (String::new(), *DIM),
+    };
+    let reset = if l.stale { "just reset".to_string() } else { l.resets_at.map(|r| format!("resets in {}", until(r))).unwrap_or_default() };
+    LimitInfo { pct: (l.pct.round() as i64).clamp(0, 100), even, left, left_col, full_in, reset, tip }
+}
+
+/// The three plan limits: name, the limit (None = not reported yet), its text. The last one is Fable's.
+fn plan_limits(snap: &Snapshot) -> [(&'static str, Option<(&Limit, LimitInfo)>); 3] {
+    let (lim, now) = (&snap.limits, now_ms());
+    let counted = |w: &crate::usage::Window| Some(w.input + w.output + w.cache_write);
+    let info = |l: &'_ Option<Limit>, win: f64, what: &str, n: Option<u64>| l.as_ref().map(|l| limit_info(l, win, now, what, n));
+    [("5-hour", lim.five_hour.as_ref().zip(info(&lim.five_hour, FIVE_HOUR_MS, "Your plan's 5-hour usage window", counted(&snap.usage.last5h)))),
+        ("Week", lim.seven_day.as_ref().zip(info(&lim.seven_day, WEEK_MS, "Your plan's weekly usage window", counted(&snap.usage.last7d)))),
+        ("Fable week", lim.fable.as_ref().zip(info(&lim.fable, WEEK_MS, &fable_tip(snap), None)))]
+}
+
+fn fable_tip(snap: &Snapshot) -> String {
+    match (&snap.fable_error, snap.limits.fable_seen_at) {
+        (Some(e), _) => format!("Fable weekly limit. Last check failed: {e}"),
+        (_, Some(t)) => format!("Fable weekly limit, checked {}", ago(t)),
+        _ => "Fable weekly limit".into(),
+    }
+}
+
+/// Why there is no Fable number yet.
+fn fable_missing(snap: &Snapshot) -> (String, Color32) {
+    match &snap.fable_error { Some(e) => (cut(e, 60), BAD), None if snap.fable_checking => ("Checking…".to_string(), *DIM), None => ("Not read yet".to_string(), *DIM) }
+}
+
+const NO_LIMITS_TIP: &str = "Plan limits come from Claude Code's status line. They appear after any session refreshes its status line.";
 
 /// Big number with a small unit after it (CSS .meter .mv).
 fn big_value(ui: &mut egui::Ui, value: &str, unit: &str, size: f32) {
@@ -356,7 +436,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, home_mode: prefs_mode, set_home_mode: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
+            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, usage_rows: None, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
     }
 
     /// Open a view where it already is; a chat in the chat pane; anything else in a new pane (`Panes::target`). `Sel::None` closes
@@ -439,7 +519,7 @@ impl Ui {
         if self.demo.as_deref() == Some("empty") { let mut s = (*snap).clone(); s.projects.clear(); s.sessions.clear(); s.boards.clear(); s.board_tasks.clear(); snap = Arc::new(s); }
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
         if matches!(self.demo.as_deref(), Some("git" | "git-history" | "git-merge")) { let mut s = (*snap).clone(); demo_git(&mut s); snap = Arc::new(s); }
-        if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); s.history = Arc::new(crate::history::demo()); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); demo_usage(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("code") { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
@@ -856,97 +936,58 @@ impl Ui {
         if let Some(c) = credit { set_row(ui, "Credit left", "Estimate: the start figure minus this tally", |ui| { ui.label(RichText::new(format!("≈ ${c:.2}")).size(13.5).color(DIM)); }); }
     }
 
-    fn meters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        let lim = &snap.limits;
-        let now = now_ms();
-        let counted = |w: &crate::usage::Window| w.input + w.output + w.cache_write;
-        let limit_tile = |ui: &mut egui::Ui, label: &str, l: &Limit, window: f64, extra: &mut dyn FnMut(&mut egui::Ui), tip: String, used_tokens: Option<u64>| {
-            let pace = projection(l, window, now);
-            // Claude doesn't report the cap in tokens: estimate it from tokens counted so far (input + output + cache writes) and the reported percentage.
-            let left = used_tokens.filter(|u| !l.stale && l.pct >= 3.0 && *u > 0).map(|u| { let total = u as f64 * 100.0 / l.pct; (total - u as f64).max(0.0) as u64 });
-            let tip = match left { Some(t) => format!("{tip}\nRoughly {} tokens left (estimated from this window's usage and the percentage).", fmt_tokens(t)), None => tip };
-            // Share of the window gone by = where even use would put the meter now (white tick on the ring).
-            let even = crate::usage::even_pace(l, window, now);
-            let tip = match even { Some(e) => format!("{tip}\nWhite tick: even pace, ~{}% by now (you're at {}%).", (e * 100.0).round() as i64, l.pct.round() as i64), None => tip };
-            meter_tile(ui, false, |ui| {
-                ring(ui, l.pct, 42.0, even);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; ui.label(RichText::new(label).size(11.5).color(DIM)); extra(ui); });
-                    // The server reports a little over 100% once the limit is hit (the last request overshoots); show that as "limit reached".
-                    let full = !l.stale && l.pct >= 100.0;
-                    big_value(ui, &format!("{}", (l.pct.round() as i64).clamp(0, 100)), "%", 19.0);
-                    if let (Some(t), false) = (left, full) { ui.label(RichText::new(format!("~{} tokens left", fmt_tokens(t))).size(11.0).color(TEXT)); }
-                    let sub = match (l.stale, l.resets_at) { (true, _) => "just reset".to_string(), (_, Some(r)) if full => format!("limit reached · resets in {}", until(r)), (_, None) if full => "limit reached".to_string(), (_, Some(r)) => format!("resets in {}", until(r)), _ => String::new() };
-                    match (pace, l.resets_at) {
-                        (Some(Pace::Full(t)), Some(r)) => { ui.label(RichText::new(format!("full in ~{} · resets {}", until(t), until(r))).size(11.0).color(YOU)); }
-                        _ => { ui.label(RichText::new(sub).size(11.0).color(DIM2)); }
-                    }
-                });
-            }).on_hover_text(match pace {
-                Some(Pace::Full(t)) => format!("{tip}
-At your pace so far this window you'll hit the limit in ~{}, before it resets.", until(t)),
-                Some(Pace::AtReset(p)) => format!("{tip}
-At your pace so far this window: ~{}% when it resets.", p.round() as i64),
-                None => tip,
-            });
-        };
-        match (&lim.five_hour, &lim.seven_day) {
-            (None, None) => {
-                meter_tile(ui, true, |ui| { ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(RichText::new("Plan limits").size(11.5).color(DIM));
-                    ui.label(RichText::new("Waiting for a session to report…").size(12.5).color(DIM2));
-                }); }).on_hover_text("Plan limits come from Claude Code's status line. They appear after any session refreshes its status line.");
-            }
-            (a, b) => {
-                if let Some(l) = a { limit_tile(ui, "Plan · 5-hour", l, FIVE_HOUR_MS, &mut |_| {}, "Your plan's 5-hour usage window".into(), Some(counted(&snap.usage.last5h))); }
-                if let Some(l) = b { limit_tile(ui, "Plan · weekly", l, WEEK_MS, &mut |_| {}, "Your plan's weekly usage window".into(), Some(counted(&snap.usage.last7d))); }
-            }
+    /// Fable has its own weekly limit; ↻ makes a tiny Fable request to read it.
+    fn fable_refresh(&self, ui: &mut egui::Ui, snap: &Snapshot) {
+        if snap.fable_checking { ui.add(egui::Spinner::new().size(11.0)); }
+        else if tiny_button(ui, "↻").on_hover_text("Check Fable usage now (a tiny Fable request, ~800 tokens)").clicked() {
+            let b = self.b.clone();
+            std::thread::spawn(move || { if let Some(e) = b.check_fable() { b.toast(format!("Fable check failed: {e}"), true); } else { b.toast("Fable usage updated", false); } });
         }
-        // Fable has its own weekly limit; ↻ makes a tiny Fable request to read it.
-        let fable_tip = match (&snap.fable_error, lim.fable_seen_at) {
-            (Some(e), _) => format!("Fable weekly limit. Last check failed: {e}"),
-            (_, Some(t)) => format!("Fable weekly limit, checked {}", ago(t)),
-            _ => "Fable weekly limit".into(),
-        };
-        let checking = snap.fable_checking;
-        let b = self.b.clone();
-        let mut refresh = |ui: &mut egui::Ui| {
-            if checking { ui.add(egui::Spinner::new().size(11.0)); }
-            else if tiny_button(ui, "↻").on_hover_text("Check Fable usage now (a tiny Fable request, ~800 tokens)").clicked() {
-                let b = b.clone();
-                std::thread::spawn(move || { if let Some(e) = b.check_fable() { b.toast(format!("Fable check failed: {e}"), true); } else { b.toast("Fable usage updated", false); } });
+    }
+
+    fn meters(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let none = snap.limits.five_hour.is_none() && snap.limits.seven_day.is_none();
+        if none {
+            let mut t = MeterTile::new(ui, None, 190.0);
+            t.label("Plan limits");
+            t.small(2, "Waiting for a session to report…", *DIM2);
+            t.r.on_hover_text(NO_LIMITS_TIP);
+        }
+        for (i, (name, l)) in plan_limits(snap).into_iter().enumerate() {
+            let fable = i == 2;
+            let Some((l, x)) = l else {
+                if !fable { continue; }
+                let mut t = MeterTile::new(ui, None, 150.0);
+                t.line(0, |ui| { ui.label(RichText::new(name).size(11.5).color(DIM)); self.fable_refresh(ui, snap); });
+                let (msg, col) = fable_missing(snap);
+                t.small(2, &msg, col);
+                t.r.on_hover_text(fable_tip(snap));
+                continue;
+            };
+            let mut t = MeterTile::new(ui, Some((l.pct, x.even)), 156.0);
+            t.line(0, |ui| { ui.label(RichText::new(name).size(11.5).color(DIM)); if fable { self.fable_refresh(ui, snap); } });
+            t.line(1, |ui| big_value(ui, &x.pct.to_string(), "%", 19.0));
+            t.small(2, &x.left, if x.left_col == *DIM { *TEXT } else { x.left_col });
+            match (&x.full_in, l.resets_at) {
+                (Some(f), Some(r)) => t.small(3, &format!("full in ~{f} · resets {}", until(r)), YOU),
+                _ => t.small(3, &x.reset, *DIM2),
             }
-        };
-        match &lim.fable {
-            Some(l) => limit_tile(ui, "Fable · weekly", l, WEEK_MS, &mut refresh, fable_tip, None),
-            None => {
-                let (msg, col) = match &snap.fable_error { Some(e) => (cut(e, 60), BAD), None if checking => ("Checking…".to_string(), *DIM), None => ("Not read yet".to_string(), *DIM) };
-                meter_tile(ui, true, |ui| { ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 6.0; ui.label(RichText::new("Fable · weekly").size(11.5).color(DIM)); refresh(ui); });
-                    ui.label(RichText::new(msg).size(12.5).color(col));
-                }); }).on_hover_text(fable_tip);
-            }
+            t.r.on_hover_text(x.tip);
         }
         let u = &snap.usage;
-        meter_tile(ui, true, |ui| { ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new("Tokens · last 5h").size(11.5).color(DIM));
-            big_value(ui, &fmt_tokens(u.last5h.output), " out", 19.0);
-            ui.label(RichText::new(format!("{} requests · {} cached", u.last5h.requests, fmt_tokens(u.last5h.cache_read))).size(11.0).color(DIM2));
-        }); }).on_hover_text(format!("Last 5h by model:\n{}\n\nToday: {} out · {} requests", u.by_model_5h.iter().map(|(m, n)| format!("{}: {}", pretty_model(m), fmt_tokens(*n))).collect::<Vec<_>>().join("\n"),
+        let mut t = MeterTile::new(ui, None, 132.0);
+        t.label("Tokens · last 5h");
+        t.line(1, |ui| big_value(ui, &fmt_tokens(u.last5h.output), " out", 19.0));
+        t.small(2, &format!("{} requests", u.last5h.requests), *TEXT);
+        t.small(3, &format!("{} cached", fmt_tokens(u.last5h.cache_read)), *DIM2);
+        t.r.on_hover_text(format!("Last 5h by model:\n{}\n\nToday: {} out · {} requests", u.by_model_5h.iter().map(|(m, n)| format!("{}: {}", pretty_model(m), fmt_tokens(*n))).collect::<Vec<_>>().join("\n"),
             fmt_tokens(u.today.output), u.today.requests));
-        meter_tile(ui, true, |ui| { ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new("Last 24h").size(11.5).color(DIM));
-                ui.label(RichText::new(fmt_tokens(u.hourly.iter().sum())).size(11.5).color(TEXT));
-            });
-            sparkline(ui, &u.hourly);
-        }); }).on_hover_text(format!("Output tokens per hour, last 24h · {} out since midnight", fmt_tokens(u.today.output)));
+        let mut t = MeterTile::new(ui, None, 132.0);
+        t.label("Tokens · last 24h");
+        t.line(1, |ui| big_value(ui, &fmt_tokens(u.hourly.iter().sum()), " out", 19.0));
+        let at = t.ui.max_rect().min + Vec2::new(0.0, 42.0);
+        sparkline(&mut t.ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(at, Vec2::new(132.0, 30.0)))), &u.hourly);
+        t.r.on_hover_text(format!("Output tokens per hour, last 24h · {} out since midnight", fmt_tokens(u.today.output)));
     }
 }
 

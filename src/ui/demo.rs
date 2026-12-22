@@ -329,8 +329,7 @@ pub(super) fn demo_git(snap: &mut Snapshot) {
     *snap = d;
 }
 
-/// `--demo usage`: the home demo's projects with made-up token totals for every range (`draw` in ui/mod.rs has to call it: the usage view's step).
-#[allow(dead_code)]
+/// `--demo usage`: the home demo's projects with made-up token totals for every range.
 pub(super) fn demo_usage(snap: &mut Snapshot) {
     let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };
     d.limits = snap.limits.clone(); d.usage = snap.usage.clone(); d.history = Arc::new(crate::history::demo());

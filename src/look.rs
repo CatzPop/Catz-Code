@@ -915,34 +915,6 @@ pub fn orbiters(ui: &egui::Ui, c: Pos2, r: f32, cols: [Color32; 3]) {
     }
 }
 
-/// A clickable range tile (usage view): caps label, big value with a small unit, a note; `on` = the range the chart shows.
-pub fn range_tile(ui: &mut egui::Ui, w: f32, label: &str, value: &str, unit: &str, note: &str, on: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 72.0), Sense::click());
-    if !ui.is_rect_visible(rect) { return resp; }
-    let hovered = resp.hovered();
-    let p = ui.painter().clone();
-    if on {
-        gradient_rrect(&p, rect, 12.0, alpha(*ACCENT, 0.22), alpha(*ACCENT, 0.05));
-        p.rect_stroke(rect, 12.0, Stroke::new(1.0, alpha(*ACCENT2, 0.6)), egui::StrokeKind::Inside);
-    } else {
-        p.rect(rect, 12.0, white(if hovered { 0.06 } else { 0.035 }), Stroke::new(1.0, if hovered { LINE2 } else { LINE }), egui::StrokeKind::Inside);
-    }
-    if hovered { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    let mut job = egui::text::LayoutJob::default();
-    job.append(&label.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(10.0), color: if on { *ACCENT2 } else { *DIM }, extra_letter_spacing: 0.9, ..Default::default() });
-    let lg = ui.fonts_mut(|f| f.layout_job(job));
-    p.galley(rect.left_top() + Vec2::new(12.0, 9.0), lg, *DIM);
-    let vg = p.layout_no_wrap(value.to_string(), bold(21.0), *TEXT);
-    let vw = vg.size().x;
-    p.galley(rect.left_top() + Vec2::new(12.0, 23.0), vg, *TEXT);
-    p.text(rect.left_top() + Vec2::new(12.0 + vw + 3.0, 45.0), egui::Align2::LEFT_BOTTOM, unit, FontId::proportional(12.0), *DIM);
-    let mut job = egui::text::LayoutJob::single_section(note.to_string(), egui::TextFormat { font_id: FontId::proportional(11.0), color: *DIM2, ..Default::default() });
-    job.wrap = egui::text::TextWrapping { max_width: w - 20.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    let ng = ui.fonts_mut(|f| f.layout_job(job));
-    p.galley(rect.left_top() + Vec2::new(12.0, 51.0), ng, *DIM2);
-    resp
-}
-
 /// Bar chart (usage view): one series, bars from a baseline with rounded tops, recessive gridlines,
 /// thinned x labels, a tooltip per bar (`(label, tooltip, value)`; `fmt` formats the axis). The last bar is the current period.
 pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)], height: f32, fmt: fn(u64) -> String) {

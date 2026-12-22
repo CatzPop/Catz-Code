@@ -79,14 +79,12 @@ pub struct Split {
 }
 
 /// One row of a split: a project, a model, or what fits neither ("Everything else", "Unknown", "Before Dec 2026").
-#[allow(dead_code)] // `project`: see `Split`
 #[derive(Clone, Default, Debug)]
 pub struct Part { pub name: String, /** its path in `Snapshot::projects`; None for models and the rows without a project */ pub project: Option<String>, pub w: Window }
 
 /// What a chart or list shows of some totals: every kind of token, or only what Claude wrote.
 pub fn amount(w: &Window, all: bool) -> u64 { if all { w.input + w.output + w.cache_read + w.cache_write } else { w.output } }
 
-#[allow(dead_code)] // the rows are drawn by board step 3.9 (usage view)
 impl Split {
     /// Count tokens written in `dir` (a `line_dir`) by `model`; "" = not known.
     pub fn add(&mut self, dir: &str, model: &str, w: &Window) {
