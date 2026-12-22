@@ -103,7 +103,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     snap.board_auto.checks.clear();
     if which == "board" {
         use crate::{board::{CheckPhase as P, StepCheck}, gate::{Attempt, CheckResult, Outcome}};
-        let mk = |phase, effort: &str, fixes, retries, result: Option<CheckResult>| StepCheck { phase, attempt: Attempt { effort: Some(effort.into()), model: None, fixes, reruns: 0, asks: 0 }, retries, command: "cargo test".into(), result, at: now_ms() };
+        let mk = |phase, effort: &str, fixes, retries, result: Option<CheckResult>| StepCheck { phase, attempt: Attempt { effort: Some(effort.into()), model: None, fixes, reruns: 0, asks: 0, resumes: 0 }, retries, command: "cargo test".into(), result, at: now_ms() };
         let fail = CheckResult { outcome: Outcome::Exited(101), tail: "running 12 tests\ntest enemy::wave_speed ... FAILED\n\nfailures:\n    enemy::wave_speed\n\nthread 'enemy::wave_speed' panicked at src/enemy.rs:48:9:\nassertion `left == right` failed\n  left: 1.0\n right: 1.6".into(), files: vec!["src/enemy.rs".into()] };
         let ok = CheckResult { outcome: Outcome::Exited(0), tail: "test result: ok. 12 passed".into(), files: vec![] };
         snap.board_auto.checks.insert(p.clone(), HashMap::from([(1002, mk(P::Running, "high", 0, 0, None)), (1005, mk(P::Fixing, "medium", 1, 0, Some(fail.clone()))), (1006, mk(P::Paused(format!("{}its last message says the wave timer is still a stub", crate::gate::REVIEW_SAYS)), "xhigh", 0, 0, None)), (1001, mk(P::Passed, "medium", 0, 0, Some(ok))),

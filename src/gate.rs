@@ -300,17 +300,18 @@ pub fn next_rung(effort: Option<&str>, model: Option<&str>) -> Option<(String, O
 
 /// The chat's current attempt at a step. A retry starts a new attempt with no fix rounds used.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Attempt { pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32, /** times the reviewer's doubt went back to the chat (`Action::Ask`) */ pub asks: u32 }
+pub struct Attempt { pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32, /** times the reviewer's doubt went back to the chat (`Action::Ask`) */ pub asks: u32, /** times in a row the chat was told to carry on after an API error (`Action::Resume`); a turn that ends normally starts the count again */ pub resumes: u32 }
 
 impl Attempt {
-    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0, asks: 0 } }
+    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0, asks: 0, resumes: 0 } }
     /// Record what `decide` said once it has been carried out.
     pub fn apply(&mut self, a: &Action) {
         match a {
             Action::Fix { .. } => { self.fixes += 1; self.reruns = 0; }
-            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; self.reruns = 0; self.asks = 0; }
+            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; self.reruns = 0; self.asks = 0; self.resumes = 0; }
             Action::Recheck => self.reruns += 1,
             Action::Ask { .. } => self.asks += 1,
+            Action::Resume => self.resumes += 1,
             Action::Done | Action::WaitForSiblings | Action::Pause { .. } => {}
         }
     }
@@ -323,6 +324,17 @@ pub enum End {
     Finished,
     /// It stopped early or crashed (no result, an error, gave up): the check isn't run, the step is retried one level up.
     StoppedEarly,
+    /// Its turn stopped on an API error (server error, overloaded, no network): the same chat carries on where it was.
+    ApiError,
+    /// Its turn stopped because Claude Code isn't logged in: nothing gets further before the user logs in.
+    LoginNeeded,
+}
+
+impl End {
+    /// How a chat that failed ended, by the API error its transcript stops on (`Summary::api_error`: kind, message; None = it doesn't).
+    pub fn of_failed(api_error: Option<&(String, String)>) -> End {
+        match api_error { None => End::StoppedEarly, Some((kind, _)) if kind == "authentication_failed" => End::LoginNeeded, Some(_) => End::ApiError }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -338,6 +350,8 @@ pub enum Action {
     Ask { prompt: String },
     /// Start the step again (new chat) at this effort/model.
     Retry { effort: String, model: Option<String> },
+    /// Tell the same chat to carry on from where it stopped (an API error ended its turn). Uses no fix round (`Attempt::resumes` counts it).
+    Resume,
     /// Stop automation on this step for the user.
     Pause { reason: String },
     /// Run the check again as it is: the failure didn't look like any code's fault (triage said "flaky"). Uses no fix round.
@@ -402,7 +416,14 @@ pub enum Verdict {
 pub const REVIEW_SAYS: &str = "the reviewer says: ";
 
 pub fn decide(i: &Input) -> Action {
-    if i.end == End::StoppedEarly { return escalate(i.attempt, "stopped early"); }
+    match i.end {
+        End::Finished => {}
+        End::StoppedEarly => return escalate(i.attempt, "stopped early"),
+        // Neither is the step's difficulty: a new chat one level up would throw its work away and stop on the same error.
+        End::ApiError if i.attempt.resumes < MAX_RESUMES => return Action::Resume,
+        End::ApiError => return Action::Pause { reason: "its chat keeps stopping on an API error; use \"Retry\" to go on in the same chat when that is over".into() },
+        End::LoginNeeded => return Action::Pause { reason: "its chat stopped because Claude Code isn't logged in; log in, then use \"Retry\" to go on in the same chat".into() },
+    }
     let Some(r) = i.result else { return reviewed(i) };
     if r.passed() { return reviewed(i); }
     if let Outcome::NotStarted(why) = &r.outcome { return Action::Pause { reason: format!("the check could not run: {why}") }; }
@@ -416,6 +437,9 @@ pub fn decide(i: &Input) -> Action {
     if i.attempt.fixes < MAX_FIX_ROUNDS { return Action::Fix { prompt: fix_prompt(i.command, r, i.attempt.fixes + 1) }; }
     escalate(i.attempt, "the check still fails after the fixes")
 }
+
+/// A chat that stops on an API error is told to carry on this many times in a row before the step waits for the user.
+pub const MAX_RESUMES: u32 = 3;
 
 /// The reviewer's doubt goes back to the step's chat this many times (per attempt) before the step waits for the user.
 pub const MAX_ASKS: u32 = 1;
@@ -515,14 +539,14 @@ mod tests {
         // A failing check is the chat's to fix first: the reviewer isn't what decides.
         assert!(matches!(with(Some(&bad), &Verdict::Done), Action::Fix { .. }));
         // A review costs no fix round and doesn't climb the ladder.
-        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0 };
+        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
         assert_eq!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::Finished, Some(&ok), &top, None, false) }), Action::Done);
         assert!(matches!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::StoppedEarly, None, &a, None, false) }), Action::Retry { .. }));
     }
 
     #[test]
     fn a_doubt_goes_back_to_the_chat_once_before_the_step_waits_for_the_user() {
-        let mut a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0 };
+        let mut a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
         let (ok, bad, doubt) = (res(Outcome::Exited(0), &[]), failed(&["src/a.rs"]), Verdict::Doubt("never says the tiers were done".into()));
         let with = |a: &Attempt, r: Option<&CheckResult>| decide(&Input { verdict: Some(&doubt), ..input(End::Finished, r, a, None, false) });
         // The first doubt is the chat's to answer, at any effort and with every fix round used: it costs neither.
@@ -581,6 +605,24 @@ mod tests {
     }
 
     #[test]
+    fn an_api_error_carries_on_in_the_same_chat_a_few_times_then_pauses() {
+        let e = |k: &str| End::of_failed(Some(&(k.to_string(), "text".to_string())));
+        assert_eq!((e("server_error"), e("unknown"), e("authentication_failed"), End::of_failed(None)), (End::ApiError, End::ApiError, End::LoginNeeded, End::StoppedEarly));
+        let mut a = Attempt::new(Some("low"), None);
+        for n in 1..=MAX_RESUMES {
+            let act = decide(&input(End::ApiError, None, &a, None, false));
+            assert_eq!(act, Action::Resume, "try {n}");
+            a.apply(&act);
+        }
+        assert_eq!((a.resumes, a.fixes, a.effort.as_deref()), (MAX_RESUMES, 0, Some("low")), "same attempt, no fix round used");
+        assert!(matches!(decide(&input(End::ApiError, None, &a, None, false)), Action::Pause { .. }), "never a new chat");
+        // A login error waits for the user at once; a new attempt gets its tries back.
+        assert!(matches!(decide(&input(End::LoginNeeded, None, &Attempt::new(Some("low"), None), None, false)), Action::Pause { .. }));
+        a.apply(&Action::Retry { effort: "medium".into(), model: None });
+        assert_eq!(a.resumes, 0);
+    }
+
+    #[test]
     fn whole_ladder_ends_on_opus_then_pauses() {
         let mut a = Attempt::new(Some("low"), Some("sonnet"));
         let mut seen = vec![];
@@ -599,7 +641,7 @@ mod tests {
 
     #[test]
     fn exhausted_fixes_at_the_top_pause() {
-        let a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0 };
+        let a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
         let bad = failed(&[]);
         let act = decide(&input(End::Finished, Some(&bad), &a, None, false));
         let Action::Pause { reason } = act else { panic!("{act:?}") };

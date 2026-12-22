@@ -75,7 +75,7 @@ pub(super) fn check_to_json(c: &crate::board::StepCheck) -> Value {
     use crate::board::CheckPhase as P;
     use crate::gate::Outcome as O;
     let (phase, reason) = match &c.phase { P::Running => ("running", ""), P::Queued => ("queued", ""), P::Reviewing => ("reviewing", ""), P::Fixing => ("fixing", ""), P::Retrying => ("retrying", ""), P::Waiting => ("waiting", ""), P::Passed => ("passed", ""), P::Paused(r) => ("paused", r.as_str()) };
-    let mut v = json!({ "phase": phase, "reason": reason, "effort": c.attempt.effort, "model": c.attempt.model, "fixes": c.attempt.fixes, "reruns": c.attempt.reruns, "asks": c.attempt.asks, "retries": c.retries, "command": c.command, "at": c.at });
+    let mut v = json!({ "phase": phase, "reason": reason, "effort": c.attempt.effort, "model": c.attempt.model, "fixes": c.attempt.fixes, "reruns": c.attempt.reruns, "asks": c.attempt.asks, "resumes": c.attempt.resumes, "retries": c.retries, "command": c.command, "at": c.at });
     if let Some(r) = &c.result {
         let (o, code, msg) = match &r.outcome { O::Exited(n) => ("exited", *n, String::new()), O::TimedOut => ("timeout", 0, String::new()), O::NotStarted(m) => ("notstarted", 0, m.clone()) };
         // A passed check's output is of no use any more.
@@ -101,7 +101,7 @@ pub(super) fn check_from_json(v: &Value) -> Option<crate::board::StepCheck> {
     let s = |k: &str| vstr(v, k).filter(|x| !x.is_empty());
     Some(crate::board::StepCheck {
         phase, retries: v["retries"].as_u64().unwrap_or(0) as u32, command: vstr(v, "command").unwrap_or("").to_string(), result, at: v["at"].as_f64().unwrap_or(0.0),
-        attempt: crate::gate::Attempt { effort: s("effort").map(Into::into), model: s("model").map(Into::into), fixes: v["fixes"].as_u64().unwrap_or(0) as u32, reruns: v["reruns"].as_u64().unwrap_or(0) as u32, asks: v["asks"].as_u64().unwrap_or(0) as u32 },
+        attempt: crate::gate::Attempt { effort: s("effort").map(Into::into), model: s("model").map(Into::into), fixes: v["fixes"].as_u64().unwrap_or(0) as u32, reruns: v["reruns"].as_u64().unwrap_or(0) as u32, asks: v["asks"].as_u64().unwrap_or(0) as u32, resumes: v["resumes"].as_u64().unwrap_or(0) as u32 },
     })
 }
 

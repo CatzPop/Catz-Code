@@ -58,6 +58,13 @@ pub(super) fn heading_text(board: &crate::board::Board, id: u32, mark: char) -> 
     match board.feature_of(id) { Some(f) => format!("`## [{mark}] {}.` (the one under `# Feature {}`)", id % 1000, f.num), None => format!("`## [{mark}] {id}.`") }
 }
 
+/// The message that sends a step's own chat on from where it stopped (the board's "Retry"; `gate::Action::Resume`).
+fn carry_on_text(board: &crate::board::Board, step: &crate::board::Step) -> String {
+    let id = step.id;
+    let what = if board.feature_of(id).is_some() { format!("{}: {}", board.step_label(id), step.title) } else { step.title.clone() };
+    format!("Carry on with board step {} ({what}) from where you stopped. {} {}", board.step_ref(id), done_clause(board, id), crate::board::UNFINISHED)
+}
+
 /// What a step's chat is told about finishing: with a check the dashboard marks the step done once it passes, else the chat marks it.
 pub(super) fn done_clause(board: &crate::board::Board, id: u32) -> String { done_clause_j(board, id, judge_on()) }
 /// `done_clause` with the reviewer on or off (`judge`): with it no chat ticks its own step off, and its last message is what gets read.
@@ -301,6 +308,11 @@ impl Backend {
         let judge = !boards.is_empty() && judge_on();
         // A board that is there but couldn't be read yet (locked at the start) keeps the gates and the queue loaded for it.
         let unread = self.boards.lock().unwrap().unread();
+        // How each step chat that failed ended (before the lock; the summaries `build_state` just made).
+        let failed_ends: HashMap<&str, crate::gate::End> = chats.values().flat_map(|c| c.values()).filter(|c| c.1 == crate::board::ChatState::Failed).map(|(sid, _)| {
+            let sum = self.transcripts.lock().unwrap().summarize_ttl(sid, 8, 900, Duration::from_secs(20));
+            (sid.as_str(), crate::gate::End::of_failed(sum.as_ref().and_then(|x| x.api_error.as_ref())))
+        }).collect();
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k) || unread.contains(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
@@ -328,7 +340,7 @@ impl Backend {
                     crate::board::AutoAct::Continue(id) => continues.push((path.clone(), id)),
                 }
             }
-            // Chats that just finished: their check runs, or (stopped early) the step is retried one level up.
+            // Chats that just finished: their check runs, or (stopped early) the step is retried one level up; after an API error the same chat goes on.
             let states: HashMap<u32, crate::board::ChatState> = chats.get(path).map(|c| c.iter().map(|(id, x)| (*id, x.1)).collect()).unwrap_or_default();
             let before = m.gates.clone();
             for g in crate::board::gate_look_j(m, b, &states, on.contains_key(path), judge, now) {
@@ -343,7 +355,9 @@ impl Backend {
                     // `Checks: shared`: the check waits its turn (a step that waits for a fix in another step: until that one is asked for too).
                     crate::board::GateAct::Check { .. } if b.shared_checks && !command.trim().is_empty() => m.shared_ask(id, &ctx, &states, now),
                     crate::board::GateAct::Check { .. } => { m.gate_begin(id, &ctx, now); gate_work.push(GateWork::Check { project: path.clone(), id, command: command.clone() }); }
-                    crate::board::GateAct::Stopped(_) => { let action = m.gate_decide(id, crate::gate::End::StoppedEarly, None, &ctx, now); gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
+                    crate::board::GateAct::Stopped(_) => {
+                        let end = chats.get(path).and_then(|c| c.get(&id)).and_then(|c| failed_ends.get(c.0.as_str())).copied().unwrap_or(crate::gate::End::StoppedEarly);
+                        let action = m.gate_decide(id, end, None, &ctx, now); gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
                 }
             }
             // What the gate decided and couldn't carry out (BOARD.md was locked or malformed) is tried again.
@@ -777,7 +791,7 @@ impl Backend {
         let board = match gate_board(project, id) { Ok(Some(b)) => b, Ok(None) => return None, Err(e) => return Some((merged, e)) };
         let step = board.step(id)?;
         // The plan limit holds every new start and every message the gate would send: the step waits for the user instead.
-        if matches!(action, A::Fix { .. } | A::Ask { .. } | A::Retry { .. }) && self.board_pause_now().is_some() {
+        if matches!(action, A::Fix { .. } | A::Ask { .. } | A::Resume | A::Retry { .. }) && self.board_pause_now().is_some() {
             // (A doubt that was never sent isn't used up: "Re-run check" asks the chat then.)
             if matches!(action, A::Ask { .. }) { if let Some(g) = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| m.gates.get_mut(&id)) { g.attempt.asks = g.attempt.asks.saturating_sub(1); } }
             self.board_gate_pause(project, &board, id, "the plan limit is nearly used up; use \"Fix it\" or \"Re-run check\" when it has reset");
@@ -815,6 +829,15 @@ impl Backend {
                 match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(&step_run_dir(project, id)), None, None, vec![], None, false)) {
                     None => self.board_gate_pause(project, &board, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
                     Some(Err(e)) => self.board_gate_pause(project, &board, id, &format!("the fix could not be sent: {e}")),
+                    Some(Ok(_)) => {}
+                }
+            }
+            // An API error ended its turn: the same chat goes on, with what "Retry" on the board would send it.
+            A::Resume => {
+                let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
+                match session.map(|sid| self.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&step_run_dir(project, id)), None, None, vec![], None, false)) {
+                    None => self.board_gate_pause(project, &board, id, "its chat stopped on an API error and isn't listed any more, so there is nobody to tell to carry on"),
+                    Some(Err(e)) => self.board_gate_pause(project, &board, id, &format!("its chat stopped on an API error and could not be told to carry on: {e}")),
                     Some(Ok(_)) => {}
                 }
             }
@@ -1028,9 +1051,7 @@ impl Backend {
             let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
             match session {
                 Some(sid) => {
-                    let what = if board.feature_of(id).is_some() { format!("{}: {}", board.step_label(id), step.title) } else { step.title.clone() };
-                    let text = format!("Carry on with board step {} ({what}) from where you stopped. {} {}", board.step_ref(id), done_clause(&board, id), crate::board::UNFINISHED);
-                    match b.chat_send_now(Some(&sid), &text, &[], Some(&step_run_dir(&project, id)), None, None, vec![], None, false) {
+                    match b.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&step_run_dir(&project, id)), None, None, vec![], None, false) {
                         Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
                         Err(e) => b.toast(e, true),
                     }

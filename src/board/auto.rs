@@ -369,7 +369,7 @@ pub enum CheckPhase {
     Reviewing,
     /// The check failed and the fix prompt went to the step's chat.
     Fixing,
-    /// The step was started again, one level up.
+    /// The step was started again, one level up, or its chat was told to carry on after an API error (`Attempt::resumes` > 0).
     Retrying,
     /// The failure points outside the step's files: waits for the other chats in the project, then checks again.
     Waiting,
@@ -406,7 +406,7 @@ pub struct StepCheck {
 pub enum GateAct {
     /// Run this step's check, then `AutoMem::gate_decide`.
     Check { id: u32, command: String },
-    /// The chat stopped early: `AutoMem::gate_decide` with `End::StoppedEarly` (no check runs).
+    /// The chat stopped early: `AutoMem::gate_decide` with the end its transcript tells (`End::of_failed`; no check runs).
     Stopped(u32),
 }
 
@@ -445,6 +445,8 @@ impl AutoMem {
         use crate::gate::Action;
         let siblings_busy = self.siblings_busy;
         let g = self.gate_entry(id, ctx, now);
+        // Its turn got to the end: an API error after this is the first in a row again.
+        if end == crate::gate::End::Finished { g.attempt.resumes = 0; }
         let act = crate::gate::decide(&crate::gate::Input { end, result: result.as_ref(), attempt: &g.attempt, files: ctx.files, siblings_busy, command: ctx.command, verdict, triage });
         if result.is_some() { g.result = result; }
         g.attempt.apply(&act);
@@ -456,6 +458,7 @@ impl AutoMem {
             Action::WaitForSiblings => CheckPhase::Waiting,
             Action::Recheck => CheckPhase::Running,
             Action::Retry { .. } => { g.retries += 1; CheckPhase::Retrying }
+            Action::Resume => CheckPhase::Retrying,
             Action::Pause { reason } => CheckPhase::Paused(reason.clone()),
         };
         act
@@ -633,7 +636,7 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
                 if mem.worked.insert(s.id) { if s.status == Status::Done { mem.follow.insert(s.id); } else { mem.follow.remove(&s.id); } }
                 mem.fin.remove(&s.id);
                 // The user is working on a step that was paused for them: it gets its fix rounds again.
-                if let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Paused(_))) { g.phase = CheckPhase::Fixing; g.attempt.fixes = 0; g.at = now; }
+                if let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Paused(_))) { g.phase = CheckPhase::Fixing; g.attempt.fixes = 0; g.attempt.resumes = 0; g.at = now; }
             }
             Some(c @ (C::Finished | C::Failed)) if mem.worked.contains(&s.id) => {
                 let since = *mem.fin.entry(s.id).or_insert(now);
@@ -644,7 +647,9 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
                 if s.status == Status::Todo || mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing) || (g.phase == CheckPhase::Passed && s.status == Status::Done)) { continue; }
                 match c {
                     // A worktree step always goes through the gate: with no check it passes at once, and the merge is what follows. So does every step when there is a reviewer.
-                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree || (judge && !mem.follow.contains(&s.id)) { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
+                    C::Finished => if let Some(cmd) = b.check_for(s.id) { acts.push(GateAct::Check { id: s.id, command: cmd.to_string() }); } else if s.worktree || (judge && !mem.follow.contains(&s.id)) { acts.push(GateAct::Check { id: s.id, command: String::new() }); }
+                        // Nothing follows: a fix or retry that was on it is over, and the step no longer in the dashboard's hands.
+                        else if mem.gates.get(&s.id).is_some_and(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)) { mem.gates.remove(&s.id); },
                     _ => if auto && s.status != Status::Done { acts.push(GateAct::Stopped(s.id)); },
                 }
             }
@@ -1002,6 +1007,48 @@ mod shared_tests {
         m.gate_pause(1, "why", 2.0);
         auto_step(&mut m, &b, &t, true, None, false, 1e3);
         assert!(!started(auto_step(&mut m, &b, &t, true, None, false, 1e3 + ADVANCE_SETTLE_MS)).contains(&2));
+    }
+
+    /// An API error in a step's chat, over and over: the same chat carries on, the count is of errors in a row, and the user starts it afresh.
+    #[test]
+    fn api_errors_in_a_row_are_counted_until_a_turn_ends_normally() {
+        use {crate::gate::{Action, End, MAX_RESUMES}, ChatState as C};
+        let b = parse("# Board: t\nCheck: cargo test\n\n## [~] 1. one\nFiles: a.rs\n");
+        let one = |c: C| std::collections::HashMap::from([(1u32, c)]);
+        let c = ctx("cargo test");
+        // The chat works, then looks `end` long enough: what the look says.
+        let turn = |m: &mut AutoMem, end: C, now: f64| { gate_look(m, &b, &one(C::Busy), true, now); gate_look(m, &b, &one(end), true, now + 1.0); gate_look(m, &b, &one(end), true, now + 1.0 + GATE_SETTLE_MS) };
+        let mut m = AutoMem::default();
+        for i in 0..MAX_RESUMES {
+            assert_eq!(turn(&mut m, C::Failed, i as f64 * 1e5), [GateAct::Stopped(1)]);
+            assert_eq!(m.gate_decide(1, End::ApiError, None, &c, 0.0), Action::Resume);
+            assert_eq!((phase(&m, 1), m.gates[&1].retries), (CheckPhase::Retrying, 0), "no level up");
+        }
+        // It got through once: the next error counts from the start.
+        let mut ok = m.clone();
+        assert!(matches!(turn(&mut ok, C::Finished, 1e6).as_slice(), [GateAct::Check { .. }]));
+        assert!(matches!(ok.gate_decide(1, End::Finished, Some(bad()), &c, 1e6), Action::Fix { .. }));
+        assert_eq!(ok.gate_decide(1, End::ApiError, None, &c, 1e6), Action::Resume);
+        assert_eq!(ok.gates[&1].attempt.resumes, 1);
+        // It didn't: the step waits for the user, whose "Retry" gives it its tries back.
+        turn(&mut m, C::Failed, 1e6);
+        assert!(matches!(m.gate_decide(1, End::ApiError, None, &c, 1e6), Action::Pause { .. }));
+        turn(&mut m, C::Failed, 2e6);
+        assert_eq!(m.gate_decide(1, End::ApiError, None, &c, 2e6), Action::Resume);
+    }
+
+    /// With no check and no reviewer nothing follows a chat that carried on and finished: the step is the user's to look at, not "in hand".
+    #[test]
+    fn a_resumed_chat_with_nothing_to_check_leaves_no_gate_behind() {
+        use {crate::gate::End, ChatState as C};
+        let b = parse("# Board: t\n\n## [~] 1. one\nFiles: a.rs\n");
+        let one = |c: C| std::collections::HashMap::from([(1u32, c)]);
+        let mut m = AutoMem::default();
+        m.gate_decide(1, End::ApiError, None, &ctx(""), 0.0);
+        gate_look(&mut m, &b, &one(C::Busy), true, 1.0);
+        gate_look(&mut m, &b, &one(C::Finished), true, 2.0);
+        assert!(gate_look(&mut m, &b, &one(C::Finished), true, 2.0 + GATE_SETTLE_MS).is_empty());
+        assert!(!check_pending(TaskState::Check, m.gates.get(&1)));
     }
 
     /// A step held by a check that starts and ends within the settle time of another look waits the whole settle time again.
