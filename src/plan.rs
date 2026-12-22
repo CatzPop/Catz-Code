@@ -99,10 +99,29 @@ impl Plans {
 
     /// A damaged file is moved aside; one that can't be read now is marked (`util::set_unread`): no save writes over it.
     pub fn load(file: &Path) -> Plans {
-        let mut p: Plans = crate::util::load_or_mark_json(file, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed), |v| serde_json::from_value(v).ok());
-        let top = p.projects.values().flat_map(|m| m.values()).flatten().map(|x| x.id).max().unwrap_or(0);
-        p.next_id = p.next_id.max(top);
-        p
+        crate::util::load_or_mark_json(file, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed), Plans::parse)
+    }
+    /// None = not a plans file (damaged).
+    pub fn parse(v: serde_json::Value) -> Option<Plans> {
+        let mut p: Plans = serde_json::from_value(v).ok()?;
+        p.next_id = p.next_id.max(p.ids().max().unwrap_or(0));
+        Some(p)
+    }
+    fn ids(&self) -> impl Iterator<Item = u32> + '_ { self.projects.values().flat_map(|m| m.values()).flatten().map(|x| x.id) }
+
+    /// The file, read late, goes under what this run made: its parts come first in their area. Where ids clash the file's part gets a
+    /// fresh one: this run's ids may be in use (a click on its way), the file's were never shown. No part is dropped, also above `MAX_PARTS`.
+    pub fn merge_under(&mut self, saved: Plans) {
+        let mine: std::collections::HashSet<u32> = self.ids().collect();
+        self.next_id = self.next_id.max(saved.next_id);
+        for (project, areas) in saved.projects {
+            for (area, mut parts) in areas {
+                for p in parts.iter_mut().filter(|p| mine.contains(&p.id)) { self.next_id += 1; p.id = self.next_id; }
+                let list = self.projects.entry(project.clone()).or_default().entry(area).or_default();
+                parts.append(list);
+                *list = parts;
+            }
+        }
     }
 
     /// tmp + rename; `passive` (selftests, `--shot` copies) never writes.
@@ -198,6 +217,34 @@ mod tests {
         drop(held);
         l.save(&f, false);
         assert_eq!(serde_json::from_slice::<Plans>(&std::fs::read(&f).unwrap()).unwrap(), s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Locked at the start, free later (`load_unread_files`).
+    #[test]
+    fn locked_file_comes_back_under_the_new_parts() {
+        let d = std::env::temp_dir().join(format!("plan-late-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("plans.json");
+        let mut s = Plans::default();
+        for (a, t) in [("A", "old 1"), ("A", "old 2"), ("B", "old 3")] { s.add_part(P, a, t).unwrap(); }
+        s.save(&f, false);
+        let held = crate::util::hold_locked(&f);
+        let mut l = Plans::load(&f);
+        let new = l.add_part(P, "A", "new").unwrap();
+        l.add_part("D:/other", "", "own").unwrap();
+        l.save(&f, false);
+        drop(held);
+        l.merge_under(crate::util::load_saved_json(&f, 1, false, Plans::parse).unwrap().unwrap());
+        crate::util::set_unread(&f, false);
+        l.save(&f, false);
+        let mut r = Plans::load(&f);
+        let titles = |r: &Plans, p: &str, a: &str| r.parts(p, a).iter().map(|x| x.title.clone()).collect::<Vec<_>>();
+        assert_eq!((titles(&r, P, "A"), titles(&r, P, "B"), titles(&r, "D:/other", "")), (vec!["old 1".into(), "old 2".into(), "new".to_string()], vec!["old 3".to_string()], vec!["own".to_string()]));
+        assert_eq!(r.parts(P, "A")[2].id, new, "this run's id stays");
+        let next = r.add_part(P, "A", "later").unwrap();
+        let ids: Vec<u32> = r.ids().collect();
+        assert_eq!((ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.iter().max()), (6, Some(&next)), "{ids:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

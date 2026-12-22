@@ -383,6 +383,8 @@ pub struct Backend {
     turn_states: Mutex<TurnStates>,
     /// Unfiled chats whose area word match (`Topics::suggest`) found nothing, by a hash of what it read; forgotten every few minutes.
     no_area_match: Mutex<(Instant, HashMap<String, u64>)>,
+    /// Step chats started while `topics.json` couldn't be read: filed once it is (`file_late_steps`).
+    late_filing: Mutex<Vec<state::LateFiling>>,
     /// The optional helpers' answers and their one queue (`backend/chats.rs` `Extras`).
     extras: Mutex<Extras>,
     fable: Mutex<(bool, Option<String>, f64)>, // running, error, last try
@@ -503,6 +505,7 @@ impl Backend {
             titles: Mutex::new(Titles { mine: saved(titles_file()), ..Default::default() }),
             turn_states: Mutex::new(TurnStates::from_json(&saved(turn_states_file()))),
             no_area_match: Mutex::new((Instant::now(), HashMap::new())),
+            late_filing: Mutex::new(vec![]),
             extras: Mutex::new(Extras::from_json(&saved(notes_file()))),
             fable: Mutex::new((false, None, 0.0)),
             logs: Mutex::new(None),
@@ -712,7 +715,7 @@ impl Backend {
                 let poked = rx.recv_timeout(Duration::from_millis(250)).is_ok();
                 while rx.try_recv().is_ok() {}
                 if b.quitting.load(Ordering::Relaxed) { return; }
-                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); prof.0.time("links+areas", || { b.links_tick(); if projects_known() { b.areas_tick(); } }); }
+                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); prof.0.time("links+areas", || { b.links_tick(); if projects_known() && topics_known() { b.areas_tick(); } }); }
                 let every = if b.fast_poll() { 1500 } else { 4000 };
                 if poked || last_full.elapsed() >= Duration::from_millis(every) {
                     if poked { prof.1 += 1; } else { prof.2 += 1; }
@@ -787,7 +790,14 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
         self.job(move |s| {
-            let r = { let mut g = s.topics.lock().unwrap(); let mut t = (**g).clone(); let r = f(&mut t); if r.is_ok() { *g = Arc::new(t); } r };
+            let r = {
+                let mut g = s.topics.lock().unwrap();
+                let mut t = (**g).clone();
+                // A rename, move or delete also moves the chats and plan parts below it: not while the saved areas or plans are missing here.
+                let r = match f(&mut t) { Ok(Some(_)) if !topics_known() || is_unread(&plans_file()) => Err("The saved areas and plans can't be read yet. Try again in a moment.".to_string()), r => r };
+                if r.is_ok() { *g = Arc::new(t); }
+                r
+            };
             match r {
                 Ok(remap) => { s.save_topics(); if let Some(r) = remap { s.apply_topic_remap(&project, &r); } s.feed_key.lock().unwrap().clear(); s.poke(); s.wake(); }
                 Err(e) => s.toast(e, true),

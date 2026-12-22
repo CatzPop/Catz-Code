@@ -147,6 +147,10 @@ impl Links {
     }
 
     // ---- persistence ----
+    /// The file, read late, goes under what this run made: a pair that is in both stays as it is here.
+    pub fn merge_under(&mut self, saved: Links) {
+        for l in saved.links { if l.a != l.b && self.find(&l.a, &l.b).is_none() { self.links.push(l); } }
+    }
     pub fn to_json(&self) -> Value {
         json!({ "links": self.links.iter().map(|l| json!({ "a": l.a, "b": l.b, "budget": l.budget, "maxBudget": l.max_budget, "created": l.created_ms })).collect::<Vec<_>>() })
     }
@@ -335,6 +339,29 @@ mod tests {
         drop(held);
         l.save(&p, false);
         assert_eq!(std::fs::read(&p).unwrap(), old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Locked at the start, free later (`load_unread_files`).
+    #[test]
+    fn locked_file_comes_back_under_the_new_links() {
+        let dir = std::env::temp_dir().join(format!("links-late-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("links.json");
+        let mut old = two(); old.add("x", "y", 1.0).unwrap(); old.links[0].budget = 0;
+        old.save(&p, false);
+        let held = crate::util::hold_locked(&p);
+        let mut l = Links::load(&p);
+        l.add("c", "d", 2.0).unwrap(); l.add("b", "a", 2.0).unwrap();
+        l.save(&p, false);
+        drop(held);
+        l.merge_under(Links::from_json(&crate::util::load_saved(&p, 1, false).unwrap().unwrap()));
+        crate::util::set_unread(&p, false);
+        l.save(&p, false);
+        let r = Links::load(&p);
+        assert_eq!(r.links.len(), 3);
+        assert!(r.find("c", "d").is_some() && r.find("x", "y").is_some());
+        assert_eq!(r.find("a", "b").unwrap().budget, DEFAULT_BUDGET, "a pair made again now is the new one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

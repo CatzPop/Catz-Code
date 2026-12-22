@@ -436,6 +436,8 @@ pub fn area_chat(snap: &Snapshot, project: &str, area: &str) -> Option<String> {
         .max_by(|a, b| a.last_ts.max(a.started_at).total_cmp(&b.last_ts.max(b.started_at))).map(|s| s.session_id.clone())
 }
 
+/// A step chat to file once `topics.json` could be read: what `file_step_chat` was called with.
+pub(super) struct LateFiling { project: String, step: crate::board::Step, stage: String, sid: String, remapped: Option<String> }
 
 impl Backend {
     /// Name and project of a chat, for the "from chat X (project Y)" label.
@@ -471,7 +473,8 @@ impl Backend {
         let dir = crate::links::inbox_dir(&data_dir());
         let now = now_ms();
         // File reads/deletes and the chat locks (busy check) happen outside the links lock.
-        let files = if dir.exists() { read_inbox(&dir) } else { vec![] };
+        // While links.json can't be read every message would be refused as "not linked" and lost: they wait in the inbox.
+        let files = if dir.exists() && !is_unread(&links_file()) { read_inbox(&dir) } else { vec![] };
         let ((queued, refused), targets) = { let mut l = self.links.lock().unwrap(); (enqueue_inbox(&mut l, &files, now), l.queued_to()) };
         for (f, _) in &files { let _ = fs::remove_file(f); }
         let busy: HashMap<String, Option<bool>> = targets.into_iter().map(|t| { let b = self.chat_busy(&t); (t, b) }).collect();
@@ -528,8 +531,14 @@ impl Backend {
     }
 
     /// File a chat started for a board step (under its new id `sid` and, once init remapped it, `remapped`).
+    /// While `topics.json` can't be read it waits for it (`file_late_steps`).
     pub(super) fn file_step_chat(&self, project: &str, step: &crate::board::Step, stage: &str, sid: &str, remapped: Option<&str>) {
-        let (area, from_line) = self.topics.lock().unwrap().step_area(project, step.area.as_deref(), stage);
+        let (area, from_line) = {
+            let t = self.topics.lock().unwrap();
+            // Under the tree's lock, as the late read lets the mark go: nothing is queued after the queue was emptied.
+            if !topics_known() { self.late_filing.lock().unwrap().push(LateFiling { project: project.into(), step: step.clone(), stage: stage.into(), sid: sid.into(), remapped: remapped.map(Into::into) }); return; }
+            t.step_area(project, step.area.as_deref(), stage)
+        };
         self.file_chat(sid, project, &area);
         if let Some(n) = remapped { self.file_chat(n, project, &area); }
         if !from_line {
@@ -537,6 +546,16 @@ impl Backend {
             // Filed by a guess: with the helpers on, the model may still move it to the area that fits (`build_state`).
             chat_meta_set(sid, json!({ "topicGuess": true }));
             if let Some(n) = remapped { chat_meta_set(n, json!({ "topicGuess": true })); }
+        }
+    }
+
+    /// `topics.json` is read at last: file the step chats that waited for it, except one the user has filed meanwhile.
+    pub(super) fn file_late_steps(&self) {
+        let late = std::mem::take(&mut *self.late_filing.lock().unwrap());
+        for l in late {
+            let remapped = l.remapped.or_else(|| self.phone_remap.lock().unwrap().get(&l.sid).cloned());
+            if chat_meta(remapped.as_deref().unwrap_or(&l.sid)).get("topic").is_some() { continue; }
+            self.file_step_chat(&l.project, &l.step, &l.stage, &l.sid, remapped.as_deref());
         }
     }
 
@@ -755,7 +774,8 @@ impl Backend {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let (id, project, path) = (id.to_string(), project.to_string(), crate::topics::normalize(path));
         self.job(move |s| {
-            if !path.is_empty() && !s.topics.lock().unwrap().exists(&project, &path) { s.toast("That topic doesn't exist", true); return; }
+            // (Taken as it is while the saved areas can't be read.)
+            if !path.is_empty() && { let t = s.topics.lock().unwrap(); topics_known() && !t.exists(&project, &path) } { s.toast("That topic doesn't exist", true); return; }
             chat_meta_set(&id, json!({ "topic": path, "topicProject": project, "topicGuess": false })); // the user's own choice: never refiled
             s.feed_key.lock().unwrap().clear(); s.poke(); s.wake();
         });
@@ -1119,6 +1139,7 @@ impl Backend {
         }
         let history = self.history.lock().unwrap().clone();
         let agents = boards.keys().map(|p| (p.clone(), crate::board::agents(p))).collect();
+        let topics_known = topics_known(); // before the copy: true = the copy has what the file holds
         let topics = self.topics.lock().unwrap().clone();
         let plans = self.plans.lock().unwrap().clone();
         let console = self.console_out.lock().unwrap().1.clone();
@@ -1145,7 +1166,7 @@ impl Backend {
             let mut no_match = std::mem::replace(&mut *self.no_area_match.lock().unwrap(), (Instant::now(), HashMap::new()));
             if no_match.0.elapsed() > Duration::from_secs(300) { no_match = (Instant::now(), HashMap::new()); }
             let mut candidates: HashSet<&str> = HashSet::new();
-            for s in out.iter().filter(|s| meta_known && (s.is_our_chat || !s.live) && (all_meta[&s.session_id].get("topic").is_none() || all_meta[&s.session_id]["topicGuess"] == true) && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
+            for s in out.iter().filter(|s| meta_known && topics_known && (s.is_our_chat || !s.live) && (all_meta[&s.session_id].get("topic").is_none() || all_meta[&s.session_id]["topicGuess"] == true) && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
                 let Some(key) = project_key(&projects, &s.cwd) else { continue };
                 candidates.insert(&s.session_id);
                 let title = match vstr(&all_meta[&s.session_id], "firstName").filter(|f| *f != s.name.as_str()) { Some(f) => format!("{} {f}", s.name), None => s.name.clone() }; // the first message names the chat too

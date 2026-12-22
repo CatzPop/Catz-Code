@@ -328,6 +328,21 @@ pub(super) fn chat_meta_set_many(ids: &[String], update: Value) {
 
 /// Held by a save of `kept-chats.json` from the copy to the end of the write, and by its late merge.
 static KEPT_SAVE: Mutex<()> = Mutex::new(());
+/// The same for `links.json`, `topics.json` and `plans.json`.
+static LINKS_SAVE: Mutex<()> = Mutex::new(());
+static TOPICS_SAVE: Mutex<()> = Mutex::new(());
+static PLANS_SAVE: Mutex<()> = Mutex::new(());
+/// false = `topics.json` couldn't be read yet: the tree lacks what it holds, so nothing is filed by it. Ask before copying the tree.
+pub(super) fn topics_known() -> bool { !is_unread(&topics_file()) }
+
+/// Chat ids that changed this run (old -> new, one entry per step), each with the id it has now.
+pub(super) fn renamed_ids(map: &HashMap<String, String>) -> Vec<(String, String)> {
+    map.keys().map(|old| {
+        let mut id = old;
+        for _ in 0..map.len() { match map.get(id) { Some(n) => id = n, None => break } }
+        (old.clone(), id.clone())
+    }).collect()
+}
 
 
 /// Entries only the file has go into `mine`; one that both have stays as it is in memory.
@@ -342,14 +357,12 @@ impl Backend {
     // land an older copy last; the data lock itself is only held for the copy, never across the file write.
     pub(super) fn save_links(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        static SAVE: Mutex<()> = Mutex::new(());
-        let _g = SAVE.lock().unwrap();
+        let _g = LINKS_SAVE.lock().unwrap();
         let v = self.links.lock().unwrap().to_json();
         if let Ok(s) = serde_json::to_string_pretty(&v) { let _ = write_atomic(&links_file(), s.as_bytes()); }
     }
     pub(super) fn save_plans(&self) {
-        static SAVE: Mutex<()> = Mutex::new(());
-        let _g = SAVE.lock().unwrap();
+        let _g = PLANS_SAVE.lock().unwrap();
         let p = self.plans.lock().unwrap().clone(); p.save(&plans_file(), PASSIVE.load(Ordering::Relaxed));
     }
     pub(super) fn save_kept(&self) {
@@ -359,8 +372,7 @@ impl Backend {
     }
     pub(super) fn save_topics(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        static SAVE: Mutex<()> = Mutex::new(());
-        let _g = SAVE.lock().unwrap();
+        let _g = TOPICS_SAVE.lock().unwrap();
         let t = self.topics.lock().unwrap().clone();
         if let Err(e) = t.save(&topics_file()) { self.toast(format!("Couldn't save topics: {e}"), true); }
     }
@@ -402,6 +414,8 @@ impl Backend {
     /// gathered meanwhile, and saving is on again. Each merge lets the mark go under the lock its memory has, so no save gets in between.
     pub(super) fn load_unread_files(&self) {
         type Merge = fn(&Backend, &Value);
+        // JSON of the wrong shape is damage too: moved aside, not merged as empty and written over.
+        let sound = |f: &std::path::Path, v: &Value| if f == topics_file() { crate::topics::Topics::parse(v.clone()).is_some() } else if f == plans_file() { crate::plan::Plans::parse(v.clone()).is_some() } else { true };
         let mut left: Vec<(PathBuf, Merge)> = vec![
             (titles_file(), |b, v| {
                 let mine = { let mut t = b.titles.lock().unwrap(); merge_under(&mut t.mine, v); set_unread(&titles_file(), false); t.mine.clone() };
@@ -430,6 +444,43 @@ impl Backend {
                 { let mut m = b.board_mem.lock().unwrap(); merge_board_mem(&mut m, board_mem_from(v, &json!({}))); set_unread(&board_checks_file(), false); }
                 b.board_checks_save();
             }),
+            (links_file(), |b, v| {
+                let mut saved = crate::links::Links::from_json(v);
+                {
+                    let _g = LINKS_SAVE.lock().unwrap();
+                    let mut l = b.links.lock().unwrap();
+                    // Read under the lock: `on_remap` notes a new id before it renames the links here.
+                    for (old, new) in renamed_ids(&b.phone_remap.lock().unwrap()) { saved.rename_chat(&old, &new); }
+                    l.merge_under(saved);
+                    set_unread(&links_file(), false);
+                }
+                b.save_links();
+            }),
+            (topics_file(), |b, v| {
+                let saved = crate::topics::Topics::parse(v.clone()).unwrap_or_default();
+                let remaps = {
+                    let _g = TOPICS_SAVE.lock().unwrap();
+                    let mut t = b.topics.lock().unwrap();
+                    let r = Arc::make_mut(&mut t).merge_under(saved);
+                    set_unread(&topics_file(), false);
+                    r
+                };
+                b.save_topics();
+                for (project, r) in &remaps { b.apply_topic_remap(project, r); }
+                b.file_late_steps();
+                b.feed_key.lock().unwrap().clear();
+            }),
+            (plans_file(), |b, v| {
+                let mut saved = crate::plan::Plans::parse(v.clone()).unwrap_or_default();
+                {
+                    let _g = PLANS_SAVE.lock().unwrap();
+                    let mut p = b.plans.lock().unwrap();
+                    for (old, new) in renamed_ids(&b.phone_remap.lock().unwrap()) { saved.rename_chat(&old, &new); }
+                    Arc::make_mut(&mut p).merge_under(saved);
+                    set_unread(&plans_file(), false);
+                }
+                b.save_plans();
+            }),
         ];
         left.retain(|(f, _)| is_unread(f));
         if left.is_empty() { return; }
@@ -441,7 +492,7 @@ impl Backend {
                 wait = (wait * 2).min(30);
                 let Some(b) = me.upgrade() else { return };
                 if b.quitting.load(Ordering::Relaxed) { return; }
-                left.retain(|(f, merge)| match load_saved(f, 1, PASSIVE.load(Ordering::Relaxed)) {
+                left.retain(|(f, merge)| match crate::util::load_saved_json(f, 1, PASSIVE.load(Ordering::Relaxed), |v| sound(f, &v).then_some(v)) {
                     Ok(v) => { merge(&b, &v.unwrap_or(json!({}))); b.poke(); false }
                     Err(_) => true,
                 });
@@ -620,6 +671,16 @@ mod saved_file_tests {
         assert!(names(&o.get()).is_empty() && o.missing());
         o.replace(projects_to_json(&list(&["one"]))).unwrap();
         assert_eq!((names(&o.get()), names(&on_disk(&o.file)), o.missing()), (vec!["one".to_string()], vec!["one".to_string()], false));
+    }
+
+    #[test]
+    fn renamed_ids_follow_every_step() {
+        let map: HashMap<String, String> = [("a", "b"), ("b", "c"), ("x", "y")].map(|(o, n)| (o.to_string(), n.to_string())).into();
+        let mut r = renamed_ids(&map);
+        r.sort();
+        assert_eq!(r, [("a", "c"), ("b", "c"), ("x", "y")].map(|(o, n)| (o.to_string(), n.to_string())));
+        // An id that came back must not hang it.
+        assert_eq!(renamed_ids(&[("a", "b"), ("b", "a")].map(|(o, n)| (o.to_string(), n.to_string())).into()).len(), 2);
     }
 
     /// What is read late goes under what this run gathered.

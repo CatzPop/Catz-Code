@@ -301,7 +301,23 @@ impl Topics {
 
     /// Read `topics.json`. A damaged file is moved aside; one that can't be read now is marked (`util::set_unread`): no save writes over it.
     pub fn load(file: &Path) -> Topics {
-        crate::util::load_or_mark_json(file, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed), |v| serde_json::from_value(v).ok())
+        crate::util::load_or_mark_json(file, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed), Topics::parse)
+    }
+    /// None = not a topics file (damaged).
+    pub fn parse(v: serde_json::Value) -> Option<Topics> { serde_json::from_value(v).ok() }
+
+    /// The file, read late, and what this run added become one tree. An area in both keeps the file's spelling (the chats and plans saved
+    /// before use it); the returned remaps (project, remap) bring what this run stored under its own spelling along.
+    pub fn merge_under(&mut self, saved: Topics) -> Vec<(String, Remap)> {
+        let mine = std::mem::replace(self, saved);
+        for (project, nodes) in &mine.projects {
+            let list = self.projects.entry(project.clone()).or_default();
+            for n in nodes { insert_merge(list, n.clone()); }
+            sort_nodes(list);
+        }
+        // Deepest first: a parent's remap would change the paths the children's look for.
+        mine.projects.keys().flat_map(|p| mine.paths(p).into_iter().rev().map(move |a| (p, a)))
+            .filter_map(|(p, from)| { let to = self.canonical(p, &from)?; (to != from).then(|| (p.clone(), Remap { from, to })) }).collect()
     }
 
     /// Write via per-process temp file + rename.
@@ -472,6 +488,31 @@ mod tests {
         std::fs::write(&f, r#"{"projects":5}"#).unwrap();
         assert_eq!(Topics::load(&f), Topics::default());
         assert!(!f.exists() && t.save(&f).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Locked at the start, free later (`load_unread_files`).
+    #[test]
+    fn locked_file_comes_back_with_the_new_areas() {
+        let dir = std::env::temp_dir().join(format!("topics-late-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("topics.json");
+        tree().save(&f).unwrap();
+        let held = crate::util::hold_locked(&f);
+        let mut t = Topics::load(&f);
+        for p in ["New/Sub", "game/empire/Tech", "game/Extra"] { t.add(P, p).unwrap(); }
+        t.add("D:/other", "Own").unwrap();
+        assert!(t.save(&f).is_err());
+        drop(held);
+        let remaps = t.merge_under(crate::util::load_saved_json(&f, 1, false, Topics::parse).unwrap().unwrap());
+        crate::util::set_unread(&f, false);
+        t.save(&f).unwrap();
+        let r = Topics::load(&f);
+        assert_eq!(r.paths(P), ["Board", "Board/Stages", "Game", "Game/Empire", "Game/Empire/Tech", "Game/Extra", "Game/Singularity", "New", "New/Sub", "Phone"]);
+        assert_eq!(r.paths("D:/other"), ["Own"]);
+        // What this run filed under its own spelling follows to the file's.
+        let follow = |path: &str| remaps.iter().fold(path.to_string(), |a, (p, m)| { assert_eq!(p, P); m.apply(&a) });
+        assert_eq!(["game", "game/empire", "game/empire/Tech", "game/Extra", "New/Sub"].map(follow), ["Game", "Game/Empire", "Game/Empire/Tech", "Game/Extra", "New/Sub"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
