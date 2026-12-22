@@ -82,7 +82,7 @@ impl Ui {
                 extra(ui);
                 // (a wrapping row reports the whole row as available: measure what is left of this line)
                 let mut rem = ui.max_rect().right() - ui.cursor().left();
-                if rem < 110.0 { ui.end_row(); rem = ui.max_rect().width(); }
+                if rem < send_room(ui, show_stop) { ui.end_row(); rem = ui.max_rect().width(); }
                 ui.allocate_ui_with_layout(Vec2::new(rem, 30.0), Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, "Send ➤", Btn::Primary, false).clicked() { send = true; }
                     if show_stop && button(ui, "■ Stop", Btn::Normal, false).clicked() { stop = true; }
@@ -356,11 +356,21 @@ pub(super) struct ChatPickers<'a> {
 const BILLING: [(&str, &str); 3] = [("", "Default (the API key menu's \"New chats run on\")"), ("plan", "Plan"), ("credit", "API credit")];
 
 impl ChatPickers<'_> {
-    /// Draws the pickers in the box's bottom row; `narrow` = one menu with a submenu per picker.
-    pub fn show(&self, ui: &mut egui::Ui, narrow: bool) -> Option<ChatPick> {
+    /// Draws the pickers in the box's bottom row; one menu with a submenu per picker when `narrow`, or when they and Send (+ Stop when
+    /// `stop`) don't fit in what is left of the row.
+    pub fn show(&self, ui: &mut egui::Ui, narrow: bool, stop: bool) -> Option<ChatPick> {
         let all = [Picker::Mode, Picker::Model, Picker::Effort, Picker::Billing, Picker::Folders];
         let shown: Vec<Picker> = all.into_iter().filter(|p| if *p == Picker::Mode { self.mode.is_some() } else { self.s.is_some() }).collect();
         let mut pick = None;
+        // An open list stays: ticking a folder can make the row too long, and folding would close the list under the pointer.
+        let fold_id = egui::Id::unique(("chat_pick_fold", self.id));
+        let was = ui.data(|d| d.get_temp::<bool>(fold_id)).filter(|_| egui::Popup::is_any_open(ui.ctx()));
+        let narrow = narrow || was.unwrap_or_else(|| {
+            let gap = ui.spacing().item_spacing.x;
+            let need: f32 = shown.iter().map(|p| quiet_picker_w(ui, &self.text(*p)) + gap).sum::<f32>() + if self.credit_mark(false) { text_w(ui, CREDIT, 12.0) + gap } else { 0.0 };
+            need + send_room(ui, stop) > ui.max_rect().right() - ui.cursor().left()
+        });
+        ui.data_mut(|d| d.insert_temp(fold_id, narrow));
         if narrow && self.s.is_some() {
             let mut text = self.text(Picker::Model);
             if self.mode.is_some() { text = format!("{text}, {}", self.text(Picker::Mode).to_lowercase()); }
@@ -382,14 +392,15 @@ impl ChatPickers<'_> {
                 r.on_hover_text(p.hint());
             }
         }
-        // The mark that this chat costs real money; a wide row's picker already says it (in gold) unless another choice was just made.
-        if self.on_credit() && (narrow || self.text(Picker::Billing) != "API credit") {
-            ui.label(RichText::new("API credit").size(12.0).color(crate::home_inspector::GOLD)).on_hover_text("This chat runs on your API key and bills API credit, not your plan");
+        if self.credit_mark(narrow) {
+            ui.label(RichText::new(CREDIT).size(12.0).color(crate::home_inspector::GOLD)).on_hover_text("This chat runs on your API key and bills API credit, not your plan");
         }
         pick
     }
 
     fn on_credit(&self) -> bool { self.s.is_some_and(|s| s.credit) }
+    /// The mark that this chat costs real money; a wide row's picker already says it (in gold) unless another choice was just made.
+    fn credit_mark(&self, narrow: bool) -> bool { self.on_credit() && (narrow || self.text(Picker::Billing) != CREDIT) }
 
     /// The model list's picked entry: a saved choice that's in the list as typed (custom names, opusplan), else the alias of the running model.
     fn model(&self) -> (String, String) {
@@ -410,7 +421,7 @@ impl ChatPickers<'_> {
                 clip(if alias.chars().any(|c| c.is_ascii_digit()) { &label } else { short_model(&label) }, 24)
             }
             Picker::Effort => { let e = s.saved_effort.as_deref().unwrap_or_default(); EFFORTS.iter().find(|x| x.0 == e).map_or("Default effort", |x| x.1).to_string() }
-            Picker::Billing => match s.saved_billing.as_deref() { Some("credit") => "API credit", Some("plan") => "Plan", _ => if self.default_credit { "API credit" } else { "Plan" } }.to_string(),
+            Picker::Billing => match s.saved_billing.as_deref() { Some("credit") => CREDIT, Some("plan") => "Plan", _ => if self.default_credit { CREDIT } else { "Plan" } }.to_string(),
             _ => { let n = clip(&folder_name(self.projects, &s.cwd), 24); if s.add_dirs.is_empty() { n } else { format!("{n} +{}", s.add_dirs.len()) } }
         }
     }
@@ -452,6 +463,15 @@ impl Picker {
 /// "Opus 5.6" -> "Opus": the header already names the version. Anything that isn't a name and a version stays as it is.
 fn short_model(label: &str) -> &str {
     match label.split_once(' ') { Some((n, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.') => n, _ => label }
+}
+
+const CREDIT: &str = "API credit";
+fn text_w(ui: &egui::Ui, t: &str, size: f32) -> f32 { ui.painter().layout_no_wrap(t.to_string(), egui::FontId::proportional(size), *DIM).size().x }
+fn quiet_picker_w(ui: &egui::Ui, text: &str) -> f32 { text_w(ui, text, 13.5) + 32.0 }
+/// What the end of the box's bottom row needs: Send, and Stop beside it while Claude works (`look::button`'s fonts and padding).
+fn send_room(ui: &egui::Ui, stop: bool) -> f32 {
+    let send = ui.painter().layout_no_wrap("Send ➤".into(), semibold(14.0), *DIM).size().x + 28.0;
+    (send + if stop { text_w(ui, "■ Stop", 14.0) + 28.0 + ui.spacing().item_spacing.x } else { 0.0 }).max(110.0)
 }
 
 /// A picker without fill or border, 30 px high: dim words and a small triangle, lit under the pointer. `id`: stable, so its open list survives rows coming and going around it.

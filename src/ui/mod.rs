@@ -708,7 +708,12 @@ impl Ui {
     }
 
     /// A pane's one header row: the grip, `title`, then what `extra` adds (it wraps when the pane is narrow), and ‹ › pop-out ✕ on the right.
-    fn pane_head(&mut self, ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut Self, &mut egui::Ui)) {
+    fn pane_head(&mut self, ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut Self, &mut egui::Ui)) { self.pane_head_menu(ui, title, extra, None); }
+
+    /// `pane_head` for a view with menu rows of its own (`more`: what they do, and their painter): a narrow pane's ••• menu takes them in.
+    /// True = it did; else the view draws its own •••.
+    fn pane_head_menu(&mut self, ui: &mut egui::Ui, title: &str, extra: impl FnOnce(&mut Self, &mut egui::Ui), more: Option<(&str, &mut dyn FnMut(&mut Self, &mut egui::Ui))>) -> bool {
+        let mut folded = false;
         let (moves, float) = (self.pane_moves, self.pane_float);
         let mut ctl = crate::home::Ctl::default();
         egui::Panel::top("pane_head").show_separator_line(false).frame(egui::Frame::new().fill(HEAD_FILL).inner_margin(Margin { left: if float { 16 } else { 8 }, right: 10, top: 5, bottom: 5 })).show(ui, |ui| {
@@ -722,11 +727,16 @@ impl Ui {
                     drag |= ui.add(egui::Label::new(RichText::new(title).font(semibold(14.0)).color(TEXT)).selectable(false).sense(if float { Sense::hover() } else { Sense::drag() })).is_pointer_button_down_on() && !float;
                     extra(self, ui);
                 });
-                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| { ctl = if compact { crate::home::pane_ctl_menu(ui, moves, float) } else { crate::home::pane_ctl(ui, moves, true, Some(float)) }; });
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| { 
+                    ctl = if !compact { crate::home::pane_ctl(ui, moves, true, Some(float)) }
+                        else if let Some((tip, rows)) = more { folded = true; crate::home::pane_ctl_menu(ui, moves, float, Some((tip, &mut |ui| rows(self, ui)))) }
+                        else { crate::home::pane_ctl_menu(ui, moves, float, None) };
+                });
                 ctl.grab = drag;
             });
         });
         self.take_ctl(ctl);
+        folded
     }
 
     /// Hands a pane header's ‹ › ✕ / pop-out click to `draw` (applied after the panes are drawn); its grip or title held down is the

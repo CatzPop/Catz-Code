@@ -166,7 +166,7 @@ impl Ui {
                 // The chat's pickers sit in the box's bar, next to Send, where they take effect (picked here, applied after the borrow of self).
                 let pickers = ChatPickers { id, mode: chat.as_ref().map(|c| c.permission_mode.clone()), s: s.as_ref(), running_model: chat.as_ref().and_then(|c| c.model.clone()), default_credit: self.api_chat_credit, projects: &snap.projects };
                 let mut pick = None;
-                let sent = self.composer(ui, id, busy, busy, |ui| pick = pickers.show(ui, narrow));
+                let sent = self.composer(ui, id, busy, busy, |ui| pick = pickers.show(ui, narrow, busy));
                 match pick {
                     Some(ChatPick::Mode(v)) => self.b.set_chat_mode(id, v),
                     Some(ChatPick::Model(v)) => self.b.set_chat_model(id, &v),

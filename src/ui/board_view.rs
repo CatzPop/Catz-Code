@@ -29,40 +29,32 @@ impl Ui {
             let without: Vec<&Project> = snap.projects.iter().filter(|p| !snap.boards.contains_key(&p.path)).collect();
             let closed: Vec<&Project> = snap.projects.iter().filter(|p| snap.boards.contains_key(&p.path) && me.prefs.closed_boards.contains(&p.path)).collect();
             ui.spacing_mut().item_spacing.x = 4.0;
-            // One line that scrolls sideways (wheel or drag) instead of wrapping; boards with work left first, finished ones after.
+            // One line of whole chips, what doesn't fit is in the + menu; boards with work left first, finished ones after.
             let mut chips: Vec<&(usize, &Project, &Arc<crate::board::Board>)> = with.iter().filter(|x| !x.2.steps.is_empty() || x.1.path == cur).collect();
             chips.sort_by_key(|x| !x.2.steps.is_empty() && x.2.done() >= x.2.steps.len());
-            // Name, done/total (None: no board yet), open, badge, path. The strip gets its size first: a fixed 30 px high rect, so the chips
-            // sit on the title's line (a scroll area in the row starts at the text's height, which put them 4 px low).
+            // Name, done/total (None: no board yet), open, badge, path.
             let mut strip: Vec<(&str, Option<(usize, usize)>, bool, Option<(usize, Color32)>, &str)> = chips.iter().map(|(_, p, b)| (p.name.as_str(), Some((b.done(), b.steps.len())), p.path == cur, badge_of(&p.path), p.path.as_str())).collect();
             // A project without a board, picked to plan one: lit so the bar still says where you are.
             if !cur.is_empty() && !with.iter().any(|x| x.1.path == cur) { strip.push((&pname, None, true, None, &cur)); }
             let room = (ui.max_rect().right() - ui.cursor().left() - 44.0).max(60.0);
-            let need = strip.iter().map(|c| head_chip_size(ui, c.0, c.1, c.2, c.3) + 4.0).sum::<f32>() - 4.0;
-            if !strip.is_empty() {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(need.min(room), 30.0), Sense::hover());
-                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("board_chips").layout(Layout::left_to_right(Align::Center)));
-                egui::ScrollArea::horizontal().id_salt("board_chips").max_width(rect.width()).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut ui, |ui| {
-                    // Bring the open board's chip into view when the open board changes (picked from elsewhere, e.g. the sidebar).
-                    let seen_id = egui::Id::unique(("board_chips_seen", me.cur_pane));
-                    let moved = ui.ctx().data(|d| d.get_temp::<String>(seen_id)).as_deref() != Some(cur.as_str());
-                    if moved { ui.ctx().data_mut(|d| d.insert_temp(seen_id, cur.clone())); }
-                    ui.spacing_mut().interact_size.y = 30.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (name, count, on, badge, path) in &strip {
-                            let r = head_chip(ui, name, *count, *on, *badge).on_hover_text(*path);
-                            if r.clicked() && count.is_some() { go = Some(path.to_string()); }
-                            if *on && moved { r.scroll_to_me(None); }
-                        }
-                    });
-                });
+            let widths: Vec<f32> = strip.iter().map(|c| head_chip_parts(ui, c.0, c.1, c.2, c.3.is_some(), room).2).collect();
+            let fits = whole_chips(&widths, strip.iter().position(|c| c.2), room, 4.0);
+            for ((name, count, on, badge, path), _) in strip.iter().zip(&fits).filter(|x| *x.1) {
+                if head_chip(ui, name, *count, *on, *badge, room).on_hover_text(*path).clicked() && count.is_some() { go = Some(path.to_string()); }
             }
+            let hidden: Vec<&(usize, &Project, &Arc<crate::board::Board>)> = chips.iter().zip(&fits).filter(|x| !*x.1).map(|x| *x.0).collect();
             let empty: Vec<&(usize, &Project, &Arc<crate::board::Board>)> = with.iter().filter(|x| x.2.steps.is_empty() && x.1.path != cur).collect();
-            let r = head_chip(ui, "", None, false, None).on_hover_text("Start a new board, open an empty one or reopen a closed one");
+            let r = head_chip(ui, "", None, false, None, room).on_hover_text(format!("{}Start a new board, open an empty one or reopen a closed one", if hidden.is_empty() { String::new() } else { format!("{} more with steps. ", hidden.len()) }));
             let mut reopen: Option<String> = None;
             egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
+                if !hidden.is_empty() {
+                    ui.label(RichText::new("More boards").size(11.5).color(DIM2));
+                    for (i, p, b) in &hidden {
+                        if board_chip(ui, &p.name, color(*i), b.done(), b.steps.len(), false, badge_of(&p.path)).on_hover_text(&p.path).clicked() { go = Some(p.path.clone()); ui.close(); }
+                    }
+                    if !(empty.is_empty() && without.is_empty()) { ui.add_space(4.0); }
+                }
                 if !empty.is_empty() {
                     ui.label(RichText::new("Empty boards").size(11.5).color(DIM2));
                     for (i, p, b) in &empty {
@@ -1063,18 +1055,29 @@ fn section(ts: crate::board::TaskState, pending: bool, startable: bool, part: u8
     }
 }
 
-/// What a board's chip in the pane's header holds: its name, "3/14", and its width with the badge.
-fn head_chip_parts(ui: &egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: bool) -> (Arc<egui::Galley>, Arc<egui::Galley>, f32) {
-    let g = ui.painter().layout_no_wrap(name.to_string(), if on { semibold(13.0) } else { egui::FontId::proportional(13.0) }, *TEXT);
+/// Which header chips are drawn in `room`: the open one always, the others in order while they fit whole beside it.
+fn whole_chips(widths: &[f32], open: Option<usize>, room: f32, gap: f32) -> Vec<bool> {
+    let mut left = room - open.map_or(0.0, |i| widths[i] + gap);
+    widths.iter().enumerate().map(|(i, w)| {
+        if open == Some(i) { return true; }
+        let fits = *w <= left;
+        if fits { left -= w + gap; }
+        fits
+    }).collect()
+}
+
+/// What a board's chip in the pane's header holds: its name (cut with "…" when the chip would be wider than `max_w`), "3/14", and its width with the badge.
+fn head_chip_parts(ui: &egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: bool, max_w: f32) -> (Arc<egui::Galley>, Arc<egui::Galley>, f32) {
     let cg = ui.painter().layout_no_wrap(count.map(|(d, t)| format!("{d}/{t}")).unwrap_or_default(), egui::FontId::proportional(12.0), *DIM);
-    let w = 12.0 + g.size().x + if count.is_some() { 7.0 + cg.size().x } else { 0.0 } + if badge { 24.0 } else { 0.0 } + 12.0;
+    let rest = 24.0 + if count.is_some() { 7.0 + cg.size().x } else { 0.0 } + if badge { 24.0 } else { 0.0 };
+    let g = super::git_view::fit(ui, name, if on { semibold(13.0) } else { egui::FontId::proportional(13.0) }, *TEXT, max_w - rest);
+    let w = rest + g.size().x;
     (g, cg, w)
 }
-fn head_chip_size(ui: &egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: Option<(usize, Color32)>) -> f32 { head_chip_parts(ui, name, count, on, badge.is_some()).2 }
 
 /// A board's chip in the pane's header, neutral: the open one is lit, only the badge has a colour. No name = the "+" at the end.
-fn head_chip(ui: &mut egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: Option<(usize, Color32)>) -> egui::Response {
-    let (g, cg, w) = head_chip_parts(ui, name, count, on, badge.is_some());
+fn head_chip(ui: &mut egui::Ui, name: &str, count: Option<(usize, usize)>, on: bool, badge: Option<(usize, Color32)>, max_w: f32) -> egui::Response {
+    let (g, cg, w) = head_chip_parts(ui, name, count, on, badge.is_some(), max_w);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(if name.is_empty() { 30.0 } else { w }, 30.0), Sense::click());
     let (p, hov, y) = (ui.painter(), resp.hovered(), rect.center().y);
     if on || hov { p.rect_filled(rect, 8.0, white(if on { 0.12 } else { 0.05 })); }
@@ -1138,6 +1141,18 @@ pub(super) enum BoardAct { Open, Start, Retry, Resolve, Delete, Fix, Rerun, Stop
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_chips_are_whole_or_left_out() {
+        use super::whole_chips;
+        assert_eq!(whole_chips(&[132.0, 80.0], Some(0), 216.0, 4.0), [true, true]);
+        assert_eq!(whole_chips(&[132.0, 80.0], Some(0), 215.0, 4.0), [true, false]);
+        // the open one has its place whatever comes before it; a shorter one takes the room a long one leaves
+        assert_eq!(whole_chips(&[100.0, 90.0, 40.0], Some(1), 140.0, 4.0), [false, true, true]);
+        assert_eq!(whole_chips(&[200.0], Some(0), 60.0, 4.0), [true]);
+        assert_eq!(whole_chips(&[50.0, 50.0], None, 60.0, 4.0), [true, false]);
+        assert!(whole_chips(&[], None, 60.0, 4.0).is_empty());
+    }
+
     #[test]
     fn run_line_texts() {
         use super::run_line;

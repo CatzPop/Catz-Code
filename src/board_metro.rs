@@ -7,6 +7,7 @@
 //  * a chain stays on one row: a step takes the (lower) median row of its needs when that cell is free;
 //  * steps that lead on (the "trunk") are placed first, siblings centred on the parent's row; dead-end steps and roots that only
 //    feed dead ends are placed after, on their need's row when free, else below the trunk's band, so the chains stay in the middle;
+//  * a step with no line at all comes last: the first free row under the top step of its own column;
 //  * a need that skips columns runs on a row that is free in every column it passes (it changes row inside a gap between columns),
 //    and no later station takes a row a line already runs through, so no line goes through a station;
 //  * a station is a pill (`Geom::pill_w` x `pill_h`) centred on its cell; a line runs from the right edge of the needed step's pill to
@@ -286,7 +287,14 @@ pub fn build_parts(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, g: &Geom
         };
         p.commit(s, r);
     }
-    for i in 0..n { p.ensure(i); }
+    // What is left has no line: right under its column's top station, not below the tallest column.
+    let first = p.row.iter().flatten().min().copied().unwrap_or(0);
+    for i in 0..n {
+        if p.row[i].is_some() { continue; }
+        let top = p.st.keys().filter(|k| k.0 == col[i]).map(|k| k.1).min().unwrap_or(first);
+        let r = p.pick_from(i, top);
+        p.commit(i, r);
+    }
 
     let rows: Vec<i32> = p.row.iter().map(|r| r.unwrap_or(0)).collect();
     let top = *rows.iter().min().unwrap_or(&0);
@@ -545,6 +553,27 @@ mod tests {
         let m = build_parts(&[(1, vec![]), (2, vec![]), (3, vec![2])], &|id| id as u8 - 1, &g);
         assert_eq!(m.nodes.len(), 3);
         assert_eq!(m.lines_through_stations(), vec![]);
+    }
+
+    #[test]
+    fn a_step_without_a_line_sits_with_its_column() {
+        // 1 done, 2-8 now, 9 next (needs 2 3 4); 10 and 11 next without needs: right under 9, not below the seven rows of "now"
+        let part = |id: u32| match id { 1 => 0, 2..=8 => 1, _ => 2 };
+        let mut steps: Vec<(u32, Vec<u32>)> = vec![(1, vec![])];
+        steps.extend((2..=8).map(|i| (i, vec![1])));
+        steps.extend([(9, vec![2, 3, 4]), (10, vec![]), (11, vec![])]);
+        let m = build_parts(&steps, &part, &Geom::default());
+        let (c, r) = cr(&m, 9);
+        assert_eq!((cr(&m, 10), cr(&m, 11)), ((c, r + 1), (c, r + 2)));
+        assert_eq!(m.lines_through_stations(), vec![]);
+        // 12 (later) needs 5: its line runs through the "next" column, and 10 and 11 keep off that row
+        steps.push((12, vec![5]));
+        let m = build_parts(&steps, &|id| if id == 12 { 3 } else { part(id) }, &Geom::default());
+        assert_eq!(m.lines_through_stations(), vec![]);
+        assert!((cr(&m, 10).0, cr(&m, 11).0) == (c, c) && cr(&m, 10).1 != cr(&m, 11).1);
+        // alone in its column: on the map's top row
+        let m = build_parts(&[(1, vec![]), (2, vec![1]), (3, vec![1]), (4, vec![])], &|id| if id == 4 { 2 } else { 0 }, &Geom::default());
+        assert_eq!(cr(&m, 4), (2, 0));
     }
 
     #[test]

@@ -194,6 +194,7 @@ fn caret_side(p: &egui::Painter, c: egui::Pos2, col: Color32, open: bool) {
     p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(-b, -a), c + Vec2::new(-b, a), c + Vec2::new(b, 0.0)], col, Stroke::NONE));
 }
 
+const MORE_TIP: &str = "Merge, fetch, undo";
 /// From this pane width the pickers, sync text and buttons fit in the pane's header row.
 const HEAD_ROW_W: f32 = 720.0;
 /// From this pane width the picked file's diff shows beside the list, which is then `LIST_W` wide.
@@ -391,29 +392,32 @@ impl Ui {
         let undo_ok = log.as_ref().and_then(|l| l.first()).is_some_and(|c| !c.pushed && c.parents == 1);
         let me = &mut *self;
 
-        // ---- top: repository ▾ · branch ▾ · sync text · its button · ••• (Merge…, Fetch, Undo): in the pane's header row (`wide`), else a row of its own.
-        let bar = |me: &mut Ui, ui: &mut egui::Ui, wide: bool, op: &mut Option<GitOp>, go: &mut Option<String>| {
+        // •••: the actions you need now and then. A narrow pane has them in its own ••• (`pane_head_menu`), else Git's bar has the button.
+        let more = |me: &mut Ui, ui: &mut egui::Ui, op: &mut Option<GitOp>| {
+            ui.set_min_width(230.0);
+            // (menus are justified: a row fills the width by itself)
+            let item = |ui: &mut egui::Ui, t: &str, on: bool, tip: &str| ui.add_enabled(on, egui::Button::new(t).min_size(Vec2::new(0.0, 30.0))).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
+            let mtip = if branches.len() < 2 { "This repository has only one branch" } else { "Merge one branch into another (you pick both)" };
+            if item(ui, "Merge…", branches.len() >= 2, mtip) {
+                let others: Vec<&crate::git::Branch> = branches.iter().filter(|b| !b.remote && !b.current).collect();
+                let into = others.iter().find(|b| matches!(b.name.as_str(), "main" | "master" | "develop")).or(others.first()).map(|b| b.name.clone());
+                me.git.merge = Some(match into { Some(i) => (project.clone(), st.branch.clone(), i), None => (project.clone(), branches.iter().find(|b| b.remote).map(|b| b.name.clone()).unwrap_or_default(), st.branch.clone()) });
+                ui.close();
+            }
+            let ftip = if st.upstream { "Ask GitHub what's new (changes nothing here)" } else { "This branch tracks no remote branch: nothing to fetch" };
+            if item(ui, "Fetch", st.upstream && idle, ftip) { *op = Some(GitOp::Fetch); ui.close(); }
+            ui.separator();
+            if item(ui, "Undo last commit", undo_ok && idle, if undo_ok { "Undo the newest commit and put its changes back in the list" } else { "Only the newest commit, while it isn't pushed (and not a merge)" }) { *op = Some(GitOp::Undo); ui.close(); }
+        };
+
+        // ---- top: repository ▾ · branch ▾ · sync text · its button · ••• (Merge…, Fetch, Undo): in the pane's header row (`wide`), else a row of its own
+        // (`dots`: with the •••, when the pane's own menu didn't take its rows).
+        let bar = |me: &mut Ui, ui: &mut egui::Ui, wide: bool, dots: bool, op: &mut Option<GitOp>, go: &mut Option<String>| {
             // The header row wraps, and there `available_width` is the whole row: take what is left of it.
             let w = if wide { ui.max_rect().right() - ui.cursor().left() - 1.0 } else { ui.available_width() };
             ui.allocate_ui_with_layout(Vec2::new(w, 30.0), Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                // •••: the actions you need now and then.
-                let mr = button(ui, "•••", Btn::Ghost, true).on_hover_text("Merge, fetch, undo");
-                egui::Popup::menu(&mr).id(salt.with("more")).show(|ui| {
-                    ui.set_min_width(230.0);
-                    let item = |ui: &mut egui::Ui, t: &str, on: bool, tip: &str| ui.add_enabled(on, egui::Button::new(RichText::new(t).size(13.0)).min_size(Vec2::new(ui.available_width(), 28.0))).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
-                    let mtip = if branches.len() < 2 { "This repository has only one branch" } else { "Merge one branch into another (you pick both)" };
-                    if item(ui, "Merge…", branches.len() >= 2, mtip) {
-                        let others: Vec<&crate::git::Branch> = branches.iter().filter(|b| !b.remote && !b.current).collect();
-                        let into = others.iter().find(|b| matches!(b.name.as_str(), "main" | "master" | "develop")).or(others.first()).map(|b| b.name.clone());
-                        me.git.merge = Some(match into { Some(i) => (project.clone(), st.branch.clone(), i), None => (project.clone(), branches.iter().find(|b| b.remote).map(|b| b.name.clone()).unwrap_or_default(), st.branch.clone()) });
-                        ui.close();
-                    }
-                    let ftip = if st.upstream { "Ask GitHub what's new (changes nothing here)" } else { "This branch tracks no remote branch: nothing to fetch" };
-                    if item(ui, "Fetch", st.upstream && idle, ftip) { *op = Some(GitOp::Fetch); ui.close(); }
-                    ui.separator();
-                    if item(ui, "Undo last commit", undo_ok && idle, if undo_ok { "Undo the newest commit and put its changes back in the list" } else { "Only the newest commit, while it isn't pushed (and not a merge)" }) { *op = Some(GitOp::Undo); ui.close(); }
-                });
+                if dots { let mr = button(ui, "•••", Btn::Ghost, true).on_hover_text(MORE_TIP); egui::Popup::menu(&mr).id(salt.with("more")).show(|ui| more(me, ui, op)); }
                 if let Some((label, act, tip)) = &sync {
                     let tw = ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(13.0), *TEXT).size().x;
                     if sized_button(ui, label, false, Vec2::new(tw + 26.0, 30.0)).on_hover_text(*tip).clicked() { *op = Some(act.clone()); }
@@ -494,11 +498,13 @@ impl Ui {
             });
         };
         let wide = pane_w >= HEAD_ROW_W;
-        me.pane_head(ui, "Git", |me, ui| if wide { bar(me, ui, true, &mut op, &mut go); });
+        let mut picked: Option<GitOp> = None;
+        let folded = me.pane_head_menu(ui, "Git", |me, ui| if wide { bar(me, ui, true, true, &mut op, &mut go); }, Some((MORE_TIP, &mut |me, ui| more(me, ui, &mut picked))));
+        op = picked.or(op);
 
         // The merge card and the Changes / History tabs (with the sync text when the header has no room for it).
         egui::Panel::top(salt.with("head")).show_separator_line(true).frame(egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 2, bottom: 0 })).show(ui, |ui| {
-            if !wide { bar(me, ui, false, &mut op, &mut go); ui.add_space(2.0); }
+            if !wide { bar(me, ui, false, !folded, &mut op, &mut go); ui.add_space(2.0); }
             if let Some((_, from, into)) = me.git.merge.clone().filter(|m| m.0 == project) {
                 ui.add_space(6.0);
                 if let Some(m) = merge_card(ui, me, demo, &project, &st, &branches, &from, &into, lock.as_deref(), idle, salt) { op = Some(m); me.git.merge = None; }

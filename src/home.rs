@@ -113,14 +113,17 @@ pub fn pane_ctl(ui: &mut egui::Ui, moves: (bool, bool), close: bool, pop: Option
 pub const CTL_COMPACT_W: f32 = 520.0;
 
 /// `pane_ctl` for a narrow docked or popped-out view: ✕ and a ••• menu with the same moves. Call inside a right-to-left layout.
-pub fn pane_ctl_menu(ui: &mut egui::Ui, moves: (bool, bool), float: bool) -> Ctl {
+/// `more`: the view's own rows (what they do, in words, and their painter), above the moves, so the pane has one ••• and not two.
+pub fn pane_ctl_menu(ui: &mut egui::Ui, moves: (bool, bool), float: bool, more: Option<(&str, &mut dyn FnMut(&mut egui::Ui))>) -> Ctl {
     use crate::home_inspector::{head_icon, menu_row};
     let mut o = Ctl::default();
     ui.spacing_mut().item_spacing.x = 2.0;
     if head_icon(ui, true).on_hover_text("Close (Esc)").clicked() { o.close = true; }
-    let r = head_icon(ui, false).on_hover_text("Move or pop out this pane");
+    let tip = "Move or pop out this pane";
+    let r = head_icon(ui, false).on_hover_text(more.as_ref().map_or(tip.to_string(), |m| format!("{}. {tip}", m.0)));
     egui::Popup::menu(&r).show(|ui| {
         ui.set_min_width(200.0);
+        if let Some((_, rows)) = more { rows(ui); ui.separator(); }
         if menu_row(ui, if float { "Dock back into Catz Code" } else { "Pop out into its own window" }, true) { o.pop = true; }
         if !float {
             if menu_row(ui, "Move pane left", moves.0) { o.mv = -1; }
