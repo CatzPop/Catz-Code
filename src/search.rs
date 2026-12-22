@@ -23,8 +23,8 @@ const CTX: usize = 60;
 /// Saved index file name (in the data folder) and its format tag; bump the tag when `parse_line` or the layout changes.
 const INDEX_FILE: &str = "search-index.bin";
 const MAGIC: &[u8; 8] = b"CZSRCH01";
-/// Least time between saves of the index while it keeps changing.
-const SAVE_EVERY: Duration = Duration::from_secs(90);
+/// Least time between saves of the index (about 40 MB) while it keeps changing. A start reads again what was appended since the last one.
+const SAVE_EVERY: Duration = Duration::from_secs(12 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
@@ -149,7 +149,8 @@ impl Index {
                 w.write_all(&c.time.to_le_bytes())?;
                 put(&mut w, c.text.as_bytes())?;
             }
-            w.flush()
+            w.flush()?;
+            w.get_ref().sync_all() // on the disk before the rename: a power cut must not leave NUL bytes under the real name
         })();
         if done.is_err() || fs::rename(&tmp, path).is_err() { let _ = fs::remove_file(&tmp); return false; }
         self.dirty.set(false);

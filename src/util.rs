@@ -1,7 +1,7 @@
 // Small shared helpers: paths, JSON files, process checks, text formatting.
 use serde_json::Value;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,9 +67,11 @@ pub fn tmp_for(p: &Path) -> std::path::PathBuf {
 }
 
 /// Write via a unique temp file + rename, so readers never see half a file and two writers never share a temp file.
+/// Flushed to the disk before the rename: without it a power cut can leave the new name on a file full of NUL bytes.
 pub fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = tmp_for(p);
-    if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, p)) { let _ = fs::remove_file(&tmp); return Err(e); }
+    let written = fs::File::create(&tmp).and_then(|mut f| { f.write_all(data)?; f.sync_all() }); // the handle is closed before the rename
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, p)) { let _ = fs::remove_file(&tmp); return Err(e); }
     Ok(())
 }
 
@@ -521,6 +523,40 @@ pub fn default_model_label(cwd: &str) -> String {
     };
     cache.lock().unwrap().insert(cwd.into(), (Instant::now(), label.clone()));
     label
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    /// A write replaces the file; one that can't (the target is open elsewhere without sharing) leaves it as it was, with no temp file behind.
+    #[test]
+    fn a_write_replaces_the_file_or_leaves_it_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("catz-write-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("a.json");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(write_atomic(&p, b"three").is_err());
+        drop(held);
+        assert_eq!((fs::read(&p).unwrap(), fs::read_dir(&d).unwrap().count()), (b"two".to_vec(), 1));
+        let _ = fs::remove_dir_all(&d);
+    }
+    /// What the flush costs: `cargo test --release write_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn write_cost() {
+        let d = std::env::temp_dir().join(format!("catz-write-cost-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        for kb in [1usize, 800, 8000] {
+            let (p, data) = (d.join("a"), vec![b'x'; kb << 10]);
+            let t = std::time::Instant::now();
+            for _ in 0..20 { write_atomic(&p, &data).unwrap(); }
+            println!("{kb} KB: {:?} a write", t.elapsed() / 20);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]

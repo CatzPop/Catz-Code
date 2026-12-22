@@ -305,11 +305,10 @@ impl History {
         if self.backfill != 0 { return false; }
         if self.old_file != 0 {
             let keep = path.with_extension(format!("v{}.bin", self.old_file));
-            if !keep.exists() && path.exists() && fs::copy(path, &keep).is_err() { let _ = fs::remove_file(&keep); return false; }
+            if !keep.exists() && path.exists() && fs::read(path).and_then(|b| write_atomic(&keep, &b)).is_err() { return false; }
             self.old_file = 0;
         }
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id())); // per process: another copy may save too
-        if fs::write(&tmp, self.encode()).is_err() || fs::rename(&tmp, path).is_err() { return false; }
+        if write_atomic(path, &self.encode()).is_err() { return false; }
         self.dirty = false;
         true
     }
