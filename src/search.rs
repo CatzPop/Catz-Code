@@ -581,22 +581,6 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Write new files until a pass finds one the watcher named. On a busy PC the watcher can start listening a moment after the
-    /// first walk, and a file made in between is only found by the next full walk (`FULL_EVERY`). An append would prove
-    /// nothing: files that grew lately are looked at anyway.
-    fn until_watched(d: &Path, i: &mut Index, feed: &mut crate::usage::ChangeFeed) {
-        for n in 0..40 {
-            fs::write(d.join(format!("p/probe{n}.jsonl")), user("probing tapir", "2026-01-01T00:00:00Z")).unwrap();
-            let end = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < end {
-                i.scan_feed(d, feed, &OnceLock::new(), |_| false);
-                if !i.search("tapir").is_empty() { return; }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        panic!("the watcher named none of the new files");
-    }
-
     /// The worker's way: after the first full walk, a pass reads what the watcher named (a new file and an append).
     #[test]
     fn watched_pass_finds_new_text() {
@@ -607,7 +591,6 @@ mod tests {
         let mut i = Index::default();
         let mut feed = crate::usage::ChangeFeed::new("search-watch");
         assert!(i.scan_feed(&d, &mut feed, &OnceLock::new(), |_| false));
-        until_watched(&d, &mut i, &mut feed);
         fs::create_dir_all(d.join("q")).unwrap();
         fs::write(d.join("q/new.jsonl"), user("fresh lemur", "2026-01-03T00:00:00Z")).unwrap();
         { use std::io::Write; fs::OpenOptions::new().append(true).open(&a).unwrap().write_all(user("added gecko", "2026-01-02T00:00:00Z").as_bytes()).unwrap(); }

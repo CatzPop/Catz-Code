@@ -83,6 +83,10 @@ struct Changes { files: HashSet<PathBuf>, /** lost track (buffer overflow, a fol
 struct DirHandle(usize);
 impl Drop for DirHandle { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _); } } }
 
+/// An event handle, closed on drop.
+struct Event(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for Event { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
+
 /// ReadDirectoryChangesW over the whole projects tree on its own thread; it only collects names, the scan does the reading.
 struct Watcher { root: PathBuf, changes: Arc<Mutex<Changes>>, stop: Arc<AtomicBool>, dir: Arc<DirHandle> }
 
@@ -91,15 +95,15 @@ impl Watcher {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
         let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
-        let h = unsafe { CreateFileW(wide.as_ptr(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut()) };
+        let h = unsafe { CreateFileW(wide.as_ptr(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, std::ptr::null_mut()) };
         if h == INVALID_HANDLE_VALUE || h.is_null() { return None; }
         let dir = Arc::new(DirHandle(h as usize));
         let (changes, stop) = (Arc::new(Mutex::new(Changes::default())), Arc::new(AtomicBool::new(false)));
         let (d, c, s, r) = (dir.clone(), changes.clone(), stop.clone(), root.to_path_buf());
         let (ready, armed) = std::sync::mpsc::channel();
         let ok = std::thread::Builder::new().name(name.into()).spawn(move || { watch_loop(&d, &c, &s, &r, Some(ready)); c.lock().unwrap().dead = true; }).is_ok();
-        // Changes count only from the thread's first ReadDirectoryChangesW: wait for it, or what the caller's walk misses right after
-        // this (a file written meanwhile) goes unseen until the next full walk. Seen in tests under load.
+        // Changes count only from the thread's first ReadDirectoryChangesW: wait until it is pending, or a file written right after the
+        // caller's walk goes unseen until the next full walk. If that takes too long, the thread asks for another walk once it listens.
         if ok { let _ = armed.recv_timeout(Duration::from_secs(2)); }
         ok.then(|| Watcher { root: root.to_path_buf(), changes, stop, dir })
     }
@@ -114,20 +118,31 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
         unsafe { windows_sys::Win32::System::IO::CancelIoEx(self.dir.0 as _, std::ptr::null()); }
     }
 }
 
 fn watch_loop(dir: &DirHandle, changes: &Mutex<Changes>, stop: &AtomicBool, root: &Path, mut ready: Option<std::sync::mpsc::Sender<()>>) {
-    use windows_sys::Win32::{Foundation::{GetLastError, ERROR_NOTIFY_ENUM_DIR}, Storage::FileSystem::*};
+    use windows_sys::Win32::{Foundation::{GetLastError, ERROR_NOTIFY_ENUM_DIR}, Storage::FileSystem::*, System::{Threading::CreateEventW, IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED}}};
+    let event = Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    if event.0.is_null() { return; }
     let mut buf = vec![0u32; 16 << 10]; // 64 KB, DWORD-aligned
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
     loop {
-        if let Some(r) = ready.take() { let _ = r.send(()); } // just before the first read (`Watcher::start` waits for it)
+        // Overlapped, so the call returns once Windows is collecting changes. `buf` and `ov` must outlive the read: once it is
+        // pending, only leave after GetOverlappedResult.
+        let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
         let mut got = 0u32;
-        let ok = unsafe { ReadDirectoryChangesW(dir.0 as _, buf.as_mut_ptr().cast(), (buf.len() * 4) as u32, 1, filter, &mut got, std::ptr::null_mut(), None) };
-        if stop.load(Ordering::Relaxed) { return; }
+        let mut ok = unsafe { ReadDirectoryChangesW(dir.0 as _, buf.as_mut_ptr().cast(), (buf.len() * 4) as u32, 1, filter, std::ptr::null_mut(), &mut ov, None) };
+        if ok != 0 {
+            // `Watcher::start` stopped waiting: its caller may have walked before this read, so what was written since then is not named.
+            if let Some(r) = ready.take() { if r.send(()).is_err() { changes.lock().unwrap().full = true; } }
+            // Dropped just before this read, so its cancel hit nothing.
+            if stop.load(Ordering::SeqCst) { unsafe { CancelIoEx(dir.0 as _, &ov); } }
+            ok = unsafe { GetOverlappedResult(dir.0 as _, &ov, &mut got, 1) };
+        }
+        if stop.load(Ordering::SeqCst) { return; }
         if ok == 0 {
             if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR { changes.lock().unwrap().full = true; continue; }
             return;
@@ -707,6 +722,74 @@ pub(crate) mod tests {
         assert_eq!(s.seen, f.seen);
         drop(s); drop(f);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A watcher that listens only after `Watcher::start` gave up waiting asks for a full walk, and one dropped before its first
+    /// read (the cancel hit nothing) still ends.
+    #[test]
+    fn late_watcher_asks_for_a_walk_and_stops() {
+        let root = std::env::temp_dir().join(format!("catz-usage-late-{}-{}", std::process::id(), now_ms() as u64));
+        fs::create_dir_all(&root).unwrap();
+        // Only the handle of a real watcher: its own thread ends first, so the loop below is the only reader.
+        let w = Watcher::start(&root, "usage-watch").unwrap();
+        w.stop.store(true, Ordering::SeqCst);
+        unsafe { windows_sys::Win32::System::IO::CancelIoEx(w.dir.0 as _, std::ptr::null()); }
+        let wait = |ok: &dyn Fn() -> bool| { let end = Instant::now() + Duration::from_secs(30); while !ok() && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); } ok() };
+        assert!(wait(&|| w.take().is_none()), "the first thread ends");
+        let (ready, armed) = std::sync::mpsc::channel();
+        drop(armed);
+        let (dir, changes, stop, r) = (w.dir.clone(), Arc::new(Mutex::new(Changes::default())), Arc::new(AtomicBool::new(true)), root.clone());
+        let c = changes.clone();
+        let t = std::thread::spawn(move || watch_loop(&dir, &c, &stop, &r, Some(ready)));
+        assert!(wait(&|| t.is_finished()), "nobody cancels it, it stops by itself");
+        assert!(changes.lock().unwrap().full, "a late start asks for a walk");
+        drop(w);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// How often a file made right after the first walk is not named by the watcher, on a busy PC (32 busy loops, a new feed per round).
+    /// `cargo test watcher_start_stress -- --ignored --nocapture`, about a minute; below normal priority, so the PC stays usable.
+    #[test]
+    #[ignore]
+    fn watcher_start_stress() {
+        use std::sync::atomic::AtomicU32;
+        const ROUNDS: u32 = 8000;
+        unsafe { use windows_sys::Win32::System::Threading::*; SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS); }
+        let root = std::env::temp_dir().join(format!("catz-usage-stress-{}-{}", std::process::id(), now_ms() as u64));
+        let (stop, next, done, missed, rewalked) = (AtomicBool::new(false), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..32 { s.spawn(|| while !stop.load(Ordering::Relaxed) { std::hint::spin_loop(); }); }
+            let rounds: Vec<_> = (0..64).map(|_| s.spawn(|| loop {
+                if t.elapsed() > Duration::from_secs(45) { return; } // too few rounds by then fails below
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= ROUNDS { return; }
+                done.fetch_add(1, Ordering::Relaxed);
+                let dir = root.join(n.to_string());
+                fs::create_dir_all(dir.join("p")).unwrap();
+                let mut feed = ChangeFeed::new("stress-watch");
+                assert!(feed.pass(&dir).full);
+                let new = dir.join("p").join("new.jsonl");
+                fs::write(&new, "x\n").unwrap();
+                let end = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if feed.pass(&dir).files.iter().any(|(p, ..)| *p == new) { break; }
+                    if Instant::now() > end { missed.fetch_add(1, Ordering::Relaxed); break; }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if feed.full_walks > 1 { rewalked.fetch_add(1, Ordering::Relaxed); }
+                drop(feed);
+                let _ = fs::remove_dir_all(&dir);
+            })).collect();
+            let ok = rounds.into_iter().map(|r| r.join().is_ok()).fold(true, |a, b| a && b);
+            stop.store(true, Ordering::Relaxed);
+            assert!(ok, "a round panicked");
+        });
+        let _ = fs::remove_dir_all(&root);
+        let (done, missed, rewalked) = (done.into_inner(), missed.into_inner(), rewalked.into_inner());
+        println!("{missed} of {done} rounds missed the new file, {rewalked} walked a second time, {:?}", t.elapsed());
+        assert_eq!(missed, 0, "of {done} rounds");
+        assert!(done >= 2000, "only {done} rounds in the time");
     }
 
     #[test]
