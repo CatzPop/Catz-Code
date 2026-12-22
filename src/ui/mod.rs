@@ -477,7 +477,7 @@ impl Ui {
     pub fn open_beside(&mut self, id: &str) { self.home_page = false; self.edit_panes(|p| p.open_beside(id)); }
 
     /// Slot `i` is docked but the Home page covers it. A view in a window of its own is always on screen.
-    fn covered(&self, i: usize) -> bool { self.home_page && !self.panes.is_float(i) }
+    pub fn covered(&self, i: usize) -> bool { self.home_page && !self.panes.is_float(i) }
     /// A button that opens a view and closes it again, with the view open in slot `i`: close it, or show it when the Home page covers it.
     fn close_or_show(&mut self, i: usize) { let v = if self.covered(i) { self.panes.views[i].clone() } else { Sel::None }; self.set_pane(i, v); }
 

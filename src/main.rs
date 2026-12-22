@@ -420,7 +420,8 @@ impl App {
         let notices: Vec<_> = self.b.notices.lock().unwrap().drain(..).collect();
         if notices.is_empty() { return; }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false)) && self.shown;
-        let viewing = |id: &str| self.ui.panes.views.iter().any(|v| matches!(v, ui::Sel::Session(s) if s == id));
+        // A chat the Home page covers is open but not on screen: it still chimes.
+        let viewing = |id: &str| self.ui.panes.views.iter().enumerate().any(|(i, v)| matches!(v, ui::Sel::Session(s) if s == id) && !self.ui.covered(i));
         let relevant: Vec<_> = notices.iter().filter(|n| !(focused && viewing(&n.session_id))).collect();
         if relevant.is_empty() { return; }
         // Sound only (the user asked for no popup cards or toasts for these, 2026-11-19).
