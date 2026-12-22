@@ -249,7 +249,8 @@ struct App {
 /// no token spending) that renders the real UI, saves one screenshot and exits. For checking the look without
 /// touching the running app or sending any input.
 /// `resize`: `--resize WxH` resizes the window ~1 s after launch (like maximizing), to check the layout follows.
-struct Shot { path: String, view: String, started: std::time::Instant, asked: bool, done: Arc<AtomicBool>, resize: Option<[f32; 2]>, frames: Option<FrameLog> }
+/// `opened`: the views were opened. Once only: public mode closes some of them again, and reopening would put the picture off forever.
+struct Shot { path: String, view: String, started: std::time::Instant, opened: bool, asked: bool, done: Arc<AtomicBool>, resize: Option<[f32; 2]>, frames: Option<FrameLog> }
 
 /// Backend `repaint` calls so far (`FrameLog` prints how many came in each 10 s).
 static POKES: AtomicUsize = AtomicUsize::new(0);
@@ -336,7 +337,13 @@ impl Shot {
         let snap = b.snapshot.read().unwrap().clone();
         if t > 1.0 { if let Some([w, h]) = self.resize.take() { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h))); } }
         if !snap.ready && t < 20.0 { return; }
-        if ui.panes.open().is_empty() && self.view != "overview" && t > 0.5 {
+        if self.opened && ui.prefs.public && ui.demo.is_none() && ui.panes.open().is_empty() {
+            eprintln!("shot: no picture: public mode keeps `--view {}` closed (it would show real projects). Use --demo, or --view home-home-<n>", self.view);
+            self.done.store(true, Ordering::SeqCst);
+            return;
+        }
+        if !self.opened && ui.panes.open().is_empty() && self.view != "overview" && t > 0.5 {
+            self.opened = true;
             // Two panes: `a+b` opens a, then b (a chat as b opens beside, in the second pane).
             // "first" = the busiest/most recent live session, "second" = the most recent other one; anything else is a session id.
             let first = snap.sessions.iter().filter(|s| s.live).max_by(|a, b| a.last_ts.partial_cmp(&b.last_ts).unwrap()).or(snap.sessions.first()).map(|s| s.session_id.clone());
@@ -887,7 +894,7 @@ fn main() -> eframe::Result {
                 popups.push("demo-done".into(), "Restyle the dashboard notifications".into(), "dashboard-native".into(), Level::Ready);
                 popups.shot = Some((path.clone(), false, Arc::new(AtomicBool::new(false))));
             }
-            let shot = Shot { path, view, started: std::time::Instant::now(), asked: false, done: Arc::new(AtomicBool::new(false)), resize, frames: None };
+            let shot = Shot { path, view, started: std::time::Instant::now(), opened: false, asked: false, done: Arc::new(AtomicBool::new(false)), resize, frames: None };
             return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
