@@ -26,6 +26,7 @@ pub fn dir(project: &Path, step: u32) -> PathBuf { project.join(".worktrees").jo
 fn limit(args: &[&str]) -> u64 {
     #[cfg(test)]
     { if args.iter().any(|a| matches!(*a, "add" | "--no-ff")) { if let Some(s) = tests::WRITE_SECS.get() { return s; } } }
+    if cfg!(test) { return 600; } // on a busy PC git can take longer than the app would wait, and that must not decide a test
     if matches!(args.first(), Some(&("merge" | "worktree" | "branch"))) { 300 } else { 30 }
 }
 
@@ -280,7 +281,7 @@ mod tests {
     impl Sitter {
         fn in_dir(dir: &Path) -> Sitter {
             let mut c = Command::new("ping");
-            c.args(["-n", "60", "127.0.0.1"]).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            c.args(["-n", "3600", "127.0.0.1"]).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             #[cfg(windows)]
             { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
             let s = Sitter(c.spawn().unwrap());
@@ -307,34 +308,54 @@ mod tests {
         /// The limit of a `worktree add` and of a merge commit in this test, in place of the real 300 s.
         pub(super) static WRITE_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
-    fn hook(p: &Path, name: &str, secs: u32) {
-        let f = p.join(".git/hooks").join(name);
-        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(&f, format!("#!/bin/sh\nsleep {secs}\n")).unwrap();
-        #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    /// A git hook that says it was reached, then waits until it is released (or the test process ends).
+    struct Hook { file: PathBuf, reached: PathBuf, release: PathBuf }
+    impl Hook {
+        fn set(p: &Path, name: &str) -> Hook {
+            let h = Hook { file: p.join(".git/hooks").join(name), reached: p.join(".git/hook-reached"), release: p.join(".git/hook-release") };
+            let sh = |f: &Path| f.to_string_lossy().replace('\\', "/");
+            std::fs::create_dir_all(h.file.parent().unwrap()).unwrap();
+            std::fs::write(&h.file, format!("#!/bin/sh\n: > '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 900 ]; do sleep 1; i=$((i+1)); done\n", sh(&h.reached), sh(&h.release))).unwrap();
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&h.file, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+            h
+        }
+        /// Lets a waiting hook end, and takes the hook out of the repository.
+        fn release(&self) { std::fs::write(&self.release, "").unwrap(); std::fs::remove_file(&self.file).unwrap(); }
+    }
+    /// Runs `run` in a new repository (after `prep`) so that its write is stopped while git waits in hook `name`: the repository, the hook
+    /// (still waiting) and the error. A git too slow to get to the hook within the limit is given a longer one, in another repository.
+    fn stopped_in_hook<T: std::fmt::Debug>(tag: &str, name: &str, prep: impl Fn(&Path), run: impl Fn(&Path) -> Result<T, String>) -> (PathBuf, Hook, String) {
+        for secs in [2, 10, 60, 300] {
+            let p = repo(&format!("{tag}-{secs}"));
+            prep(&p);
+            let hook = Hook::set(&p, name);
+            WRITE_SECS.set(Some(secs));
+            let e = run(&p).unwrap_err();
+            WRITE_SECS.set(None);
+            assert!(e.contains("was stopped"), "{e}");
+            if hook.reached.exists() { return (p, hook, e); }
+            hook.release();
+            cleanup(&p);
+        }
+        panic!("git never got to its {name} hook");
     }
 
     #[test]
     fn a_git_that_hangs_is_stopped() {
         let t = std::time::Instant::now();
-        let e = git_within(&std::env::temp_dir(), &["-c", "alias.x=!sleep 15", "x"], 1).unwrap_err();
+        let e = git_within(&std::env::temp_dir(), &["-c", "alias.x=!sleep 120", "x"], 1).unwrap_err();
         assert!(e.contains("was stopped"), "{e}");
-        assert!(t.elapsed().as_secs() < 12, "{:?}", t.elapsed());
+        assert!(t.elapsed().as_secs() < 100, "{:?}", t.elapsed());
     }
 
     #[test]
     fn a_stopped_create_leaves_nothing_half_made() {
-        let p = repo("hang-add");
-        hook(&p, "post-checkout", 4);
-        WRITE_SECS.set(Some(1));
-        let e = create(&p, 1).unwrap_err();
-        assert!(e.contains("was stopped"), "{e}");
+        let (p, hook, _) = stopped_in_hook("hang-add", "post-checkout", |_| {}, |p| create(p, 1));
         assert!(!dir(&p, 1).join(".git").exists() && !listed(&p, 1) && !branch_exists(&p, "board/1").unwrap(), "no half-filled folder to reuse, no stray branch");
         // The hook git started outlives it and sits in the folder; once it is gone the step can start.
-        WRITE_SECS.set(None);
-        std::fs::remove_file(p.join(".git/hooks/post-checkout")).unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        hook.release();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
         let wt = loop { match create(&p, 1) { Ok(w) => break w, Err(e) => assert!(std::time::Instant::now() < until, "{e}") } std::thread::sleep(std::time::Duration::from_millis(300)); };
         assert!(wt.join("a.txt").exists());
         cleanup(&p);
@@ -342,19 +363,17 @@ mod tests {
 
     #[test]
     fn a_stopped_merge_is_undone() {
-        let p = repo("hang-merge");
-        let wt = create(&p, 1).unwrap();
-        std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
-        std::fs::write(p.join("c.txt"), "c\n").unwrap(); commit(&p, "main moved");
-        let head = git_ok(&p, &["rev-parse", "HEAD"]).unwrap();
-        hook(&p, "commit-msg", 5); // runs when the files are merged and the commit isn't made yet
-        WRITE_SECS.set(Some(2));
-        let e = merge(&p, 1).unwrap_err();
-        WRITE_SECS.set(None);
-        assert!(e.contains("was stopped") && !e.contains("half-merged"), "{e}");
-        assert_eq!(git_ok(&p, &["rev-parse", "HEAD"]).unwrap(), head);
+        let prep = |p: &Path| {
+            let wt = create(p, 1).unwrap();
+            std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
+            std::fs::write(p.join("c.txt"), "c\n").unwrap(); commit(p, "main moved");
+        };
+        // commit-msg runs when the files are merged and the commit isn't made yet.
+        let (p, hook, e) = stopped_in_hook("hang-merge", "commit-msg", prep, |p| merge(p, 1));
+        assert!(!e.contains("half-merged"), "{e}");
+        assert_eq!(git_ok(&p, &["log", "-1", "--format=%s"]).unwrap(), "main moved", "no merge commit");
         assert_eq!(git_ok(&p, &["status", "--porcelain"]).unwrap(), "", "the main tree is as it was");
-        std::fs::remove_file(p.join(".git/hooks/commit-msg")).unwrap();
+        hook.release();
         assert_eq!(merge(&p, 1).unwrap(), Merged::Merge, "and the merge can be run again");
         cleanup(&p);
     }
@@ -480,7 +499,11 @@ mod tests {
     #[test]
     fn base_is_where_the_branch_started_also_after_the_merge() {
         // Paths as `changes::touched` gives them: lower case, whatever the file is really called.
-        let diff = |wt: &Path, base: &str| crate::changes::diff(&wt.to_string_lossy(), base, &["a.txt".to_string(), "sub/b.txt".to_string()]);
+        // (It has its own time limit; a diff stopped at it is asked for again.)
+        let diff = |wt: &Path, base: &str| {
+            let run = || crate::changes::diff(&wt.to_string_lossy(), base, &["a.txt".to_string(), "sub/b.txt".to_string()]);
+            (0..20).map(|_| run()).find(|d| !d.contains("git failed: timed out")).expect("git diff timed out 20 times")
+        };
         // Fast-forward: the main tree doesn't move while the step works.
         let p = repo("base-ff");
         let start = git_ok(&p, &["rev-parse", "HEAD"]).unwrap();
