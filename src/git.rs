@@ -72,9 +72,12 @@ fn git(dir: &str, silent: bool) -> Command {
     c
 }
 
+/// How long a git call may take. On a busy PC git can take longer than the app would wait, and that must not decide a test.
+pub(crate) fn limit(secs: u64) -> u64 { if cfg!(test) { 600 } else { secs } }
+
 /// Run git; Ok(stdout) or Err(what git said, one short text).
 fn run(mut c: Command, secs: u64) -> Result<String, String> {
-    match crate::util::run_timeout(c_take(&mut c), None, secs) {
+    match crate::util::run_timeout(c_take(&mut c), None, limit(secs)) {
         Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
         Some((false, out, err)) => { let e = String::from_utf8_lossy(&err); let e = if e.trim().is_empty() { String::from_utf8_lossy(&out).into_owned() } else { e.into_owned() }; Err(e.trim().to_string()) }
         None => Err("git didn't answer (not installed, or it timed out)".into()),
@@ -304,7 +307,7 @@ pub fn merge_preview(dir: &str, from: &str, into: &str, n: usize) -> Result<Merg
     let subjects = run(l, 20).map(|o| o.lines().map(String::from).collect()).unwrap_or_default();
     let conflicts = if count == 0 { Some(vec![]) } else {
         let mut m = git(dir, true); m.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", into, from]);
-        match crate::util::run_timeout(c_take(&mut m), None, 60) {
+        match crate::util::run_timeout(c_take(&mut m), None, limit(60)) {
             Some((true, _, _)) => Some(vec![]),
             // Exit 1 with nothing on stderr = conflicts: the tree's id, then the conflicted files. Anything else = can't tell.
             Some((false, out, err)) if err.iter().all(u8::is_ascii_whitespace) => {

@@ -152,7 +152,7 @@ impl GitFacts {
             let mut c = std::process::Command::new("git");
             #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
             c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(["--no-optional-locks", "-c", "core.quotePath=false"]).args(args);
-            match run_timeout(c, None, 30) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
+            match run_timeout(c, None, crate::git::limit(30)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
         };
         let prefix = crate::git::locate(dir)?.prefix;
         // Every untracked file by its own name: a new folder's ignored files, and paths that never existed, must not pass for changed ones.
