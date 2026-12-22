@@ -516,16 +516,195 @@ pub fn home_page(snap: &Snapshot, unseen: &HashSet<String>, closed_boards: &Hash
     h
 }
 
-/// Work that is only on this PC: "17 files not committed, 2 commits to push"; None = nothing.
+/// Work that is only on this PC: "17 files not committed, 2 commits to push", "branch x has no remote"; None = nothing.
 fn git_say(g: &crate::git::Status) -> Option<String> {
     let n = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let mut v = vec![];
     if g.changed() > 0 { v.push(format!("{} not committed", n(g.changed(), "file"))); }
-    if g.diverged() { v.push("both sides have new commits".into()); } else if g.ahead > 0 { v.push(format!("{} to push", n(g.ahead as usize, "commit"))); }
+    if !g.upstream { if !matches!(g.branch.as_str(), "" | "detached") { v.push(format!("branch {} has no remote", g.branch)); } }
+    else if g.diverged() { v.push("both sides have new commits".into()); } else if g.ahead > 0 { v.push(format!("{} to push", n(g.ahead as usize, "commit"))); }
     (!v.is_empty()).then(|| v.join(", "))
 }
 /// A plain push is all it takes; anything else is sorted out in the Git view.
 fn can_push(g: &crate::git::Status) -> bool { g.upstream && g.ahead > 0 && g.behind == 0 && g.files.is_empty() }
+
+/// A section longer than this ends in "Show all" ("Working now" always shows every chat).
+const PAGE_ROWS: usize = 8;
+const SHORTCUTS: [(&str, &str); 4] = [("Ctrl+N", "new chat"), ("/", "search"), ("J K", "next, previous chat"), ("Esc", "back")];
+/// The Home page sits side by side in two columns from this pane width on.
+fn two_cols(w: f32) -> bool { w >= 700.0 }
+
+/// Draw the Home page over the whole pane (it brings its own padding); returns what was clicked. `pressed`: the acts clicked in the last
+/// seconds, whose buttons are grey if a second click would do it twice. `demo`: the search looks at the snapshot only.
+pub fn page(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, closed_boards: &HashSet<String>, pressed: &HashSet<PageAct>, demo: bool, now_ms: f64) -> Vec<PageAct> {
+    let h = home_page(snap, &st.unseen, closed_boards, now_ms);
+    let mut out = vec![];
+    let two = two_cols(ui.available_width());
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let foot = 26.0;
+        let list_h = (ui.available_height() - foot).max(60.0);
+        egui::ScrollArea::vertical().id_salt("home-page").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
+            let (at, w) = (ui.available_rect_before_wrap(), ui.available_width());
+            // Fixed ids: the rows and the search box stay the same widgets when the pane goes from one column to two.
+            let col = |ui: &mut egui::Ui, id: &str, x: f32, y: f32, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| -> f32 {
+                let r = egui::Rect::from_min_max(egui::pos2(x, y), egui::pos2(x + w, at.bottom().max(y)));
+                let mut c = ui.new_child(egui::UiBuilder::new().scope_id(egui::Id::unique(("home-col", id))).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
+                c.set_width(w);
+                add(&mut c);
+                let used = c.min_rect();
+                ui.advance_cursor_after_rect(used);
+                used.bottom()
+            };
+            let gap = 30.0;
+            let left_w = if two { ((w - gap) * 0.56).floor() } else { w };
+            let bottom = col(ui, "left", at.left(), at.top(), left_w, &mut |ui| page_left(ui, snap, st, &h, demo, &mut out));
+            let (x, y, w) = if two { (at.left() + left_w + gap, at.top(), w - left_w - gap) } else { (at.left(), bottom + 14.0, w) };
+            col(ui, "right", x, y, w, &mut |ui| {
+                let mut first = true;
+                for (cap, rows) in [("Pick up", &h.pick), ("Ready to start", &h.ready), ("Not on GitHub", &h.git)] {
+                    if rows.is_empty() { continue; }
+                    if !std::mem::take(&mut first) { ui.add_space(14.0); }
+                    page_cap(ui, cap, "");
+                    for r in &rows[..shown_rows(ui, cap, rows.len())] { act_row(ui, cap, r, pressed, &mut out); }
+                    show_all(ui, cap, rows.len());
+                }
+            });
+        });
+        // The shortcuts, as many as fit on the line.
+        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), foot), egui::Sense::hover());
+        let mut x = r.left() + 10.0;
+        for (key, what) in SHORTCUTS {
+            let g = ui.painter().layout_no_wrap(format!("{key} {what}"), egui::FontId::proportional(12.5), *DIM2);
+            if x + g.size().x > r.right() { break; }
+            let w = g.size().x;
+            ui.painter().galley(egui::pos2(x, r.bottom() - g.size().y), g, *DIM2);
+            x += w + 18.0;
+        }
+    });
+    out
+}
+
+fn page_left(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, h: &HomePage, demo: bool, out: &mut Vec<PageAct>) {
+    let chats = |n: usize| format!("{n} chat{}", if n == 1 { "" } else { "s" });
+    page_cap(ui, "Working now", &if h.work.is_empty() { String::new() } else { chats(h.work.len()) });
+    if h.work.is_empty() {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
+        let g = fit(ui, "No chat is working right now.", egui::FontId::proportional(13.0), *DIM, r.width() - 20.0);
+        ui.painter().galley(egui::pos2(r.left() + 10.0, r.center().y - g.size().y / 2.0), g, *DIM);
+    }
+    for r in &h.work { live_row(ui, "Working now", r, false, out); }
+    if !h.wait.is_empty() {
+        let cap = "Waiting on something else";
+        ui.add_space(14.0);
+        page_cap(ui, cap, &chats(h.wait.len()));
+        for r in &h.wait[..shown_rows(ui, cap, h.wait.len())] { live_row(ui, cap, r, true, out); }
+        show_all(ui, cap, h.wait.len());
+    }
+    ui.add_space(22.0);
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        if let Some(chat) = search_box(ui, snap, st, demo) { out.push(PageAct::Open(chat)); }
+    });
+}
+
+/// A section's name and, dim, how many there are.
+fn page_cap(ui: &mut egui::Ui, text: &str, sub: &str) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
+    let g = fit(ui, text, look::semibold(14.0), *TEXT, r.width() - 20.0);
+    let (x, w) = (r.left() + 10.0, g.size().x);
+    ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, *TEXT);
+    let left = r.right() - 10.0 - (x + w + 8.0);
+    if sub.is_empty() || left < 40.0 { return; }
+    let g = fit(ui, sub, egui::FontId::proportional(13.0), *DIM, left);
+    ui.painter().galley(egui::pos2(x + w + 8.0, r.center().y - g.size().y / 2.0), g, *DIM);
+}
+
+fn all_id(sec: &str) -> egui::Id { egui::Id::unique(("home-show-all", sec)) }
+/// How many of a section's `n` rows are listed.
+fn shown_rows(ui: &egui::Ui, sec: &str, n: usize) -> usize { if ui.data(|d| d.get_temp::<bool>(all_id(sec)).unwrap_or(false)) { n } else { n.min(PAGE_ROWS) } }
+/// "Show all 12" / "Show fewer" under a long section.
+fn show_all(ui: &mut egui::Ui, sec: &str, n: usize) {
+    if n <= PAGE_ROWS { return; }
+    let all = shown_rows(ui, sec, n) == n;
+    let (_, r) = ui.allocate_space(egui::vec2(ui.available_width(), 30.0));
+    let resp = ui.interact(r, all_id(sec).with("row"), egui::Sense::click());
+    let col = row_ground(ui, r, &resp, true);
+    let g = fit(ui, &if all { "Show fewer".to_string() } else { format!("Show all {n}") }, egui::FontId::proportional(13.0), col, r.width() - 40.0);
+    ui.painter().galley(egui::pos2(r.left() + 30.0, r.center().y - g.size().y / 2.0), g, col);
+    if resp.clicked() { ui.data_mut(|d| d.insert_temp(all_id(sec), !all)); }
+}
+
+/// The hover fill of a row that can be clicked; returns the ink for a dim text on it.
+fn row_ground(ui: &egui::Ui, r: egui::Rect, resp: &egui::Response, click: bool) -> Color32 {
+    if !click || !(resp.hovered() || resp.has_focus()) { return *DIM; }
+    ui.painter().rect_filled(r, 7.0, look::white(0.05));
+    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    *TEXT
+}
+
+/// One line, cut with "…" to `w`.
+fn fit(ui: &egui::Ui, t: &str, font: egui::FontId, c: Color32, w: f32) -> std::sync::Arc<egui::Galley> {
+    let mut j = egui::text::LayoutJob::single_section(t.to_string(), egui::TextFormat { font_id: font, color: c, ..Default::default() });
+    j.wrap = egui::text::TextWrapping { max_width: w.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    ui.fonts_mut(|f| f.layout_job(j))
+}
+
+/// 34 px: dot, title, project (left out when narrow), what it does or waits on, age. A click opens the chat.
+fn live_row(ui: &mut egui::Ui, sec: &str, row: &LiveRow, wait: bool, out: &mut Vec<PageAct>) {
+    let (_, r) = ui.allocate_space(egui::vec2(ui.available_width(), 34.0));
+    let resp = ui.interact(r, egui::Id::unique(("home-row", sec, &row.chat)), egui::Sense::click());
+    if resp.clicked() { out.push(PageAct::Open(row.chat.clone())); }
+    if !ui.is_rect_visible(r) { return; }
+    row_ground(ui, r, &resp, true);
+    ui.painter().circle_filled(egui::pos2(r.left() + 15.0, r.center().y), 5.0, if wait { look::CYAN } else { BUSY });
+    let small = egui::FontId::proportional(13.0);
+    let put = |x: f32, g: std::sync::Arc<egui::Galley>| -> bool { let cut = g.elided; ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, *DIM); cut };
+    let age = fit(ui, &row.age, egui::FontId::proportional(12.5), *DIM2, 40.0);
+    put(r.right() - 10.0 - age.size().x, age);
+    // The columns have the same width in every row, whatever the texts are.
+    let (x, wide) = (r.left() + 30.0, r.width() >= 480.0);
+    let w = r.right() - 10.0 - 40.0 - x;
+    let title_w = w * if wide { 0.28 } else { 0.45 };
+    let mut cut = put(x, fit(ui, &row.title, egui::FontId::proportional(14.0), *TEXT, title_w)) | !wide;
+    let mut tx = x + title_w + 10.0;
+    if wide {
+        let proj_w = w * 0.18;
+        cut |= put(tx, fit(ui, &row.project, small.clone(), *DIM, proj_w));
+        tx += proj_w + 10.0;
+    }
+    let (font, ink) = if wait { (small, look::CYAN) } else { (egui::FontId::monospace(12.5), *DIM) };
+    cut |= put(tx, fit(ui, &row.text, font, ink, x + w - tx));
+    if cut { resp.on_hover_text([&row.title, &row.project, &row.text].into_iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join("\n")); }
+}
+
+/// 46 px: dot, title over a dim line, and the button with the next step. A click beside the button does the row's `open`.
+fn act_row(ui: &mut egui::Ui, sec: &str, row: &ActRow, pressed: &HashSet<PageAct>, out: &mut Vec<PageAct>) {
+    let (_, r) = ui.allocate_space(egui::vec2(ui.available_width(), 46.0));
+    let resp = ui.interact(r, egui::Id::unique(("home-row", sec, row.open.as_ref().unwrap_or(&row.button))), if row.open.is_some() { egui::Sense::click() } else { egui::Sense::hover() });
+    if resp.clicked() { out.extend(row.open.clone()); }
+    row_ground(ui, r, &resp, row.open.is_some());
+    // After the row, so it gets the click. Its id is the act itself: when the list moves, or "Open Git" turns into "Push", between press and release, nothing runs.
+    let area = egui::Rect::from_min_max(r.min, egui::pos2(r.right() - 10.0, r.bottom()));
+    let mut b = ui.new_child(egui::UiBuilder::new().scope_id(egui::Id::unique(("home-btn", sec, &row.button))).max_rect(area).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let off = row.button.once() && pressed.contains(&row.button);
+    if off { b.disable(); }
+    let btn = look::button(&mut b, row.button.label(), Btn::Normal, false);
+    // egui lets a click on a disabled widget through to what is under it: this keeps it from the row.
+    if off { ui.interact(btn.rect, egui::Id::unique(("home-btn-off", sec, &row.button)), egui::Sense::click()); }
+    if btn.clicked() { out.push(row.button.clone()); }
+    if !ui.is_rect_visible(r) { return; }
+    ui.painter().circle_filled(egui::pos2(r.left() + 15.0, r.center().y), 5.0, row.dot.unwrap_or(*DIM2));
+    let x = r.left() + 30.0;
+    let w = btn.rect.left() - 10.0 - x;
+    let (t, s) = (fit(ui, &row.title, egui::FontId::proportional(14.0), *TEXT, w), fit(ui, &row.sub, egui::FontId::proportional(12.5), *DIM, w));
+    let cut = t.elided || s.elided;
+    let y = r.center().y - (t.size().y + s.size().y) / 2.0;
+    let mid = y + t.size().y;
+    ui.painter().galley(egui::pos2(x, y), t, *TEXT);
+    ui.painter().galley(egui::pos2(x, mid), s, *DIM);
+    if cut { resp.on_hover_text(format!("{}\n{}", row.title, row.sub)); }
+}
 
 fn title_line(ui: &mut egui::Ui, title: &str, sub: &str, dot: Color32) {
     ui.add_space(4.0);
@@ -983,11 +1162,149 @@ mod tests {
         let h = page_of(&snap, &[]);
         let rows: Vec<_> = h.git.iter().map(|r| (r.title.as_str(), r.sub.as_str(), r.button.label())).collect();
         assert_eq!(rows, [("Beyond", "6 files not committed", "Open Git"), ("Clipper", "4 commits to push", "Push"), ("Homelab", "2 files not committed, both sides have new commits", "Open Git"),
-            ("Control Panel", "17 files not committed, 2 commits to push", "Open Git"), ("Recorder", "1 file not committed", "Open Git"), ("Hole", "9 files not committed", "Open Git")]);
+            ("Control Panel", "17 files not committed, 2 commits to push", "Open Git"), ("Recorder", "1 file not committed", "Open Git"), ("Hole", "9 files not committed, branch main has no remote", "Open Git")]);
         let g = |files: usize, ahead, behind, upstream| crate::git::Status { upstream, ahead, behind, files: vec!["a".into(); files], ..Default::default() };
         for (s, push) in [(g(0, 1, 0, true), true), (g(1, 1, 0, true), false), (g(0, 1, 1, true), false), (g(0, 1, 0, false), false), (g(0, 0, 0, true), false)] { assert_eq!(can_push(&s), push, "{s:?}"); }
         assert_eq!(git_say(&g(0, 1, 0, true)).as_deref(), Some("1 commit to push"));
         assert_eq!(git_say(&g(0, 0, 2, true)), None, "only commits to pull: nothing is at risk here");
+        // Git counts no commits to push for a branch without a remote: they are still only here. A detached checkout has no branch to push.
+        let local = |files: usize, branch: &str| git_say(&crate::git::Status { branch: branch.into(), ..g(files, 0, 0, false) });
+        assert_eq!(local(0, "main").as_deref(), Some("branch main has no remote"));
+        assert_eq!(local(2, "main").as_deref(), Some("2 files not committed, branch main has no remote"));
+        assert_eq!(local(0, "detached"), None);
+    }
+
+    /// The Home page in a context of its own (no window): each `frame` paints it once.
+    struct PageRig { ctx: egui::Context, snap: Snapshot, st: HomeState, pressed: HashSet<PageAct>, size: egui::Vec2 }
+    impl PageRig {
+        /// `boards`: Beyond gets 10 ready steps, Clipper one.
+        fn new(name: &str, w: f32, boards: bool) -> PageRig {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let list = fonts.families[&egui::FontFamily::Proportional].clone();
+            for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); }
+            ctx.set_fonts(fonts);
+            let mut snap = home_demo::demo_by_name(name).expect("demo").0;
+            if boards {
+                let steps: String = (1..=10).map(|i| format!("## [ ] {i}. Step {i}\nx\nFiles: f{i}.rs\n\n")).collect();
+                for (i, raw) in [(0, format!("# Board: Game\n\n# Stage 1: A\n{steps}")), (1, "# Board: Clips\n\n## [ ] 2. Moderation tools\nx\n".to_string())] {
+                    let (p, b) = (snap.projects[i].path.clone(), crate::board::parse(&raw));
+                    snap.board_tasks.insert(p.clone(), b.tasks(|_| None));
+                    snap.boards.insert(p, std::sync::Arc::new(b));
+                }
+            }
+            let st = HomeState { unseen: snap.sessions.iter().map(|s| s.session_id.clone()).collect(), ..Default::default() };
+            PageRig { ctx, snap, st, pressed: HashSet::new(), size: egui::vec2(w, 2400.0) }
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<PageAct> {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
+            let (mut acts, w) = (vec![], self.size.x);
+            let mut fo = self.ctx.clone().run_ui(input, |ui| { assert_eq!(ui.available_width(), w); acts = page(ui, &self.snap, &mut self.st, &HashSet::new(), &self.pressed, true, home_demo::NOW); });
+            fo.textures_delta.clear();
+            acts
+        }
+        fn button(at: egui::Pos2, pressed: bool) -> egui::Event { egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() } }
+        fn click(&mut self, at: egui::Pos2) -> Vec<PageAct> {
+            let mut acts = self.frame(vec![egui::Event::PointerMoved(at)]);
+            acts.extend(self.frame(vec![PageRig::button(at, true)]));
+            acts.extend(self.frame(vec![PageRig::button(at, false)]));
+            acts
+        }
+        fn rect(&self, id: egui::Id) -> egui::Rect { self.ctx.read_response(id).unwrap_or_else(|| panic!("no widget {id:?}")).rect }
+        fn row(&self, sec: &str, key: &PageAct) -> egui::Rect { self.rect(egui::Id::unique(("home-row", sec, key))) }
+        fn live(&self, sec: &str, name: &str) -> egui::Rect { self.rect(egui::Id::unique(("home-row", sec, &id_of(&self.snap, name)))) }
+    }
+    /// A point on the row's button / on its text.
+    fn on_btn(r: egui::Rect) -> egui::Pos2 { egui::pos2(r.right() - 30.0, r.center().y) }
+    fn on_text(r: egui::Rect) -> egui::Pos2 { egui::pos2(r.left() + 60.0, r.center().y) }
+
+    #[test]
+    fn page_runs_headless_at_every_width() {
+        assert!(!two_cols(699.0) && two_cols(700.0));
+        for (name, boards) in [("home", true), ("home-empty", false), ("home-long", false)] {
+            for w in [380.0, 690.0, 1200.0] {
+                let mut p = PageRig::new(name, w, boards);
+                p.pressed.insert(PageAct::Start(home_demo::DEMO_PROJECT.into(), 1));
+                for q in ["", "", "a", "no such chat"] {
+                    p.st.drafts.insert("chatsearch".into(), q.into());
+                    assert!(p.frame(vec![]).is_empty(), "{name} {w} {q:?}");
+                }
+                if name != "home" { continue; }
+                let (l, r) = (p.live("Working now", "Erosion pass"), p.row("Pick up", &PageAct::Open(id_of(&p.snap, "Spawn tables"))));
+                assert_eq!((l.height(), r.height()), (34.0, 46.0));
+                if w == 1200.0 { assert!(r.left() > l.right() && r.right() <= w && l.width() > r.width(), "{l:?} {r:?}"); } else { assert!(r.top() > l.bottom() && r.left() == l.left(), "{w}: {l:?} {r:?}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn page_clicks_do_what_the_row_says() {
+        for w in [380.0, 1200.0] {
+            let mut p = PageRig::new("home", w, true);
+            p.frame(vec![]);
+            let id = |p: &PageRig, n: &str| PageAct::Open(id_of(&p.snap, n));
+            for (sec, n) in [("Working now", "HUD bars"), ("Waiting on something else", "Biome map")] {
+                let (at, want) = (on_btn(p.live(sec, n)), id(&p, n));
+                assert_eq!(p.click(at), [want]);
+            }
+            // The stopped chat: its button goes on, the rest of the row opens it.
+            let open = id(&p, "Alert rules");
+            let go = PageAct::Continue(id_of(&p.snap, "Alert rules"));
+            let r = p.row("Pick up", &open);
+            assert_eq!((p.click(on_btn(r)), p.click(on_text(r))), (vec![go.clone()], vec![open.clone()]));
+            // Clicked a moment ago: grey, and a click on it does not fall through to the row.
+            p.pressed.insert(go);
+            assert_eq!((p.click(on_btn(r)), p.click(on_text(r))), (vec![], vec![open]));
+            // A ready step has nothing to open.
+            let start = PageAct::Start(home_demo::DEMO_PROJECT.into(), 3);
+            let r = p.row("Ready to start", &start);
+            assert_eq!((p.click(on_btn(r)), p.click(on_text(r))), (vec![start], vec![]));
+        }
+    }
+
+    #[test]
+    fn page_moving_rows_never_take_a_click() {
+        let mut p = PageRig::new("home", 1200.0, false);
+        p.frame(vec![]);
+        let clip = p.snap.projects[1].path.clone();
+        let at = on_btn(p.row("Not on GitHub", &PageAct::OpenGit(clip.clone())));
+        // Pressed on "Push"; before the release a file changed, and the button there now says "Open Git".
+        p.frame(vec![egui::Event::PointerMoved(at)]);
+        p.frame(vec![PageRig::button(at, true)]);
+        let mut g = p.snap.git[&clip].clone();
+        g.files.push("a.rs".into());
+        std::sync::Arc::make_mut(&mut p.snap.git).insert(clip.clone(), g);
+        p.frame(vec![]);
+        assert_eq!(p.frame(vec![PageRig::button(at, false)]), []);
+        assert_eq!(p.click(at), [PageAct::OpenGit(clip)]);
+        // Pressed on a chat's row; it finishes, and the next chat moves up under the pointer.
+        let at = on_text(p.live("Working now", "Wall jump"));
+        p.frame(vec![egui::Event::PointerMoved(at)]);
+        p.frame(vec![PageRig::button(at, true)]);
+        sess(&mut p.snap, "Wall jump").level = Level::You;
+        p.frame(vec![]);
+        p.frame(vec![]); // `read_response` is one frame behind
+        assert!(p.live("Working now", "Resume downloads").contains(at));
+        assert_eq!(p.frame(vec![PageRig::button(at, false)]), []);
+    }
+
+    #[test]
+    fn page_long_sections_show_all_on_a_click() {
+        let mut p = PageRig::new("home", 1200.0, true);
+        p.frame(vec![]);
+        let last = egui::Id::unique(("home-row", "Ready to start", &PageAct::Start(home_demo::DEMO_PROJECT.into(), 10)));
+        assert!(p.ctx.read_response(last).is_none(), "11 ready steps: 8 listed");
+        let more = all_id("Ready to start").with("row");
+        for listed in [true, false] {
+            let at = p.rect(more).center();
+            assert!(p.click(at).is_empty());
+            p.frame(vec![]);
+            p.frame(vec![]);
+            assert_eq!(p.ctx.read_response(last).is_some(), listed);
+        }
+        // 11 working chats: always all of them.
+        p.live("Working now", "Capture output");
+        assert!(p.ctx.read_response(all_id("Working now").with("row")).is_none());
     }
 
     #[test]
