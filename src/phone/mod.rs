@@ -260,7 +260,7 @@ fn handle(mut s: TcpStream, b: &Backend, token: &str) {
         b.phone_seen.store(now_ms() as u64, Ordering::Relaxed);
         let r = match path { "/api/send" => post_send(b, &v), "/api/answer" => post_answer(b, &v), "/api/stop" => post_stop(b, &v),
             "/api/mode" => post_mode(b, &v), "/api/model" => post_model(b, &v), "/api/close" => post_close(b, &v), "/api/board" => post_board(b, &v), "/api/restart" => post_restart(),
-            "/api/delete" => post_delete(b, &v), "/api/effort" => post_effort(b, &v), "/api/stopall" => post_stopall(b), "/api/area" => post_area(b, &v),
+            "/api/delete" => post_delete(b, &v), "/api/cleardone" => post_cleardone(b, &v), "/api/effort" => post_effort(b, &v), "/api/stopall" => post_stopall(b), "/api/area" => post_area(b, &v),
             "/api/topic" => post_topic(b, &v), "/api/link" => post_link(b, &v), "/api/plan" => post_plan(b, &v), "/api/alerts" => post_alerts(&v), "/api/upload" => upload::post_upload(&v), _ => Err((404, "not found".into())) };
         return match r {
             Ok(v) => respond(&mut s, "200 OK", "application/json", v.to_string().as_bytes()),

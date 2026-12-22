@@ -86,6 +86,7 @@ body:not(.sub-mode) main { padding-bottom:84px; }
 .fchip.on { background:var(--panel3); color:var(--text); border-color:var(--line2); }
 .fchip i { font-style:normal; font-weight:700; margin-left:5px; font-size:11.5px; padding:0 5px; border-radius:6px; background:var(--panel3); } .fchip i.y { background:rgba(245,185,66,.16); color:var(--you); } .fchip i.b { background:rgba(90,169,255,.16); color:var(--busy); }
 .fchip.end { margin-left:auto; }
+.clrow { display:flex; justify-content:flex-end; margin:0 0 8px; }
 
 /* the tree: project > area > chat, joined by lines like the PC's sidebar */
 .pbox { margin:0 0 8px; } .pbox.idle { margin:0; }
@@ -613,6 +614,17 @@ function chatsTab(top, body, r) {
   const order = (a, b) => RANK[statusOf(a)] - RANK[statusOf(b)] || (b.start || 0) - (a.start || 0) || (a.id < b.id ? -1 : 1);
   const ss = state.sessions.filter(match);
   const filtering = filter !== "all" || !!query;
+  // The PC sidebar's "Clear done": every finished chat this list holds (folded projects too; closed ones only while they are shown).
+  const doneIds = ss.filter(s => ["done", "closed"].includes(statusOf(s)) && !failedOf(s) && s.canSend !== false).map(s => s.id).slice(0, 1000);
+  if (doneIds.length) {
+    const n = doneIds.length, bar = el("div", "clrow"), cb = el("button", "btn sm", "Clear done · " + n);
+    cb.onclick = async () => {
+      if (!confirm("Delete " + n + " finished chat" + (n > 1 ? "s" : "") + " from Catz Code? Chats that need you, are working or failed stay. Transcripts stay on the PC.")) return;
+      cb.disabled = true; const r = await act("/api/cleardone", { ids: doneIds });
+      if (r) toast(r.deleted ? "Deleted " + r.deleted + " finished chat" + (r.deleted > 1 ? "s" : "") : "Nothing left to clear", true); else cb.disabled = false;
+    };
+    bar.append(cb); m.append(bar);
+  }
   if (view === "status") {
     // One list per state, the most urgent first; each row says where it lives.
     const HEAD = { need: "Needs you", work: "Working", wait: "Waiting", done: "Finished", closed: "Closed" };

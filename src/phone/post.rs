@@ -267,6 +267,24 @@ pub(super) fn post_delete(b: &Backend, v: &Value) -> PostResult {
     ok()
 }
 
+/// Which of `ids` "Clear done" may delete: finished chats, by the PC button's rule (`home_layout` `Layout::done`), minus sessions open in a
+/// terminal (`post_delete` refuses those too). A chat that got busy, needs you or failed since the page listed it stays.
+fn clearable(snap: &crate::backend::Snapshot, ids: &[String]) -> Vec<String> {
+    use crate::{backend::Level, home_layout::{status_of, Status}};
+    let want: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    snap.sessions.iter().filter(|s| want.contains(s.session_id.as_str()) && can_send(s) && status_of(s) == Status::Done && s.level != Level::Failed && !snap.stopped_early.contains(&s.session_id)).map(|s| s.session_id.clone()).collect()
+}
+
+/// {ids}: the PC sidebar's "Clear done" for the finished chats the page lists. Ids that are gone or no longer finished are skipped.
+pub(super) fn post_cleardone(b: &Backend, v: &Value) -> PostResult {
+    if passive() { return Err(no_tokens("Deleting")); } // first: `chat_delete_many` has no guard of its own
+    let ids: Vec<String> = v["ids"].as_array().ok_or_else(|| bad("Missing ids"))?.iter().filter_map(Value::as_str).filter_map(|id| resolve(b, id)).collect();
+    let snap = b.snapshot.read().unwrap().clone();
+    let ids = clearable(&snap, &ids);
+    b.chat_delete_many(&ids);
+    Ok(json!({ "ok": true, "deleted": ids.len() }))
+}
+
 /// {id, effort}: a chat's effort level (an idle running chat restarts with it, like on the PC).
 pub(super) fn post_effort(b: &Backend, v: &Value) -> PostResult {
     if passive() { return Err(no_tokens("Changing settings")); } // first: `set_chat_effort` has no guard of its own
@@ -371,4 +389,21 @@ pub(super) fn post_plan(b: &Backend, v: &Value) -> PostResult {
         _ => return Err(bad("Unknown plan action")),
     }
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clear_done_takes_only_listed_finished_chats() {
+        let mut snap = crate::home_demo::demo_snapshot();
+        let all: Vec<String> = snap.sessions.iter().map(|s| s.session_id.clone()).collect();
+        let done = clearable(&snap, &all);
+        assert!(!done.is_empty() && done.len() < all.len());
+        for s in snap.sessions.iter().filter(|s| done.contains(&s.session_id)) { assert!(crate::home_layout::status_of(s) == crate::home_layout::Status::Done && can_send(s)); }
+        assert_eq!(clearable(&snap, &done[..1]), done[..1], "only what the page listed");
+        assert!(clearable(&snap, &[]).is_empty() && clearable(&snap, &["nope".into()]).is_empty());
+        snap.stopped_early.insert(done[0].clone());
+        assert!(!clearable(&snap, &all).contains(&done[0]), "a chat that stopped early stays");
+    }
 }

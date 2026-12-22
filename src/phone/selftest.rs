@@ -133,11 +133,11 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let (st, e) = post("/api/board", Some(&t), j, r#"{"project":"C:\\Windows","step":1}"#, None);
     check("board start for a non-project refused", st.contains("400"), format!("{st} · {}", e["error"]));
     // Routes added with the phone redesign: every one needs the key, refuses what isn't on the dashboard, and changes nothing in a no-tokens run.
-    for route in ["/api/delete", "/api/effort", "/api/stopall", "/api/area", "/api/topic", "/api/link", "/api/plan", "/api/alerts"] {
+    for route in ["/api/delete", "/api/cleardone", "/api/effort", "/api/stopall", "/api/area", "/api/topic", "/api/link", "/api/plan", "/api/alerts"] {
         let (st, _) = post(route, None, j, "{}", None);
         check(&format!("{route} without key refused"), st.contains("403"), st);
     }
-    for (route, body) in [("/api/delete", r#"{"id":"nope"}"#), ("/api/effort", r#"{"id":"nope","effort":"high"}"#), ("/api/stopall", "{}")] {
+    for (route, body) in [("/api/delete", r#"{"id":"nope"}"#), ("/api/cleardone", r#"{"ids":["nope"]}"#), ("/api/effort", r#"{"id":"nope","effort":"high"}"#), ("/api/stopall", "{}")] {
         let (st, e) = post(route, Some(&t), j, body, None);
         check(&format!("{route} refused in a no-tokens run"), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("no-tokens")), format!("{st} · {}", e["error"]));
     }
