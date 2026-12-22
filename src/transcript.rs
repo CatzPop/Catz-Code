@@ -206,10 +206,19 @@ pub fn summary_scan_file() -> PathBuf { data_dir().join("summary-scan.json") }
 /// The summary limits the list asks for (`summarize_ttl(id, 8, 900, ..)`): only these are saved, never the open chat's big ones.
 const LIST_KEY: usize = 8 * 100_000 + 900;
 
-/// The build that wrote saved summaries (exe size + mtime): another build may read transcripts differently, so it starts over.
+/// The code that wrote saved summaries, as a hash of the two source files that make them (this one and `util.rs`): changed code may read
+/// transcripts differently, so it starts over. Any other build keeps them (an exe stamp threw them away on every update).
 fn build_stamp() -> &'static str {
     static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    S.get_or_init(|| std::env::current_exe().ok().and_then(|p| fs::metadata(p).ok()).map(|m| format!("{}-{}", m.len(), mtime_ms(&m))).unwrap_or_default())
+    S.get_or_init(|| format!("src-{SRC_HASH:016x}"))
+}
+/// FNV-1a over both sources, worked out by the compiler (the text itself isn't in the exe).
+#[allow(long_running_const_eval)]
+const SRC_HASH: u64 = src_hash(include_bytes!("util.rs"), src_hash(include_bytes!("transcript.rs"), 0xcbf2_9ce4_8422_2325));
+const fn src_hash(b: &[u8], mut h: u64) -> u64 {
+    let mut i = 0;
+    while i < b.len() { h = (h ^ b[i] as u64).wrapping_mul(0x0100_0000_01b3); i += 1; }
+    h
 }
 
 #[derive(serde::Deserialize)]
@@ -253,6 +262,24 @@ fn is_noise(t: &str) -> bool {
 }
 
 impl Transcripts {
+    /// Every transcript a directory listing just showed (path, size, mtime), so `find` needn't try each project folder for each chat:
+    /// ~2,850 chats x 146 folders were seconds of every start. A chat in two folders (a moved project): the newer file, then the bigger one, then the first listed.
+    pub fn seed(&mut self, listed: &[(PathBuf, u64, f64)]) {
+        let mut best: HashMap<String, &(PathBuf, u64, f64)> = HashMap::with_capacity(listed.len());
+        for f in listed {
+            let Some(id) = f.0.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+            let e = best.entry(id).or_insert(f);
+            if (f.2, f.1) > (e.2, e.1) { *e = f; }
+        }
+        let now = std::time::Instant::now();
+        for (id, f) in best {
+            // A path found before stays: the listing can lag behind a file that is being written, `stat` can't.
+            if self.paths.contains_key(&id) { continue; }
+            self.stat_at.entry(f.0.clone()).or_insert((now, f.1, f.2));
+            self.paths.insert(id, f.0.clone());
+        }
+    }
+
     pub fn find(&mut self, session_id: &str) -> Option<PathBuf> {
         if let Some(p) = self.paths.get(session_id) { if p.exists() { return Some(p.clone()); } }
         let name = format!("{session_id}.jsonl");
@@ -944,6 +971,21 @@ mod tests {
         assert_eq!(fresh().summarize_ttl("s", 8, 900, zero).unwrap().last_user_prompt.as_deref(), Some("bye there"));
         assert!(!store.exists() && fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("summary-scan.bad-")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A listing seeds paths, sizes and mtimes: nothing is searched or stat'ed for them; of two copies the newer wins, then the bigger, then
+    /// the first; a path already in use stays.
+    #[test]
+    fn a_listing_seeds_the_paths() {
+        let f = |p: &str, size: u64, mt: f64| (PathBuf::from(p), size, mt);
+        let mut t = Transcripts::default();
+        t.paths.insert("used".into(), PathBuf::from("X/used.jsonl"));
+        t.seed(&[f("A/one.jsonl", 5, 1000.0), f("A/moved.jsonl", 9, 1000.0), f("B/moved.jsonl", 5, 2000.0), f("A/copy.jsonl", 5, 1000.0), f("B/copy.jsonl", 5, 1000.0),
+            f("A/grown.jsonl", 5, 1000.0), f("B/grown.jsonl", 6, 1000.0), f("A/used.jsonl", 5, 9000.0)]);
+        let at = |t: &Transcripts, id: &str| t.paths[id].to_string_lossy().into_owned();
+        assert_eq!(["one", "moved", "copy", "grown", "used"].map(|i| at(&t, i)), ["A/one.jsonl", "B/moved.jsonl", "A/copy.jsonl", "B/grown.jsonl", "X/used.jsonl"]);
+        // None of these files exist: the answer can only come from the listing.
+        assert_eq!(t.mtime_ttl("moved", std::time::Duration::from_secs(60)), Some(2000.0));
     }
 
     /// `titles` is saved by size: a new start (another `Transcripts`) reads only what was appended, a rewritten file from the

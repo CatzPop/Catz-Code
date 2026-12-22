@@ -36,6 +36,9 @@ pub(super) fn checking_label(level: Level, state: crate::board::TaskState, check
     Some(match check?.phase { P::Queued => "Check queued", P::Running => "Checking", P::Reviewing => "Reviewing", P::Fixing => "Fixing", P::Retrying => "Retrying", P::Waiting => "Check waits on other chats", P::Passed | P::Paused(_) => return None })
 }
 
+/// A deleted chat (at `at`, ms) whose transcript was last written at `mt`: nothing in it is newer than the delete (same slack as `KeptChats::hides`).
+fn still_deleted(mt: f64, at: f64) -> bool { mt <= at + 2000.0 }
+
 /// Badge text for a turn that stopped early: "Limit hit · resets 6:50am", or a short name for other errors.
 pub(super) fn stop_label(kind: &str, text: &str) -> String {
     if is_limit_stop(kind, text) {
@@ -208,6 +211,16 @@ mod dead_chat_tests {
 #[cfg(test)]
 mod closed_scan_tests {
     use super::*;
+    /// What the skip leaves out is only what `hides` would have hidden anyway: no message in a file is newer than its last write.
+    #[test]
+    fn a_skipped_deleted_chat_would_have_been_hidden() {
+        let at = 1_000_000.0;
+        for mt in [0.0, at, at + 2000.0, at + 2001.0, at + 60_000.0] {
+            let mut k = KeptChats::default();
+            k.deleted.insert("c".into(), at);
+            assert_eq!(still_deleted(mt, at), k.hides("c", false, mt), "{mt}");
+        }
+    }
     /// Saved and loaded again, every entry still matches its file's real mtime (so a start reads no tails), and the throttle holds.
     #[test]
     fn closed_scan_round_trips_real_mtimes() {
@@ -793,6 +806,7 @@ impl Backend {
         let kept: HashSet<String> = self.kept.lock().unwrap().kept.clone(); // kept chats skip the 30-day cut
         let mut list = vec![];
         let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
+        let mut listed: Vec<(std::path::PathBuf, u64, f64)> = vec![];
         for d in fs::read_dir(projects_dir()).into_iter().flatten().flatten() {
             for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
                 let p = f.path();
@@ -801,6 +815,7 @@ impl Backend {
                 let mt = mtime_ms(&md);
                 if mt < cutoff && !p.file_stem().is_some_and(|s| kept.contains(&*s.to_string_lossy())) { continue; }
                 seen.insert(p.clone());
+                listed.push((p.clone(), md.len(), mt));
                 // Within a microsecond: a saved mtime may come back from JSON one bit off.
                 if let Some((m, v)) = cache.files.get(&p) { if (*m - mt).abs() < 1e-3 { if let Some(v) = v { list.push(v.clone()); } continue; } }
                 cache.dirty = true;
@@ -823,6 +838,7 @@ impl Backend {
         drop(cache);
         *c = (Instant::now(), list.clone());
         drop(c);
+        self.transcripts.lock().unwrap().seed(&listed);
         if let Some(bytes) = save { let _ = write_atomic(&closed_scan_file(), &bytes); }
         list
     }
@@ -872,6 +888,12 @@ impl Backend {
             if !is_kept && !s.live && s.chat.is_none() && s.started_at <= now - 2.0 * 86400e3 {
                 let mt = prof.time("old-mtime", || self.transcripts.lock().unwrap().mtime_ttl(&s.session_id, Duration::from_secs(60)));
                 if mt.is_some_and(|mt| mt <= now - 2.0 * 86400e3) { continue; }
+            }
+            // Deleted and nothing written since: `hides` below would drop it, so don't read it. (The cut above misses it when a folder move gave
+            // the file a new creation time.)
+            if !s.live && s.chat.is_none() && let Some(&at) = kept.deleted.get(&s.session_id) {
+                let mt = prof.time("old-mtime", || self.transcripts.lock().unwrap().mtime_ttl(&s.session_id, Duration::from_secs(20)));
+                if mt.is_some_and(|mt| still_deleted(mt, at)) { continue; }
             }
             let m = &all_meta[&s.session_id];
             // A chat that isn't running doesn't change: its files are looked at again only every 20 s.
