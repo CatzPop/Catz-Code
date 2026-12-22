@@ -146,6 +146,10 @@ fn scan_closed(closed: &Mutex<Closed>, scan: impl FnOnce() -> Vec<Value>) -> Vec
     list
 }
 
+/// A chat that isn't running takes its folder from its chat-meta entry: the last `cwd` in its transcript is wherever its shell had moved to,
+/// and resumed there it would lose its project folder and its board step.
+fn saved_cwd(meta: &Value, seen: String) -> String { vstr(meta, "cwd").filter(|c| !c.is_empty()).map_or(seen, String::from) }
+
 /// Marks `key` as what chat `id`'s feed shows, before it is built and with `keys` let go: a `clear()` during the build then still forces the
 /// next one (marked after, it would be lost). False = the feed shows it already.
 fn claim_key(keys: &Mutex<HashMap<String, String>>, id: &str, key: &str) -> bool {
@@ -856,6 +860,7 @@ impl Backend {
             if !s.live && s.chat.is_none() {
                 if let Some(m) = meta.get(&s.session_id) {
                     s.kind = "dashboard".into(); s.bg_id = None; s.status = "closed".into();
+                    s.cwd = saved_cwd(m, std::mem::take(&mut s.cwd));
                     if let Some(n) = vstr(m, "name") { s.name = Some(n.into()); }
                 }
             }
@@ -1329,6 +1334,14 @@ mod lock_tests {
         look(&|| {}); // nothing new
         assert_eq!(built, 2);
         assert!(claim_key(&keys, "a", "k2") && claim_key(&keys, "b", "k2"));
+    }
+
+    #[test]
+    fn a_closed_chat_keeps_its_saved_folder() {
+        let seen = || r"F:\P\local\scratch".to_string();
+        assert_eq!(saved_cwd(&json!({ "cwd": r"F:\P" }), seen()), r"F:\P");
+        assert_eq!(saved_cwd(&json!({ "cwd": "" }), seen()), seen());
+        assert_eq!(saved_cwd(&json!({ "topic": "x" }), seen()), seen(), "an entry without a folder");
     }
 
     /// A chat closed while the transcripts are scanned stays in the list, once, and only for that scan.
