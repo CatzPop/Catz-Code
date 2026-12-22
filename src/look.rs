@@ -981,7 +981,8 @@ pub fn box_height(ctx: &egui::Context, key: &str) -> Option<f32> { box_heights(c
 pub fn size_grip(ui: &mut egui::Ui, key: &str, edge: Rect, cur: f32, top: bool, min: f32, max: f32) {
     let y = if top { edge.top() } else { edge.bottom() };
     let strip = Rect::from_min_max(Pos2::new(edge.left() + 12.0, y - 4.0), Pos2::new(edge.right() - 12.0, y + 4.0));
-    let r = ui.interact(strip, egui::Id::new(("size_grip", key)), Sense::click_and_drag()).on_hover_ui_at_pointer(|ui| { ui.label("Drag to resize · double-click to reset"); });
+    // Under the pane's scope: two open chats both draw a "chat" grip.
+    let r = ui.interact(strip, ui.scope_id().with(("size_grip", key)), Sense::click_and_drag()).on_hover_ui_at_pointer(|ui| { ui.label("Drag to resize · double-click to reset"); });
     if r.hovered() || r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         ui.painter().line_segment([Pos2::new(strip.left(), y), Pos2::new(strip.right(), y)], Stroke::new(2.0, Color32::from_rgba_unmultiplied(120, 170, 255, 140)));
