@@ -317,6 +317,35 @@ pub struct Notice { pub session_id: String, pub level: Level }
 
 type Job = Box<dyn FnOnce(&Backend) + Send>;
 
+/// A thread with a name (a debugger, a profiler and a panic in the log show it).
+fn named(name: &str, f: impl FnOnce() + Send + 'static) { std::thread::Builder::new().name(name.into()).spawn(f).expect("start a thread"); }
+
+/// JSON files waiting to be written by one thread, in the order they were asked for; a newer value for a waiting file takes its place.
+#[derive(Default)]
+struct WriteQueue { waiting: Mutex<(Vec<(PathBuf, Value)>, bool)>, moved: std::sync::Condvar } // the bool: a file is being written right now
+impl WriteQueue {
+    fn put(&self, path: PathBuf, v: Value) {
+        let mut g = self.waiting.lock().unwrap();
+        match g.0.iter_mut().find(|w| w.0 == path) { Some(w) => w.1 = v, None => g.0.push((path, v)) }
+        self.moved.notify_all();
+    }
+    /// The writer thread: never returns.
+    fn run(&self, write: impl Fn(&std::path::Path, &Value)) {
+        loop {
+            let (path, v) = { let mut g = self.moved.wait_while(self.waiting.lock().unwrap(), |w| w.0.is_empty()).unwrap(); g.1 = true; g.0.remove(0) };
+            write(&path, &v);
+            self.waiting.lock().unwrap().1 = false;
+            self.moved.notify_all();
+        }
+    }
+    /// Wait until everything asked for is on the disk. false = it took longer than `max`.
+    fn flush(&self, max: Duration) -> bool { !self.moved.wait_timeout_while(self.waiting.lock().unwrap(), max, |w| w.1 || !w.0.is_empty()).unwrap().1.timed_out() }
+}
+static LATER: std::sync::LazyLock<Arc<WriteQueue>> = std::sync::LazyLock::new(|| { let q = Arc::new(WriteQueue::default()); let w = q.clone(); named("file-writer", move || w.run(write_json)); q });
+/// `write_json` on its own thread, for the UI thread (a flushed write takes 1-6 ms, more on a busy disk). `write_later_flush` before the app ends.
+pub fn write_later(path: PathBuf, v: Value) { LATER.put(path, v); }
+pub fn write_later_flush(max: Duration) -> bool { LATER.flush(max) }
+
 struct Sess {
     session_id: String,
     pid: u32,
@@ -519,11 +548,11 @@ impl Backend {
 
     fn spawn_threads(self: Arc<Self>, rx: Receiver<()>, live_rx: Receiver<()>, jobs: Receiver<Job>) {
         // Action worker: holds only a weak ref so it never keeps the backend alive.
-        { let me = self.me.clone(); std::thread::spawn(move || {
+        { let me = self.me.clone(); named("jobs", move || {
             for job in jobs { let Some(b) = me.upgrade() else { return }; job(&b); }
         }); }
         // `claude agents --json --all`: the only source of "needs input"; slow, so its own thread.
-        { let b = self.clone(); std::thread::spawn(move || loop {
+        { let b = self.clone(); named("claude-agents", move || loop {
             if b.quitting.load(Ordering::Relaxed) { return; }
             let mut c = claude_cmd(); c.args(["agents", "--json", "--all"]);
             if let Some((_, stdout, _)) = run_timeout(c, None, 20) {
@@ -540,7 +569,7 @@ impl Backend {
             }
         }); }
         // Claude Code's own model list for the pickers: soon after the start, then every 6 hours (sooner after a failed try).
-        if !PASSIVE.load(Ordering::Relaxed) { let b = self.clone(); std::thread::spawn(move || {
+        if !PASSIVE.load(Ordering::Relaxed) { let b = self.clone(); named("models", move || {
             let mut wait = 15;
             loop {
                 for _ in 0..wait { std::thread::sleep(Duration::from_secs(1)); if b.quitting.load(Ordering::Relaxed) { return; } }
@@ -557,7 +586,7 @@ impl Backend {
         // Saved gallery of pictures: read once, off the UI thread.
         // Token usage: incremental scan of every transcript. The state is saved (at most once a minute; a `--shot` copy only
         // reads it) so a start reads only what was appended since, not the whole week again.
-        { let b = self.clone(); std::thread::spawn(move || { crate::util::background_priority();
+        { let b = self.clone(); named("usage", move || { crate::util::background_priority();
             let path = crate::usage::file();
             let passive = PASSIVE.load(Ordering::Relaxed);
             let loaded = UsageScanner::load(&path);
@@ -572,7 +601,7 @@ impl Backend {
         }); }
         // Token history: every transcript once (several GB, so its own thread and lock), then only what's appended.
         // Saved at most once a minute; a `--shot` copy only shows the saved file.
-        { let b = self.clone(); std::thread::spawn(move || {
+        { let b = self.clone(); named("history", move || {
             use crate::history::{History, file, local_offset_ms};
             crate::util::background_priority();
             let path = file();
@@ -594,7 +623,7 @@ impl Backend {
             }
         }); }
         // MCP calls per project (`mcp.rs` Auto): the first pass reads the last 30 days of transcripts, then only appended bytes, every 5 minutes.
-        if !PASSIVE.load(Ordering::Relaxed) { let b = self.clone(); std::thread::spawn(move || {
+        if !PASSIVE.load(Ordering::Relaxed) { let b = self.clone(); named("mcp-usage", move || {
             crate::util::background_priority();
             loop {
                 if b.quitting.load(Ordering::Relaxed) { return; }
@@ -604,37 +633,37 @@ impl Backend {
             }
         }); }
         // Shell commands per chat (`console.rs`): parsed from the transcript tail, live output read from the task files.
-        { let b = self.clone(); std::thread::spawn(move || loop {
+        { let b = self.clone(); named("console", move || loop {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.console_tick();
             std::thread::sleep(Duration::from_secs(if b.fast_poll() { 3 } else { 20 }));
         }); }
         // Code changes per chat (`code.rs`, the Code tab): parsed from the transcript tail, reused while it is unchanged.
-        { let b = self.clone(); std::thread::spawn(move || loop {
+        { let b = self.clone(); named("code", move || loop {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.code_tick();
             std::thread::sleep(Duration::from_secs(if b.fast_poll() { 2 } else { 20 }));
         }); }
         // Files each recent chat touched (`changes.rs`): parsed from the transcripts, reused while a transcript is unchanged.
-        { let b = self.clone(); std::thread::spawn(move || loop {
+        { let b = self.clone(); named("changes", move || loop {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.changes_tick();
             std::thread::sleep(Duration::from_secs(if b.fast_poll() { 4 } else { 20 }));
         }); }
         // Git state of every project (`gitops.rs`): status often, a quiet fetch when a remote hasn't been looked at for a while.
-        { let b = self.clone(); std::thread::spawn(move || loop {
+        { let b = self.clone(); named("git", move || loop {
             if b.quitting.load(Ordering::Relaxed) { return; }
             b.git_tick();
             std::thread::sleep(Duration::from_secs(if b.fast_poll() { 10 } else { 30 }));
         }); }
         // Fable weekly limit check (only when the shared reading is stale; the Node dashboard shares the file).
-        { let b = self.clone(); std::thread::spawn(move || loop {
+        { let b = self.clone(); named("fable", move || loop {
             b.maybe_check_fable();
             std::thread::sleep(Duration::from_secs(300));
         }); }
         // Fast lane: every poke (`live_poke`: each streamed piece of a reply or tool call) shows in the open chat and the Code tab at once,
         // at most ~30 times a second, without waiting behind the full rebuild below (`build_state`, slow when it runs long).
-        { let me = self.me.clone(); std::thread::spawn(move || {
+        { let me = self.me.clone(); named("fast-lane", move || {
             while live_rx.recv().is_ok() {
                 while live_rx.try_recv().is_ok() {}
                 let Some(b) = me.upgrade() else { return };
@@ -648,12 +677,18 @@ impl Backend {
             }
         }); }
         // Main loop: rebuild the feed of the open session often, the full state every ~1.5s or when poked.
-        { let b = self.clone(); std::thread::spawn(move || {
-            // Chats whose host outlived the last dashboard come back first, so the first snapshot (and the board
+        { let b = self.clone(); named("state", move || {
+            // Chats whose host outlived the last dashboard come back first, so the first full pass (and the board
             // automation) already sees them running; only chats whose host is really gone read as ended.
-            // The pings and replays can take seconds, so a first snapshot (without the board automation, which must not
-            // act before it knows which chats are running) fills the window first.
-            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) { b.build_state(true); b.wake(); b.reattach_hosts(); b.clone().reattach_terms(); }
+            // The pings and replays can take seconds, so a held pass beside them (it leaves the chats out and starts nothing)
+            // fills the window meanwhile.
+            if REATTACH.load(Ordering::SeqCst) && !PASSIVE.load(Ordering::Relaxed) {
+                let hosts = { let b = b.clone(); std::thread::Builder::new().name("reattach".into()).spawn(move || b.reattach_hosts()) };
+                b.build_state(true);
+                b.wake();
+                match hosts { Ok(h) => { let _ = h.join(); } Err(_) => b.reattach_hosts() }
+                b.clone().reattach_terms();
+            }
             let mut last_full = Instant::now() - Duration::from_secs(10);
             let mut last_feed_key = String::new();
             let mut last_links = Instant::now();
@@ -813,6 +848,30 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
+    /// Waiting files are written in order, each once with its latest value, and `flush` also waits for the one being written.
+    #[test]
+    fn write_later_keeps_the_latest_value_in_order_and_flush_waits() {
+        use super::*;
+        let q = Arc::new(WriteQueue::default());
+        let max = Duration::from_secs(20);
+        assert!(q.flush(max), "nothing was asked for");
+        let ((started_tx, started), (go, gate), (done_tx, done)) = (channel::<()>(), channel::<()>(), channel::<(String, i64)>());
+        { let q = q.clone(); std::thread::spawn(move || q.run(|p, v| { let _ = started_tx.send(()); let _ = gate.recv(); let _ = done_tx.send((p.to_string_lossy().into_owned(), v.as_i64().unwrap())); })); }
+        q.put("a".into(), json!(1));
+        started.recv_timeout(max).unwrap(); // a=1 is being written: too late to replace, and the queue is empty
+        assert!(!q.flush(Duration::from_millis(20)), "a write in flight is not done");
+        for (p, v) in [("b", 1), ("a", 2), ("b", 2), ("a", 3)] { q.put(p.into(), json!(v)); }
+        for _ in 0..3 { go.send(()).unwrap(); }
+        assert!(q.flush(max));
+        assert_eq!(done.try_iter().collect::<Vec<_>>(), [("a".into(), 1), ("b".into(), 2), ("a".into(), 3)]);
+        // The real one, to a real file.
+        let f = std::env::temp_dir().join(format!("catz-write-later-{}.json", std::process::id()));
+        for i in 0..50 { write_later(f.clone(), json!({ "n": i })); }
+        assert!(write_later_flush(max));
+        assert_eq!(read_json(&f), Some(json!({ "n": 49 })));
+        let _ = fs::remove_file(&f);
+    }
+
     /// Mid-turn messages and their side replies land in the feed by time; a message the transcript already shows isn't doubled.
     #[test]
     fn asides_go_into_the_feed_in_time_order() {

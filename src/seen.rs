@@ -4,7 +4,7 @@
 //! file was first made, so old chats don't all light up) is "new": a green dot on its sidebar row and a count on its project.
 
 use crate::backend::{Level, SessionView};
-use crate::util::{data_dir, now_ms, read_json, write_json};
+use crate::util::{data_dir, now_ms, read_json};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -50,7 +50,7 @@ impl Seen {
         if Self::passive() { return; }
         let cut = now_ms() - KEEP_MS;
         let at: serde_json::Map<String, serde_json::Value> = self.at.iter().filter(|(_, t)| **t > cut).map(|(k, t)| (k.clone(), json!(t))).collect();
-        write_json(&Self::file(), &json!({ "since": self.since, "at": at }));
+        crate::backend::write_later(Self::file(), json!({ "since": self.since, "at": at }));
     }
     /// The user has this chat on screen now.
     pub fn mark(&mut self, s: &SessionView) {

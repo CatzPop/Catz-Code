@@ -150,6 +150,43 @@ impl ClosedScan {
     }
 }
 
+/// The live chats that just finished or started needing you, by their level in the pass before (`last`, updated).
+/// A held pass (`build_state(true)`) neither tells nor leaves its levels: what it saw came from before the chats were reattached,
+/// and the first full pass would chime "finished" for a chat it wrongly saw working.
+fn new_notices(last: &mut HashMap<String, Level>, out: &[SessionView], hold: bool) -> Vec<Notice> {
+    if hold { return vec![]; }
+    let first = last.is_empty();
+    let mut notices = vec![];
+    for s in out {
+        let prev = last.insert(s.session_id.clone(), s.level);
+        // Also Ready -> You: the answer on how a turn ended can come after the chat already showed as finished.
+        if !first && s.live && ((prev == Some(Level::Busy) && matches!(s.level, Level::Ready | Level::You | Level::Failed)) || (prev == Some(Level::Ready) && s.level == Level::You)) {
+            notices.push(Notice { session_id: s.session_id.clone(), level: s.level });
+        }
+    }
+    notices
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    fn chat(id: &str, level: Level) -> SessionView {
+        SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: String::new(), live: true, level, label: String::new(), wait: Wait::None,
+            last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, cost_usd: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
+            saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: None, board_gone: false, recap: None }
+    }
+    #[test]
+    fn a_held_pass_leaves_no_levels_behind() {
+        let mut last = HashMap::new();
+        let mut pass = |a: Level, b: Level, hold: bool| new_notices(&mut last, &[chat("a", a), chat("b", b)], hold).into_iter().map(|n| (n.session_id, n.level)).collect::<Vec<_>>();
+        assert!(pass(Level::Busy, Level::Ready, true).is_empty());
+        assert!(pass(Level::Ready, Level::You, false).is_empty(), "the first full pass compares with nothing, not with the held pass");
+        assert!(pass(Level::Busy, Level::You, false).is_empty());
+        assert!(pass(Level::Ready, Level::Ready, true).is_empty(), "a held pass tells nothing");
+        assert_eq!(pass(Level::Ready, Level::You, false), [("a".to_string(), Level::Ready)], "a turn that really ended still tells");
+    }
+}
+
 #[cfg(test)]
 mod dead_chat_tests {
     use super::*;
@@ -720,7 +757,8 @@ impl Backend {
         });
     }
 
-    pub(super) fn collect_sessions(&self) -> Vec<Sess> {
+    /// `hold`: leave our own chats out (see `build_state`).
+    pub(super) fn collect_sessions(&self, hold: bool) -> Vec<Sess> {
         let mut by_id: HashMap<String, Sess> = HashMap::new();
         let mut order: Vec<String> = vec![];
         let mut put = |m: &mut HashMap<String, Sess>, s: Sess| { if !m.contains_key(&s.session_id) { order.push(s.session_id.clone()); } m.insert(s.session_id.clone(), s); };
@@ -761,7 +799,7 @@ impl Backend {
                 started_at: b["startedAt"].as_f64().unwrap_or(0.0), bridge: None, chat: None,
             });
         }
-        for c in self.chats.all() {
+        for c in if hold { vec![] } else { self.chats.all() } {
             let g = c.lock().unwrap();
             let status = if !g.pending.is_empty() { "needs permission" } else if g.busy { "busy" } else if g.alive { "idle" } else { "closed" };
             let prev = by_id.remove(&g.session_id);
@@ -855,12 +893,13 @@ impl Backend {
         custom.or(vstr(&t, "title").map(Into::into)).or(ai).unwrap_or(fallback)
     }
 
-    /// `hold`: a first look taken before the chat hosts are reattached; shows it but starts nothing on the boards.
+    /// `hold`: a first look taken while the chat hosts are being reattached; shows it but starts nothing on the boards. A chat in the
+    /// middle of its replay reads as busy, idle or asking at random, so this pass goes by Claude's own session files, without our chats.
     pub(super) fn build_state(&self, hold: bool) {
         let mut prof = Prof::new();
         // The first two passes of the real app write where their time went to crash.log (a slow start after a reboot shows its cause).
         if !PASSIVE.load(Ordering::Relaxed) && STARTUP_LOGGED.load(Ordering::Relaxed) < 2 { prof.on = true; }
-        let sessions = self.collect_sessions();
+        let sessions = self.collect_sessions(hold);
         prof.mark("collect");
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
         // Don't wait for a running scan (the first one reads a week of transcripts): show the last summary instead.
@@ -995,16 +1034,7 @@ impl Backend {
         }
         // Notices: a live session that just finished or started needing you.
         {
-            let mut last = self.last_levels.lock().unwrap();
-            let first = last.is_empty();
-            let mut notices = vec![];
-            for s in &out {
-                let prev = last.insert(s.session_id.clone(), s.level);
-                // Also Ready -> You: the answer on how a turn ended can come after the chat already showed as finished.
-                if !first && s.live && ((prev == Some(Level::Busy) && matches!(s.level, Level::Ready | Level::You | Level::Failed)) || (prev == Some(Level::Ready) && s.level == Level::You)) {
-                    notices.push(Notice { session_id: s.session_id.clone(), level: s.level });
-                }
-            }
+            let notices = new_notices(&mut self.last_levels.lock().unwrap(), &out, hold);
             if !notices.is_empty() { self.notices.lock().unwrap().extend(notices); }
         }
         { // The open chat stays cached even when it isn't in the list.

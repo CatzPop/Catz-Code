@@ -238,7 +238,7 @@ impl Backend {
         t("usage.scan", &|| self.usage.lock().unwrap().scan());
         { let s = Instant::now(); let f = crate::usage::file(); let mut u = UsageScanner::load(&f); let l = s.elapsed(); u.scan(); println!("usage.load (saved {}) {:?} + scan {:?}", f.exists(), l, s.elapsed() - l); }
         t("usage.summary", &|| { self.usage.lock().unwrap().summary(); });
-        t("collect_sessions", &|| { self.collect_sessions(); });
+        t("collect_sessions", &|| { self.collect_sessions(false); });
         t("recent_closed (uncached)", &|| { self.closed.lock().unwrap().0 = Instant::now() - Duration::from_secs(3600); self.recent_closed(); });
         t("build_state", &|| self.build_state(false));
         t("plan_limits", &|| { plan_limits(); });

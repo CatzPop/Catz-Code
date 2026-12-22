@@ -243,6 +243,8 @@ struct App {
     update_shown: bool,
     /// A `frames:` line in the log every 5 min the window is shown (10 s with `CATZ_PROF=1`). None in a `--shot` copy (its hold has its own).
     frame_log: Option<FrameLog>,
+    /// When this frame's `logic` began (`FrameLog` measures from there to the end of `Ui::draw`).
+    frame_t0: std::time::Instant,
 }
 
 /// `--shot <file.png> [--view home|new|first|board|usage|<id>] [--demo [perm|ask]]`: a read-only second copy (no tray, no single-instance check,
@@ -256,9 +258,19 @@ struct Shot { path: String, view: String, started: std::time::Instant, opened: b
 /// Backend `repaint` calls so far (`FrameLog` prints how many came in each 10 s).
 static POKES: AtomicUsize = AtomicUsize::new(0);
 
+/// A frame that kept the window waiting longer than this gets its own line in the log, at most `SLOW_LINES` a period.
+const SLOW_MS: f64 = 200.0;
+const SLOW_LINES: u32 = 10;
+/// The open views, for the log ("" = only the home view).
+fn open_views(p: &ui::panes::Panes) -> String {
+    p.open().into_iter().map(|i| match &p.views[i] { ui::Sel::New(_) => "new chat".to_string(), v => ui::panes::code(v) }).collect::<Vec<_>>().join(", ")
+}
+
 /// What the window paints: frames, what asked for them (egui's repaint causes, file:line), backend pokes and the UI thread's CPU,
 /// to stderr (the log) every `period` s of the window being shown. A `--shot` copy's hold (`CATZ_SHOT_HOLD`) and `CATZ_PROF`: 10 s; the real app: 5 min.
-struct FrameLog { period: f64, since: std::time::Instant, last: std::time::Instant, quick: u32, pokes0: usize, wakes0: Sites, skips0: Sites, frames: u32, causes: std::collections::BTreeMap<(&'static str, u32), u32>, cpu0: f64, all_frames: u32, all_since: std::time::Instant, all_cpu0: f64 }
+struct FrameLog { period: f64, since: std::time::Instant, last: std::time::Instant, quick: u32, pokes0: usize, wakes0: Sites, skips0: Sites, frames: u32, causes: std::collections::BTreeMap<(&'static str, u32), u32>, cpu0: f64,
+    /// The longest frame of the period (ms from `App::logic` to the end of `Ui::draw`; the painting after it isn't counted) and the views open in it; frames over `SLOW_MS`.
+    longest: (f64, String), slow: u32, all_frames: u32, all_since: std::time::Instant, all_cpu0: f64 }
 
 /// Backend wakes per call site (`backend::WAKES` / `SKIPS`).
 type Sites = std::collections::BTreeMap<(&'static str, u32), u64>;
@@ -296,9 +308,15 @@ fn tsc_hz() -> f64 {
 }
 
 impl FrameLog {
-    fn new(period: f64) -> Self { let (now, cpu) = (std::time::Instant::now(), thread_cpu()); look::SHOT_CALM.store(std::env::var_os("CATZ_SHOT_CALM").is_some(), Ordering::Relaxed); Self { period, since: now, last: now, quick: 0, pokes0: POKES.load(Ordering::Relaxed), wakes0: backend::WAKES.lock().unwrap().clone(), skips0: backend::SKIPS.lock().unwrap().clone(), frames: 0, causes: Default::default(), cpu0: cpu, all_frames: 0, all_since: now, all_cpu0: cpu } }
-    fn frame(&mut self, ctx: &egui::Context) {
+    fn new(period: f64) -> Self { let (now, cpu) = (std::time::Instant::now(), thread_cpu()); look::SHOT_CALM.store(std::env::var_os("CATZ_SHOT_CALM").is_some(), Ordering::Relaxed); Self { period, since: now, last: now, quick: 0, pokes0: POKES.load(Ordering::Relaxed), wakes0: backend::WAKES.lock().unwrap().clone(), skips0: backend::SKIPS.lock().unwrap().clone(), frames: 0, causes: Default::default(), cpu0: cpu, longest: (0.0, String::new()), slow: 0, all_frames: 0, all_since: now, all_cpu0: cpu } }
+    /// `ms`: how long this frame took.
+    fn frame(&mut self, ctx: &egui::Context, ms: f64, panes: &ui::panes::Panes) {
         self.frames += 1;
+        if ms > self.longest.0 { self.longest = (ms, open_views(panes)); }
+        if ms > SLOW_MS {
+            self.slow += 1;
+            if self.slow <= SLOW_LINES { eprintln!("slow frame: {ms:.0} ms at unix {:.0}; open: {}{}", util::now_ms() / 1e3, open_views(panes), if self.slow == SLOW_LINES { " (no more lines until the next `frames:` line)" } else { "" }); }
+        }
         self.all_frames += 1;
         if std::mem::replace(&mut self.last, std::time::Instant::now()).elapsed() < std::time::Duration::from_millis(40) { self.quick += 1; }
         for c in ctx.repaint_causes() { *self.causes.entry((c.file.rsplit(['/', '\\']).next().unwrap_or(c.file), c.line)).or_default() += 1; }
@@ -312,7 +330,8 @@ impl FrameLog {
             // Backend pokes per call site (`Backend::wake`), and the ones the old rules made that are now left out (`skip_wake`).
             let (wakes, skips) = (backend::WAKES.lock().unwrap().clone(), backend::SKIPS.lock().unwrap().clone());
             let skipped: u64 = skips.iter().map(|(k, n)| n - self.skips0.get(k).copied().unwrap_or(0)).sum();
-            eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {} ({}), left out {} ({}), ui thread {:.2}% of a core ({:.2} ms a frame); causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, site_counts(&wakes, &self.wakes0), skipped, site_counts(&skips, &self.skips0), (cpu - self.cpu0) / tsc_hz() / secs * 100.0, (cpu - self.cpu0) / tsc_hz() * 1e3 / self.frames.max(1) as f64, top.join(", "));
+            eprintln!("frames: {:.2} fps ({} within 40 ms of the last), backend pokes {} ({}), left out {} ({}), ui thread {:.2}% of a core ({:.2} ms a frame), longest frame {:.1} ms (open: {}), {} over {SLOW_MS:.0} ms; causes: {}", self.frames as f64 / secs, self.quick, pokes - self.pokes0, site_counts(&wakes, &self.wakes0), skipped, site_counts(&skips, &self.skips0), (cpu - self.cpu0) / tsc_hz() / secs * 100.0, (cpu - self.cpu0) / tsc_hz() * 1e3 / self.frames.max(1) as f64, self.longest.0, self.longest.1, self.slow, top.join(", "));
+            (self.longest, self.slow) = ((0.0, String::new()), 0);
             (self.since, self.frames, self.quick, self.pokes0, self.wakes0, self.skips0, self.cpu0) = (std::time::Instant::now(), 0, 0, pokes, wakes, skips, cpu);
         }
     }
@@ -322,13 +341,13 @@ impl FrameLog {
 }
 
 impl Shot {
-    fn tick(&mut self, ctx: &egui::Context, b: &Arc<Backend>, ui: &mut ui::Ui) {
+    fn tick(&mut self, ctx: &egui::Context, b: &Arc<Backend>, ui: &mut ui::Ui, ms: f64) {
         // CATZ_SHOT_HOLD=<secs>: keep the copy open that much longer before the picture (memory and CPU soak tests). While it holds,
         // the copy stops forcing 10 fps, so it paints only what the UI itself asks for, and logs those frames (`FrameLog`).
         let hold = std::env::var("CATZ_SHOT_HOLD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         let t = self.started.elapsed().as_secs_f32();
         if hold > 0.0 && t > 4.5 && t <= 4.5 + hold && (self.view == "overview" || !ui.panes.open().is_empty()) {
-            self.frames.get_or_insert_with(|| FrameLog::new(10.0)).frame(ctx);
+            self.frames.get_or_insert_with(|| FrameLog::new(10.0)).frame(ctx, ms, &ui.panes);
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(4.5 + hold - t + 0.05));
         } else {
             if let Some(f) = self.frames.take() { f.total(); }
@@ -479,7 +498,7 @@ fn save_window_state(ctx: &egui::Context) {
     let s = serde_json::json!({ "w": w, "h": h, "x": x, "y": y, "max": max }).to_string();
     if last.as_ref().is_some_and(|l| l.0 == s) { return; }
     if last.as_ref().is_some_and(|l| l.1.elapsed() < std::time::Duration::from_millis(500)) { ctx.request_repaint_after(std::time::Duration::from_millis(600)); return; } // else the final resize could go unsaved
-    util::write_json(&window_file(), &serde_json::from_str(&s).unwrap());
+    backend::write_later(window_file(), serde_json::from_str(&s).unwrap());
     *last = Some((s, std::time::Instant::now()));
 }
 
@@ -497,7 +516,7 @@ fn sync_zoom(ctx: &egui::Context) {
         return;
     };
     let now = ctx.zoom_factor();
-    if (now - prev).abs() > 1e-4 { util::write_json(&file, &serde_json::json!({ "zoom": now })); *last = Some(now); }
+    if (now - prev).abs() > 1e-4 { backend::write_later(file, serde_json::json!({ "zoom": now })); *last = Some(now); }
 }
 
 /// Saved (size, position, maximized), if sane.
@@ -511,6 +530,7 @@ fn load_window_state() -> Option<([f32; 2], Option<[f32; 2]>, bool)> {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        self.frame_t0 = std::time::Instant::now();
         // Close button hides to the tray; chats keep running. Quit from the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -549,13 +569,17 @@ impl eframe::App for App {
         // ui() only runs while the window is shown (except the frame in which we just hid it).
         if std::mem::take(&mut self.just_hid) { } else { self.shown = true; }
         self.ui.draw(ui);
-        if let Some(f) = &mut self.frame_log { f.frame(ui.ctx()); }
+        let ms = self.frame_t0.elapsed().as_secs_f64() * 1e3;
+        if let Some(f) = &mut self.frame_log { f.frame(ui.ctx(), ms, &self.ui.panes); }
         if let Some((_, _, done)) = &self.popups.shot { // --view popup: the popup window takes the picture
             if done.load(Ordering::SeqCst) { ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close); }
-        } else if let Some(shot) = &mut self.shot { shot.tick(ui.ctx(), &self.b, &mut self.ui); }
+        } else if let Some(shot) = &mut self.shot { shot.tick(ui.ctx(), &self.b, &mut self.ui, ms); }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst));
+        if !backend::write_later_flush(std::time::Duration::from_secs(1)) { eprintln!("quit: a settings file was still being written after 1 s"); }
+    }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) { autoscroll(ctx, raw); drag_script(raw); seq_clock(raw); }
 }
@@ -900,7 +924,7 @@ fn main() -> eframe::Result {
                 popups.shot = Some((path.clone(), false, Arc::new(AtomicBool::new(false))));
             }
             let shot = Shot { path, view, started: std::time::Instant::now(), opened: false, early: false, asked: false, done: Arc::new(AtomicBool::new(false)), resize, frames: None };
-            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None }));
+            return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None, frame_t0: std::time::Instant::now() }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
             Arc::new(move || { quit.store(true, Ordering::SeqCst); b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
@@ -987,7 +1011,7 @@ fn main() -> eframe::Result {
         // --open <session-id>: start with that session open.
         if let Some(i) = args.iter().position(|a| a == "--open") { if let Some(id) = args.get(i + 1) { ui_state.select(ui::Sel::Session(id.clone())); } }
         if args.iter().any(|a| a == "--update-failed") { b.toast("The new build crashed when it started, so the dashboard went back to the previous one.", true); }
-        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false, frame_log: Some(FrameLog::new(if std::env::var_os("CATZ_PROF").is_some() { 10.0 } else { 300.0 })) }))
+        Ok(Box::new(App { ui: ui_state, b, quit, tray: Some(tray), tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: std::env::args().any(|a| a == "--background"), just_hid: false, shot: None, popups: popup::Popups::default(), phone_check: Some(phone_on), startup_check: Some(startup_check), restart_item: Some(restart_item), update_shown: false, frame_log: Some(FrameLog::new(if std::env::var_os("CATZ_PROF").is_some() { 10.0 } else { 300.0 })), frame_t0: std::time::Instant::now() }))
     }));
     if RESTART.load(Ordering::SeqCst) { update::relaunch_after_exit(); }
     result
