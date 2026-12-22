@@ -922,6 +922,67 @@ mod tests {
 
     fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, deny_mcp: vec![], on_remap: None } }
 
+    /// A chat host in this process running a fake claude: prints `lines`, then echoes each stdin line and answers it with a `result`.
+    /// Returns once the log holds them all.
+    fn fake_host(dir: &Path, id: &str, lines: &[Value]) -> std::thread::JoinHandle<i32> {
+        let mut script: String = lines.iter().map(|l| format!("[Console]::Out.WriteLine('{}');", l.to_string().replace('"', "\\\""))).collect();
+        script.push_str("while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine($l); [Console]::Out.WriteLine('{\\\"type\\\":\\\"result\\\",\\\"is_error\\\":false}') }");
+        let mut cmd = std::process::Command::new("powershell");
+        std::os::windows::process::CommandExt::raw_arg(&mut cmd, format!("-NoProfile -NonInteractive -Command \"{script}\""));
+        let opts = chathost::HostOpts { dir: dir.to_path_buf(), id: id.into(), cmd, grace: Duration::from_millis(200) };
+        let host = std::thread::spawn(move || chathost::run_host(opts));
+        let want: u64 = lines.iter().map(|l| l.to_string().len() as u64 + 1).sum();
+        wait_for("the fake host", || std::fs::metadata(chathost::log_path(dir, id)).map(|m| m.len()).unwrap_or(0) >= want && chathost::read_info(dir, id).is_some());
+        host
+    }
+    fn wait_for(what: &str, ok: impl Fn() -> bool) { let t = Instant::now(); while !ok() { assert!(t.elapsed() < Duration::from_secs(20), "waited too long for {what}"); std::thread::sleep(Duration::from_millis(20)); } }
+    fn init_line(sid: &str) -> Value { json!({ "type": "system", "subtype": "init", "session_id": sid, "cwd": "C:\\p" }) }
+    fn turn_start() -> Value { json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": {} } }) }
+    fn turn_end() -> Value { json!({ "type": "result", "is_error": false }) }
+    /// How often the fake claude got a message with this text (it echoes what it gets into the log).
+    fn got(dir: &Path, id: &str, text: &str) -> usize { std::fs::read_to_string(chathost::log_path(dir, id)).unwrap_or_default().matches(&format!("\"content\":\"{text}\"")).count() }
+    fn found_host(dir: &Path) -> FoundHost { let mut f = scan_hosts(dir, &pid_alive, &ping_host); assert_eq!(f.len(), 1); f.remove(0) }
+    fn stop_fake(c: &ChatRef, host: std::thread::JoinHandle<i32>) { c.lock().unwrap().kill(); wait_for("the kill", || !c.lock().unwrap().alive); host.join().unwrap(); }
+
+    /// Messages an earlier dashboard left queued go out after a restart: in order, one per turn, each once.
+    #[test]
+    #[ignore = "fails until queued messages are saved and released (BOARD.md feature 5, queue step)"]
+    fn a_saved_queue_is_sent_once_after_a_restart() {
+        let dir = temp_dir("queue-restart");
+        let host = fake_host(&dir, "h1", &[init_line("sid"), turn_start(), turn_end()]); // the turn ended while no dashboard ran
+        put(&dir, "h1.queue", r#"{"session_id":"sid","queue":["first queued","second queued"]}"#);
+        let f = found_host(&dir);
+        let c = Chats::default().reattach(&dir, &f, f.chat.clone().unwrap(), opts(false), Arc::new(|| {}));
+        wait_for("both messages", || got(&dir, "h1", "second queued") == 1 && !c.lock().unwrap().busy);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((got(&dir, "h1", "first queued"), got(&dir, "h1", "second queued")), (1, 1));
+        let log = std::fs::read_to_string(chathost::log_path(&dir, "h1")).unwrap();
+        assert!(log.find("first queued") < log.find("second queued"));
+        wait_for("the queue file to go", || !dir.join("h1.queue").exists());
+        stop_fake(&c, host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A message queued while the replay still reads busy goes out when the replay ends idle (nothing live would ever release it).
+    #[test]
+    #[ignore = "fails until queued messages are saved and released (BOARD.md feature 5, queue step)"]
+    fn a_message_queued_during_the_replay_is_released() {
+        let dir = temp_dir("queue-replay");
+        // The init with another id calls `on_remap` in the middle of the replay, when the old turn still reads as running.
+        let host = fake_host(&dir, "h1", &[init_line("sid"), turn_start(), init_line("sid2"), turn_end()]);
+        let f = found_host(&dir);
+        let chats = Chats::default();
+        let ch = chats.clone();
+        let mut o = opts(false);
+        o.on_remap = Some(Arc::new(move |_, new| { let c = ch.get(new).unwrap(); let mut g = c.lock().unwrap(); assert!(g.busy); g.send(json!("typed early")).unwrap(); assert_eq!(g.queue.len(), 1); }));
+        let c = chats.reattach(&dir, &f, HostChat { session_id: "sid".into(), ..Default::default() }, o, Arc::new(|| {}));
+        wait_for("the message", || got(&dir, "h1", "typed early") == 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(got(&dir, "h1", "typed early"), 1);
+        stop_fake(&c, host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn terminal_chat_args_turn_shell_tools_off_and_load_the_server() {
         let plain = claude_args(&opts(false), None, None, None);
