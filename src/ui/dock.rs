@@ -103,6 +103,7 @@ impl Ui {
                 // the chat pane that showed this tab in place goes back to its feed
                 let views = &self.panes.views;
                 self.chat_tab.retain(|i, shown| !(*shown == t && matches!(views.get(*i), Some(Sel::Session(id)) if *id == chat)));
+                if !d.outside { self.home_page = false; } // it lands in the dock: show it
                 self.edit_panes(|ps| {
                     let i = ps.open_new(Sel::Tab(chat, t));
                     ps.set_float(i, d.outside);

@@ -12,6 +12,8 @@ use std::sync::Arc;
 /// What the home view wants the app to do (it has no new-chat form or panes of its own).
 #[derive(Debug, PartialEq)]
 pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** the project's MCP servers window */ ProjectMcp(String), /** open (or close) the Git pane of this project */ OpenGit(String),
+    /// "Catz Code" in the bar: the Home page; the open panes stay as they are, hidden until one is asked for (or Esc).
+    Home,
     /// A chat row's "open beside" button: the chat goes to a pane of its own.
     OpenBeside(String),
     /// A tab's label in the inspector is held down: the start of a possible drag (`ui::dock::Drag`); dropped, that tab of that chat becomes a pane.
@@ -160,6 +162,8 @@ pub struct HomeView {
     pub closed_boards: HashSet<String>,
     pub mode: Option<String>,
     pub model: Option<String>,
+    /// Views are docked but the Home page covers them (`Ui::home_page`; `docked` is 0 then): a chat picked in the sidebar still opens in its pane.
+    pub panes_hidden: bool,
     /// Home page buttons clicked in the last `PRESS_MS` (when, ms): grey until what they did shows, or until they may be tried again.
     pressed: HashMap<PageAct, f64>,
 }
@@ -274,10 +278,14 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     let full = ui.ctx().content_rect();
     ui.painter().rect_filled(full, 0.0, BG);
     let mut acts: Vec<HomeAction> = vec![];
+    let mut go_home = false;
 
     egui::Panel::top("home_bar").show_separator_line(false).frame(egui::Frame::new().fill(Color32::from_rgba_unmultiplied(14, 16, 22, 178)).inner_margin(Margin::symmetric(18, 8))).show(ui, |ui| {
         look::row(ui, 30.0, |ui| {
-            ui.label(RichText::new("Catz Code").size(16.0).strong().color(TEXT));
+            let r = ui.add(egui::Label::new(RichText::new("Catz Code").size(16.0).strong().color(TEXT)).selectable(false));
+            // The whole height of the bar's row is the target, not just the letters.
+            let hit = egui::Rect::from_center_size(r.rect.center(), egui::vec2(r.rect.width() + 12.0, 30.0));
+            go_home = ui.interact(hit, egui::Id::new("home_logo"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Home page. Your open panes stay as they are").clicked();
             ui.add_space(14.0);
             // The app's search box and All / Needs me / Working (Group by, text size, chat density, hide closed and the project filter are in its ••• menu).
             app(ui, Slot::Filters);
@@ -370,7 +378,8 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     }
 
     area_dialog(ui.ctx(), &mut v.st, &mut acts);
-    finish(v, b, &snap, acts, n > 0, demo_home.is_none())
+    let exit = finish(v, b, &snap, acts, n > 0 || v.panes_hidden, demo_home.is_none());
+    if go_home { Some(Exit::Home) } else { exit }
 }
 
 /// Apply what was done this frame: state-only actions on `HomeState`, the rest on the backend (`live`), some handed to the app.

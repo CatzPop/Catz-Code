@@ -264,6 +264,8 @@ pub struct Ui {
     home: crate::home::HomeView,
     /// How many views sat in the dock last frame: when the last one closes, the Home page shows.
     docked_prev: usize,
+    /// "Catz Code" was clicked: the Home page covers the docked panes. Their layout stays; opening any view (or Esc) brings them back.
+    home_page: bool,
     /// Git pane: ticks, the picked file, the commit message.
     git: git_view::GitUi,
     /// A view a pane asked to open while it was drawn (applied after the panes are drawn).
@@ -433,7 +435,7 @@ impl Ui {
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
-        Ui { b, docked_prev: 0, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, docked_prev: 0, home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
@@ -451,8 +453,9 @@ impl Ui {
         self.set_pane(i, s);
     }
 
-    /// Put a view in slot `i` (a copy of it in another slot closes); `Sel::None` closes the slot.
+    /// Put a view in slot `i` (a copy of it in another slot closes); `Sel::None` closes the slot. Opening one leaves the Home page.
     pub fn set_pane(&mut self, i: usize, s: Sel) {
+        if s != Sel::None { self.home_page = false; }
         if matches!(s, Sel::New(_)) || matches!(self.panes.views.get(i), Some(Sel::New(_))) { self.starting = false; }
         self.edit_panes(|p| p.set(i, s));
     }
@@ -471,7 +474,12 @@ impl Ui {
     pub fn show_chat_tab(&mut self, t: crate::home_layout::Tab) { if let Some(i) = self.panes.open().into_iter().find(|&i| matches!(self.panes.views[i], Sel::Session(_))) { self.chat_tab.insert(i, t); } }
 
     /// A chat row's "open beside": the chat in a pane of its own.
-    pub fn open_beside(&mut self, id: &str) { self.edit_panes(|p| p.open_beside(id)); }
+    pub fn open_beside(&mut self, id: &str) { self.home_page = false; self.edit_panes(|p| p.open_beside(id)); }
+
+    /// Slot `i` is docked but the Home page covers it. A view in a window of its own is always on screen.
+    fn covered(&self, i: usize) -> bool { self.home_page && !self.panes.is_float(i) }
+    /// A button that opens a view and closes it again, with the view open in slot `i`: close it, or show it when the Home page covers it.
+    fn close_or_show(&mut self, i: usize) { let v = if self.covered(i) { self.panes.views[i].clone() } else { Sel::None }; self.set_pane(i, v); }
 
     /// The backend builds a feed for each chat a pane shows.
     fn sync_feeds(&self) { self.b.select(self.panes.views.iter().filter_map(|v| if let Sel::Session(id) = v { Some(id.clone()) } else { None }).collect()); }
@@ -491,7 +499,7 @@ impl Ui {
             if self.starting { self.new_dirs.clear(); }
             // A chat whose id was remapped stays in its pane; anything else opens by the usual rules.
             let remap = self.b.phone_remap.lock().unwrap().clone();
-            match self.panes.open().into_iter().find(|&i| matches!(&self.panes.views[i], Sel::Session(old) if remap.get(old) == Some(&id))) { Some(i) => self.set_pane(i, Sel::Session(id)), None => self.select(Sel::Session(id)) }
+            match self.panes.open().into_iter().find(|&i| matches!(&self.panes.views[i], Sel::Session(old) if remap.get(old) == Some(&id))) { Some(i) => self.edit_panes(|p| p.set(i, Sel::Session(id))) /* not `set_pane`: nobody clicked, so the Home page stays */, None => self.select(Sel::Session(id)) }
         }
         while let Ok((target, picked)) = self.dir_rx.try_recv() {
             let add = |list: &mut Vec<String>, cwd: &str| for d in &picked { if !same_dir(d, cwd) && !list.iter().any(|x| same_dir(x, d)) { list.push(d.clone()); } };
@@ -558,11 +566,12 @@ impl Ui {
         } else { self.panes_dirty = None; }
         {
             self.drag_step(ui.ctx());
+            if self.panes.docked().is_empty() { self.home_page = false; } // nothing left under the Home page
             self.shortcuts(ui, &snap);
             self.attention = attention(&snap);
             // A chat, new chat, Dev board, Usage, terminal or Git opens in a pane (the inspector gives way); Esc / ✕ closes it.
-            let solo = self.panes.solo(ui.ctx().content_rect().width());
-            let docked = self.panes.docked().len();
+            // The Home page over the panes: drawn as if none were docked.
+            let (solo, docked) = if self.home_page { (None, 0) } else { (self.panes.solo(ui.ctx().content_rect().width()), self.panes.docked().len()) };
             self.cur_pane = self.panes.last;
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
             if theme::sync(ui.ctx()) { self.row_cache.clear(); } // feed rows cache their timeline node colour
@@ -581,6 +590,7 @@ impl Ui {
             // With two chats open, the one opened last. Nothing docked (a chat in its own window doesn't count): what is selected stays, or the Home page shows.
             if docked == 0 && self.docked_prev > 0 { let st = home.state(); (st.sel_chat, st.sel_project, st.sel_area) = (None, None, None); }
             self.docked_prev = docked;
+            home.panes_hidden = self.home_page;
             home.closed_boards.clone_from(&self.prefs.closed_boards);
             (home.mode, home.model) = (Some(self.prefs.mode.clone()), Some(self.prefs.model.clone()).filter(|m| !m.is_empty())); // as in `board_view`
             let open_chat = if docked == 0 { None } else { std::iter::once(self.panes.last).chain(self.panes.open()).find_map(|i| if let Some(Sel::Session(id)) = self.panes.views.get(i) { Some(id.clone()) } else { None }) };
@@ -589,7 +599,7 @@ impl Ui {
               st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
             self.condensed = home.state().condensed;
             self.home_mode = home.state().mode;
-            home.state().git_open = self.panes.views.iter().find_map(|v| if let Sel::Git(p) = v { Some(self.git_project(&snap, p)) } else { None });
+            home.state().git_open = self.panes.views.iter().enumerate().find_map(|(i, v)| if let Sel::Git(p) = v { if self.covered(i) { None } else { Some(self.git_project(&snap, p)) } } else { None });
             // finished chats not looked at yet: a dot on their row (no pane open = the inspector shows the picked chat, that counts as looking)
             if docked == 0 && ui.ctx().input(|i| i.viewport().focused == Some(true)) { if let Some(s) = home.selected().and_then(|id| snap.sessions.iter().find(|s| s.session_id == id)) { self.seen.mark(s); } }
             self.seen.tick();
@@ -639,12 +649,16 @@ impl Ui {
         if c.mv != 0 { self.panes.move_pane(p, c.mv); }
         let panes::Pane::Slot(i) = p else { return };
         if c.close { self.set_pane(i, Sel::None); }
-        else if c.pop { let f = !self.panes.is_float(i); self.edit_panes(|p| p.set_float(i, f)); }
+        else if c.pop { let f = !self.panes.is_float(i); if !f { self.home_page = false; } self.edit_panes(|p| p.set_float(i, f)); }
     }
+
+    /// Nothing picked in the sidebar any more (with no pane on screen that is the Home page). True when something was.
+    fn clear_picked(&mut self) -> bool { let st = self.home.state(); let had = st.sel_chat.is_some() || st.sel_project.is_some() || st.sel_area.is_some(); (st.sel_chat, st.sel_project, st.sel_area) = (None, None, None); had }
 
     /// What the home view (or a popped-out pane) asked the app to do.
     fn on_exit(&mut self, snap: &Snapshot, exit: Option<crate::home::Exit>, _ctx: &egui::Context) {
         match exit {
+            Some(crate::home::Exit::Home) => { self.clear_picked(); self.home_page = !self.panes.docked().is_empty(); }
             Some(crate::home::Exit::TearTab(chat, tab)) => self.grab(dock::Held::Tab(chat, tab)),
             Some(crate::home::Exit::NewChat(p)) => {
                 let p = p.unwrap_or_else(|| self.default_project(snap));
@@ -657,7 +671,7 @@ impl Ui {
             Some(crate::home::Exit::OpenBeside(id)) => self.open_beside(&id),
             Some(crate::home::Exit::RenameProject(p, n)) => self.rename_project = Some((p, n)),
             Some(crate::home::Exit::ProjectMcp(p)) => self.project_mcp = Some((p, None)),
-            Some(crate::home::Exit::OpenGit(p)) => { match self.panes.open().into_iter().find(|&i| matches!(&self.panes.views[i], Sel::Git(cur) if self.git_project(snap, cur) == p)) { Some(i) => self.set_pane(i, Sel::None), None => self.select(Sel::Git(p)) } }
+            Some(crate::home::Exit::OpenGit(p)) => { match self.panes.open().into_iter().find(|&i| matches!(&self.panes.views[i], Sel::Git(cur) if self.git_project(snap, cur) == p)) { Some(i) => self.close_or_show(i), None => self.select(Sel::Git(p)) } }
             None => {}
         }
     }
@@ -785,12 +799,12 @@ impl Ui {
         let working = self.b.busy_chat_count();
         if working > 0 && button(ui, &format!("Pause all · {working}"), Btn::Normal, true).on_hover_text("Stop every chat that is working right now").clicked() { self.confirm_pause_all = true; }
         let on = self.panes.find(&Sel::Usage);
-        if button(ui, "Usage", if on.is_some() { Btn::On } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { match on { Some(i) => self.set_pane(i, Sel::None), None => self.select(Sel::Usage) } }
+        if button(ui, "Usage", if on.is_some_and(|i| !self.covered(i)) { Btn::On } else { Btn::Normal }, true).on_hover_text("Tokens used in the last hour, day, week, month and year").clicked() { match on { Some(i) => self.close_or_show(i), None => self.select(Sel::Usage) } }
         let on = self.panes.find(&Sel::Board(String::new()));
         let todo: usize = snap.boards.iter().filter(|(k, _)| !self.prefs.closed_boards.contains(*k)).map(|(_, b)| b.steps.len() - b.done()).sum();
         let label = if todo > 0 { format!("Dev board · {todo}") } else { "Dev board".into() };
-        if button(ui, &label, if on.is_some() { Btn::On } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
-            match on { Some(i) => self.set_pane(i, Sel::None), None => { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); } }
+        if button(ui, &label, if on.is_some_and(|i| !self.covered(i)) { Btn::On } else { Btn::Normal }, true).on_hover_text("Every project's plan as stages of tasks").clicked() {
+            match on { Some(i) => self.close_or_show(i), None => { let last = self.board_plan_proj_last.clone(); self.select(Sel::Board(last)); } }
         }
         ui.add_space(6.0);
         // Slim plan meters (one thin bar and a percentage each); a click drops the full meters down: rings, tokens left, reset times.
@@ -842,7 +856,7 @@ impl Ui {
         let term = terminal_view::focused(&ctx); // typing in a terminal: Esc, Ctrl+N and the single keys belong to the shell
         let esc = esc_pressed && !typing && !popup && !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let ctrl_n = !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
-        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.project_mcp.is_some() { self.project_mcp = None; } else if self.settings.is_some() { self.settings = None; } else if self.panes.docked().is_empty() { let st = self.home.state(); (st.sel_chat, st.sel_project, st.sel_area) = (None, None, None); } /* back to the Home page */ else { self.select(Sel::None); } }
+        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.project_mcp.is_some() { self.project_mcp = None; } else if self.settings.is_some() { self.settings = None; } else if self.home_page || self.panes.docked().is_empty() { if !self.clear_picked() { self.home_page = false; } } /* no pane on screen: back to the Home page, from there to the panes it covers */ else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
         if ui.ctx().text_edit_focused() || term { return; }
