@@ -85,6 +85,18 @@ pub fn pause(five_hour: Option<(f64, Option<f64>)>, weekly: Option<(f64, Option<
         .max_by(|a, b| a.until.unwrap_or(f64::INFINITY).total_cmp(&b.until.unwrap_or(f64::INFINITY)))
 }
 
+/// A limit at this much counts as used up (a chat was stopped by it, it isn't just near it).
+pub const FULL_PCT: f64 = 99.0;
+
+/// When a chat that just stopped on the usage limit can go on (ms): the reset of the limit that is really used up, of both the later one.
+/// None used up: the 5-hour limit's when it is at `PAUSE_PCT` or more (its reading may lag; if it was the week after all, the chat stops
+/// again and is looked at again). A week that is only nearly full is never waited for: that could be days for nothing.
+pub fn stop_reset(five_hour: Option<(f64, Option<f64>)>, weekly: Option<(f64, Option<f64>)>) -> Option<f64> {
+    [five_hour, weekly].into_iter().flatten().filter(|l| l.0 >= FULL_PCT)
+        .max_by(|a, b| a.1.unwrap_or(f64::INFINITY).total_cmp(&b.1.unwrap_or(f64::INFINITY)))
+        .or(five_hour.filter(|l| l.0 >= PAUSE_PCT)).and_then(|l| l.1)
+}
+
 /// A step that starts as soon as nothing is paused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
@@ -146,6 +158,8 @@ pub struct AutoMem {
     pub gates: std::collections::HashMap<u32, StepCheck>,
     /// Set by the backend before each look: another chat in this project is working (a failing check may be its doing).
     pub siblings_busy: bool,
+    /// Set by the backend before each look (`stop_reset`): when a chat that is stopped on the limit now may go on. Holds nothing else back.
+    pub stop_reset: Option<f64>,
     /// `Checks: shared`: the one check run of this project that is under way (memory only; a restart puts its steps back in the queue).
     pub run: Option<Run>,
     run_seq: u64,
@@ -228,7 +242,8 @@ pub enum AutoAct { Start(Vec<Held>), Continue(u32) }
 /// - Auto-advance starts every ready step that has no chat once the board has looked the same for `ADVANCE_SETTLE_MS` (also the ones that
 ///   were ready before the toggle went on or the dashboard restarted). The first look of a run just records where the board is.
 /// - Held steps (auto-advance, or a start clicked while paused) are returned once, when nothing is paused.
-/// - A limit-stopped chat is continued once, after the reset that was showing when it stopped; a stop with no such reset waits for the user.
+/// - A limit-stopped chat is continued once, after the reset that was showing when it stopped (`AutoMem::stop_reset`); a stop with no such
+///   reset waits for the user.
 pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap<u32, Task>, auto: bool, pause: Option<Pause>, overridden: bool, now: f64) -> Vec<AutoAct> {
     use TaskState as T;
     if !b.errors.is_empty() { return vec![]; }
@@ -287,9 +302,10 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     mem.resume.retain(|id, r| tasks.get(id).is_some_and(|t| t.state == T::Paused && t.session.as_deref() == Some(r.session.as_str())));
     let mut stopped: Vec<(u32, &str)> = tasks.iter().filter(|(_, t)| t.state == T::Paused).filter_map(|(id, t)| t.session.as_deref().map(|s| (*id, s))).collect();
     stopped.sort();
+    let reset = mem.stop_reset.or(pause.and_then(|p| p.until));
     for (id, session) in stopped {
         let r = mem.resume.entry(id).or_insert_with(|| Resume { session: session.to_string(), seen: now, at: None, sent: false });
-        if r.at.is_none() && !r.sent && now - r.seen <= RESUME_LATE_MS { r.at = pause.and_then(|p| p.until); }
+        if r.at.is_none() && !r.sent && now - r.seen <= RESUME_LATE_MS { r.at = reset; }
         // "Start now anyway" doesn't hurry these: a chat sent back into a full limit just stops again.
         if !r.sent && pause.is_none() && r.at.is_some_and(|at| now >= at + RESUME_GRACE_MS) { r.sent = true; acts.push(AutoAct::Continue(id)); }
     }

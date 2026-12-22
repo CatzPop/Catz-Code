@@ -239,6 +239,23 @@ Files: `ui.rs` if needed
     auto_step(&mut m, &lim, &lim_t, false, hot, false, now + 2.0 * h);
     check("...but not hours later", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 5.0 * h).is_empty());
 
+    // The limits hold no starts (the backend's `pause` is always None): the reset comes from `stop_reset` alone.
+    let (r5, r7) = (Some(now + h), Some(now + 50.0 * h));
+    check("limit stop: the limit that is used up says when, not the other one at 90%+", stop_reset(Some((100.0, r5)), Some((93.0, r7))) == r5 && stop_reset(Some((91.0, r5)), Some((100.0, r7))) == r7);
+    check("...both used up: the later one", stop_reset(Some((100.0, r5)), Some((101.0, r7))) == r7);
+    check("...a 5-hour reading that lags a little still counts, a week that is only nearly full doesn't", stop_reset(Some((95.0, r5)), Some((97.0, r7))) == r5 && stop_reset(Some((3.0, r5)), Some((97.0, r7))).is_none());
+    check("...nothing near full, no reading or no reset time: nothing to go by", stop_reset(Some((40.0, r5)), Some((50.0, r7))).is_none() && stop_reset(None, None).is_none() && stop_reset(Some((100.0, None)), None).is_none());
+    let mut m = AutoMem::default();
+    m.stop_reset = stop_reset(Some((100.0, r5)), Some((93.0, r7)));
+    check("limit stop with no pause: waits for the reset", auto_step(&mut m, &lim, &lim_t, false, None, false, now).is_empty() && m.resume_at().get(&3) == Some(&(now + h)));
+    m.stop_reset = stop_reset(None, Some((93.0, r7))); // the 5-hour window has reset, the week still reads 93%
+    check("...then continues, though the week is at 93%", auto_step(&mut m, &lim, &lim_t, false, None, false, now + h + 1e3).is_empty() && auto_step(&mut m, &lim, &lim_t, false, None, false, now + h + RESUME_GRACE_MS) == [A::Continue(3)]);
+    check("...once", auto_step(&mut m, &lim, &lim_t, false, None, false, now + 3.0 * h).is_empty());
+    let mut m = AutoMem::default();
+    m.stop_reset = r5;
+    auto_step(&mut m, &done, &done_t, true, None, false, now);
+    check("a used-up limit with no pause holds no start back", auto_step(&mut m, &done, &done_t, true, None, false, now + 1e3).is_empty() && ids(&auto_step(&mut m, &done, &done_t, true, None, false, now + 1e3 + s)) == [3, 4]);
+
     // Dashboard restart. Chats run in hosts that outlive it and are reattached before the first look,
     // so only a chat whose host is really gone reads as finished.
     let dead_t = lim.tasks(chats(&[(3, C::Finished), (4, C::Finished)]));

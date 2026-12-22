@@ -251,9 +251,14 @@ pub(super) fn wrap_id(project: &str, b: &crate::board::Board, i: usize) -> Strin
 }
 
 /// What the plan limits mean for the boards: nothing. The 90% start pause was turned off (user, 2026-12-15): board steps always start;
-/// a chat that really hits a limit still stops and is continued after the reset. To bring it back:
+/// a chat that really hits a limit still stops and is continued after the reset (`limits_stop_reset`). To bring it back:
 /// `crate::board::pause(w(&l.five_hour), w(&l.seven_day))` with `w` = the non-stale `(pct, resets_at)` of a limit.
 pub(super) fn limits_pause(_l: &crate::usage::Limits) -> Option<crate::board::Pause> { None }
+/// When a step chat that is stopped on the limit now may go on (`board::stop_reset`). A stale reading (its window has reset) doesn't count.
+pub(super) fn limits_stop_reset(l: &crate::usage::Limits) -> Option<f64> {
+    let w = |l: &Option<crate::usage::Limit>| l.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
+    crate::board::stop_reset(w(&l.five_hour), w(&l.seven_day))
+}
 /// Chats of `project` (in the project or their step's worktree) started for a step that's no longer on its board stop counting
 /// as that step's chats, so a later step with the same number starts clean. Also catches boards cleared before this existed.
 pub(super) fn board_detach(b: &Backend, project: &str) {
@@ -299,6 +304,7 @@ impl Backend {
             let Some(t) = tasks.get(path) else { continue };
             let m = mem.entry(path.clone()).or_default();
             m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
+            m.stop_reset = limits_stop_reset(limits);
             let queue_before = m.saved_queue();
             let look_before = m.saved_look();
             let acts = crate::board::auto_step(m, b, t, on.contains_key(path), pause, over, now);
@@ -1100,6 +1106,18 @@ Rules: only steps marked [ ] move. An open step never moves into a stage that ho
 mod tests {
     use super::*;
     use crate::gate::Triage;
+
+    #[test]
+    fn a_limit_stop_goes_by_the_meters_and_holds_no_start() {
+        use crate::usage::{Limit, Limits};
+        let l = |pct: f64, at: f64| Some(Limit { pct, resets_at: Some(at), stale: false });
+        let full = Limits { five_hour: l(100.0, 5.0), seven_day: l(93.0, 50.0), ..Default::default() };
+        assert_eq!(limits_stop_reset(&full), Some(5.0));
+        assert!(limits_pause(&full).is_none(), "starts are never held");
+        // The 5-hour window has reset since: its old reading says nothing.
+        let past = Limits { five_hour: Some(Limit { pct: 100.0, resets_at: Some(5.0), stale: true }), ..full.clone() };
+        assert_eq!(limits_stop_reset(&past), None);
+    }
 
     // ---- what git shows about a step's work ----
     use std::path::{Path, PathBuf};
