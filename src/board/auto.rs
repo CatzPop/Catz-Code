@@ -260,7 +260,7 @@ pub enum AutoAct { Start(Vec<Held>), Continue(u32) }
 
 /// One look at a board. `auto` = its auto-advance toggle; `pause` = what the limits say; `overridden` = "Start now anyway" was pressed.
 /// - Auto-advance starts every ready step that has no chat once the board has looked the same for `ADVANCE_SETTLE_MS` (also the ones that
-///   were ready before the toggle went on or the dashboard restarted). The first look of a run just records where the board is.
+///   were ready before the toggle went on or the dashboard restarted), but none that waits on a check still being decided (`waits_on_check`). The first look of a run just records where the board is.
 /// - Held steps (auto-advance, or a start clicked while paused) are returned once, when nothing is paused.
 /// - A limit-stopped chat is continued once, after the reset that was showing when it stopped (`AutoMem::stop_reset`); a stop with no such
 ///   reset waits for the user.
@@ -270,20 +270,22 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let state = |id: u32| tasks.get(&id).map(|t| t.state);
     let now_state: std::collections::HashMap<u32, TaskState> = b.steps.iter().filter_map(|x| state(x.id).map(|t| (x.id, t))).collect();
     let mut settled = true;
-    // A check is still being decided: the step it belongs to may yet be reopened, so nothing after it starts.
-    let gating = mem.gates.values().any(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting));
-    // ...and a start that was about to happen before the check began doesn't count any more: it waits out the settle time again afterwards.
-    if gating { settled = false; mem.advance = None; }
+    // The steps whose check is still being decided: each may yet be reopened, so what depends on it doesn't start (`waits_on_check`). A step
+    // held that way isn't in the startable set, so the set changes and the settle time starts over once the check is through.
+    let deciding: Vec<u32> = mem.gates.iter().filter(|(_, g)| matches!(g.phase, CheckPhase::Running | CheckPhase::Queued | CheckPhase::Reviewing | CheckPhase::Waiting)).map(|(id, _)| *id).collect();
+    let by_check = |id: u32| deciding.iter().any(|g| waits_on_check(b, id, *g));
+    // A failed or to-check task in stage `i` is the user's to sort out before the rest of the stage starts; one whose check is still being decided isn't.
+    let sorted_out = |i: usize| !b.stages[i].steps.iter().any(|o| match state(*o) { Some(T::Failed) => true, Some(T::Check) => !deciding.contains(o), _ => false });
     // A tried step that started (or got locked again) is forgotten: if it is ever ready with no chat again, it may be started again.
     // Switching the toggle off and on again tries them all once more.
     mem.tried.retain(|id| auto && now_state.get(id) == Some(&T::Ready));
-    if mem.baseline && auto && !gating {
+    if mem.baseline && auto {
         // Startable: to do with every need done and no chat yet (a step whose chat stopped while it was still [ ] is the user's to look at),
-        // not queued or tried already, and not in a stage with a failed or to-check task (the user's to sort out first; it is picked up
-        // as soon as that is sorted out).
+        // not queued or tried already, not waiting on a check, and not in a stage with something for the user to sort out first (it is
+        // picked up as soon as that is sorted out).
         let cand: Vec<u32> = b.steps.iter().map(|x| x.id).filter(|id| tasks.get(id).is_some_and(|t| t.state == T::Ready && t.session.is_none())
             && !mem.tried.contains(id) && !mem.held.iter().any(|h| h.id == *id)
-            && b.stage_of(*id).is_some_and(|i| !b.stages[i].steps.iter().any(|o| matches!(state(*o), Some(T::Failed | T::Check))))).collect();
+            && !by_check(*id) && b.stage_of(*id).is_some_and(sorted_out)).collect();
         if !cand.is_empty() {
             // Same set as last look? Else the settle time starts over.
             let since = match &mem.advance { Some((ids, t)) if *ids == cand => *t, _ => { mem.advance = Some((cand.clone(), now)); now } };
@@ -297,17 +299,10 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
     let five = pause.is_some_and(|p| !p.weekly && p.until.is_some());
     if !five { mem.paused5 = false; }
     else if !mem.paused5 {
-        if !mem.baseline { mem.paused5 = true; }
-        else if !gating {
-            mem.paused5 = true;
-            if auto && !overridden {
-                if let Some(cur) = b.current_stage() {
-                    for id in b.stages[cur].steps.clone() {
-                        let sorted_out = !b.stages[cur].steps.iter().any(|o| matches!(state(*o), Some(T::Failed | T::Check)));
-                        if sorted_out && state(id) == Some(T::Ready) { mem.hold(Held { id, auto: true, mode: None, model: None, at: queue_time(pause) }); }
-                    }
-                }
-            }
+        mem.paused5 = true;
+        if mem.baseline && auto && !overridden && let Some(cur) = b.current_stage().filter(|i| sorted_out(*i)) {
+            // (One that waits on a check is queued by the advance above once that check is through.)
+            for &id in &b.stages[cur].steps { if state(id) == Some(T::Ready) && !by_check(id) { mem.hold(Held { id, auto: true, mode: None, model: None, at: queue_time(pause) }); } }
         }
     }
     if settled { mem.prev = now_state; mem.advance = None; }
@@ -330,6 +325,14 @@ pub fn auto_step(mem: &mut AutoMem, b: &Board, tasks: &std::collections::HashMap
         if !r.sent && pause.is_none() && r.at.is_some_and(|at| now >= at + RESUME_GRACE_MS) { r.sent = true; acts.push(AutoAct::Continue(id)); }
     }
     acts
+}
+
+/// Step `id` may not start while the check of step `g` is still being decided: `g` is the step itself, one it needs, one it shares files
+/// with (as in `Board::holders_with`: an unknown list shares every file, two unknown lists go by the stages), or one of an earlier stage.
+fn waits_on_check(b: &Board, id: u32, g: u32) -> bool {
+    let (Some(x), Some(y)) = (b.step(id), b.step(g)) else { return false };
+    id == g || b.needs(id).contains(&g) || b.stage_of(g) < b.stage_of(id)
+        || (x.files.is_some() || y.files.is_some()) && overlap(x.files.as_deref(), y.files.as_deref()).is_some()
 }
 
 /// What names a stage in the notes kept about it: its step ids. A stage that gets another step is another stage.
@@ -961,6 +964,59 @@ mod shared_tests {
         m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
         assert!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3).is_empty(), "the settle time starts once the check is through");
         assert_eq!(auto_step(&mut m, &after, &tasks(&after), true, None, false, 90e3 + ADVANCE_SETTLE_MS), vec![AutoAct::Start(vec![Held { id: 5, auto: true, mode: None, model: None, at: None }])]);
+    }
+
+    #[test]
+    fn a_waiting_check_holds_only_what_depends_on_it() {
+        use ChatState as C;
+        // Step 1's check waits. 2 (own files) and 3 (no link to 1) could start; 4 shares a file with 1, 5 needs 1, 7 is a stage later.
+        let raw = "# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [x] 1. one\nFiles: a.rs\n\n## [ ] 2. two\nFiles: b.rs\n\n## [ ] 3. three\nNeeds: none\nFiles: c.rs\n\n## [ ] 4. four\nFiles: a.rs, d.rs\n\n## [ ] 5. five\nNeeds: 1\nFiles: e.rs\n\n# Stage 2: b\n## [ ] 7. seven\nFiles: g.rs\n";
+        let started = |acts: Vec<AutoAct>| -> Vec<u32> { acts.into_iter().flat_map(|a| match a { AutoAct::Start(v) => v.into_iter().map(|h| h.id).collect(), AutoAct::Continue(_) => vec![] }).collect() };
+        for phase in [CheckPhase::Queued, CheckPhase::Running, CheckPhase::Reviewing, CheckPhase::Waiting] {
+            let (b, mut m) = (parse(raw), AutoMem::default());
+            let t = b.tasks(|_| None);
+            assert!([2, 3, 4, 5, 7].iter().all(|id| t[id].state == TaskState::Ready));
+            auto_step(&mut m, &b, &t, true, None, false, 0.0);
+            m.gate_queue(1, &ctx("cargo test"), 1.0);
+            m.gates.get_mut(&1).unwrap().phase = phase.clone();
+            assert!(auto_step(&mut m, &b, &t, true, None, false, 1e3).is_empty());
+            assert_eq!(started(auto_step(&mut m, &b, &t, true, None, false, 1e3 + ADVANCE_SETTLE_MS)), [2, 3], "{phase:?}");
+            assert!(auto_step(&mut m, &b, &t, true, None, false, 100e3).is_empty(), "the rest is held");
+            m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
+            assert!(auto_step(&mut m, &b, &t, true, None, false, 200e3).is_empty(), "the settle time starts once the check is through");
+            assert_eq!(started(auto_step(&mut m, &b, &t, true, None, false, 200e3 + ADVANCE_SETTLE_MS)), [4, 5, 7]);
+        }
+        // The same while step 1 isn't ticked off yet (its chat finished, the dashboard has its check in hand): that isn't the user's to sort out.
+        let b = parse(&raw.replace("## [x] 1.", "## [~] 1."));
+        let t = b.tasks(|id| (id == 1).then(|| ("s1".to_string(), C::Finished)));
+        assert_eq!(t[&1].state, TaskState::Check);
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &b, &t, true, None, false, 0.0);
+        m.gate_queue(1, &ctx("cargo test"), 1.0);
+        auto_step(&mut m, &b, &t, true, None, false, 1e3);
+        assert_eq!(started(auto_step(&mut m, &b, &t, true, None, false, 1e3 + ADVANCE_SETTLE_MS)), [2, 3]);
+        // Once it waits for the user, it holds its stage as before.
+        let mut m = AutoMem::default();
+        auto_step(&mut m, &b, &t, true, None, false, 0.0);
+        m.gate_queue(1, &ctx("cargo test"), 1.0);
+        m.gate_pause(1, "why", 2.0);
+        auto_step(&mut m, &b, &t, true, None, false, 1e3);
+        assert!(!started(auto_step(&mut m, &b, &t, true, None, false, 1e3 + ADVANCE_SETTLE_MS)).contains(&2));
+    }
+
+    /// A step held by a check that starts and ends within the settle time of another look waits the whole settle time again.
+    #[test]
+    fn a_check_that_comes_and_goes_restarts_the_settle_time() {
+        let b = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [x] 1. one\nFiles: a.rs\n\n# Stage 2: b\n## [ ] 2. two\nFiles: b.rs\n");
+        let (t, mut m) = (b.tasks(|_| None), AutoMem::default());
+        auto_step(&mut m, &b, &t, true, None, false, 0.0);
+        assert!(auto_step(&mut m, &b, &t, true, None, false, 1e3).is_empty(), "settling");
+        m.gate_queue(1, &ctx("cargo test"), 2e3);
+        assert!(auto_step(&mut m, &b, &t, true, None, false, 3e3).is_empty());
+        m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed;
+        assert!(auto_step(&mut m, &b, &t, true, None, false, 35e3).is_empty());
+        assert!(auto_step(&mut m, &b, &t, true, None, false, 34e3 + ADVANCE_SETTLE_MS).is_empty());
+        assert!(!auto_step(&mut m, &b, &t, true, None, false, 35e3 + ADVANCE_SETTLE_MS).is_empty());
     }
 
     #[test]
