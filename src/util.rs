@@ -474,46 +474,89 @@ pub fn adopt_child(child: &std::process::Child) {
 
 pub fn new_uuid() -> String { uuid::Uuid::new_v4().to_string() }
 
-/// Run a command with a deadline (kills it if it hangs). Returns (success, stdout, stderr).
+#[link(name = "kernel32")]
+unsafe extern "system" { fn PeekNamedPipe(pipe: *mut std::ffi::c_void, buf: *mut std::ffi::c_void, size: u32, read: *mut u32, waiting: *mut u32, left: *mut u32) -> i32; }
+
+/// The reading end of a child's stdout or stderr.
+pub trait OutPipe: Read + std::os::windows::io::AsRawHandle {}
+impl<T: Read + std::os::windows::io::AsRawHandle> OutPipe for T {}
+
+/// How many bytes wait in the pipe (reading that many doesn't block). None = every process that could write to it has closed it.
+fn waiting(p: &dyn OutPipe) -> std::io::Result<Option<usize>> {
+    #[cfg(test)]
+    { if tests_pipe::UNREADABLE.get() { return Err(std::io::Error::other("unreadable (test)")); } }
+    let (mut n, null) = (0u32, std::ptr::null_mut::<u32>());
+    if unsafe { PeekNamedPipe(p.as_raw_handle(), std::ptr::null_mut(), 0, null, &mut n, null) } != 0 { return Ok(Some(n as usize)); }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::BrokenPipe { Ok(None) } else { Err(e) }
+}
+
+/// Wait for `child` to end and hand what comes out of its `pipes` to `sink` (which pipe, bytes). `stop` is asked again and again: true = `kill` it.
+/// Returns its exit status (None = it was stopped) and whether all it wrote was read.
+/// The pipes are read on this very thread: whatever a process wrote is in them by the time it is gone, so one more look after that has all of
+/// it, however busy the PC is. (Reader threads that got no CPU for a while once made an empty answer look like a full one.) Whatever still has
+/// a pipe open then is something the child started and left behind: it gets a moment, and never holds this up for longer.
+pub fn drain_child(child: &mut std::process::Child, pipes: Vec<Box<dyn OutPipe>>, mut stop: impl FnMut() -> bool, kill: impl FnOnce(&mut std::process::Child), mut sink: impl FnMut(usize, &[u8])) -> (Option<std::process::ExitStatus>, bool) {
+    use std::time::{Duration, Instant};
+    let mut open: Vec<Option<Box<dyn OutPipe>>> = pipes.into_iter().map(Some).collect();
+    let mut whole = true;
+    let mut buf = vec![0u8; 64 * 1024];
+    // Takes what waits in the pipes right now and no more (something may write to them without end): whether there was anything.
+    let mut pull = |open: &mut [Option<Box<dyn OutPipe>>]| {
+        let mut got = false;
+        for (i, slot) in open.iter_mut().enumerate() {
+            let Some(p) = slot else { continue };
+            let mut left = match waiting(p.as_ref()) { Ok(Some(n)) => n, Ok(None) => { *slot = None; continue } Err(_) => { whole = false; *slot = None; continue } };
+            while left > 0 {
+                let most = left.min(buf.len());
+                match p.read(&mut buf[..most]) {
+                    Ok(n) if n > 0 => { sink(i, &buf[..n]); left -= n; got = true; }
+                    _ => { whole = false; *slot = None; break; }
+                }
+            }
+        }
+        got
+    };
+    #[cfg(test)]
+    { if tests_pipe::LATE.get() { let _ = child.wait(); std::thread::sleep(Duration::from_millis(2500)); } }
+    let mut nap = 1;
+    let status = loop {
+        let got = pull(&mut open);
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if !stop() => if got { nap = 1; } else { std::thread::sleep(Duration::from_millis(nap)); nap = (nap * 2).min(50); },
+            _ => { kill(child); break None; }
+        }
+    };
+    pull(&mut open);
+    let until = Instant::now() + Duration::from_secs(2);
+    while open.iter().any(|p| p.is_some()) && Instant::now() < until { if !pull(&mut open) { std::thread::sleep(Duration::from_millis(10)); } }
+    (status, whole)
+}
+
+/// What `run_timeout` gives as stderr (with "it failed") for a command whose output couldn't be read to the end, whatever it exited with.
+pub const CUT_SHORT: &[u8] = b"its output couldn't be read to the end";
+
+/// Run a command with a deadline (kills it if it hangs). Returns (success, stdout, stderr). Success = it exited with 0 and this is all it
+/// wrote. Stopped at the deadline: stderr is "timed out". Output that was cut: stderr is `CUT_SHORT`.
 pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, secs: u64) -> Option<(bool, Vec<u8>, Vec<u8>)> {
-    use std::io::{Read, Write};
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
     cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     #[cfg(windows)]
     adopt_child(&child);
     if let (Some(data), Some(mut si)) = (stdin_data, child.stdin.take()) { let _ = si.write_all(data.as_bytes()); }
-    // Drain both pipes on threads so a chatty child can't block on a full pipe. Chunks come back over a channel
-    // so a grandchild that inherited the pipes (and keeps them open after we kill the child) can't hang us.
-    let so = child.stdout.take()?;
-    let se = child.stderr.take()?;
-    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
-    for (is_err, mut r) in [(false, Box::new(so) as Box<dyn Read + Send>), (true, Box::new(se))] {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = r.read(&mut buf) { if n == 0 || tx.send((is_err, buf[..n].to_vec())).is_err() { break; } }
-        });
-    }
-    drop(tx);
+    let pipes: Vec<Box<dyn OutPipe>> = vec![Box::new(child.stdout.take()?), Box::new(child.stderr.take()?)];
     let (mut out, mut err) = (vec![], vec![]);
-    let mut take = |(is_err, chunk): (bool, Vec<u8>)| if is_err { err.extend(chunk) } else { out.extend(chunk) };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-    let status = loop {
-        while let Ok(c) = rx.try_recv() { take(c); }
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
-            _ => { let _ = child.kill(); let _ = child.wait(); break None; }
-        }
-    };
-    // The process is gone; give the readers a bounded time to hit EOF, then return whatever arrived.
-    let drain_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        let left = drain_until.saturating_duration_since(std::time::Instant::now());
-        match rx.recv_timeout(left) { Ok(c) => take(c), Err(_) => break } // Disconnected = both pipes closed; Timeout = held open
-    }
-    Some((status.is_some_and(|s| s.success()), out, if status.is_none() { b"timed out".to_vec() } else { err }))
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let (status, whole) = drain_child(&mut child, pipes, || Instant::now() >= deadline, |c| { let _ = c.kill(); let _ = c.wait(); },
+        |i, b| if i == 0 { out.extend_from_slice(b) } else { err.extend_from_slice(b) });
+    Some(match status {
+        None => (false, out, b"timed out".to_vec()),
+        Some(_) if !whole => (false, out, CUT_SHORT.to_vec()),
+        Some(s) => (s.success(), out, err),
+    })
 }
 
 /// Drop terminal escape sequences (colors, cursor moves) so CLI output reads as plain text.
@@ -621,6 +664,61 @@ mod write_tests {
             println!("{kb} KB: {:?} a write", t.elapsed() / 20);
         }
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests_pipe {
+    use super::*;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        /// The commands of this test are first read long after they are gone, as on a PC too busy to get to it.
+        pub static LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The output of this test's commands can't be read.
+        pub static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    fn cmd(line: &str) -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd.exe");
+        c.raw_arg(format!("/S /C \"{line}\"")).creation_flags(CREATE_NO_WINDOW);
+        c
+    }
+
+    #[test]
+    fn output_read_late_is_still_whole() {
+        LATE.set(true);
+        let r = run_timeout(cmd("echo the answer& echo a word on stderr 1>&2"), None, 600);
+        LATE.set(false);
+        let (ok, out, err) = r.unwrap();
+        assert!(ok && out == b"the answer\r\n" && err.starts_with(b"a word on stderr"), "{ok} {:?} {:?}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    }
+
+    #[test]
+    fn output_that_is_cut_is_no_success() {
+        UNREADABLE.set(true);
+        let r = run_timeout(cmd("echo the answer"), None, 600);
+        UNREADABLE.set(false);
+        assert_eq!(r.unwrap(), (false, vec![], CUT_SHORT.to_vec()));
+    }
+
+    #[test]
+    fn long_output_comes_whole_and_in_order() {
+        let f = std::env::temp_dir().join(format!("catz-long-{}.txt", std::process::id()));
+        let text: String = (0..300_000).map(|i| format!("{i}\r\n")).collect(); // ~2.3 MB, many times what a pipe holds
+        fs::write(&f, &text).unwrap();
+        let (ok, out, _) = run_timeout(cmd(&format!("type \"{}\"", f.display())), None, 600).unwrap();
+        let _ = fs::remove_file(&f);
+        assert!(ok && out == text.as_bytes(), "{ok}, {} of {} bytes", out.len(), text.len());
+    }
+
+    /// What a command leaves running with its pipes open neither holds up the answer nor spoils it.
+    #[test]
+    fn a_process_left_behind_does_not_hold_the_answer_up() {
+        let t = Instant::now();
+        let (ok, out, _) = run_timeout(cmd("echo the answer& start /b ping -n 600 127.0.0.1"), None, 900).unwrap();
+        assert!(ok && out.starts_with(b"the answer\r\n"), "{ok} {:?}", String::from_utf8_lossy(&out));
+        assert!(t.elapsed() < Duration::from_secs(300), "{:?}", t.elapsed());
     }
 }
 

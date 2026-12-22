@@ -30,7 +30,8 @@ fn limit(args: &[&str]) -> u64 {
     if matches!(args.first(), Some(&("merge" | "worktree" | "branch"))) { 300 } else { 30 }
 }
 
-/// Runs git: (it succeeded, stdout, stderr). `Err` = it couldn't be started, or it was stopped at its time limit.
+/// Runs git: (it succeeded, stdout, stderr). `Err` = it couldn't be started, it was stopped at its time limit, or its answer couldn't be
+/// read whole (a cut one must not pass for "nothing uncommitted" or "no such branch").
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> { git_within(dir, args, limit(args)) }
 fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, String), String> {
     let mut c = Command::new("git");
@@ -41,6 +42,7 @@ fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, Str
     { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     let (ok, out, err) = crate::util::run_timeout(c, None, secs).ok_or("can't run git (is it installed?)")?;
     if !ok && err == b"timed out" { return Err(format!("git {} didn't finish within {secs} s and was stopped", args.first().unwrap_or(&""))); }
+    if !ok && err == crate::util::CUT_SHORT { return Err(format!("git {} ran, but {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&err))); }
     Ok((ok, String::from_utf8_lossy(&out).trim_end().to_string(), String::from_utf8_lossy(&err).trim().to_string()))
 }
 
@@ -52,7 +54,7 @@ fn git_ok(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 fn is_repo(project: &Path) -> Result<(), String> {
     if !project.join(".git").exists() { return Err(format!("{} is not the root of a git repository", project.display())); }
-    git_ok(project, &["rev-parse", "--verify", "HEAD"]).map(|_| ()).map_err(|_| "the repository has no commits yet, so there is nothing to branch from".to_string())
+    if git(project, &["rev-parse", "--verify", "HEAD"])?.0 { Ok(()) } else { Err("the repository has no commits yet, so there is nothing to branch from".into()) }
 }
 
 /// Tracked files with uncommitted changes (staged or not). Untracked files don't count: they can't be lost by a merge,
@@ -153,7 +155,8 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     let args: Vec<&str> = if ff { vec!["merge", "--ff-only", &branch] } else { vec!["merge", "--no-ff", "--no-edit", "-m", &msg, &branch] };
     // (A merge stopped at its limit goes the way of a failed one: what it left is aborted.)
     let (ok, out, err, stopped) = match git(project, &args) { Ok((ok, out, err)) => (ok, out, err, false), Err(e) => (false, String::new(), e, true) };
-    if ok { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
+    // No answer, yet the branch is in: it was stopped after the merge itself (in a post-merge hook, say), so it did merge.
+    if ok || (stopped && is_ancestor(project, &branch, "HEAD")) { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
     let files = git_ok(project, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
     let files: Vec<String> = files.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     if files.is_empty() {
@@ -355,6 +358,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_answer_is_not_a_clean_tree_or_a_missing_branch() {
+        use crate::util::tests_pipe::{LATE, UNREADABLE};
+        let p = repo("cut");
+        let wt = create(&p, 1).unwrap();
+        std::fs::write(wt.join("a.txt"), "my unsaved work\n").unwrap();
+        UNREADABLE.set(true);
+        let (d, b, m, r, g) = (dirty(&wt), branch_exists(&p, "board/1"), merge(&p, 1), remove_merged(&p, 1), gone(&p, 1));
+        UNREADABLE.set(false);
+        assert!(d.as_ref().is_err_and(|e| e.contains("couldn't be read")) && b.is_err() && m.is_err() && r == Cleanup::Nothing && !g, "{d:?} {b:?} {m:?} {r:?} {g}");
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "my unsaved work\n");
+        // First read long after git is gone: the answer is all there.
+        LATE.set(true);
+        let d = dirty(&wt);
+        LATE.set(false);
+        assert_eq!(d.unwrap(), ["a.txt"]);
+        cleanup(&p);
+    }
+
+    #[test]
     fn a_stopped_create_leaves_nothing_half_made() {
         let (p, hook, _) = stopped_in_hook("hang-add", "post-checkout", |_| {}, |p| create(p, 1));
         assert!(!dir(&p, 1).join(".git").exists() && !listed(&p, 1) && !branch_exists(&p, "board/1").unwrap(), "no half-filled folder to reuse, no stray branch");
@@ -392,6 +414,30 @@ mod tests {
         hook.release();
         assert_eq!(merge(&p, 1).unwrap(), Merged::Merge, "and the merge can be run again");
         cleanup(&p);
+    }
+
+    #[test]
+    fn a_merge_stopped_after_its_commit_is_a_merge() {
+        // A git too slow to get to its last hook within the limit is given a longer one, in another repository.
+        for secs in [2, 10, 60, 300] {
+            let p = repo(&format!("late-hook-{secs}"));
+            let wt = create(&p, 1).unwrap();
+            std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
+            std::fs::write(p.join("c.txt"), "c\n").unwrap(); commit(&p, "main moved");
+            let hook = Hook::set(&p, "post-merge");
+            WRITE_SECS.set(Some(secs));
+            let r = merge(&p, 1);
+            WRITE_SECS.set(None);
+            let reached = hook.reached.exists();
+            hook.release();
+            if reached {
+                assert_eq!(r, Ok(Merged::Merge));
+                assert!(p.join("b.txt").exists() && dirty(&p).unwrap().is_empty());
+            }
+            cleanup(&p);
+            if reached { return; }
+        }
+        panic!("git never got to its post-merge hook");
     }
 
     #[test]

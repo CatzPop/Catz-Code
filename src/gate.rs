@@ -4,10 +4,8 @@
 //! one effort level up (`next_rung`: low -> medium -> high -> xhigh -> Opus), then paused for the user. A failure that only names files outside the
 //! step's `Files:` waits for sibling chats in the repo to finish before the step is blamed. No backend glue here (board step 84).
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -63,47 +61,29 @@ pub fn run_until(project: &str, cmd: &str, timeout: Duration, cancel: &std::sync
     #[cfg(windows)]
     crate::util::adopt_child(&child);
     let Some(out) = child.stdout.take() else { let _ = child.kill(); return fail("no output pipe".into()); };
-    let tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
-    let files: Arc<Mutex<Vec<String>>> = Arc::default();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    {
-        let (tail, files, root) = (tail.clone(), files.clone(), project.to_string());
-        std::thread::spawn(move || {
-            let mut r = BufReader::new(out);
-            let mut buf = vec![];
-            let mut warning = false;
-            loop {
-                buf.clear();
-                match r.read_until(b'\n', &mut buf) { Ok(0) | Err(_) => break, Ok(_) => {} }
-                let line = crate::util::strip_ansi(&String::from_utf8_lossy(&buf));
-                let line = crate::util::cut(line.trim_end(), MAX_LINE);
-                let head = line.trim_start();
-                if head.is_empty() || opens(head, "error") { warning = false; } else if opens(head, "warning") { warning = true; }
-                for p in if skip_warnings && warning { vec![] } else { scan_paths(&line, &root) } {
-                    let mut f = files.lock().unwrap();
-                    if f.len() < MAX_FILES && !f.contains(&p) { f.push(p); }
-                }
-                let mut t = tail.lock().unwrap();
-                if t.len() == TAIL_LINES { t.pop_front(); }
-                t.push_back(line);
-            }
-            let _ = done_tx.send(());
-        });
-    }
+    let (mut tail, mut files) = (VecDeque::<String>::new(), Vec::<String>::new());
+    let mut warning = false;
+    let mut take = |line: &[u8]| {
+        let line = crate::util::strip_ansi(&String::from_utf8_lossy(line));
+        let line = crate::util::cut(line.trim_end(), MAX_LINE);
+        let head = line.trim_start();
+        if head.is_empty() || opens(head, "error") { warning = false; } else if opens(head, "warning") { warning = true; }
+        for p in if skip_warnings && warning { vec![] } else { scan_paths(&line, project) } { if files.len() < MAX_FILES && !files.contains(&p) { files.push(p); } }
+        if tail.len() == TAIL_LINES { tail.pop_front(); }
+        tail.push_back(line);
+    };
     let deadline = Instant::now() + timeout;
     let mut stopped = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if cancel.load(std::sync::atomic::Ordering::Relaxed) => { stopped = true; kill_tree(&mut child); break None; }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => { kill_tree(&mut child); break None; }
-        }
-    };
-    // The process is gone; give the reader a bounded time to hit EOF (a grandchild may hold the pipe), then use what arrived.
-    let _ = done_rx.recv_timeout(Duration::from_secs(2));
-    let tail = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
-    let files = files.lock().unwrap().clone();
+    let mut part: Vec<u8> = vec![]; // a line whose end hasn't come yet
+    let (status, whole) = crate::util::drain_child(&mut child, vec![Box::new(out)],
+        || { stopped = cancel.load(std::sync::atomic::Ordering::Relaxed); stopped || Instant::now() >= deadline }, kill_tree,
+        |_, bytes| for piece in bytes.split_inclusive(|b| *b == b'\n') {
+            part.extend_from_slice(piece);
+            if piece.ends_with(b"\n") { take(&part); part.clear(); }
+        });
+    if !part.is_empty() { take(&part); }
+    if !whole { take(b"[the rest of the output couldn't be read]"); }
+    let tail = tail.into_iter().collect::<Vec<_>>().join("\n");
     if stopped { return None; }
     let outcome = match status { Some(st) => Outcome::Exited(st.code().unwrap_or(-1)), None => Outcome::TimedOut };
     Some(CheckResult { outcome, tail, files })
@@ -857,7 +837,7 @@ mod tests {
 
     #[test]
     fn run_can_be_stopped_and_kills_the_tree() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         let d = std::env::temp_dir().to_string_lossy().into_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
