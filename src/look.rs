@@ -915,6 +915,15 @@ pub fn orbiters(ui: &egui::Ui, c: Pos2, r: f32, cols: [Color32; 3]) {
     }
 }
 
+/// A "nice" axis top just above the biggest bar, so the bars fill the chart; the middle line's label is half of it, always a whole number.
+/// `fmt_tokens` writes thousands without decimals, so from 1k to 10k both lines must be whole thousands (1k over 500 is fine too).
+fn chart_top(max: u64) -> f64 {
+    let max = max.max(10) as f64;
+    let mag = 10f64.powf(max.log10().floor());
+    let exact = |v: f64| mag != 1000.0 || v == 1000.0 || (v / 2000.0).fract() == 0.0;
+    [1.0, 1.2, 1.6, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0].iter().map(|m| m * mag).find(|v| *v >= max && exact(*v)).unwrap_or(10.0 * mag)
+}
+
 /// Bar chart (usage view): one series, bars from a baseline with rounded tops, recessive gridlines,
 /// thinned x labels, a tooltip per bar (`(label, tooltip, value)`; `fmt` formats the axis). The last bar is the current period.
 pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)], height: f32, fmt: fn(u64) -> String) {
@@ -924,10 +933,7 @@ pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)]
     let p = ui.painter().clone();
     let gutter = 48.0;
     let plot = Rect::from_min_max(Pos2::new(rect.left() + gutter, rect.top() + 8.0), Pos2::new(rect.right(), rect.bottom() - 22.0));
-    // A "nice" top just above the biggest bar, so the bars fill the chart; the middle line's label is half of it, always a whole number.
-    let max = bars.iter().map(|b| b.2).max().unwrap_or(0).max(10) as f64;
-    let mag = 10f64.powf(max.log10().floor());
-    let top = [1.0, 1.2, 1.6, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0].iter().map(|m| m * mag).find(|v| *v >= max).unwrap_or(10.0 * mag);
+    let top = chart_top(bars.iter().map(|b| b.2).max().unwrap_or(0));
     for i in 0..=2 {
         let v = top * i as f64 / 2.0;
         let y = plot.bottom() - plot.height() * i as f32 / 2.0;
@@ -988,6 +994,20 @@ pub fn size_grip(ui: &mut egui::Ui, key: &str, edge: Rect, cur: f32, top: bool, 
             let h = all.get(key).copied().unwrap_or(cur).max(cur);
             all.insert(key.to_string(), (h + if top { -dy } else { dy }).clamp(min, max.max(min)));
             set_box_heights(ui.ctx(), all);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chart_axis_labels_are_exact() {
+        // "2k" next to a line that stands for 1,600 (or 1,500) would be a wrong axis: every label reads back as its line's value.
+        let read = |s: &str| { let (n, k) = match s.as_bytes().last() { Some(b'k') => (&s[..s.len() - 1], 1e3), Some(b'M') => (&s[..s.len() - 1], 1e6), Some(b'B') => (&s[..s.len() - 1], 1e9), _ => (s, 1.0) }; n.parse::<f64>().unwrap() * k };
+        for max in (0..12_000).step_by(7).chain((4..10).flat_map(|e| [1u64, 11, 15, 19, 25, 35, 45, 55, 70, 90].map(|m| m * 10u64.pow(e)))) {
+            let top = super::chart_top(max);
+            assert!(top >= max as f64, "{max}: {top}");
+            for v in [top, top / 2.0] { let l = crate::util::fmt_tokens(v as u64); assert!((read(&l) - v).abs() < 1e-6 * v, "max {max}: the line at {v} says {l}"); }
         }
     }
 }
