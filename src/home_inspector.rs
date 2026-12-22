@@ -3,15 +3,15 @@
 // never blocks. The rows it shows are built by pure functions (tested below); `show` only paints them.
 // Drafts live in `HomeState::drafts` under "reply:<chat>", "ask:<chat>" and "plan:<project>|<area>".
 #![allow(dead_code)]
-use crate::backend::{SessionView, Snapshot};
+use crate::backend::{Level, SessionView, Snapshot};
 use crate::console::{Entry, Shell, State};
-use crate::home_layout::{age_label, derive_ask, status_of, tokens_label, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
+use crate::home_layout::{age_label, derive_ask, status_of, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
 use crate::look::{self, Btn};
 use crate::plan::PartState;
 use crate::ui::{BAD, BUSY, DIM, DIM2, OK, PANEL2, PANEL3, TEXT, YOU};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const GOLD: Color32 = Color32::from_rgb(0xe8, 0xc5, 0x6a);
 /// Newest console entries shown, and output lines kept per entry.
@@ -407,7 +407,7 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
     egui::ScrollArea::vertical().id_salt("home-inspector").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width());
         match &sub {
-            Subject::None => start_screen(ui, snap, st, l, now_ms, &mut out),
+            Subject::None => { ui.label(RichText::new("Pick a chat, area or project to see what it is doing.").color(DIM)); }
             Subject::Project(p) => header_project(ui, snap, p),
             Subject::Area { project, area } => header_area(ui, snap, l, project, area),
             Subject::Chat { id, .. } => { if let Some(s) = snap.sessions.iter().find(|s| &s.session_id == id) { ask_box(ui, s, asks, st, &mut out); } }
@@ -433,36 +433,99 @@ fn body(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mu
     out
 }
 
-/// Counts for the start screen: (working, waiting on something, need you, done, stopped early titles). "Stopped early" = need-you chats that failed.
-pub fn start_counts(snap: &Snapshot, l: &Layout) -> (usize, usize, usize, usize, Vec<String>) {
-    let (mut work, mut wait, mut need, mut done) = (0, 0, 0, 0);
-    let mut failed = Vec::new();
-    for s in &snap.sessions {
-        match status_of(s) { Status::Work => work += 1, Status::Need => need += 1, Status::Done => done += 1, Status::Wait => wait += 1, Status::Planned => {} }
-        if l.chat(&s.session_id).is_some_and(|c| c.failed) { failed.push(if s.name.is_empty() { "(untitled chat)".to_string() } else { s.name.clone() }); }
-    }
-    (work, wait, need, done, failed)
+// ---------- the Home page: nothing is open (spec: mockups/ui-clean.html #home, notes 1-4)
+/// Something to do from the Home page. The caller runs it on the backend; `page` also gets back, as `pressed`, the ones clicked in the last seconds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PageAct {
+    Open(String),
+    /// Go on with a chat that stopped early.
+    Continue(String),
+    /// (project path, step id)
+    Start(String, u32),
+    Push(String),
+    OpenGit(String),
 }
 
-const SHORTCUTS: [(&str, &str); 6] = [("Ctrl+N", "new chat"), ("/", "search"), ("J / K", "next / previous chat"), ("Esc", "back"), ("Enter", "send"), ("Shift+Enter", "new line")];
-
-/// Nothing picked: tiles, chats that stopped early, shortcut help.
-fn start_screen(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, l: &Layout, now_ms: f64, out: &mut Vec<HomeAction>) {
-    let (work, wait, need, done, failed) = start_counts(snap, l);
-    ui.add_space(8.0);
-    ui.label(RichText::new("Overview").font(look::bold(16.0)).color(TEXT));
-    ui.label(RichText::new("Pick a chat, area or project to see what it is doing.").size(12.0).color(DIM));
-    ui.add_space(8.0);
-    let tiles = [("Working", work.to_string(), BUSY), ("Waiting", wait.to_string(), look::CYAN), ("Need you", need.to_string(), YOU), ("Done", done.to_string(), OK), ("Tokens out today", tokens_label(snap.usage.today.output), *TEXT)];
-    ui.columns(tiles.len(), |cols| { for (c, (label, val, color)) in cols.iter_mut().zip(tiles) { card(c, |ui| { ui.label(RichText::new(val).font(look::bold(18.0)).color(color)); ui.label(RichText::new(label).size(11.0).color(DIM2)); }); } });
-    search_box(ui, snap, st, now_ms == crate::home_demo::NOW, out);
-    if !failed.is_empty() {
-        section(ui, "STOPPED EARLY");
-        card(ui, |ui| { for t in &failed { ui.label(RichText::new(format!("{t}  ·  stopped early")).size(12.0).color(BAD)); } });
-    }
-    section(ui, "SHORTCUTS");
-    card(ui, |ui| { for (k, v) in SHORTCUTS { ui.horizontal(|ui| { ui.label(RichText::new(k).monospace().size(12.0).color(TEXT)); ui.label(RichText::new(v).size(12.0).color(DIM)); }); } });
+impl PageAct {
+    pub fn label(&self) -> &'static str { match self { PageAct::Open(_) => "Open", PageAct::Continue(_) => "Continue", PageAct::Start(..) => "Start", PageAct::Push(_) => "Push", PageAct::OpenGit(_) => "Open Git" } }
+    /// A second click would do it twice: the button is grey while this is in `pressed`. Opening something again does no harm.
+    pub fn once(&self) -> bool { matches!(self, PageAct::Continue(_) | PageAct::Start(..) | PageAct::Push(_)) }
 }
+
+/// A chat that is working, or waits on something else: `text` = what it does or waits on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveRow { pub chat: String, pub title: String, pub project: String, pub text: String, pub age: String }
+/// Two lines and a button; `open` = what a click on the row itself does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActRow { pub dot: Option<Color32>, pub title: String, pub sub: String, pub button: PageAct, pub open: Option<PageAct> }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HomePage { pub work: Vec<LiveRow>, pub wait: Vec<LiveRow>, pub pick: Vec<ActRow>, pub ready: Vec<ActRow>, pub git: Vec<ActRow> }
+
+fn chat_title(s: &SessionView) -> String { if s.name.is_empty() { "(untitled chat)".into() } else { s.name.clone() } }
+fn one_line(t: &str) -> String { t.split_whitespace().collect::<Vec<_>>().join(" ") }
+/// "3s", then `age_label`; "" when the time isn't known.
+fn age_secs(now_ms: f64, ts_ms: f64) -> String {
+    let s = (now_ms - ts_ms) / 1000.0;
+    if ts_ms <= 0.0 { String::new() } else if (1.0..60.0).contains(&s) { format!("{}s", s as u32) } else { age_label(now_ms, ts_ms, false) }
+}
+
+/// What the Home page lists. Working and waiting chats are sorted by when they started, not by their last activity: that changes
+/// every second, and a row would move away under the pointer.
+pub fn home_page(snap: &Snapshot, unseen: &HashSet<String>, closed_boards: &HashSet<String>, now_ms: f64) -> HomePage {
+    let mut h = HomePage::default();
+    let proj = |s: &SessionView| crate::backend::project_key(&snap.projects, &s.cwd).map(|k| project_name(snap, &k)).unwrap_or_else(|| project_name(snap, &s.cwd));
+    let mut live: Vec<&SessionView> = snap.sessions.iter().filter(|s| matches!(status_of(s), Status::Work | Status::Wait)).collect();
+    live.sort_by(|a, b| b.started_at.total_cmp(&a.started_at).then_with(|| a.session_id.cmp(&b.session_id)));
+    for s in live {
+        let row = |text: String| LiveRow { chat: s.session_id.clone(), title: chat_title(s), project: proj(s), text: one_line(&text), age: age_secs(now_ms, s.last_ts) };
+        match &s.wait {
+            crate::backend::Wait::On(w) if status_of(s) == Status::Wait => h.wait.push(row(if w.is_empty() { "something else".into() } else { w.clone() })),
+            _ => h.work.push(row(snap.last_action.get(&s.session_id).or(s.last_activity.as_ref()).cloned().unwrap_or_default())),
+        }
+    }
+    // Stopped early first, then finished and not looked at; the newest on top in both.
+    let failed = |s: &SessionView| s.level == Level::Failed || snap.stopped_early.contains(&s.session_id);
+    let mut pick: Vec<&SessionView> = snap.sessions.iter().filter(|s| match status_of(s) { Status::Work | Status::Wait => false, st => failed(s) || (st == Status::Done && unseen.contains(&s.session_id)) }).collect();
+    pick.sort_by(|a, b| failed(b).cmp(&failed(a)).then_with(|| b.last_ts.total_cmp(&a.last_ts)).then_with(|| a.session_id.cmp(&b.session_id)));
+    for s in pick {
+        let (id, bad) = (s.session_id.clone(), failed(s));
+        let why = if bad {
+            // A closed chat's label only says "Closed": what stopped it is in its last line.
+            let act = s.last_activity.clone().unwrap_or_default();
+            let why = if s.level == Level::Failed && !s.label.is_empty() { s.label.clone() } else { act };
+            if why.trim().is_empty() { "stopped early".into() } else { one_line(&why) }
+        } else { match age_label(now_ms, s.last_ts, false).as_str() { "now" => "finished just now".into(), a => format!("finished {a} ago") } };
+        // A session that runs somewhere else (a terminal) takes no message from here.
+        let button = if bad && (s.is_our_chat || !s.live) { PageAct::Continue(id.clone()) } else { PageAct::Open(id.clone()) };
+        h.pick.push(ActRow { dot: Some(if bad { BAD } else { OK }), title: chat_title(s), sub: format!("{} · {why}", proj(s)), button, open: Some(PageAct::Open(id)) });
+    }
+    for p in snap.projects.iter().filter(|p| !closed_boards.contains(&p.path)) {
+        let (Some(b), Some(tasks)) = (snap.boards.get(&p.path), snap.board_tasks.get(&p.path)) else { continue };
+        if !b.errors.is_empty() { continue; }
+        let held = snap.board_auto.held.get(&p.path);
+        for s in b.steps.iter().filter(|s| tasks.get(&s.id).is_some_and(|t| t.state == crate::board::TaskState::Ready) && !held.is_some_and(|h| h.contains(&s.id))) {
+            h.ready.push(ActRow { dot: None, title: format!("{}  {}", b.step_ref(s.id), s.title), sub: p.name.clone(), button: PageAct::Start(p.path.clone(), s.id), open: None });
+        }
+    }
+    for p in &snap.projects {
+        let Some(g) = snap.git.get(&p.path) else { continue };
+        let Some(sub) = git_say(g) else { continue };
+        let git = PageAct::OpenGit(p.path.clone());
+        h.git.push(ActRow { dot: None, title: p.name.clone(), sub, button: if can_push(g) { PageAct::Push(p.path.clone()) } else { git.clone() }, open: Some(git) });
+    }
+    h
+}
+
+/// Work that is only on this PC: "17 files not committed, 2 commits to push"; None = nothing.
+fn git_say(g: &crate::git::Status) -> Option<String> {
+    let n = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let mut v = vec![];
+    if g.changed() > 0 { v.push(format!("{} not committed", n(g.changed(), "file"))); }
+    if g.diverged() { v.push("both sides have new commits".into()); } else if g.ahead > 0 { v.push(format!("{} to push", n(g.ahead as usize, "commit"))); }
+    (!v.is_empty()).then(|| v.join(", "))
+}
+/// A plain push is all it takes; anything else is sorted out in the Git view.
+fn can_push(g: &crate::git::Status) -> bool { g.upstream && g.ahead > 0 && g.behind == 0 && g.files.is_empty() }
 
 fn title_line(ui: &mut egui::Ui, title: &str, sub: &str, dot: Color32) {
     ui.add_space(4.0);
@@ -793,7 +856,7 @@ fn save_prompt_row(project: &str, key: &str) -> impl FnOnce(&mut egui::Ui, &mut 
     }
 }
 
-// ---------- chat search (start screen)
+// ---------- chat search (Home page)
 fn searcher() -> &'static crate::search::Search { static S: std::sync::OnceLock<crate::search::Search> = std::sync::OnceLock::new(); S.get_or_init(crate::search::Search::start) }
 
 /// Fake hits for `--demo home` (no transcripts read): chats whose name contains the query.
@@ -803,28 +866,30 @@ pub fn demo_hits(snap: &Snapshot, q: &str) -> Vec<crate::search::Hit> {
     snap.sessions.iter().filter(|s| s.name.to_lowercase().contains(&q)).map(|s| crate::search::Hit { chat_id: s.session_id.clone(), project: s.cwd.clone(), snippet: format!("…{}…", s.name), time: 0.0 }).collect()
 }
 
-fn search_box(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, demo: bool, out: &mut Vec<HomeAction>) {
-    section(ui, "SEARCH IN CHATS");
+/// The box and its hits; returns the chat of a clicked hit. `demo`: search the snapshot's names, never the real transcripts (demos, public mode).
+fn search_box(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, demo: bool) -> Option<String> {
     let q = st.drafts.entry("chatsearch".into()).or_default();
-    ui.add(egui::TextEdit::singleline(q).id_salt("home-chat-search").desired_width(f32::INFINITY).hint_text("Words said in any chat…"));
+    ui.add(egui::TextEdit::singleline(q).id_salt("home-chat-search").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9)).hint_text("Search words said in any chat…"));
     let q = q.clone();
     let hits = if demo { demo_hits(snap, &q) } else {
         let s = searcher();
         if st.drafts.get("chatsearch:sent") != Some(&q) { s.query(&q); st.drafts.insert("chatsearch:sent".into(), q.clone()); }
         let r = s.results();
-        if q.trim().is_empty() { vec![] } else if !r.ready && r.hits.is_empty() { ui.label(RichText::new("Indexing chats…").size(11.5).color(DIM2)); vec![] } else if r.query == q { r.hits } else { vec![] }
+        if q.trim().is_empty() { vec![] } else if !r.ready && r.hits.is_empty() { ui.label(RichText::new("Indexing chats…").size(11.5).color(DIM2)); return None; } else if r.query == q { r.hits } else { vec![] }
     };
-    if q.trim().is_empty() { return; }
-    if hits.is_empty() { ui.label(RichText::new("No chat says that.").size(12.0).color(DIM)); return; }
+    if q.trim().is_empty() { return None; }
+    if hits.is_empty() { ui.label(RichText::new("No chat says that.").size(12.0).color(DIM)); return None; }
+    let mut hit = None;
     card(ui, |ui| {
         for h in hits.iter().take(30) {
             let name = snap.sessions.iter().find(|s| s.session_id == h.chat_id).map(|s| s.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "(untitled chat)".into());
             let r = ui.add(egui::Label::new(RichText::new(name).font(look::bold(12.5)).color(TEXT)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
             ui.add(egui::Label::new(RichText::new(&h.snippet).size(11.5).color(DIM)).wrap());
             ui.add_space(4.0);
-            if r.clicked() { out.push(HomeAction::SelectChat(h.chat_id.clone())); }
+            if r.clicked() { hit = Some(h.chat_id.clone()); }
         }
     });
+    hit
 }
 
 #[cfg(test)]
@@ -845,13 +910,90 @@ mod tests {
         Entry { tool_id: cmd.into(), shell: crate::console::Shell::Bash, command: cmd.into(), description: String::new(), background: false, task_id: None, output_file: None, state, output_tail: tail.into(), live: false, ts_start: None, ts_end: None }
     }
 
+    fn set(v: &[&str]) -> HashSet<String> { v.iter().map(|s| s.to_string()).collect() }
+    fn sess<'a>(snap: &'a mut Snapshot, name: &str) -> &'a mut SessionView { snap.sessions.iter_mut().find(|s| s.name == name).unwrap() }
+    fn id_of(snap: &Snapshot, name: &str) -> String { snap.sessions.iter().find(|s| s.name == name).unwrap().session_id.clone() }
+    fn page_of(snap: &Snapshot, unseen: &[&str]) -> HomePage { home_page(snap, &unseen.iter().map(|n| id_of(snap, n)).collect(), &HashSet::new(), home_demo::NOW) }
+
     #[test]
-    fn start_counts_cover_every_chat() {
-        let (snap, _, _, l) = demo();
-        let (w, wt, n, d, f) = start_counts(&snap, &l);
-        assert_eq!(w + wt + n + d, snap.sessions.len());
-        assert!(wt > 0, "the demo has chats that wait on something");
-        assert_eq!(f.len(), l.chats.iter().filter(|c| c.failed).count());
+    fn home_page_lists_every_working_and_waiting_chat() {
+        let mut snap = demo().0;
+        let h = page_of(&snap, &[]);
+        let titles: Vec<&str> = h.work.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Redesign mockups", "Erosion pass", "Patrol + chase", "Wall jump", "Resume downloads", "HUD bars", "Inventory UI", "Library grid", "Recipe format", "Adaptive music", "Capture output"]);
+        assert_eq!((h.work[0].project.as_str(), h.work[0].text.as_str(), h.work[0].age.as_str()), ("Control Panel", "Writing mockups/redesign.html", "3s"));
+        let w: Vec<_> = h.wait.iter().map(|r| (r.title.as_str(), r.project.as_str(), r.text.as_str(), r.age.as_str())).collect();
+        assert_eq!(w, [("Jellyfin compose", "Homelab", "1 background task", "11s"), ("Biome map", "Beyond", "PR #12 to merge", "1d")]);
+        // The newest shell command wins over the activity line, on one line; new activity alone doesn't move a row.
+        let id = id_of(&snap, "HUD bars");
+        snap.last_action.insert(id, "Running a\n  b".into());
+        sess(&mut snap, "Capture output").last_ts = home_demo::NOW;
+        sess(&mut snap, "Wall jump").last_activity = None;
+        let h = page_of(&snap, &[]);
+        assert_eq!(h.work.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), titles);
+        assert_eq!((h.work[5].text.as_str(), h.work[10].age.as_str(), h.work[3].text.as_str()), ("Running a b", "now", "Running cargo test movement"));
+    }
+
+    #[test]
+    fn home_page_picks_up_stopped_chats_first_then_unseen_ones() {
+        let mut snap = demo().0;
+        let act = |r: &ActRow| (r.title.clone(), r.button.label(), r.sub.clone());
+        let row = |t: &str, b: &'static str, s: &str| (t.to_string(), b, s.to_string());
+        // The stopped chat is unseen too: one row. A waiting, a working and an unknown chat never get one.
+        let mut unseen: HashSet<String> = ["Pause menu", "Alert rules", "Spawn tables", "Biome map", "Erosion pass"].iter().map(|n| id_of(&snap, n)).collect();
+        unseen.insert("gone".into());
+        let h = home_page(&snap, &unseen, &HashSet::new(), home_demo::NOW);
+        assert_eq!(h.pick.iter().map(act).collect::<Vec<_>>(), [row("Alert rules", "Continue", "Homelab · Limit hit"), row("Spawn tables", "Open", "Beyond · finished 1d ago"), row("Pause menu", "Open", "Beyond · finished 1d ago")]);
+        assert!(h.pick.iter().all(|r| matches!(&r.open, Some(PageAct::Open(_)))), "a click on the row opens the chat");
+        assert_eq!((h.pick[0].dot, h.pick[1].dot), (Some(BAD), Some(OK)));
+        // A closed chat that stopped early (its label only says "Closed") is older than the live one, and still above the unseen.
+        let id = id_of(&snap, "Restic nightly");
+        snap.stopped_early.insert(id.clone());
+        sess(&mut snap, "Restic nightly").last_activity = Some("API Error: overloaded".into());
+        sess(&mut snap, "Restic nightly").is_our_chat = false; // closed: nothing holds it, so it can go on here
+        let h = page_of(&snap, &["Pause menu"]);
+        assert_eq!(h.pick.iter().map(act).collect::<Vec<_>>(), [row("Alert rules", "Continue", "Homelab · Limit hit"), row("Restic nightly", "Continue", "Homelab · API Error: overloaded"), row("Pause menu", "Open", "Beyond · finished 1d ago")]);
+        assert_eq!(h.pick[1].button, PageAct::Continue(id));
+        // Open in a terminal: a message from here would be refused.
+        sess(&mut snap, "Alert rules").is_our_chat = false;
+        assert_eq!(page_of(&snap, &[]).pick[0].button.label(), "Open");
+    }
+
+    #[test]
+    fn home_page_ready_steps_in_project_and_board_order() {
+        let mut snap = demo().0;
+        assert!(page_of(&snap, &[]).ready.is_empty(), "no boards");
+        let paths: Vec<String> = snap.projects.iter().map(|p| p.path.clone()).collect();
+        let mut put = |i: usize, raw: &str| { let b = crate::board::parse(raw); snap.board_tasks.insert(paths[i].clone(), b.tasks(|_| None)); snap.boards.insert(paths[i].clone(), std::sync::Arc::new(b)); };
+        put(1, "# Board: Clips\n\n## [x] 1. Old\nx\n\n## [ ] 2. Moderation tools\nx\n");
+        put(0, "# Board: Game\n\n# Feature 1: Play\n# Stage 1: A\n## [ ] 8. Score and game over\nx\nFiles: a.rs\n\n## [ ] 3. Enemies\nx\nFiles: b.rs\n\n## [~] 4. Running\nx\nFiles: c.rs\n\n## [ ] 5. Waits\nx\nNeeds: 4\nFiles: d.rs\n");
+        put(2, "# Board: Bad\n\n## [ ] 1. A\nx\n\n## [ ] 1. B\nx\n");
+        let ready = |snap: &Snapshot, closed: &[&str]| home_page(snap, &HashSet::new(), &set(closed), home_demo::NOW).ready.into_iter().map(|r| (r.title, r.sub, r.button)).collect::<Vec<_>>();
+        let (a, b, c) = (("1.8  Score and game over".to_string(), "Beyond".to_string(), PageAct::Start(paths[0].clone(), 1008)), ("1.3  Enemies".to_string(), "Beyond".to_string(), PageAct::Start(paths[0].clone(), 1003)), ("2  Moderation tools".to_string(), "Clipper".to_string(), PageAct::Start(paths[1].clone(), 2)));
+        assert!(!snap.boards[&paths[2]].errors.is_empty());
+        assert_eq!(ready(&snap, &[]), [a.clone(), b.clone(), c.clone()]);
+        assert_eq!(ready(&snap, &[&paths[0]]), [c.clone()], "a closed board");
+        snap.board_auto.held.insert(paths[0].clone(), vec![1008]);
+        assert_eq!(ready(&snap, &[]), [b, c], "a step that starts by itself when the pause ends");
+    }
+
+    #[test]
+    fn home_page_git_rows_and_the_push_rule() {
+        let snap = demo().0;
+        let h = page_of(&snap, &[]);
+        let rows: Vec<_> = h.git.iter().map(|r| (r.title.as_str(), r.sub.as_str(), r.button.label())).collect();
+        assert_eq!(rows, [("Beyond", "6 files not committed", "Open Git"), ("Clipper", "4 commits to push", "Push"), ("Homelab", "2 files not committed, both sides have new commits", "Open Git"),
+            ("Control Panel", "17 files not committed, 2 commits to push", "Open Git"), ("Recorder", "1 file not committed", "Open Git"), ("Hole", "9 files not committed", "Open Git")]);
+        let g = |files: usize, ahead, behind, upstream| crate::git::Status { upstream, ahead, behind, files: vec!["a".into(); files], ..Default::default() };
+        for (s, push) in [(g(0, 1, 0, true), true), (g(1, 1, 0, true), false), (g(0, 1, 1, true), false), (g(0, 1, 0, false), false), (g(0, 0, 0, true), false)] { assert_eq!(can_push(&s), push, "{s:?}"); }
+        assert_eq!(git_say(&g(0, 1, 0, true)).as_deref(), Some("1 commit to push"));
+        assert_eq!(git_say(&g(0, 0, 2, true)), None, "only commits to pull: nothing is at risk here");
+    }
+
+    #[test]
+    fn age_secs_words() {
+        let n = 1e12;
+        assert_eq!([n, n + 9e3, n - 3e3, n - 120e3, n - 86_400e3, 0.0].map(|t| age_secs(n, t)), ["now", "now", "3s", "2m", "1d", ""]);
     }
 
     #[test]
