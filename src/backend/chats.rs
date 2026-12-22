@@ -608,14 +608,14 @@ impl Backend {
     pub(super) fn start_chat(&self, id: &str, resume: bool, cwd: &str, name: Option<String>, mode: Option<String>, model: Option<String>, add_dirs: Option<Vec<String>>) -> Result<ChatRef, String> {
         let known = chat_meta_known();
         let meta = chat_meta(id);
-        let given = [("permissionMode", mode.is_some()), ("name", name.is_some()), ("model", model.is_some()), ("addDirs", add_dirs.is_some())];
+        let given = [("permissionMode", mode.is_some()), ("name", name.is_some() && !resume), ("model", model.is_some()), ("addDirs", add_dirs.is_some())];
         let mode = mode.or(vstr(&meta, "permissionMode").map(Into::into)).unwrap_or_else(|| "auto".into());
         let name = name.or(vstr(&meta, "name").map(Into::into));
         let model = model.or(vstr(&meta, "model").map(Into::into)).filter(|m| !m.is_empty());
         let effort = vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from);
         let add_dirs: Vec<String> = add_dirs.unwrap_or_else(|| meta_dirs(&meta)).into_iter().filter(|d| is_dir(d) && !same_path(d, cwd)).collect();
         let mut save = json!({ "permissionMode": mode, "name": name, "cwd": cwd, "model": model.clone().unwrap_or_default(), "addDirs": add_dirs });
-        // The chat's saved settings couldn't be read: the defaults used instead must not replace them.
+        // The chat's saved settings couldn't be read: the defaults used instead (a resumed chat's name is the one shown) must not replace them.
         if let (false, Some(m)) = (known, save.as_object_mut()) { for (k, _) in given.iter().filter(|g| !g.1) { m.remove(*k); } }
         chat_meta_set(id, save);
         // Set once when a board step starts the chat (`chat_send_now`); every resume runs as the same agent.
@@ -904,7 +904,9 @@ impl Backend {
         if injected { self.start_aside(&chat); }
         if !told.is_empty() { self.link_told.lock().unwrap().extend(told); }
         // File write only after the chat lock is released.
-        if let Some(n) = first_name { chat_meta_set(&id, json!({ "name": n, "firstName": n })); }
+        // A resumed chat only looks unnamed while its saved entry can't be read: that name must stay.
+        let unnamed = || session_id.is_none() || (chat_meta_known() && vstr(&chat_meta(&id), "name").is_none());
+        if let Some(n) = first_name.filter(|_| unnamed()) { chat_meta_set(&id, json!({ "name": n, "firstName": n })); }
         self.feed_key.lock().unwrap().clear();
         self.poke();
         Ok(id)
