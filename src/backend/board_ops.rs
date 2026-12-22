@@ -47,6 +47,12 @@ pub(super) fn step_run_dir(project: &str, board: &Result<Option<crate::board::Bo
     if own && wt.is_dir() { wt.to_string_lossy().into_owned() } else { project.to_string() }
 }
 
+/// A listed chat is on the step: it works, waits for the user, or waits for the usage limit to reset.
+pub(super) fn chat_on_it(t: &crate::board::Task) -> bool {
+    use crate::board::TaskState as T;
+    t.session.is_some() && matches!(t.state, T::Running | T::NeedsYou | T::Paused)
+}
+
 /// Step `id` as written in the file ("7.2", "124") when its board isn't at hand: a guess that `Board::step_ref` agrees with on every
 /// board with feature headings (ids from 1000 up are feature*1000 + n there); a board without them may number a step 1234 itself.
 pub(super) fn sref(id: u32) -> String { if id < 1000 { id.to_string() } else { format!("{}.{}", id / 1000, id % 1000) } }
@@ -849,8 +855,8 @@ impl Backend {
         self.toast(format!("Board step {} needs you: {why}", step_name(board, id)), true);
     }
 
-    /// Carry out what `gate::decide` said about step `id` (job worker). What can't be done now (BOARD.md locked or malformed) is kept, and
-    /// `board_auto_tick` hands it out again until it works (`AutoMem::keep_undone`).
+    /// Carry out what `gate::decide` said about step `id` (job worker). What can't be done now (BOARD.md locked or malformed, a retry
+    /// whose chat doesn't start) is kept, and `board_auto_tick` hands it out again until it works (`AutoMem::keep_undone`; a retry: `START_TRIES`).
     pub(super) fn board_gate_apply(&self, project: &str, id: u32, action: crate::gate::Action) {
         let before = self.board_owed(project);
         let (at, merged) = self.board_mem.lock().unwrap().get(project).map_or((None, false), |m| m.try_begin(id));
@@ -922,13 +928,20 @@ impl Backend {
                 }
             }
             A::Retry { effort, model } => {
+                // An earlier try couldn't start it, and meanwhile the user got a chat to work on the step: a second one would double it.
+                let again = self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.retry_waits(id));
+                let taken = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).is_some_and(chat_on_it);
+                if again && taken { return None; }
                 let (mode, auto_model) = self.board_auto.lock().unwrap().get(project).cloned().unwrap_or_default();
                 let last = self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).map(|g| (g.command.clone(), g.result.clone()));
                 let extra = match last {
                     Some((cmd, Some(r))) if !r.passed() => format!("An earlier attempt at this step did not pass its check `{cmd}`. Start from what is in the repo (git status, git diff) and don't redo finished work. Last check output:\n```\n{}\n```", r.tail),
                     _ => "An earlier attempt at this step stopped early. Start from what is in the repo (git status, git diff) and don't redo finished work.".to_string(),
                 };
-                if !self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra)) { self.board_gate_pause(project, &board, id, "the retry could not be started"); }
+                if let Err(e) = self.board_start_now_e(project, &board, step, mode, model.or(auto_model), false, Some(effort), Some(&extra)) {
+                    let stop = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| m.retry_failed(id, &e));
+                    match stop { Some(why) => self.board_gate_pause(project, &board, id, &why), None => return Some((merged, format!("the retry could not be started: {}", clip(&e, 400)))) }
+                }
             }
             A::Pause { reason } => self.board_gate_pause(project, &board, id, &reason),
             A::WaitForSiblings => {}
@@ -1006,9 +1019,9 @@ impl Backend {
             // The user's word goes over a [~] that still had to be written.
             if set.is_ok() { if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.start_over(id); } }
             if let Err(e) = set { b.toast(e, true); }
-            // Ticked off by hand: the user has looked, so a pause the reviewer asked for is settled.
+            // Ticked off by hand: the user has looked, so a pause the reviewer asked for is settled, and a retry that still waits to start isn't wanted.
             else if status == crate::board::Status::Done {
-                let cleared = b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| { m.reopen_over(id); let r = matches!(m.gates.get(&id).map(|g| &g.phase), Some(crate::board::CheckPhase::Paused(w)) if w.starts_with("the reviewer")); if r { m.gates.remove(&id); } r });
+                let cleared = b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| { m.reopen_over(id); let r = matches!(m.gates.get(&id).map(|g| &g.phase), Some(crate::board::CheckPhase::Paused(w)) if w.starts_with("the reviewer")) || m.retry_waits(id); if r { m.gates.remove(&id); } r });
                 if cleared { b.board_checks_save(); }
             }
             if b.board_owed(&project) != before { b.board_checks_write(); }
@@ -1153,12 +1166,12 @@ impl Backend {
 
     /// Start a new chat on one step and mark it in progress. Runs on the job worker; `select` opens the chat.
     pub(super) fn board_start_now(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool) {
-        self.board_start_now_e(project, board, step, mode, model, select, None, None);
+        if let Err(e) = self.board_start_now_e(project, board, step, mode, model, select, None, None) { self.toast(e, true); }
     }
 
-    /// `board_start_now` with an effort that replaces the step's own (the gate's retry one level up) and a note for the chat. False = it didn't start.
+    /// `board_start_now` with an effort that replaces the step's own (the gate's retry one level up) and a note for the chat. Err = why it didn't start (the caller says so).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn board_start_now_e(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool, effort: Option<String>, extra: Option<&str>) -> bool {
+    pub(super) fn board_start_now_e(&self, project: &str, board: &crate::board::Board, step: &crate::board::Step, mode: Option<String>, model: Option<String>, select: bool, effort: Option<String>, extra: Option<&str>) -> Result<(), String> {
         let stage = board.stage_of(step.id).and_then(|i| board.stages.get(i)).map(|s| s.title.as_str()).unwrap_or("");
         let (id, rel) = (step.id, crate::board::REL_PATH);
         let place = board.feature_of(id).map(|f| format!(", step {} under `# Feature {}`", id % 1000, f.num)).unwrap_or_default();
@@ -1167,24 +1180,20 @@ impl Backend {
             extra.map(|e| format!("\n\n{e}")).unwrap_or_default());
         let gate_retry = effort.is_some();
         // A `Worktree: yes` step runs in its own worktree (made now, or reused); where that can't be done the step doesn't start.
-        let dir = match step_dir(project, step) { Ok(d) => d, Err(e) => { self.toast(format!("Step {} can't start in a worktree: {e}", step_name(board, id)), true); return false; } };
+        let dir = step_dir(project, step).map_err(|e| format!("Step {} can't start in a worktree: {e}", step_name(board, id)))?;
         let text = if step.worktree { format!("{text}\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { text };
-        match self.chat_send_now_e(None, &text, &[], Some(&dir), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select) {
-            // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
-            Ok(sid) => {
-                // Only the gate's own retry (it passes an effort) continues the gate; any other start begins the step afresh.
-                if !gate_retry { if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_reset(id); } self.board_checks_save(); }
-                // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
-                chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
-                let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();
-                if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
-                self.board_started(project, id, crate::board::set_status(project, id, crate::board::Status::Working));
-                // File it: the step's `Area:` line, else the stage title's best match, else General. A step without a line is flagged.
-                self.file_step_chat(project, step, stage, &sid, remapped.as_deref());
-                true
-            }
-            Err(e) => { self.toast(e, true); false }
-        }
+        // Only after the chat started: a failed start mustn't leave the step "in progress" with nothing running.
+        let sid = self.chat_send_now_e(None, &text, &[], Some(&dir), mode, model, vec![], self.step_agent(project, step), effort.or(step.effort.clone()), select)?;
+        // Only the gate's own retry (it passes an effort) continues the gate; any other start begins the step afresh.
+        if !gate_retry { if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_reset(id); } self.board_checks_save(); }
+        // Link the chat to its step (the board's "Open chat"). If init already remapped the id, tag the new one too.
+        chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
+        let remapped = self.phone_remap.lock().unwrap().get(&sid).cloned();
+        if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
+        self.board_started(project, id, crate::board::set_status(project, id, crate::board::Status::Working));
+        // File it: the step's `Area:` line, else the stage title's best match, else General. A step without a line is flagged.
+        self.file_step_chat(project, step, stage, &sid, remapped.as_deref());
+        Ok(())
     }
 
     /// The agent a step's new chat runs as: the one picked on the dev board, else the step's `Agent:` line.
@@ -1378,6 +1387,28 @@ mod tests {
         mark_started(&p, 7).unwrap();
         assert_eq!(read(), "# Board: t\n## [x] 1. a\n");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A retry that can't get its worktree: after its last try the step is paused with what git said.
+    #[test]
+    fn a_retry_that_cannot_start_pauses_with_the_real_error() {
+        let (d, p, copy) = locked("retry-start", "# Board: t\n## [~] 1. a\nWorktree: yes\n");
+        let mut m = crate::board::AutoMem::default();
+        let ctx = crate::board::GateCtx { effort: None, model: None, files: None, command: "" };
+        assert!(matches!(m.gate_decide(1, crate::gate::End::StoppedEarly, None, &ctx, 1e3), crate::gate::Action::Retry { .. }));
+        let why = (0..crate::board::START_TRIES).find_map(|_| m.retry_failed(1, &step_dir(&p, copy.step(1).unwrap()).unwrap_err())).unwrap();
+        m.gate_pause(1, &why, 2e3);
+        assert!(matches!(&m.gates[&1].phase, crate::board::CheckPhase::Paused(w) if w.starts_with("the retry could not be started: ") && w.contains("is not the root of a git repository")), "{why}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_waiting_retry_leaves_a_step_to_the_chat_that_is_on_it() {
+        use crate::board::{Task, TaskState as T};
+        let on = |state: T, sid: Option<&str>| chat_on_it(&Task { state, session: sid.map(String::from) });
+        assert!(on(T::Running, Some("s")) && on(T::NeedsYou, Some("s")) && on(T::Paused, Some("s")));
+        assert!(!on(T::Running, None), "[~] with no chat: nobody works on it");
+        assert!(!on(T::Failed, Some("s")) && !on(T::Check, Some("s")), "the chat the retry replaces");
     }
 
     // ---- what git shows about a step's work ----

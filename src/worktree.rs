@@ -106,7 +106,12 @@ pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
     let add = ["worktree", "add", "-b", &branch, &wt.to_string_lossy(), "HEAD"];
     match git(project, &add) {
         Ok((true, ..)) => Ok(wt),
-        Ok((_, out, err)) => Err(format!("git {} failed: {}", add.join(" "), if err.is_empty() { out } else { err })),
+        Ok((_, out, err)) => {
+            // Git takes its folder back itself, but not the branch it made first: left there, it would block every later try. (`-d`: only a
+            // branch with nothing of its own. A folder that is a worktree by now, e.g. after a failing hook, keeps its branch.)
+            if !wt.join(".git").exists() { let _ = git(project, &["branch", "-d", &branch]); }
+            Err(format!("git {} failed: {}", add.join(" "), if err.is_empty() { out } else { err }))
+        }
         Err(e) => { undo_add(project, &branch, &wt); Err(e) }
     }
 }
@@ -358,6 +363,17 @@ mod tests {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(300);
         let wt = loop { match create(&p, 1) { Ok(w) => break w, Err(e) => assert!(std::time::Instant::now() < until, "{e}") } std::thread::sleep(std::time::Duration::from_millis(300)); };
         assert!(wt.join("a.txt").exists());
+        cleanup(&p);
+    }
+
+    #[test]
+    fn a_failed_create_can_be_tried_again() {
+        let p = repo("fail-add");
+        std::fs::write(p.join(".worktrees"), "in the way").unwrap();
+        for _ in 0..2 { let e = create(&p, 1).unwrap_err(); assert!(e.contains("git worktree add") && !e.contains("already exists without"), "the real cause each time: {e}"); }
+        assert!(!branch_exists(&p, "board/1").unwrap(), "no stray branch");
+        std::fs::remove_file(p.join(".worktrees")).unwrap();
+        assert!(create(&p, 1).unwrap().join("a.txt").exists());
         cleanup(&p);
     }
 

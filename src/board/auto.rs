@@ -174,6 +174,8 @@ pub struct AutoMem {
     reopen: std::collections::HashMap<u32, (f64, f64)>,
     /// Steps whose chat was started and whose [~] couldn't be written yet. Saved in `board-checks.json`.
     starts: std::collections::HashMap<u32, StartMark>,
+    /// Steps whose retry couldn't be started: the gate it was decided for (`StepCheck::at`), how often it failed and the first error (memory only: a restart counts afresh).
+    start_fails: std::collections::HashMap<u32, (f64, u32, String)>,
 }
 
 /// The [~] of a started step that is tried again until it is in the file.
@@ -216,6 +218,8 @@ struct Undone {
 /// The first wait before an undone action is tried again; it doubles up to `UNDONE_MAX_MS`.
 pub const UNDONE_MS: f64 = 5e3;
 pub const UNDONE_MAX_MS: f64 = 60e3;
+/// How often the start of a retry is tried (5, 10 and 20 s apart) before its step is paused for the user.
+pub const START_TRIES: u32 = 4;
 
 /// A shared check run under way: one command, run once, standing for every step in `steps`.
 #[derive(Clone, Debug)]
@@ -519,10 +523,10 @@ impl AutoMem {
     pub fn fix_under_way(&self, except: Option<u32>, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
         self.gates.keys().any(|id| Some(*id) != except && self.fixing(*id, chats, now))
     }
-    /// Step `id` is at a fix (or a retry) whose check will be asked for again (see `fix_under_way`).
+    /// Step `id` is at a fix (or a retry, also one that still waits for its next try to start) whose check will be asked for again (see `fix_under_way`).
     fn fixing(&self, id: u32, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
         self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)
-            && (now - g.at < FIX_START_MS || match chats.get(&id) {
+            && (now - g.at < FIX_START_MS || self.retry_waits(id) || match chats.get(&id) {
                 Some(ChatState::Busy | ChatState::NeedsYou | ChatState::LimitHit) => true,
                 // Just finished: the look asks for its check once it has settled. (A chat that is no longer listed asks for nothing.)
                 Some(ChatState::Finished | ChatState::Failed) => self.worked.contains(&id) || self.fin.contains_key(&id),
@@ -625,6 +629,17 @@ impl AutoMem {
     pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
+    /// The chat of step `id`'s retry couldn't be started (`e`). None = try again (`keep_undone`: what was in the way may pass), Some = that was
+    /// the last try: the reason to pause the step with (the first error, and the last one when it differs). A gate that moved on meanwhile isn't paused for an old retry.
+    pub fn retry_failed(&mut self, id: u32, e: &str) -> Option<String> {
+        let at = self.gates.get(&id)?.at;
+        let e = crate::util::clip(e, 400);
+        let (n, first) = self.start_fails.remove(&id).filter(|f| f.0 == at).map_or_else(|| (1, e.clone()), |f| (f.1 + 1, f.2));
+        if n < START_TRIES { self.start_fails.insert(id, (at, n, first)); return None; }
+        Some(if first == e { format!("the retry could not be started: {e}") } else { format!("the retry could not be started: {first} (the last try: {e})") })
+    }
+    /// A retry of step `id` that couldn't be started waits for its next try, or is at it.
+    pub fn retry_waits(&self, id: u32) -> bool { self.undone_stands(id) && matches!(self.undone[&id].action, crate::gate::Action::Retry { .. }) }
     /// `action` for step `id` couldn't be carried out: keep it for `undone_due`. `at` = the gate's `at` when it was tried: a gate that
     /// moved on since has its own next action. True = the first time (tell the user).
     pub fn keep_undone(&mut self, id: u32, action: crate::gate::Action, merged: bool, at: f64, now: f64) -> bool {
@@ -870,6 +885,49 @@ mod shared_tests {
         m.gate_reset(1);
         let (at, _) = m.try_begin(1);
         assert!(!m.try_end(1, Action::Done, at, Some(false), 2e5) && m.undone_due(&b, 1e9).is_empty());
+    }
+
+    /// A retry whose chat can't be started: tried again a few times, then paused with the error that was in the way.
+    #[test]
+    fn a_retry_that_cannot_start_is_tried_again_and_then_pauses_with_its_error() {
+        use crate::gate::{Action, End};
+        let b = parse(BOARD);
+        let e = "Couldn't start Claude: no space\nleft on device";
+        let retrying = |now: f64| { let mut m = AutoMem::default(); let a = m.gate_decide(1, End::StoppedEarly, None, &ctx("cargo test"), now); assert!(matches!(a, Action::Retry { .. })); (m, a) };
+        // As `Backend::board_gate_apply` does it: a failed try is kept, the look hands it out again.
+        let (mut m, act) = retrying(1e3);
+        let mut now = 1e3;
+        for n in 1..START_TRIES {
+            let (at, merged) = m.try_begin(1);
+            assert_eq!(m.retry_failed(1, e), None, "try {n}");
+            assert_eq!(m.try_end(1, act.clone(), at, Some(merged), now), n == 1, "told once");
+            assert!(m.retry_waits(1) && phase(&m, 1) == CheckPhase::Retrying && m.undone_due(&b, now).is_empty());
+            let old = std::collections::HashMap::from([(1, ChatState::Failed)]);
+            assert_eq!(m.fixing_main(&b, &old, 1e3 + 2.0 * FIX_START_MS), [1], "no other step is checked on its unfixed tree meanwhile");
+            now += UNDONE_MAX_MS;
+            assert_eq!(m.undone_due(&b, now), [(1, act.clone())]);
+        }
+        let (at, _) = m.try_begin(1);
+        let why = m.retry_failed(1, e).expect("the last try");
+        m.gate_pause(1, &why, now);
+        assert!(!m.try_end(1, act.clone(), at, None, now));
+        assert_eq!(phase(&m, 1), CheckPhase::Paused("the retry could not be started: Couldn't start Claude: no space left on device".into()));
+        assert!(!m.retry_waits(1) && m.undone_due(&b, 1e12).is_empty() && m.gates[&1].retries == 1);
+        assert!(m.fixing_main(&b, &std::collections::HashMap::new(), now + FIX_START_MS).is_empty(), "paused: the others go on");
+        // Another error at the end doesn't hide the first one.
+        let (mut m, _) = retrying(1e3);
+        for _ in 1..START_TRIES { assert_eq!(m.retry_failed(1, "disk full"), None); }
+        assert_eq!(m.retry_failed(1, "no such folder").unwrap(), "the retry could not be started: disk full (the last try: no such folder)");
+        // It worked in between, and a later retry fails: that one has all its tries.
+        let (mut m, _) = retrying(1e3);
+        for _ in 1..START_TRIES { assert_eq!(m.retry_failed(1, e), None); }
+        m.gate_begin(1, &ctx("cargo test"), 2e3);
+        assert_eq!(m.retry_failed(1, e), None, "another gate: counted afresh, not paused for the old retry");
+        assert_eq!(AutoMem::default().retry_failed(1, e), None, "no gate: nothing to pause");
+        // BOARD.md locked on the way doesn't use up a try.
+        let (mut m, act) = retrying(1e3);
+        for i in 0..10 { let (at, merged) = m.try_begin(1); m.try_end(1, act.clone(), at, Some(merged), 1e6 * i as f64); }
+        assert_eq!(m.retry_failed(1, e), None);
     }
 
     #[test]
