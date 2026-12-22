@@ -1237,7 +1237,7 @@ impl Backend {
         // For the phone alerts (`notify.rs`): the chats that are live with their level, and the boards with auto-advance on that stopped for the user.
         let project_name = |cwd: &str| project_key(&snap.projects, cwd).and_then(|k| snap.projects.iter().find(|p| p.path == k)).map(|p| p.name.clone()).unwrap_or_default();
         let alert_chats: Vec<(String, String, String, Level)> = snap.sessions.iter().filter(|s| s.live).map(|s| (s.session_id.clone(), project_name(&s.cwd), s.name.clone(), s.level)).collect();
-        let alert_boards: Vec<(String, bool)> = snap.board_auto.on.iter().map(|p| (project_name(p), snap.board_auto.checks.get(p).is_some_and(|m| m.values().any(|c| matches!(c.phase, crate::board::CheckPhase::Paused(_)))))).collect();
+        let alert_boards: Vec<(String, String, bool)> = snap.board_auto.on.iter().map(|p| (p.clone(), project_name(p), snap.board_auto.checks.get(p).is_some_and(|m| m.values().any(|c| matches!(c.phase, crate::board::CheckPhase::Paused(_)))))).collect();
         let n_shown = snap.sessions.len();
         *self.snapshot.write().unwrap() = Arc::new(snap);
         prof.mark("sig");

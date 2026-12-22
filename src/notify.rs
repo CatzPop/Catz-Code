@@ -48,7 +48,7 @@ pub fn save(s: &Settings) {
 
 /// One thing worth a push.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Alert { /** The chat id; for a board its project. */ pub id: String, pub project: String, pub title: String, pub board: bool }
+pub struct Alert { /** The chat id; for a board its project's path. */ pub id: String, pub project: String, pub title: String, pub board: bool }
 
 /// Pure rule: an alert for every chat whose level just became `You` (it was something else before).
 /// A chat seen for the first time never alerts (so a restart or enabling doesn't flood). Ids that vanished are forgotten.
@@ -64,14 +64,15 @@ pub fn chat_alerts(prev: &mut HashMap<String, Level>, now: &[(String, String, St
     out
 }
 
-/// Pure rule: an alert when a board goes from running to paused. `now` = (project, paused).
-pub fn board_alerts(prev: &mut HashMap<String, bool>, now: &[(String, bool)]) -> Vec<Alert> {
+/// Pure rule: an alert when a board goes from running to paused. `now` = (project path, project name, paused);
+/// the path is the key, because two projects can share a name.
+pub fn board_alerts(prev: &mut HashMap<String, bool>, now: &[(String, String, bool)]) -> Vec<Alert> {
     let mut out = vec![];
-    for (project, paused) in now {
-        if *paused && prev.get(project) == Some(&false) { out.push(Alert { id: project.clone(), project: project.clone(), title: String::new(), board: true }); }
-        prev.insert(project.clone(), *paused);
+    for (path, project, paused) in now {
+        if *paused && prev.get(path) == Some(&false) { out.push(Alert { id: path.clone(), project: project.clone(), title: String::new(), board: true }); }
+        prev.insert(path.clone(), *paused);
     }
-    prev.retain(|p, _| now.iter().any(|(q, _)| q == p));
+    prev.retain(|p, _| now.iter().any(|(q, ..)| q == p));
     out
 }
 
@@ -129,7 +130,7 @@ impl State {
         self.due(new, now)
     }
 
-    fn boards_at(&mut self, boards: &[(String, bool)], now: Instant) -> Vec<Alert> {
+    fn boards_at(&mut self, boards: &[(String, String, bool)], now: Instant) -> Vec<Alert> {
         let new = board_alerts(&mut self.boards, boards);
         self.due(new, now)
     }
@@ -141,8 +142,8 @@ pub fn tick(chats: &[(String, String, String, Level)]) {
     send(alerts, &s);
 }
 
-/// Call on every snapshot: (project, board paused). Posts once when a board pauses (only if "boards" is on).
-pub fn tick_boards(boards: &[(String, bool)]) {
+/// Call on every snapshot: (project path, project name, board paused). Posts once when a board pauses (only if "boards" is on).
+pub fn tick_boards(boards: &[(String, String, bool)]) {
     let (alerts, s) = with_state(|st| (st.boards_at(boards, Instant::now()), st.settings.clone()));
     send(alerts, &s);
 }
@@ -170,6 +171,7 @@ fn post(url: &str, title: &str, body: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     fn row(id: &str, l: Level) -> (String, String, String, Level) { (id.into(), "proj".into(), "chat".into(), l) }
+    fn board(path: &str, paused: bool) -> (String, String, bool) { (path.into(), path.rsplit('/').next().unwrap().into(), paused) }
 
     #[test] fn alerts_only_on_transition_to_you() {
         let mut p = HashMap::new();
@@ -189,10 +191,22 @@ mod tests {
     }
     #[test] fn board_pause_edge() {
         let mut p = HashMap::new();
-        assert!(board_alerts(&mut p, &[("x".into(), true)]).is_empty());
-        assert!(board_alerts(&mut p, &[("x".into(), false)]).is_empty());
-        assert_eq!(board_alerts(&mut p, &[("x".into(), true)]).len(), 1);
-        assert!(board_alerts(&mut p, &[("x".into(), true)]).is_empty());
+        assert!(board_alerts(&mut p, &[board("x", true)]).is_empty());
+        assert!(board_alerts(&mut p, &[board("x", false)]).is_empty());
+        assert_eq!(board_alerts(&mut p, &[board("x", true)]).len(), 1);
+        assert!(board_alerts(&mut p, &[board("x", true)]).is_empty());
+    }
+    #[test] fn boards_of_projects_with_the_same_name_are_told_apart() {
+        let (mut st, t) = (state(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        let now = |a, b| [board("C:/a/app", a), board("C:/b/app", b)];
+        for s in [0, 20, 40] { assert!(st.boards_at(&now(false, true), at(s)).is_empty(), "nothing changed at {s}"); }
+        let got = st.boards_at(&now(true, true), at(60));
+        assert_eq!(got.iter().map(|a| (a.id.as_str(), a.project.as_str())).collect::<Vec<_>>(), [("C:/a/app", "app")]);
+        assert!(st.boards_at(&now(true, true), at(80)).is_empty(), "sent once");
+        // Both pause in one pass: both are in the message.
+        st.boards_at(&now(false, false), at(100));
+        assert_eq!(ids(st.boards_at(&now(true, true), at(120))), ["C:/a/app", "C:/b/app"]);
     }
     #[test] fn message_is_generic_unless_names_on() {
         let a = vec![Alert { id: "a".into(), project: "Secret".into(), title: "Plan".into(), board: false }];
@@ -242,7 +256,7 @@ mod tests {
         assert_eq!(ids(st.chats_at(&[row("a", You), row("b", Busy), row("d", You)], at(21))), ["a"]);
     }
     #[test] fn a_board_pausing_with_a_chat_is_sent_after_the_gap() {
-        let x = |paused| [("x".to_string(), paused)];
+        let x = |paused| [board("x", paused)];
         for end in ["sent", "resumed", "boards off", "alerts off"] {
             let (mut st, t) = (state(), Instant::now());
             let at = |s: u64| t + Duration::from_secs(s);
