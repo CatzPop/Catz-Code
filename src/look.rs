@@ -377,7 +377,7 @@ pub fn theme_swatch(ui: &mut egui::Ui, t: &crate::theme::Theme, on: bool) -> Res
     if !ui.is_rect_visible(rect) { return resp; }
     let hovered = resp.hovered();
     let p = ui.painter();
-    let border = if on { t.c[th::ACCENT] } else if hovered { white(0.3) } else { LINE2 };
+    let border = if on { t.c[th::TEXT] } else if hovered { white(0.3) } else { LINE2 };
     p.rect(rect, 9.0, t.c[th::PANEL2], Stroke::new(if on { 2.0 } else { 1.0 }, border), egui::StrokeKind::Inside);
     let dot = Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
     gradient_rrect(p, dot, 8.0, t.c[th::ACCENT], t.c[th::ACCENT2]);
@@ -924,10 +924,10 @@ pub fn bar_chart(ui: &mut egui::Ui, id: egui::Id, bars: &[(String, String, u64)]
     let p = ui.painter().clone();
     let gutter = 48.0;
     let plot = Rect::from_min_max(Pos2::new(rect.left() + gutter, rect.top() + 8.0), Pos2::new(rect.right(), rect.bottom() - 22.0));
-    // A "nice" top: 1, 2 or 5 times a power of ten, at or above the biggest bar.
+    // A "nice" top just above the biggest bar, so the bars fill the chart; the middle line's label is half of it, always a whole number.
     let max = bars.iter().map(|b| b.2).max().unwrap_or(0).max(10) as f64;
     let mag = 10f64.powf(max.log10().floor());
-    let top = [1.0, 2.0, 5.0, 10.0].iter().map(|m| m * mag).find(|v| *v >= max).unwrap_or(10.0 * mag);
+    let top = [1.0, 1.2, 1.6, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0].iter().map(|m| m * mag).find(|v| *v >= max).unwrap_or(10.0 * mag);
     for i in 0..=2 {
         let v = top * i as f64 / 2.0;
         let y = plot.bottom() - plot.height() * i as f32 / 2.0;

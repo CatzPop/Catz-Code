@@ -19,22 +19,6 @@ pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String,
     /// A tab's label in the inspector is held down: the start of a possible drag (`ui::dock::Drag`); dropped, that tab of that chat becomes a pane.
     TearTab(String, crate::home_layout::Tab) }
 
-/// Settings' "A- [slider] A+" row for the sidebar's text size: the size factor as a percentage from 100 to 180. True while it changes.
-pub fn size_row(ui: &mut egui::Ui, scale: &mut f32) -> bool {
-    let mut pct = (hl::Dims::clamp_scale(*scale) * 100.0).round();
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("A").size(10.5).color(crate::ui::DIM));
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).clamp(40.0, 220.0);
-        let r = ui.add(egui::Slider::new(&mut pct, hl::SCALE_MIN * 100.0..=hl::SCALE_MAX * 100.0).step_by(5.0).show_value(false)).on_hover_text("Size of the sidebar's text and rows");
-        ui.label(RichText::new("A").size(16.0).color(crate::ui::DIM));
-        ui.label(RichText::new(format!("{}%", pct as i32)).size(10.5).color(crate::ui::DIM));
-        if r.changed() { *scale = pct / 100.0; changed = true; }
-    });
-    changed
-}
-
 /// Ctrl + mouse wheel: the text size factor times what the wheel asks (egui's smoothed zoom), damped to about 10 % a notch.
 pub fn wheel_scale(scale: f32, zoom: f32) -> f32 { if zoom == 1.0 || !zoom.is_finite() || zoom <= 0.0 { scale } else { hl::Dims::clamp_scale(scale * zoom.powf(0.4)) } }
 

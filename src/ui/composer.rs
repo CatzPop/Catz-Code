@@ -89,6 +89,9 @@ impl Ui {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         // Busy: Enter sends into the running turn (quick side reply), Ctrl+Enter queues it (the chat view picks the path).
                         let hint = if busy { "Enter to send now · Ctrl+Enter to queue · Shift+Enter for a new line" } else { "Enter to send · Shift+Enter for a new line" };
+                        // No room: left out instead of "Enter to s…"; the busy one stays, its hover explains the keys.
+                        let fits = ui.painter().layout_no_wrap(hint.into(), egui::FontId::proportional(11.5), *DIM2).size().x <= ui.available_width();
+                        if !busy && !fits { return; }
                         let r = ui.add(egui::Label::new(RichText::new(hint).size(11.5).color(DIM2)).truncate());
                         if busy { r.on_hover_text("Enter: Claude takes it in at its next step and answers you in a line right away, without stopping.\nCtrl+Enter: it waits until this turn ends.\n/now <message>: stops the turn and sends it."); }
                     });
