@@ -15,12 +15,17 @@ pub(super) fn kept_file() -> PathBuf { data_dir().join("kept-chats.json") }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct KeptChats { #[serde(default)] pub kept: HashSet<String>, #[serde(default)] pub deleted: HashMap<String, f64> }
 impl KeptChats {
-    pub(super) fn load(file: &std::path::Path) -> Self {
-        let Ok(s) = fs::read_to_string(file) else { return Self::default() };
-        match serde_json::from_str(s.trim_start_matches('\u{feff}')) {
-            Ok(k) => k,
-            Err(_) => { let _ = fs::rename(file, file.with_extension(format!("bad-{}.json", now_ms() as u64))); Self::default() } // never overwrite what we couldn't read
+    pub(super) fn from_json(v: &Value) -> Self {
+        KeptChats {
+            kept: v["kept"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(),
+            deleted: v["deleted"].as_object().into_iter().flatten().filter_map(|(id, at)| Some((id.clone(), at.as_f64()?))).collect(),
         }
+    }
+    /// The file, read late, goes under what this run gathered. A chat deleted before the start was listed (and so kept) again meanwhile:
+    /// its delete counts; if it really came back, `hides` drops the mark at the next pass.
+    pub(super) fn merge_under(&mut self, saved: KeptChats) {
+        for (id, at) in saved.deleted { self.kept.remove(&id); self.deleted.entry(id).or_insert(at); }
+        for id in saved.kept { if !self.deleted.contains_key(&id) { self.kept.insert(id); } }
     }
     /// Hide a deleted chat? It comes back (and the mark is dropped) once it works / needs you again or has activity after the delete.
     pub fn hides(&mut self, id: &str, active: bool, last_ts: f64) -> bool {
@@ -30,8 +35,8 @@ impl KeptChats {
     }
 }
 
-pub(super) fn load_board_auto() -> HashMap<String, (Option<String>, Option<String>)> {
-    let v = read_json(&board_auto_file()).unwrap_or(json!({}));
+/// The toggles in `board-auto.json`.
+pub(super) fn board_auto_from(v: &Value) -> HashMap<String, (Option<String>, Option<String>)> {
     v["boards"].as_object().into_iter().flatten().map(|(k, x)| (k.clone(), (vstr(x, "mode").map(String::from), vstr(x, "model").map(String::from)))).collect()
 }
 // ---------- board-auto.json "queue": starts held for the limit, the continue times of limit-stopped chats and the last look, so a restart keeps them ----------
@@ -100,14 +105,9 @@ pub(super) fn check_from_json(v: &Value) -> Option<crate::board::StepCheck> {
     })
 }
 
-/// The saved checks, one `AutoMem` per project that has any (the rest of an `AutoMem` is memory only).
-pub(super) fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
-    let file = board_checks_file();
-    let v = read_json(&file).unwrap_or_else(|| {
-        // Never overwrite what couldn't be read: the next save would.
-        if file.exists() && !PASSIVE.load(Ordering::Relaxed) { let _ = fs::rename(&file, file.with_extension(format!("bad-{}.json", now_ms() as u64))); }
-        json!({})
-    });
+/// The saved checks (`v` = `board-checks.json`) and queues (`auto` = `board-auto.json`), one `AutoMem` per project that has any (the rest
+/// of an `AutoMem` is memory only).
+pub(super) fn board_mem_from(v: &Value, auto: &Value) -> HashMap<String, crate::board::AutoMem> {
     let mut mem: HashMap<String, crate::board::AutoMem> = v["projects"].as_object().into_iter().flatten().filter_map(|(path, steps)| {
         let gates: HashMap<u32, crate::board::StepCheck> = steps.as_object()?.iter().filter_map(|(id, c)| Some((id.parse().ok()?, check_from_json(c)?))).collect();
         (!gates.is_empty()).then(|| (path.clone(), crate::board::AutoMem::with_gates(gates)))
@@ -118,7 +118,6 @@ pub(super) fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
         if !secs.is_empty() { mem.entry(path.clone()).or_default().pass_secs = secs; }
     }
     // The queue (starts held for the limit, continue times) lives in board-auto.json next to the toggles.
-    let auto = read_json(&board_auto_file()).unwrap_or(json!({}));
     for (path, q) in auto["queue"].as_object().into_iter().flatten() {
         let (held, resume) = queue_from_json(q);
         if !held.is_empty() || !resume.is_empty() { mem.entry(path.clone()).or_default().restore_queue(held, resume); }
@@ -127,27 +126,167 @@ pub(super) fn load_board_mem() -> HashMap<String, crate::board::AutoMem> {
     }
     mem
 }
+/// What a late read of `board-checks.json` / `board-auto.json` gave goes under what this run has: nothing already there is replaced.
+pub(super) fn merge_board_mem(mem: &mut HashMap<String, crate::board::AutoMem>, saved: HashMap<String, crate::board::AutoMem>) {
+    for (path, s) in saved {
+        let Some(m) = mem.get_mut(&path) else { mem.insert(path, s); continue };
+        let ((held, resume), look) = (s.saved_queue(), s.saved_look());
+        m.restore_queue(held, resume);
+        if m.saved_look() == crate::board::SavedLook::default() { m.restore_look(look); }
+        if m.pass_secs.is_empty() { m.pass_secs = s.pass_secs; }
+        for (id, g) in s.gates { m.gates.entry(id).or_insert(g); }
+    }
+}
+/// A board file couldn't be read yet: the automation waits (without its gates and queue it would check and start steps again).
+pub(super) fn boards_unread() -> bool { is_unread(&board_auto_file()) || is_unread(&board_checks_file()) }
 
 pub(super) fn titles_file() -> PathBuf { data_dir().join("titles.json") }
 
 /// One-time import of titles left behind by the retired web dashboard (newer entry wins), then drop the file.
-pub(super) fn import_web_titles() {
-    let src = data_dir().join("titles-web-import.json");
-    let Some(web) = read_json(&src).filter(|v| v.is_object()) else { return };
-    let mut mine = read_json(&titles_file()).filter(|v| v.is_object()).unwrap_or(json!({}));
+/// Titles that can't be read now: nothing is written, the import waits for the next start.
+pub(super) fn import_web_titles(src: &std::path::Path, titles: &std::path::Path) {
+    let Some(web) = read_json(src).filter(|v| v.is_object()) else { return };
+    let Ok(mine) = load_saved(titles, LOAD_TRIES, false) else { return };
+    let mut mine = mine.unwrap_or(json!({}));
     if let (Some(m), Some(w)) = (mine.as_object_mut(), web.as_object()) {
         for (k, v) in w {
             if v["at"].as_f64().unwrap_or(0.0) > m.get(k).map_or(0.0, |e| e["at"].as_f64().unwrap_or(0.0)) { m.insert(k.clone(), v.clone()); }
         }
     }
-    write_json(&titles_file(), &mine);
-    let _ = fs::remove_file(&src);
+    if write_atomic(titles, serde_json::to_string_pretty(&mine).unwrap_or_default().as_bytes()).is_ok() { let _ = fs::remove_file(src); }
 }
 
+// ---------- a saved JSON object that is read again and again (chat-meta.json, projects.json) ----------
+/// The file and the last good read of it. A read that fails (locked, damaged) gives the last good value; an update that can't be saved
+/// is kept, shows in what readers get, and goes in with the next `flush` that works.
+pub(super) struct SavedObject { file: PathBuf, state: Mutex<SavedState>, /** held over a whole read-change-write */ write: Mutex<()>, retrying: AtomicBool }
+#[derive(Default)]
+struct SavedState {
+    /// Size and mtime of the file `base` came from (None = read it again).
+    stamp: Option<(u64, std::time::SystemTime)>,
+    /// What the file held when it was last read or written. None = never read yet.
+    base: Option<Arc<Value>>,
+    /// There is no file (or a damaged one was moved aside).
+    missing: bool,
+    /// Updates not in the file yet, oldest first: (keys, fields to set in each).
+    pending: Vec<(Vec<String>, Value)>,
+    /// `base` with `pending` on top, while there are any.
+    view: Option<Arc<Value>>,
+    /// The last read failed: don't spend the retries again at each look.
+    failed: bool,
+}
+impl SavedState {
+    /// There is no file, but this run knows what was in it.
+    fn lost(&self) -> bool { self.missing && self.base.as_ref().is_some_and(|b| b.as_object().is_some_and(|m| !m.is_empty())) }
+    fn view(&mut self) -> Arc<Value> {
+        let base = self.base.clone().unwrap_or_else(|| Arc::new(json!({})));
+        if self.pending.is_empty() { return base; }
+        self.view.get_or_insert_with(|| Arc::new(with_updates(&base, &self.pending))).clone()
+    }
+}
+fn with_updates(base: &Value, updates: &[(Vec<String>, Value)]) -> Value {
+    let mut all = if base.is_object() { base.clone() } else { json!({}) };
+    for (ids, update) in updates {
+        for id in ids {
+            let entry = all.as_object_mut().unwrap().entry(id.clone()).or_insert(json!({}));
+            if let (Some(e), Some(u)) = (entry.as_object_mut(), update.as_object()) { for (k, v) in u { e.insert(k.clone(), v.clone()); } }
+        }
+    }
+    all
+}
+impl SavedObject {
+    pub(super) fn new(file: PathBuf) -> Self { SavedObject { file, state: Mutex::default(), write: Mutex::new(()), retrying: AtomicBool::new(false) } }
+    fn state(&self) -> std::sync::MutexGuard<'_, SavedState> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
+    /// Read the file again if it changed.
+    fn refresh(&self, s: &mut SavedState) -> Result<(), String> {
+        // The stamp is taken before reading, so a write meanwhile shows as a newer stamp next time.
+        let stamp = fs::metadata(&self.file).ok().and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+        if s.base.is_some() && stamp.is_some() && s.stamp == stamp { return Ok(()); }
+        let r = load_saved(&self.file, if s.base.is_some() || s.failed { 1 } else { LOAD_TRIES }, PASSIVE.load(Ordering::Relaxed));
+        s.failed = r.is_err();
+        match r? {
+            Some(v) => { s.base = Some(Arc::new(v)); s.view = None; s.stamp = stamp; s.missing = false; }
+            // Gone or damaged under a running dashboard: what was read before stays, and `put_back` / the next write saves it again.
+            None => { s.base.get_or_insert_with(|| Arc::new(json!({}))); s.stamp = None; s.missing = true; }
+        }
+        Ok(())
+    }
+    /// The newest value there is; `{}` only when the file was never read.
+    pub(super) fn get(&self) -> Arc<Value> { let mut s = self.state(); let _ = self.refresh(&mut s); s.view() }
+    /// The value to change and `replace`: an error when the file can't be read now.
+    pub(super) fn read(&self) -> Result<Arc<Value>, String> { let mut s = self.state(); self.refresh(&mut s)?; Ok(s.view()) }
+    /// Was it read at least once (or is there no file)? false = `get` gives `{}` for a file that holds more.
+    pub(super) fn known(&self) -> bool { let mut s = self.state(); let _ = self.refresh(&mut s); s.base.is_some() }
+    pub(super) fn missing(&self) -> bool { let s = self.state(); s.base.is_some() && s.missing }
+    /// Write a whole new value.
+    pub(super) fn replace(&self, v: Value) -> Result<(), String> {
+        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        self.save(v, 0)
+    }
+    /// Only for this run, not in the file.
+    pub(super) fn remember(&self, v: Value) { let mut s = self.state(); s.base = Some(Arc::new(v)); s.view = None; }
+    /// Write `v`, which has the `n` oldest updates in it. The caller holds `write`; readers are not held up by the file.
+    fn save(&self, v: Value, n: usize) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        write_atomic(&self.file, text.as_bytes()).map_err(|e| format!("{} can't be written: {e}", self.file.display()))?;
+        let mut s = self.state();
+        s.base = Some(Arc::new(v)); s.stamp = None; s.missing = false; s.view = None;
+        s.pending.drain(..n);
+        Ok(())
+    }
+    /// Set the fields of `update` in every entry of `ids`. On an error the update is kept for the next `flush`.
+    pub(super) fn set(&self, ids: &[String], update: Value) -> Result<(), String> {
+        { let mut s = self.state(); s.pending.push((ids.to_vec(), update)); s.view = None; }
+        self.flush()
+    }
+    /// Bring the kept updates into the file; ones that change nothing write nothing.
+    pub(super) fn flush(&self) -> Result<(), String> {
+        let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, pending, missing) = {
+            let mut s = self.state();
+            if s.pending.is_empty() && !s.lost() { return Ok(()); } // another thread's flush took ours along
+            self.refresh(&mut s)?;
+            (s.base.clone().unwrap_or_default(), s.pending.clone(), s.missing)
+        };
+        let all = with_updates(&base, &pending);
+        if all == *base && !missing { let mut s = self.state(); s.pending.drain(..pending.len()); s.view = None; return Ok(()); }
+        self.save(all, pending.len())
+    }
+    /// Save the last good value again when the file is gone (deleted, or damaged and moved aside), so a restart finds it.
+    pub(super) fn put_back(&self) {
+        if PASSIVE.load(Ordering::Relaxed) || !self.state().lost() { return; }
+        if let Err(e) = self.flush() { eprintln!("{e}"); }
+    }
+    /// After a failed `set`: one thread tries again until the updates are in the file.
+    fn retry(&'static self) {
+        if self.retrying.swap(true, Ordering::SeqCst) { return; }
+        named("saved-retry", move || {
+            let mut wait = 1;
+            loop {
+                std::thread::sleep(Duration::from_secs(wait));
+                wait = (wait * 2).min(30);
+                // Let go before the try: an update that fails right after it starts its own thread, or finds this one going on.
+                self.retrying.store(false, Ordering::SeqCst);
+                if self.flush().is_ok() || self.retrying.swap(true, Ordering::SeqCst) { return; }
+            }
+        });
+    }
+}
+
+static PROJECTS: std::sync::LazyLock<SavedObject> = std::sync::LazyLock::new(|| SavedObject::new(projects_file()));
+pub(super) fn projects_from(v: &Value) -> Vec<Project> {
+    v["projects"].as_array().into_iter().flatten().filter_map(|p| Some(Project { name: vstr(p, "name")?.into(), path: vstr(p, "path")?.into() })).collect()
+}
+pub(super) fn projects_to_json(list: &[Project]) -> Value { json!({ "projects": list.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect::<Vec<_>>() }) }
+/// false = `projects.json` is there but was never read, so `load_projects` gives nothing.
+pub(super) fn projects_known() -> bool { PROJECTS.known() }
+/// The list for an editor that saves it back: an error when the file can't be read now.
+pub(super) fn projects_to_edit() -> Result<Vec<Project>, String> { PROJECTS.read()?; Ok(load_projects()) }
+/// The saved list; the last good one while the file can't be read.
 pub fn load_projects() -> Vec<Project> {
-    let v = read_json(&projects_file()).unwrap_or(json!({}));
-    let mut list: Vec<Project> = v["projects"].as_array().into_iter().flatten().filter_map(|p| Some(Project { name: vstr(p, "name")?.into(), path: vstr(p, "path")?.into() })).collect();
-    if list.is_empty() && !projects_file().exists() {
+    let mut list = projects_from(&PROJECTS.get());
+    PROJECTS.put_back();
+    if list.is_empty() && PROJECTS.missing() {
         // Seed from folders Claude Code already knows.
         if let Some(cj) = read_json(&home().join(".claude.json")) {
             let mut seen = HashSet::new();
@@ -158,14 +297,12 @@ pub fn load_projects() -> Vec<Project> {
                 if seen.insert(norm_path(&p)) { list.push(Project { name: basename(&p), path: p }); }
             }
             list.sort_by(|a, b| a.path.cmp(&b.path));
-            save_projects(&list);
+            if PASSIVE.load(Ordering::Relaxed) || save_projects(&list).is_err() { PROJECTS.remember(projects_to_json(&list)); }
         }
     }
     list
 }
-pub(super) fn save_projects(list: &[Project]) {
-    write_json(&projects_file(), &json!({ "projects": list.iter().map(|p| json!({ "name": p.name, "path": p.path })).collect::<Vec<_>>() }));
-}
+pub(super) fn save_projects(list: &[Project]) -> Result<(), String> { PROJECTS.replace(projects_to_json(list)) }
 
 pub(super) fn meta_dirs(m: &Value) -> Vec<String> { m["addDirs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
 /// The chat runs its commands in a visible terminal (`terminal` MCP server): set when the chat is created, read at every start / reattach.
@@ -173,36 +310,31 @@ pub(super) fn meta_terminal(m: &Value) -> bool { m["terminal"].as_bool() == Some
 pub(super) fn same_path(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase(); n(a) == n(b) }
 
 pub fn chat_meta(id: &str) -> Value { chat_meta_all().get(id).cloned().unwrap_or(json!({})) }
+static CHAT_META: std::sync::LazyLock<SavedObject> = std::sync::LazyLock::new(|| SavedObject::new(chat_meta_file()));
 /// The whole chat-meta file (400 KB+), parsed again only when its size or mtime changed (every state pass reads it).
-pub(super) fn chat_meta_all() -> Arc<Value> {
-    static CACHE: Mutex<Option<((u64, std::time::SystemTime), Arc<Value>)>> = Mutex::new(None);
-    let file = chat_meta_file();
-    let stamp = fs::metadata(&file).ok().and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let (Some(st), Some((cs, v))) = (stamp, c.as_ref()) { if *cs == st { return v.clone(); } }
-    // The stamp was taken before reading, so a write meanwhile shows as a newer stamp next time. An unreadable file is never cached.
-    match read_json(&file) {
-        Some(v) => { let v = Arc::new(v); *c = stamp.map(|st| (st, v.clone())); v }
-        None => { *c = None; Arc::new(json!({})) }
-    }
-}
+/// While it can't be read: the last good one, with the updates that wait to be saved.
+pub(super) fn chat_meta_all() -> Arc<Value> { let v = CHAT_META.get(); CHAT_META.put_back(); v }
+/// On quit: one more try for updates that couldn't be saved yet.
+pub(super) fn chat_meta_flush() { if let Err(e) = CHAT_META.flush() { eprintln!("{e}"); } }
+/// false = the file is there but was never read: an empty entry then says nothing about the chat.
+pub(super) fn chat_meta_known() -> bool { CHAT_META.known() }
 pub(super) fn chat_meta_set(id: &str, update: Value) { chat_meta_set_many(&[id.to_string()], update) }
 
 /// The same update on several chats, one write.
 pub(super) fn chat_meta_set_many(ids: &[String], update: Value) {
     if ids.is_empty() { return; }
-    // Read-modify-write from several threads: serialize so no update is lost.
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = (*chat_meta_all()).clone();
-    if !all.is_object() { all = json!({}); }
-    for id in ids {
-        let entry = all.as_object_mut().unwrap().entry(id.clone()).or_insert(json!({}));
-        if let (Some(e), Some(u)) = (entry.as_object_mut(), update.as_object()) { for (k, v) in u { e.insert(k.clone(), v.clone()); } }
-    }
-    write_json(&chat_meta_file(), &all);
+    if let Err(e) = CHAT_META.set(ids, update) { eprintln!("{e}"); CHAT_META.retry(); }
 }
 
+/// Held by a save of `kept-chats.json` from the copy to the end of the write, and by its late merge.
+static KEPT_SAVE: Mutex<()> = Mutex::new(());
+
+
+/// Entries only the file has go into `mine`; one that both have stays as it is in memory.
+pub(super) fn merge_under(mine: &mut Value, saved: &Value) {
+    if !mine.is_object() { *mine = json!({}); }
+    if let (Some(m), Some(s)) = (mine.as_object_mut(), saved.as_object()) { for (k, v) in s { m.entry(k.clone()).or_insert_with(|| v.clone()); } }
+}
 
 impl Backend {
     // ---------- chat-to-chat links, console, topics, plan (steps 45-47 wired up) ----------
@@ -221,8 +353,7 @@ impl Backend {
         let p = self.plans.lock().unwrap().clone(); p.save(&plans_file(), PASSIVE.load(Ordering::Relaxed));
     }
     pub(super) fn save_kept(&self) {
-        static SAVE: Mutex<()> = Mutex::new(());
-        let _g = SAVE.lock().unwrap();
+        let _g = KEPT_SAVE.lock().unwrap();
         let s = serde_json::to_string(&*self.kept.lock().unwrap());
         if let Ok(s) = s { if !PASSIVE.load(Ordering::Relaxed) { let _ = write_atomic(&kept_file(), s.as_bytes()); } }
     }
@@ -235,11 +366,12 @@ impl Backend {
     }
 
     /// Save `board-auto.json`: the toggles (`boards`) and the queue (`queue`: held starts and continue times per project) on the job worker.
-    /// Never call it with the `board_mem` lock held.
+    /// The state is copied there too, so the last write always has the newest.
     pub(super) fn board_auto_save(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let all = self.board_auto.lock().unwrap().clone();
-        let queue: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter_map(|(k, m)| {
+        self.job(move |b| {
+        let all = b.board_auto.lock().unwrap().clone();
+        let queue: serde_json::Map<String, Value> = b.board_mem.lock().unwrap().iter().filter_map(|(k, m)| {
             let ((held, resume), look) = (m.saved_queue(), m.saved_look());
             let has_look = look != crate::board::SavedLook::default();
             (!held.is_empty() || !resume.is_empty() || has_look).then(|| {
@@ -248,19 +380,260 @@ impl Backend {
                 (k.clone(), q)
             })
         }).collect();
-        self.job(move |_| write_json(&board_auto_file(), &json!({
+        write_json(&board_auto_file(), &json!({
             "boards": all.iter().map(|(k, v)| (k.clone(), json!({ "mode": v.0, "model": v.1 }))).collect::<serde_json::Map<String, Value>>(),
             "queue": queue,
-        })));
+        }));
+        });
     }
 
     /// Save every step's check state (`board-checks.json`) on the job worker.
     pub(super) fn board_checks_save(&self) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let all: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty())
+        self.job(move |b| {
+        let all: serde_json::Map<String, Value> = b.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.gates.is_empty())
             .map(|(k, m)| (k.clone(), Value::Object(m.gates.iter().map(|(id, c)| (id.to_string(), check_to_json(c))).collect()))).collect();
-        let times: serde_json::Map<String, Value> = self.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.pass_secs.is_empty()).map(|(k, m)| (k.clone(), json!(m.pass_secs))).collect();
-        self.job(move |_| write_json(&board_checks_file(), &json!({ "projects": all, "times": times })));
+        let times: serde_json::Map<String, Value> = b.board_mem.lock().unwrap().iter().filter(|(_, m)| !m.pass_secs.is_empty()).map(|(k, m)| (k.clone(), json!(m.pass_secs))).collect();
+        write_json(&board_checks_file(), &json!({ "projects": all, "times": times }));
+        });
     }
 
+    /// Files that couldn't be read at the start (`load_or_mark`): tried again until they can, then what they hold goes under what this run
+    /// gathered meanwhile, and saving is on again. Each merge lets the mark go under the lock its memory has, so no save gets in between.
+    pub(super) fn load_unread_files(&self) {
+        type Merge = fn(&Backend, &Value);
+        let mut left: Vec<(PathBuf, Merge)> = vec![
+            (titles_file(), |b, v| {
+                let mine = { let mut t = b.titles.lock().unwrap(); merge_under(&mut t.mine, v); set_unread(&titles_file(), false); t.mine.clone() };
+                if !PASSIVE.load(Ordering::Relaxed) { write_json(&titles_file(), &mine); }
+            }),
+            (turn_states_file(), |b, v| {
+                let mut t = b.turn_states.lock().unwrap();
+                for (id, x) in TurnStates::from_json(v).known { t.known.entry(id).or_insert(x); }
+                set_unread(&turn_states_file(), false);
+            }),
+            (notes_file(), |b, v| {
+                let mut x = b.extras.lock().unwrap();
+                for (id, n) in Extras::from_json(v).known { x.known.entry(id).or_insert(n); }
+                set_unread(&notes_file(), false);
+            }),
+            (kept_file(), |b, v| {
+                { let _g = KEPT_SAVE.lock().unwrap(); b.kept.lock().unwrap().merge_under(KeptChats::from_json(v)); set_unread(&kept_file(), false); }
+                b.save_kept();
+            }),
+            (board_auto_file(), |b, v| {
+                { let mut on = b.board_auto.lock().unwrap(); for (k, x) in board_auto_from(v) { on.entry(k).or_insert(x); } }
+                { let mut m = b.board_mem.lock().unwrap(); merge_board_mem(&mut m, board_mem_from(&json!({}), v)); set_unread(&board_auto_file(), false); }
+                b.board_auto_save();
+            }),
+            (board_checks_file(), |b, v| {
+                { let mut m = b.board_mem.lock().unwrap(); merge_board_mem(&mut m, board_mem_from(v, &json!({}))); set_unread(&board_checks_file(), false); }
+                b.board_checks_save();
+            }),
+        ];
+        left.retain(|(f, _)| is_unread(f));
+        if left.is_empty() { return; }
+        let me = self.me.clone();
+        named("late-files", move || {
+            let mut wait = 1;
+            while !left.is_empty() {
+                std::thread::sleep(Duration::from_secs(wait));
+                wait = (wait * 2).min(30);
+                let Some(b) = me.upgrade() else { return };
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                left.retain(|(f, merge)| match load_saved(f, 1, PASSIVE.load(Ordering::Relaxed)) {
+                    Ok(v) => { merge(&b, &v.unwrap_or(json!({}))); b.poke(); false }
+                    Err(_) => true,
+                });
+            }
+        });
+    }
+
+}
+
+#[cfg(test)]
+mod saved_file_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    /// An empty folder of its own for each test, gone at the end.
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Dir { let d = std::env::temp_dir().join(format!("catz-saved-{name}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap(); Dir(d) }
+        fn file(&self, v: Value) -> PathBuf { let p = self.0.join("a.json"); fs::write(&p, v.to_string()).unwrap(); p }
+        fn bad(&self) -> usize { fs::read_dir(&self.0).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count() }
+    }
+    impl Drop for Dir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    /// Another program has the file open: `share` 0 = nobody else gets at it, 4 (FILE_SHARE_DELETE) = it can't be read, but a rename over it works.
+    fn lock(p: &Path, share: u32) -> fs::File { fs::OpenOptions::new().read(true).share_mode(share).open(p).unwrap() }
+    fn on_disk(p: &Path) -> Value { serde_json::from_slice(&fs::read(p).unwrap()).unwrap() }
+    fn ids(x: &str) -> Vec<String> { vec![x.to_string()] }
+    fn list(x: &[&str]) -> Vec<Project> { x.iter().map(|n| Project { name: n.to_string(), path: format!("D:\\{n}") }).collect() }
+    fn names(v: &Value) -> Vec<String> { projects_from(v).into_iter().map(|p| p.name).collect() }
+
+    #[test]
+    fn chat_meta_locked_keeps_the_entries_and_the_update() {
+        let d = Dir::new("meta-locked");
+        let f = d.file(json!({ "a": { "name": "A" }, "b": { "name": "B" } }));
+        let o = SavedObject::new(f.clone());
+        // It can't be read, but a write would get through: the one that wiped it.
+        let held = lock(&f, 4);
+        assert!(!o.known());
+        assert!(o.set(&ids("a"), json!({ "mode": "plan" })).is_err());
+        assert_eq!(*o.get(), json!({ "a": { "mode": "plan" } }), "readers see the update meanwhile");
+        drop(held);
+        assert_eq!(on_disk(&f), json!({ "a": { "name": "A" }, "b": { "name": "B" } }));
+        o.flush().unwrap();
+        let want = json!({ "a": { "name": "A", "mode": "plan" }, "b": { "name": "B" } });
+        assert_eq!((on_disk(&f), &*o.get(), o.known()), (want.clone(), &want, true));
+        // Locked again after a good read and a change by someone else: the last good value, and the update waits for the file as it is then.
+        fs::write(&f, json!({ "a": { "name": "Other" } }).to_string()).unwrap();
+        let held = lock(&f, 0);
+        assert!(o.set(&ids("b"), json!({ "mode": "auto" })).is_err());
+        assert_eq!((o.get()["a"]["name"].clone(), o.get()["b"]["mode"].clone()), (json!("A"), json!("auto")));
+        drop(held);
+        o.set(&ids("c"), json!({ "name": "C" })).unwrap();
+        assert_eq!(on_disk(&f), json!({ "a": { "name": "Other" }, "b": { "mode": "auto" }, "c": { "name": "C" } }));
+        assert_eq!(d.bad(), 0);
+    }
+    #[test]
+    fn chat_meta_full_of_nul_is_moved_aside_and_the_last_good_value_comes_back() {
+        let d = Dir::new("meta-nul");
+        let f = d.file(json!({ "a": { "name": "A" } }));
+        let o = SavedObject::new(f.clone());
+        assert_eq!(o.get()["a"]["name"], "A");
+        fs::write(&f, [0u8; 300]).unwrap();
+        o.set(&ids("b"), json!({ "name": "B" })).unwrap();
+        assert_eq!((on_disk(&f), d.bad()), (json!({ "a": { "name": "A" }, "b": { "name": "B" } }), 1));
+        // Never read before: starts empty, the damaged file is kept.
+        fs::write(&f, [0u8; 300]).unwrap();
+        std::thread::sleep(Duration::from_millis(2)); // its own `.bad-<ms>` name
+        let o = SavedObject::new(f.clone());
+        o.set(&ids("b"), json!({ "name": "B" })).unwrap();
+        assert_eq!((on_disk(&f), d.bad()), (json!({ "b": { "name": "B" } }), 2));
+    }
+    #[test]
+    fn chat_meta_missing_is_made_and_no_change_writes_nothing() {
+        let d = Dir::new("meta-missing");
+        let o = SavedObject::new(d.0.join("a.json"));
+        assert_eq!((&*o.get(), o.known(), o.missing()), (&json!({}), true, true));
+        o.set(&ids("a"), json!({ "name": "A" })).unwrap();
+        assert_eq!(on_disk(&o.file), json!({ "a": { "name": "A" } }));
+        fs::write(&o.file, " {\"a\":{\"name\":\"A\"}}").unwrap();
+        o.set(&ids("a"), json!({ "name": "A" })).unwrap();
+        assert_eq!(fs::read(&o.file).unwrap()[0], b' ', "written again though nothing changed");
+    }
+
+    #[test]
+    fn titles_locked_at_the_start_are_not_written_over() {
+        let d = Dir::new("titles-locked");
+        let f = d.file(json!({ "a": { "title": "A" }, "b": { "title": "B" } }));
+        let held = lock(&f, 0);
+        let mut mine = load_or_mark(&f, false);
+        drop(held);
+        mine["a"] = json!({ "title": "New" });
+        write_json(&f, &mine);
+        assert_eq!(on_disk(&f), json!({ "a": { "title": "A" }, "b": { "title": "B" } }));
+        // The late read (`load_unread_files`).
+        assert!(is_unread(&f));
+        merge_under(&mut mine, &load_saved(&f, 1, false).unwrap().unwrap());
+        set_unread(&f, false);
+        write_json(&f, &mine);
+        assert_eq!(on_disk(&f), json!({ "a": { "title": "New" }, "b": { "title": "B" } }));
+    }
+    #[test]
+    fn titles_full_of_nul_are_moved_aside() {
+        let d = Dir::new("titles-nul");
+        let f = d.0.join("a.json");
+        fs::write(&f, [0u8; 300]).unwrap();
+        // A read-only copy moves nothing and never writes.
+        assert!(load_saved(&f, 1, true).is_err() && f.exists() && d.bad() == 0);
+        assert_eq!((load_or_mark(&f, false), is_unread(&f), f.exists(), d.bad()), (json!({}), false, false, 1));
+        // The same for bad UTF-8 and for JSON that isn't an object.
+        for (i, b) in [&b"{\"a\":\"\xff\"}"[..], b"[1]", b""].into_iter().enumerate() {
+            std::thread::sleep(Duration::from_millis(2));
+            fs::write(&f, b).unwrap();
+            assert_eq!((load_saved(&f, 1, false), d.bad()), (Ok(None), i + 2));
+        }
+    }
+    #[test]
+    fn titles_missing_start_empty_and_are_saved() {
+        let d = Dir::new("titles-missing");
+        let f = d.0.join("a.json");
+        assert_eq!((load_or_mark(&f, false), is_unread(&f)), (json!({}), false));
+        write_json(&f, &json!({ "a": 1 }));
+        assert_eq!(load_or_mark(&f, false), json!({ "a": 1 }));
+        fs::write(&f, "\u{feff}{\"a\":2}").unwrap();
+        assert_eq!(load_or_mark(&f, false), json!({ "a": 2 }), "a BOM is no damage");
+    }
+    #[test]
+    fn the_web_titles_wait_while_the_titles_are_locked() {
+        let d = Dir::new("titles-import");
+        let (f, web) = (d.file(json!({ "a": { "title": "A", "at": 5.0 } })), d.0.join("web.json"));
+        fs::write(&web, json!({ "a": { "title": "Old", "at": 1.0 }, "w": { "title": "W", "at": 1.0 } }).to_string()).unwrap();
+        let held = lock(&f, 4);
+        import_web_titles(&web, &f);
+        drop(held);
+        assert_eq!((on_disk(&f), web.exists()), (json!({ "a": { "title": "A", "at": 5.0 } }), true));
+        import_web_titles(&web, &f);
+        assert_eq!((on_disk(&f), web.exists()), (json!({ "a": { "title": "A", "at": 5.0 }, "w": { "title": "W", "at": 1.0 } }), false));
+    }
+
+    #[test]
+    fn projects_locked_stop_the_editor() {
+        let d = Dir::new("projects-locked");
+        let f = d.file(projects_to_json(&list(&["one", "two"])));
+        let o = SavedObject::new(f.clone());
+        let held = lock(&f, 4);
+        assert!(o.read().is_err() && !o.known() && !o.missing());
+        drop(held);
+        assert_eq!((names(&o.read().unwrap()), names(&on_disk(&f))), (vec!["one".to_string(), "two".into()], vec!["one".to_string(), "two".into()]));
+        // Changed elsewhere, then locked: the state pass keeps the last good list, an editor still stops.
+        fs::write(&f, projects_to_json(&list(&["one", "two", "three"])).to_string()).unwrap();
+        let held = lock(&f, 4);
+        assert!(o.read().is_err());
+        assert_eq!(names(&o.get()).len(), 2);
+        drop(held);
+        assert_eq!(names(&o.get()).len(), 3);
+    }
+    #[test]
+    fn projects_full_of_nul_keep_the_last_good_list() {
+        let d = Dir::new("projects-nul");
+        let f = d.file(projects_to_json(&list(&["one"])));
+        let o = SavedObject::new(f.clone());
+        assert_eq!(names(&o.get()), ["one"]);
+        fs::write(&f, [0u8; 300]).unwrap();
+        assert_eq!((names(&o.get()), f.exists()), (vec!["one".to_string()], false));
+        o.put_back(); // no edit needed: a restart must find the list
+        assert_eq!((names(&on_disk(&f)), d.bad()), (vec!["one".to_string()], 1));
+        std::thread::sleep(Duration::from_millis(2));
+        fs::write(&f, [0u8; 300]).unwrap();
+        let mut l = projects_from(&o.read().unwrap());
+        l.extend(list(&["two"]));
+        o.replace(projects_to_json(&l)).unwrap();
+        assert_eq!((names(&on_disk(&f)), d.bad()), (vec!["one".to_string(), "two".into()], 2));
+    }
+    #[test]
+    fn projects_missing_can_be_seeded() {
+        let d = Dir::new("projects-missing");
+        let o = SavedObject::new(d.0.join("a.json"));
+        assert!(names(&o.get()).is_empty() && o.missing());
+        o.replace(projects_to_json(&list(&["one"]))).unwrap();
+        assert_eq!((names(&o.get()), names(&on_disk(&o.file)), o.missing()), (vec!["one".to_string()], vec!["one".to_string()], false));
+    }
+
+    /// What is read late goes under what this run gathered.
+    #[test]
+    fn late_reads_go_under_the_memory() {
+        let mut k = KeptChats { kept: ["shown", "gone"].map(String::from).into(), deleted: [("now".to_string(), 9.0)].into() };
+        k.merge_under(KeptChats::from_json(&json!({ "kept": ["old", "now"], "deleted": { "gone": 5.0, "now": 1.0 } })));
+        assert_eq!((k.kept, k.deleted), (["shown", "old"].map(String::from).into(), [("gone".to_string(), 5.0), ("now".to_string(), 9.0)].into()));
+        let gate = |why: &str| json!({ "phase": "paused", "reason": why });
+        let mem = |v: Value| board_mem_from(&v, &json!({ "queue": { "P": { "held": [{ "id": 4 }], "look": { "prev": {}, "worked": [7], "follow": [] } } } }));
+        let mut m = board_mem_from(&json!({ "projects": { "P": { "1": gate("new") } } }), &json!({}));
+        merge_board_mem(&mut m, mem(json!({ "projects": { "P": { "1": gate("old"), "2": gate("old") }, "Q": { "3": gate("old") } }, "times": { "P": [60] } })));
+        let why = |p: &str, id: u32| match &m[p].gates[&id].phase { crate::board::CheckPhase::Paused(w) => w.clone(), _ => String::new() };
+        assert_eq!((why("P", 1), why("P", 2), why("Q", 3)), ("new".into(), "old".into(), "old".into()));
+        assert_eq!((m["P"].pass_secs.clone(), m["P"].held.len(), m["P"].saved_look().worked), (vec![60], 1, vec![7]));
+    }
 }

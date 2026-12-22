@@ -155,6 +155,10 @@ impl Backend {
         let _ = c.args(["/c", "start", "", url]).spawn();
     }
 
+    /// The project list to change and save back; None (with a toast) when the file can't be read now: nothing is changed then.
+    fn projects_to_edit(&self) -> Option<Vec<Project>> { projects_to_edit().map_err(|e| self.toast(format!("Couldn't read the project list, nothing was changed: {e}"), true)).ok() }
+    fn projects_saved(&self, list: &[Project]) -> bool { save_projects(list).map_err(|e| self.toast(format!("Couldn't save the project list: {e}"), true)).is_ok() }
+
     /// Checks the folder now (so the UI can close its dialog), saves on the action worker.
     pub fn add_project(&self, path: &str, name: &str, setup: Option<(usize, String, String)>) -> bool {
         let path = path.trim().trim_matches('"').to_string();
@@ -163,7 +167,7 @@ impl Backend {
         if self.snapshot.read().unwrap().projects.iter().any(|p| norm_path(&p.path) == norm_path(&path)) { self.toast("Already added", true); return false; }
         let name = if name.trim().is_empty() { basename(&path) } else { name.trim().into() };
         self.job(move |b| {
-            let mut list = load_projects();
+            let Some(mut list) = b.projects_to_edit() else { return };
             if list.iter().any(|p| norm_path(&p.path) == norm_path(&path)) { return b.toast("Already added", true); }
             let mut msg = "Project added".to_string();
             if let Some((kind, desc, model)) = setup {
@@ -172,7 +176,7 @@ impl Backend {
                 msg = format!("Project added, {} file(s) created", made.len());
             }
             list.push(Project { name, path });
-            save_projects(&list);
+            if !b.projects_saved(&list) { return; }
             b.toast(&msg, false);
             b.poke();
         });
@@ -184,11 +188,10 @@ impl Backend {
         let path = path.to_string();
         let name = if name.trim().is_empty() { basename(&path) } else { name.trim().into() };
         self.job(move |b| {
-            let mut list = load_projects();
+            let Some(mut list) = b.projects_to_edit() else { return };
             let Some(p) = list.iter_mut().find(|p| norm_path(&p.path) == norm_path(&path)) else { return b.toast("Project not found", true) };
             p.name = name;
-            save_projects(&list);
-            b.poke();
+            if b.projects_saved(&list) { b.poke(); }
         });
     }
 
@@ -196,14 +199,13 @@ impl Backend {
     pub fn move_project(&self, path: &str, dir: i32) {
         let path = path.to_string();
         self.job(move |b| {
-            let mut list = load_projects();
+            let Some(mut list) = b.projects_to_edit() else { return };
             let Some(i) = list.iter().position(|p| norm_path(&p.path) == norm_path(&path)) else { return };
             let j = match dir { -2 => 0, 2 => list.len() - 1, d => (i as i32 + d).clamp(0, list.len() as i32 - 1) as usize };
             if j == i { return; }
             let p = list.remove(i);
             list.insert(j, p);
-            save_projects(&list);
-            b.poke();
+            if b.projects_saved(&list) { b.poke(); }
         });
     }
 
@@ -211,22 +213,21 @@ impl Backend {
     pub fn move_project_before(&self, path: &str, before: Option<&str>) {
         let (path, before) = (path.to_string(), before.map(|s| s.to_string()));
         self.job(move |b| {
-            let mut list = load_projects();
+            let Some(mut list) = b.projects_to_edit() else { return };
             let Some(i) = list.iter().position(|p| norm_path(&p.path) == norm_path(&path)) else { return };
             let p = list.remove(i);
             let j = before.and_then(|bf| list.iter().position(|q| norm_path(&q.path) == norm_path(&bf))).unwrap_or(list.len());
             list.insert(j, p);
-            save_projects(&list);
-            b.poke();
+            if b.projects_saved(&list) { b.poke(); }
         });
     }
 
     pub fn remove_project(&self, path: &str) {
         let path = path.to_string();
         self.job(move |b| {
-            let list: Vec<Project> = load_projects().into_iter().filter(|p| norm_path(&p.path) != norm_path(&path)).collect();
-            save_projects(&list);
-            b.poke();
+            let Some(list) = b.projects_to_edit() else { return };
+            let list: Vec<Project> = list.into_iter().filter(|p| norm_path(&p.path) != norm_path(&path)).collect();
+            if b.projects_saved(&list) { b.poke(); }
         });
     }
 

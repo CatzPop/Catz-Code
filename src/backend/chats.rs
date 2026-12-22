@@ -49,7 +49,6 @@ pub(super) fn turn_states_file() -> PathBuf { data_dir().join("turn-states.json"
 pub(super) struct TurnStates { pub(super) known: HashMap<String, (u64, Wait)>, pub(super) failed: HashMap<String, u64>, pub(super) queue: Vec<(String, u64, String)>, pub(super) busy: bool }
 
 impl TurnStates {
-    pub(super) fn load() -> Self { Self::from_json(&read_json(&turn_states_file()).unwrap_or(json!({}))) }
     pub(super) fn from_json(v: &Value) -> Self {
         let known = v.as_object().into_iter().flatten().filter_map(|(id, e)| {
             let w = vstr(e, "w").unwrap_or("").to_string();
@@ -134,8 +133,9 @@ fn cached(slot: &Mutex<Option<(Instant, bool)>>, read: impl FnOnce() -> bool) ->
 }
 
 /// The optional helpers on the key (summaries, triage, drafts, filing, wrap-ups) are in use: as the reviewer, and the month's spend is
-/// still under `anthropic::EXTRAS_CAP_SHARE` of the cap. Off = each of them does what the app did without a key.
-pub(super) fn extras_on() -> bool { judge_on() && !cached(&NEAR_CAP, crate::anthropic::near_cap) }
+/// still under `anthropic::EXTRAS_CAP_SHARE` of the cap (and the saved answers are read, else they would be asked
+/// for again). Off = each of them does what the app did without a key.
+pub(super) fn extras_on() -> bool { !is_unread(&notes_file()) && judge_on() && !cached(&NEAR_CAP, crate::anthropic::near_cap) }
 
 /// One small call on the key for an optional helper. None = no usable answer (also when the call was refused or failed): the caller falls back.
 fn ask_small(model: &str, system: &str, user: &str, max_tokens: u32) -> Option<String> {
@@ -198,7 +198,6 @@ impl ExtraKind { fn tag(self) -> &'static str { match self { ExtraKind::Recap =>
 pub(super) struct Extras { pub(super) known: HashMap<(ExtraKind, String), (u64, String)>, pub(super) failed: HashMap<(ExtraKind, String), u64>, pub(super) queue: Vec<(ExtraKind, String, u64, String)>, pub(super) busy: bool }
 
 impl Extras {
-    pub(super) fn load() -> Self { Self::from_json(&read_json(&notes_file()).unwrap_or(json!({}))) }
     pub(super) fn from_json(v: &Value) -> Self {
         let mut known = HashMap::new();
         for kind in [ExtraKind::Recap, ExtraKind::Area, ExtraKind::Wrap] {
@@ -407,6 +406,7 @@ impl Backend {
         let mut t = self.turn_states.lock().unwrap();
         if let Some((k, w)) = t.known.get(id) { if *k == key { return (Some(w.clone()), false); } }
         if PASSIVE.load(Ordering::Relaxed) || self.quitting.load(Ordering::Relaxed) || t.failed.get(id) == Some(&key) { return (None, false); }
+        if is_unread(&turn_states_file()) { return (None, true); } // the saved answers come first: asking again costs tokens
         if !t.queue.iter().any(|q| q.0 == id && q.1 == key) {
             t.queue.retain(|q| q.0 != id); // an older reply of the same chat no longer matters
             t.queue.push((id.to_string(), key, turn_state_question(sum, reply)));
@@ -516,7 +516,7 @@ impl Backend {
 
     // ---------- titles ----------
     pub(super) fn want_title(&self, id: &str, sum: &Summary) {
-        if PASSIVE.load(Ordering::Relaxed) { return; }
+        if PASSIVE.load(Ordering::Relaxed) || is_unread(&titles_file()) { return; } // saved titles not read yet: asking again costs tokens
         let up = self.transcripts.lock().unwrap().prompts(&sum.file);
         let ai = sum.ai_title.clone().or(up.ai_title.clone());
         let custom = sum.custom_title.clone().or(up.custom_title.clone());
@@ -606,13 +606,18 @@ impl Backend {
 
     /// `model` / `add_dirs` None = what this chat used last time (chat-meta), else Claude Code's default / none.
     pub(super) fn start_chat(&self, id: &str, resume: bool, cwd: &str, name: Option<String>, mode: Option<String>, model: Option<String>, add_dirs: Option<Vec<String>>) -> Result<ChatRef, String> {
+        let known = chat_meta_known();
         let meta = chat_meta(id);
+        let given = [("permissionMode", mode.is_some()), ("name", name.is_some()), ("model", model.is_some()), ("addDirs", add_dirs.is_some())];
         let mode = mode.or(vstr(&meta, "permissionMode").map(Into::into)).unwrap_or_else(|| "auto".into());
         let name = name.or(vstr(&meta, "name").map(Into::into));
         let model = model.or(vstr(&meta, "model").map(Into::into)).filter(|m| !m.is_empty());
         let effort = vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from);
         let add_dirs: Vec<String> = add_dirs.unwrap_or_else(|| meta_dirs(&meta)).into_iter().filter(|d| is_dir(d) && !same_path(d, cwd)).collect();
-        chat_meta_set(id, json!({ "permissionMode": mode, "name": name, "cwd": cwd, "model": model.clone().unwrap_or_default(), "addDirs": add_dirs }));
+        let mut save = json!({ "permissionMode": mode, "name": name, "cwd": cwd, "model": model.clone().unwrap_or_default(), "addDirs": add_dirs });
+        // The chat's saved settings couldn't be read: the defaults used instead must not replace them.
+        if let (false, Some(m)) = (known, save.as_object_mut()) { for (k, _) in given.iter().filter(|g| !g.1) { m.remove(*k); } }
+        chat_meta_set(id, save);
         // Set once when a board step starts the chat (`chat_send_now`); every resume runs as the same agent.
         let agent = vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from);
         let terminal = meta_terminal(&meta); // set once at creation (`chat_send_now_t`), kept for every resume

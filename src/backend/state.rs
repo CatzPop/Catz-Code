@@ -948,6 +948,8 @@ impl Backend {
         let mut want_titles = vec![];
         let mut limit_stopped: HashSet<String> = HashSet::new();
         let mut board_levels: HashMap<String, Level> = HashMap::new(); // chats the boards see by another level than the one shown
+        // Without the chats' saved entries no chat is filed and no step looks started: the board and the filing below wait for them.
+        let meta_known = chat_meta_known();
         let all_meta = chat_meta_all();
         prof.mark("usage+meta");
         let quick = !self.snapshot.read().unwrap().ready; // first snapshot: get the window filled fast
@@ -1083,6 +1085,7 @@ impl Backend {
         }
         prof.mark("kept+notices+trim");
         let f = self.fable.lock().unwrap().clone();
+        let projects_known = projects_known();
         let projects = load_projects();
         let boards = self.boards.lock().unwrap().load(&projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
         prof.mark("boards-load");
@@ -1094,7 +1097,7 @@ impl Backend {
         let board_unverified = unverified_steps(&boards, &board_tasks, &all_meta);
         let limits = plan_limits();
         prof.mark("board-tasks");
-        let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold);
+        let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold || !meta_known || !projects_known || boards_unread());
         prof.mark("board-auto");
         // A step chat whose check or review is under way shows as working (after the boards read it: they still see it finished).
         for (path, chats) in &board_chats {
@@ -1132,7 +1135,7 @@ impl Backend {
             let mut no_match = std::mem::replace(&mut *self.no_area_match.lock().unwrap(), (Instant::now(), HashMap::new()));
             if no_match.0.elapsed() > Duration::from_secs(300) { no_match = (Instant::now(), HashMap::new()); }
             let mut candidates: HashSet<&str> = HashSet::new();
-            for s in out.iter().filter(|s| (s.is_our_chat || !s.live) && (all_meta[&s.session_id].get("topic").is_none() || all_meta[&s.session_id]["topicGuess"] == true) && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
+            for s in out.iter().filter(|s| meta_known && (s.is_our_chat || !s.live) && (all_meta[&s.session_id].get("topic").is_none() || all_meta[&s.session_id]["topicGuess"] == true) && s.name.as_str() != s.session_id.chars().take(8).collect::<String>()) {
                 let Some(key) = project_key(&projects, &s.cwd) else { continue };
                 candidates.insert(&s.session_id);
                 let title = match vstr(&all_meta[&s.session_id], "firstName").filter(|f| *f != s.name.as_str()) { Some(f) => format!("{} {f}", s.name), None => s.name.clone() }; // the first message names the chat too

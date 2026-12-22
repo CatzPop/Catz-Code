@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn home() -> PathBuf {
@@ -58,6 +58,45 @@ pub fn write_json(p: &Path, v: &Value) {
     if let Ok(s) = serde_json::to_string_pretty(v) { let _ = write_atomic(p, s.as_bytes()); }
 }
 
+/// Tries of `load_saved` for a caller that has nothing to fall back on: about 150 ms in all.
+pub const LOAD_TRIES: u32 = 4;
+/// One of the app's own saved files (a JSON object). `Ok(None)` = there is none. `Err` = it is there but gave nothing (locked by another
+/// program, or damaged and not movable): never take that for an empty file, the next save would wipe it. A damaged one is moved aside
+/// (`<name>.bad-<ms>.json`) and then counts as none; a `passive` copy moves nothing.
+pub fn load_saved(p: &Path, tries: u32, passive: bool) -> Result<Option<Value>, String> {
+    let mut left = tries.max(1);
+    let bytes = loop { // bytes, not text: bad UTF-8 is damage, not a file that can't be read now
+        match fs::read(p) {
+            Ok(b) => break b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => { left -= 1; if left == 0 { return Err(format!("{} can't be read: {e}", p.display())); } }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    if let Ok(v @ Value::Object(_)) = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)) { return Ok(Some(v)); }
+    if passive { return Err(format!("{} is damaged", p.display())); }
+    let bad = p.with_extension(format!("bad-{}.json", now_ms() as u64));
+    fs::rename(p, &bad).map_err(|e| format!("{} is damaged and can't be moved aside: {e}", p.display()))?;
+    eprintln!("{} is damaged, kept as {}", p.display(), bad.display());
+    Ok(None)
+}
+
+/// Files whose content is kept in memory but couldn't be read yet: `write_atomic` refuses them, since memory doesn't hold what they do.
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+pub fn is_unread(p: &Path) -> bool { UNREAD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x == p) }
+pub fn set_unread(p: &Path, on: bool) {
+    let mut g = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|x| x != p);
+    if on { g.push(p.to_path_buf()); }
+}
+/// `load_saved` for a file that is kept in memory from the start on: one that can't be read is marked (`set_unread`) and reads as empty.
+pub fn load_or_mark(p: &Path, passive: bool) -> Value {
+    match load_saved(p, LOAD_TRIES, passive) {
+        Ok(v) => v.unwrap_or_else(|| serde_json::json!({})),
+        Err(e) => { eprintln!("{e}"); set_unread(p, true); serde_json::json!({}) }
+    }
+}
+
 /// A temp name next to `p` that no other process or thread writing `p` at the same time uses.
 pub fn tmp_for(p: &Path) -> std::path::PathBuf {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -68,7 +107,9 @@ pub fn tmp_for(p: &Path) -> std::path::PathBuf {
 
 /// Write via a unique temp file + rename, so readers never see half a file and two writers never share a temp file.
 /// Flushed to the disk before the rename: without it a power cut can leave the new name on a file full of NUL bytes.
+/// A file that couldn't be read yet (`set_unread`) is refused.
 pub fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    if is_unread(p) { return Err(std::io::Error::other("what the file holds isn't read yet")); }
     let tmp = tmp_for(p);
     let written = fs::File::create(&tmp).and_then(|mut f| { f.write_all(data)?; f.sync_all() }); // the handle is closed before the rename
     if let Err(e) = written.and_then(|_| fs::rename(&tmp, p)) { let _ = fs::remove_file(&tmp); return Err(e); }

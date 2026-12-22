@@ -475,7 +475,10 @@ pub static REATTACH: AtomicBool = AtomicBool::new(false);
 impl Backend {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let _ = *state::START; // the clock of the `startup:` lines
-        if !PASSIVE.load(Ordering::Relaxed) { import_web_titles(); }
+        let passive = PASSIVE.load(Ordering::Relaxed);
+        if !passive { import_web_titles(&data_dir().join("titles-web-import.json"), &titles_file()); }
+        let saved = |f: PathBuf| load_or_mark(&f, passive);
+        let (auto, checks) = (saved(board_auto_file()), saved(board_checks_file()));
         crate::models::init(); // custom model names load on a worker thread
         let (tx, rx) = channel();
         let (ltx, lrx) = channel();
@@ -497,10 +500,10 @@ impl Backend {
             history_sessions: Mutex::new(Arc::new(HashMap::new())),
             bg_list: Mutex::new(vec![]),
             closed: Mutex::new(state::Closed(Instant::now() - Duration::from_secs(3600), vec![], vec![])),
-            titles: Mutex::new(Titles { mine: read_json(&titles_file()).unwrap_or(json!({})), ..Default::default() }),
-            turn_states: Mutex::new(TurnStates::load()),
+            titles: Mutex::new(Titles { mine: saved(titles_file()), ..Default::default() }),
+            turn_states: Mutex::new(TurnStates::from_json(&saved(turn_states_file()))),
             no_area_match: Mutex::new((Instant::now(), HashMap::new())),
-            extras: Mutex::new(Extras::load()),
+            extras: Mutex::new(Extras::from_json(&saved(notes_file()))),
             fable: Mutex::new((false, None, 0.0)),
             logs: Mutex::new(None),
             logs_req: Mutex::new((0, String::new())),
@@ -522,8 +525,8 @@ impl Backend {
             state_sig_parts: Mutex::new(vec![]),
             chats_seen: AtomicU64::new(0),
             boards: Mutex::new(Default::default()),
-            board_auto: Mutex::new(load_board_auto()),
-            board_mem: Mutex::new(load_board_mem()),
+            board_auto: Mutex::new(board_auto_from(&auto)),
+            board_mem: Mutex::new(board_mem_from(&checks, &auto)),
             board_override: AtomicU64::new(0),
             board_agent: Mutex::new(HashMap::new()),
             links: Mutex::new(crate::links::Links::load(&links_file())),
@@ -539,10 +542,11 @@ impl Backend {
             changes_parsed: Mutex::new(HashMap::new()),
             git_out: Mutex::new((0, Arc::new(HashMap::new()))), git_repos: Mutex::new(HashMap::new()), git_tried: Mutex::new(HashMap::new()), git_busy: Mutex::new(HashMap::new()),
             chat_diff: Mutex::new(None),
-            kept: Mutex::new(KeptChats::load(&kept_file())),
+            kept: Mutex::new(KeptChats::from_json(&saved(kept_file()))),
             terms: Mutex::new(Default::default()),
         });
         b.clone().spawn_threads(rx, lrx, jrx);
+        b.load_unread_files();
         b
     }
 
@@ -698,7 +702,7 @@ impl Backend {
                 let poked = rx.recv_timeout(Duration::from_millis(250)).is_ok();
                 while rx.try_recv().is_ok() {}
                 if b.quitting.load(Ordering::Relaxed) { return; }
-                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); prof.0.time("links+areas", || { b.links_tick(); b.areas_tick(); }); }
+                if last_links.elapsed() >= Duration::from_millis(1000) { last_links = Instant::now(); prof.0.time("links+areas", || { b.links_tick(); if projects_known() { b.areas_tick(); } }); }
                 let every = if b.fast_poll() { 1500 } else { 4000 };
                 if poked || last_full.elapsed() >= Duration::from_millis(every) {
                     if poked { prof.1 += 1; } else { prof.2 += 1; }
@@ -848,6 +852,7 @@ impl Backend {
     /// `stop_chats` = false (tray "Restart"): leave the chat hosts and terminal hosts running; the next start reattaches them.
     pub fn shutdown(&self, stop_chats: bool) {
         self.quitting.store(true, Ordering::Relaxed);
+        chat_meta_flush();
         if stop_chats { self.chats.stop_all(); if !PASSIVE.load(Ordering::Relaxed) { self.terms_stop_all(); } }
     }
 }
