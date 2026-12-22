@@ -837,8 +837,8 @@ impl Backend {
         let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
         self.job(move |b| {
           // Quitting: no Claude is started any more (it can take longer than the app waits, and "stop chats" would end it at once).
-          let running = || sid.as_deref().and_then(|i| b.chats.get(i)).is_some_and(|c| c.lock().unwrap().alive);
-          let r = if b.quitting.load(Ordering::Relaxed) && !running() { Err("Catz Code is quitting".to_string()) }
+          let ready = || sid.as_deref().and_then(|i| Some((i, b.chats.get(i)?))).is_some_and(|(i, c)| { let alive = c.lock().unwrap().alive; alive && !b.restart_first(i, &c) });
+          let r = if b.quitting.load(Ordering::Relaxed) && !ready() { Err("Catz Code is quitting".to_string()) }
               else { b.chat_send_now_x(sid.as_deref(), &orig, &images, cwd.as_deref(), mode, model, add_dirs, None, effort, terminal, true, aside) };
           match r {
             Ok(id) => {
@@ -871,6 +871,14 @@ impl Backend {
         self.chat_send_now_x(session_id, text, images, cwd, mode, model, add_dirs, agent, effort, terminal, select, false)
     }
 
+    /// A running chat's Claude must be restarted before it gets its next message.
+    fn restart_first(&self, id: &str, c: &ChatRef) -> bool {
+        // Folders changed while Claude was mid-turn: they only apply at launch.
+        let stale = { let g = c.lock().unwrap(); g.add_dirs != meta_dirs(&chat_meta(id)).into_iter().filter(|d| is_dir(d) && !same_path(d, &g.cwd)).collect::<Vec<_>>() };
+        // Billing changed (or the cap was reached) since this process started: queued messages go along.
+        (stale && !is_mid_turn(c)) || (self.billing_stale(id, c) && Self::idle_for_restart(c))
+    }
+
     /// `aside`: a message you typed. To a chat mid-turn it goes in at once with a quick side reply (`Chat::inject`, `start_aside`)
     /// instead of waiting in the queue. Board, link and gate sends pass false: they queue behind the turn as before.
     #[allow(clippy::too_many_arguments)]
@@ -880,10 +888,7 @@ impl Backend {
         let existing = session_id.and_then(|id| self.chats.get(id));
         let chat = match (session_id, existing) {
             (Some(id), Some(c)) if c.lock().unwrap().alive => {
-                // Folders changed while Claude was mid-turn: they only apply at launch, so restart before this message.
-                let stale = { let g = c.lock().unwrap(); g.add_dirs != meta_dirs(&chat_meta(id)).into_iter().filter(|d| is_dir(d) && !same_path(d, &g.cwd)).collect::<Vec<_>>() };
-                // Billing changed (or the cap was reached) since this process started: restart it before this message, queued ones go along.
-                if (stale && !is_mid_turn(&c)) || (self.billing_stale(id, &c) && Self::idle_for_restart(&c)) { self.switch_billing(id, &c)? } else { c }
+                if self.restart_first(id, &c) { self.switch_billing(id, &c)? } else { c }
             }
             (Some(id), prev) => {
                 if self.is_live_elsewhere(id) { return Err("That session is still open in another window. Reply there or use the claude.ai link.".into()); }
