@@ -1,6 +1,7 @@
 // Everything you see. Draws the latest Snapshot/FeedView from the backend; never blocks on IO.
 // Painting primitives live in look.rs.
 
+mod board_nav;
 mod board_view;
 pub(crate) mod chat_view;
 pub mod code_view;
@@ -67,8 +68,6 @@ pub const BAD: Color32 = Color32::from_rgb(0xff, 0x5d, 0x5d);
 pub const MAYBE: Color32 = Color32::from_rgb(0xc7, 0x8b, 0xff);
 /// Peach for data and states that once used the accent (output tokens, a step under check, file edits): fixed, so it never matches a theme's accent.
 pub const PEACH: Color32 = Color32::from_rgb(0xf3, 0xa3, 0x5c);
-/// Dev board: each project's colour (stripe and progress bar), by its place in the project list.
-pub const PROJECT_COLORS: [Color32; 7] = [Color32::from_rgb(0xf5, 0x9e, 0x6c), BUSY, Color32::from_rgb(0x3d, 0xd6, 0xd0), MAYBE, YOU, OK, Color32::from_rgb(0xff, 0x7a, 0xb8)];
 
 /// Commands typed at the start of a chat message; handled by the dashboard, not sent to Claude.
 const CHAT_COMMANDS: [(&str, &str); 2] = [("/now", "stop the current turn and send this message right away"), ("/stop", "stop the current turn and drop queued messages")];
@@ -113,6 +112,8 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     pub quiet_folded: bool,
     /// Dev board: steps as the metro map instead of the list (`boardMap`; a narrow pane is always the list).
     pub board_map: bool,
+    /// Dev board: the plan (`# Feature` number) picked on each board, by project path (`boardPlans`; none = all plans).
+    pub board_plans: std::collections::BTreeMap<String, u32>,
     /// Colour theme (`crate::theme::THEMES` key; "" = the default).
     pub theme: String,
     /// Water Mode (`waterMode`): chats get a "Water" tab (`water.rs`); and the estimate's exaggeration factor (`waterScale`, 1 = the estimate).
@@ -182,6 +183,7 @@ impl Prefs {
             public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
             quiet_folded: v["quietFolded"].as_bool().unwrap_or(false),
             board_map: match std::env::var("CATZ_BOARD").ok().as_deref() { Some("map") => true, Some(_) => false, None => v["boardMap"].as_bool().unwrap_or(false) }, // env var: "map" or "list" for one run (shots)
+            board_plans: v["boardPlans"].as_object().into_iter().flatten().filter_map(|(k, n)| Some((k.clone(), u32::try_from(n.as_u64()?).ok()?))).collect(),
             theme: vstr(&v, "theme").unwrap_or("").into(),
             water: match std::env::var("CATZ_WATER").ok().as_deref() { Some("0") => false, Some(_) => true, None => v["waterMode"].as_bool().unwrap_or(false) }, // env var: Water Mode on (or "0" off) for one run (shots)
             water_scale: v["waterScale"].as_f64().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(*water::EXAGGERATION.start(), *water::EXAGGERATION.end()),
@@ -196,7 +198,7 @@ impl Prefs {
     fn to_json(&self) -> Value {
         json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "boardMap": self.board_map, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } })
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "boardMap": self.board_map, "boardPlans": self.board_plans,"theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } })
     }
 }
 
