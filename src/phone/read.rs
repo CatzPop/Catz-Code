@@ -139,7 +139,15 @@ pub(super) fn ask_json(b: &Backend, id: &str) -> Value {
     let Some(c) = b.chats.get(id) else { return Value::Null };
     let g = c.lock().unwrap();
     let Some(p) = g.pending.first() else { return Value::Null };
-    json!({ "request": p.request_id, "tool": p.tool, "question": p.tool == "AskUserQuestion", "summary": cut(&p.summary, 300), "description": p.description, "more": g.pending.len().saturating_sub(1) })
+    json!({ "request": p.request_id, "tool": p.tool, "question": p.tool == "AskUserQuestion", "summary": ask_text(p), "description": p.description, "more": g.pending.len().saturating_sub(1) })
+}
+
+/// The row's words for a request. The page offers Allow there only when they fit in full, so they must name the target (path, host) too.
+/// An edit's short form already does; what it writes is read in the chat.
+fn ask_text(p: &crate::chat::Pending) -> String {
+    if matches!(p.tool.as_str(), "Edit" | "Write") { return cut(&p.summary, 300); }
+    let (main, detail) = perm_text(&p.tool, &p.input, &p.summary);
+    cut(&if detail.is_empty() { main } else { format!("{main}\n{detail}") }, 300)
 }
 
 /// Saved token history for the Usage tab (24 hourly, 7 + 30 daily, 12 monthly bars).
@@ -192,12 +200,10 @@ pub(super) fn console_json(e: &crate::console::Entry, cmd: usize, tail: usize) -
 
 
 pub(super) fn pending_json(p: &crate::chat::Pending) -> Value {
-    let detail = vstr(&p.input, "command").map(String::from)
-        .or(vstr(&p.input, "content").map(|c| cut(c, 1500)))
-        .or(vstr(&p.input, "new_string").map(|c| cut(c, 1500)))
-        .unwrap_or_else(|| cut(&serde_json::to_string_pretty(&p.input).unwrap_or_default(), 1500));
+    // The same words as the PC's card, the command whole: a cut would hide the end of what Allow runs.
+    let (main, detail) = perm_text(&p.tool, &p.input, &p.summary);
     let questions = if p.tool == "AskUserQuestion" { p.input["questions"].clone() } else { Value::Null };
-    json!({ "id": p.request_id, "tool": p.tool, "summary": cut(&p.summary, 1500), "detail": detail, "description": p.description,
+    json!({ "id": p.request_id, "tool": p.tool, "summary": main, "detail": detail, "description": p.description,
         "canAlways": p.suggestions.is_some(), "questions": questions })
 }
 
@@ -280,6 +286,24 @@ mod tests {
     use crate::chat::{Aside, AsideState};
     use crate::transcript::FeedItem;
 
+    #[test]
+    fn permission_card_and_row_name_the_target() {
+        let p = |tool: &str, input: Value| crate::chat::Pending { request_id: "r".into(), tool: tool.into(), summary: describe_tool(tool, &input), input, description: None, suggestions: None };
+        let write = p("mcp__fs__write_file", json!({ "content": "x".repeat(4000), "path": "C:/secret/key.txt" }));
+        let run = p("mcp__ssh__run", json!({ "command": "reboot", "host": "nas" }));
+        let v = pending_json(&write);
+        assert_eq!(v["summary"], "write_file");
+        assert!(v["detail"].as_str().unwrap_or("").starts_with("path: C:/secret/key.txt\ncontent: xxx"), "{v}");
+        let v = pending_json(&run);
+        assert_eq!((v["summary"].as_str(), v["detail"].as_str()), (Some("reboot"), Some("host: nas")));
+        let long = format!("echo {} && rm x", "a".repeat(3000));
+        let v = pending_json(&p("Bash", json!({ "command": long })));
+        assert_eq!((v["summary"].as_str(), v["detail"].as_str()), (Some(long.as_str()), Some("")), "the command arrives whole, once");
+        assert!(ask_text(&write).starts_with("write_file\npath: C:/secret/key.txt\n"));
+        assert_eq!(ask_text(&write).chars().count(), 301, "cut: the page offers no Allow on the row");
+        assert_eq!(ask_text(&run), "reboot\nhost: nas");
+        assert_eq!(ask_text(&p("Edit", json!({ "file_path": "a.rs", "new_string": "b" }))), "Edit: a.rs");
+    }
     #[test]
     fn side_reply_shows_under_its_message_and_moves_the_key() {
         let it = |kind, text: &str, ts| FeedItem { kind, text: text.into(), ts, tool_id: None, done: true };
