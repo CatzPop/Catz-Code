@@ -947,6 +947,11 @@ fn term_now(ui: &mut egui::Ui, current: Option<&str>, since: Option<f64>, steps:
     if steps > 0 { meta.push(format!("{steps} step{}", if steps == 1 { "" } else { "s" })); }
     if let Some(x) = spend { meta.push(x); }
     if ctx > 0 { meta.push(format!("{} context", tok_short(ctx))); }
+    // A narrow pane drops the last parts instead of running off its edge; measured with the longest verb, so they don't come and go with it.
+    let cell = ui.painter().layout_no_wrap("0".into(), egui::FontId::monospace(12.5), TERM_ACC).size().x.max(1.0);
+    let room = (ui.available_width() / cell) as usize;
+    let head = VERBS.iter().map(|v| v.chars().count()).max().unwrap_or(0) + 5; // "● ", "…" and the block
+    while !meta.is_empty() && head + 3 + meta.join(" · ").chars().count() > room { meta.pop(); }
     let tail = if meta.is_empty() { String::new() } else { format!(" ({})", meta.join(" · ")) };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
