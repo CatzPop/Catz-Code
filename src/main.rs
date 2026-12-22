@@ -250,7 +250,8 @@ struct App {
 /// touching the running app or sending any input.
 /// `resize`: `--resize WxH` resizes the window ~1 s after launch (like maximizing), to check the layout follows.
 /// `opened`: the views were opened. Once only: public mode closes some of them again, and reopening would put the picture off forever.
-struct Shot { path: String, view: String, started: std::time::Instant, opened: bool, asked: bool, done: Arc<AtomicBool>, resize: Option<[f32; 2]>, frames: Option<FrameLog> }
+/// `early`: they were opened before the first snapshot (public mode), so the picture still has to wait for it.
+struct Shot { path: String, view: String, started: std::time::Instant, opened: bool, early: bool, asked: bool, done: Arc<AtomicBool>, resize: Option<[f32; 2]>, frames: Option<FrameLog> }
 
 /// Backend `repaint` calls so far (`FrameLog` prints how many came in each 10 s).
 static POKES: AtomicUsize = AtomicUsize::new(0);
@@ -336,8 +337,11 @@ impl Shot {
         if self.done.load(Ordering::SeqCst) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
         let snap = b.snapshot.read().unwrap().clone();
         if t > 1.0 { if let Some([w, h]) = self.resize.take() { ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h))); } }
-        if !snap.ready && t < 20.0 { return; }
-        if self.opened && ui.prefs.public && ui.demo.is_none() && ui.panes.open().is_empty() {
+        // Public mode shows demo chats, so its views open without waiting for the scan of the real ones (10-20 s on a busy PC).
+        let public = ui.prefs.public && ui.demo.is_none();
+        if !snap.ready && t < 20.0 && !(public && self.view != "overview" && (!self.opened || ui.panes.open().is_empty())) { self.early = self.opened; return; }
+        if snap.ready && std::mem::take(&mut self.early) { self.started = std::time::Instant::now() - std::time::Duration::from_secs(2); return; } // the real meters just came in
+        if self.opened && public && ui.panes.open().is_empty() {
             eprintln!("shot: no picture: public mode keeps `--view {}` closed (it would show real projects). Use --demo, or --view home-home-<n>", self.view);
             self.done.store(true, Ordering::SeqCst);
             return;
@@ -894,7 +898,7 @@ fn main() -> eframe::Result {
                 popups.push("demo-done".into(), "Restyle the dashboard notifications".into(), "dashboard-native".into(), Level::Ready);
                 popups.shot = Some((path.clone(), false, Arc::new(AtomicBool::new(false))));
             }
-            let shot = Shot { path, view, started: std::time::Instant::now(), opened: false, asked: false, done: Arc::new(AtomicBool::new(false)), resize, frames: None };
+            let shot = Shot { path, view, started: std::time::Instant::now(), opened: false, early: false, asked: false, done: Arc::new(AtomicBool::new(false)), resize, frames: None };
             return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
