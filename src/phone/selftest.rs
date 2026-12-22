@@ -218,6 +218,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let (st, body) = get(&format!("/api/history?t={t}"));
     let hv: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     check("history", st.contains("200") && hv["h24"].is_array() && hv["m12"].is_array() && hv["hour"].as_array().is_some_and(|a| a.len() == 12), st);
+    check("history splits by project and model", ["hour", "h24", "d7", "d30", "m12"].iter().all(|r| ["out", "all"].iter().all(|k| hv["split"]["by"][*r][*k]["project"].is_array() && hv["split"]["by"][*r][*k]["model"].is_array())), String::new());
     check("state has efforts and per-chat project path", v["efforts"].is_array() && v["sessions"].as_array().is_none_or(|a| a.iter().all(|s| s.get("ppath").is_some() && s.get("ask").is_some())), String::new());
     let (st, _) = get("/manifest.json");
     check("manifest is public", st.contains("200"), st);
@@ -226,6 +227,10 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     let steps = |bd: &Value| bd["stages"].as_array().map(|a| a.iter().flat_map(|st| st["steps"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>()).unwrap_or_default();
     let all: Vec<(Value, Value)> = v["boards"].as_array().map(|a| a.iter().flat_map(|bd| steps(bd).into_iter().map(|s| (bd.clone(), s)).collect::<Vec<_>>()).collect()).unwrap_or_default();
     check("board steps have ref and label", all.iter().all(|(_, s)| s["ref"].is_string() && s["label"].is_string() && s["needRefs"].is_array()), format!("{} steps", all.len()));
+    // Every step stands in exactly one of the PC's four columns and has a card.
+    let placed = |bd: &Value, s: &Value| bd["view"]["cols"].as_array().is_some_and(|c| c.len() == 4 && c.iter().flat_map(|c| c.as_array().cloned().unwrap_or_default()).filter(|x| *x == s["id"]).count() == 1);
+    check("board steps are in one of the four columns", all.iter().all(|(bd, s)| !bd["bad"].is_null() || (placed(bd, s) && bd["view"]["cards"][s["id"].to_string()]["sect"].is_string())), format!("{} steps", all.len()));
+    check("state has the Home lists", ["work", "wait", "pick", "ready", "git"].iter().all(|k| v["home"][*k].is_array()), String::new());
     if let Some((bd, s)) = all.iter().find(|(bd, s)| bd["bad"].is_null() && s["ref"].as_str().is_some_and(|r| r.contains('.'))).or(all.iter().find(|(bd, _)| bd["bad"].is_null())) {
         // A bogus status stops the request right after the step lookup: "Unknown status" proves the ref found the step, and nothing changes.
         let (st, e) = post("/api/board", Some(&t), j, &json!({ "project": bd["path"], "op": "set", "step": s["ref"], "status": "bogus" }).to_string(), None);

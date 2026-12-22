@@ -65,6 +65,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     let project = |cwd: &str| snap.projects.iter().find(|p| norm_path(&p.path) == norm_path(cwd)).map(|p| p.name.clone()).unwrap_or_else(|| basename(cwd));
     // Finished chats not looked at on the PC yet (its green dot; read only, the PC's own file).
     let seen = crate::seen::Seen::peek();
+    let closed = crate::ui::phone_view::closed_boards();
     let sessions: Vec<Value> = snap.sessions.iter().map(|s| json!({
         "spend": crate::util::chat_spend(s.cost_usd, s.tokens_total), "unseen": seen.as_ref().is_some_and(|x| x.is_new(s)),
         "id": s.session_id, "name": s.name, "project": project(&s.cwd), "level": level_str(s.level), "label": s.label,
@@ -81,7 +82,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     let win = |w: &crate::usage::Window| json!({ "in": w.input, "out": w.output, "cache": w.cache_read + w.cache_write, "req": w.requests });
     let usage = json!({ "five": lim(&snap.limits.five_hour), "week": lim(&snap.limits.seven_day), "fable": lim(&snap.limits.fable),
         "h5": win(&snap.usage.last5h), "today": win(&snap.usage.today), "d7": win(&snap.usage.last7d),
-        "models": snap.usage.by_model_5h.iter().take(6).map(|(m, n)| json!({ "m": pretty_model(m), "n": n })).collect::<Vec<_>>(), "hourly": snap.usage.hourly });
+        "hourly": snap.usage.hourly });
     // Boards: only projects the dashboard lists. `state` is the same word the PC board shows.
     let mut boards: Vec<Value> = Vec::new();
     let today = crate::board::local_today();
@@ -96,7 +97,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
                     "state": format!("{:?}", t.map(|t| crate::board::shown_state(t, checks.and_then(|c| c.get(&s.id)))).unwrap_or(crate::board::TaskState::Ready)).to_lowercase(), "needsOk": bd.needs_ok(s.id, today), "pending": t.is_some_and(|t| crate::board::check_pending(t.state, checks.and_then(|c| c.get(&s.id)))), "session": t.and_then(|t| t.session.clone()), "area": s.area, "agent": s.agent, "startsOn": bd.held_until(s.id, today).map(|d| crate::board::date_text(d, today)), "needs": bd.open_needs(s.id), "needRefs": bd.open_needs(s.id).iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>(),
                     "waits": bd.waits_list(s.id, |y| bd.is_working(y)).iter().map(|(y, f)| match f { Some(f) => format!("{}: {f}", bd.step_ref(*y)), None => bd.step_ref(*y) }).collect::<Vec<_>>().join(", ") }) }).collect::<Vec<_>>() })).collect();
         boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
-            "auto": snap.board_auto.on.contains(key), "shared": bd.shared_checks, "fixHolds": snap.board_auto.fix_holds.get(key), "fixHoldRefs": snap.board_auto.fix_holds.get(key).map(|h| h.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>()), "run": snap.board_auto.runs.get(key).map(|r| json!({ "steps": r.steps, "stepRefs": r.steps.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>(), "started": r.started, "usual": r.usual, "limit": r.limit, "overdue": r.overdue })), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
+            "view": crate::ui::phone_view::board(&snap, p, bd), "closed": closed.contains(&p.path), "auto": snap.board_auto.on.contains(key), "shared": bd.shared_checks, "fixHolds": snap.board_auto.fix_holds.get(key), "fixHoldRefs": snap.board_auto.fix_holds.get(key).map(|h| h.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>()), "run": snap.board_auto.runs.get(key).map(|r| json!({ "steps": r.steps, "stepRefs": r.steps.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>(), "started": r.started, "usual": r.usual, "limit": r.limit, "overdue": r.overdue })), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
             "held": snap.board_auto.held.get(key).cloned().unwrap_or_default(), "queueAt": crate::board::queue_time(snap.board_auto.pause),
             "areaTokens": snap.tokens.by_area.get(key).map(|m| m.iter().map(|(a, w)| (a.clone(), tokens_json(w))).collect::<serde_json::Map<String, Value>>()).unwrap_or_default() }));
     }
@@ -112,7 +113,10 @@ pub(super) fn state_json(b: &Backend) -> Value {
     let topics = serde_json::to_value(&snap.topics.projects).unwrap_or(Value::Null);
     let plans = serde_json::to_value(&snap.plans.projects).unwrap_or(Value::Null);
     let console: serde_json::Map<String, Value> = snap.console.iter().map(|(id, v)| (id.clone(), Value::Array(v.iter().rev().take(1).map(|e| console_json(e, 160, 160)).collect()))).collect();
-    json!({ "ready": snap.ready, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
+    // The PC's Home page: the same lists by the same rules.
+    let unseen = seen.as_ref().map(|x| x.unseen(&snap.sessions)).unwrap_or_default();
+    let home = crate::ui::phone_view::home(&snap, &crate::home_inspector::home_page(&snap, &unseen, &closed, now_ms()));
+    json!({ "ready": snap.ready, "home": home, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
         "links": links, "topics": topics, "plans": plans, "console": console, "efforts": efforts })
 }
 
@@ -151,7 +155,7 @@ pub(super) fn history_json(b: &Backend) -> Value {
     let h = &snap.history;
     let bars = |v: &[crate::history::Bar]| v.iter().map(|x| json!({ "l": x.label, "t": x.tip, "out": x.w.output, "in": x.w.input, "cache": x.w.cache_read + x.w.cache_write, "req": x.w.requests })).collect::<Vec<_>>();
     let hour: Vec<Value> = snap.usage.last_hour.iter().map(|w| json!({ "out": w.output, "in": w.input, "cache": w.cache_read + w.cache_write, "req": w.requests })).collect();
-    json!({ "loaded": h.loaded, "since": h.since, "hour": hour, "h24": bars(&h.hours24), "d7": bars(&h.days7), "d30": bars(&h.days30), "m12": bars(&h.months12) })
+    json!({ "split": crate::ui::phone_view::usage(&snap), "loaded": h.loaded, "since": h.since, "hour": hour, "h24": bars(&h.hours24), "d7": bars(&h.days7), "d30": bars(&h.days30), "m12": bars(&h.months12) })
 }
 
 /// A chat's shell commands with their output tails (the Console tab), newest last.
@@ -250,13 +254,17 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
     let pend_ids = chat.as_ref().map(|c| c.pending.iter().map(|p| p.request_id.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
     let (mtime, n) = sum.as_ref().map_or((0, 0), |s| (s.mtime as u64, s.feed.len()));
     let asides = chat.as_ref().map_or(&[][..], |c| c.asides.as_slice());
+    // As in the PC's chat view: a turn that asks for permission is still under way.
+    let under_way = crate::ui::chat_view::turn_running(chat.as_ref().map(|c| c.busy), sv.map(|s| (s.live, s.level))) || !pend.is_empty() || sv.is_some_and(|s| s.wait == crate::backend::Wait::Ok);
     // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
     let key = feed_key(&(format!("{mtime}.{n}.{}.{level:?}", aside_sig(asides))
         + &format!(".{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64))
-        + &format!(".{}.{}.{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"), head["changes"]["touched"].as_array().map_or(0, |a| a.len()), head["changes"]["outOfScope"].as_array().map_or(0, |a| a.len()))));
+        + &format!(".{}.{}.{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"), head["changes"]["touched"].as_array().map_or(0, |a| a.len()), head["changes"]["outOfScope"].as_array().map_or(0, |a| a.len()))
+        + &format!(".{}", crate::ui::phone_view::feed_sig(&snap, &id, under_way))));
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
-    let items = feed_items(sum.as_ref().map_or(&[][..], |s| s.feed.as_slice()), asides);
-    Some(json!({ "head": head, "key": key, "items": items, "pend": pend }))
+    let feed = feed_with(sum.as_ref().map_or(&[][..], |s| s.feed.as_slice()), asides);
+    let extra = crate::ui::phone_view::feed(&snap, &id, &feed, &b.phone_stats(&id), under_way, chat.as_ref().map_or(&Default::default(), |c| &c.tool_secs));
+    Some(json!({ "head": head, "key": key, "items": feed_items(&feed), "extra": extra, "pend": pend }))
 }
 
 /// What of a chat's asides the feed shows (each one, and whether and how long its reply is), for the feed key.
@@ -264,11 +272,14 @@ fn aside_sig(asides: &[crate::chat::Aside]) -> String {
     asides.iter().map(|a| format!("{}:{}", a.id, a.reply.as_ref().map_or(0, |r| r.0.len() + 1))).collect::<Vec<_>>().join(",")
 }
 
-/// The feed's items for the page: the transcript plus the messages sent into the running turn and their quick side replies,
+/// The feed the page shows: the transcript plus the messages sent into the running turn and their quick side replies,
 /// placed like the PC's (`Backend::with_asides`): the reply is Claude's line right under your message.
-fn feed_items(feed: &[crate::transcript::FeedItem], asides: &[crate::chat::Aside]) -> Vec<Value> {
+fn feed_with(feed: &[crate::transcript::FeedItem], asides: &[crate::chat::Aside]) -> Vec<crate::transcript::FeedItem> {
     let mut feed = feed.to_vec();
     Backend::with_asides(&mut feed, asides);
+    feed
+}
+fn feed_items(feed: &[crate::transcript::FeedItem]) -> Vec<Value> {
     feed.iter().map(|f| json!({
         "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
         "t": f.text, "ts": f.ts, "done": f.done,
@@ -315,13 +326,13 @@ mod tests {
         let feed = vec![it(FeedKind::User, "run the tests", 1000.0), it(FeedKind::Tool, "Bash: cargo test", 2000.0), it(FeedKind::Tool, "Read: x.rs", 9000.0)];
         let mut a = Aside { id: 1, text: "how's it going?".into(), ts: 3000.0, state: AsideState::Asking, reply: None };
         let asking = aside_sig(std::slice::from_ref(&a));
-        let items = feed_items(&feed, std::slice::from_ref(&a));
+        let items = feed_items(&feed_with(&feed, std::slice::from_ref(&a)));
         let ks: Vec<&str> = items.iter().map(|v| v["k"].as_str().unwrap_or("")).collect();
         assert_eq!(ks, ["user", "tool", "user", "tool"], "the message shows at once, in time order");
         assert_eq!(items[2]["t"], "how's it going?");
         a.state = AsideState::Done; a.reply = Some(("Going well, running the tests.".into(), 4000.0));
         assert_ne!(aside_sig(std::slice::from_ref(&a)), asking, "a reply coming in changes the feed key");
-        let items = feed_items(&feed, std::slice::from_ref(&a));
+        let items = feed_items(&feed_with(&feed, std::slice::from_ref(&a)));
         let ks: Vec<&str> = items.iter().map(|v| v["k"].as_str().unwrap_or("")).collect();
         assert_eq!(ks, ["user", "tool", "user", "claude", "tool"], "the reply is Claude's line right under the message");
         assert_eq!(items[3]["t"], "Going well, running the tests.");

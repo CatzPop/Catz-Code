@@ -226,7 +226,7 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
 }
 
 /// The board step a stopped chat was working on: "Continue" carries on with the step (its prompt says how to end it), not just with the chat.
-fn step_to_retry(tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, chat: &str) -> Option<(String, u32)> {
+pub fn step_to_retry(tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, chat: &str) -> Option<(String, u32)> {
     use crate::board::TaskState as T;
     tasks.iter().flat_map(|(p, t)| t.iter().map(move |(id, t)| (p, *id, t))).filter(|(_, _, t)| t.session.as_deref() == Some(chat) && matches!(t.state, T::Failed | T::Paused)).map(|(p, id, _)| (p.clone(), id)).min()
 }

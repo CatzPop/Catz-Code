@@ -8,10 +8,10 @@ pub(super) enum Nav { Board(String), /** a plan of the open board; None = all of
 
 /// What a row shows at its right end.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum End { None, Left(usize), AllDone, /** steps that wait for the user */ You(usize), /** steps being worked on */ Busy(usize) }
+pub(super) enum End { None, Left(usize), AllDone, /** steps that wait for the user */ You(usize), /** steps being worked on */ Busy(usize) }
 
 /// The end of the row for the steps `only` picks: your turn, else running, else how many are left.
-fn end_of(snap: &Snapshot, path: &str, b: &Board, only: &dyn Fn(u32) -> bool) -> End {
+pub(super) fn end_of(snap: &Snapshot, path: &str, b: &Board, only: &dyn Fn(u32) -> bool) -> End {
     use crate::board::TaskState as T;
     let checks = snap.board_auto.checks.get(path);
     let (mut you, mut run) = (0, 0);

@@ -685,7 +685,7 @@ const YOU_INDENT: f32 = 64.0;
 fn you_w(maxw: f32) -> f32 { ((maxw.min(MSG_COL) - 24.0).max(120.0) - 24.0 - YOU_INDENT).max(100.0) }
 
 /// Tool ids of the chat's steps known to have failed: its edits and its commands (the feed doesn't say, so a failed read or search isn't known).
-fn failed_steps<'a>(snap: &'a Snapshot, id: &str) -> HashSet<&'a str> {
+pub(super) fn failed_steps<'a>(snap: &'a Snapshot, id: &str) -> HashSet<&'a str> {
     let code = snap.code.get(id).into_iter().flat_map(|v| v.iter()).filter(|e| e.state == crate::code::State::Failed).map(|e| e.tool_id.as_str());
     let console = snap.console.get(id).into_iter().flat_map(|v| v.iter()).filter(|e| matches!(e.state, crate::console::State::Failed(_))).map(|e| e.tool_id.as_str());
     code.chain(console).collect()
@@ -725,12 +725,12 @@ fn term_tool(ui: &mut egui::Ui, text: &str, done: bool, failed: bool, working: b
 /// A run of neighbouring tool steps folded into one line: `run` = the feed indexes it spans, `done` = the finished, successful steps the
 /// line stands for (hidden while it is closed). Failed and unfinished steps of the run always show under it.
 #[derive(Clone, Debug, PartialEq)]
-struct Fold { run: std::ops::Range<usize>, done: Vec<usize>, open: bool }
+pub(super) struct Fold { pub(super) run: std::ops::Range<usize>, pub(super) done: Vec<usize>, open: bool }
 
 /// The folds of a feed, in order. A run with fewer than two finished ok steps stays as it is. So does the last run of a turn that is
 /// `under_way`: its steps show as they come and fold when the turn ends or the next run begins. `failed` / `open` hold tool ids
 /// (feed indexes shift): a run is open when any of its steps is in `open`.
-fn folds(feed: &[FeedItem], failed: &HashSet<&str>, open: &HashSet<String>, under_way: bool) -> Vec<Fold> {
+pub(super) fn folds(feed: &[FeedItem], failed: &HashSet<&str>, open: &HashSet<String>, under_way: bool) -> Vec<Fold> {
     let mut out = vec![];
     let last = if under_way { feed.iter().rposition(|m| m.kind == FeedKind::Tool || turn_start(m)).filter(|&i| feed[i].kind == FeedKind::Tool) } else { None };
     let mut i = 0;
@@ -753,7 +753,7 @@ fn turn_start(m: &FeedItem) -> bool { m.kind == FeedKind::User && !m.done }
 /// first ones, so this one stays the same); `files` = (path with `/`, lines added, removed), the file edited first on top;
 /// `more` = the turn changed more than is known here ("6+ files").
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct TurnFiles { end: usize, id: String, files: Vec<(String, usize, usize)>, more: bool }
+pub(super) struct TurnFiles { pub(super) end: usize, id: String, pub(super) files: Vec<(String, usize, usize)>, pub(super) more: bool }
 
 /// A pane's `turn_files` with what they were counted from: the chat, its feed's version and its edits (held, so their address can't be reused).
 pub(super) struct TurnFilesOf { chat: String, version: u64, edits: Arc<Vec<crate::code::Edit>>, turns: Arc<Vec<TurnFiles>> }
@@ -763,7 +763,7 @@ enum FilesAct { Review, Commit(String, Vec<String>), Push(String) }
 
 /// The turns of a feed that changed files, in order. `edits` = the chat's `Snapshot.code`, oldest first; only finished ones count.
 /// The feed may have lost its older steps: when the chat has had a single prompt every edit is that turn's; otherwise the first turn says `more`.
-fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, edits: &[crate::code::Edit]) -> Vec<TurnFiles> {
+pub(super) fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, edits: &[crate::code::Edit]) -> Vec<TurnFiles> {
     use crate::transcript::{tool_cat, ToolCat};
     // (tool id -> turn, each turn's last feed index); steps before the first prompt left in the feed are a turn too.
     let mut turn_of: HashMap<&str, usize> = HashMap::new();
@@ -792,7 +792,7 @@ fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, edits: &[crat
 
 /// What a fold line says about its steps: "Edited 2 files, ran 1 command · 15s". Kinds in the order they first came; a file read or
 /// edited twice counts once. The time only when it is known for every step.
-fn fold_text(steps: &[(&str, Option<f64>)]) -> String {
+pub(super) fn fold_text(steps: &[(&str, Option<f64>)]) -> String {
     use crate::transcript::{tool_cat, ToolCat};
     let mut kinds: Vec<(ToolCat, Vec<&str>)> = vec![];
     for (text, _) in steps {
@@ -840,7 +840,7 @@ const TEXT_X: f32 = 19.0;
 /// Is a turn under way? Our own chat's turn state wins (`chat_busy`); the session's level only stands in without one
 /// (outside chats, or before the feed is loaded). A finished step chat whose check is running is `Level::Busy` ("Checking")
 /// for the lists, but its turn is over: no working line, no ticking clock.
-fn turn_running(chat_busy: Option<bool>, sess: Option<(bool, Level)>) -> bool {
+pub(crate) fn turn_running(chat_busy: Option<bool>, sess: Option<(bool, Level)>) -> bool {
     chat_busy.unwrap_or_else(|| sess.is_some_and(|(live, l)| live && l == Level::Busy))
 }
 

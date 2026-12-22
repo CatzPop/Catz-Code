@@ -181,13 +181,12 @@ impl Ui {
                 let tg = wrapped(ui, &st.title, if quiet { egui::FontId::proportional(13.5) } else { semibold(14.5) }, *TEXT, text_w, 3);
                 // Under the name: how it stands in its colour (a working chat: what it does and for how long), then its plan and what it waits for.
                 let unv = unverified(snap, &p.path, st.id);
-                let (mut say, mut say_col) = { let (s, k) = state_say(ts, pend, ts == TaskState::Check && sid.is_none()); (s.to_string(), k) };
+                let (mut say, say_col) = card_say(snap, p, st.id, which, ts, sid);
                 if ts == TaskState::Running && !pend {
                     let sess = sid.and_then(|id| snap.sessions.iter().find(|s| s.session_id == *id));
-                    say = [sid.and_then(|id| snap.last_action.get(id)).map(|a| cut(a, 60)), sess.filter(|s| s.started_at > 0.0 && now > s.started_at).map(|s| since((now - s.started_at) / 1000.0))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    let time = sess.filter(|s| s.started_at > 0.0 && now > s.started_at).map(|s| since((now - s.started_at) / 1000.0));
+                    say = [Some(say).filter(|s| !s.is_empty()), time].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 }
-                if which == Sect::Ok { (say, say_col) = ("Needs your OK".into(), *TEXT); }
-                if ts == TaskState::Done && unv.is_some() { (say, say_col) = ("Not verified".into(), YOU); }
                 let mut job = egui::text::LayoutJob::default();
                 let mut line = |t: &str, col: Color32| if !t.is_empty() { let nl = if job.is_empty() { "" } else { "\n" }; job.append(&format!("{nl}{t}"), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: col, ..Default::default() }); };
                 line(&say, say_col);
@@ -220,12 +219,23 @@ impl Ui {
     }
 }
 
-fn pending(snap: &Snapshot, p: &Project, ts: TaskState, id: u32) -> bool { crate::board::check_pending(ts, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id))) }
+/// The first line under a card's name and its colour, here and on the phone. A step that is being worked on says what its chat does (how
+/// long it has been going is added where it is drawn: that changes every second).
+pub(super) fn card_say(snap: &Snapshot, p: &Project, id: u32, which: Sect, ts: TaskState, chat: Option<&String>) -> (String, Color32) {
+    let pend = pending(snap, p, ts, id);
+    if which == Sect::Ok { return ("Needs your OK".into(), *TEXT); }
+    if ts == TaskState::Done && unverified(snap, &p.path, id).is_some() { return ("Not verified".into(), YOU); }
+    let (say, col) = state_say(ts, pend, ts == TaskState::Check && chat.is_none());
+    if ts == TaskState::Running && !pend { return (chat.and_then(|c| snap.last_action.get(c)).map(|a| cut(a, 60)).unwrap_or_default(), col); }
+    (say.to_string(), col)
+}
+
+pub(super) fn pending(snap: &Snapshot, p: &Project, ts: TaskState, id: u32) -> bool { crate::board::check_pending(ts, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id))) }
 
 fn col_color(c: usize) -> Color32 { match c { DONE => OK, WORKING => BUSY, NEXT => *TEXT, _ => *DIM2 } }
 
 /// The edge of a step's card and its bar on a folded column: red = failed, amber = waits for you, else the column's colour.
-fn card_col(ts: TaskState, c: usize, pending: bool) -> Color32 {
+pub(super) fn card_col(ts: TaskState, c: usize, pending: bool) -> Color32 {
     if c != WORKING { return col_color(c); }
     match ts { _ if pending => BUSY, TaskState::Failed => BAD, TaskState::NeedsYou | TaskState::Paused | TaskState::Check => YOU, _ => BUSY }
 }

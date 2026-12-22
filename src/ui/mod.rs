@@ -11,6 +11,7 @@ mod demo;
 mod git_view;
 mod md;
 mod panels;
+pub mod phone_view;
 pub mod panes;
 mod dock;
 pub use dock::TRACE as DOCK_TRACE;

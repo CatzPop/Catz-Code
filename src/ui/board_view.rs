@@ -193,7 +193,7 @@ impl Ui {
             (note, note_col, acts)
         };
         let mut hit: Option<(u32, Act)> = None;
-        let sect = |id: u32| section(state(id), pending(id), writable && (!auto_on || held.contains(&id)), b.needs_ok(id, today), parts.part.get(&id).copied().unwrap_or(3));
+        let sect = |id: u32| section(state(id), pending(id), writable && (!auto_on || held.contains(&id)), b.needs_ok(id, today), parts.part_of(id));
         let cols = super::board_kanban::columns(b, &only, &sect);
 
         // One row: what goes on ("2 need you · 3 working …") and the controls: "+ Plan steps", the run switch and "•••" (map, help,
@@ -829,7 +829,8 @@ pub(super) struct Parts {
     /// Waiting step -> the steps it waits on (it needs them, or they hold a file it edits).
     waits: HashMap<u32, Vec<u32>>,
 }
-fn parts_of(b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, today: u32) -> Parts {
+impl Parts { pub(super) fn part_of(&self, id: u32) -> u8 { self.part.get(&id).copied().unwrap_or(3) } }
+pub(super) fn parts_of(b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, today: u32) -> Parts {
     use crate::board::TaskState as T;
     let now = |id: u32| !matches!(state(id), T::Done | T::Ready | T::Waiting);
     let waits: HashMap<u32, Vec<u32>> = b.steps.iter().filter(|s| state(s.id) == T::Waiting).map(|s| (s.id, b.waits_list(s.id, |y| b.is_working(y)).into_iter().map(|(y, _)| y).collect())).collect();
@@ -940,7 +941,7 @@ fn after_words(b: &crate::board::Board, id: u32, parts: &Parts) -> Option<String
 pub(super) enum Sect { Turn, Start, Now, Next, Later, Ok, Done }
 /// `pending` = its check or review is under way; `startable` = the user would have to start it (nothing starts it by itself now);
 /// `ok` = it is held for the user's word (`Board::needs_ok`).
-fn section(ts: crate::board::TaskState, pending: bool, startable: bool, ok: bool, part: u8) -> Sect {
+pub(super) fn section(ts: crate::board::TaskState, pending: bool, startable: bool, ok: bool, part: u8) -> Sect {
     use crate::board::TaskState as T;
     match ts {
         T::Done => Sect::Done,
