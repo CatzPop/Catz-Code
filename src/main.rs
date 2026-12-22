@@ -420,6 +420,26 @@ mod shot_tests {
     }
 }
 
+/// The window of a `--shot` copy never becomes the foreground one: without this Windows can pick it when the user closes the window in front,
+/// and their keys go to a window nobody sees. A subclass, because winit writes the ex-style anew on every flag change (the first show too).
+fn never_foreground(hwnd: isize) {
+    #[cfg(windows)] unsafe {
+        use windows_sys::Win32::{Foundation::{HWND, LPARAM, LRESULT, WPARAM}, UI::Shell::{DefSubclassProc, SetWindowSubclass}};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, STYLESTRUCT, WM_STYLECHANGING, WS_EX_NOACTIVATE};
+        unsafe extern "system" fn keep(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+            unsafe {
+                let r = DefSubclassProc(h, msg, w, l);
+                if msg == WM_STYLECHANGING && w as i32 == GWL_EXSTYLE { (*(l as *mut STYLESTRUCT)).styleNew |= WS_EX_NOACTIVATE; }
+                r
+            }
+        }
+        if hwnd == 0 { return; }
+        if SetWindowSubclass(hwnd as _, Some(keep), 1, 0) == 0 { eprintln!("shot: could not keep the window from being activated"); }
+        SetWindowLongW(hwnd as _, GWL_EXSTYLE, GetWindowLongW(hwnd as _, GWL_EXSTYLE) | WS_EX_NOACTIVATE as i32);
+    }
+    #[cfg(not(windows))] { let _ = hwnd; }
+}
+
 /// Is there anything to draw on: a minimized window's inside is 0 wide or high.
 fn has_size(hwnd: isize) -> bool {
     #[cfg(windows)] unsafe {
@@ -1029,6 +1049,7 @@ fn main() -> eframe::Result {
         if let Some(gl) = &cc.gl { gl_driver_workaround(gl); }
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) { Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(), _ => 0 };
         set_taskbar_icon(hwnd);
+        if shot_path.is_some() { never_foreground(hwnd); }
         let repaint = { let ctx = ctx.clone(); Arc::new(move || { POKES.fetch_add(1, Ordering::Relaxed); ctx.request_repaint() }) as Arc<dyn Fn() + Send + Sync> };
         let b = Backend::new(repaint);
         let quit = Arc::new(AtomicBool::new(false));
