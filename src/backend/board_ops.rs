@@ -259,6 +259,14 @@ pub(super) fn limits_stop_reset(l: &crate::usage::Limits) -> Option<f64> {
     let w = |l: &Option<crate::usage::Limit>| l.as_ref().filter(|l| !l.stale).map(|l| (l.pct, l.resets_at));
     crate::board::stop_reset(w(&l.five_hour), w(&l.seven_day))
 }
+/// The board as the gate needs it to act on step `id`. None = the step is gone. Err = it can't be told now (the file is locked, or it is
+/// malformed and doesn't show the step): try again later.
+pub(super) fn gate_board(project: &str, id: u32) -> Result<Option<crate::board::Board>, String> {
+    // (Also when the file isn't there: with the board really gone, the next look forgets the project's gates and what they left undone.)
+    let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?);
+    if board.step(id).is_some() { return Ok(Some(board)); }
+    match board.errors.first() { Some(e) => Err(format!("Board file needs fixing first: {e}")), None => Ok(None) }
+}
 /// Chats of `project` (in the project or their step's worktree) started for a step that's no longer on its board stop counting
 /// as that step's chats, so a later step with the same number starts clean. Also catches boards cleared before this existed.
 pub(super) fn board_detach(b: &Backend, project: &str) {
@@ -336,6 +344,8 @@ impl Backend {
                     crate::board::GateAct::Stopped(_) => { let action = m.gate_decide(id, crate::gate::End::StoppedEarly, None, &ctx, now); gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
                 }
             }
+            // What the gate decided and couldn't carry out (BOARD.md was locked or malformed) is tried again.
+            for (id, action) in m.undone_due(b, now) { gate_work.push(GateWork::Act { project: path.clone(), id, action }); }
             if b.shared_checks && b.errors.is_empty() {
                 // A step set back to "to do" has nothing waiting any more. One whose check line was taken out while it waited goes the
                 // plain way when something else still has to happen to it (its worktree's merge, the reviewer), else its gate goes.
@@ -742,23 +752,40 @@ impl Backend {
         self.toast(format!("Board step {} needs you: {why}", step_name(board, id)), true);
     }
 
-    /// Carry out what `gate::decide` said about step `id` (job worker).
+    /// Carry out what `gate::decide` said about step `id` (job worker). What can't be done now (BOARD.md locked or malformed) is kept, and
+    /// `board_auto_tick` hands it out again until it works (`AutoMem::keep_undone`).
     pub(super) fn board_gate_apply(&self, project: &str, id: u32, action: crate::gate::Action) {
+        let (at, merged) = { let mem = self.board_mem.lock().unwrap(); let m = mem.get(project); (m.and_then(|m| m.gates.get(&id)).map(|g| g.at), m.is_some_and(|m| m.undone_merged(id))) };
+        let left = self.board_gate_try(project, id, action.clone(), merged);
+        let tell = { let mut mem = self.board_mem.lock().unwrap();
+            match (mem.get_mut(project), left) {
+                (Some(m), None) => { m.undone_over(id); None }
+                (Some(m), Some((merged, why))) => at.is_some_and(|at| m.keep_undone(id, action, merged, at, now_ms())).then_some(why),
+                (None, left) => left.map(|l| l.1),
+            } };
+        if let Some(why) = tell { self.toast(format!("Board step {}: {why}. The dashboard keeps trying", sref(id)), true); }
+        self.poke();
+        self.wake();
+    }
+
+    /// One try at `board_gate_apply`'s work. `merged` = an earlier try already merged the step's worktree. Returns what kept it from
+    /// being done (and whether the worktree is merged by now); None = done, or nothing left to do.
+    fn board_gate_try(&self, project: &str, id: u32, action: crate::gate::Action, merged: bool) -> Option<(bool, String)> {
         use crate::{board::Status, gate::Action as A};
-        let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).unwrap_or_default());
-        let Some(step) = board.step(id) else { return };
+        let board = match gate_board(project, id) { Ok(Some(b)) => b, Ok(None) => return None, Err(e) => return Some((merged, e)) };
+        let step = board.step(id)?;
         // The plan limit holds every new start and every message the gate would send: the step waits for the user instead.
         if matches!(action, A::Fix { .. } | A::Ask { .. } | A::Retry { .. }) && self.board_pause_now().is_some() {
             // (A doubt that was never sent isn't used up: "Re-run check" asks the chat then.)
             if matches!(action, A::Ask { .. }) { if let Some(g) = self.board_mem.lock().unwrap().get_mut(project).and_then(|m| m.gates.get_mut(&id)) { g.attempt.asks = g.attempt.asks.saturating_sub(1); } }
             self.board_gate_pause(project, &board, id, "the plan limit is nearly used up; use \"Fix it\" or \"Re-run check\" when it has reset");
-            return;
+            return None;
         }
         match action {
             A::Done => {
                 // A worktree step is done once its branch is in the main tree. A conflict (or a tree that can't take the merge) stops here:
                 // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
-                let blocked = if step.worktree {
+                let blocked = if step.worktree && !merged {
                     // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
                     match crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done) {
                         Ok(crate::worktree::Merged::Conflict(files)) => Some(format!("merging {} into the main tree conflicts in {}; resolve it (in {} or in the main tree), then use \"Re-run check\"",
@@ -773,7 +800,7 @@ impl Backend {
                         self.board_gate_pause(project, &board, id, &why);
                     }
                     None => {
-                        if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { self.toast(e, true); } }
+                        if step.status != Status::Done { if let Err(e) = crate::board::set_status(project, id, Status::Done) { return Some((step.worktree, e)); } }
                         if step.worktree { self.toast(format!("Step {}: {} merged into the main tree", step_name(&board, id), crate::worktree::branch_name(id)), false); }
                     }
                 }
@@ -810,8 +837,7 @@ impl Backend {
                 } else if let Some(command) = command { self.board_gate_run(GateWork::Check { project: project.to_string(), id, command }); }
             }
         }
-        self.poke();
-        self.wake();
+        None
     }
 
     /// "Re-run check": run step `id`'s check again now, with its fix rounds back (the dev board's and the phone's button).
@@ -1117,6 +1143,24 @@ mod tests {
         // The 5-hour window has reset since: its old reading says nothing.
         let past = Limits { five_hour: Some(Limit { pct: 100.0, resets_at: Some(5.0), stale: true }), ..full.clone() };
         assert_eq!(limits_stop_reset(&past), None);
+    }
+
+    #[test]
+    fn a_board_that_cannot_be_read_is_not_a_step_that_is_gone() {
+        let d = std::env::temp_dir().join(format!("catz-gate-board-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let (p, f) = (d.to_string_lossy().into_owned(), crate::board::path_for(&d.to_string_lossy()));
+        // A folder in the file's place: it is there, and reading it fails (as for a locked file).
+        fs::create_dir(&f).unwrap();
+        assert!(gate_board(&p, 1).is_err());
+        fs::remove_dir(&f).unwrap();
+        fs::write(&f, "# Board: t\n## [~] 1. a\n").unwrap();
+        assert_eq!(gate_board(&p, 1).unwrap().map(|b| b.steps.len()), Some(1));
+        assert!(gate_board(&p, 2).unwrap().is_none(), "gone");
+        fs::write(&f, "# Board: t\n## [~] 1. a\n## [ ] 1. b\n").unwrap();
+        assert!(gate_board(&p, 2).is_err(), "malformed: it may be there once the file is fixed");
+        let _ = fs::remove_dir_all(&d);
     }
 
     // ---- what git shows about a step's work ----

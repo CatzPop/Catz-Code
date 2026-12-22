@@ -168,7 +168,27 @@ pub struct AutoMem {
     ran: std::collections::HashMap<u32, u64>,
     /// `Checks: shared`: how long the last passing runs took (seconds, newest last, at most `PASS_KEPT`). Saved in `board-checks.json`.
     pub pass_secs: Vec<u32>,
+    /// What the gate decided that couldn't be carried out yet (BOARD.md locked or malformed), by step (memory only).
+    undone: std::collections::HashMap<u32, Undone>,
 }
+
+/// An action of the gate that is tried again until it works, for as long as its gate stands as it did (`at`).
+#[derive(Clone, Debug)]
+struct Undone {
+    action: crate::gate::Action,
+    /// The step's worktree is merged already: only the tick is left (a second merge would trip over a main tree that others changed since).
+    merged: bool,
+    /// `StepCheck::at` of the gate that decided it.
+    at: f64,
+    /// The next try (ms); infinite while one is under way.
+    next: f64,
+    /// How long the last wait was (ms).
+    wait: f64,
+}
+
+/// The first wait before an undone action is tried again; it doubles up to `UNDONE_MAX_MS`.
+pub const UNDONE_MS: f64 = 5e3;
+pub const UNDONE_MAX_MS: f64 = 60e3;
 
 /// A shared check run under way: one command, run once, standing for every step in `steps`.
 #[derive(Clone, Debug)]
@@ -563,6 +583,29 @@ impl AutoMem {
     pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
+    /// `action` for step `id` couldn't be carried out: keep it for `undone_due`. `at` = the gate's `at` when it was tried: a gate that
+    /// moved on since has its own next action. True = the first time (tell the user).
+    pub fn keep_undone(&mut self, id: u32, action: crate::gate::Action, merged: bool, at: f64, now: f64) -> bool {
+        if self.gates.get(&id).is_none_or(|g| g.at != at) { self.undone.remove(&id); return false; }
+        let last = self.undone.get(&id).filter(|u| u.at == at).map(|u| u.wait);
+        let wait = last.map_or(UNDONE_MS, |w| (w * 2.0).min(UNDONE_MAX_MS));
+        self.undone.insert(id, Undone { action, merged, at, next: now + wait, wait });
+        last.is_none()
+    }
+    /// Step `id`'s action was carried out, or there is nothing left to do it to.
+    pub fn undone_over(&mut self, id: u32) { self.undone.remove(&id); }
+    /// Step `id`'s worktree was merged by an earlier try of the action that is under way.
+    pub fn undone_merged(&self, id: u32) -> bool { self.undone.get(&id).is_some_and(|u| u.merged && self.gates.get(&id).is_some_and(|g| g.at == u.at)) }
+    /// The undone actions to try again now, each handed out once per wait. One whose step is gone or back on "to do", or whose gate
+    /// changed (checked again, started afresh, paused), is forgotten. A malformed board says nothing about its steps: they wait.
+    pub fn undone_due(&mut self, b: &Board, now: f64) -> Vec<(u32, crate::gate::Action)> {
+        if !b.errors.is_empty() { return vec![]; }
+        let gates = &self.gates;
+        self.undone.retain(|id, u| b.step(*id).is_some_and(|s| s.status != Status::Todo) && gates.get(id).is_some_and(|g| g.at == u.at));
+        let mut due: Vec<(u32, crate::gate::Action)> = self.undone.iter_mut().filter(|(_, u)| now >= u.next).map(|(id, u)| { u.next = f64::INFINITY; (*id, u.action.clone()) }).collect();
+        due.sort_by_key(|d| d.0);
+        due
+    }
     /// A fresh memory that already holds these gates (loaded from `board-checks.json`).
     pub fn with_gates(gates: std::collections::HashMap<u32, StepCheck>) -> AutoMem { AutoMem { gates, ..Default::default() } }
 }
@@ -624,6 +667,48 @@ mod shared_tests {
     fn ctx(command: &str) -> GateCtx<'_> { GateCtx { effort: None, model: None, files: None, command } }
     fn phase(m: &AutoMem, id: u32) -> CheckPhase { m.gates[&id].phase.clone() }
     fn bad() -> CheckResult { CheckResult { outcome: Outcome::Exited(1), tail: "boom".into(), files: vec![] } }
+
+    /// A step whose check passed and whose [x] couldn't be written: the gate says "passed", so only the kept action gets it ticked off.
+    #[test]
+    fn an_action_that_could_not_be_carried_out_is_tried_again() {
+        use crate::gate::{Action, End};
+        let b = parse(BOARD);
+        let ok = || Some(CheckResult { outcome: Outcome::Exited(0), tail: String::new(), files: vec![] });
+        let passed = || { let mut m = AutoMem::default(); m.gate_begin(1, &ctx("cargo test"), 1e3); assert_eq!(m.gate_decide(1, End::Finished, ok(), &ctx("cargo test"), 2e3), Action::Done); m };
+        let mut m = passed();
+        assert!(m.undone_due(&b, 1e9).is_empty(), "carried out: nothing left over");
+        assert!(m.keep_undone(1, Action::Done, true, 2e3, 3e3), "the first failure is told");
+        assert!(m.undone_due(&b, 3e3 + UNDONE_MS - 1.0).is_empty(), "not at once");
+        assert_eq!(m.undone_due(&b, 3e3 + UNDONE_MS), [(1, Action::Done)]);
+        assert!(m.undone_merged(1), "its worktree isn't merged a second time");
+        assert!(m.undone_due(&b, 1e9).is_empty(), "not again while that try is under way");
+        assert!(!m.keep_undone(1, Action::Done, true, 2e3, 20e3), "told once");
+        assert!(m.undone_due(&b, 20e3 + UNDONE_MS).is_empty(), "the second wait is longer");
+        assert_eq!(m.undone_due(&b, 20e3 + 2.0 * UNDONE_MS), [(1, Action::Done)]);
+        for i in 0..20 { m.keep_undone(1, Action::Done, true, 2e3, 1e6 * i as f64); }
+        assert_eq!(m.undone_due(&b, 19e6 + UNDONE_MAX_MS), [(1, Action::Done)], "never longer than the cap");
+        m.undone_over(1);
+        assert!(m.undone_due(&b, 1e12).is_empty() && !m.undone_merged(1), "done: over");
+
+        // A malformed board says nothing about its steps: the action waits for the fix.
+        let mut m = passed();
+        m.keep_undone(1, Action::Done, false, 2e3, 3e3);
+        let bad = parse("# Board: t\n## [~] 2. two\n## [ ] 2. again\n");
+        assert!(!bad.errors.is_empty() && m.undone_due(&bad, 1e5).is_empty());
+        assert_eq!(m.undone_due(&b, 1e5), [(1, Action::Done)]);
+
+        // Forgotten for good: the step is gone, the user put it back on "to do", or its gate moved on.
+        for (text, why) in [("# Board: t\n## [~] 2. two\n", "gone from the board"), ("# Board: t\n## [ ] 1. one\n", "back on to do")] {
+            let mut m = passed();
+            m.keep_undone(1, Action::Done, false, 2e3, 3e3);
+            assert!(m.undone_due(&parse(text), 1e5).is_empty() && m.undone_due(&b, 1e9).is_empty(), "{why}");
+        }
+        let mut m = passed();
+        m.keep_undone(1, Action::Done, false, 2e3, 3e3);
+        m.gate_begin(1, &ctx("cargo test"), 4e3);
+        assert!(m.undone_due(&b, 1e9).is_empty(), "checked again");
+        assert!(!m.keep_undone(1, Action::Done, false, 2e3, 5e3) && m.undone_due(&b, 1e9).is_empty(), "a late failure of the old decision isn't kept either");
+    }
 
     #[test]
     fn board_lines() {
