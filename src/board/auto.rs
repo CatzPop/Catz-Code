@@ -391,6 +391,13 @@ impl CheckPhase {
 /// so the board doesn't count it as needing the user or offer "Resolve" or "Carry on" on it (a tap there started duplicate chats).
 pub fn check_pending(state: TaskState, check: Option<&StepCheck>) -> bool { state == TaskState::Check && check.is_some_and(|c| c.phase.pending()) }
 
+/// The state a step is shown in (PC board and phone). A [~] step without a chat counts as running, but when the board stopped on it
+/// (its check is paused, its retry didn't start) nobody works on it: it is shown as waiting for the user. Display only: the automation
+/// goes by `Task::state`.
+pub fn shown_state(task: &Task, check: Option<&StepCheck>) -> TaskState {
+    if task.state == TaskState::Running && task.session.is_none() && check.is_some_and(|c| matches!(c.phase, CheckPhase::Paused(_))) { TaskState::Check } else { task.state }
+}
+
 /// Where a step stands with its check. `attempt` = the effort/model of the current try and the fix rounds used on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepCheck {

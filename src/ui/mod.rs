@@ -111,6 +111,8 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     pub public: bool,
     /// Sidebar: the projects with no chats folded away (`quietFolded`).
     pub quiet_folded: bool,
+    /// Dev board: steps as the metro map instead of the list (`boardMap`; a narrow pane is always the list).
+    pub board_map: bool,
     /// Colour theme (`crate::theme::THEMES` key; "" = the default).
     pub theme: String,
     /// Water Mode (`waterMode`): chats get a "Water" tab (`water.rs`); and the estimate's exaggeration factor (`waterScale`, 1 = the estimate).
@@ -179,6 +181,7 @@ impl Prefs {
             panes: panes::Panes::from_prefs(&v),
             public: v["publicMode"].as_bool().unwrap_or(false) || std::env::var_os("CATZ_PUBLIC").is_some(), // env var: public mode for one run (shots)
             quiet_folded: v["quietFolded"].as_bool().unwrap_or(false),
+            board_map: match std::env::var("CATZ_BOARD").ok().as_deref() { Some("map") => true, Some(_) => false, None => v["boardMap"].as_bool().unwrap_or(false) }, // env var: "map" or "list" for one run (shots)
             theme: vstr(&v, "theme").unwrap_or("").into(),
             water: match std::env::var("CATZ_WATER").ok().as_deref() { Some("0") => false, Some(_) => true, None => v["waterMode"].as_bool().unwrap_or(false) }, // env var: Water Mode on (or "0" off) for one run (shots)
             water_scale: v["waterScale"].as_f64().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(*water::EXAGGERATION.start(), *water::EXAGGERATION.end()),
@@ -193,7 +196,7 @@ impl Prefs {
     fn to_json(&self) -> Value {
         json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } })
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "boardMap": self.board_map, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } })
     }
 }
 

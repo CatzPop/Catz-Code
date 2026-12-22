@@ -233,6 +233,11 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let (st, e) = post("/api/board", Some(&t), j, &json!({ "project": bd["path"], "op": "set", "step": "999.999", "status": "bogus" }).to_string(), None);
         check("board post with an unknown ref refused", st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("isn't on the board")), format!("{st} · {}", e["error"]));
     }
+    // A step held for the user's word is read and started on the PC (a no-tokens run would refuse the start anyway, with other words).
+    if let Some((bd, s)) = all.iter().find(|(bd, s)| bd["bad"].is_null() && s["needsOk"] == true) {
+        let (st, e) = post("/api/board", Some(&t), j, &json!({ "project": bd["path"], "op": "start", "step": s["ref"] }).to_string(), None);
+        check(&format!("starting held step {} refused", s["ref"]), st.contains("400") && e["error"].as_str().is_some_and(|m| m.contains("needs your OK")), format!("{st} · {}", e["error"]));
+    }
     let (st, _) = post("/api/send", Some(&t), j, "not json", None);
     check("bad json refused", st.contains("400"), st);
     let (st, _) = get(&format!("/api/send?t={t}"));

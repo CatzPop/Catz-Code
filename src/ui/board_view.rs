@@ -20,8 +20,9 @@ impl Ui {
         let badge_of = |path: &str| snap.board_tasks.get(path).and_then(|t| {
             use crate::board::TaskState as T;
             let checks = snap.board_auto.checks.get(path);
-            let you = t.iter().filter(|(id, x)| matches!(x.state, T::NeedsYou | T::Failed | T::Check) && !crate::board::check_pending(x.state, checks.and_then(|c| c.get(*id)))).count();
-            let run = t.values().filter(|x| x.state == T::Running).count();
+            let shown = |id: &u32, x: &crate::board::Task| crate::board::shown_state(x, checks.and_then(|c| c.get(id)));
+            let you = t.iter().filter(|(id, x)| matches!(shown(id, x), T::NeedsYou | T::Failed | T::Check) && !crate::board::check_pending(x.state, checks.and_then(|c| c.get(*id)))).count();
+            let run = t.iter().filter(|(id, x)| shown(id, x) == T::Running).count();
             if you > 0 { Some((you, YOU)) } else if run > 0 { Some((run, BUSY)) } else { None }
         });
         self.pane_head(ui, "Dev board", |me, ui| {
@@ -140,15 +141,17 @@ impl Ui {
         sent
     }
 
-    /// One board: the title row, the feature headings and the notices, then "Your turn", the map and the picked step's card; in a pane
-    /// narrower than `LISTS_W` the steps are lists instead (`list_view`). States come from `Snapshot.board_tasks`.
+    /// One board: the title row, a tab per plan (`# Feature`) and the notices, then the steps as lists (`list_view`); with the map picked
+    /// (`Prefs::board_map`, not in a pane narrower than `LISTS_W`) "Your turn", the map and the picked step's card instead.
+    /// States come from `Snapshot.board_tasks`, as `board::shown_state` words them.
     pub(super) fn pipeline(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, b: &crate::board::Board, mode: &Option<String>, model: &Option<String>) {
         use crate::board::{Status, TaskState as T};
         use BoardAct as Act;
         let writable = b.errors.is_empty();
-        let lists = ui.available_width() < LISTS_W;
+        let narrow = ui.available_width() < LISTS_W;
+        let lists = narrow || !self.prefs.board_map;
         let tasks = snap.board_tasks.get(&p.path);
-        let state = |id: u32| tasks.and_then(|t| t.get(&id)).map(|t| t.state).unwrap_or_else(|| crate::board::task_state(b.step(id).map_or(Status::Todo, |s| s.status), b.stage_of(id).is_some_and(|i| b.stage_locked(i)), None));
+        let state = |id: u32| tasks.and_then(|t| t.get(&id)).map(|t| crate::board::shown_state(t, snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)))).unwrap_or_else(|| crate::board::task_state(b.step(id).map_or(Status::Todo, |s| s.status), b.stage_of(id).is_some_and(|i| b.stage_locked(i)), None));
         let n = b.stages.len();
         let auto = &snap.board_auto;
         let auto_on = auto.on.contains(&p.path);
@@ -162,9 +165,14 @@ impl Ui {
         // A finished chat whose check or review is still under way: waits on the dashboard, not the user.
         let pending = |id: u32| crate::board::check_pending(state(id), auto.checks.get(&p.path).and_then(|c| c.get(&id)));
         let lead = b.current_stage().unwrap_or(n);
-        let pick: Option<u32> = self.board_pick.get(&p.path).copied().filter(|id| b.step(*id).is_some())
-            .or_else(|| b.steps.iter().map(|s| s.id).find(|id| state(*id) != T::Done)); // all done: no card until a step is clicked
-        let parts = parts_of(b, &state);
+        // The plan whose tab is picked (None = all of them): only its steps are drawn.
+        let feat_id = egui::Id::unique(("board_feature", &p.path));
+        let feat: Option<u32> = ui.data(|d| d.get_temp::<Option<u32>>(feat_id)).flatten().filter(|n| b.features.iter().any(|f| f.num == *n));
+        let only = |id: u32| feat.is_none() || b.feature_of(id).map(|f| f.num) == feat;
+        let pick: Option<u32> = self.board_pick.get(&p.path).copied().filter(|id| b.step(*id).is_some() && only(*id))
+            .or_else(|| b.steps.iter().map(|s| s.id).find(|id| only(*id) && state(*id) != T::Done)); // all done: no card until a step is clicked
+        let today = crate::board::local_today();
+        let parts = parts_of(b, &state, today);
         // Only a station the user clicked lights up its line of needs and what it unlocks; the rest dims.
         let lit_pick: Option<u32> = self.board_pick.get(&p.path).copied().filter(|id| b.step(*id).is_some());
         // What a task says about itself and its buttons (main one first, "mark done" last): shared by its card and the prompt pane.
@@ -175,6 +183,7 @@ impl Ui {
                 T::Failed => (sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat stopped on an error".into()), BAD),
                 T::NeedsYou => (sess.map(|s| s.last_activity.clone().unwrap_or_else(|| s.label.clone())).unwrap_or_else(|| "Its chat is waiting for you".into()), YOU),
                 // The reviewer's reason when it is what stopped the step.
+                T::Check if sid.is_none() => (match auto.checks.get(&p.path).and_then(|c| c.get(&id)).map(|c| &c.phase) { Some(crate::board::CheckPhase::Paused(w)) => format!("Stuck: no board chat is on it ({w}). \"Resolve\" opens a new chat that finishes it"), _ => "Stuck: no board chat is on it".into() }, YOU),
                 T::Check => (match auto.checks.get(&p.path).and_then(|c| c.get(&id)).map(|c| &c.phase) {
                     Some(crate::board::CheckPhase::Paused(w)) if w.starts_with(crate::gate::REVIEW_SAYS) => format!("Needs review: {}", &w[crate::gate::REVIEW_SAYS.len()..]),
                     Some(crate::board::CheckPhase::Reviewing) => "Its chat ended · the reviewer is reading it".into(),
@@ -198,6 +207,7 @@ impl Ui {
                 T::Check => vec![("Review", Btn::You, Act::Open, "Open its chat and see how far it got")],
                 T::Paused => vec![("Continue", Btn::You, Act::Retry, "Tell the same chat to carry on from where it stopped"), ("Open chat", Btn::Normal, Act::Open, "The chat that worked on this step")],
                 T::Ready => vec![("Start", Btn::Normal, Act::Start, "Open a new chat in this project that works on this step")],
+                T::Waiting if b.needs_ok(id, today) && parts.waits.get(&id).is_none_or(|w| w.is_empty()) => vec![("Start", Btn::Normal, Act::Start, "Open a new chat that works on this step. Read it first: it was left for you to decide")],
                 T::Waiting => vec![("Start anyway", Btn::Normal, Act::Start, "Start it now, before what it waits on is done")],
             };
             if sid.is_none() { acts.retain(|a| !matches!(a.2, Act::Open)); }
@@ -207,7 +217,7 @@ impl Ui {
                     let mut w = format!("Worktree board/{id} · {m}"); if !files.is_empty() { w += &format!(" in {}", files.join(", ")); }
                     (if note.is_empty() { w } else { format!("{note} · {w}") }, if matches!(m, "merge conflict" | "merge failed") { BAD } else { note_col }) }
                 None => (note, note_col) };
-            if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) && !pending(id) { acts.push(("Resolve", Btn::Normal, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
+            if matches!(ts, T::Running | T::NeedsYou | T::Failed | T::Check | T::Paused) && !pending(id) { acts.push(("Resolve", if ts == T::Check && sid.is_none() { Btn::You } else { Btn::Normal }, Act::Resolve, "Open a new chat that checks what's really finished, completes the rest and ticks the step off. Works even while another chat is on it")); }
             acts.push(if ts == T::Done { ("Mark not done", Btn::Ghost, Act::Set(Status::Todo), "Put this step back to do") } else { ("Mark done", Btn::Ghost, Act::Set(Status::Done), "Tick this step off yourself") });
             acts.push(("Delete", Btn::Ghost, Act::Delete, "Take this step off the board (removes it from BOARD.md)"));
             (note, note_col, acts)
@@ -227,7 +237,7 @@ impl Ui {
         let file = crate::board::path_for(&p.path).to_string_lossy().to_string();
         let plan_id = egui::Id::unique(("board_plan_open", &p.path));
         let mut plan_open = ui.data(|d| d.get_temp::<bool>(plan_id).unwrap_or(false));
-        const HELP: &str = "Click a station to see its prompt, what it needs and what it unlocks. Steps on different lines run at the same time.\nSteps that need a click wait in the \"Your turn\" row.\nTip: in any dashboard chat in a project you can also just say \"do step 3\".";
+        const HELP: &str = "Each row is a step: one piece of work that one chat does. Click it to read it.\nYour turn: it stopped and waits for you. Now: a chat is working on it.\nNext and Later: they wait for other steps. Needs your OK: nothing starts it until you do.\n\"Map\" draws the same steps with lines for what waits for what.\nTip: in any dashboard chat in a project you can also just say \"do step 3\".";
         let mut tool: Option<&str> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -267,6 +277,7 @@ impl Ui {
                         if !ids.is_empty() { self.b.board_start_many(&p.path, ids, mode.clone(), model.clone()); }
                     }
                 }
+                if !narrow && button(ui, if lists { "Map" } else { "List" }, Btn::Ghost, true).on_hover_text(if lists { "Show the steps as a map with lines: what waits for what" } else { "Show the steps as a plain list" }).clicked() { self.prefs.board_map = lists; self.prefs.save(); }
                 if wide && button(ui, "+ Plan steps", if plan_open { Btn::Normal } else { Btn::Ghost }, true).on_hover_text("Describe more work; Claude adds the steps to this board (it won't start them)").clicked() { plan_open = !plan_open; }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 9.0;
@@ -274,7 +285,7 @@ impl Ui {
                     let cw = ui.painter().layout_no_wrap(format!("{done}/{total}"), semibold(12.5), *DIM).size().x + 9.0;
                     ui.scope(|ui| {
                         // Narrow: the name gets all the room the controls leave (the lists say what runs and what waits for you).
-                        ui.set_max_width(if lists { (w - cw).max(24.0) } else { (w * 0.4).max(90.0) });
+                        ui.set_max_width(if narrow { (w - cw).max(24.0) } else { (w * 0.4).max(90.0) });
                         let t = ui.add(egui::Label::new(RichText::new(if plan.is_empty() { p.name.as_str() } else { plan }).font(bold(15.0)).color(TEXT)).truncate());
                         t.on_hover_text(if notes.trim().is_empty() { p.path.clone() } else { format!("{}\n\n{}", p.path, notes.trim()) });
                     });
@@ -296,7 +307,7 @@ impl Ui {
                     let mut part = |t: String, c: Color32| job.append(&t, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: c, ..Default::default() });
                     if run_n > 0 { part(format!("{run_n} running"), BUSY); }
                     if you_n > 0 { if run_n > 0 { part("  ·  ".into(), *DIM2); } part(format!("{you_n} need{} you", if you_n == 1 { "s" } else { "" }), YOU); }
-                    if run_n + you_n > 0 && (!lists || ui.painter().layout_job(job.clone()).size().x <= ui.available_width()) { ui.add(egui::Label::new(job).truncate()); }
+                    if run_n + you_n > 0 && (!narrow || ui.painter().layout_job(job.clone()).size().x <= ui.available_width()) { ui.add(egui::Label::new(job).truncate()); }
                 });
             });
         });
@@ -308,27 +319,26 @@ impl Ui {
                 if self.plan_box(ui, snap, &p.path, mode, model) { ui.data_mut(|d| d.insert_temp(plan_id, false)); }
             });
         }
-        // One heading per `# Feature`: its number, title and progress. A click picks its first step not done; a finished feature goes quiet.
-        if !b.features.is_empty() {
-            ui.add_space(4.0);
+        // "All" and a tab per plan (`# Feature`) with work left: a click shows only its steps. Finished plans have none (their steps are
+        // under "Done"), and a board with a single plan needs no tabs.
+        let tabs = feature_tabs(b, feat);
+        if !tabs.is_empty() {
+            ui.add_space(6.0);
+            let mut go: Option<Option<u32>> = None;
+            let max_w = ui.available_width();
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(16.0, 4.0);
-                for f in &b.features {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                if head_chip(ui, "All", None, feat.is_none(), None, max_w).on_hover_text("The steps of every plan on this board").clicked() { go = Some(None); }
+                for f in tabs {
                     let ids: Vec<u32> = b.steps.iter().filter(|s| b.feature_of(s.id).is_some_and(|x| x.num == f.num)).map(|s| s.id).collect();
-                    let fd = ids.iter().filter(|id| b.step(**id).is_some_and(|s| s.status == crate::board::Status::Done)).count();
-                    let all = !ids.is_empty() && fd == ids.len();
-                    let mut job = egui::text::LayoutJob::default();
-                    let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { font_id: font, color, ..Default::default() };
-                    job.append(&format!("{}  ", f.num), 0.0, fmt(egui::FontId::proportional(12.0), *DIM2));
-                    job.append(if f.title.is_empty() { "Feature" } else { f.title.as_str() }, 0.0, fmt(semibold(12.5), if all { *DIM } else { *TEXT }));
-                    job.append(&format!("  {fd}/{}", ids.len()), 0.0, fmt(egui::FontId::proportional(12.0), if all { OK } else { *DIM }));
-                    let r = ui.add(egui::Label::new(job).sense(Sense::click()));
-                    let tip = if f.note.trim().is_empty() { format!("Feature {}: {fd} of {} steps done", f.num, ids.len()) } else { format!("Feature {}: {fd} of {} steps done\n\n{}", f.num, ids.len(), f.note.trim()) };
-                    if r.on_hover_text(tip).clicked() {
-                        if let Some(id) = ids.iter().copied().find(|id| state(*id) != T::Done).or(ids.first().copied()) { self.board_pick.insert(p.path.clone(), id); }
-                    }
+                    let fd = ids.iter().filter(|id| b.step(**id).is_some_and(|s| s.status == Status::Done)).count();
+                    let you = ids.iter().filter(|id| matches!(state(**id), T::NeedsYou | T::Failed | T::Check) && !pending(**id)).count();
+                    let title = if f.title.is_empty() { "Plan" } else { f.title.as_str() };
+                    let tip = format!("Plan {}: {title}\n{fd} of {} steps done{}{}", f.num, ids.len(), if f.note.trim().is_empty() { "" } else { "\n\n" }, f.note.trim());
+                    if head_chip(ui, &format!("{}  {}", f.num, cut(title, 22)), Some((fd, ids.len())), feat == Some(f.num), (you > 0).then_some((you, YOU)), max_w).on_hover_text(tip).clicked() { go = Some(if feat == Some(f.num) { None } else { Some(f.num) }); }
                 }
             });
+            if let Some(f) = go { ui.data_mut(|d| d.insert_temp(feat_id, f)); self.board_pick.remove(&p.path); }
         }
         match tool {
             Some("close") => {
@@ -374,12 +384,12 @@ impl Ui {
                 job.append(&rest, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: *TEXT, ..Default::default() });
                 let text = |ui: &mut egui::Ui| {
                     let l = egui::Label::new(job);
-                    ui.add(if lists { l.wrap() } else { l.truncate() }).on_hover_text(format!("The {} limit is at {}%. Nothing new starts; running chats keep going.", if pz.weekly { "weekly" } else { "5-hour" }, pz.pct.round() as i64));
+                    ui.add(if narrow { l.wrap() } else { l.truncate() }).on_hover_text(format!("The {} limit is at {}%. Nothing new starts; running chats keep going.", if pz.weekly { "weekly" } else { "5-hour" }, pz.pct.round() as i64));
                 };
                 let anyway = |ui: &mut egui::Ui| if button(ui, "Start now anyway", Btn::Normal, true).on_hover_text("Stop waiting for this limit: waiting starts go now, and new ones start right away until it resets").clicked() { self.b.board_start_anyway(); };
                 let drop = |ui: &mut egui::Ui| if !held.is_empty() && button(ui, "Don't start them", Btn::Ghost, true).on_hover_text("Forget the starts that are waiting on this board").clicked() { self.b.board_unhold(&p.path); };
                 // One line with the buttons at its right end; in a narrow pane they go under the whole sentence.
-                if lists {
+                if narrow {
                     text(ui);
                     ui.horizontal_wrapped(|ui| { ui.spacing_mut().item_spacing.x = 8.0; anyway(ui); drop(ui); });
                 } else {
@@ -405,14 +415,14 @@ impl Ui {
             });
             ui.add_space(8.0);
         }
-        let sect = |id: u32| section(state(id), pending(id), writable && (!auto_on || held.contains(&id)), parts.part.get(&id).copied().unwrap_or(3));
+        let sect = |id: u32| section(state(id), pending(id), writable && (!auto_on || held.contains(&id)), b.needs_ok(id, today), parts.part.get(&id).copied().unwrap_or(3));
         if lists {
-            self.list_view(ui, snap, p, b, &state, &sect, &info, &parts, lit_pick, &mut hit);
+            self.list_view(ui, snap, p, b, &only, &state, &sect, &info, &parts, lit_pick, &mut hit);
         } else {
             // "Your turn": every step that waits for a click, with that click (the map itself has no buttons). "Ready to start": the
             // ready steps while nothing starts them by itself. A click on the name picks the step.
             for (which, cap, cap_col) in [(Sect::Turn, "Your turn", YOU), (Sect::Start, "Ready to start", *DIM)] {
-                let turn: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| sect(*id) == which).collect();
+                let turn: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| only(*id) && sect(*id) == which).collect();
                 if turn.is_empty() { continue; }
                 const H: f32 = 34.0;
                 ui.horizontal_wrapped(|ui| {
@@ -443,7 +453,7 @@ impl Ui {
                 });
                 ui.add_space(6.0);
             }
-            self.metro_view(ui, p, b, &state, &parts, pick, lit_pick, snap);
+            self.metro_view(ui, p, b, &only, &state, &parts, pick, lit_pick, snap);
             if let Some(st) = pick.and_then(|id| b.step(id)) {
                 let ts = state(st.id);
                 let (note, note_col, acts) = info(st.id, ts);
@@ -466,18 +476,18 @@ impl Ui {
         }
     }
 
-    /// The board in a narrow pane: "Your turn", "Ready to start", "Now", "Next" and "Later" as lists, one row per step with its button
-    /// or its state at the right end, then "N done" (a click lists the finished ones, as on the map). A click on a row opens its card
-    /// right under it, a second click closes it.
+    /// The board as lists: "Your turn", "Ready to start", "Now", "Next", "Later" and "Needs your OK", each with its count and what it
+    /// means, one row per step (`only` = the picked plan's) with its state and its button at the right end, then "N done" (a click lists
+    /// the finished ones, as on the map). A click on a row opens its card right under it, a second click closes it.
     #[allow(clippy::too_many_arguments)]
-    fn list_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, sect: &dyn Fn(u32) -> Sect, info: &dyn Fn(u32, crate::board::TaskState) -> (String, Color32, Vec<StepAct>), parts: &Parts, lit_pick: Option<u32>, hit: &mut Option<(u32, BoardAct)>) {
+    fn list_view(&mut self, ui: &mut egui::Ui, snap: &Snapshot, p: &Project, b: &crate::board::Board, only: &dyn Fn(u32) -> bool, state: &dyn Fn(u32) -> crate::board::TaskState, sect: &dyn Fn(u32) -> Sect, info: &dyn Fn(u32, crate::board::TaskState) -> (String, Color32, Vec<StepAct>), parts: &Parts, lit_pick: Option<u32>, hit: &mut Option<(u32, BoardAct)>) {
         use egui::{pos2, vec2};
         let writable = b.errors.is_empty();
         let held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let pending = |id: u32| crate::board::check_pending(state(id), snap.board_auto.checks.get(&p.path).and_then(|c| c.get(&id)));
         let fold_id = done_shown_id(&p.path);
         let shown = ui.data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
-        let (groups, hidden_n) = list_rows(b, sect, shown, lit_pick);
+        let (groups, hidden_n) = list_rows(b, only, sect, shown, lit_pick);
         let today = crate::board::local_today();
         let w = ui.available_width();
         let num_w = b.steps.iter().map(|s| ui.painter().layout_no_wrap(b.step_ref(s.id), egui::FontId::proportional(12.5), *DIM2).size().x).fold(16.0, f32::max) + 12.0;
@@ -490,12 +500,26 @@ impl Ui {
         // Every row is allocated at the pane's width and its text cut to it: nothing here can make the pane's content wider.
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, (which, rows)) in groups.iter().enumerate() {
-            if i > 0 { ui.add_space(12.0); }
-            let (cap, cap_col) = match which { Sect::Turn => ("Your turn", YOU), Sect::Start => ("Ready to start", *TEXT), Sect::Now => ("Now", BUSY), Sect::Next => ("Next", *DIM), Sect::Later => ("Later", *DIM), Sect::Done => ("Done", *DIM) };
+            if i > 0 { ui.add_space(14.0); }
+            // The list's name, how many steps, and in grey what being in it means.
+            let (cap, cap_col, means) = match which {
+                Sect::Turn => ("Your turn", YOU, "stopped until you act"),
+                Sect::Start => ("Ready to start", *TEXT, "nothing in the way, start them when you like"),
+                Sect::Now => ("Now", BUSY, "being worked on"),
+                Sect::Next => ("Next", *TEXT, "can start as soon as the steps above are done"),
+                Sect::Later => ("Later", *TEXT, "waits for steps that haven't started"),
+                Sect::Ok => ("Needs your OK", *TEXT, "never starts by itself: click one to read it, then start or delete it"),
+                Sect::Done => ("Done", *TEXT, ""),
+            };
             let (cr, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
-            let cg = ui.painter().layout_no_wrap(cap.into(), semibold(12.5), cap_col);
-            let end = cr.left() + cg.size().x;
+            let cg = ui.painter().layout_no_wrap(cap.into(), semibold(13.5), cap_col);
+            let ng = ui.painter().layout_no_wrap(rows.len().to_string(), egui::FontId::proportional(12.5), *DIM);
+            let end = cr.left() + cg.size().x + 7.0 + ng.size().x;
             ui.painter().galley(pos2(cr.left(), cr.center().y - cg.size().y / 2.0), cg, cap_col);
+            ui.painter().galley(pos2(end - ng.size().x, cr.center().y - ng.size().y / 2.0), ng, *DIM);
+            let mg = ui.painter().layout_no_wrap(means.into(), egui::FontId::proportional(12.0), *DIM2);
+            if end + 12.0 + mg.size().x <= cr.right() { ui.painter().galley(pos2(end + 12.0, cr.center().y - mg.size().y / 2.0), mg, *DIM2); }
+            ui.painter().line_segment([cr.left_bottom(), cr.right_bottom()], Stroke::new(1.0, LINE));
             if *which == Sect::Done && shown {
                 let hr = egui::Rect::from_min_size(pos2(end + 4.0, cr.top()), vec2(44.0, cr.height()));
                 let r = ui.interact(hr, ui.scope_id().with(("board_list_hide", &p.path)), Sense::click()).on_hover_text("Fold the finished steps into one row again");
@@ -522,16 +546,17 @@ impl Ui {
                 if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 if r.clicked() { clicked = Some(st.id); }
                 if lit || r.hovered() { ui.painter().rect_filled(rect.expand2(vec2(8.0, 0.0)), 8.0, white(if lit { 0.07 } else { 0.04 })); }
-                let right = match act {
-                    Some(a) => { let (x, go) = end_button(ui, rect, salt, a, writable); if go { *hit = Some((st.id, a.2)); } x }
-                    None => {
-                        let (word, wc, font) = state_word(b, st.id, ts, unv.is_some(), pending(st.id), held.contains(&st.id), spent, parts, today, &|t, f| ui.painter().layout_no_wrap(t.into(), f, *DIM).size().x <= w * 0.42);
-                        let gl = ui.painter().layout_no_wrap(word, font, wc);
-                        let x = rect.right() - gl.size().x;
-                        ui.painter().galley(pos2(x, rect.center().y - gl.size().y / 2.0), gl, wc);
-                        x
-                    }
-                };
+                let mut right = rect.right();
+                if let Some(a) = act { let (x, go) = end_button(ui, rect, salt, a, writable); if go { *hit = Some((st.id, a.2)); } right = x - 10.0; }
+                // The state word, left of the button if there is one. Left out where the list's name says it all, or beside a button in a narrow pane.
+                if !matches!(which, Sect::Ok | Sect::Start) && (act.is_none() || w >= LISTS_W) {
+                    let stuck = ts == crate::board::TaskState::Check && snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).is_some_and(|t| t.session.is_none());
+                    // Two or three numbers, then "+4": the rest is in the row's hover text and its card.
+                    let (word, wc, font) = state_word(b, st.id, ts, unv.is_some(), pending(st.id), stuck, held.contains(&st.id), spent, parts, today, &|t, f| ui.painter().layout_no_wrap(t.into(), f, *DIM).size().x <= (w * 0.42).min(150.0));
+                    let gl = ui.painter().layout_no_wrap(word, font, wc);
+                    right -= gl.size().x;
+                    ui.painter().galley(pos2(right, rect.center().y - gl.size().y / 2.0), gl, wc);
+                }
                 let ng = ui.painter().layout_no_wrap(b.step_ref(st.id), egui::FontId::proportional(12.5), *DIM2);
                 ui.painter().galley(pos2(rect.left(), rect.center().y - ng.size().y / 2.0), ng, *DIM2);
                 let tc = if lit || matches!(which, Sect::Turn | Sect::Start | Sect::Now) { *TEXT } else { *DIM };
@@ -571,7 +596,7 @@ impl Ui {
     /// dashes = running, dashed = not finished); one step's lines share one rail. A clicked station lights up what it needs and what
     /// it unlocks and dims the rest; its card opens below the map.
     #[allow(clippy::too_many_arguments)]
-    fn metro_view(&mut self, ui: &mut egui::Ui, p: &Project, b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, parts: &Parts, pick: Option<u32>, lit_pick: Option<u32>, snap: &Snapshot) {
+    fn metro_view(&mut self, ui: &mut egui::Ui, p: &Project, b: &crate::board::Board, only: &dyn Fn(u32) -> bool, state: &dyn Fn(u32) -> crate::board::TaskState, parts: &Parts, pick: Option<u32>, lit_pick: Option<u32>, snap: &Snapshot) {
         use crate::board::TaskState as T;
         use egui::{pos2, vec2, Pos2, Shape};
         let held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
@@ -581,8 +606,8 @@ impl Ui {
         // The finished steps are one "N done" station (a finished step the user clicked stays beside it); a click on it shows them.
         let fold_id = done_shown_id(&p.path);
         let shown = ui.data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
-        let steps = map_steps(b, &parts.part, shown, lit_pick);
-        let done_n = parts.part.values().filter(|x| **x == 0).count();
+        let steps = map_steps(b, only, &parts.part, shown, lit_pick);
+        let done_n = parts.part.iter().filter(|x| *x.1 == 0 && only(*x.0)).count();
         let hidden_n = done_n - steps.iter().filter(|s| parts.part.get(&s.0) == Some(&0)).count();
         // Measured here: inside the scroll area the width is the map's own.
         let m = crate::board_metro::build_fit(&steps, &|id| if id == FOLD { 0 } else { parts.part.get(&id).copied().unwrap_or(3) }, ui.available_width());
@@ -694,7 +719,8 @@ impl Ui {
                 // Right end: what it waits on, or a quiet state word (done: its tokens).
                 let mut right_w = 0.0;
                 let rx = pr.right() - 13.0;
-                let (word, wc, font) = state_word(b, n.id, ts, unv.is_some(), pending(n.id), held.contains(&n.id), spent, parts, today, &|t, f| painter.layout_no_wrap(t.into(), f, *DIM).size().x <= pr.width() * 0.42);
+                let stuck = ts == T::Check && snap.board_tasks.get(&p.path).and_then(|t| t.get(&n.id)).is_some_and(|t| t.session.is_none());
+                let (word, wc, font) = state_word(b, n.id, ts, unv.is_some(), pending(n.id), stuck, held.contains(&n.id), spent, parts, today, &|t, f| painter.layout_no_wrap(t.into(), f, *DIM).size().x <= pr.width() * 0.42);
                 if !word.is_empty() {
                     let gl = painter.layout_no_wrap(word, font, d(wc));
                     right_w = gl.size().x + 10.0;
@@ -737,7 +763,8 @@ impl Ui {
                 ui.spacing_mut().interact_size.y = 22.0;
                 let num = bd.map_or_else(|| st.id.to_string(), |b| b.step_ref(st.id));
                 ui.label(RichText::new(format!("{num}  {}", st.title)).font(semibold(14.5)).color(TEXT));
-                if pending(st.id) { pill(ui, "checking", BUSY, true); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
+                let stuck = ts == T::Check && snap.board_tasks.get(&p.path).and_then(|t| t.get(&st.id)).is_some_and(|t| t.session.is_none());
+                if pending(st.id) { pill(ui, "checking", BUSY, true); } else if stuck { pill(ui, "stuck", YOU, true); } else if bd.is_some_and(|b| b.needs_ok(st.id, crate::board::local_today())) { pill(ui, "needs your OK", *DIM, false); } else { pill(ui, task_word(ts), task_color(ts), !matches!(ts, T::Ready | T::Waiting)); }
                 // "Quick replies 2/5": the place of a step in a `# Feature`.
                 if let Some(f) = bd.and_then(|b| feature_line(b, st.id)) { ui.label(RichText::new(f).size(12.0).color(DIM2)); }
             };
@@ -941,6 +968,7 @@ fn waits_on(b: &crate::board::Board, id: u32) -> String {
 fn wait_note(b: &crate::board::Board, id: u32) -> String { wait_note_on(b, id, crate::board::local_today()) }
 fn wait_note_on(b: &crate::board::Board, id: u32, today: u32) -> String {
     let w = waits_on(b, id);
+    if b.needs_ok(id, today) { return if w.is_empty() { "Never starts by itself: it needs your OK".into() } else { format!("Never starts by itself: it needs your OK · waits on {w}") }; }
     match b.held_until(id, today) {
         Some(d) if w.is_empty() => format!("Starts {}", crate::board::date_text(d, today)),
         Some(d) => format!("Starts {} · waits on {w}", crate::board::date_text(d, today)),
@@ -969,19 +997,20 @@ fn task_color(s: crate::board::TaskState) -> Color32 { if s == crate::board::Tas
 
 /// Where the board's steps go, worked out once per frame for the map and the lists.
 struct Parts {
-    /// Step -> 0 done, 1 now (running or waiting for you), 2 next (ready, or it waits only on steps of "now" or on a date), 3 later.
+    /// Step -> 0 done, 1 now (running or waiting for you), 2 next (ready, or it waits only on steps of "now" or on a date), 3 later
+    /// (or held for the user's OK).
     part: HashMap<u32, u8>,
-    /// Waiting step -> the steps it waits on, `true` = a real need (`false` = it only holds a file).
-    waits: HashMap<u32, Vec<(u32, bool)>>,
+    /// Waiting step -> the steps it waits on (it needs them, or they hold a file it edits).
+    waits: HashMap<u32, Vec<u32>>,
 }
-fn parts_of(b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState) -> Parts {
+fn parts_of(b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskState, today: u32) -> Parts {
     use crate::board::TaskState as T;
     let now = |id: u32| !matches!(state(id), T::Done | T::Ready | T::Waiting);
-    let waits: HashMap<u32, Vec<(u32, bool)>> = b.steps.iter().filter(|s| state(s.id) == T::Waiting).map(|s| (s.id, b.waits_list(s.id, |y| b.is_working(y)).into_iter().map(|(y, f)| (y, f.is_none())).collect())).collect();
+    let waits: HashMap<u32, Vec<u32>> = b.steps.iter().filter(|s| state(s.id) == T::Waiting).map(|s| (s.id, b.waits_list(s.id, |y| b.is_working(y)).into_iter().map(|(y, _)| y).collect())).collect();
     let part = b.steps.iter().map(|s| (s.id, match state(s.id) {
         T::Done => 0,
         T::Ready => 2,
-        T::Waiting => if waits[&s.id].iter().all(|w| now(w.0)) { 2 } else { 3 },
+        T::Waiting => if !b.needs_ok(s.id, today) && waits[&s.id].iter().all(|w| now(*w)) { 2 } else { 3 },
         _ => 1,
     })).collect();
     Parts { part, waits }
@@ -990,14 +1019,15 @@ fn parts_of(b: &crate::board::Board, state: &dyn Fn(u32) -> crate::board::TaskSt
 /// The steps the map draws, with their needs. Unless `shown`, the finished ones fold into one station (`board_metro::FOLD`), except
 /// `keep` (a finished step the user clicked). A "now" step (or `keep`) that needs a folded one gets its line from that station. A finished step gets no
 /// line from an open one (it was started anyway or ticked off by hand): that would move it out of "Done", and "Hide" with it.
-fn map_steps(b: &crate::board::Board, part: &HashMap<u32, u8>, shown: bool, keep: Option<u32>) -> Vec<(u32, Vec<u32>)> {
+/// `only` = the steps of the picked plan; a line from another plan's step is left out with that step.
+fn map_steps(b: &crate::board::Board, only: &dyn Fn(u32) -> bool, part: &HashMap<u32, u8>, shown: bool, keep: Option<u32>) -> Vec<(u32, Vec<u32>)> {
     use crate::board_metro::FOLD;
     let part = |id: u32| part.get(&id).copied().unwrap_or(3);
     let hidden = |id: u32| !shown && part(id) == 0 && keep != Some(id);
     let mut out: Vec<(u32, Vec<u32>)> = vec![];
-    if b.steps.iter().any(|s| hidden(s.id)) { out.push((FOLD, vec![])); }
-    for s in b.steps.iter().filter(|s| !hidden(s.id)) {
-        let (folded, mut needs): (Vec<u32>, Vec<u32>) = b.needs(s.id).into_iter().partition(|n| hidden(*n));
+    if b.steps.iter().any(|s| only(s.id) && hidden(s.id)) { out.push((FOLD, vec![])); }
+    for s in b.steps.iter().filter(|s| only(s.id) && !hidden(s.id)) {
+        let (folded, mut needs): (Vec<u32>, Vec<u32>) = b.needs(s.id).into_iter().filter(|n| only(*n)).partition(|n| hidden(*n));
         if part(s.id) == 0 { needs.retain(|n| part(*n) == 0); }
         if !folded.is_empty() && part(s.id) <= 1 { needs.insert(0, FOLD); }
         out.push((s.id, needs));
@@ -1005,15 +1035,15 @@ fn map_steps(b: &crate::board::Board, part: &HashMap<u32, u8>, shown: bool, keep
     crate::board_metro::reduce(&out)
 }
 
-/// What a waiting step waits on, as words: "needs 1.2, 1.3" ("after 1.2" when that one only holds a file), "starts Jun 1" for a date
-/// still to come. Names fewer steps ("needs 1.2 +2") until it `fits`.
-fn wait_words(b: &crate::board::Board, id: u32, waits: &[(u32, bool)], today: u32, fits: &dyn Fn(&str) -> bool) -> String {
+/// What a waiting step waits on, as words: "waits for 1.2, 1.3", "starts Jun 1" for a date still to come, "needs your OK" for one held
+/// for the user. Names fewer steps ("waits for 1.2 +2") until it `fits`.
+fn wait_words(b: &crate::board::Board, id: u32, waits: &[u32], today: u32, fits: &dyn Fn(&str) -> bool) -> String {
+    if b.needs_ok(id, today) { return "needs your OK".into(); }
     if let Some(d) = b.held_until(id, today) { return format!("starts {}", crate::board::date_text(d, today)); }
     if waits.is_empty() { return "waiting".into(); }
-    let word = if waits.iter().any(|w| w.1) { "needs" } else { "after" };
     let text = |n: usize| {
-        let ids = waits[..n].iter().map(|w| b.step_ref(w.0)).collect::<Vec<_>>().join(", ");
-        if n < waits.len() { format!("{word} {ids} +{}", waits.len() - n) } else { format!("{word} {ids}") }
+        let ids = waits[..n].iter().map(|w| b.step_ref(*w)).collect::<Vec<_>>().join(", ");
+        if n < waits.len() { format!("waits for {ids} +{}", waits.len() - n) } else { format!("waits for {ids}") }
     };
     (1..=waits.len()).rev().map(text).find(|t| fits(t)).unwrap_or_else(|| text(1))
 }
@@ -1024,9 +1054,10 @@ fn done_shown_id(path: &str) -> egui::Id { egui::Id::unique(("metro-done-shown",
 /// What the reviewer said was not verified in a ticked step.
 fn unverified<'a>(snap: &'a Snapshot, path: &str, id: u32) -> Option<&'a str> { snap.board_unverified.get(path)?.get(&id).map(String::as_str) }
 
-/// The quiet word at the right end of a step's pill or row, with its colour and font (done: its tokens, or "unverified"). `fits` = the text has room.
+/// The quiet word at the right end of a step's pill or row, with its colour and font (done: its tokens, or "unverified"). `stuck` = the
+/// board stopped on it and no chat is on it. `fits` = the text has room.
 #[allow(clippy::too_many_arguments)]
-fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unverified: bool, pending: bool, held: bool, spent: u64, parts: &Parts, today: u32, fits: &dyn Fn(&str, egui::FontId) -> bool) -> (String, Color32, egui::FontId) {
+fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unverified: bool, pending: bool, stuck: bool, held: bool, spent: u64, parts: &Parts, today: u32, fits: &dyn Fn(&str, egui::FontId) -> bool) -> (String, Color32, egui::FontId) {
     use crate::board::TaskState as T;
     let (plain, strong) = (egui::FontId::proportional(12.0), semibold(12.0));
     match ts {
@@ -1035,22 +1066,33 @@ fn state_word(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, unv
         T::Waiting => (wait_words(b, id, parts.waits.get(&id).map_or(&[], |w| w.as_slice()), today, &|t| fits(t, plain.clone())), *DIM, plain),
         T::Ready => (if held { "held up" } else { "ready" }.into(), *DIM, plain),
         T::Check if pending => ("checking".into(), BUSY, strong),
+        T::Check if stuck => ("stuck".into(), YOU, strong),
         T::NeedsYou => ("asks you".into(), task_color(ts), strong),
         T::Paused => ("hit limit".into(), task_color(ts), strong),
         _ => (task_word(ts).into(), task_color(ts), strong),
     }
 }
 
+/// The plans that get a tab: the ones with work left, and the picked one. None when there would be nothing to choose between.
+fn feature_tabs(b: &crate::board::Board, picked: Option<u32>) -> Vec<&crate::board::Feature> {
+    let open = |s: &&crate::board::Step| s.status != crate::board::Status::Done;
+    let out: Vec<_> = b.features.iter().filter(|f| picked == Some(f.num) || b.steps.iter().filter(open).any(|s| b.feature_of(s.id).is_some_and(|x| x.num == f.num))).collect();
+    let loose = b.steps.iter().filter(open).any(|s| b.feature_of(s.id).is_none());
+    if out.len() + loose as usize >= 2 || picked.is_some() { out } else { vec![] }
+}
+
 /// The list a step is in: "Your turn" and "Ready to start" are the ones with a button.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Sect { Turn, Start, Now, Next, Later, Done }
-/// `pending` = its check or review is under way; `startable` = the user would have to start it (nothing starts it by itself now).
-fn section(ts: crate::board::TaskState, pending: bool, startable: bool, part: u8) -> Sect {
+enum Sect { Turn, Start, Now, Next, Later, Ok, Done }
+/// `pending` = its check or review is under way; `startable` = the user would have to start it (nothing starts it by itself now);
+/// `ok` = it is held for the user's word (`Board::needs_ok`).
+fn section(ts: crate::board::TaskState, pending: bool, startable: bool, ok: bool, part: u8) -> Sect {
     use crate::board::TaskState as T;
     match ts {
         T::Done => Sect::Done,
         T::NeedsYou | T::Failed | T::Check | T::Paused if !pending => Sect::Turn,
         T::Ready if startable => Sect::Start,
+        T::Waiting if ok => Sect::Ok,
         _ => match part { 0 | 1 => Sect::Now, 2 => Sect::Next, _ => Sect::Later },
     }
 }
@@ -1100,15 +1142,16 @@ fn head_chip(ui: &mut egui::Ui, name: &str, count: Option<(usize, usize)>, on: b
     resp
 }
 
-/// Under this inner width the board is lists (`Ui::list_view`) instead of the map.
+/// Under this inner width the board is always lists (`Ui::list_view`), also with the map picked.
 const LISTS_W: f32 = 690.0;
 
 /// The lists' rows in the order they are drawn, as indexes into `b.steps` (empty lists left out), and how many finished steps are folded
 /// away. The fold is the map's (`map_steps`): unless `shown`, a finished step has a row only when it is `keep`, the one the user clicked.
-fn list_rows(b: &crate::board::Board, sect: &dyn Fn(u32) -> Sect, shown: bool, keep: Option<u32>) -> (Vec<(Sect, Vec<usize>)>, usize) {
-    let of = |which: Sect| (0..b.steps.len()).filter(|i| sect(b.steps[*i].id) == which).collect::<Vec<_>>();
-    let mut out: Vec<(Sect, Vec<usize>)> = [Sect::Turn, Sect::Start, Sect::Now, Sect::Next, Sect::Later, Sect::Done].map(|w| (w, of(w))).into();
-    let done = &mut out[5].1;
+/// `only` = the steps of the picked plan.
+fn list_rows(b: &crate::board::Board, only: &dyn Fn(u32) -> bool, sect: &dyn Fn(u32) -> Sect, shown: bool, keep: Option<u32>) -> (Vec<(Sect, Vec<usize>)>, usize) {
+    let of = |which: Sect| (0..b.steps.len()).filter(|i| only(b.steps[*i].id) && sect(b.steps[*i].id) == which).collect::<Vec<_>>();
+    let mut out: Vec<(Sect, Vec<usize>)> = [Sect::Turn, Sect::Start, Sect::Now, Sect::Next, Sect::Later, Sect::Ok, Sect::Done].map(|w| (w, of(w))).into();
+    let done = &mut out[6].1;
     let all = done.len();
     done.retain(|i| shown || keep == Some(b.steps[*i].id));
     let hidden = all - done.len();
@@ -1187,25 +1230,25 @@ mod tests {
     #[test]
     fn done_steps_fold_into_one_station() {
         let (b, st) = board("# Stage 1: A\n## [x] 1. a\nFiles: none\nArea: X\n## [x] 2. b\nNeeds: 1\nFiles: none\nArea: X\n## [~] 3. c\nNeeds: 1, 2\nFiles: none\nArea: X\n## [ ] 4. d\nNeeds: 3\nFiles: none\nArea: X\n## [ ] 5. e\nNeeds: 4\nFiles: none\nArea: X\n## [ ] 6. f\nNeeds: 2\nFiles: none\nArea: X\n", 20261221);
-        let p = super::parts_of(&b, &|id| st[&id]);
+        let p = super::parts_of(&b, &|id| st[&id], 20261221);
         let part = |id: u32| p.part[&id];
         // 4 waits only on a running step: next. 5 waits on a step that hasn't started: later. 6 is ready.
         assert_eq!([part(1), part(2), part(3), part(4), part(5), part(6)], [0, 0, 1, 2, 3, 2]);
         // Two folded needs are one line; a ready step gets none.
-        assert_eq!(super::map_steps(&b, &p.part, false, None), vec![(FOLD, vec![]), (3, vec![FOLD]), (4, vec![3]), (5, vec![4]), (6, vec![])]);
+        assert_eq!(super::map_steps(&b, &|_| true, &p.part, false, None), vec![(FOLD, vec![]), (3, vec![FOLD]), (4, vec![3]), (5, vec![4]), (6, vec![])]);
         // A clicked finished step stays, behind the station.
-        assert_eq!(super::map_steps(&b, &p.part, false, Some(2)), vec![(FOLD, vec![]), (2, vec![FOLD]), (3, vec![2]), (4, vec![3]), (5, vec![4]), (6, vec![2])]);
-        assert_eq!(super::map_steps(&b, &p.part, true, None).len(), 6);
-        assert!(super::map_steps(&b, &p.part, true, None).iter().all(|s| s.0 != FOLD));
+        assert_eq!(super::map_steps(&b, &|_| true, &p.part, false, Some(2)), vec![(FOLD, vec![]), (2, vec![FOLD]), (3, vec![2]), (4, vec![3]), (5, vec![4]), (6, vec![2])]);
+        assert_eq!(super::map_steps(&b, &|_| true, &p.part, true, None).len(), 6);
+        assert!(super::map_steps(&b, &|_| true, &p.part, true, None).iter().all(|s| s.0 != FOLD));
     }
 
     /// A step finished before one it needs (started anyway, or ticked off by hand) stays under "Done": that caption holds "Hide".
     #[test]
     fn a_done_step_that_needs_an_open_one_stays_in_done() {
         let (b, st) = board("# Stage 1: A\n## [~] 1. a\nFiles: none\nArea: X\n## [x] 2. b\nNeeds: 1\nFiles: none\nArea: X\n## [ ] 3. c\nNeeds: 2\nFiles: none\nArea: X\n", 20261221);
-        let p = super::parts_of(&b, &|id| st[&id]);
+        let p = super::parts_of(&b, &|id| st[&id], 20261221);
         for (shown, keep) in [(true, None), (false, Some(2))] {
-            let steps = super::map_steps(&b, &p.part, shown, keep);
+            let steps = super::map_steps(&b, &|_| true, &p.part, shown, keep);
             let m = crate::board_metro::build_fit(&steps, &|id| p.part.get(&id).copied().unwrap_or(0), 900.0);
             assert_eq!(m.parts.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 1, 2]);
             assert_eq!(m.node(2).unwrap().col, 0);
@@ -1215,8 +1258,8 @@ mod tests {
     #[test]
     fn a_finished_board_is_only_the_fold_station() {
         let (b, st) = board("## [x] 1. a\nArea: X\n## [x] 2. b\nArea: X\n", 20261221);
-        let p = super::parts_of(&b, &|id| st[&id]);
-        let steps = super::map_steps(&b, &p.part, false, None);
+        let p = super::parts_of(&b, &|id| st[&id], 20261221);
+        let steps = super::map_steps(&b, &|_| true, &p.part, false, None);
         assert_eq!(steps, vec![(FOLD, vec![])]);
         let m = crate::board_metro::build_fit(&steps, &|id| p.part.get(&id).copied().unwrap_or(0), 900.0);
         assert_eq!((m.nodes.len(), m.nodes[0].id, m.edges.len(), m.parts.len()), (1, FOLD, 0, 1));
@@ -1225,21 +1268,41 @@ mod tests {
     #[test]
     fn wait_words_name_fewer_steps_until_they_fit() {
         let (b, st) = board("# Feature 1: A\n# Stage 1: A\n## [~] 1. a\nFiles: src/a.rs\nArea: X\n## [~] 2. b\nFiles: none\nArea: X\n## [~] 3. c\nFiles: none\nArea: X\n## [ ] 4. d\nNeeds: 1, 2, 3\nFiles: none\nArea: X\n## [ ] 5. e\nFiles: src/a.rs\nArea: X\n## [ ] 6. f\nNot-before: 2099-06-01\nFiles: none\nArea: X\n", 20990101);
-        let p = super::parts_of(&b, &|id| st[&id]);
+        let p = super::parts_of(&b, &|id| st[&id], 20261221);
         let w = |id: u32, max: usize| super::wait_words(&b, id, &p.waits[&id], 20990101, &|t| t.len() <= max);
-        assert_eq!([w(1004, 99), w(1004, 17), w(1004, 3)], ["needs 1.1, 1.2, 1.3", "needs 1.1, 1.2 +1", "needs 1.1 +2"]);
+        assert_eq!([w(1004, 99), w(1004, 21), w(1004, 3)], ["waits for 1.1, 1.2, 1.3", "waits for 1.1, 1.2 +1", "waits for 1.1 +2"]);
         // 5 only waits for a file, 6 only for a date: both are "next".
-        assert_eq!((w(1005, 99), w(1006, 99)), ("after 1.1".to_string(), "starts Jun 1".to_string()));
+        assert_eq!((w(1005, 99), w(1006, 99)), ("waits for 1.1".to_string(), "starts Jun 1".to_string()));
         assert_eq!((p.part[&1005], p.part[&1006]), (2, 2));
     }
 
     #[test]
     fn every_step_is_in_one_list() {
         use {super::{section, Sect as S}, crate::board::TaskState as T};
-        assert_eq!([T::NeedsYou, T::Failed, T::Check, T::Paused].map(|t| section(t, false, false, 1)), [S::Turn; 4]);
-        assert_eq!((section(T::Check, true, false, 1), section(T::Running, false, false, 1)), (S::Now, S::Now));
-        assert_eq!((section(T::Ready, false, true, 2), section(T::Ready, false, false, 2)), (S::Start, S::Next));
-        assert_eq!((section(T::Waiting, false, false, 2), section(T::Waiting, false, false, 3), section(T::Done, false, true, 0)), (S::Next, S::Later, S::Done));
+        assert_eq!([T::NeedsYou, T::Failed, T::Check, T::Paused].map(|t| section(t, false, false, false, 1)), [S::Turn; 4]);
+        assert_eq!((section(T::Check, true, false, false, 1), section(T::Running, false, false, false, 1)), (S::Now, S::Now));
+        assert_eq!((section(T::Ready, false, true, false, 2), section(T::Ready, false, false, false, 2)), (S::Start, S::Next));
+        assert_eq!((section(T::Waiting, false, false, false, 2), section(T::Waiting, false, false, false, 3), section(T::Done, false, true, false, 0)), (S::Next, S::Later, S::Done));
+        // Held for the user's word: its own list, also once its chat runs it is just "now".
+        assert_eq!((section(T::Waiting, false, false, true, 3), section(T::Running, false, false, true, 1)), (S::Ok, S::Now));
+    }
+
+    #[test]
+    fn a_picked_plan_shows_only_its_steps() {
+        use super::{feature_tabs, list_rows, section, Sect as S};
+        let (b, st) = board("# Feature 1: A\n# Stage 1: A\n## [x] 1. a\nFiles: none\nArea: X\n# Feature 2: B\n# Stage 1: A\n## [x] 1. a\nFiles: none\nArea: X\n## [~] 2. b\nNeeds: 1.1\nFiles: none\nArea: X\n# Feature 3: C\n# Stage 1: A\n## [ ] 1. a\nNeeds: 2.2\nFiles: none\nArea: X\n## [ ] 2. b\nNot-before: 2099-01-01\nFiles: none\nArea: X\n", 20261221);
+        let nums = |pick| feature_tabs(&b, pick).iter().map(|f| f.num).collect::<Vec<_>>();
+        // The finished plan has a tab only while it is the picked one.
+        assert_eq!((nums(None), nums(Some(1))), (vec![2, 3], vec![1, 2, 3]));
+        let p = super::parts_of(&b, &|id| st[&id], 20261221);
+        let sect = |id: u32| section(st[&id], false, false, b.needs_ok(id, 20261221), p.part[&id]);
+        assert_eq!(list_rows(&b, &|id| id / 1000 == 3, &sect, false, None), (vec![(S::Next, vec![3]), (S::Ok, vec![4])], 0));
+        assert_eq!(list_rows(&b, &|id| id / 1000 == 2, &sect, false, None), (vec![(S::Now, vec![2])], 1));
+        // On the map a need from another plan leaves with its step.
+        assert_eq!(super::map_steps(&b, &|id| id / 1000 == 3, &p.part, false, None), vec![(3001, vec![]), (3002, vec![])]);
+        // One plan and nothing else open: no tabs.
+        let one = crate::board::parse("## [x] 1. a\nArea: X\n# Feature 1: A\n# Stage 1: A\n## [ ] 1. a\nFiles: none\nArea: X\n");
+        assert!(feature_tabs(&one, None).is_empty());
     }
 
     #[test]
@@ -1247,8 +1310,8 @@ mod tests {
         use super::{list_rows, section, Sect as S};
         let rows = |text: &str, shown: bool, keep: Option<u32>| {
             let (b, st) = board(text, 20261221);
-            let p = super::parts_of(&b, &|id| st[&id]);
-            list_rows(&b, &|id| section(st[&id], false, true, p.part[&id]), shown, keep)
+            let p = super::parts_of(&b, &|id| st[&id], 20261221);
+            list_rows(&b, &|_| true, &|id| section(st[&id], false, true, false, p.part[&id]), shown, keep)
         };
         let t = "# Stage 1: A\n## [x] 1. a\nFiles: none\nArea: X\n## [x] 2. b\nFiles: none\nArea: X\n## [~] 3. c\nFiles: none\nArea: X\n## [ ] 4. d\nNeeds: 3\nFiles: none\nArea: X\n## [ ] 5. e\nNeeds: 4\nFiles: none\nArea: X\n## [ ] 6. f\nNeeds: 2\nFiles: none\nArea: X\n";
         let open = vec![(S::Start, vec![5]), (S::Now, vec![2]), (S::Next, vec![3]), (S::Later, vec![4])];

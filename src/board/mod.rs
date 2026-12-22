@@ -176,6 +176,11 @@ impl Board {
     fn open_deps(&self, id: u32) -> Vec<u32> { self.needs(id).into_iter().filter(|n| !self.step(*n).is_some_and(|x| x.status == Status::Done)).collect() }
     /// The to-do step `id` has a `Not-before:` date after `today` (both yyyymmdd): it waits for that day. -> the date.
     pub fn held_until(&self, id: u32, today: u32) -> Option<u32> { self.step(id).filter(|s| s.status == Status::Todo).and_then(|s| s.not_before).filter(|d| *d > today) }
+    /// The to-do step `id` is held for the user's word, not for a day: its date is the stand-in `HELD_DATE`, or it has a date to come and
+    /// its text starts with "Held:".
+    pub fn needs_ok(&self, id: u32, today: u32) -> bool {
+        self.held_until(id, today).is_some_and(|d| d == HELD_DATE || self.step(id).is_some_and(|s| s.body.trim_start().get(..5).is_some_and(|h| h.eq_ignore_ascii_case("held:"))))
+    }
     /// Everything step `id` needs is done and its date has come: it could start, and (earlier on the board) holds the files it shares.
     fn free_on(&self, id: u32, today: u32) -> bool { self.open_deps(id).is_empty() && self.held_until(id, today).is_none() }
     /// The to-do step `id` and step Y share files (at least one of them has a usable list; an unknown list overlaps everything; two steps without
@@ -244,6 +249,9 @@ pub use selftest::selftest;
 /// The context (tokens) a step should fit in when the board has no `Context-cap:` line. Keep in line with FORMAT's "about 150k".
 #[allow(dead_code)] // for the board view and step prompts, which show the cap
 pub const DEFAULT_CONTEXT_CAP: u64 = 150_000;
+
+/// The `Not-before:` date that means "not before the user says so" (chats write it on a step that needs a decision).
+pub const HELD_DATE: u32 = 2099_01_01;
 
 /// Today's local date as yyyymmdd (what `Not-before:` dates are compared with).
 pub fn local_today() -> u32 {
@@ -761,6 +769,26 @@ Check: x
         assert_eq!(b.steps[1].not_before, None);
         assert!(b.errors.iter().any(|e| e.contains("Step 1.2 has a Not-before: date that can't be read")), "{:?}", b.errors);
         assert!(with_status(&b.raw, 1001, Status::Working).is_err(), "a bad date blocks the board like a bad Needs: id");
+    }
+
+    #[test]
+    fn a_held_step_needs_the_users_ok() {
+        let b = parse("## [ ] 1. a\nNot-before: 2099-01-01\nDo it.\nArea: X\n\n## [ ] 2. b\nHeld: needs the user's word\nNot-before: 2098-05-01\nArea: X\n\n## [ ] 3. c\nNot-before: 2026-12-28\nMeasure.\nArea: X\n\n## [x] 4. d\nNot-before: 2099-01-01\nDo it.\nArea: X\n\n## [ ] 5. e\nHeld: long ago\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        assert_eq!([1, 2, 3, 4, 5].map(|id| b.needs_ok(id, 20261222)), [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_step_the_board_stopped_on_without_a_chat_is_not_shown_running() {
+        use {CheckPhase as P, TaskState as T};
+        let at = |phase| StepCheck { phase, attempt: crate::gate::Attempt::new(None, None), retries: 1, command: String::new(), result: None, at: 0.0 };
+        let paused = at(P::Paused("the retry could not be started".into()));
+        let task = |state, s: Option<&str>| Task { state, session: s.map(str::to_string) };
+        assert_eq!(shown_state(&task(T::Running, None), Some(&paused)), T::Check);
+        // A chat is on it, nothing stopped it, or it isn't running at all: as it is.
+        assert_eq!(shown_state(&task(T::Running, Some("s")), Some(&paused)), T::Running);
+        assert_eq!((shown_state(&task(T::Running, None), None), shown_state(&task(T::Running, None), Some(&at(P::Queued)))), (T::Running, T::Running));
+        assert_eq!(shown_state(&task(T::Done, None), Some(&paused)), T::Done);
     }
 
     #[test]

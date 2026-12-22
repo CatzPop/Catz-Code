@@ -218,6 +218,7 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     match op {
         "start" => {
             if step.status != Status::Todo { return Err(bad("That step is already started or done")); }
+            if bd.needs_ok(id, crate::board::local_today()) { return Err(bad("That step needs your OK: read it and start it on the PC")); }
             { let today = crate::board::local_today(); if let Some(d) = bd.held_until(id, today) { return Err(bad(format!("Starts {} (its Not-before: date)", crate::board::date_text(d, today)))); } }
             { let w = bd.open_needs(id); if !w.is_empty() { return Err(bad(format!("Waits on step {}", w.iter().map(|n| bd.step_ref(*n)).collect::<Vec<_>>().join(", ")))); } }
             if let Some(e) = broken() { return Err(e); }
