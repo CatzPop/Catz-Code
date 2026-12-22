@@ -8,10 +8,10 @@ use crate::util::*;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Most text kept per chat (bytes).
@@ -25,6 +25,9 @@ const INDEX_FILE: &str = "search-index.bin";
 const MAGIC: &[u8; 8] = b"CZSRCH01";
 /// Least time between saves of the index (about 40 MB) while it keeps changing. A start reads again what was appended since the last one.
 const SAVE_EVERY: Duration = Duration::from_secs(12 * 60);
+/// Longest the app's end waits for the last save (see `quit`), and how much earlier the thread gives up, so its temp file is gone by then.
+const QUIT_WAIT: Duration = Duration::from_secs(3);
+const QUIT_SPARE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
@@ -75,12 +78,13 @@ impl Index {
     fn scan(&mut self, root: &Path, tick: impl FnMut(&Index) -> bool) -> bool {
         let mut found = vec![];
         crate::usage::walk(root, &mut found);
-        self.apply(&found, true, tick, |_, _| {})
+        self.apply(&found, true, &OnceLock::new(), tick, |_, _| {})
     }
 
     /// Read what was appended to the files in `found` (path, size, mtime). `full`: `found` lists every transcript, so
     /// offsets of files missing from it are dropped. `grew` hears of each file new bytes were read from (path, mtime).
-    fn apply(&mut self, found: &[(PathBuf, u64, f64)], full: bool, mut tick: impl FnMut(&Index) -> bool, mut grew: impl FnMut(&Path, f64)) -> bool {
+    /// Once `quit_by` is set it stops after the piece being read, also inside a file (the next run goes on from there).
+    fn apply(&mut self, found: &[(PathBuf, u64, f64)], full: bool, quit_by: &OnceLock<Instant>, mut tick: impl FnMut(&Index) -> bool, mut grew: impl FnMut(&Path, f64)) -> bool {
         let mut changed = false;
         for (path, size, mtime) in found {
             let off = self.files.get(path).copied().filter(|o| o <= size).unwrap_or(0);
@@ -106,7 +110,7 @@ impl Index {
                         chat.text.push('\n');
                     }
                 }
-                chat.text.len() < CAP
+                chat.text.len() < CAP && quit_by.get().is_none()
             });
             let Some(new_off) = read else { continue };
             grew(path, *mtime);
@@ -128,14 +132,17 @@ impl Index {
     }
 
     /// `scan` for the worker: `feed` says which transcripts to look at (a full walk only about once a minute).
-    fn scan_feed(&mut self, root: &Path, feed: &mut crate::usage::ChangeFeed, tick: impl FnMut(&Index) -> bool) -> bool {
+    fn scan_feed(&mut self, root: &Path, feed: &mut crate::usage::ChangeFeed, quit_by: &OnceLock<Instant>, tick: impl FnMut(&Index) -> bool) -> bool {
         let p = feed.pass(root);
         for g in &p.gone { if self.files.remove(g).is_some() { self.dirty.set(true); } }
-        self.apply(&p.files, p.full, tick, |f, m| feed.grew(f, m))
+        self.apply(&p.files, p.full, quit_by, tick, |f, m| feed.grew(f, m))
     }
 
     /// Write the index to `path` (streamed to a per-process temp file, then renamed over). False when it failed.
-    fn save(&self, path: &Path) -> bool {
+    fn save(&self, path: &Path) -> bool { self.save_by(path, None) }
+    /// `save` that gives up (and removes its temp file) when it isn't done writing at `by`.
+    fn save_by(&self, path: &Path, by: Option<Instant>) -> bool {
+        let in_time = || if by.is_some_and(|t| Instant::now() >= t) { Err(std::io::Error::from(std::io::ErrorKind::TimedOut)) } else { Ok(()) };
         let tmp = tmp_for(path);
         let done = (|| -> std::io::Result<()> {
             let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
@@ -144,12 +151,14 @@ impl Index {
             for (p, off) in &self.files { put(&mut w, p.to_string_lossy().as_bytes())?; w.write_all(&off.to_le_bytes())?; }
             w.write_all(&(self.chats.len() as u32).to_le_bytes())?;
             for (id, c) in &self.chats {
+                in_time()?;
                 put(&mut w, id.as_bytes())?;
                 put(&mut w, c.project.as_bytes())?;
                 w.write_all(&c.time.to_le_bytes())?;
                 put(&mut w, c.text.as_bytes())?;
             }
             w.flush()?;
+            in_time()?;
             w.get_ref().sync_all() // on the disk before the rename: a power cut must not leave NUL bytes under the real name
         })();
         if done.is_err() || fs::rename(&tmp, path).is_err() { let _ = fs::remove_file(&tmp); return false; }
@@ -158,13 +167,8 @@ impl Index {
     }
 
     /// Read a saved index. Empty when there is none; a file that won't parse is moved aside (not overwritten, not under PASSIVE).
-    fn load(path: &Path) -> Index {
-        let Ok(f) = fs::File::open(path) else { return Index::default() };
-        read_index(&mut BufReader::with_capacity(1 << 20, f)).unwrap_or_else(|| {
-            if !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { let _ = fs::rename(path, path.with_extension(format!("bad-{}.bin", now_ms() as u64))); }
-            Index::default()
-        })
-    }
+    /// `Err` = it is there but can't be read now: it still holds chats whose transcripts are gone, so nothing may be saved over it.
+    fn load(path: &Path, tries: u32) -> Result<Index, String> { Ok(load_saved_as(path, tries, passive(), |b| read_index(&mut &b[..]))?.unwrap_or_default()) }
 
     /// Chats containing every word of `q`, newest first; the snippet is around the last match of the first word.
     fn search(&self, q: &str) -> Vec<Hit> {
@@ -182,6 +186,8 @@ impl Index {
         hits
     }
 }
+
+fn passive() -> bool { crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) }
 
 fn put(w: &mut impl Write, b: &[u8]) -> std::io::Result<()> { w.write_all(&(b.len() as u32).to_le_bytes())?; w.write_all(b) }
 fn get_u32(r: &mut impl Read) -> Option<u32> { let mut b = [0u8; 4]; r.read_exact(&mut b).ok()?; Some(u32::from_le_bytes(b)) }
@@ -223,36 +229,69 @@ fn snippet(text: &str, pos: usize, len: usize) -> String {
 
 /// Handle to a search thread. Every handle has its own query and results; handles from `start` share one thread and one
 /// index (the PC and the phone used to load the index twice).
-pub struct Search { tx: Sender<Ask>, res: Arc<Mutex<Results>> }
+pub struct Search { link: Link, res: Arc<Mutex<Results>> }
 
-/// A query from one handle: its text and where that handle's answer goes.
-type Ask = (Arc<Mutex<Results>>, String);
+enum Ask {
+    /// A query from one handle: where that handle's answer goes and its text.
+    Query(Arc<Mutex<Results>>, String),
+    /// The app ends: save the index, say whether it is saved, stop.
+    Quit(Sender<bool>),
+}
+
+/// The way to one search thread.
+#[derive(Clone)]
+struct Link { tx: Sender<Ask>, /** when the app stops waiting for the last save; set = a scan under way stops early */ quit_by: Arc<OnceLock<Instant>> }
+
+/// The thread every handle from `Search::start` shares.
+static SHARED: OnceLock<Link> = OnceLock::new();
+
+/// The app ends: have the shared thread save its index now. None = there is nothing to wait for (no search ran, a `PASSIVE` copy, or
+/// it already stopped). Asked twice (`Backend::shutdown` runs twice on some ways out), both wait until the same moment.
+pub fn quit() -> Option<Quitting> { if passive() { return None; } SHARED.get()?.quit(QUIT_WAIT) }
+
+/// A last save under way.
+#[must_use]
+pub struct Quitting { done: Receiver<bool>, by: Instant }
+impl Quitting {
+    /// Wait for it, a few seconds at most. false = not saved.
+    pub fn wait(self) -> bool { self.done.recv_timeout(self.by.saturating_duration_since(Instant::now())).unwrap_or(false) }
+}
+
+impl Link {
+    fn quit(&self, max: Duration) -> Option<Quitting> {
+        let by = *self.quit_by.get_or_init(|| Instant::now() + max);
+        let (tx, done) = channel();
+        self.tx.send(Ask::Quit(tx)).ok()?;
+        Some(Quitting { done, by })
+    }
+}
 
 impl Search {
     /// Index `~/.claude/projects`, keeping the index in the data folder between runs. The thread starts with the first handle.
     pub fn start() -> Search {
-        static TX: std::sync::OnceLock<Mutex<Sender<Ask>>> = std::sync::OnceLock::new();
-        let tx = TX.get_or_init(|| Mutex::new(spawn(projects_dir(), Some(data_dir().join(INDEX_FILE))))).lock().unwrap().clone();
-        Search { tx, res: Arc::new(Mutex::new(Results::default())) }
+        let link = SHARED.get_or_init(|| spawn(projects_dir(), Some(data_dir().join(INDEX_FILE)))).clone();
+        Search { link, res: Arc::new(Mutex::new(Results::default())) }
     }
 
     /// Index `root` without saving anything (tests).
     pub fn start_at(root: PathBuf) -> Search { Search::start_with(root, None) }
 
     /// Index `root` in a thread of its own; with `store`, load the saved index from there first and save it back while it changes.
-    pub fn start_with(root: PathBuf, store: Option<PathBuf>) -> Search { Search { tx: spawn(root, store), res: Arc::new(Mutex::new(Results::default())) } }
+    pub fn start_with(root: PathBuf, store: Option<PathBuf>) -> Search { Search { link: spawn(root, store), res: Arc::new(Mutex::new(Results::default())) } }
 
     /// Ask for a search; the answer shows up in `results()` shortly. An empty text clears the hits.
-    pub fn query(&self, text: &str) { let _ = self.tx.send((self.res.clone(), text.to_string())); }
+    pub fn query(&self, text: &str) { let _ = self.link.tx.send(Ask::Query(self.res.clone(), text.to_string())); }
 
     /// The latest hits (a copy; the lock is only held for the clone).
     pub fn results(&self) -> Results { self.res.lock().map(|r| r.clone()).unwrap_or_default() }
 }
 
-fn spawn(root: PathBuf, store: Option<PathBuf>) -> Sender<Ask> {
+fn spawn(root: PathBuf, store: Option<PathBuf>) -> Link {
     let (tx, rx) = channel::<Ask>();
-    std::thread::Builder::new().name("search".into()).spawn(move || worker(root, store, rx)).ok();
-    tx
+    let link = Link { tx, quit_by: Arc::default() };
+    let quit_by = link.quit_by.clone();
+    std::thread::Builder::new().name("search".into()).spawn(move || worker(root, store, &quit_by, rx)).ok();
+    link
 }
 
 fn publish(res: &Arc<Mutex<Results>>, idx: &Index, q: &str, ready: bool) {
@@ -260,15 +299,16 @@ fn publish(res: &Arc<Mutex<Results>>, idx: &Index, q: &str, ready: bool) {
     if let Ok(mut r) = res.lock() { *r = Results { query: q.to_string(), hits, ready }; }
 }
 
-/// The handles that asked, each with its latest query (one entry per handle).
+/// The handles that asked, each with its latest query (one entry per handle), and who waits for the last save.
 #[derive(Default)]
-struct Clients(Vec<(Arc<Mutex<Results>>, String)>);
+struct Clients(Vec<(Arc<Mutex<Results>>, String)>, Vec<Sender<bool>>);
 
 impl Clients {
     /// Take `first` and every waiting query and answer each handle that asked (its newest query only).
     fn answer(&mut self, first: Option<Ask>, rx: &Receiver<Ask>, idx: &Index, ready: bool) {
         let mut asked: Vec<Arc<Mutex<Results>>> = vec![];
-        for (res, q) in first.into_iter().chain(rx.try_iter()) {
+        for ask in first.into_iter().chain(rx.try_iter()) {
+            let (res, q) = match ask { Ask::Query(res, q) => (res, q), Ask::Quit(done) => { self.1.push(done); continue; } };
             if !asked.iter().any(|a| Arc::ptr_eq(a, &res)) { asked.push(res.clone()); }
             // A handle that was dropped (only the worker still holds its results) needs no answers.
             self.0.retain(|(r, _)| Arc::strong_count(r) > 1 && !Arc::ptr_eq(r, &res));
@@ -279,36 +319,83 @@ impl Clients {
     fn publish_all(&self, idx: &Index, ready: bool) { for (res, q) in &self.0 { publish(res, idx, q, ready); } }
 }
 
-fn worker(root: PathBuf, store: Option<PathBuf>, rx: Receiver<Ask>) {
+/// A saved index that couldn't be read at the start: tried again now and then. Until then the thread works from the transcripts alone
+/// and saves nothing.
+struct Late { path: PathBuf, next: Instant, wait: Duration, got: Option<Index> }
+impl Late {
+    fn new(path: PathBuf) -> Late { let wait = Duration::from_secs(1); Late { path, next: Instant::now() + wait, wait, got: None } }
+    /// It could be read (now or before).
+    fn ready(&mut self) -> bool {
+        if self.got.is_none() && Instant::now() >= self.next {
+            self.got = Index::load(&self.path, 1).ok();
+            self.wait = (self.wait * 2).min(Duration::from_secs(30));
+            self.next = Instant::now() + self.wait;
+        }
+        self.got.is_some()
+    }
+}
+
+fn worker(root: PathBuf, store: Option<PathBuf>, quit_by: &OnceLock<Instant>, rx: Receiver<Ask>) {
     background_priority();
-    let mut idx = store.as_deref().map(Index::load).unwrap_or_default();
+    let (mut idx, mut late) = (Index::default(), None);
+    if let Some(p) = &store {
+        match Index::load(p, LOAD_TRIES) { Ok(i) => idx = i, Err(e) => { eprintln!("{e} (trying again)"); late = Some(Late::new(p.clone())); } }
+    }
     let mut clients = Clients::default();
     let mut ready = false;
     let mut last_save = Instant::now();
     let mut feed = crate::usage::ChangeFeed::new("search-watch");
     // Saves are skipped in a no-tokens copy (it shares the data folder with the running dashboard).
     let save = |i: &Index, last: &mut Instant| {
-        if let Some(p) = &store { if i.dirty.get() && last.elapsed() >= SAVE_EVERY && !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { i.save(p); *last = Instant::now(); } }
+        if let Some(p) = &store { if i.dirty.get() && last.elapsed() >= SAVE_EVERY && !passive() { i.save(p); *last = Instant::now(); } }
     };
     // A loaded index can answer a query at once, before the scan of what was appended.
     clients.answer(None, &rx, &idx, false);
     loop {
+        if late.as_mut().is_some_and(Late::ready) {
+            // It takes the place of what was gathered meanwhile: the next scan reads that again from its offsets.
+            idx = late.take().and_then(|l| l.got).unwrap_or_default();
+            feed = crate::usage::ChangeFeed::new("search-watch");
+            ready = false;
+            clients.publish_all(&idx, false);
+        }
         // Scan; between files, answer newer queries so they aren't stuck behind the first full read.
-        let changed = idx.scan_feed(&root, &mut feed, |i| {
-            clients.answer(None, &rx, i, false);
-            save(i, &mut last_save);
-            false
-        });
-        save(&idx, &mut last_save);
-        let first = !ready;
-        ready = true;
-        if changed || first { clients.publish_all(&idx, true); }
-        match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(ask) => clients.answer(Some(ask), &rx, &idx, ready),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        if quit_by.get().is_none() {
+            let changed = idx.scan_feed(&root, &mut feed, quit_by, |i| {
+                clients.answer(None, &rx, i, false);
+                match &mut late { Some(l) => if l.ready() { return true; }, None => save(i, &mut last_save) }
+                quit_by.get().is_some()
+            });
+            if late.as_ref().is_some_and(|l| l.got.is_some()) { continue; }
+            if quit_by.get().is_none() {
+                if late.is_none() { save(&idx, &mut last_save); }
+                let first = !ready;
+                ready = true;
+                if changed || first { clients.publish_all(&idx, true); }
+            }
+        }
+        if clients.1.is_empty() {
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(ask) => clients.answer(Some(ask), &rx, &idx, ready),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        if !clients.1.is_empty() {
+            normal_priority();
+            let saved = match &store {
+                Some(p) if idx.dirty.get() => late.is_none() && !passive() && idx.save_by(p, quit_by.get().map(|t| *t - QUIT_SPARE)),
+                _ => true,
+            };
+            for done in &clients.1 { let _ = done.send(saved); }
+            return;
         }
     }
+}
+
+/// Undo `background_priority` (its slow disk access would hold up the app's end).
+fn normal_priority() {
+    #[cfg(windows)] unsafe { use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END}; SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END); }
 }
 
 #[cfg(test)]
@@ -395,7 +482,7 @@ mod tests {
         let mut i = Index::default();
         i.scan(&d.join("p"), |_| false);
         assert!(i.dirty.get() && i.save(&store) && !i.dirty.get());
-        let mut j = Index::load(&store);
+        let mut j = Index::load(&store, 1).unwrap();
         assert_eq!(j.search("wombat").len(), 1);
         assert_eq!(j.search("wombat")[0].project, "proj");
         assert!(!j.scan(&d.join("p"), |_| false), "nothing appended, nothing read");
@@ -413,12 +500,12 @@ mod tests {
         let d = tmp("f");
         let store = d.join("search-index.bin");
         fs::write(&store, b"CZSRCH01   junk").unwrap();
-        let i = Index::load(&store);
+        let i = Index::load(&store, 1).unwrap();
         assert!(i.chats.is_empty() && i.files.is_empty());
         assert!(!store.exists(), "the bad file is not left to be overwritten");
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
         // a missing file is simply empty
-        assert!(Index::load(&d.join("none.bin")).chats.is_empty());
+        assert!(Index::load(&d.join("none.bin"), 1).unwrap().chats.is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -437,7 +524,7 @@ mod tests {
         println!("save {:?}: {} MB file", t.elapsed(), fs::metadata(&store).unwrap().len() >> 20);
         drop(i);
         let t = Instant::now();
-        let mut j = Index::load(&store);
+        let mut j = Index::load(&store, 1).unwrap();
         println!("load {:?}: {} chats", t.elapsed(), j.chats.len());
         let t = Instant::now();
         j.scan(&projects_dir(), |_| false);
@@ -457,7 +544,7 @@ mod tests {
         let mut i = Index::default();
         let mut feed = crate::usage::ChangeFeed::new("search-watch");
         let t = Instant::now();
-        i.scan_feed(&root, &mut feed, |_| false);
+        i.scan_feed(&root, &mut feed, &OnceLock::new(), |_| false);
         println!("cold scan {:?}: {} chats", t.elapsed(), i.chats.len());
         let n = 20;
         let (t, c) = (Instant::now(), thread_cpu());
@@ -467,7 +554,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(30);
         while Instant::now() < end {
             std::thread::sleep(Duration::from_millis(500));
-            let t = Instant::now(); i.scan_feed(&root, &mut feed, |_| false); took += t.elapsed(); k += 1;
+            let t = Instant::now(); i.scan_feed(&root, &mut feed, &OnceLock::new(), |_| false); took += t.elapsed(); k += 1;
         }
         println!("after (watched) pass {:?} avg over {k} passes, thread CPU {:.3} ms avg", took / k, (thread_cpu() - c) * 1e3 / k as f64);
     }
@@ -485,7 +572,7 @@ mod tests {
         fs::write(&a, user("first koala", "2026-01-01T00:00:00Z") + &user("later otter", "2026-01-02T00:00:00Z")).unwrap();
         let md = fs::metadata(&a).unwrap();
         let mut grown = vec![];
-        assert!(i.apply(&[(a.clone(), md.len(), mtime_ms(&md))], false, |_| false, |p, _| grown.push(p.to_path_buf())));
+        assert!(i.apply(&[(a.clone(), md.len(), mtime_ms(&md))], false, &OnceLock::new(), |_| false, |p, _| grown.push(p.to_path_buf())));
         assert_eq!(grown, [a.clone()]);
         assert_eq!(i.search("otter").len(), 1);
         assert!(i.files.contains_key(&b), "an unlisted file keeps its offset");
@@ -503,18 +590,118 @@ mod tests {
         fs::write(&a, user("first koala", "2026-01-01T00:00:00Z")).unwrap();
         let mut i = Index::default();
         let mut feed = crate::usage::ChangeFeed::new("search-watch");
-        assert!(i.scan_feed(&d, &mut feed, |_| false));
+        assert!(i.scan_feed(&d, &mut feed, &OnceLock::new(), |_| false));
         fs::create_dir_all(d.join("q")).unwrap();
         fs::write(d.join("q/new.jsonl"), user("fresh lemur", "2026-01-03T00:00:00Z")).unwrap();
         { use std::io::Write; fs::OpenOptions::new().append(true).open(&a).unwrap().write_all(user("added gecko", "2026-01-02T00:00:00Z").as_bytes()).unwrap(); }
         let end = Instant::now() + Duration::from_secs(10);
         while (i.search("lemur").is_empty() || i.search("gecko").is_empty()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
-            i.scan_feed(&d, &mut feed, |_| false);
+            i.scan_feed(&d, &mut feed, &OnceLock::new(), |_| false);
         }
         assert_eq!((i.search("lemur").len(), i.search("gecko").len()), (1, 1));
         assert_eq!(feed.full_walks(), 1, "found without another walk");
         drop(feed);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn wait_for(s: &Search, q: &str, ok: impl Fn(&Results) -> bool) -> Results {
+        s.query(q);
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = s.results();
+            if (r.query == q && ok(&r)) || Instant::now() > end { return r; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The app ends: the index is saved at once, not at the next `SAVE_EVERY`, and the thread stops.
+    #[test]
+    fn quit_saves_the_index() {
+        let d = tmp("q");
+        fs::create_dir_all(d.join("p")).unwrap();
+        fs::write(d.join("p/a.jsonl"), user("quitting Ocelot", "2026-01-01T00:00:00Z")).unwrap();
+        let store = d.join("search-index.bin");
+        let s = Search::start_with(d.join("p"), Some(store.clone()));
+        assert_eq!(wait_for(&s, "ocelot", |r| r.ready && r.hits.len() == 1).hits.len(), 1);
+        assert!(!store.exists(), "not saved on its own yet");
+        let t = Instant::now();
+        assert!(s.link.quit(Duration::from_secs(60)).unwrap().wait());
+        assert!(t.elapsed() < Duration::from_secs(30), "answered, not timed out");
+        let i = Index::load(&store, 1).unwrap();
+        assert_eq!((i.search("ocelot").len(), i.files.len()), (1, 1));
+        // The second `Backend::shutdown` has nothing to wait for any more (or hears that the thread ended).
+        let t = Instant::now();
+        if let Some(q) = s.link.quit(Duration::from_secs(60)) { q.wait(); }
+        assert!(t.elapsed() < Duration::from_secs(30));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A save that can't be done in time leaves the old file and no temp file.
+    #[test]
+    fn save_out_of_time_leaves_the_old_file() {
+        let d = tmp("r");
+        let store = d.join("search-index.bin");
+        let mut i = Index::default();
+        i.chats.insert("old".into(), Chat { text: "first lynx".into(), ..Default::default() });
+        assert!(i.save(&store));
+        i.chats.insert("new".into(), Chat { text: "second lynx".into(), ..Default::default() });
+        assert!(!i.save_by(&store, Some(Instant::now())));
+        assert_eq!((Index::load(&store, 1).unwrap().search("lynx").len(), fs::read_dir(&d).unwrap().count()), (1, 1));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Once the app ends, a scan stops inside a long file; what it read counts, and the next scan goes on from there.
+    #[test]
+    fn scan_stops_early_when_the_app_ends() {
+        let d = tmp("s");
+        let f = d.join("long.jsonl");
+        let mut text = user("early Heron", "2026-01-01T00:00:00Z");
+        text.push_str(&format!("{}\n", "x".repeat(1023)).repeat(17 << 10)); // more than one piece (16 MB)
+        text.push_str(&user("later Stork", "2026-01-02T00:00:00Z"));
+        fs::write(&f, &text).unwrap();
+        fs::write(d.join("other.jsonl"), user("other Crane", "2026-01-01T00:00:00Z")).unwrap();
+        let found = [(f.clone(), text.len() as u64, 0.0), (d.join("other.jsonl"), fs::metadata(d.join("other.jsonl")).unwrap().len(), 0.0)];
+        let quit_by = OnceLock::from(Instant::now());
+        let mut i = Index::default();
+        assert!(i.apply(&found, true, &quit_by, |_| quit_by.get().is_some(), |_, _| {}));
+        assert_eq!((i.search("heron").len(), i.search("stork").len(), i.search("crane").len()), (1, 0, 0));
+        assert!(i.files[&f] < text.len() as u64);
+        assert!(i.apply(&found, true, &OnceLock::new(), |_| false, |_, _| {}));
+        assert_eq!((i.search("stork").len(), i.search("crane").len(), i.chats["long"].text.matches("heron").count()), (1, 1, 1));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A saved index another program holds open is not an empty one: nothing is saved over it, and it counts once it can be read.
+    #[cfg(windows)]
+    #[test]
+    fn locked_index_is_kept_and_read_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tmp("l");
+        fs::create_dir_all(d.join("p")).unwrap();
+        fs::write(d.join("p/new.jsonl"), user("fresh Badger", "2026-01-02T00:00:00Z")).unwrap();
+        let store = d.join("search-index.bin");
+        let mut old = Index::default();
+        old.chats.insert("gone".into(), Chat { text: "deleted transcript badger".into(), time: 1.0, ..Default::default() });
+        assert!(old.save(&store));
+        let bytes = fs::read(&store).unwrap();
+        // 4 = FILE_SHARE_DELETE: it can't be read, but a save would get through.
+        let lock = || fs::OpenOptions::new().read(true).share_mode(4).open(&store).unwrap();
+        let held = lock();
+        assert!(Index::load(&store, 1).is_err());
+        let s = Search::start_with(d.join("p"), Some(store.clone()));
+        assert_eq!(wait_for(&s, "badger", |r| r.ready && r.hits.len() == 1).hits.len(), 1, "the transcripts are searched meanwhile");
+        assert!(!s.link.quit(Duration::from_secs(60)).unwrap().wait(), "not saved");
+        drop(held);
+        assert_eq!(fs::read(&store).unwrap(), bytes);
+        // Free again while the thread runs: the old chat is back, and the save has both.
+        let held = lock();
+        let s = Search::start_with(d.join("p"), Some(store.clone()));
+        assert_eq!(wait_for(&s, "badger", |r| r.ready && r.hits.len() == 1).hits.len(), 1);
+        drop(held);
+        assert_eq!(wait_for(&s, "badger", |r| r.ready && r.hits.len() == 2).hits.len(), 2);
+        assert!(s.link.quit(Duration::from_secs(60)).unwrap().wait());
+        assert_eq!(Index::load(&store, 1).unwrap().search("badger").len(), 2);
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -550,7 +737,7 @@ mod tests {
         fs::write(d.join("p/a.jsonl"), user("alpha lion", "2026-01-01T00:00:00Z")).unwrap();
         fs::write(d.join("p/b.jsonl"), user("beta tiger", "2026-01-02T00:00:00Z")).unwrap();
         let pc = Search::start_at(d.clone());
-        let phone = Search { tx: pc.tx.clone(), res: Arc::new(Mutex::new(Results::default())) };
+        let phone = Search { link: pc.link.clone(), res: Arc::new(Mutex::new(Results::default())) };
         pc.query("lion");
         phone.query("tiger");
         let done = |s: &Search, q: &str, id: &str| { let r = s.results(); r.query == q && r.ready && r.hits.len() == 1 && r.hits[0].chat_id == id };

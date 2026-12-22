@@ -64,6 +64,10 @@ pub const LOAD_TRIES: u32 = 4;
 /// program, or damaged and not movable): never take that for an empty file, the next save would wipe it. A damaged one is moved aside
 /// (`<name>.bad-<ms>.json`) and then counts as none; a `passive` copy moves nothing.
 pub fn load_saved(p: &Path, tries: u32, passive: bool) -> Result<Option<Value>, String> {
+    load_saved_as(p, tries, passive, |b| serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b)).ok().filter(Value::is_object))
+}
+/// `load_saved` for a file of any format: `parse` gives None for a damaged one.
+pub fn load_saved_as<T>(p: &Path, tries: u32, passive: bool, parse: impl FnOnce(&[u8]) -> Option<T>) -> Result<Option<T>, String> {
     let mut left = tries.max(1);
     let bytes = loop { // bytes, not text: bad UTF-8 is damage, not a file that can't be read now
         match fs::read(p) {
@@ -73,9 +77,9 @@ pub fn load_saved(p: &Path, tries: u32, passive: bool) -> Result<Option<Value>, 
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    if let Ok(v @ Value::Object(_)) = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)) { return Ok(Some(v)); }
+    if let Some(v) = parse(&bytes) { return Ok(Some(v)); }
     if passive { return Err(format!("{} is damaged", p.display())); }
-    let bad = p.with_extension(format!("bad-{}.json", now_ms() as u64));
+    let bad = p.with_extension(format!("bad-{}.{}", now_ms() as u64, p.extension().unwrap_or_default().to_string_lossy()));
     fs::rename(p, &bad).map_err(|e| format!("{} is damaged and can't be moved aside: {e}", p.display()))?;
     eprintln!("{} is damaged, kept as {}", p.display(), bad.display());
     Ok(None)

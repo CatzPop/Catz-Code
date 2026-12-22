@@ -12,6 +12,7 @@ use crate::util::*;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -39,27 +40,45 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Why the last start failed (shown in the Phone menu), cleared on success.
 static LAST_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// The secret the running (or last) server checks: the QR page must use that one, also when it couldn't be saved.
+static SERVING: Mutex<Option<Arc<String>>> = Mutex::new(None);
 
 fn token_file() -> std::path::PathBuf { data_dir().join("phone.json") }
 
-/// The secret in the phone link, made once and kept so a home-screen bookmark keeps working.
-pub fn token() -> String {
-    if let Some(t) = read_json(&token_file()).and_then(|v| vstr(&v, "token").map(str::to_string)) {
-        if t.len() >= 16 && t.chars().all(|c| c.is_ascii_alphanumeric()) { return t; }
+/// The secret in the phone link, made once and kept so a home-screen bookmark keeps working. An error when the saved one can't be
+/// read now: a new one would lock the paired phones out.
+fn token_in(file: &Path, passive: bool) -> Result<String, String> {
+    // Damaged: left where it is, only the user's own switch (`set_file_key`) moves it aside.
+    let saved = load_saved(file, LOAD_TRIES, true)?;
+    if let Some(t) = saved.as_ref().and_then(|v| vstr(v, "token")) {
+        if t.len() >= 16 && t.chars().all(|c| c.is_ascii_alphanumeric()) { return Ok(t.to_string()); }
     }
     let t = format!("{}{}", new_uuid(), new_uuid()).replace('-', "").chars().take(32).collect::<String>();
-    set_file_key("token", json!(t));
-    t
+    if !passive { if let Err(e) = set_file_key(file, "token", json!(t)) { eprintln!("Phone view: the new link works only until the app ends: {e}"); } }
+    Ok(t)
 }
 
-fn set_file_key(k: &str, v: Value) {
-    let mut f = read_json(&token_file()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+/// Set one key of `phone.json` and keep the others. A file that can't be read now is left alone (error); a damaged one is moved aside.
+fn set_file_key(file: &Path, k: &str, v: Value) -> Result<(), String> {
+    static WRITE: Mutex<()> = Mutex::new(()); // held over the whole read-change-write
+    let _w = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = load_saved(file, LOAD_TRIES, false)?.unwrap_or_else(|| json!({}));
     f[k] = v;
-    write_json(&token_file(), &f);
+    let text = serde_json::to_string_pretty(&f).map_err(|e| e.to_string())?;
+    write_atomic(file, text.as_bytes()).map_err(|e| format!("{} can't be written: {e}", file.display()))
 }
 
-/// Whether the phone server should run (saved, so it stays off across restarts if you turned it off). Default on.
-pub fn enabled_pref() -> bool { read_json(&token_file()).and_then(|v| v.get("enabled").and_then(Value::as_bool)).unwrap_or(true) }
+/// Whether the phone server should run (saved, so it stays off across restarts if you turned it off). On when nothing was ever saved;
+/// off when what was saved can't be read (the user may have turned it off), then the Phone menu says why.
+pub fn enabled_pref() -> bool {
+    enabled_in(&token_file()).unwrap_or_else(|e| { let e = format!("The phone server stays off: {e}"); eprintln!("{e}"); *LAST_ERR.lock().unwrap() = Some(e); false })
+}
+fn enabled_in(file: &Path) -> Result<bool, String> {
+    match load_saved(file, LOAD_TRIES, true)?.and_then(|mut v| v.get_mut("enabled").map(Value::take)) {
+        None => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| format!("\"enabled\" in {} is not true or false", file.display())),
+    }
+}
 
 /// Is the phone server listening right now?
 pub fn running() -> bool { RUNNING.load(Ordering::SeqCst) }
@@ -71,10 +90,16 @@ pub fn stop() {
     RUNNING.store(false, Ordering::SeqCst);
 }
 
-/// Turn the real (Wi-Fi) phone server on or off and remember the choice.
+/// Turn the real (Wi-Fi) phone server on or off and remember the choice. It is switched also when that can't be saved (then an error).
 pub fn set_enabled(b: &Arc<Backend>, on: bool) -> Result<(), String> {
-    set_file_key("enabled", json!(on));
-    if on { start(b.clone(), Ipv4Addr::UNSPECIFIED, PORT) } else { stop(); Ok(()) }
+    if !on { return switch_off(&token_file()); }
+    let saved = set_file_key(&token_file(), "enabled", json!(true));
+    start(b.clone(), Ipv4Addr::UNSPECIFIED, PORT)?;
+    saved.map_err(|e| format!("The phone server is on, but that couldn't be saved: {e}"))
+}
+fn switch_off(file: &Path) -> Result<(), String> {
+    stop();
+    set_file_key(file, "enabled", json!(false)).map_err(|e| format!("The phone server is off, but that couldn't be saved, so it may be on again after a restart: {e}"))
 }
 
 /// This PC's address on the local network (the UDP "connect" sends nothing; it just picks the outgoing interface).
@@ -105,7 +130,8 @@ pub fn open_pair_page(port: u16) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (verb, url) = (w("open"), w(&pair_url(port, &token())));
+    let Some(token) = SERVING.lock().unwrap().clone() else { return }; // the page comes from the server: nothing to open before it ran
+    let (verb, url) = (w("open"), w(&pair_url(port, &token)));
     let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
     if (r as isize) <= 32 { eprintln!("Phone view: ShellExecuteW failed ({})", r as isize); }
 }
@@ -127,10 +153,70 @@ mod peer_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod saved_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    struct Dir(std::path::PathBuf);
+    impl Dir {
+        fn new(tag: &str) -> Dir { let d = std::env::temp_dir().join(format!("catz-phone-{tag}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); Dir(d) }
+        fn file(&self) -> std::path::PathBuf { self.0.join("phone.json") }
+        fn count(&self) -> usize { std::fs::read_dir(&self.0).unwrap().count() }
+    }
+    impl Drop for Dir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    const TOKEN: &str = "abcdefgh12345678";
+    /// It can't be read, but a write over it would get through (4 = FILE_SHARE_DELETE).
+    fn lock(f: &Path) -> std::fs::File { std::fs::OpenOptions::new().read(true).share_mode(4).open(f).unwrap() }
+
+    #[test]
+    fn missing_file_is_on_with_a_new_kept_token() {
+        let d = Dir::new("missing");
+        let f = d.file();
+        assert_eq!(enabled_in(&f), Ok(true));
+        assert!(token_in(&f, true).is_ok() && !f.exists(), "a passive copy saves nothing");
+        let t = token_in(&f, false).unwrap();
+        assert_eq!((t.len(), token_in(&f, false)), (32, Ok(t.clone())));
+        assert_eq!(enabled_in(&f), Ok(true), "a file with only the token was never switched off");
+    }
+
+    /// The one test here that touches the server's state (`RUNNING`).
+    #[test]
+    fn locked_file_is_off_and_keeps_its_token() {
+        let d = Dir::new("locked");
+        let f = d.file();
+        let saved = json!({ "token": TOKEN, "enabled": true, "notify": { "url": "x" } }).to_string();
+        std::fs::write(&f, &saved).unwrap();
+        let held = lock(&f);
+        assert!(enabled_in(&f).is_err() && token_in(&f, false).is_err() && set_file_key(&f, "enabled", json!(true)).is_err());
+        RUNNING.store(true, Ordering::SeqCst);
+        assert!(switch_off(&f).is_err(), "not saved: the user hears of it");
+        assert!(!running(), "but it is off");
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), saved);
+        assert_eq!((token_in(&f, false), switch_off(&f), enabled_in(&f)), (Ok(TOKEN.into()), Ok(()), Ok(false)));
+        assert_eq!(read_json(&f).unwrap(), json!({ "token": TOKEN, "enabled": false, "notify": { "url": "x" } }), "the other keys stay");
+    }
+
+    #[test]
+    fn damaged_file_is_off_until_the_user_switches() {
+        let d = Dir::new("damaged");
+        let f = d.file();
+        for bad in [&[0u8; 60][..], b"[]", br#"{ "enabled": "no" }"#] { std::fs::write(&f, bad).unwrap(); assert!(enabled_in(&f).is_err()); }
+        std::fs::write(&f, [0u8; 60]).unwrap();
+        assert!(token_in(&f, false).is_err() && f.exists() && d.count() == 1, "looking at it moves nothing: the next start must find it off too");
+        set_file_key(&f, "enabled", json!(false)).unwrap();
+        assert_eq!((enabled_in(&f), d.count()), (Ok(false), 2), "the damaged one is kept beside it");
+    }
+}
+
 /// Start listening. `bind` is 0.0.0.0 for the real app (reachable over Wi-Fi), 127.0.0.1 for self-tests.
 /// Does nothing if it's already running.
 pub fn start(b: Arc<Backend>, bind: Ipv4Addr, port: u16) -> Result<(), String> {
     if running() { return Ok(()); }
+    let token = match token_in(&token_file(), crate::backend::PASSIVE.load(Ordering::Relaxed)) {
+        Ok(t) => Arc::new(t),
+        Err(e) => { let msg = format!("Phone view couldn't start: {e}"); *LAST_ERR.lock().unwrap() = Some(msg.clone()); return Err(msg); }
+    };
     // Right after a stop the old loop may still hold the port for up to ~100 ms, so retry briefly.
     let mut tries = 0;
     let listener = loop {
@@ -146,10 +232,10 @@ pub fn start(b: Arc<Backend>, bind: Ipv4Addr, port: u16) -> Result<(), String> {
     };
     // Non-blocking accept so the loop can notice a stop and drop the listener (which closes the port).
     listener.set_nonblocking(true).map_err(|e| format!("Phone view: {e}"))?;
+    *SERVING.lock().unwrap() = Some(token.clone());
     let my_gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     RUNNING.store(true, Ordering::SeqCst);
     *LAST_ERR.lock().unwrap() = None;
-    let token = Arc::new(token());
     std::thread::spawn(move || {
         while GEN.load(Ordering::SeqCst) == my_gen {
             let (stream, ip) = match listener.accept() {

@@ -609,8 +609,18 @@ impl Backend {
             use crate::history::{History, file, local_offset_ms};
             crate::util::background_priority();
             let path = file();
-            let mut h = History::load(&path);
             let passive = PASSIVE.load(Ordering::Relaxed);
+            // A file that can't be read now holds the only copy of old totals: nothing is counted or saved until it can.
+            let mut wait = 0;
+            let mut h = loop {
+                match History::load(&path, passive) {
+                    Ok(h) => break h,
+                    Err(e) => if wait == 0 { eprintln!("{e} (trying again)"); },
+                }
+                wait = (wait * 2).clamp(1, 30);
+                std::thread::sleep(Duration::from_secs(wait));
+                if b.quitting.load(Ordering::Relaxed) { return; }
+            };
             *b.history.lock().unwrap() = Arc::new(h.view(now_ms(), local_offset_ms(), passive));
             *b.history_sessions.lock().unwrap() = Arc::new(h.per_session());
             let mut saved: Option<Instant> = None;
@@ -852,8 +862,10 @@ impl Backend {
     /// `stop_chats` = false (tray "Restart"): leave the chat hosts and terminal hosts running; the next start reattaches them.
     pub fn shutdown(&self, stop_chats: bool) {
         self.quitting.store(true, Ordering::Relaxed);
+        let index = crate::search::quit(); // the search thread saves its index while the rest here goes on
         chat_meta_flush();
         if stop_chats { self.chats.stop_all(); if !PASSIVE.load(Ordering::Relaxed) { self.terms_stop_all(); } }
+        if index.is_some_and(|i| !i.wait()) { eprintln!("quit: the search index wasn't saved, the next start reads more transcripts again"); }
     }
 }
 

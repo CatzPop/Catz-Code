@@ -28,7 +28,7 @@ pub fn selftest(b: Arc<Backend>) -> bool {
         let (h, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
         (h.lines().next().unwrap_or("").to_string(), serde_json::from_str(body).unwrap_or(Value::Null))
     };
-    let t = token();
+    let t = SERVING.lock().unwrap().clone().unwrap_or_default();
     let mut ok = true;
     let mut check = |name: &str, cond: bool, info: String| { println!("{} {name} {info}", if cond { "ok  " } else { "FAIL" }); ok &= cond; };
     let (st, body) = get(&format!("/?t={t}"));

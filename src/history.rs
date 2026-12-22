@@ -290,14 +290,9 @@ impl History {
 
     pub fn dirty(&self) -> bool { self.dirty }
 
-    pub fn load(path: &Path) -> History {
-        let Ok(b) = fs::read(path) else { return History::default() };
-        decode(&b).unwrap_or_else(|| {
-            // Keep a file we can't read instead of overwriting the only copy of old totals.
-            let _ = fs::rename(path, path.with_extension(format!("bad-{}.bin", now_ms() as u64)));
-            History::default()
-        })
-    }
+    /// The saved totals; empty when there are none yet (a damaged file is moved aside, see `load_saved`). `Err` = the file is there but
+    /// can't be read now: try again later. An empty `History` must not be saved then, it would wipe the only copy of old totals.
+    pub fn load(path: &Path, passive: bool) -> Result<History, String> { Ok(load_saved_as(path, LOAD_TRIES, passive, decode)?.unwrap_or_default()) }
 
     /// Write to a temp file and rename it over, so a crash never leaves half a file. A file of an older version stays beside it as
     /// `usage-history.v2.bin` (an older app can't read the new one), and stays the only one until its missing parts were read.
@@ -564,7 +559,7 @@ mod tests {
             let bin = root.join("usage-history.bin");
             let old = old_file(&h, version);
             fs::write(&bin, &old).unwrap();
-            let mut up = History::load(&bin);
+            let mut up = History::load(&bin, false).unwrap();
             assert_eq!((up.hours.len(), up.ids.len(), up.files.len(), up.since), (h.hours.len(), h.ids.len(), h.files.len(), h.since));
             for (k, x) in &h.hours { assert_eq!(five(&up.hours[k]), five(x)); }
             if version == 2 { assert_eq!((up.sessions["s0"].output, up.sessions["s1"].output), (100, 30)); }
@@ -574,7 +569,7 @@ mod tests {
             up.scan_in(&root.join("projects"));
             assert!(up.save(&bin));
             assert_eq!(fs::read(root.join(format!("usage-history.v{version}.bin"))).unwrap(), old, "a copy of the old file is kept");
-            let back = History::load(&bin);
+            let back = History::load(&bin, false).unwrap();
             assert!(back.backfill == 0 && !back.dirty);
             assert_eq!(back.sessions["s1"].output, 35);
             let ps = [proj("Game", r"D:\New Game")];
@@ -634,6 +629,31 @@ mod tests {
         check_sums(&v, &ps);
         assert_eq!(v.days7_by.by_project(&ps, false)[0].name, "Beyond");
         assert!(v.days7_by.by_project(&ps, false).iter().any(|p| p.name == "Homelab"));
+    }
+
+    /// A locked file is an error, not an empty history (the next save wrote that over the old totals); a damaged one is moved aside,
+    /// but not by a passive copy.
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_is_not_an_empty_history() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("catz-history-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("usage-history.bin");
+        assert!(History::load(&p, false).unwrap().hours.is_empty(), "no file yet: a new history");
+        let mut h = History::default();
+        assert!(h.add(&l(Some("m"), Some("s"), 1_780_000_000_000.0, &w(10)), None) && h.save(&p));
+        // 4 = FILE_SHARE_DELETE: it can't be read, but a save would get through.
+        let held = fs::OpenOptions::new().read(true).share_mode(4).open(&p).unwrap();
+        for passive in [false, true] { assert!(History::load(&p, passive).is_err()); }
+        drop(held);
+        assert_eq!(History::load(&p, false).unwrap().per_session()["s"].output, 10, "all there once it is free");
+        let files = || fs::read_dir(&d).unwrap().count();
+        fs::write(&p, [0u8; 64]).unwrap();
+        assert!(History::load(&p, true).is_err() && p.exists() && files() == 1, "a passive copy leaves a damaged file where it is");
+        assert!(History::load(&p, false).unwrap().hours.is_empty() && !p.exists() && files() == 1, "moved aside, not deleted");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -699,7 +719,7 @@ fn real_scan() {
     fs::create_dir_all(&dir).unwrap();
     let p = dir.join("usage-history.bin");
     assert!(h.save(&p));
-    let mut back = History::load(&p);
+    let mut back = History::load(&p, false).unwrap();
     let before: Vec<(i64, u64, u64)> = back.hours.iter().map(|(k, w)| (*k, w.output, w.requests)).collect();
     assert_eq!(before, h.hours.iter().map(|(k, w)| (*k, w.output, w.requests)).collect::<Vec<_>>());
     back.scan();
@@ -707,7 +727,7 @@ fn real_scan() {
     println!("after restart + rescan: out {after} (was {all})");
     assert!(after >= all && after - all < 200_000, "only new lines written meanwhile may add");
     fs::write(&p, b"junk").unwrap();
-    assert!(History::load(&p).hours.is_empty());
+    assert!(History::load(&p, false).unwrap().hours.is_empty());
     assert!(!p.exists() && fs::read_dir(&dir).unwrap().count() == 1, "a bad file is moved aside");
     let _ = fs::remove_dir_all(&dir);
     if std::env::var_os("CATZ_HISTORY_WRITE").is_some() { assert!(h.save(&file())); } // seed the real file (the app would write the same)
