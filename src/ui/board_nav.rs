@@ -1,10 +1,6 @@
-// Dev board: the list of boards and plans (left of the steps, or behind one button in a narrow pane). Design: mockups/board-nav.html.
+// Dev board: the list of projects and plans that drops down from the button on top of the board.
 use super::*;
 use crate::board::{Board, Status};
-
-/// Width of the list beside the steps, and the narrowest pane that has it there; narrower: `Ui::board_picker`.
-pub(super) const NAV_W: f32 = 268.0;
-pub(super) const NAV_MIN_PANE: f32 = 860.0;
 
 /// Where a click in the list goes.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,8 +83,8 @@ impl Ui {
     /// The plan the user picked on this board (`Prefs::board_plans`); None = all of them, also once that plan is gone from the file.
     pub(super) fn board_plan_of(&self, path: &str, b: &Board) -> Option<u32> { self.prefs.board_plans.get(path).copied().filter(|n| b.features.iter().any(|f| f.num == *n)) }
 
-    /// Every board that has steps (work left first, in project order), the open one with its plans under it, then "+ New board", which
-    /// unfolds the projects without a board, the empty boards and the closed ones.
+    /// Every project: the boards that have steps (work left first, in project order), the open one with its plans under it, then the
+    /// projects without steps and the closed boards.
     pub(super) fn board_nav(&mut self, ui: &mut egui::Ui, snap: &Snapshot, cur: &str) -> Option<Nav> {
         let mut go = None;
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -117,31 +113,24 @@ impl Ui {
             }
             ui.add_space(6.0);
         }
-        ui.add_space(8.0);
-        let more_id = egui::Id::unique("board_nav_more");
-        let more = ui.data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
-        if nav_row(ui, "more", "+ New board", 0.0, false, false, End::None).on_hover_text("Start a board in a project, open an empty one or reopen a closed one").clicked() { ui.data_mut(|d| d.insert_temp(more_id, !more)); }
-        if more {
-            let cap = |ui: &mut egui::Ui, t: &str| { ui.add_space(4.0); ui.horizontal(|ui| { ui.add_space(24.0); ui.label(RichText::new(t).size(12.0).color(DIM2)); }); };
-            let without: Vec<&Project> = snap.projects.iter().filter(|p| p.path != cur && snap.boards.get(&p.path).is_none_or(|b| b.steps.is_empty() && !closed(self, p))).collect();
-            let shut: Vec<&Project> = snap.projects.iter().filter(|p| snap.boards.contains_key(&p.path) && closed(self, p)).collect();
-            if !without.is_empty() { cap(ui, "Start one in"); }
-            for p in without { if nav_row(ui, ("new", &p.path), &p.name, 14.0, false, false, End::None).on_hover_text(&p.path).clicked() { go = Some(Nav::Board(p.path.clone())); } }
-            if !shut.is_empty() { cap(ui, "Reopen"); }
-            for p in shut { if nav_row(ui, ("shut", &p.path), &p.name, 14.0, false, false, End::None).on_hover_text(&p.path).clicked() {
-                self.prefs.closed_boards.remove(&p.path); self.prefs.save();
-                go = Some(Nav::Board(p.path.clone()));
-            } }
-            if go.is_some() { ui.data_mut(|d| d.insert_temp(more_id, false)); }
-        }
+        let cap = |ui: &mut egui::Ui, t: &str| { ui.add_space(10.0); ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new(t).size(12.0).color(DIM2)); }); };
+        let without: Vec<&Project> = snap.projects.iter().filter(|p| p.path != cur && snap.boards.get(&p.path).is_none_or(|b| b.steps.is_empty() && !closed(self, p))).collect();
+        let shut: Vec<&Project> = snap.projects.iter().filter(|p| snap.boards.contains_key(&p.path) && closed(self, p)).collect();
+        if !without.is_empty() { cap(ui, "No steps yet"); }
+        for p in without { if nav_row(ui, ("new", &p.path), &p.name, 0.0, false, false, End::None).on_hover_text(format!("Plan a board for {}\n{}", p.name, p.path)).clicked() { go = Some(Nav::Board(p.path.clone())); } }
+        if !shut.is_empty() { cap(ui, "Closed boards"); }
+        for p in shut { if nav_row(ui, ("shut", &p.path), &p.name, 0.0, false, false, End::None).on_hover_text(format!("Open the board again\n{}", p.path)).clicked() {
+            self.prefs.closed_boards.remove(&p.path); self.prefs.save();
+            go = Some(Nav::Board(p.path.clone()));
+        } }
         go
     }
 
-    /// A narrow pane: one button that says which board and plan are open; a click drops the list (`board_nav`) down.
+    /// The button that says which project and plan are open; a click drops the list (`board_nav`) down.
     pub(super) fn board_picker(&mut self, ui: &mut egui::Ui, snap: &Snapshot, cur: &str, name: &str) -> Option<Nav> {
         let plan = snap.boards.get(cur).and_then(|b| { let n = self.board_plan_of(cur, b); if feature_tabs(b, n).is_empty() { None } else { Some(n.and_then(|n| b.features.iter().find(|f| f.num == n)).map_or_else(|| "All plans".into(), plan_name)) } });
-        let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
-        let r = r.on_hover_text("Go to another board or plan");
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(560.0), 36.0), Sense::click());
+        let r = r.on_hover_text("Go to another project or plan.\nOpening a chat brings its project's board up by itself.");
         if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         let y = rect.center().y;
         ui.painter().rect(rect, 9.0, if r.hovered() { *PANEL3 } else { *PANEL2 }, Stroke::new(1.0, LINE2), egui::StrokeKind::Inside);

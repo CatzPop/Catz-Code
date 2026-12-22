@@ -32,8 +32,8 @@ answer Claude from your phone.
 - **Git pane:** changes and history, commit a subset of files (message drafted from the diff if you set an API
   key), push and pull, switch or create branches, and merge in a side worktree with a preview of conflicts.
 - **Linked chats:** let two chats talk to each other, with a message budget so they can't loop forever.
-- **Dev board:** a per-project task board kept in `<project>/BOARD.md`, shown as a list (Your turn / Working
-  now / Up next) or drawn as a metro map. Plans are `# Feature` headings with stages and steps (refs like `7.2`); each step can list the steps it
+- **Dev board:** a per-project task board kept in `<project>/BOARD.md`, shown as folding columns (Done / Working /
+  Next up / Future) or drawn as a metro map. It follows the chat you have open. Plans are `# Feature` headings with stages and steps (refs like `7.2`); each step can list the steps it
   `Needs`, the `Files` it edits, its `Effort`, and a `Not-before:` date. With "Runs by itself" on, the board starts
   every step whose needs are done and whose files are free, each in its own chat, side by side. A step can name a
   `Check:` command: when its chat finishes the board runs it, sends failures back to the same chat as a fix

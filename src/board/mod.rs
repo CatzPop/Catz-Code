@@ -275,7 +275,7 @@ pub const FORMAT: &str = "The board is the markdown file BOARD.md in the project
 # Board: <board name>\n<short notes about the project>\n\n\
 # Feature 1: <plan name>\n<short notes about this plan's goal>\n\n\
 # Stage 1: <stage title>\n\
-## [ ] 1. <step title>\n<a few lines a fresh session with no memory of this chat can start from: the goal, the main files, decisions it couldn't work out from the code, how to check it's done.>\nFiles: <the files and folders it edits, comma-separated>\n\n\
+## [ ] 1. <step title: plain words, at most about 45 characters; it is the name on the step's card>\n<a few lines a fresh session with no memory of this chat can start from: the goal, the main files, decisions it couldn't work out from the code, how to check it's done.>\nFiles: <the files and folders it edits, comma-separated>\n\n\
 ## [ ] 2. <another step of this stage>\n...\n\n\
 # Stage 2: <next stage title>\n\
 ## [ ] 3. <step>\n...\n\n\

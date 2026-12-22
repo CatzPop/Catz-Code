@@ -1,6 +1,7 @@
 // Everything you see. Draws the latest Snapshot/FeedView from the backend; never blocks on IO.
 // Painting primitives live in look.rs.
 
+mod board_kanban;
 mod board_nav;
 mod board_view;
 pub(crate) mod chat_view;
@@ -310,6 +311,8 @@ pub struct Ui {
     board_plan_proj: String,
     /// Dev board: the board tab last shown, reopened by the sidebar button ("" = first with work left).
     board_plan_proj_last: String,
+    /// Dev board: the open chat whose project it went to last (`board_follow`).
+    board_chat: String,
     home: crate::home::HomeView,
     /// How many views sat in the dock last frame: when the last one closes, the Home page shows.
     docked_prev: usize,
@@ -489,7 +492,7 @@ impl Ui {
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, home_mode: prefs_mode, set_home_mode: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
-            board_pick: HashMap::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, usage_rows: None, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
+            board_pick: HashMap::new(), board_chat: String::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, usage_rows: None, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
     }
 
     /// Open a view where it already is; a chat in the chat pane; anything else in a new pane (`Panes::target`). `Sel::None` closes
@@ -616,6 +619,7 @@ impl Ui {
         {
             self.drag_step(ui.ctx());
             if self.panes.docked().is_empty() { self.home_page = false; } // nothing left under the Home page
+            self.board_follow(&snap);
             self.shortcuts(ui, &snap);
             self.attention = attention(&snap);
             // A chat, new chat, Dev board, Usage, terminal or Git opens in a pane (the inspector gives way); Esc / ✕ closes it.
