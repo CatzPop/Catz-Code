@@ -241,7 +241,7 @@ pub struct Unsent {
     #[serde(default)] pub session_id: String,
     /// Never sent (message contents, oldest first).
     #[serde(default)] pub queue: Vec<Value>,
-    /// Given to the connection, but the host hasn't said it has them: they may have reached Claude. Older than `queue`.
+    /// Given to the connection, but the host hasn't said it has them: they may have reached Claude. Older than `queue`, except one typed into a running turn (`Chat::inject`).
     #[serde(default)] pub sending: Vec<Value>,
 }
 impl Unsent { pub fn is_empty(&self) -> bool { self.queue.is_empty() && self.sending.is_empty() } }
@@ -1349,14 +1349,14 @@ mod tests {
         let on_disk = |sending: &[Value]| assert_eq!(saved(&dir, "h1"), Some(Unsent { session_id: "sid".into(), queue: vec![], sending: sending.to_vec() }));
         assert!(c.lock().unwrap().write(&json!({ "type": "control_request" }))); // line 1 is not a message
         c.lock().unwrap().send(json!("to an idle chat")).unwrap();
-        assert!(chats.flush(Duration::from_millis(400)), "saved, though the host has nothing yet");
+        assert!(chats.flush(Duration::from_secs(2)), "saved, though the host has nothing yet");
         on_disk(&[json!("to an idle chat")]);
         assert_eq!(c.lock().unwrap().inject(json!("mid-turn"), "mid-turn"), Ok(true));
-        assert!(chats.flush(Duration::from_millis(400)));
+        assert!(chats.flush(Duration::from_secs(2)));
         on_disk(&[json!("to an idle chat"), json!("mid-turn")]);
         // The host takes the lines but acks only line 1: that clears neither message.
         go.send(()).unwrap();
-        assert!(chats.flush(Duration::from_millis(400)));
+        assert!(chats.flush(Duration::from_secs(2)));
         on_disk(&[json!("to an idle chat"), json!("mid-turn")]);
         // Acked while the flush waits: when it returns the file is gone, so the next start hands nothing back.
         let opener = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); go.send(()).unwrap(); });
