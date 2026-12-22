@@ -3,7 +3,8 @@
 //! run by the backend at start and a few times a day, and is kept in `models-claude.json` so a start shows it at once.
 //! A custom name is passed to `claude --model` as typed: a full id (`claude-opus-4-7`), a `[1m]` variant, or a name a proxy knows.
 //! `list` serves a cache (never blocks on IO; the file loads on a worker thread the first time); `add` / `remove` save on a worker
-//! thread, skipped under backend::PASSIVE. An unparsable file is moved aside, never overwritten.
+//! thread, skipped under backend::PASSIVE. An unparsable file is moved aside, never overwritten; while `models.json` can't be read (locked)
+//! `add` / `remove` change nothing.
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
@@ -25,11 +26,15 @@ fn cache() -> &'static Mutex<Option<Vec<String>>> { static C: OnceLock<Mutex<Opt
 
 pub fn init() {
     static O: Once = Once::new();
-    O.call_once(|| { std::thread::spawn(|| { let v = load(&file()); let mut g = cache().lock().unwrap(); if g.is_none() { *g = Some(v); } drop(g);
-        let o = load_offered(&claude_file()); let mut g = offered_cache().lock().unwrap(); if g.is_empty() { *g = o; } }); });
+    O.call_once(|| { std::thread::spawn(|| {
+        { let o = load_offered(&claude_file()); let mut g = offered_cache().lock().unwrap(); if g.is_empty() { *g = o; } }
+        let v = load(&file(), crate::util::LOAD_TRIES).unwrap_or_else(|e| { eprintln!("{e}"); crate::util::load_when_readable(&file(), passive(), parse_custom).unwrap_or_default() });
+        cache().lock().unwrap().get_or_insert(v); // an `update` meanwhile read the file itself
+    }); });
 }
 
-/// The saved list. Missing = none; a file that doesn't parse is moved aside.
+/// The saved list. Missing = none; a file that doesn't parse is moved aside. One that can't be read may be written over: `fetch` gets the
+/// whole list from Claude Code again.
 fn load_offered(f: &Path) -> Vec<Offered> {
     let Ok(s) = std::fs::read_to_string(f) else { return vec![] };
     serde_json::from_str(&s).unwrap_or_else(|_| { let _ = std::fs::rename(f, f.with_extension(format!("json.bad-{}", crate::util::now_ms() as u64))); vec![] })
@@ -77,13 +82,11 @@ fn unseen(old: &[Offered], new: &[Offered]) -> Vec<String> {
     l
 }
 
-/// Custom names from the file. Missing = none; a file that doesn't parse is moved aside.
-pub fn load(f: &Path) -> Vec<String> {
-    let Ok(s) = std::fs::read_to_string(f) else { return vec![] };
-    match serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')) {
-        Ok(v) if v["custom"].is_array() || v.get("custom").is_none() => clean(v["custom"].as_array().into_iter().flatten().filter_map(|x| x.as_str())),
-        _ => { let _ = std::fs::rename(f, f.with_extension(format!("json.bad-{}", crate::util::now_ms() as u64))); vec![] }
-    }
+fn passive() -> bool { crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) }
+/// Custom names from the file. Missing = none; a damaged one is moved aside. Err = it can't be read now: don't save over it.
+pub fn load(f: &Path, tries: u32) -> Result<Vec<String>, String> { Ok(crate::util::load_saved_json(f, tries, passive(), parse_custom)?.unwrap_or_default()) }
+fn parse_custom(v: Value) -> Option<Vec<String>> {
+    (v["custom"].is_array() || v.get("custom").is_none()).then(|| clean(v["custom"].as_array().into_iter().flatten().filter_map(|x| x.as_str())))
 }
 
 fn clean<'a>(it: impl Iterator<Item = &'a str>) -> Vec<String> {
@@ -143,11 +146,18 @@ fn entry_in(offered: &[Offered], running: &str) -> String {
     BUILTIN.iter().map(|x| x.0).find(|a| !a.is_empty() && low.contains(a)).unwrap_or("").to_string()
 }
 
-fn update(f: impl FnOnce(&mut Vec<String>)) {
-    let snap = { let mut g = cache().lock().unwrap(); let mut cur = g.take().unwrap_or_else(|| load(&file())); f(&mut cur); *g = Some(cur.clone()); cur };
-    if !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) {
-        std::thread::spawn(move || crate::util::write_json(&file(), &json!({ "custom": snap })));
-    }
+/// `f` done to the cache (read from `file` first when it's still empty); an error, and nothing changed, when the file can't be read now.
+fn changed(cache: &mut Option<Vec<String>>, file: &Path, f: impl FnOnce(&mut Vec<String>)) -> Result<Vec<String>, String> {
+    let mut cur = match cache.take() { Some(c) => c, None => load(file, 1)? };
+    f(&mut cur);
+    *cache = Some(cur.clone());
+    Ok(cur)
+}
+
+fn update(f: impl FnOnce(&mut Vec<String>)) -> Result<(), String> {
+    let snap = changed(&mut cache().lock().unwrap(), &file(), f)?;
+    if !passive() { std::thread::spawn(move || crate::util::write_json(&file(), &json!({ "custom": snap }))); }
+    Ok(())
 }
 
 /// Add a custom name (no-op if it's there already); returns the cleaned name.
@@ -155,11 +165,11 @@ pub fn add(m: &str) -> Result<String, String> {
     let m = check(m)?;
     if is_offered(&m) { return Ok(m); }
     let n = m.clone();
-    update(move |l| if !l.contains(&n) { l.push(n) });
+    update(move |l| if !l.contains(&n) { l.push(n) })?;
     Ok(m)
 }
 
-pub fn remove(m: &str) { let m = m.to_string(); update(move |l| l.retain(|x| *x != m)); }
+pub fn remove(m: &str) { let m = m.to_string(); if let Err(e) = update(move |l| l.retain(|x| *x != m)) { eprintln!("{e}"); } }
 
 #[cfg(test)]
 mod tests {
@@ -204,11 +214,20 @@ mod tests {
         let d = std::env::temp_dir().join(format!("models-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
         let f = d.join("models.json");
-        assert!(load(&f).is_empty());
+        assert!(load(&f, 1).unwrap().is_empty());
         std::fs::write(&f, r#"{"custom":["claude-opus-4-7","claude-opus-4-7","bad name","haiku","x[1m]"]}"#).unwrap();
-        assert_eq!(load(&f), ["claude-opus-4-7", "x[1m]"]);
+        assert_eq!(load(&f, 1).unwrap(), ["claude-opus-4-7", "x[1m]"]);
+        // Locked: an edit stops, and works on the whole list once the file is free.
+        let edit = |cache: &mut Option<Vec<String>>| changed(cache, &f, |l| l.push("new".into())).map(|l| crate::util::write_json(&f, &json!({ "custom": l })));
+        let mut cache = None;
+        let held = crate::util::hold_locked(&f);
+        assert!(edit(&mut cache).is_err() && cache.is_none());
+        drop(held);
+        assert_eq!(load(&f, 1).unwrap(), ["claude-opus-4-7", "x[1m]"]);
+        edit(&mut cache).unwrap();
+        assert_eq!(load(&f, 1).unwrap(), ["claude-opus-4-7", "x[1m]", "new"]);
         std::fs::write(&f, "not json").unwrap();
-        assert!(load(&f).is_empty() && !f.exists());
+        assert!(load(&f, 1).unwrap().is_empty() && !f.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

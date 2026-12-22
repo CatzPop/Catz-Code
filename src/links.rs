@@ -161,13 +161,9 @@ impl Links {
         }
         s
     }
-    /// Missing file = no links. A file that exists but doesn't parse is moved aside (never overwritten) and treated as empty.
+    /// Missing file = no links. A damaged one is moved aside; one that can't be read now is marked (`util::set_unread`): no save writes over it.
     pub fn load(path: &Path) -> Links {
-        let Ok(s) = std::fs::read_to_string(path) else { return Links::default() };
-        match serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')) {
-            Ok(v) => Links::from_json(&v),
-            Err(_) => { let _ = std::fs::rename(path, path.with_extension("json.bad")); Links::default() }
-        }
+        crate::util::load_or_mark_json(path, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed), |v| Some(Links::from_json(&v)))
     }
     /// tmp + rename. `passive` (selftests, `--shot` copies) never writes.
     pub fn save(&self, path: &Path, passive: bool) {
@@ -322,7 +318,23 @@ mod tests {
         assert_eq!(r.links.len(), 1); assert_eq!(r.links[0].budget, DEFAULT_BUDGET - 1);
         std::fs::write(&p, "{ not json").unwrap();
         assert!(Links::load(&p).links.is_empty());
-        assert!(!p.exists() && p.with_extension("json.bad").exists());
+        assert!(!p.exists() && std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("bad-")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn locked_file_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("links-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("links.json");
+        two().save(&p, false);
+        let old = std::fs::read(&p).unwrap();
+        let held = crate::util::hold_locked(&p);
+        let mut l = Links::load(&p);
+        l.add("c", "d", 1.0).unwrap();
+        l.save(&p, false);
+        drop(held);
+        l.save(&p, false);
+        assert_eq!(std::fs::read(&p).unwrap(), old);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

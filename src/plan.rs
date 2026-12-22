@@ -97,12 +97,12 @@ impl Plans {
         for p in self.projects.values_mut().flat_map(|m| m.values_mut()).flatten() { if p.chat.as_deref() == Some(old) { p.chat = Some(new.to_string()); } }
     }
 
+    /// A damaged file is moved aside; one that can't be read now is marked (`util::set_unread`): no save writes over it.
     pub fn load(file: &Path) -> Plans {
-        let Ok(s) = std::fs::read_to_string(file) else { return Plans::default() };
-        match serde_json::from_str::<Plans>(s.trim_start_matches('\u{feff}')) {
-            Ok(mut p) => { let top = p.projects.values().flat_map(|m| m.values()).flatten().map(|x| x.id).max().unwrap_or(0); p.next_id = p.next_id.max(top); p }
-            Err(_) => { let _ = std::fs::rename(file, file.with_extension(format!("json.bad-{}", crate::util::now_ms() as u64))); Plans::default() }
-        }
+        let mut p: Plans = crate::util::load_or_mark_json(file, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed), |v| serde_json::from_value(v).ok());
+        let top = p.projects.values().flat_map(|m| m.values()).flatten().map(|x| x.id).max().unwrap_or(0);
+        p.next_id = p.next_id.max(top);
+        p
     }
 
     /// tmp + rename; `passive` (selftests, `--shot` copies) never writes.
@@ -181,6 +181,24 @@ mod tests {
         let t = s.next_todo(P, "A").unwrap().clone();
         let p = next_part_prompt("A", s.parts(P, "A"), &t);
         assert!(p.contains("\"second\"") && p.contains("- [x] first") && p.contains("- [ ] second") && p.contains("Don't start"));
+    }
+
+    #[test]
+    fn locked_file_is_not_written_over() {
+        let d = std::env::temp_dir().join(format!("plan-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("plans.json");
+        let mut s = Plans::default();
+        s.add_part(P, "A", "x").unwrap();
+        s.save(&f, false);
+        let held = crate::util::hold_locked(&f);
+        let mut l = Plans::load(&f);
+        l.add_part(P, "A", "new").unwrap();
+        l.save(&f, false);
+        drop(held);
+        l.save(&f, false);
+        assert_eq!(serde_json::from_slice::<Plans>(&std::fs::read(&f).unwrap()).unwrap(), s);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

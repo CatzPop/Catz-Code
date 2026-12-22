@@ -5,11 +5,11 @@
 //! last `AUTO_DAYS` days, counted by `scan_usage` (own thread, appended bytes only, `mcp-usage.json`). Until the first count is in,
 //! Auto = on (the old behaviour). The servers a chat must not start go to `claude` as `deniedMcpServers` in a `--settings` file:
 //! unlike `--strict-mcp-config` that keeps the claude.ai connectors, project servers and the chat's own `terminal` server.
-use crate::util::{data_dir, home, norm_path, now_ms, projects_dir, read_json, read_lines_from, write_atomic};
+use crate::util::{data_dir, home, load_saved, norm_path, now_ms, projects_dir, read_json, read_lines_from, write_atomic, LOAD_TRIES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Auto turns a server on for a project whose chats called it at least this often in the last `AUTO_DAYS` days.
@@ -48,8 +48,16 @@ pub fn tool_prefix(server: &str) -> String { server.chars().map(|c| if c.is_asci
 /// Project path (as saved) -> server -> on (true) / off (false). A server not listed is Auto.
 pub type Choices = HashMap<String, HashMap<String, bool>>;
 
+/// The saved choices; the last good ones while the file can't be read (a chat started then must not get servers the user turned off).
 pub fn load_choices() -> Choices {
-    let Some(v) = read_json(&choice_file()) else { return HashMap::new() };
+    static LAST: Mutex<Option<Choices>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    match load_saved(&choice_file(), 1, true) { // `true`: moving a damaged file aside is up to `save_set`
+        Ok(v) => { let c = v.map(|v| choices_from(&v)).unwrap_or_default(); *last = Some(c.clone()); c }
+        Err(_) => last.clone().unwrap_or_default(),
+    }
+}
+fn choices_from(v: &Value) -> Choices {
     let mut out = Choices::new();
     for (p, x) in v["projects"].as_object().into_iter().flatten() {
         let m = match x {
@@ -68,22 +76,17 @@ pub fn set_for(choices: &Choices, project: &str) -> HashMap<String, bool> {
     choices.iter().find(|(k, _)| norm_path(k) == n).map(|(_, v)| v.clone()).unwrap_or_default()
 }
 
-/// Save one project's overrides (servers left out = Auto). A file that can't be parsed is moved aside, never overwritten.
-pub fn save_set(project: &str, set: &HashMap<String, bool>) -> Result<(), String> {
-    let f = choice_file();
-    let mut all = match std::fs::read_to_string(&f) {
-        Err(_) => json!({ "projects": {} }),
-        Ok(s) => match serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')) {
-            Ok(v) if v.is_object() => v,
-            _ => { let _ = std::fs::rename(&f, f.with_extension(format!("bad-{}.json", now_ms() as u64))); json!({ "projects": {} }) }
-        },
-    };
+/// Save one project's overrides (servers left out = Auto). A damaged file is moved aside; one that can't be read now stays as it is (an error).
+pub fn save_set(project: &str, set: &HashMap<String, bool>) -> Result<(), String> { save_set_in(&choice_file(), project, set) }
+fn save_set_in(f: &Path, project: &str, set: &HashMap<String, bool>) -> Result<(), String> {
+    let passive = crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed);
+    let mut all = load_saved(f, LOAD_TRIES, passive).map_err(|e| format!("Couldn't save the MCP servers: {e}"))?.unwrap_or_else(|| json!({}));
     if !all["projects"].is_object() { all["projects"] = json!({}); }
     let m = all["projects"].as_object_mut().unwrap();
     let n = norm_path(project);
     m.retain(|k, _| norm_path(k) != n);
     if !set.is_empty() { m.insert(project.to_string(), json!(set)); }
-    write_atomic(&f, &serde_json::to_vec_pretty(&all).unwrap_or_default()).map_err(|e| format!("Couldn't save the MCP servers: {e}"))
+    write_atomic(f, &serde_json::to_vec_pretty(&all).unwrap_or_default()).map_err(|e| format!("Couldn't save the MCP servers: {e}"))
 }
 
 // ---------- what each project used ----------
@@ -209,6 +212,23 @@ mod tests {
         assert_eq!(names_of(&j), vec!["browser", "drawio", "Roblox_Studio"], "only top-level (user) servers");
         assert!(names_of(&json!({})).is_empty());
         assert_eq!(tool_prefix("claude.ai Gmail"), "claude_ai_Gmail");
+    }
+
+    #[test]
+    fn locked_choices_are_not_written_over() {
+        let d = std::env::temp_dir().join(format!("mcp-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("mcp-servers.json");
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&f).unwrap()).unwrap();
+        let on = HashMap::from([("browser".to_string(), true)]);
+        save_set_in(&f, "D:\\A", &on).unwrap();
+        let held = crate::util::hold_locked(&f);
+        assert!(save_set_in(&f, "D:\\B", &on).is_err());
+        drop(held);
+        assert_eq!(read(), json!({ "projects": { "D:\\A": { "browser": true } } }));
+        save_set_in(&f, "D:\\B", &on).unwrap();
+        assert_eq!(read(), json!({ "projects": { "D:\\A": { "browser": true }, "D:\\B": { "browser": true } } }));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

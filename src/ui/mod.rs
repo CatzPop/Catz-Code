@@ -119,13 +119,54 @@ pub struct Prefs { pub sound: bool, pub hide_done: bool, pub project: Option<Str
     /// A chat's row, header and working line show its cost at API prices (`showCost`, default) or its tokens: `util::SHOW_COST`.
     pub show_cost: bool,
     /// Home sidebar grouping, ••• › Group by (`homeMode`: "tree" or "status").
-    pub home_mode: crate::home_layout::Mode }
+    pub home_mode: crate::home_layout::Mode,
+    /// Set when `ui-prefs.json` couldn't be read at the start: this run shows the defaults.
+    late: Option<Arc<LatePrefs>> }
+
+/// Saving while (and after) `ui-prefs.json` couldn't be read: only what was changed in this run goes into it, the rest keeps what the file holds.
+struct LatePrefs { start: Value, state: std::sync::Mutex<LateState> }
+#[derive(Default)]
+struct LateState { /** what the file held, once it could be read */ file: Option<Value>, /** the last save asked for */ now: Option<Value>, changed: HashSet<String> }
+impl LatePrefs {
+    fn new(start: Value) -> Self { LatePrefs { start, state: Default::default() } }
+    /// `write` runs under the lock, so an older value never lands last.
+    fn save(&self, v: Value, write: impl FnOnce(Value)) {
+        let mut s = self.state.lock().unwrap();
+        for (k, x) in v.as_object().into_iter().flatten() { if self.start[k] != *x { s.changed.insert(k.clone()); } }
+        s.now = Some(v);
+        s.write(write);
+    }
+    /// The file could be read (None = it is gone).
+    fn arrived(&self, path: &std::path::Path, file: Option<Value>, write: impl FnOnce(Value)) {
+        let mut s = self.state.lock().unwrap();
+        s.file = Some(file.unwrap_or_else(|| json!({})));
+        set_unread(path, false);
+        s.write(write);
+    }
+}
+impl LateState {
+    fn write(&self, write: impl FnOnce(Value)) {
+        let (Some(mut all), Some(now)) = (self.file.clone(), &self.now) else { return };
+        for k in &self.changed { all[k] = now[k].clone(); }
+        write(all);
+    }
+}
 
 impl Prefs {
     fn file() -> std::path::PathBuf { data_dir().join("ui-prefs.json") }
     pub fn load() -> Self {
-        let v = read_json(&Self::file()).unwrap_or(json!({}));
+        let (f, passive) = (Self::file(), crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed));
+        let mut p = Self::from_json(&load_or_mark(&f, passive));
+        if is_unread(&f) && !passive {
+            let late = Arc::new(LatePrefs::new(p.to_json()));
+            p.late = Some(late.clone());
+            std::thread::spawn(move || { let v = load_when_readable(&f, false, Some); late.arrived(&f, v, |v| write_later(f.clone(), v)); });
+        }
+        p
+    }
+    fn from_json(v: &Value) -> Self {
         Prefs {
+            late: None,
             sound: v["sound"].as_bool().unwrap_or(true), hide_done: v["hideDone"].as_bool().unwrap_or(false),
             project: vstr(&v, "project").map(Into::into),
             model: vstr(&v, "model").unwrap_or("").into(), mode: vstr(&v, "mode").unwrap_or("auto").into(), new_project: vstr(&v, "newProject").unwrap_or("").into(),
@@ -147,9 +188,12 @@ impl Prefs {
     }
     fn save(&self) {
         if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return; } // --shot never writes prefs
-        write_later(Self::file(), json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
+        match &self.late { None => write_later(Self::file(), self.to_json()), Some(l) => l.save(self.to_json(), |v| write_later(Self::file(), v)) }
+    }
+    fn to_json(&self) -> Value {
+        json!({ "sound": self.sound, "hideDone": self.hide_done, "project": self.project,
             "model": self.model, "mode": self.mode, "newProject": self.new_project,
-            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } }));
+            "closedBoards": self.closed_boards.iter().collect::<Vec<_>>(), "homePanelW": self.home_w, "sideScale": self.side_scale, "sideW": self.side_w, "boxHeights": self.box_h, "meterBar": self.meter_bar, "lastSel": self.panes.views.get(self.panes.last).map(panes::code).unwrap_or_default(), "dock": self.panes.to_json(), "publicMode": self.public, "quietFolded": self.quiet_folded, "theme": self.theme, "waterMode": self.water, "waterScale": self.water_scale, "showCost": self.show_cost, "homeMode": if self.home_mode == crate::home_layout::Mode::Status { "status" } else { "tree" } })
     }
 }
 
@@ -1067,6 +1111,35 @@ fn same_dir(a: &str, b: &str) -> bool { let n = |s: &str| s.trim_end_matches(['\
 #[cfg(test)]
 mod tests {
     use crate::home_layout::{SCALE_MAX, SCALE_MIN};
+    /// `ui-prefs.json` locked at the start: saves leave it alone, and once it is free only what this run changed goes in.
+    #[test]
+    fn locked_prefs_are_not_written_over() {
+        use crate::util::{hold_locked, is_unread, load_or_mark, load_saved, write_json};
+        use serde_json::{json, Value};
+        let d = std::env::temp_dir().join(format!("prefs-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("ui-prefs.json");
+        let old = json!({ "sound": false, "theme": "x", "sideScale": 1.5, "model": "opus" });
+        write_json(&f, &old);
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&f).unwrap()).unwrap();
+        let held = hold_locked(&f);
+        let mut p = super::Prefs::from_json(&load_or_mark(&f, false));
+        assert!(is_unread(&f) && p.sound);
+        let late = super::LatePrefs::new(p.to_json());
+        p.model = "haiku".into(); p.hide_done = true;
+        write_json(&f, &p.to_json());
+        late.save(p.to_json(), |_| panic!("nothing to write yet"));
+        drop(held);
+        write_json(&f, &p.to_json());
+        assert_eq!(read(), old);
+        late.arrived(&f, load_saved(&f, 1, false).unwrap(), |v| write_json(&f, &v));
+        assert_eq!(read(), json!({ "sound": false, "theme": "x", "sideScale": 1.5, "model": "haiku", "hideDone": true }));
+        // A later change, also one back to the default, is saved too.
+        p.model = String::new();
+        late.save(p.to_json(), |v| write_json(&f, &v));
+        assert_eq!(read(), json!({ "sound": false, "theme": "x", "sideScale": 1.5, "model": "", "hideDone": true }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
     // ••• › Text size: 5 % steps from the nearest 5 %, kept in range; Ctrl + wheel over the sidebar: damped, kept in range, no-op without zoom.
     #[test]
     fn text_size_steps_and_wheel() {

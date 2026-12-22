@@ -1030,7 +1030,7 @@ fn save_prompt_row(project: &str, key: &str) -> impl FnOnce(&mut egui::Ui, &mut 
                 if ui.add(egui::Button::new("Cancel").frame(false)).clicked() { done = Some(false); }
             });
             match done {
-                Some(true) => { let (label, t, proj) = (st.drafts.remove(&sk).unwrap_or_default(), text, project); let _ = crate::prompts::update(move |p| p.add(&proj, &label, &t)); }
+                Some(true) => { let (label, t, proj) = (st.drafts.get(&sk).cloned().unwrap_or_default(), text, project); if crate::prompts::update(move |p| p.add(&proj, &label, &t)).is_ok() { st.drafts.remove(&sk); } } // else the row stays open: the saved ones can't be read right now
                 Some(false) => { st.drafts.remove(&sk); }
                 None => {}
             }

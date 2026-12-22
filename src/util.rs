@@ -100,6 +100,26 @@ pub fn load_or_mark(p: &Path, passive: bool) -> Value {
         Err(e) => { eprintln!("{e}"); set_unread(p, true); serde_json::json!({}) }
     }
 }
+/// `load_saved_as` for a JSON object that `parse` turns into its own type (None = damaged).
+pub fn load_saved_json<T>(p: &Path, tries: u32, passive: bool, parse: impl Fn(Value) -> Option<T>) -> Result<Option<T>, String> {
+    load_saved_as(p, tries, passive, |b| serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b)).ok().filter(Value::is_object).and_then(&parse))
+}
+/// `load_or_mark` for such a file: one that can't be read is marked and gives the default.
+pub fn load_or_mark_json<T: Default>(p: &Path, passive: bool, parse: impl Fn(Value) -> Option<T>) -> T {
+    load_saved_json(p, LOAD_TRIES, passive, parse).unwrap_or_else(|e| { eprintln!("{e}"); set_unread(p, true); None }).unwrap_or_default()
+}
+/// On a worker thread, after a failed read: wait until the file can be read. None = it is gone, or damaged and moved aside.
+pub fn load_when_readable<T>(p: &Path, passive: bool, parse: impl Fn(Value) -> Option<T>) -> Option<T> {
+    let mut wait = 1;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        wait = (wait * 2).min(30);
+        if let Ok(v) = load_saved_json(p, 1, passive, &parse) { return v; }
+    }
+}
+/// For tests: another program has the file open. It can't be read, but a rename over it works (4 = FILE_SHARE_DELETE).
+#[cfg(test)]
+pub fn hold_locked(p: &Path) -> fs::File { use std::os::windows::fs::OpenOptionsExt; fs::OpenOptions::new().read(true).share_mode(4).open(p).unwrap() }
 
 /// A temp name next to `p` that no other process or thread writing `p` at the same time uses.
 pub fn tmp_for(p: &Path) -> std::path::PathBuf {

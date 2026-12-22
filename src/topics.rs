@@ -299,17 +299,9 @@ impl Topics {
         r
     }
 
-    /// Read `topics.json`. A file that exists but doesn't parse is moved aside (never overwritten) and an empty tree returned.
+    /// Read `topics.json`. A damaged file is moved aside; one that can't be read now is marked (`util::set_unread`): no save writes over it.
     pub fn load(file: &Path) -> Topics {
-        let Ok(s) = std::fs::read_to_string(file) else { return Topics::default() };
-        match serde_json::from_str::<Topics>(s.trim_start_matches('\u{feff}')) {
-            Ok(t) => t,
-            Err(_) => {
-                let bad = file.with_extension(format!("json.bad-{}", crate::util::now_ms() as u64));
-                let _ = std::fs::rename(file, bad);
-                Topics::default()
-            }
-        }
+        crate::util::load_or_mark_json(file, crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed), |v| serde_json::from_value(v).ok())
     }
 
     /// Write via per-process temp file + rename.
@@ -460,6 +452,27 @@ mod tests {
         assert_eq!(t.step_area(P, Some("Brand new"), ""), ("Brand new".into(), true));
         assert_eq!(t.step_area(P, None, "Phone page layout"), ("Phone".into(), false));
         assert_eq!(t.step_area(P, None, "Rewrite the updater"), ("General".into(), false));
+    }
+
+    #[test]
+    fn locked_file_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("topics-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("topics.json");
+        tree().save(&f).unwrap();
+        let held = crate::util::hold_locked(&f);
+        let mut t = Topics::load(&f);
+        t.add(P, "New").unwrap();
+        let while_held = t.save(&f);
+        drop(held);
+        assert!(while_held.is_err() && t.save(&f).is_err());
+        assert_eq!(serde_json::from_slice::<Topics>(&std::fs::read(&f).unwrap()).unwrap(), tree());
+        // JSON of the wrong shape is damage: kept beside, and a new tree can be saved.
+        let f = dir.join("shape.json");
+        std::fs::write(&f, r#"{"projects":5}"#).unwrap();
+        assert_eq!(Topics::load(&f), Topics::default());
+        assert!(!f.exists() && t.save(&f).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
