@@ -782,7 +782,10 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         d.to_string_lossy().into_owned()
     }
-    fn sleep_cmd() -> &'static str { if cfg!(windows) { "ping -n 30 127.0.0.1 > nul" } else { "sleep 30" } }
+    /// Runs for ten minutes, so `STOPPED_BY` can leave a busy PC lots of time (`taskkill` alone can take many seconds there) and
+    /// still tell a stopped command from one that was waited for.
+    fn sleep_cmd() -> &'static str { if cfg!(windows) { "ping -n 600 127.0.0.1 > nul" } else { "sleep 600" } }
+    const STOPPED_BY: Duration = Duration::from_secs(90);
 
     #[test]
     fn shared_run_blame() {
@@ -859,12 +862,12 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(700)); c2.store(true, Ordering::Relaxed); });
-        // A grandchild that would run for a minute: the stop must not wait for it.
-        let cmd = if cfg!(windows) { "echo started && ping -n 60 127.0.0.1 > NUL" } else { "echo started && sleep 60" };
+        // A grandchild that would run for minutes: the stop must not wait for it.
+        let cmd = format!("echo started && {}", sleep_cmd());
         let t0 = Instant::now();
-        let r = run_until(&d, cmd, Duration::from_secs(120), &cancel, false);
+        let r = run_until(&d, &cmd, Duration::from_secs(120), &cancel, false);
         assert!(r.is_none(), "{r:?}");
-        assert!(t0.elapsed() < Duration::from_secs(20), "stopped after {:?}", t0.elapsed());
+        assert!(t0.elapsed() < STOPPED_BY, "stopped after {:?}", t0.elapsed());
         // Not stopped: the same call is a plain run.
         let ok = run_until(&d, "echo fine", Duration::from_secs(30), &AtomicBool::new(false), false).unwrap();
         assert!(ok.passed() && ok.tail.contains("fine"));
@@ -915,7 +918,7 @@ mod tests {
         let t = Instant::now();
         let r = run(&d, sleep_cmd(), Duration::from_millis(400));
         assert_eq!(r.outcome, Outcome::TimedOut);
-        assert!(t.elapsed() < Duration::from_secs(15), "timeout must not wait for the command: {:?}", t.elapsed());
+        assert!(t.elapsed() < STOPPED_BY, "timeout must not wait for the command: {:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&d);
     }
 
