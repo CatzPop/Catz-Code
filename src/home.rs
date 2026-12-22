@@ -5,7 +5,8 @@ use crate::home_layout::{self as hl, Ask, AskKind, HomeAction, HomeState, Mode, 
 use crate::look::{self, Btn};
 use crate::ui::{BG, TEXT};
 use eframe::egui::{self, Color32, Margin, RichText};
-use std::collections::HashMap;
+use crate::home_inspector::{self as hi, PageAct};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// What the home view wants the app to do (it has no new-chat form or panes of its own).
@@ -155,7 +156,14 @@ pub struct HomeView {
     /// Sidebar size factor (`hl::SCALE_MIN..=SCALE_MAX`; the app sets it from ui-prefs `sideScale`; Ctrl + wheel over the sidebar, ••• › Text size and Settings change it) and the width the user dragged out (None = automatic).
     pub scale: f32,
     pub side_w: Option<f32>,
+    /// From the app's prefs, for the Home page: the closed boards (their steps aren't listed), and how a step's new chat starts (as in `board_view`).
+    pub closed_boards: HashSet<String>,
+    pub mode: Option<String>,
+    pub model: Option<String>,
+    /// Home page buttons clicked in the last `PRESS_MS` (when, ms): grey until what they did shows, or until they may be tried again.
+    pressed: HashMap<PageAct, f64>,
 }
+const PRESS_MS: f64 = 10_000.0;
 impl HomeView {
     pub fn state(&mut self) -> &mut HomeState { &mut self.st }
     pub fn selected(&self) -> Option<&str> { self.st.sel_chat.as_deref() }
@@ -212,16 +220,37 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
     }
 }
 
+/// The board step a stopped chat was working on: "Continue" carries on with the step (its prompt says how to end it), not just with the chat.
+fn step_to_retry(tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, chat: &str) -> Option<(String, u32)> {
+    use crate::board::TaskState as T;
+    tasks.iter().flat_map(|(p, t)| t.iter().map(move |(id, t)| (p, *id, t))).filter(|(_, _, t)| t.session.as_deref() == Some(chat) && matches!(t.state, T::Failed | T::Paused)).map(|(p, id, _)| (p.clone(), id)).min()
+}
+
+/// A Home page button that acts on the backend. Not for the demo or a read-only copy (`chat_send` doesn't check that itself).
+fn run_page(b: &Backend, snap: &Snapshot, a: &PageAct, mode: &Option<String>, model: &Option<String>) {
+    match a {
+        PageAct::Start(project, id) => b.board_start(project, *id, mode.clone(), model.clone()),
+        PageAct::Push(project) => b.git_run(project, crate::backend::GitOp::Push),
+        PageAct::Continue(chat) => match step_to_retry(&snap.board_tasks, chat) {
+            Some((project, id)) => b.board_retry(&project, id, None, None),
+            None => run(b, snap, HomeAction::SendReply { chat: chat.clone(), text: "Continue from where you stopped.".into() }),
+        },
+        PageAct::Open(_) | PageAct::OpenGit(_) => {} // `draw` hands these to the app
+    }
+}
+
 /// Draw the whole window. `demo` is `--demo`: names starting with "home" swap in `home_demo` data and never touch the backend.
 /// `docked`: how many views sit in the dock (none = the inspector takes the right side); `solo`: one of them drawn alone beside the sidebar.
 pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backend, demo: Option<&str>, docked: usize, solo: Option<usize>, app: &mut dyn FnMut(&mut egui::Ui, Slot) -> Vec<HomeAction>) -> Option<Exit> {
     let now = crate::util::now_ms();
     let demo_home = demo.filter(|d| d.starts_with("home"));
+    let passive = crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed);
     let (snap, asks): (Arc<Snapshot>, HashMap<String, Ask>) = match demo_home {
         Some(name) => {
             if v.demo.as_ref().is_none_or(|d| d.0 != name) { v.demo = crate::home_demo::demo_by_name(name).map(|(s, a)| (name.to_string(), Arc::new(s), a));
                 if let Ok(t) = std::env::var("HOME_SHOT_TAB") { if let Some(t) = hl::Tab::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&t)) { v.st.tab = t; } } // shots of a non-default tab
                 if let Some((_, s, _)) = &v.demo { v.st.unseen = s.sessions.iter().filter(|c| matches!(c.level, crate::backend::Level::Ready | crate::backend::Level::Done) && c.wait == crate::backend::Wait::None).take(2).map(|c| c.session_id.clone()).collect(); } // two finished chats not looked at yet
+                if let (Ok(_), Err(_), Some((_, s, _))) = (std::env::var("HOME_SHOT_TAB"), std::env::var("HOME_SHOT_CHAT"), &v.demo) { v.st.fix_selection(s); } // a tab needs a chat
                 if let (Ok(t), Some((_, s, _))) = (std::env::var("HOME_SHOT_CHAT"), &v.demo) { if let Some(c) = s.sessions.iter().find(|c| c.name == t) { v.st.sel_chat = Some(c.session_id.clone()); } }
             }
             match &v.demo { Some((_, s, a)) => (s.clone(), a.clone()), None => (snap.clone(), real_asks(b, snap)) }
@@ -229,7 +258,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         None => (snap.clone(), real_asks(b, snap)),
     };
     if demo_home.is_none() {
-        // A chat's session id is remapped on init: follow it, else fix_selection would jump to another chat.
+        // A chat's session id is remapped on init: follow it, else it would count as gone.
         let mut cur = v.st.sel_chat.clone();
         for _ in 0..4 {
             let Some(id) = cur.clone() else { break };
@@ -239,7 +268,8 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
         }
         if cur != v.st.sel_chat && cur.as_ref().is_some_and(|id| snap.sessions.iter().any(|s| &s.session_id == id)) { v.st.sel_chat = cur; }
     }
-    v.st.fix_selection(&snap);
+    // Nothing picks a chat by itself: with none selected the Home page shows.
+    if v.st.sel_chat.as_ref().is_some_and(|id| !snap.sessions.iter().any(|s| &s.session_id == id)) { v.st.sel_chat = None; }
     if demo_home.is_none() { if let Some((id, t)) = b.chat_diff.lock().unwrap().clone() { if v.st.diff.as_ref().is_some_and(|(c, _)| *c == id) { v.st.diff_text = t; } } }
     let full = ui.ctx().content_rect();
     ui.painter().rect_filled(full, 0.0, BG);
@@ -273,6 +303,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
     let mut tree_rect = egui::Rect::NOTHING;
     let tree_frame = egui::Frame::new().inner_margin(if side { Margin::symmetric(0, 6) } else { Margin::symmetric(14, 10) });
     if n == 0 {
+        let mut clicked: Vec<PageAct> = vec![];
         let panel = egui::Panel::right("home_inspector").resizable(false).exact_size(w).show_separator_line(false)
         .frame(egui::Frame::new().inner_margin(Margin::same(0))).show(ui, |ui| {
             // The same ground as every pane (`Ui::pane`): black.
@@ -280,8 +311,22 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
             // The layout is built here (not in the centre) because the inspector needs it too and the centre's width is known: window minus this panel.
             let avail = (full.width() - w - 2.0).max(300.0);
             l = hl::build_dims(&snap, &asks, &v.st, avail, now, &dims);
-            acts.extend(crate::home_inspector::show(ui, &snap, &asks, &mut v.st, &l, now));
+            // Nothing selected: the Home page. A selected chat that the search or a filter hides keeps the inspector, or the page would jump in while typing.
+            if v.st.sel_chat.is_none() && hi::subject(&v.st, &l) == hi::Subject::None {
+                v.pressed.retain(|_, t| (now - *t).abs() < PRESS_MS);
+                if let Some(t) = v.pressed.values().copied().reduce(f64::min) { ui.ctx().request_repaint_after(std::time::Duration::from_millis((t + PRESS_MS - now).max(0.0) as u64 + 20)); }
+                let pressed: HashSet<PageAct> = v.pressed.keys().cloned().collect();
+                clicked = hi::page(ui, &snap, &mut v.st, &v.closed_boards, &pressed, demo_home.is_some() || passive, now);
+            } else { acts.extend(hi::show(ui, &snap, &asks, &mut v.st, &l, now)); }
         });
+        for a in clicked {
+            match a {
+                PageAct::Open(id) => acts.push(HomeAction::OpenChat(id)),
+                // Already open in its own window: `Exit::OpenGit` would close it.
+                PageAct::OpenGit(p) => if v.st.git_open.as_ref() != Some(&p) { acts.push(HomeAction::OpenGit(p)); },
+                a => if demo_home.is_none() && !passive { run_page(b, &snap, &a, &v.mode, &v.model); v.pressed.insert(a, now); ui.ctx().request_repaint(); },
+            }
+        }
         drag_edge = Some((panel.response.rect.left(), panel.response.rect.top(), true));
         v.order = l.chat_order();
         tree_rect = egui::CentralPanel::default().frame(tree_frame).show(ui, |ui| { tree_body(ui, &l, &mut v.st, &mut v.scale, &mut acts, side); }).response.rect;
@@ -387,4 +432,24 @@ fn area_dialog(ctx: &egui::Context, st: &mut HomeState, acts: &mut Vec<HomeActio
         }
     }
     st.area_edit = Some(ed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{Task, TaskState as T};
+
+    #[test]
+    fn continue_retries_the_step_only_when_its_chat_stopped() {
+        let t = |state, chat: &str| Task { state, session: Some(chat.into()) };
+        let tasks: HashMap<String, HashMap<u32, Task>> = [
+            ("p".to_string(), [(1, t(T::Failed, "a")), (2, t(T::Paused, "b")), (3, t(T::Check, "c")), (4, t(T::Running, "d")), (5, Task { state: T::Failed, session: None })].into()),
+            ("q".to_string(), [(1, t(T::Done, "a")), (7002, t(T::Paused, "e")), (7001, t(T::Failed, "e"))].into()),
+        ].into();
+        assert_eq!(step_to_retry(&tasks, "a"), Some(("p".into(), 1)));
+        assert_eq!(step_to_retry(&tasks, "b"), Some(("p".into(), 2)));
+        assert_eq!(step_to_retry(&tasks, "e"), Some(("q".into(), 7001))); // two steps of one chat: always the same one
+        for c in ["c", "d", "", "elsewhere"] { assert_eq!(step_to_retry(&tasks, c), None, "{c}"); }
+        assert_eq!(step_to_retry(&HashMap::new(), "a"), None);
+    }
 }

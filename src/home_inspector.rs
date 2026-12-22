@@ -1048,7 +1048,9 @@ pub fn demo_hits(snap: &Snapshot, q: &str) -> Vec<crate::search::Hit> {
 /// The box and its hits; returns the chat of a clicked hit. `demo`: search the snapshot's names, never the real transcripts (demos, public mode).
 fn search_box(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, demo: bool) -> Option<String> {
     let q = st.drafts.entry("chatsearch".into()).or_default();
-    ui.add(egui::TextEdit::singleline(q).id_salt("home-chat-search").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9)).hint_text("Search words said in any chat…"));
+    let id = egui::Id::unique("home-chat-search");
+    let focused = ui.memory(|m| m.has_focus(id));
+    crate::ui::input_frame(focused, 8, egui::Margin::symmetric(12, 9)).show(ui, |ui| ui.add(egui::TextEdit::singleline(q).id(id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(f32::INFINITY).hint_text("Search words said in any chat…")));
     let q = q.clone();
     let hits = if demo { demo_hits(snap, &q) } else {
         let s = searcher();

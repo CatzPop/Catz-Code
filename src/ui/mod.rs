@@ -262,6 +262,8 @@ pub struct Ui {
     /// Dev board: the board tab last shown, reopened by the sidebar button ("" = first with work left).
     board_plan_proj_last: String,
     home: crate::home::HomeView,
+    /// How many views sat in the dock last frame: when the last one closes, the Home page shows.
+    docked_prev: usize,
     /// Git pane: ticks, the picked file, the commit message.
     git: git_view::GitUi,
     /// A view a pane asked to open while it was drawn (applied after the panes are drawn).
@@ -431,7 +433,7 @@ impl Ui {
         let (att_tx, att_rx) = std::sync::mpsc::channel();
         let (dir_tx, dir_rx) = std::sync::mpsc::channel();
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
-        Ui { b, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
+        Ui { b, docked_prev: 0, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
             answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
@@ -565,7 +567,7 @@ impl Ui {
             crate::look::init_box_heights(ui.ctx(), &self.prefs.box_h);
             if theme::sync(ui.ctx()) { self.row_cache.clear(); } // feed rows cache their timeline node colour
             let mut home = std::mem::take(&mut self.home);
-            if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
+            if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.sel_chat = Some("home-0".into()); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
             if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT
             let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" || d == "git" || d.starts_with("settings") { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
             // The Terminal tab's sessions come from the backend (the demo's canned ones stay); a terminal just opened is shown.
@@ -576,8 +578,12 @@ impl Ui {
             if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); st.tab = crate::home_layout::Tab::Terminal; } }
             // Filter choices (search, All / Needs me / Working, hide finished, project); `home_layout::build` applies them.
             // The chat shown in the panel is the one highlighted on the left, however it was opened (new chat, phone, remap, link).
-            // With two chats open, the one opened last.
-            let open_chat = std::iter::once(self.panes.last).chain(self.panes.open()).find_map(|i| if let Some(Sel::Session(id)) = self.panes.views.get(i) { Some(id.clone()) } else { None });
+            // With two chats open, the one opened last. Nothing docked (a chat in its own window doesn't count): what is selected stays, or the Home page shows.
+            if docked == 0 && self.docked_prev > 0 { let st = home.state(); (st.sel_chat, st.sel_project, st.sel_area) = (None, None, None); }
+            self.docked_prev = docked;
+            home.closed_boards.clone_from(&self.prefs.closed_boards);
+            (home.mode, home.model) = (Some(self.prefs.mode.clone()), Some(self.prefs.model.clone()).filter(|m| !m.is_empty())); // as in `board_view`
+            let open_chat = if docked == 0 { None } else { std::iter::once(self.panes.last).chain(self.panes.open()).find_map(|i| if let Some(Sel::Session(id)) = self.panes.views.get(i) { Some(id.clone()) } else { None }) };
             if let Some(id) = open_chat { if home.selected() != Some(id.as_str()) && snap.sessions.iter().any(|s| s.session_id == id) { home.state().sel_chat = Some(id); } }
             { let st = home.state(); st.search = self.search.clone(); st.hide_done = self.prefs.hide_done; st.project = self.prefs.project.clone();
               st.filter = match self.filter { Filter::All => crate::home_layout::ChatFilter::All, Filter::You => crate::home_layout::ChatFilter::Need, Filter::Busy => crate::home_layout::ChatFilter::Work }; }
@@ -836,7 +842,7 @@ impl Ui {
         let term = terminal_view::focused(&ctx); // typing in a terminal: Esc, Ctrl+N and the single keys belong to the shell
         let esc = esc_pressed && !typing && !popup && !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let ctrl_n = !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
-        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.project_mcp.is_some() { self.project_mcp = None; } else if self.settings.is_some() { self.settings = None; } else { self.select(Sel::None); } }
+        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.project_mcp.is_some() { self.project_mcp = None; } else if self.settings.is_some() { self.settings = None; } else if self.panes.docked().is_empty() { let st = self.home.state(); (st.sel_chat, st.sel_project, st.sel_area) = (None, None, None); } /* back to the Home page */ else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
         if ui.ctx().text_edit_focused() || term { return; }
