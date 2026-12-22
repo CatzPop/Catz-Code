@@ -516,12 +516,13 @@ pub fn home_page(snap: &Snapshot, unseen: &HashSet<String>, closed_boards: &Hash
     h
 }
 
-/// Work that is only on this PC: "17 files not committed, 2 commits to push", "branch x has no remote"; None = nothing.
+/// Work that is only on this PC: "17 files not committed, 2 commits to push", "branch x has no remote", "branch x is not on the remote"; None = nothing.
 fn git_say(g: &crate::git::Status) -> Option<String> {
     let n = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let mut v = vec![];
     if g.changed() > 0 { v.push(format!("{} not committed", n(g.changed(), "file"))); }
     if !g.upstream { if !matches!(g.branch.as_str(), "" | "detached") { v.push(format!("branch {} has no remote", g.branch)); } }
+    else if g.gone { v.push(format!("branch {} is not on the remote", g.branch)); }
     else if g.diverged() { v.push("both sides have new commits".into()); } else if g.ahead > 0 { v.push(format!("{} to push", n(g.ahead as usize, "commit"))); }
     (!v.is_empty()).then(|| v.join(", "))
 }
@@ -1176,6 +1177,15 @@ mod tests {
         assert_eq!(local(0, "main").as_deref(), Some("branch main has no remote"));
         assert_eq!(local(2, "main").as_deref(), Some("2 files not committed, branch main has no remote"));
         assert_eq!(local(0, "detached"), None);
+        // The remote branch was deleted: git counts nothing there either, and a plain push isn't offered.
+        let gone = |files: usize| crate::git::Status { branch: "feat".into(), gone: true, ..g(files, 0, 0, true) };
+        assert_eq!(git_say(&gone(0)).as_deref(), Some("branch feat is not on the remote"));
+        assert_eq!(git_say(&gone(2)).as_deref(), Some("2 files not committed, branch feat is not on the remote"));
+        assert!(!can_push(&gone(0)), "the button is Open Git");
+        let mut snap = snap;
+        let path = snap.projects[0].path.clone();
+        std::sync::Arc::make_mut(&mut snap.git).insert(path, gone(0));
+        assert!(page_of(&snap, &[]).git.iter().any(|r| r.sub == "branch feat is not on the remote" && r.button.label() == "Open Git"));
     }
 
     /// The Home page in a context of its own (no window): each `frame` paints it once.

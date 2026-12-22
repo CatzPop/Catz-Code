@@ -12,6 +12,8 @@ pub struct Status {
     pub branch: String,
     /// The branch tracks a remote branch (false = nothing to push to or pull from).
     pub upstream: bool,
+    /// `upstream`, but that remote branch isn't there (deleted, or never pushed): git can't count `ahead`, so the commits may be only here.
+    pub gone: bool,
     pub ahead: u32,
     pub behind: u32,
     pub files: Vec<String>,
@@ -42,12 +44,15 @@ pub struct Repo { pub common: PathBuf, pub prefix: String }
 /// Parse `git status --porcelain=v2 --branch -z`.
 pub fn parse(out: &str) -> Status {
     let mut s = Status::default();
+    let (mut counted, mut unborn) = (false, false);
     let mut it = out.split('\0');
     let norm = |p: &str| p.replace('\\', "/").to_lowercase();
     while let Some(rec) = it.next() {
         if let Some(h) = rec.strip_prefix("# branch.head ") { s.branch = if h == "(detached)" { "detached".into() } else { h.into() }; }
         else if rec.starts_with("# branch.upstream ") { s.upstream = true; }
+        else if rec == "# branch.oid (initial)" { unborn = true; }
         else if let Some(ab) = rec.strip_prefix("# branch.ab ") {
+            counted = true;
             for p in ab.split(' ') { if let Some(n) = p.strip_prefix('+') { s.ahead = n.parse().unwrap_or(0); } else if let Some(n) = p.strip_prefix('-') { s.behind = n.parse().unwrap_or(0); } }
         }
         else if let Some(p) = rec.strip_prefix("? ") { s.files.push(norm(p)); s.untracked += 1; }
@@ -55,6 +60,7 @@ pub fn parse(out: &str) -> Status {
         else if rec.starts_with("2 ") { if let Some(p) = rec.splitn(10, ' ').nth(9) { s.files.push(norm(p)); } it.next(); } // a rename: the old path is the next record
         else if rec.starts_with("u ") { s.conflicts += 1; if let Some(p) = rec.splitn(11, ' ').nth(10) { s.files.push(norm(p)); } }
     }
+    s.gone = s.upstream && !counted && !unborn;
     s
 }
 
@@ -479,6 +485,37 @@ mod tests {
         assert_eq!(in_commit, ["App/New.rs", "App/Src/Edit.rs", "App/gone.txt"]);
         assert!(g(&["diff", "--cached", "--name-only"]).contains("staged.txt"), "someone else's staged file stays staged");
         assert!(commit_paths(&app, "x", &[]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A remote branch that was deleted (or never pushed): git still names the upstream but counts nothing, and that must not read as "all pushed".
+    #[test]
+    fn a_deleted_remote_branch_is_gone_not_pushed() {
+        let base = std::env::temp_dir().join(format!("catz-git-gone-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let p = |n: &str| base.join(n).to_string_lossy().into_owned();
+        let g = |dir: &str, args: &[&str]| { let mut c = git(dir, true); c.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args); run(c, 60).unwrap_or_else(|e| panic!("git {args:?}: {e}")) };
+        let b = p("");
+        if run({ let mut c = git(&b, true); c.arg("--version"); c }, 10).is_err() { return; } // no git on this machine
+        g(&b, &["init", "--bare", "-b", "main", "remote.git"]);
+        g(&b, &["clone", "remote.git", "one"]);
+        let one = p("one");
+        let repo = locate(&one).expect("a repo");
+        let st = || { let s = status(&one, &repo).unwrap(); (s.branch, s.upstream, s.gone, s.ahead) };
+        assert_eq!(st(), ("main".into(), true, false, 0), "no commit yet: nothing to lose");
+        g(&one, &["commit", "--allow-empty", "-m", "first"]);
+        assert_eq!(st(), ("main".into(), true, true, 0), "a clone of an empty repo, never pushed");
+        g(&one, &["push", "-u", "origin", "main"]);
+        assert_eq!(st(), ("main".into(), true, false, 0));
+        g(&one, &["switch", "-c", "feat"]);
+        g(&one, &["push", "-u", "origin", "feat"]);
+        g(&one, &["commit", "--allow-empty", "-m", "only here"]);
+        assert_eq!(st(), ("feat".into(), true, false, 1));
+        g(&one, &["push", "origin", "--delete", "feat"]);
+        assert_eq!(st(), ("feat".into(), true, true, 0), "the remote branch was deleted");
+        g(&one, &["push", "origin", "feat"]);
+        assert_eq!(st(), ("feat".into(), true, false, 0), "pushed again");
         let _ = std::fs::remove_dir_all(&base);
     }
 
