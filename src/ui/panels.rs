@@ -354,10 +354,15 @@ mod tests {
         assert_eq!(at(50.0, 0.6, Some(1_000_000)).left, "About 1.0M tokens left");
         assert_eq!(at(26.0, 0.74, None).left, "Well under the clock");
         assert_eq!(at(70.0, 0.74, None).left, "Under the clock");
-        // One line for the usage view and the phone: only a likely "full" is yellow.
+        // One line for the usage view and the phone: a "full" that is likely, or may come soon, is yellow.
         let full = Some(Outlook::Full(now + h, now + 2.4 * h));
         assert_eq!(with(full, 80.0, 0.5, Some(1_000_000)).line(), ("About 250k tokens left, full in 1–2.5 h".into(), YOU));
-        assert_eq!(with(Some(Outlook::MayFill(now + 1.9 * h)), 80.0, 0.5, None).line(), ("Ahead of the clock, may fill in 1.5 h+".into(), *DIM));
+        assert_eq!(with(Some(Outlook::MayFill(now + 1.9 * h)), 80.0, 0.5, None).line(), ("Ahead of the clock, may fill in 1.5 h+".into(), YOU));
+        assert_eq!(with(Some(Outlook::MayFill(now + 40.0 * h)), 60.0, 0.5, None).line(), ("Ahead of the clock, may fill in 1.5 d+".into(), *DIM));
+        // 95% early in the window warns.
+        let l = Limit { pct: 95.0, resets_at: Some(now + WEEK_MS - 18.0 * h), stale: false };
+        let x = limit_info(&l, crate::usage::forecast(&l, crate::limit_log::Which::Week, &[], now), WEEK_MS, now, "", None);
+        assert!(x.line().0.contains("fill in") && x.line().1 == YOU, "{:?}", x.line());
         assert_eq!(with(Some(Outlook::TooEarly), 80.0, 0.5, None).line(), ("Ahead of the clock, too early to tell".into(), *DIM));
         let x = with(Some(Outlook::AtReset(34.6, 60.0)), 26.0, 0.74, None);
         assert_eq!(x.line(), ("Well under the clock".into(), *DIM));

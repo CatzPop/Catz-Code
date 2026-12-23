@@ -414,7 +414,9 @@ fn limit_info(l: &Limit, outlook: Option<Outlook>, window: f64, now: f64, what: 
     let mut ahead_col = *DIM;
     let ahead = match outlook.filter(|_| !full && !l.stale) {
         Some(Outlook::Full(a, b)) => { let s = span_words(a - now, Some(b - now)); tip += &format!("\n{BY}: full in {s}, before it resets."); ahead_col = YOU; Some(format!("full in {s}")) }
-        Some(Outlook::MayFill(a)) => { let s = span_words(a - now, None); tip += &format!("\n{BY}: may be full in {s} or later. With slower use it lasts until the reset."); Some(format!("may fill in {s}+")) }
+        Some(Outlook::MayFill(a)) => { let s = span_words(a - now, None); tip += &format!("\n{BY}: may be full in {s} or later. With slower use it lasts until the reset.");
+            if a - now <= window * 0.1 { ahead_col = YOU; } // half an hour of the 5 hours, 17 hours of the week: soon enough to warn
+            Some(format!("may fill in {s}+")) }
         Some(Outlook::AtReset(a, b)) => { let (a, b) = (a.round() as i64, b.round() as i64); tip += &format!("\n{BY}: {} when it resets.", if a == b { format!("~{a}%") } else { format!("{a}–{b}%") }); None }
         Some(Outlook::TooEarly) => { tip += "\nToo early to tell if it fills up before it resets."; Some("too early to tell".to_string()) }
         None => None,
