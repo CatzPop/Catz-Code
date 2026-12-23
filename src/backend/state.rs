@@ -968,9 +968,10 @@ impl Backend {
         let sessions = self.collect_sessions(hold);
         prof.mark("collect");
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
+        let limits = plan_limits(); // before the usage: it counts from when these windows opened
         // Don't wait for a running scan (the first one reads a week of transcripts): show the last summary instead.
         let usage = match self.usage.try_lock() {
-            Ok(u) => { let s = u.summary(); *self.usage_last.lock().unwrap() = s.clone(); s }
+            Ok(u) => { let s = u.summary_for(&limits); *self.usage_last.lock().unwrap() = s.clone(); s }
             Err(_) => self.usage_last.lock().unwrap().clone(),
         };
         let now = now_ms();
@@ -1129,7 +1130,6 @@ impl Backend {
             .map(|s| (st.id, (s.session_id.clone(), board_chat_state(board_levels.get(&s.session_id).copied().unwrap_or(s.level), limit_stopped.contains(&s.session_id)))))).collect())).collect();
         let board_tasks: HashMap<String, HashMap<u32, crate::board::Task>> = boards.iter().map(|(path, b)| (path.clone(), b.tasks(|id| board_chats.get(path).and_then(|c| c.get(&id)).cloned()))).collect();
         let board_unverified = unverified_steps(&boards, &board_tasks, &all_meta);
-        let limits = plan_limits();
         prof.mark("board-tasks");
         let (board_auto, starts, continues, gate_work) = self.board_auto_tick(&boards, &board_tasks, &board_chats, &out, &limits, now, hold || !meta_known || !projects_known || boards_unread());
         prof.mark("board-auto");

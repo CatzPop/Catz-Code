@@ -75,6 +75,15 @@ impl ChangeFeed {
     pub(crate) fn full_walks(&self) -> u32 { self.full_walks }
 }
 
+#[cfg(test)]
+impl UsageScanner {
+    /// A scanner that has read one transcript with these requests: `(time, output tokens)`.
+    pub(crate) fn with_events(evs: &[(f64, u64)]) -> UsageScanner {
+        let events = evs.iter().map(|&(ts, out)| Ev { ts, model: "claude-x".into(), sid: "s1".into(), dir: String::new(), inp: 0, out, cr: 0, cc: 0 }).collect();
+        UsageScanner { files: [(PathBuf::from("a.jsonl"), FileRec { events, ..Default::default() })].into(), ..Default::default() }
+    }
+}
+
 /// What the watcher thread saw since the last pass.
 #[derive(Default)]
 struct Changes { files: HashSet<PathBuf>, /** lost track (buffer overflow, a folder renamed or removed): walk everything */ full: bool, /** the thread stopped */ dead: bool }
@@ -197,6 +206,9 @@ pub struct UsageSummary {
     pub last5h: Window,
     pub today: Window,
     pub last7d: Window,
+    /// Used since the plan's own 5-hour / weekly window opened (reset time - length), what its percentage covers; None = no reset time known.
+    pub five_hour_used: Option<Window>,
+    pub seven_day_used: Option<Window>,
     pub by_model_5h: Vec<(String, u64)>,
     pub per_session_today: HashMap<String, (u64, u64)>, // sid -> (output, input incl. cache)
     /// sid -> what the session would have cost on the API since it began (USD, every model and token kind); only for transcripts this scanner read.
@@ -334,15 +346,24 @@ impl UsageScanner {
         o
     }
 
-    pub fn summary(&self) -> UsageSummary {
+    pub fn summary(&self) -> UsageSummary { self.summary_for(&Limits::default()) }
+
+    /// `summary`, with what was used since each of `limits`' windows opened (`five_hour_used`, `seven_day_used`).
+    pub fn summary_for(&self, limits: &Limits) -> UsageSummary {
         let now = now_ms();
         let start_of_day = local_midnight_ms();
         let mut s = UsageSummary::default();
+        let opened = |l: &Option<Limit>, len: f64| l.as_ref().and_then(|l| l.resets_at).map(|r| r - len);
+        let (five_from, week_from) = (opened(&limits.five_hour, FIVE_HOUR_MS), opened(&limits.seven_day, WEEK_MS));
+        (s.five_hour_used, s.seven_day_used) = (five_from.map(|_| Window::default()), week_from.map(|_| Window::default()));
         let mut by_model: HashMap<String, u64> = HashMap::new();
         for rec in self.files.values() {
             for (sid, t) in &rec.totals { *s.per_session_cost.entry(sid.clone()).or_default() += t.0; *s.per_session_tokens.entry(sid.clone()).or_default() += t.1; }
             for ev in &rec.events {
                 let add = |w: &mut Window| { w.input += ev.inp; w.output += ev.out; w.cache_read += ev.cr; w.cache_write += ev.cc; w.requests += 1; };
+                for (from, used) in [(five_from, &mut s.five_hour_used), (week_from, &mut s.seven_day_used)] {
+                    if let (Some(from), Some(w)) = (from, used) && ev.ts >= from { add(w); }
+                }
                 if ev.ts >= now - WEEK { add(&mut s.last7d); }
                 if ev.ts >= now - 5.0 * 3600e3 {
                     add(&mut s.last5h);

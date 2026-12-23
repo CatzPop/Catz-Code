@@ -411,10 +411,10 @@ fn limit_info(l: &Limit, window: f64, now: f64, what: &str, counted: Option<u64>
 /// The three plan limits: name, the limit (None = not reported yet), its text. The last one is Fable's.
 fn plan_limits(snap: &Snapshot) -> [(&'static str, Option<(&Limit, LimitInfo)>); 3] {
     let (lim, now) = (&snap.limits, now_ms());
-    let counted = |w: &crate::usage::Window| Some(w.input + w.output + w.cache_write);
+    let counted = |w: &Option<crate::usage::Window>| w.as_ref().map(|w| w.input + w.output + w.cache_write);
     let info = |l: &'_ Option<Limit>, win: f64, what: &str, n: Option<u64>| l.as_ref().map(|l| limit_info(l, win, now, what, n));
-    [("5-hour", lim.five_hour.as_ref().zip(info(&lim.five_hour, FIVE_HOUR_MS, "Your plan's 5-hour usage window", counted(&snap.usage.last5h)))),
-        ("Week", lim.seven_day.as_ref().zip(info(&lim.seven_day, WEEK_MS, "Your plan's weekly usage window", counted(&snap.usage.last7d)))),
+    [("5-hour", lim.five_hour.as_ref().zip(info(&lim.five_hour, FIVE_HOUR_MS, "Your plan's 5-hour usage window", counted(&snap.usage.five_hour_used)))),
+        ("Week", lim.seven_day.as_ref().zip(info(&lim.seven_day, WEEK_MS, "Your plan's weekly usage window", counted(&snap.usage.seven_day_used)))),
         ("Fable week", lim.fable.as_ref().zip(info(&lim.fable, WEEK_MS, &fable_tip(snap), None)))]
 }
 
@@ -1164,5 +1164,25 @@ mod tests {
         assert!(w(1.2, 0.7) < 1.2);
         assert_eq!(w(1.75, 3.0), SCALE_MAX);
         assert_eq!(w(1.05, 0.2), SCALE_MIN);
+    }
+    // "Tokens left" counts from when the limit's own window opened, not the rolling last 5 hours / 7 days.
+    #[test]
+    fn tokens_left_counts_the_limits_own_window() {
+        use crate::usage::{Limit, Limits, UsageScanner, FIVE_HOUR_MS, WEEK_MS};
+        let (now, h) = (super::now_ms(), 3600e3);
+        // The 5-hour window opened an hour ago, the week a day ago; both at 10%.
+        let lim = |reset: f64| Some(Limit { pct: 10.0, resets_at: Some(reset), stale: false });
+        let limits = Limits { five_hour: lim(now - h + FIVE_HOUR_MS), seven_day: lim(now - 24.0 * h + WEEK_MS), ..Default::default() };
+        let scanner = UsageScanner::with_events(&[(now - 72.0 * h, 50_000_000), (now - 4.0 * h, 9_000_000), (now - 0.5 * h, 1_000_000)]);
+        let left = |limits: &Limits| {
+            let snap = super::Snapshot { usage: scanner.summary_for(limits), limits: limits.clone(), ..Default::default() };
+            assert_eq!((snap.usage.last5h.output, snap.usage.last7d.output), (10_000_000, 60_000_000), "these stay rolling");
+            let [five, week, _] = super::plan_limits(&snap).map(|(_, l)| l.map(|(_, x)| x.left).unwrap_or_default());
+            (five, week)
+        };
+        assert_eq!(left(&limits), ("About 9.0M tokens left".into(), "About 90.0M tokens left".into()));
+        // No reset time: the window's start is not known, so no estimate.
+        let unknown = Limits { five_hour: Some(Limit { pct: 10.0, resets_at: None, stale: false }), ..limits };
+        assert_eq!(left(&unknown).0, "");
     }
 }
