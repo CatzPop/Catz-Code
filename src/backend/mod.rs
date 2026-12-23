@@ -473,6 +473,8 @@ pub struct Backend {
     kept: Mutex<KeptChats>,
     /// Terminals of the home view's Terminal tab; see `terms.rs`.
     terms: Mutex<terms::Terms>,
+    /// Every limit reading of the last days, and its file. Only the state pass takes this lock: it is held while the file is written.
+    limit_log: Mutex<crate::limit_log::LimitLog>,
     me: std::sync::Weak<Backend>,
 }
 
@@ -511,6 +513,7 @@ impl Backend {
             usage_last: Mutex::new(Default::default()),
             history: Mutex::new(Arc::new(Default::default())),
             history_sessions: Mutex::new(Arc::new(HashMap::new())),
+            limit_log: Mutex::new(crate::limit_log::LimitLog::new(data_dir().join("limit-readings.log"))),
             bg_list: Mutex::new(vec![]),
             closed: Mutex::new(state::Closed(Instant::now() - Duration::from_secs(3600), vec![], vec![])),
             titles: Mutex::new(Titles { mine: saved(titles_file()), ..Default::default() }),

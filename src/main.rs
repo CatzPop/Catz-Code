@@ -31,6 +31,7 @@ mod home_inspector;
 mod home_layout;
 #[allow(dead_code)]
 mod home_tree;
+mod limit_log;
 #[allow(dead_code)]
 mod links;
 mod look;

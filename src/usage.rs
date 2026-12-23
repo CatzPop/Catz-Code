@@ -1,4 +1,5 @@
 // Token usage from every transcript (incremental) and plan limits (status line + stream readings).
+use crate::limit_log::{Reading, Which};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -490,8 +491,33 @@ pub fn save_stream_limits(windows: &Value) {
     write_json(&f, &json!({ "at": now, "windows": merged }));
 }
 
-pub fn plan_limits() -> Limits {
-    limits_from(read_json(&stream_limits_file()).as_ref(), read_json(&status_dir().join("_latest_limits.json")).as_ref(), now_ms())
+pub fn plan_limits() -> Limits { plan_limits_and_readings().0 }
+
+/// The limits to show, and what the two files say as it was read, for `limit_log`.
+pub fn plan_limits_and_readings() -> (Limits, Vec<Reading>) {
+    let (sl, f) = (read_json(&stream_limits_file()), read_json(&status_dir().join("_latest_limits.json")));
+    (limits_from(sl.as_ref(), f.as_ref(), now_ms()), readings_from(sl.as_ref(), f.as_ref()))
+}
+
+fn reset_of(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() { return Some(if n < 1e12 { n * 1000.0 } else { n }); }
+    v.as_str().and_then(parse_iso)
+}
+
+/// Every window in both files with the time Claude gave it: `seenAt` per window in the stream file (`at` is only its newest one),
+/// `savedAt` for the status line. Not `Limits`: those say 0% once the reset is over, which nobody read.
+fn readings_from(sl: Option<&Value>, f: Option<&Value>) -> Vec<Reading> {
+    let mut out = vec![];
+    for (k, which) in [("five_hour", Which::FiveHour), ("seven_day", Which::Week), (FABLE_WINDOW, Which::Fable)] {
+        if let Some(w) = sl.map(|s| &s["windows"][k]) && let (Some(at), Some(u)) = (w["seenAt"].as_f64(), w["utilization"].as_f64()) {
+            out.extend(Reading::new(at, which, u * 100.0, reset_of(&w["resetsAt"])));
+        }
+        if which == Which::Fable { continue; } // the status line doesn't have it
+        if let Some(f) = f && let w = &f["data"]["rate_limits"][k] && let (Some(at), Some(pct)) = (f["savedAt"].as_f64(), w["used_percentage"].as_f64()) {
+            out.extend(Reading::new(at, which, pct, reset_of(&w["resets_at"])));
+        }
+    }
+    out
 }
 
 /// Each window comes from the newer of the two files that has it: the status line's `rate_limits` can leave a window
@@ -501,10 +527,6 @@ fn limits_from(sl: Option<&Value>, f: Option<&Value>, now: f64) -> Limits {
     let norm = |pct: Option<f64>, reset: Option<f64>| -> Option<Limit> {
         let pct = pct?;
         match reset { Some(r) if r < now => Some(Limit { pct: 0.0, resets_at: None, stale: true }), r => Some(Limit { pct, resets_at: r, stale: false }) }
-    };
-    let reset_of = |v: &Value| -> Option<f64> {
-        if let Some(n) = v.as_f64() { return Some(if n < 1e12 { n * 1000.0 } else { n }); }
-        v.as_str().and_then(parse_iso)
     };
     let f_saved = f.and_then(|f| f["savedAt"].as_f64());
     let sl_at = sl.and_then(|s| s["at"].as_f64());
@@ -562,6 +584,17 @@ pub(crate) mod tests {
         assert!(l.five_hour.is_none() && l.seven_day.is_some());
         let l = limits_from(Some(&sl), None, now);
         assert_eq!(l.seven_day.map(|l| l.pct), Some(78.0));
+    }
+    #[test]
+    fn readings_carry_their_own_time() {
+        let now = 1_797_350_000_000.0;
+        let sl = json!({ "at": now, "windows": { "five_hour": { "utilization": 0.03, "resetsAt": 1_797_363_000, "seenAt": now }, FABLE_WINDOW: { "utilization": 0.26, "resetsAt": 1_797_440_400, "seenAt": now - 9e5 },
+            "seven_day": { "utilization": 0.78, "resetsAt": 1_797_440_400 } } }); // no seenAt: its age isn't known
+        let line = json!({ "savedAt": now - 1e3, "data": { "rate_limits": { "seven_day": { "used_percentage": 77, "resets_at": 1_797_440_400 }, "five_hour": { "used_percentage": 90, "resets_at": 1_797_340_000 } } } });
+        let r = |at, which, pct, reset: f64| Reading { at, which, pct, resets_at: Some(reset * 1e3) };
+        // The status line's 5-hour window was over when it was saved: not a reading, and no 0% either.
+        assert_eq!(readings_from(Some(&sl), Some(&line)), [r(now, Which::FiveHour, 3.0, 1_797_363_000.0), r(now - 1e3, Which::Week, 77.0, 1_797_440_400.0), r(now - 9e5, Which::Fable, 26.0, 1_797_440_400.0)]);
+        assert!(readings_from(None, None).is_empty() && readings_from(Some(&json!([])), Some(&json!({ "savedAt": now }))).is_empty());
     }
     #[test]
     fn saved_state_roundtrip() {

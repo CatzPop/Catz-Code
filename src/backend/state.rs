@@ -968,7 +968,8 @@ impl Backend {
         let sessions = self.collect_sessions(hold);
         prof.mark("collect");
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
-        let limits = plan_limits(); // before the usage: it counts from when these windows opened
+        let (limits, readings) = plan_limits_and_readings(); // before the usage: it counts from when these windows opened
+        self.limit_log.lock().unwrap().record(readings, now_ms(), PASSIVE.load(Ordering::Relaxed));
         // Don't wait for a running scan (the first one reads a week of transcripts): show the last summary instead.
         let usage = match self.usage.try_lock() {
             Ok(u) => { let s = u.summary_for(&limits); *self.usage_last.lock().unwrap() = s.clone(); s }
