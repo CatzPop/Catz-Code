@@ -334,14 +334,35 @@ pub(super) fn demo_git(snap: &mut Snapshot, gone: bool) {
 /// `--demo usage`: the home demo's projects with made-up token totals for every range.
 pub(super) fn demo_usage(snap: &mut Snapshot) {
     let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };
-    d.limits = snap.limits.clone(); d.usage = snap.usage.clone(); d.history = Arc::new(crate::history::demo());
+    d.usage = snap.usage.clone(); d.history = Arc::new(crate::history::demo());
     d.usage.last_hour_by = Default::default();
     for (i, w) in d.usage.last_hour.iter_mut().enumerate() {
         let out = 9_000 + (i as u64 * 7_919) % 21_000;
         *w = crate::usage::Window { input: out / 9, output: out, cache_read: out * 60, cache_write: out * 3, requests: out / 900 + 1 };
         for (dir, model, p) in crate::history::demo_parts(w) { d.usage.last_hour_by.add(dir, model, &p); }
     }
+    demo_limits(&mut d);
     *snap = d;
+}
+
+/// Plan limits with made-up readings, one per thing the prediction can say: a range, "may fill", "too early to tell".
+pub(super) fn demo_limits(snap: &mut Snapshot) {
+    use crate::{limit_log::{Reading, Which}, usage::{forecast, Limits, Window, FIVE_HOUR_MS, WEEK_MS}};
+    let (now, h) = (now_ms(), 3600e3);
+    // `gone` = hours since the window opened, `at` = percent at hours into it; the last one is now.
+    let make = |which: Which, window: f64, gone: f64, at: &[(f64, f64)]| {
+        let reset = now - gone * h + window;
+        let r: Vec<Reading> = at.iter().filter_map(|&(t, pct)| Reading::new(now - (gone - t) * h, which, pct, Some(reset))).collect();
+        let l = Limit { pct: at[at.len() - 1].1, resets_at: Some(reset), stale: false };
+        let o = forecast(&l, which, &r, now);
+        (Some(l), o)
+    };
+    let (five_hour, a) = make(Which::FiveHour, FIVE_HOUR_MS, 2.0, &[(0.5, 14.0), (1.0, 31.0), (1.5, 46.0), (2.0, 62.0)]);
+    let (seven_day, b) = make(Which::Week, WEEK_MS, 96.0, &[(24.0, 13.0), (48.0, 34.0), (72.0, 44.0), (96.0, 61.0)]);
+    let (fable, c) = make(Which::Fable, WEEK_MS, 9.0, &[(4.0, 3.0), (9.0, 9.0)]);
+    snap.limits = Limits { saved_at: Some(now), five_hour, seven_day, fable, fable_seen_at: Some(now), outlook: [a, b, c] };
+    snap.usage.five_hour_used = Some(Window { output: 2_100_000, ..Default::default() });
+    snap.usage.seven_day_used = Some(Window { output: 14_600_000, ..Default::default() });
 }
 
 /// The demo repo's branches (branch menu, merge card).

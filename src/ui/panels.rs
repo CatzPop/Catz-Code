@@ -234,7 +234,8 @@ impl Ui {
                     p.text(egui::pos2(r.right(), at.y + 11.0), egui::Align2::RIGHT_CENTER, format!("{}%", x.pct), semibold(14.0), *TEXT);
                     if x.pct > 0 { p.rect_filled(egui::Rect::from_min_size(bar.min, Vec2::new((w * x.pct as f32 / 100.0).max(6.0), 6.0)), 3.0, bar_color(l.pct)); }
                     if let Some(e) = x.even { p.rect_filled(egui::Rect::from_center_size(egui::pos2(bar.left() + (w - 2.0) * e as f32 + 1.0, bar.center().y), Vec2::new(2.0, 12.0)), 0.0, Color32::WHITE); }
-                    match x.full_in { Some(f) => (format!("{}, full in ~{f}", x.left), YOU, x.reset, x.tip), None => (x.left, x.left_col, x.reset, x.tip) }
+                    let (line, col) = x.line();
+                    (line, col, x.reset, x.tip)
                 }
                 None if i == 2 => { let (msg, col) = fable_missing(snap); (msg, col, String::new(), fable_tip(snap)) }
                 None => ("Waiting for a session to report…".to_string(), *DIM, String::new(), NO_LIMITS_TIP.to_string()),
@@ -335,21 +336,36 @@ mod tests {
         for (n, s) in [(0, "0"), (999, "999"), (1478, "1,478"), (1_000_000, "1,000,000")] { assert_eq!(super::group_digits(n), s); }
     }
 
+    #[test]
+    fn spans_are_no_finer_than_a_prediction() {
+        use super::super::span_words;
+        let (m, h) = (60e3, 3600e3);
+        for (a, b, s) in [(18.0 * m, 44.0 * m, "20–45 min"), (1.0 * m, 3.0 * m, "~5 min"), (57.0 * m, 2.4 * h, "1–2.5 h"), (1.9 * h, 2.1 * h, "~2 h"), (9.6 * h, 14.2 * h, "10–14 h"), (30.0 * h, 80.0 * h, "1.5–3.5 d")] { assert_eq!(span_words(a, Some(b)), s); }
+        for (a, s) in [(0.0, "5 min"), (58.0 * m, "55 min"), (1.9 * h, "1.5 h"), (47.0 * h, "1.5 d")] { assert_eq!(span_words(a, None), s); }
+    }
+
     // Limit texts: tokens left when counted, the clock when not, a warning when it fills up before the reset, "Limit reached" over 100%.
     #[test]
     fn limit_words() {
-        use super::super::{limit_info, Limit, WEEK_MS};
-        let now = 1e12;
-        let at = |pct: f64, gone: f64, n: Option<u64>| limit_info(&Limit { pct, resets_at: Some(now + WEEK_MS * (1.0 - gone)), stale: false }, WEEK_MS, now, "", n);
+        use super::super::{limit_info, Limit, Outlook, DIM, WEEK_MS, YOU};
+        let (now, h) = (1e12, 3600e3);
+        let with = |o: Option<Outlook>, pct: f64, gone: f64, n: Option<u64>| limit_info(&Limit { pct, resets_at: Some(now + WEEK_MS * (1.0 - gone)), stale: false }, o, WEEK_MS, now, "", n);
+        let at = |pct: f64, gone: f64, n: Option<u64>| with(None, pct, gone, n);
         assert_eq!(at(50.0, 0.6, Some(1_000_000)).left, "About 1.0M tokens left");
         assert_eq!(at(26.0, 0.74, None).left, "Well under the clock");
         assert_eq!(at(70.0, 0.74, None).left, "Under the clock");
-        let x = at(80.0, 0.5, Some(1_000_000));
-        assert_eq!((x.left.as_str(), x.full_in.is_some()), ("About 250k tokens left", true));
-        assert!(at(26.0, 0.74, None).full_in.is_none());
-        let x = at(102.0, 0.5, Some(1_000_000));
-        assert_eq!((x.left.as_str(), x.pct), ("Limit reached", 100));
-        let x = limit_info(&Limit { pct: 0.0, resets_at: None, stale: true }, WEEK_MS, now, "", Some(5));
+        // One line for the usage view and the phone: only a likely "full" is yellow.
+        let full = Some(Outlook::Full(now + h, now + 2.4 * h));
+        assert_eq!(with(full, 80.0, 0.5, Some(1_000_000)).line(), ("About 250k tokens left, full in 1–2.5 h".into(), YOU));
+        assert_eq!(with(Some(Outlook::MayFill(now + 1.9 * h)), 80.0, 0.5, None).line(), ("Ahead of the clock, may fill in 1.5 h+".into(), *DIM));
+        assert_eq!(with(Some(Outlook::TooEarly), 80.0, 0.5, None).line(), ("Ahead of the clock, too early to tell".into(), *DIM));
+        let x = with(Some(Outlook::AtReset(34.6, 60.0)), 26.0, 0.74, None);
+        assert_eq!(x.line(), ("Well under the clock".into(), *DIM));
+        assert!(x.tip.ends_with(": 35–60% when it resets."), "{}", x.tip);
+        let x = with(full, 102.0, 0.5, Some(1_000_000));
+        assert_eq!((x.line(), x.pct), (("Limit reached".into(), super::super::BAD), 100));
+        let x = limit_info(&Limit { pct: 0.0, resets_at: None, stale: true }, full, WEEK_MS, now, "", Some(5));
+        assert!(x.ahead.is_none());
         assert_eq!((x.left.as_str(), x.reset.as_str()), ("", "just reset"));
     }
 }

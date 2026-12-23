@@ -22,7 +22,7 @@ const SLACK_MS: f64 = 60e3;
 pub enum Which { FiveHour, Week, Fable }
 
 impl Which {
-    const ALL: [Which; 3] = [Which::FiveHour, Which::Week, Which::Fable];
+    pub const ALL: [Which; 3] = [Which::FiveHour, Which::Week, Which::Fable];
     fn name(self) -> &'static str { match self { Which::FiveHour => "five_hour", Which::Week => "seven_day", Which::Fable => "fable" } }
 }
 
@@ -68,7 +68,6 @@ impl LimitLog {
     pub fn new(path: PathBuf) -> Self { LimitLog { path, recent: Default::default(), loaded: false, unsaved: vec![], trimmed_at: 0.0 } }
 
     /// The last 8 days of one limit, oldest first.
-    #[allow(dead_code)] // for the predictions (board step 5.42)
     pub fn recent(&self, which: Which) -> &[Reading] { &self.recent[which as usize] }
 
     /// Take in what a pass read (from any source, also what was seen before) and write what is new. `passive`: memory only.

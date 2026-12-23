@@ -27,7 +27,7 @@ use crate::backend::*;
 use crate::chat::Pending;
 use crate::look::*;
 use crate::transcript::FeedKind;
-use crate::usage::{projection, Limit, Pace, FIVE_HOUR_MS, WEEK_MS};
+use crate::usage::{Limit, Outlook, FIVE_HOUR_MS, WEEK_MS};
 use crate::util::*;
 use eframe::egui::{self, Align, Color32, CornerRadius, Key, Layout, Margin, RichText, Sense, Shadow, Stroke, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -378,11 +378,30 @@ impl MeterTile {
 /// What a plan limit says, worded once for the meters drop-down and the usage view.
 struct LimitInfo { /** percent shown, 0..100 */ pct: i64, /** share of the window gone by: the white tick */ even: Option<f64>,
     /** tokens left, or how the use compares with the clock */ left: String, left_col: Color32,
-    /** when it fills up at this pace, if that is before the reset */ full_in: Option<String>, reset: String, tip: String }
+    /** when it fills up, if it likely does before the reset ("full in 1–2.5 h"), or that it's too early to tell */ ahead: Option<String>, ahead_col: Color32, reset: String, tip: String }
+
+impl LimitInfo {
+    /// What is left and when it fills up, on one line: the usage view and the phone.
+    fn line(&self) -> (String, Color32) {
+        match &self.ahead { Some(a) if self.left.is_empty() => (a.clone(), self.ahead_col), Some(a) => (format!("{}, {a}", self.left), self.ahead_col), None => (self.left.clone(), self.left_col) }
+    }
+}
+
+/// A stretch of time from now in words, no finer than a prediction is: "20–45 min", "1–2.5 h", "2–3.5 d"; "~2 h" when both ends round to the same.
+/// No `to`: only the early end, rounded down.
+fn span_words(from: f64, to: Option<f64>) -> String {
+    let far = to.unwrap_or(from);
+    let (unit, step, name) = if far < 90.0 * 60e3 { (60e3, 5.0, "min") } else if far < 10.0 * 3600e3 { (3600e3, 0.5, "h") } else if far < 36.0 * 3600e3 { (3600e3, 1.0, "h") } else { (86400e3, 0.5, "d") };
+    let at = |ms: f64, down: bool| { let x = ms / unit / step; ((if down { x.floor() } else { x.round() }) * step).max(step) };
+    match to {
+        None => format!("{} {name}", at(from, true)),
+        Some(to) if at(from, false) == at(to, false) => format!("~{} {name}", at(to, false)),
+        Some(to) => format!("{}–{} {name}", at(from, false), at(to, false)),
+    }
+}
 
 /// `counted` = tokens counted in this window (None = not known, so no estimate of what is left).
-fn limit_info(l: &Limit, window: f64, now: f64, what: &str, counted: Option<u64>) -> LimitInfo {
-    let pace = projection(l, window, now);
+fn limit_info(l: &Limit, outlook: Option<Outlook>, window: f64, now: f64, what: &str, counted: Option<u64>) -> LimitInfo {
     // The server reports a little over 100% once the limit is hit (the last request overshoots); show that as "limit reached".
     let full = !l.stale && l.pct >= 100.0;
     // Claude doesn't report the cap in tokens: estimate it from tokens counted so far (input + output + cache writes) and the reported percentage.
@@ -391,12 +410,15 @@ fn limit_info(l: &Limit, window: f64, now: f64, what: &str, counted: Option<u64>
     let mut tip = what.to_string();
     if let Some(t) = tokens { tip += &format!("\nRoughly {} tokens left (estimated from this window's usage and the percentage).", fmt_tokens(t)); }
     if let Some(e) = even { tip += &format!("\nWhite tick: even pace, ~{}% by now (you're at {}%).", (e * 100.0).round() as i64, l.pct.round() as i64); }
-    match pace {
-        Some(Pace::Full(t)) => tip += &format!("\nAt your pace so far this window you'll hit the limit in ~{}, before it resets.", until(t)),
-        Some(Pace::AtReset(p)) => tip += &format!("\nAt your pace so far this window: ~{}% when it resets.", p.round() as i64),
-        None => {}
-    }
-    let full_in = match pace { Some(Pace::Full(t)) => Some(until(t)), _ => None };
+    const BY: &str = "Going by your recent use and this window's average";
+    let mut ahead_col = *DIM;
+    let ahead = match outlook.filter(|_| !full && !l.stale) {
+        Some(Outlook::Full(a, b)) => { let s = span_words(a - now, Some(b - now)); tip += &format!("\n{BY}: full in {s}, before it resets."); ahead_col = YOU; Some(format!("full in {s}")) }
+        Some(Outlook::MayFill(a)) => { let s = span_words(a - now, None); tip += &format!("\n{BY}: may be full in {s} or later. With slower use it lasts until the reset."); Some(format!("may fill in {s}+")) }
+        Some(Outlook::AtReset(a, b)) => { let (a, b) = (a.round() as i64, b.round() as i64); tip += &format!("\n{BY}: {} when it resets.", if a == b { format!("~{a}%") } else { format!("{a}–{b}%") }); None }
+        Some(Outlook::TooEarly) => { tip += "\nToo early to tell if it fills up before it resets."; Some("too early to tell".to_string()) }
+        None => None,
+    };
     let (left, left_col) = match (tokens, even) {
         _ if full => ("Limit reached".to_string(), BAD),
         _ if l.stale => (String::new(), *DIM),
@@ -405,17 +427,17 @@ fn limit_info(l: &Limit, window: f64, now: f64, what: &str, counted: Option<u64>
         _ => (String::new(), *DIM),
     };
     let reset = if l.stale { "just reset".to_string() } else { l.resets_at.map(|r| format!("resets in {}", until(r))).unwrap_or_default() };
-    LimitInfo { pct: (l.pct.round() as i64).clamp(0, 100), even, left, left_col, full_in, reset, tip }
+    LimitInfo { pct: (l.pct.round() as i64).clamp(0, 100), even, left, left_col, ahead, ahead_col, reset, tip }
 }
 
 /// The three plan limits: name, the limit (None = not reported yet), its text. The last one is Fable's.
 fn plan_limits(snap: &Snapshot) -> [(&'static str, Option<(&Limit, LimitInfo)>); 3] {
     let (lim, now) = (&snap.limits, now_ms());
     let counted = |w: &Option<crate::usage::Window>| w.as_ref().map(|w| w.input + w.output + w.cache_write);
-    let info = |l: &'_ Option<Limit>, win: f64, what: &str, n: Option<u64>| l.as_ref().map(|l| limit_info(l, win, now, what, n));
-    [("5-hour", lim.five_hour.as_ref().zip(info(&lim.five_hour, FIVE_HOUR_MS, "Your plan's 5-hour usage window", counted(&snap.usage.five_hour_used)))),
-        ("Week", lim.seven_day.as_ref().zip(info(&lim.seven_day, WEEK_MS, "Your plan's weekly usage window", counted(&snap.usage.seven_day_used)))),
-        ("Fable week", lim.fable.as_ref().zip(info(&lim.fable, WEEK_MS, &fable_tip(snap), None)))]
+    let info = |i: usize, l: &'_ Option<Limit>, win: f64, what: &str, n: Option<u64>| l.as_ref().map(|l| limit_info(l, lim.outlook[i], win, now, what, n));
+    [("5-hour", lim.five_hour.as_ref().zip(info(0, &lim.five_hour, FIVE_HOUR_MS, "Your plan's 5-hour usage window", counted(&snap.usage.five_hour_used)))),
+        ("Week", lim.seven_day.as_ref().zip(info(1, &lim.seven_day, WEEK_MS, "Your plan's weekly usage window", counted(&snap.usage.seven_day_used)))),
+        ("Fable week", lim.fable.as_ref().zip(info(2, &lim.fable, WEEK_MS, &fable_tip(snap), None)))]
 }
 
 fn fable_tip(snap: &Snapshot) -> String {
@@ -583,6 +605,7 @@ impl Ui {
         if let Some(d) = self.demo.as_deref().filter(|d| d.starts_with("board")) { let mut s = (*snap).clone(); demo_board(&mut s, d); snap = Arc::new(s); }
         if matches!(self.demo.as_deref(), Some("git" | "git-history" | "git-merge" | "git-gone")) { let mut s = (*snap).clone(); demo_git(&mut s, self.demo.as_deref() == Some("git-gone")); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); demo_usage(&mut s); snap = Arc::new(s); }
+        if self.demo.as_deref() == Some("meters") { let mut s = (*snap).clone(); demo_limits(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("code") { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
@@ -1048,12 +1071,12 @@ impl Ui {
                 t.r.on_hover_text(fable_tip(snap));
                 continue;
             };
-            let mut t = MeterTile::new(ui, Some((l.pct, x.even)), 156.0);
+            let mut t = MeterTile::new(ui, Some((l.pct, x.even)), 176.0);
             t.line(0, |ui| { ui.label(RichText::new(name).size(11.5).color(DIM)); if fable { self.fable_refresh(ui, snap); } });
             t.line(1, |ui| big_value(ui, &x.pct.to_string(), "%", 19.0));
             t.small(2, &x.left, if x.left_col == *DIM { *TEXT } else { x.left_col });
-            match (&x.full_in, l.resets_at) {
-                (Some(f), Some(r)) => t.small(3, &format!("full in ~{f} · resets {}", until(r)), YOU),
+            match (&x.ahead, l.resets_at) {
+                (Some(a), Some(r)) => t.small(3, &format!("{a} · resets {}", until(r)), if x.ahead_col == YOU { YOU } else { *DIM2 }),
                 _ => t.small(3, &x.reset, *DIM2),
             }
             t.r.on_hover_text(x.tip);

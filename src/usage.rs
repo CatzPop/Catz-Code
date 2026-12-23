@@ -1,5 +1,5 @@
 // Token usage from every transcript (incremental) and plan limits (status line + stream readings).
-use crate::limit_log::{Reading, Which};
+use crate::limit_log::{LimitLog, Reading, Which};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -447,17 +447,28 @@ pub struct Limits {
     pub seven_day: Option<Limit>,
     pub fable: Option<Limit>,
     pub fable_seen_at: Option<f64>,
+    /** where each is heading (order of `Which::ALL`), filled in by the state pass (`look_ahead`) */ pub outlook: [Option<Outlook>; 3],
+}
+
+impl Limits {
+    pub fn look_ahead(&mut self, log: &LimitLog, now: f64) {
+        let l = [&self.five_hour, &self.seven_day, &self.fable];
+        self.outlook = Which::ALL.map(|w| l[w as usize].as_ref().and_then(|l| forecast(l, w, log.recent(w), now)));
+    }
 }
 
 pub const FIVE_HOUR_MS: f64 = 5.0 * 3600e3;
 pub const WEEK_MS: f64 = 7.0 * 86400e3;
 
 /// Where a limit is heading at the average pace since its window opened (window start = reset - length).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pace { Full(f64), AtReset(f64) }
 
 /// `Full(ts)` = hits 100% at `ts`, before the reset; `AtReset(pct)` = about `pct` when it resets.
 /// None when it's already full, just reset, or too early in the window to tell (< 3%, min 10 min).
+/// Not shown any more (`forecast` is): board step 5.43 compares the two on real readings.
+#[allow(dead_code)]
 pub fn projection(l: &Limit, window_ms: f64, now: f64) -> Option<Pace> {
     let reset = l.resets_at?;
     if l.stale || l.pct >= 100.0 || l.pct < 1.0 || reset <= now { return None; }
@@ -466,6 +477,122 @@ pub fn projection(l: &Limit, window_ms: f64, now: f64) -> Option<Pace> {
     let rate = l.pct / elapsed; // % per ms
     let hit = now + (100.0 - l.pct) / rate;
     Some(if hit < reset { Pace::Full(hit) } else { Pace::AtReset(l.pct + rate * (reset - now)) })
+}
+
+/// Where a limit is likely heading (`forecast`). Times are absolute.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outlook {
+    /// Full between these two times, both before the reset.
+    Full(f64, f64),
+    /// Likely full before the reset, at this time at the earliest; with slower use it lasts.
+    MayFill(f64),
+    /// Not likely to fill: between these percents when it resets.
+    AtReset(f64, f64),
+    /// It could fill before the reset, but the range is too wide to help.
+    TooEarly,
+}
+
+impl Outlook {
+    /// For the repaint check: moves only when the words on screen could.
+    pub fn rounded(&self) -> (u8, i64, i64) {
+        let t = |ms: f64| (ms / 300e3).round() as i64;
+        match *self { Outlook::Full(a, b) => (0, t(a), t(b)), Outlook::MayFill(a) => (1, t(a), 0), Outlook::AtReset(a, b) => (2, a.round() as i64, b.round() as i64), Outlook::TooEarly => (3, 0, 0) }
+    }
+}
+
+// The numbers behind `forecast`, first guesses until board step 5.43 checks them on real readings.
+/// How much the recent speed counts against the average since the window opened.
+const RECENT_SHARE: f64 = 0.5;
+/// How uneven use is taken to be before there is anything to measure: standard deviation of a piece's speed, as a share of the speed.
+const UNEVEN_GUESS: f64 = 0.7;
+/// Half the range in standard deviations (1.28 = about 8 of 10 land inside).
+const RANGE_WIDTH: f64 = 1.28;
+/// Too early to tell: what the past leaves open is more than this share of the speed, or the percents at the reset are further apart than this.
+const TOO_OPEN: f64 = 1.0;
+const TOO_WIDE_PCT: f64 = 60.0;
+/// The late end this many times further off than the early one, and more than this share of the window later: only the early one is said.
+const TOO_WIDE_TIMES: f64 = 4.0;
+const CLOSE_ENOUGH: f64 = 0.1;
+
+/// Where `l` is heading, from the speed of the last 45 minutes (a day for the weekly limits) blended with the average since the window opened.
+/// The range covers Claude's whole percents and how uneven the use was. `readings` = this limit's, oldest first; ones after `now` are not
+/// looked at. With few readings the use between them counts as even, so with none this is the window average.
+/// None = nothing to say: no reading of a running window, nothing used, or already full.
+pub fn forecast(l: &Limit, which: Which, readings: &[Reading], now: f64) -> Option<Outlook> {
+    let (window, recent_span, piece): (f64, f64, f64) = match which { Which::FiveHour => (FIVE_HOUR_MS, 45.0 * 60e3, 30.0 * 60e3), Which::Week | Which::Fable => (WEEK_MS, 86400e3, 86400e3) };
+    let reset = l.resets_at?;
+    if l.stale || !(1.0..100.0).contains(&l.pct) || reset <= now { return None; }
+    let start = reset - window;
+    let mut pts = window_points(readings, start, reset, now, l.pct);
+    // Readings come with use: none since the last one = a pause. Fable's come from a check every half hour, so there silence says nothing.
+    let end = match (which, &pts[1..]) { (Which::Fable, [.., last]) => last.0, _ => now };
+    let elapsed = end - start;
+    if elapsed < 60e3 { return Some(Outlook::TooEarly); }
+    if l.pct < pts[pts.len() - 1].1 - 1.0 { pts.truncate(1); } // the number shown is from another source than the log's last: go by it alone
+    let pct = l.pct.max(pts[pts.len() - 1].1);
+    pts.retain(|p| p.0 < end);
+    pts.push((end, pct));
+
+    // Speeds in % per ms.
+    let average = pct / elapsed;
+    let span = recent_span.min(elapsed);
+    let recent = (pct - pct_at(&pts, end - span)) / span;
+    let speed = RECENT_SHARE * recent + (1.0 - RECENT_SHARE) * average;
+    // A whole percent is up to half a point off at each end; the window's start is exactly 0.
+    let rounding = RECENT_SHARE * 1.0 / span + (1.0 - RECENT_SHARE) * 0.5 / elapsed;
+    // How uneven: the speed piece by piece against the average, with one made-up piece for what isn't known yet.
+    let (mut n, mut sum) = (1.0, (UNEVEN_GUESS * speed.max(average)).powi(2));
+    let mut b = end;
+    while b - piece >= start {
+        let a = b - piece;
+        // A jump across the whole piece with no reading in it: when it was used isn't known.
+        if !pts.windows(2).any(|w| w[0].0 <= a && w[1].0 >= b && w[1].1 - w[0].1 > 1.0) { n += 1.0; sum += ((pct_at(&pts, b) - pct_at(&pts, a)) / piece - average).powi(2); }
+        b = a;
+    }
+    let uneven = RANGE_WIDTH * (sum / n).sqrt();
+    let (left, room) = (reset - end, 100.0 - pct);
+    let ahead = left.min(room / speed);
+    let open = rounding + uneven * (piece / elapsed).sqrt();
+    // Use from `end` until `t` later, at the slow (-1) or fast (+1) end: the past leaves the speed open, and what comes is as uneven as what was.
+    let used = |t: f64, side: f64| speed * t + side * (rounding * t + uneven * (piece * t + piece * t * t / elapsed).sqrt());
+    let at_reset = |side: f64| pct + used(left, side).clamp(0.0, room);
+    // When that is all of the room (asked only when it is by the reset).
+    let full = |side: f64| { let (mut a, mut b) = (0.0, left); for _ in 0..40 { let t = (a + b) / 2.0; if used(t, side) >= room { b = t } else { a = t } } (end + b).max(now) };
+    let (slow_fills, fast_fills) = (used(left, -1.0) >= room, used(left, 1.0) >= room);
+    // With less time left to 100% than was seen so far it is not early any more, whatever the range.
+    if fast_fills && ahead > elapsed && (open > TOO_OPEN * speed.max(average) || at_reset(1.0) - at_reset(-1.0) > TOO_WIDE_PCT) { return Some(Outlook::TooEarly); }
+    if speed * left < room { return Some(Outlook::AtReset(at_reset(-1.0), at_reset(1.0))); }
+    let early = full(1.0);
+    if slow_fills {
+        let late = full(-1.0);
+        if late - now <= TOO_WIDE_TIMES * (early - now) || late - early <= CLOSE_ENOUGH * window { return Some(Outlook::Full(early, late)); }
+    }
+    Some(Outlook::MayFill(early))
+}
+
+/// The readings of the window from `start` to `reset` as (time, percent), never going down, with the window's start at 0% first.
+/// `shown` = the percent the meter has now.
+fn window_points(readings: &[Reading], start: f64, reset: f64, now: f64, shown: f64) -> Vec<(f64, f64)> {
+    let own: Vec<(f64, f64)> = readings.iter().filter(|r| r.at > start && r.at <= now && r.resets_at.is_some_and(|x| (x - reset).abs() < 600e3)).map(|r| (r.at, r.pct)).collect();
+    let mut pts = vec![(start, 0.0)];
+    for (i, &(at, pct)) in own.iter().enumerate() {
+        let last = pts[pts.len() - 1].1;
+        if pct < last - 1.0 { // a point down is the two sources rounding differently
+            // Back up right after: an idle session repeated an old number. Else the limit was set back: what came before says nothing.
+            if shown >= last - 1.0 && i + 3 >= own.len() || own[i + 1..].iter().take(3).any(|n| n.1 >= last - 1.0) { continue; }
+            pts.truncate(1);
+        }
+        pts.push((at, pct.max(pts[pts.len() - 1].1)));
+    }
+    pts
+}
+
+/// The percent at `t`, in a straight line between the points around it.
+fn pct_at(pts: &[(f64, f64)], t: f64) -> f64 {
+    let i = pts.partition_point(|p| p.0 <= t);
+    if i == 0 { return pts[0].1; }
+    let (a, Some(b)) = (pts[i - 1], pts.get(i)) else { return pts[pts.len() - 1].1 };
+    a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0)
 }
 
 /// Share of the window gone by (0..1): where the meter would be now at an even pace. None when stale or no reset time.
@@ -860,5 +987,118 @@ pub(crate) mod tests {
         assert_eq!(projection(&Limit { pct: 20.0, resets_at: Some(now + FIVE_HOUR_MS - 300e3), stale: false }, FIVE_HOUR_MS, now), None);
         assert_eq!(projection(&Limit { pct: 101.0, resets_at: Some(now + h), stale: false }, FIVE_HOUR_MS, now), None);
         assert_eq!(projection(&Limit { pct: 0.0, resets_at: None, stale: true }, WEEK_MS, now), None);
+    }
+
+    const H: f64 = 3600e3;
+    const NOW: f64 = 1_798_018_000_000.0;
+    /// Where a limit is heading whose window opened `gone` hours ago, from (hours into the window, percent); the last one is what the meter shows.
+    fn ahead(which: Which, gone: f64, at: &[(f64, f64)]) -> Outlook {
+        let reset = NOW - gone * H + if which == Which::FiveHour { FIVE_HOUR_MS } else { WEEK_MS };
+        let r: Vec<Reading> = at.iter().map(|&(t, pct)| Reading::new(NOW - (gone - t) * H, which, pct, Some(reset)).unwrap()).collect();
+        forecast(&Limit { pct: at[at.len() - 1].1, resets_at: Some(reset), stale: false }, which, &r, NOW).unwrap()
+    }
+    /// (time in hours, percent) at `rate` % an hour every 5 minutes, whole percents like Claude's.
+    fn run(from: f64, to: f64, pct: f64, rate: f64) -> Vec<(f64, f64)> { (0..=((to - from) * 12.0).round() as i32).map(|i| { let t = i as f64 / 12.0; (from + t, (pct + rate * t).round()) }).collect() }
+    fn hours(o: Outlook) -> (f64, f64) { match o { Outlook::Full(a, b) => ((a - NOW) / H, (b - NOW) / H), x => panic!("{x:?}") } }
+
+    #[test]
+    fn forecast_steady_use() {
+        // 30% an hour, at 60% after 2 h: full in 1 h 20 m, inside the range.
+        let (a, b) = hours(ahead(Which::FiveHour, 2.0, &run(0.1, 2.0, 3.0, 30.0)));
+        assert!(a > 0.8 && a < 1.2 && b > 1.4 && b < 2.5, "{a} {b}");
+        // 10% an hour: about half full at the reset.
+        match ahead(Which::FiveHour, 3.0, &run(0.1, 3.0, 1.0, 10.0)) { Outlook::AtReset(a, b) => assert!(a > 35.0 && a < 50.0 && b > 50.0 && b < 65.0, "{a} {b}"), x => panic!("{x:?}") }
+        // Near the end the range is short: 97% and still 30% an hour.
+        let (a, b) = hours(ahead(Which::FiveHour, 3.2, &run(0.1, 3.2, 3.0, 30.3)));
+        assert!(a > 0.0 && b < 0.5, "{a} {b}");
+        // The week: 20% a day, 80% after 4 days.
+        let (a, b) = hours(ahead(Which::Week, 96.0, &run(1.0, 96.0, 1.0, 20.0 / 24.0)));
+        assert!(a > 14.0 && a < 24.0 && b > 24.0 && b < 48.0, "{a} {b}");
+    }
+
+    #[test]
+    fn forecast_burst() {
+        // Slow for 3 hours, then 50% in 45 minutes: the average alone says it lasts, the recent speed says it won't.
+        let mut at = run(0.1, 3.0, 0.0, 3.0);
+        at.extend(run(3.05, 3.8, 9.0, 66.0));
+        let l = Limit { pct: at[at.len() - 1].1, resets_at: Some(NOW + 1.2 * H), stale: false };
+        assert!(matches!(projection(&l, FIVE_HOUR_MS, NOW), Some(Pace::AtReset(_))), "{:?}", projection(&l, FIVE_HOUR_MS, NOW));
+        match ahead(Which::FiveHour, 3.8, &at) { Outlook::MayFill(t) => assert!((t - NOW) / H > 0.5, "{}", (t - NOW) / H), x => panic!("{x:?}") }
+        // An hour of hard use doesn't swing the week: 6% in an hour after 3 days at 10% a day.
+        let mut at = run(1.0, 71.0, 0.0, 10.0 / 24.0);
+        at.extend(run(71.1, 72.0, 30.0, 6.5));
+        assert!(matches!(ahead(Which::Week, 72.0, &at), Outlook::AtReset(..)), "{:?}", ahead(Which::Week, 72.0, &at));
+    }
+
+    #[test]
+    fn forecast_pause() {
+        // 60% in 90 minutes, then nothing. The average keeps saying it fills up; a pause takes that back. No readings come during a pause,
+        // or the same one again and again: both count the same.
+        let busy = run(0.1, 1.5, 4.0, 40.0);
+        let mut same = busy.clone();
+        same.extend(run(1.6, 2.7, 60.0, 0.0));
+        let l = Limit { pct: 60.0, resets_at: Some(NOW + 2.3 * H), stale: false };
+        assert!(matches!(projection(&l, FIVE_HOUR_MS, NOW), Some(Pace::Full(_))));
+        let (a, b) = (ahead(Which::FiveHour, 2.7, &busy), ahead(Which::FiveHour, 2.7, &same));
+        for o in [a, b] { match o { Outlook::AtReset(lo, hi) => assert!((60.0..70.0).contains(&lo) && hi > 85.0, "{o:?}"), _ => panic!("{o:?}") } }
+        // Fable is read by a check now and then: silence since the last one is not a pause.
+        let at = run(1.0, 90.0, 1.0, 1.0);
+        let (late, now) = (ahead(Which::Fable, 94.0, &at), ahead(Which::Fable, 90.0, &at));
+        let (Outlook::MayFill(a), Outlook::MayFill(b)) = (now, late) else { panic!("{now:?} {late:?}") };
+        assert!((a - b - 4.0 * H).abs() < 60e3, "{now:?} {late:?}");
+    }
+
+    #[test]
+    fn forecast_fresh_window() {
+        assert_eq!(ahead(Which::FiveHour, 0.25, &[(0.1, 3.0), (0.25, 8.0)]), Outlook::TooEarly);
+        assert_eq!(ahead(Which::Week, 5.0, &[(1.0, 2.0), (5.0, 6.0)]), Outlook::TooEarly);
+        // Nearly full is a warning, however fresh the window is.
+        for (which, gone) in [(Which::FiveHour, 0.33), (Which::Week, 18.0)] { let o = ahead(which, gone, &[(gone, 95.0)]); assert!(matches!(o, Outlook::Full(..) | Outlook::MayFill(_)), "{o:?}"); }
+        // Old readings are of the window before: they don't count.
+        let reset = NOW + FIVE_HOUR_MS - 0.25 * H;
+        let old: Vec<Reading> = (1..40).map(|i| Reading::new(NOW - 0.3 * H - (40 - i) as f64 * 300e3, Which::FiveHour, 50.0 + i as f64, Some(NOW - 0.25 * H)).unwrap()).collect();
+        let l = Limit { pct: 8.0, resets_at: Some(reset), stale: false };
+        assert_eq!(forecast(&l, Which::FiveHour, &old, NOW), forecast(&l, Which::FiveHour, &[], NOW));
+        assert_eq!(forecast(&l, Which::FiveHour, &[], NOW), Some(Outlook::TooEarly));
+        // Nothing to say: just reset, nothing used, full, no reset time, the window is over.
+        for l in [Limit { pct: 0.0, resets_at: None, stale: true }, Limit { pct: 0.0, ..l.clone() }, Limit { pct: 100.0, ..l.clone() }, Limit { pct: 8.0, resets_at: None, stale: false }, Limit { pct: 8.0, resets_at: Some(NOW - 1.0), stale: false }] {
+            assert_eq!(forecast(&l, Which::FiveHour, &[], NOW), None);
+        }
+    }
+
+    #[test]
+    fn forecast_few_readings() {
+        // None in the log (the first start with it): the window average is in the middle of the range.
+        let l = Limit { pct: 60.0, resets_at: Some(NOW + 2.2 * H), stale: false };
+        let Some(Pace::Full(avg)) = projection(&l, FIVE_HOUR_MS, NOW) else { panic!() };
+        let r = |t: f64, pct: f64| Reading::new(NOW - t * H, Which::FiveHour, pct, l.resets_at).unwrap();
+        let none = forecast(&l, Which::FiveHour, &[], NOW).unwrap();
+        // One from just now says no more than that.
+        let one = forecast(&l, Which::FiveHour, &[r(0.0, 60.0)], NOW).unwrap();
+        assert_eq!(none, one);
+        let Outlook::MayFill(a) = none else { panic!("{none:?}") };
+        assert!(a < avg && a > NOW + 0.5 * H, "{} {}", (a - NOW) / H, (avg - NOW) / H);
+        // Never a look at readings later than the moment it predicts from (step 5.43 replays the log).
+        assert_eq!(forecast(&l, Which::FiveHour, &[r(-0.5, 90.0)], NOW), Some(none));
+    }
+
+    #[test]
+    fn forecast_skips_old_numbers_and_starts_over_after_a_drop() {
+        // An idle session repeats an old 30% now and then: same as without it.
+        let clean = run(0.1, 2.0, 3.0, 30.0);
+        let mut mixed = clean.clone();
+        mixed.insert(20, (clean[19].0 + 0.01, 30.0));
+        assert_eq!(ahead(Which::FiveHour, 2.0, &mixed), ahead(Which::FiveHour, 2.0, &clean));
+        // The same when it is the log's last reading and the meter already goes by the newer number.
+        let l = Limit { pct: 60.0, resets_at: Some(NOW + 3.0 * H), stale: false };
+        let log = |at: &[(f64, f64)]| at.iter().map(|&(t, pct)| Reading::new(NOW - (2.0 - t) * H, Which::FiveHour, pct, l.resets_at).unwrap()).collect::<Vec<_>>();
+        let mut last = clean[..clean.len() - 1].to_vec();
+        let want = forecast(&l, Which::FiveHour, &log(&last), NOW);
+        last.push((1.99, 30.0));
+        assert_eq!(forecast(&l, Which::FiveHour, &log(&last), NOW), want);
+        // The limit was set back to 0 half way: the 80% before it isn't counted as use, nor the drop as negative use.
+        let mut set_back = run(1.0, 60.0, 1.0, 1.3);
+        set_back.extend(run(60.1, 90.0, 0.0, 0.2));
+        match ahead(Which::Week, 90.0, &set_back) { Outlook::AtReset(a, b) => assert!(a >= 6.0 && b < 40.0, "{a} {b}"), x => panic!("{x:?}") }
     }
 }

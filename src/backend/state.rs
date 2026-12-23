@@ -968,8 +968,8 @@ impl Backend {
         let sessions = self.collect_sessions(hold);
         prof.mark("collect");
         *self.live_ids.lock().unwrap() = sessions.iter().filter(|s| s.live).map(|s| s.session_id.clone()).collect();
-        let (limits, readings) = plan_limits_and_readings(); // before the usage: it counts from when these windows opened
-        self.limit_log.lock().unwrap().record(readings, now_ms(), PASSIVE.load(Ordering::Relaxed));
+        let (mut limits, readings) = plan_limits_and_readings(); // before the usage: it counts from when these windows opened
+        { let (mut log, now) = (self.limit_log.lock().unwrap(), now_ms()); log.record(readings, now, PASSIVE.load(Ordering::Relaxed)); limits.look_ahead(&log, now); }
         // Don't wait for a running scan (the first one reads a week of transcripts): show the last summary instead.
         let usage = match self.usage.try_lock() {
             Ok(u) => { let s = u.summary_for(&limits); *self.usage_last.lock().unwrap() = s.clone(); s }
@@ -1242,7 +1242,7 @@ impl Backend {
             for s in &snap.sessions { s.context_pct.map(|x| x as u64).hash(&mut h); } cut!("sess.ctx");
             for s in &snap.sessions { (s.level as u8, s.live, &s.label).hash(&mut h); s.wait.hash(&mut h); } cut!("sess.level");
             for s in &snap.sessions { (&s.session_id, &s.name, &s.model, &s.kind, &s.saved_model, &s.add_dirs).hash(&mut h); s.branch.hash(&mut h); s.saved_effort.hash(&mut h); s.recap.hash(&mut h); s.credit.hash(&mut h); s.saved_billing.hash(&mut h); } cut!("sess");
-            for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); } cut!("limits");
+            for l in [&snap.limits.five_hour, &snap.limits.seven_day, &snap.limits.fable] { l.as_ref().map(|l| ((l.pct * 10.0) as i64, l.resets_at.map(|r| r as i64), l.stale)).hash(&mut h); } snap.limits.outlook.map(|o| o.map(|o| o.rounded())).hash(&mut h); cut!("limits");
             (snap.usage.today.output, snap.usage.today.requests, snap.fable_checking, &snap.fable_error, snap.projects.len()).hash(&mut h); cut!("usage");
             let mut bs: Vec<_> = snap.boards.iter().map(|(k, b)| (k, &b.raw)).collect(); bs.sort(); bs.hash(&mut h);
             let mut un: Vec<_> = snap.board_unverified.iter().flat_map(|(k, m)| m.iter().map(move |(id, w)| (k, *id, w))).collect(); un.sort(); un.hash(&mut h); cut!("boards");

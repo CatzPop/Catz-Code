@@ -65,7 +65,7 @@ pub fn usage(snap: &Snapshot) -> Value {
     let h = &snap.history;
     let rows = |v: Vec<Part>, all: bool| v.iter().map(|p| json!({ "n": p.name, "v": crate::history::amount(&p.w, all) })).collect::<Vec<_>>();
     let split = |s: &crate::history::Split| { let of = |all: bool| json!({ "project": rows(s.by_project(&snap.projects, all), all), "model": rows(s.by_model(all), all) }); json!({ "out": of(false), "all": of(true) }) };
-    let left: Vec<Value> = plan_limits(snap).into_iter().map(|(_, l)| l.map_or(Value::Null, |(_, x)| match x.full_in { Some(f) => json!({ "t": format!("{}, full in ~{f}", x.left), "tone": "you" }), None => json!({ "t": x.left, "tone": tone(x.left_col) }) })).collect();
+    let left: Vec<Value> = plan_limits(snap).into_iter().map(|(_, l)| l.map_or(Value::Null, |(_, x)| { let (t, col) = x.line(); json!({ "t": t, "tone": tone(col) }) })).collect();
     json!({ "by": { "hour": split(&snap.usage.last_hour_by), "h24": split(&h.hours24_by), "d7": split(&h.days7_by), "d30": split(&h.days30_by), "m12": split(&h.months12_by) }, "left": left,
         "note": if !h.loaded { "Reading your transcripts for the first time…".to_string() } else { h.since.map_or("No usage counted yet".into(), |t| format!("Counted since {}", crate::history::fmt_day(t, crate::history::local_offset_ms()))) } })
 }
