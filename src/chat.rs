@@ -148,8 +148,11 @@ fn documented_window(model: &str) -> Option<u64> {
     old.then_some(200_000)
 }
 
-/// A model name without its `[1m]`.
-fn bare_model(m: &str) -> &str { m.strip_suffix("[1m]").unwrap_or(m) }
+/// A model name without its `[1m]` and its date (`-20251001`): the CLI's init, stream and `modelUsage` don't all write them.
+fn bare_model(m: &str) -> &str {
+    let m = m.strip_suffix("[1m]").unwrap_or(m);
+    m.rsplit_once('-').filter(|(_, d)| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())).map_or(m, |x| x.0)
+}
 
 /// The context size a chat should stay under: `cap`, or 75% of its model's window when that is less (Claude compacts by itself near the window's end).
 pub fn size_limit(cap: u64, window: Option<u64>) -> u64 { window.map_or(cap, |w| cap.min(w / 4 * 3)) }
@@ -201,6 +204,8 @@ pub struct Chat {
     pub window: Option<u64>,
     /// The model `window` is about, with its `[1m]` (`model` loses that at the first message).
     window_of: String,
+    /// The model picked while a turn runs: that turn goes on with the old one, so `window` moves when the stream names it or the turn ends.
+    window_next: Option<String>,
     pub pending: Vec<Pending>,
     /// Messages waiting for the turn to end, saved in `hosts/<host_id>.queue` (`save_queue` after every change), so a restart keeps them.
     pub queue: VecDeque<Value>,
@@ -488,7 +493,7 @@ impl Chat {
         out: Option<Sender<Out>>, host_id: String, host_pid: u32) -> Chat {
         let window = model.as_deref().and_then(documented_window);
         let window_of = model.clone().unwrap_or_default();
-        Chat { window, window_of, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
+        Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
             error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0 }
     }
 
@@ -684,6 +689,13 @@ impl Chat {
         if self.window_of != model { self.window = documented_window(model); self.window_of = model.into(); }
     }
 
+    /// A call of the main model starts; the stream names it without `[1m]`, so the fuller name known already counts when it is the same model.
+    fn window_streamed(&mut self, model: &str) {
+        if bare_model(&self.window_of) == bare_model(model) { return; }
+        let next = self.window_next.take_if(|n| bare_model(n) == bare_model(model));
+        self.window_model(next.as_deref().unwrap_or(model));
+    }
+
     /// A `result` line's `modelUsage` lists every model of the session (subagents, the advisor): take the main model's window.
     fn window_reported(&mut self, usage: &Value) {
         let Some(o) = usage.as_object() else { return };
@@ -710,7 +722,7 @@ impl Chat {
                 let e = &m["event"];
                 match vstr(e, "type") {
                     // Claude also starts turns on its own (background agents/tasks reporting back), not only when you send.
-                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); if bare_model(&self.window_of) != md { self.window_model(md); } } }
+                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); self.window_streamed(md); } }
                     Some("message_delta") => { if let Some(o) = e["usage"]["output_tokens"].as_u64() { self.turn_tokens.msg_final = Some(o); } }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("text_delta") => { let t = vstr(&e["delta"], "text").unwrap_or(""); self.turn_tokens.msg_chars += t.chars().count() as u64; self.draft.push_str(t); }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("thinking_delta") => { self.turn_tokens.msg_chars += vstr(&e["delta"], "thinking").map_or(0, |t| t.chars().count() as u64); }
@@ -768,7 +780,7 @@ impl Chat {
                 let rid = vstr(r, "request_id").unwrap_or("");
                 if let Some(i) = self.model_reqs.iter().position(|x| x == rid) {
                     self.model_reqs.remove(i);
-                    if vstr(r, "subtype") == Some("success") { if let Some(md) = vstr(&r["response"], "model") { self.model = Some(md.into()); self.window_model(md); } }
+                    if vstr(r, "subtype") == Some("success") { if let Some(md) = vstr(&r["response"], "model") { self.model = Some(md.into()); if self.busy { self.window_next = Some(md.into()); } else { self.window_model(md); } } }
                     else { self.error = Some(format!("Couldn't switch model: {}", vstr(r, "error").unwrap_or("unknown error"))); }
                 }
             }
@@ -777,6 +789,7 @@ impl Chat {
                 self.busy = false;
                 self.turn_tokens.open = false;
                 self.window_reported(&m["modelUsage"]);
+                if let Some(n) = self.window_next.take() { self.window_model(&n); }
                 self.draft.clear();
                 self.live_tool = None;
                 // The turn is over, so nothing it asked can still be waiting.
@@ -1683,6 +1696,27 @@ mod tests {
         assert_eq!(c.window, None);
         c.on_message(&result(json!({ "claude-opus-4-6": { "contextWindow": 200_000 }, "claude-opus-4-6[1m]": { "contextWindow": 1_000_000 } })), false);
         assert_eq!(c.window, Some(1_000_000), "the exact name first");
+        // A dated name in the stream is the same model.
+        c.on_message(&init("claude-sonnet-4-5[1m]"), false);
+        c.on_message(&start("claude-sonnet-4-5-20250929"), false);
+        assert_eq!(c.window, None, "no 200k for a [1m] chat");
+        c.on_message(&result(json!({ "claude-sonnet-4-5-20250929": { "contextWindow": 1_000_000 } })), false);
+        assert_eq!(c.window, Some(1_000_000));
+        // Another model picked mid-turn: the running turn keeps its window, the next one gets the new model's.
+        let picked = |c: &mut Chat, m: &str| { c.model_reqs.push("m1".into()); c.on_message(&json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "m1", "response": { "model": m } } }), false); };
+        c.on_message(&start("claude-sonnet-4-5-20250929"), false);
+        picked(&mut c, "claude-haiku-4-5");
+        c.on_message(&start("claude-sonnet-4-5-20250929"), false);
+        assert_eq!(c.window, Some(1_000_000), "still the old model's turn");
+        c.on_message(&result(json!({})), false);
+        assert_eq!(c.window, Some(200_000), "the turn is over");
+        c.on_message(&start("claude-haiku-4-5"), false);
+        picked(&mut c, "claude-opus-4-6[1m]");
+        c.on_message(&start("claude-opus-4-6"), false);
+        assert_eq!(c.window, None, "the stream names the new model: its [1m] counts");
+        c.on_message(&result(json!({})), false);
+        picked(&mut c, "claude-opus-4-6");
+        assert_eq!(c.window, Some(200_000), "picked between turns: at once");
         for (m, w) in [("claude-opus-4-6", Some(200_000)), ("claude-sonnet-4-6", Some(200_000)), ("claude-opus-4-7", None), ("claude-opus-4-8", None), ("claude-haiku-5-5", None), ("claude-sonnet-5", None), ("my-proxy-model", None)] { assert_eq!(documented_window(m), w, "{m}"); }
         assert_eq!((size_limit(250_000, None), size_limit(250_000, Some(1_000_000)), size_limit(250_000, Some(200_000)), size_limit(100_000, Some(200_000))), (250_000, 250_000, 150_000, 100_000));
     }
