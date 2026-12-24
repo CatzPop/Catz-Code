@@ -1056,7 +1056,8 @@ function stepCard(ctx, s, colIx) {
   if (s.unverified) sub("Unverified: " + s.unverified, "var(--you)");
   if (s.needsOk) sub("Nothing starts it until you do: read it, then start it on the PC."); else if (s.startsOn && s.status === "todo") sub("Starts " + s.startsOn);
   if ((s.needs || []).length && s.status === "todo") sub("Waits on " + (s.waits ? s.waits.split(", ").map(x => /^\d/.test(x) ? "#" + x : x).join(", ") : (s.needRefs || s.needs).map(x => "#" + x).join(", ")));
-  if (held) sub("Queued · starts " + (b.queueAt ? until(b.queueAt) + " (limit reset)" + (state.lowMem ? ", if there is memory" : "") : state.lowMem ? (state.pause ? "when the pause ends and there is memory" : "when there is memory again") : "when the pause ends"));
+  const at = held && (b.heldAt || {})[s.id];
+  if (held) sub("Queued · starts " + (at ? until(at) + " (limit reset)" + (state.lowMem ? ", if there is memory" : "") : state.lowMem ? (state.pause ? "when the pause ends and there is memory" : "when there is memory again") : "when the pause ends"));
   if (s.worktree) { const wt = s.worktree; sub("Worktree " + wt.branch + " · " + wt.merge + (wt.files.length ? " in " + wt.files.slice(0, 4).join(", ") : ""), wt.merge === "merge conflict" || wt.merge === "merge failed" ? "var(--bad)" : null); }
   const ck = s.check;
   if (ck) {
