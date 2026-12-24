@@ -265,20 +265,30 @@ pub const TURN_GAP: f32 = 4.0;
 /// Room a line's second row (the chat's own words) adds.
 pub const TURN_WORDS_H: f32 = 16.0;
 
-/// Which lines get their second row: from the top, while all the lines together stay under half of the column (`avail`, in the lines' own
+/// The least the lines take when the user drags them short (one line), and the least the tree under them keeps when they are dragged long.
+const TURN_MIN: f32 = TURN_H + TURN_GAP;
+const TREE_MIN: f32 = 90.0;
+/// Key of the dragged height in `look::BoxHeights` (ui-prefs `boxHeights`), kept in the lines' own size: another text size shows as many lines.
+const TURN_KEY: &str = "turns";
+
+/// The room the lines may take in a column `avail` tall: what the user dragged out (`user`), else half of it.
+fn turn_limit(avail: f32, user: Option<f32>) -> f32 { user.map_or(avail * 0.5, |h| h.clamp(TURN_MIN, (avail - TREE_MIN).max(TURN_MIN))) }
+
+/// Which lines get their second row: from the top, while all the lines together stay under `limit` (`turn_limit`, in the lines' own
 /// size). With many chats waiting the rest keep their words in the hover, or the lines would push the tree out of sight.
-fn turn_heights(turns: &[TurnLine], avail: f32) -> Vec<f32> {
+fn turn_heights(turns: &[TurnLine], limit: f32) -> Vec<f32> {
     let mut all = turns.len() as f32 * (TURN_H + TURN_GAP);
-    turns.iter().map(|t| if !t.words.is_empty() && all + TURN_WORDS_H <= avail * 0.5 { all += TURN_WORDS_H; TURN_H + TURN_WORDS_H } else { TURN_H }).collect()
+    turns.iter().map(|t| if !t.words.is_empty() && all + TURN_WORDS_H <= limit { all += TURN_WORDS_H; TURN_H + TURN_WORDS_H } else { TURN_H }).collect()
 }
 
-/// The tallest the lines together may be (in their own size): all of them while they stay under half of the column (`avail`), else as many as
-/// fit in that half with the last one cut in its middle, so it shows that there is more to scroll to. Never under one line and a half.
-fn turn_cap(heights: &[f32], avail: f32) -> f32 {
+/// The tallest the lines together may be (in their own size): all of them while they stay under `limit`. Else just `limit` when the user
+/// dragged it out (`user`), or as many as fit in it with the last one cut in its middle, so it shows that there is more to scroll to (never
+/// under one line and a half).
+fn turn_cap(heights: &[f32], limit: f32, user: bool) -> f32 {
     let (full, pitch) = (heights.iter().map(|h| h + TURN_GAP).sum::<f32>(), TURN_H + TURN_GAP);
-    if full <= avail * 0.5 { return full; }
-    // 2 px above the first line; past half of the column no line has its second row (`turn_heights`)
-    let whole = ((avail * 0.5 - 2.0 - TURN_H / 2.0) / pitch).floor().max(1.0);
+    if full <= limit || user { return full.min(limit); }
+    // 2 px above the first line; past the limit no line has its second row (`turn_heights`)
+    let whole = ((limit - 2.0 - TURN_H / 2.0) / pitch).floor().max(1.0);
     full.min(2.0 + whole * pitch + TURN_H / 2.0)
 }
 
@@ -287,17 +297,38 @@ fn turn_cap(heights: &[f32], avail: f32) -> f32 {
 /// focused); under the name, what the chat needs in its own words (`TurnLine::words`; which lines have that row: `turn_heights`). Nothing is drawn (no room taken) when `layout.turns` is empty. A line drops its reason when name + reason don't fit, then cuts the name
 /// with …; the "YOUR TURN" label goes (on every line, so the dots stay in one column) once some line would keep under 70 px for its name.
 /// A click on the name selects the chat (and scrolls the tree to it). With many chats waiting the lines scroll on their own in the top half of
-/// the column (`turn_cap`), so the tree always keeps the other half. Unverified without synthetic input: hover, clicks, the wheel, Tab.
+/// the column (`turn_cap`), or in the height the user dragged out (`turn_grip`); the tree keeps the rest. Unverified without synthetic input: hover, clicks, the wheel, Tab.
 pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
     if layout.turns.is_empty() { return vec![]; }
     let k = layout.k();
     let avail = ui.available_height() / k;
-    let heights = turn_heights(&layout.turns, avail);
-    let cap = turn_cap(&heights, avail) * k + 1.0; // 1 px spare: lines that all fit get no scroll bar from rounding
+    let user = crate::look::box_height(ui.ctx(), TURN_KEY);
+    let limit = turn_limit(avail, user);
+    let heights = turn_heights(&layout.turns, limit);
+    let cap = turn_cap(&heights, limit, user.is_some()) * k + 1.0; // 1 px spare: lines that all fit get no scroll bar from rounding
     let out = ScrollArea::vertical().id_salt("home-turns").auto_shrink([false, true]).max_height(cap).min_scrolled_height(cap).show(ui, |ui| turn_rows(ui, layout, st, &heights)).inner;
     // the ui's item spacing is taken back, so the tree's own 8 px top pad is the gap under the last line (mockup: 12 px at its 1.5x size)
     ui.add_space(-ui.spacing().item_spacing.y);
     out
+}
+
+/// The bar between the "Your turn" lines (`top..bottom` on screen) and the tree: drag it to see more or fewer lines, double-click = automatic
+/// again. `avail`: the height of the whole column. Call it after the tree is drawn, so the bar and not the tree gets the pointer.
+pub fn turn_grip(ui: &mut Ui, layout: &Layout, top: f32, bottom: f32, avail: f32) {
+    let (k, col) = (layout.k(), ui.max_rect());
+    let y = bottom + 5.0 * k; // the middle of the gap between the last line and the first project
+    let strip = Rect::from_min_max(pos2(col.left() + SIDE_X * k, y - 5.0), pos2(col.right() - SIDE_X * k, y + 5.0));
+    let r = ui.interact(strip, ui.scope_id().with("home_turn_grip"), Sense::click_and_drag()).on_hover_text_at_pointer("Drag to show more or fewer chats that need you · double-click to reset");
+    let hot = r.hovered() || r.dragged();
+    if hot { ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical); }
+    // at rest a short grey bar, so it can be found; the whole width while the pointer is on it
+    let half = if hot { strip.width() / 2.0 } else { 18.0 * k };
+    ui.painter().line_segment([pos2(strip.center().x - half, y), pos2(strip.center().x + half, y)], Stroke::new(2.0, if hot { Color32::from_rgba_unmultiplied(120, 170, 255, 140) } else { alpha(*DIM, 0.8) }));
+    let mut all = crate::look::box_heights(ui.ctx());
+    if r.double_clicked() { all.remove(TURN_KEY); }
+    else if let Some(p) = r.interact_pointer_pos().filter(|_| r.dragged()) { all.insert(TURN_KEY.into(), turn_limit(avail / k, Some((p.y - 5.0 * k - top) / k))); }
+    else { return; }
+    crate::look::set_box_heights(ui.ctx(), all); // saved by the app when the pointer is up
 }
 
 /// Paint the lines of `your_turn`, all of them, at these heights.
@@ -847,26 +878,38 @@ mod tests {
     fn your_turn_words_never_push_the_tree_out() {
         let t = |words: &str| TurnLine { chat: "c".into(), title: "t".into(), project_name: "p".into(), reason: "your reply".into(), words: words.into(), kind: TurnKind::Reply, request_id: None, tip: String::new() };
         let (one, two) = (TURN_H, TURN_H + TURN_WORDS_H);
-        assert_eq!(turn_heights(&[t("a"), t(""), t("b")], 700.0), [two, one, two]);
+        assert_eq!(turn_heights(&[t("a"), t(""), t("b")], 350.0), [two, one, two]);
         // fourteen chats: no line has a second row past half the column
-        let h = turn_heights(&vec![t("a"); 14], 900.0);
+        let h = turn_heights(&vec![t("a"); 14], 450.0);
         assert_eq!((h[0], h[13]), (two, one));
         assert!(h.iter().map(|h| h + TURN_GAP).sum::<f32>() <= 450.0);
-        assert!(turn_heights(&vec![t("a"); 14], 300.0).iter().all(|h| *h == one));
+        assert!(turn_heights(&vec![t("a"); 14], 150.0).iter().all(|h| *h == one));
     }
 
     #[test]
     fn many_your_turn_lines_scroll_in_half_the_column() {
         let pitch = TURN_H + TURN_GAP;
         // few chats: every line shows, nothing scrolls
-        assert_eq!(turn_cap(&[TURN_H; 3], 900.0), 3.0 * pitch);
+        assert_eq!(turn_cap(&[TURN_H; 3], turn_limit(900.0, None), false), 3.0 * pitch);
         // nineteen chats: at most half the column, and the last line in sight is cut in its middle
-        let cap = turn_cap(&[TURN_H; 19], 900.0);
+        let cap = turn_cap(&[TURN_H; 19], turn_limit(900.0, None), false);
         assert!(cap <= 450.0 && cap > 450.0 - pitch, "{cap}");
         assert_eq!((cap - 2.0) % pitch, TURN_H / 2.0);
         // a very low column still shows a line and a half; one line is never cut
-        assert_eq!(turn_cap(&[TURN_H; 19], 40.0), 2.0 + pitch + TURN_H / 2.0);
-        assert_eq!(turn_cap(&[TURN_H], 40.0), pitch);
+        assert_eq!(turn_cap(&[TURN_H; 19], turn_limit(40.0, None), false), 2.0 + pitch + TURN_H / 2.0);
+        assert_eq!(turn_cap(&[TURN_H], turn_limit(40.0, None), false), pitch);
+    }
+
+    #[test]
+    fn a_dragged_your_turn_height_is_kept_within_the_column() {
+        // shorter or longer than half, to the pixel
+        for h in [70.0, 555.0] { assert_eq!(turn_cap(&[TURN_H; 19], turn_limit(900.0, Some(h)), true), h); }
+        // never under one line, and the tree keeps its least height; also in a column too low for both
+        assert_eq!(turn_limit(900.0, Some(1.0)), TURN_MIN);
+        assert_eq!(turn_limit(900.0, Some(5000.0)), 900.0 - TREE_MIN);
+        assert_eq!(turn_limit(50.0, Some(300.0)), TURN_MIN);
+        // no empty room under a few lines
+        assert_eq!(turn_cap(&[TURN_H; 2], turn_limit(900.0, Some(500.0)), true), 2.0 * TURN_MIN);
     }
 
     #[test]
