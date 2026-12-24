@@ -355,6 +355,21 @@ fn flush_jobs<T>(jobs: &Mutex<Sender<JobFor<T>>>, max: Duration) -> bool {
     rx.recv_timeout(max) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
 }
 
+/// Why `ask_worker` has no answer. `TakenBack`: the work was never begun and never will be. `Begun`: it is still being done.
+#[derive(Debug, PartialEq)]
+enum NoAnswer { TakenBack, Begun }
+/// Have the action worker do `work` and wait (blocking, never from a job itself) up to `max` for its result. Work it hasn't begun by then is taken
+/// back. `late` gets a result that comes after the wait was given up.
+fn ask_worker<T, R: Send + 'static>(jobs: &Mutex<Sender<JobFor<T>>>, max: Duration, work: impl FnOnce(&T) -> R + Send + 'static, late: impl FnOnce(&T, R) + Send + 'static) -> Result<R, NoAnswer> {
+    let (tx, rx) = channel();
+    let taken = Arc::new(AtomicBool::new(false)); // by the job or by the one who gave up, whoever is first
+    let mine = taken.clone();
+    let _ = jobs.lock().unwrap().send(Box::new(move |t| { if mine.swap(true, Ordering::SeqCst) { return; } if let Err(e) = tx.send(work(t)) { late(t, e.0) } }));
+    if let Ok(r) = rx.recv_timeout(max) { return Ok(r); }
+    if !taken.swap(true, Ordering::SeqCst) { return Err(NoAnswer::TakenBack); }
+    rx.try_recv().map_err(|_| NoAnswer::Begun) // (it may have finished just now)
+}
+
 /// A `Mutex` that knows which thread holds it: one that locks it again waits for itself for good, and everybody after it too (2026-12-24: a
 /// check's thread did that with `board_mem`, and every board stood still). A debug build, so every test, panics there; a release build says
 /// where in the log and hangs as before (a panic ends the whole app there); `Watch` tells the user.
@@ -920,14 +935,25 @@ impl Backend {
 
     /// Phone send: same path as the composer, but run on the action worker (so it can't race a PC send)
     /// and the result comes back to the caller instead of a PC toast. A phone-started chat doesn't open on the PC.
+    /// The phone keeps the text of a message it gets an error for, so one it is told was not sent must never go out later.
     pub fn phone_send(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>) -> Result<String, String> {
         // No-tokens runs (--phone-selftest, --shot) never start or reply to a chat, except `--phone-selftest live`.
         if PASSIVE.load(Ordering::Relaxed) && !PHONE_LIVE.load(Ordering::Relaxed) { return Err("Sending is off in a no-tokens run".into()); }
-        let (tx, rx) = channel();
         let (sid, text, cwd) = (session_id.map(String::from), text.to_string(), cwd.map(String::from));
-        // Typed by you, like the composer: mid-turn it goes in at once with a quick side reply (`chat_send_now_x`).
-        self.job(move |b| { let r = b.chat_send_now_x(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, None, false, false, true); if let Ok(id) = &r { b.user_spoke(id); } let _ = tx.send(r); b.wake(); });
-        rx.recv_timeout(Duration::from_secs(90)).unwrap_or_else(|_| Err("The dashboard took too long to start the chat".into()))
+        let work = move |b: &Backend| {
+            if b.quitting.load(Ordering::Relaxed) { return Err("Catz Code is quitting, so this was not sent".to_string()); } // the answer may not get out any more
+            // Typed by you, like the composer: mid-turn it goes in at once with a quick side reply (`chat_send_now_x`).
+            let r = b.chat_send_now_x(sid.as_deref(), &text, &images, cwd.as_deref(), mode, model, vec![], None, None, false, false, true);
+            if let Ok(id) = &r { b.user_spoke(id); }
+            b.wake();
+            r
+        };
+        // The phone was told that it is being sent, and waits no more.
+        let late = |b: &Backend, r: Result<String, String>| if let Err(e) = r { b.toast(format!("A message from the phone was not sent: {e}"), true); };
+        ask_worker(&self.jobs, Duration::from_secs(90), work, late).unwrap_or_else(|e| Err(match e {
+            NoAnswer::TakenBack => "The dashboard is busy, so this was not sent. Try again in a few minutes",
+            NoAnswer::Begun => "This is still being sent. Look if it arrived before you send it again",
+        }.into()))
     }
 
     /// Phone answer to a permission prompt or question; errors go back to the phone.
@@ -1089,6 +1115,41 @@ mod tests {
         assert!(o.take(ids[1]).is_none());
         assert_eq!(o.rest().iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["one", "three"], "in the order they were written");
         assert!(o.take(ids[0]).is_none() && o.rest().is_empty(), "its job comes too late");
+    }
+
+    /// What a held-up worker hadn't begun when the wait was given up is never done; what it had begun is, and the wait says which.
+    #[test]
+    fn work_taken_back_from_a_held_up_worker_is_never_done() {
+        use super::*;
+        type Sent = Mutex<Vec<&'static str>>;
+        let (tx, rx) = channel::<JobFor<Sent>>();
+        let sent = Arc::new(Sent::default());
+        let worker = { let sent = sent.clone(); std::thread::spawn(move || for job in rx { job(&sent); }) };
+        let jobs = Mutex::new(tx);
+        let long = Duration::from_secs(20);
+        let send = |m: &'static str| move |s: &Sent| { s.lock().unwrap().push(m); m };
+        assert_eq!(ask_worker(&jobs, long, send("one"), |_, _| panic!("in time")), Ok("one"));
+        // A slow merge holds the worker: the phone gives up, and sends again once it goes on.
+        let (go, gate) = channel::<()>();
+        jobs.lock().unwrap().send(Box::new(move |_| { let _ = gate.recv(); })).unwrap();
+        assert_eq!(ask_worker(&jobs, Duration::from_millis(50), send("two"), |_, _| panic!("never done")), Err(NoAnswer::TakenBack));
+        go.send(()).unwrap();
+        assert_eq!(ask_worker(&jobs, long, send("two again"), |_, _| panic!("in time")), Ok("two again"));
+        assert_eq!(*sent.lock().unwrap(), ["one", "two again"]);
+        // Begun, but slow itself: said so, and its result isn't lost.
+        let ((go, gate), (begun_tx, begun), (late_tx, late)) = (channel::<()>(), channel::<()>(), channel());
+        let slow = move |s: &Sent| { let _ = begun_tx.send(()); let _ = gate.recv(); send("three")(s) };
+        assert_eq!(ask_worker(&jobs, Duration::from_secs(2), slow, move |_, r| { let _ = late_tx.send(r); }), Err(NoAnswer::Begun));
+        begun.try_recv().unwrap();
+        go.send(()).unwrap();
+        assert_eq!(late.recv_timeout(long), Ok("three"));
+        // A worker that is gone does nothing any more.
+        drop(jobs);
+        worker.join().unwrap();
+        let (gone, rx) = channel::<JobFor<Sent>>();
+        drop(rx);
+        assert_eq!(ask_worker(&Mutex::new(gone), long, send("four"), |_, _| ()), Err(NoAnswer::TakenBack));
+        assert_eq!(*sent.lock().unwrap(), ["one", "two again", "three"]);
     }
 
     /// Waiting files are written in order, each once with its latest value, and `flush` also waits for the one being written.
