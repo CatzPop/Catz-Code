@@ -109,12 +109,29 @@ fn run_in(mut c: Command, project: &str, cmd: &str, timeout: Duration, cancel: &
 fn cant_run(cmd: &str, code: i32, tail: &str) -> Option<String> {
     let mut last = tail.lines().rev().map(str::trim).filter(|l| !l.is_empty());
     let (end, before) = (last.next().unwrap_or(""), last.next().unwrap_or(""));
-    let unknown = end == "operable program or batch file." && before.ends_with("is not recognized as an internal or external command,");
+    let unknown = not_found(tail);
     // (Named in the command itself: a script the check runs may call a program that isn't there, and that is the code's fault.)
-    let named = || before.strip_prefix('\'').and_then(|b| b.split('\'').next()).is_some_and(|p| expand_tilde(cmd, &crate::util::home().to_string_lossy()).contains(p));
+    let named = || before.strip_prefix('\'').and_then(|b| b.split('\'').next()).is_some_and(|p| expand_vars(&expand_tilde(cmd, &crate::util::home().to_string_lossy()), |k| std::env::var(k).ok()).contains(p));
     if !(code == 127 || code == 9009 || (code == 1 && unknown && named())) { return None; }
     let said = if unknown { before.trim_end_matches(',') } else { end };
     Some(format!("a program or script that `{cmd}` needs was not found (exit code {code}){}", if said.is_empty() { String::new() } else { format!(": {said}") }))
+}
+
+/// The output ends with cmd.exe saying it doesn't know a program.
+pub fn not_found(tail: &str) -> bool {
+    let mut last = tail.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    last.next() == Some("operable program or batch file.") && last.next().is_some_and(|l| l.ends_with("is not recognized as an internal or external command,"))
+}
+
+/// `%NAME%` as cmd.exe puts it in: a name `get` doesn't know stays as it is.
+fn expand_vars(cmd: &str, get: impl Fn(&str) -> Option<String>) -> String {
+    let (mut out, mut rest) = (String::new(), cmd);
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        match rest.find('%').and_then(|j| Some((j, get(&rest[..j]).filter(|_| j > 0)?))) { Some((j, v)) => { out.push_str(&v); rest = &rest[j + 1..]; } None => out.push('%') }
+    }
+    out + rest
 }
 
 /// `run` on its own thread; the result arrives on the channel (UI/automation threads never block on a check).
@@ -961,6 +978,11 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         }
         // A program that a script of the check calls isn't there: the step's chat can fix that.
         assert_eq!(cant_run("npm test", 1, "> run\n'jset' is not recognized as an internal or external command,\noperable program or batch file."), None);
+        // Named through a variable: cmd.exe says it with the variable filled in.
+        let r = run(&d, "%SystemRoot%\\catz-no-such-program --test", t);
+        assert!(matches!(&r.outcome, Outcome::NotStarted(_)), "{r:?}");
+        let var = |k: &str| (k == "A").then(|| "x y".to_string());
+        assert_eq!([expand_vars("%A%\\b 50% %B% %A%", var), expand_vars("%%A%", var), expand_vars("a%", var)], ["x y\\b 50% %B% x y", "%x y", "a%"]);
         // A test that only prints the words, or fails by itself, did run.
         for cmd in ["exit 1", "echo 'x' is not recognized as an internal or external command, && exit 1"] { assert_eq!(run(&d, cmd, t).outcome, Outcome::Exited(1), "{cmd}"); }
     }

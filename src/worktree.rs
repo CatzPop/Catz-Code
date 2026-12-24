@@ -171,7 +171,9 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     Ok(Merged::Conflict(files))
 }
 
-/// The project's clean copy, for a check that failed among other chats' uncommitted files.
+/// The project's clean copy, for a check that failed among other chats' uncommitted files. Inside the project on purpose, although a tool
+/// that walks the whole project (jest) finds its tests too, as it does those of a `Worktree: yes` step: there it still has what the folders
+/// above it give (the project's `node_modules`, settings of parent folders), which git ignores and the copy lacks. `drop_old_clean` ends it.
 fn clean_dir(project: &Path) -> PathBuf { project.join(".worktrees").join("check-clean") }
 /// Touched each time the clean copy is used (`drop_old_clean`).
 fn clean_stamp(project: &Path) -> PathBuf { project.join(".worktrees").join("check-clean.used") }

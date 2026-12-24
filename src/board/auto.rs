@@ -169,6 +169,11 @@ pub struct AutoMem {
     /// When the last check of a step began, or its reviewer started reading (ms, memory only): a "done" its chat said after that is one
     /// nobody has seen (`paused_again`).
     began: std::collections::HashMap<u32, f64>,
+    /// Checks that run on their own (a board without `Checks: shared`), by step: the latest one started (memory only). Only its result
+    /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost: it ends at its own.
+    solo: std::collections::HashMap<u32, Solo>,
+    /// What the chat is told along with the last failed check's output, by step (memory only): the same again for "Fix it" or a retry.
+    notes: std::collections::HashMap<u32, String>,
     /// `Checks: shared`: how long the last passing runs took (seconds, newest last, at most `PASS_KEPT`). Saved in `board-checks.json`.
     pub pass_secs: Vec<u32>,
     /// What the gate decided that couldn't be carried out yet (BOARD.md locked or malformed), by step. Saved with its gate.
@@ -180,6 +185,10 @@ pub struct AutoMem {
     /// Steps whose retry couldn't be started: the gate it was decided for (`StepCheck::at`), how often it failed and the first error (memory only: a restart counts afresh).
     start_fails: std::collections::HashMap<u32, (f64, u32, String)>,
 }
+
+/// A check that runs for one step alone.
+#[derive(Clone, Debug)]
+pub struct Solo { /** ms */ pub started: f64, /** seconds */ pub limit_secs: u32, /** set to stop it */ pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool> }
 
 /// The [~] of a started step that is tried again until it is in the file.
 #[derive(Clone, Copy, Debug)]
@@ -630,8 +639,30 @@ impl AutoMem {
     pub fn gate_wait(&mut self, id: u32, result: crate::gate::CheckResult, now: f64) {
         if let Some(g) = self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { g.phase = CheckPhase::Waiting; g.result = Some(result); g.at = now; }
     }
+    /// A check of step `id` alone starts now: what stops it. One that still runs for the step is out of date and is stopped.
+    pub fn solo_begin(&mut self, id: u32, limit_secs: u32, now: f64) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.solo_drop(id);
+        let cancel = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        self.solo.insert(id, Solo { started: now, limit_secs, cancel: cancel.clone() });
+        cancel
+    }
+    fn solo_drop(&mut self, id: u32) { if let Some(s) = self.solo.remove(&id) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
+    /// The check that `cancel` stops is still the one step `id` waits for.
+    pub fn solo_is(&self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool { self.solo.get(&id).is_some_and(|s| std::sync::Arc::ptr_eq(&s.cancel, cancel)) }
+    /// It got its time limit, or goes on with another one (its second run, on the clean copy): its clock starts now.
+    pub fn solo_limit(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>, limit_secs: u32, now: f64) { if self.solo_is(id, cancel) && let Some(s) = self.solo.get_mut(&id) { s.limit_secs = limit_secs; s.started = now; } }
+    /// It is over. False = it was out of date: its result is nobody's.
+    pub fn solo_end(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool { let own = self.solo_is(id, cancel) && self.gates.contains_key(&id); if own { self.solo.remove(&id); } own }
+    /// The check that has run longest of those that run on their own: the one the board shows as running and "Stop check" stops.
+    pub fn solo_first(&self) -> Option<(u32, &Solo)> {
+        self.solo.iter().filter(|(id, s)| !s.cancel.load(std::sync::atomic::Ordering::Relaxed) && self.gates.get(id).is_some_and(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()))
+            .min_by(|a, b| a.1.started.total_cmp(&b.1.started).then(a.0.cmp(b.0))).map(|(id, s)| (*id, s))
+    }
+    /// What goes with the output of step `id`'s last check (None = nothing).
+    pub fn set_note(&mut self, id: u32, note: Option<&str>) { match note { Some(n) => { self.notes.insert(id, n.to_string()); } None => { self.notes.remove(&id); } } }
+    pub fn note(&self, id: u32) -> Option<&str> { self.notes.get(&id).map(String::as_str) }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
-    pub fn gate_reset(&mut self, id: u32) { self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); }
+    pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
     /// The steps whose check is paused although their chat has said "done" since (`done_at`: when it said so, ms, per step): checked again,
@@ -848,6 +879,35 @@ mod shared_tests {
     fn ctx(command: &str) -> GateCtx<'_> { GateCtx { effort: None, model: None, files: None, command } }
     fn phase(m: &AutoMem, id: u32) -> CheckPhase { m.gates[&id].phase.clone() }
     fn bad() -> CheckResult { CheckResult { outcome: Outcome::Exited(1), tail: "boom".into(), files: vec![] } }
+
+    #[test]
+    fn only_the_latest_check_of_a_step_counts_and_the_longest_running_is_the_one_to_stop() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut m = AutoMem::default();
+        for id in [1, 2] { m.gate_begin(id, &ctx("cargo test"), 1e3); }
+        let old = m.solo_begin(1, 600, 1e3);
+        let two = m.solo_begin(2, 600, 2e3);
+        assert_eq!(m.solo_first().map(|s| s.0), Some(1));
+        // Checked again, or started afresh, while the first still runs: that one stops and its result is nobody's.
+        m.gate_begin(1, &ctx("cargo test"), 3e3);
+        let new = m.solo_begin(1, 600, 3e3);
+        assert!(old.load(Relaxed) && !new.load(Relaxed) && !m.solo_end(1, &old) && m.solo_is(1, &new));
+        // Its second run, on the clean copy, has a clock of its own.
+        m.solo_limit(2, &two, 1800, 9e3);
+        assert_eq!(m.solo_first().map(|s| (s.0, s.1.started)), Some((1, 3e3)));
+        assert!(m.solo_end(1, &new) && !m.solo_end(1, &new));
+        assert_eq!(m.solo_first().map(|s| (s.0, s.1.limit_secs)), Some((2, 1800)));
+        m.set_note(2, Some("why"));
+        m.gate_reset(2);
+        assert!(two.load(Relaxed) && !m.solo_end(2, &two) && m.solo_first().is_none() && m.note(2).is_none());
+        // A step with nothing to run, and one being read by the reviewer, have no check to stop.
+        m.gate_begin(3, &ctx(""), 1e3);
+        m.solo_begin(3, 600, 1e3);
+        m.gate_begin(4, &ctx("cargo test"), 1e3);
+        m.solo_begin(4, 600, 1e3);
+        m.gate_reviewing(4, 2e3);
+        assert!(m.solo_first().is_none());
+    }
 
     /// A step whose check passed and whose [x] couldn't be written: the gate says "passed", so only the kept action gets it ticked off.
     #[test]
