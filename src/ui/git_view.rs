@@ -91,16 +91,18 @@ fn closed_say(st: &Status) -> Option<String> {
     (!st.closed.is_empty()).then(|| format!("Edits inside {} aren't looked at: {} of {} own.", st.closed.join(", "), if st.closed.len() == 1 { "it is a git repository" } else { "they are git repositories" }, if st.closed.len() == 1 { "its" } else { "their" }))
 }
 /// A button for each of them that a yes opens (`Links.strangers`); from the fourth on they are in a menu. Some = the folder that was clicked.
-fn trust_buttons(ui: &mut egui::Ui, st: &Status) -> Option<String> {
+fn trust_buttons(ui: &mut egui::Ui, project: &str, st: &Status) -> Option<String> {
     let mut hit = None;
     if st.strangers.is_empty() { return None; }
-    let tip = |s: &crate::git::Stranger| format!("{}\nGit then looks for changes in there too, and the repository's settings can start programs on this PC. Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else, look at its settings first{}", s.folder, if s.config.is_empty() { String::new() } else { format!(": {}", s.config) });
+    let tip = |s: &crate::git::Stranger| format!("{}\nGit then looks for changes in there too, and the repository's settings can start programs on this PC. Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else, look at its settings first{}", s.folder, if s.config.is_empty() { String::new() } else { format!(": {} (a config.worktree beside it, and files an [include] in it names, count too)", s.config) });
     let (first, more) = st.strangers.split_at(st.strangers.len().min(3));
     ui.horizontal_wrapped(|ui| {
         for s in first { if button(ui, &format!("I trust {}", s.name), Btn::Normal, true).on_hover_text(tip(s)).clicked() { hit = Some(s.folder.clone()); } }
         if !more.is_empty() {
             let r = button(ui, &format!("{} more ▾", more.len()), Btn::Ghost, true);
-            egui::Popup::menu(&r).show(|ui| { egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| for s in more { if ui.add(egui::Button::new(format!("I trust {}", s.name)).min_size(Vec2::new(0.0, 30.0))).on_hover_text(tip(s)).clicked() { hit = Some(s.folder.clone()); ui.close(); } }); });
+            // (An id of its own: the button's hangs on what is drawn above it, and the menu would close when that changes.)
+            let id = ui.scope_id().with(("trust-more", project));
+            egui::Popup::menu(&r).id(id).show(|ui| { egui::ScrollArea::vertical().id_salt(("trust-list", project)).max_height(320.0).show(ui, |ui| for s in more { if ui.add(egui::Button::new(format!("I trust {}", s.name)).min_size(Vec2::new(0.0, 30.0))).on_hover_text(tip(s)).clicked() { hit = Some(s.folder.clone()); ui.close(); } }); });
         }
     });
     hit
@@ -661,7 +663,7 @@ impl Ui {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(format!("{who}\nThey may change these files again after you commit. Untick them or wait until they finish"));
                 }
                 if let Some(t) = closed_say(&st) { ui.add(egui::Label::new(RichText::new(&t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(&t); }
-                if let Some(f) = trust_buttons(ui, &st) { me.b.trust_folder(&project, &f); }
+                if let Some(f) = trust_buttons(ui, &project, &st) { me.b.trust_folder(&project, &f); }
                 if let Some(t) = &new_out {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text("New files are only committed when you tick them, also when git add already ran on them. Ticking a new folder takes everything in it");
                 }
@@ -974,7 +976,7 @@ impl Ui {
                 ui.add_space(2.0);
                 ui.label(RichText::new("Nothing here is waiting to be committed. What you can do next:").size(13.0).color(DIM));
                 if let Some(t) = closed_say(st) { ui.label(RichText::new(t).size(12.5).color(TEXT)); }
-                if let Some(f) = trust_buttons(ui, st) { self.b.trust_folder(project, &f); }
+                if let Some(f) = trust_buttons(ui, project, st) { self.b.trust_folder(project, &f); }
                 ui.add_space(12.0);
                 let card = |ui: &mut egui::Ui, title: &str, sub: &str, btn: &str, primary: bool| -> bool {
                     let mut hit = false;

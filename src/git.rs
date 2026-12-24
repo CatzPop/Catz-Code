@@ -163,6 +163,8 @@ pub(crate) struct Links {
     pub closed: Vec<String>,
     /// The repos that keep these closed and that a yes of the user opens, the innermost ones (`lib/x`). Paths from `root`.
     pub strangers: Vec<String>,
+    /// The closed ones where git gave no answer: `look` lists them as changed, so that no edits in there are passed over.
+    pub unread: Vec<String>,
     /// There is a link at all, also one that isn't checked out: its git dir can still be in `.git/modules/`.
     pub any: bool,
 }
@@ -207,7 +209,7 @@ fn links_in(dir: &Path) -> Result<Links, String> {
         let name = modules.as_ref().and_then(|m| g.strip_prefix(m).ok()).map(|n| n.to_string_lossy().replace('\\', "/")).filter(|n| !n.is_empty());
         let granted = crate::trust::granted(&sub);
         let own = match name.filter(|_| !granted).map(|n| taken.get_or_insert_with(|| submodules(&root)).as_ref().map(|t| t.contains(&n))) {
-            Some(Err(_)) => { l.closed.push(format!("{p} (git can't read it)")); continue; }
+            Some(Err(_)) => { l.closed.push(format!("{p} (git can't read it)")); l.unread.push(p.into()); continue; }
             own => own.is_some_and(|o| o == Ok(true)),
         };
         // (Only now may git read the config in there.)
@@ -215,7 +217,7 @@ fn links_in(dir: &Path) -> Result<Links, String> {
         match works_in(&sub, &g).and_then(|here| if here { links_in(&sub).map(Some) } else { Ok(None) }) {
             Ok(Some(s)) => match s.closed.first() { None => l.ours.push(p.into()), Some(x) => { l.closed.push(format!("{p} (it holds {p}/{x})")); l.strangers.extend(s.strangers.iter().map(|x| format!("{p}/{x}"))); } },
             Ok(None) => l.closed.push(format!("{p} (its .git belongs to another folder)")),
-            Err(_) => l.closed.push(format!("{p} (git can't read it)")),
+            Err(_) => { l.closed.push(format!("{p} (git can't read it)")); l.unread.push(p.into()); }
         }
     }
     Ok(l)
@@ -272,7 +274,7 @@ pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<St
 /// `look`, by one who has the `Links` of `dir`.
 fn look_with(mut l: Links, dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> {
     let (args, scope) = args.split_at(args.iter().position(|a| *a == "--").unwrap_or(args.len()));
-    if !scope.is_empty() { let at = format!("{}/", low(&l.at(dir))); l.ours.retain(|p| at.len() < 2 || low(p).starts_with(&at)); }
+    if !scope.is_empty() { let at = format!("{}/", low(&l.at(dir))); for v in [&mut l.ours, &mut l.unread] { v.retain(|p| at.len() < 2 || low(p).starts_with(&at)); } }
     let ask = |calm: &[&str], end: &[&str]| run(&[calm, &["--no-optional-locks", "status", "--porcelain=v2", "-z"], args, end].concat());
     let all = ask(&CALM, &[&[NESTED], scope].concat())?;
     let hidden = std::cell::LazyCell::new(|| ignored(&l.root));
@@ -287,6 +289,7 @@ fn look_with(mut l: Links, dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> R
         kept.extend(changes(r).into_iter().map(|c| c.path));
         out += r; out.push('\0');
     }
+    for p in l.unread.iter().filter(|p| !kept.contains(*p)) { out += &unanswered(p); }
     if !l.ours.is_empty() {
         let of = |links: &[String]| { let specs = only(links); ask(&[], &std::iter::once("--").chain(specs.iter().map(String::as_str)).collect::<Vec<_>>()) };
         for r in at_once_or_each(&l.ours, limit(20), of).split_terminator('\0').filter(|r| r.starts_with("1 ")) {
@@ -296,13 +299,15 @@ fn look_with(mut l: Links, dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> R
     }
     Ok(out)
 }
+/// The record of a submodule git can't read: changed.
+fn unanswered(p: &str) -> String { format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0") }
 /// What git says of all these submodules. It fails when it can't read one of them, or is too slow: then one by one, and one it can't read counts as
 /// changed, so that no work is hidden. After `secs` the rest isn't asked any more (each could take a whole timeout) and counts as changed too.
 fn at_once_or_each(links: &[String], secs: u64, of: impl Fn(&[String]) -> Result<String, String>) -> String {
     let from = std::time::Instant::now();
     of(links).unwrap_or_else(|_| links.iter().map(|p| {
         let r = if from.elapsed().as_secs() < secs { of(std::slice::from_ref(p)).ok() } else { None };
-        r.unwrap_or_else(|| format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0"))
+        r.unwrap_or_else(|| unanswered(p))
     }).collect())
 }
 /// The links that `.gitmodules` or the repo's config wants left out of every list (`ignore = all`). Only for what is shown.
@@ -1414,13 +1419,18 @@ mod tests {
     /// Git took it without a word in the config (`submodule.active` covers it): asked for, not taken for the user's own.
     #[test]
     fn a_submodule_git_didnt_write_down_is_asked_for() {
-        let (base, dir, _) = small_repo("unwritten");
+        let (base, dir, d) = small_repo("unwritten");
         add_submodule(&dir, "lib"); add_submodule(&dir, "two");
         by_hand(&dir, &["config", "submodule.active", "."]); by_hand(&dir, &["config", "--unset", "submodule.two.url"]);
         let l = links(&dir).unwrap();
         assert_eq!((l.ours, l.closed, l.strangers), (v(&["lib"]), v(&["two"]), v(&["two"])));
         crate::trust::tests::only(&[&dir, &dir.join("two")]);
         assert_eq!(links(&dir).unwrap().ours, ["lib", "two"]);
+        // Git gives no answer in one: closed, and listed as changed. A merge or a switch mustn't pass over edits in there.
+        by_hand(&dir, &["config", "-f", ".git/modules/lib/config", "core.repositoryFormatVersion", "99"]);
+        let s = st(&d);
+        assert_eq!((s.closed, s.strangers, s.files), (v(&["lib (git can't read it)"]), vec![], v(&["lib"])));
+        assert_eq!(tracked_changes(&d), Some(1));
         let _ = std::fs::remove_dir_all(&base);
     }
 
