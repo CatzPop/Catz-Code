@@ -123,11 +123,12 @@ impl Backend {
         self.git_publish(move |m| { match s { Some(s) => { m.insert(p, s); } None => { m.remove(&p); } } });
     }
 
-    /// The Git pane's "I trust this folder": git runs in this project from now on. Only that click may call this (`trust`).
-    pub fn trust_folder(&self, project: &str) {
+    /// The Git pane's "I trust this folder": git runs in `folder` from now on, which is the project's own or that of a repo inside it. Only that
+    /// click may call this (`trust`).
+    pub fn trust_folder(&self, project: &str, folder: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let (me, p) = (self.arc(), project.to_string());
-        std::thread::spawn(move || match crate::trust::grant(&p) { Ok(()) => { me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
+        let (me, p, f) = (self.arc(), project.to_string(), folder.to_string());
+        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
     }
 
     /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.

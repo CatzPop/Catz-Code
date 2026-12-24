@@ -90,6 +90,16 @@ fn new_left_out(st: &Status, on: &[usize]) -> Option<String> {
 fn closed_say(st: &Status) -> Option<String> {
     (!st.closed.is_empty()).then(|| format!("Edits inside {} aren't looked at: {} of {} own.", st.closed.join(", "), if st.closed.len() == 1 { "it is a git repository" } else { "they are git repositories" }, if st.closed.len() == 1 { "its" } else { "their" }))
 }
+/// A button for each of them that a yes opens (`Links.strangers`). Some = the folder that was clicked. (More than three: the next ones come after a click.)
+fn trust_buttons(ui: &mut egui::Ui, st: &Status) -> Option<String> {
+    let mut hit = None;
+    if st.strangers.is_empty() { return None; }
+    ui.horizontal_wrapped(|ui| for (name, folder) in st.strangers.iter().take(3) {
+        let tip = format!("{folder}\nGit then looks for changes in there too, and the settings in its .git folder can start programs on this PC. Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else, look at its .git/config first");
+        if button(ui, &format!("I trust {name}"), Btn::Normal, true).on_hover_text(tip).clicked() { hit = Some(folder.clone()); }
+    });
+    hit
+}
 fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 || s.gone }
 /// Where the branch stands against GitHub in a few words; true = something is in the way (drawn red).
 fn sync_say(st: &Status) -> (String, bool) {
@@ -646,6 +656,7 @@ impl Ui {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(format!("{who}\nThey may change these files again after you commit. Untick them or wait until they finish"));
                 }
                 if let Some(t) = closed_say(&st) { ui.add(egui::Label::new(RichText::new(&t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(&t); }
+                if let Some(f) = trust_buttons(ui, &st) { me.b.trust_folder(&project, &f); }
                 if let Some(t) = &new_out {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text("New files are only committed when you tick them, also when git add already ran on them. Ticking a new folder takes everything in it");
                 }
@@ -939,7 +950,7 @@ impl Ui {
             ui.add_space(4.0);
             ui.label(RichText::new("Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else with a .git folder in it, look at .git/config first.").size(13.0).color(DIM));
             ui.add_space(12.0);
-            if button(ui, "I trust this folder", Btn::Primary, true).clicked() { self.b.trust_folder(project); }
+            if button(ui, "I trust this folder", Btn::Primary, true).clicked() { self.b.trust_folder(project, project); }
         }); });
     }
 
@@ -958,6 +969,7 @@ impl Ui {
                 ui.add_space(2.0);
                 ui.label(RichText::new("Nothing here is waiting to be committed. What you can do next:").size(13.0).color(DIM));
                 if let Some(t) = closed_say(st) { ui.label(RichText::new(t).size(12.5).color(TEXT)); }
+                if let Some(f) = trust_buttons(ui, st) { self.b.trust_folder(project, &f); }
                 ui.add_space(12.0);
                 let card = |ui: &mut egui::Ui, title: &str, sub: &str, btn: &str, primary: bool| -> bool {
                     let mut hit = false;

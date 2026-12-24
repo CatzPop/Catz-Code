@@ -64,7 +64,7 @@ fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
 /// May git run in `dir`? Yes in a trusted folder and in the folders in it, but not in a repo of its own in there, unless that is a worktree git made for
 /// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
 pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
-/// Did the user say yes to this very folder? For a repo inside a trusted one (`git::links`).
+/// Did the user say yes to this very folder, with the Git pane's button for a repo inside a trusted one (`git::links`)?
 pub(crate) fn granted(dir: &Path) -> bool { list().is_some_and(|l| std::fs::canonicalize(dir).is_ok_and(|d| l.contains(&d))) }
 /// The trusted folders. None = only in a test that is about something else: git runs everywhere.
 fn list() -> Option<Vec<PathBuf>> {
@@ -196,6 +196,60 @@ pub(crate) mod tests {
         only(&[&d]);
         assert!(git::locate(&p).is_some(), "after the click");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A project from an archive whose own `.git` hides the repo inside it from `git::links`. `twist` makes it so: it gets the project
+    /// and its `.git`, and says where the project is after that. Plain git then walks into the trap, and the app starts nothing: nobody said yes to the project.
+    fn hidden(tag: &str, twist: impl Fn(&Path, &Path) -> PathBuf) {
+        use crate::{changes, git, worktree};
+        let base = folder(tag); let base = plain(&base);
+        let dir = base.join("p");
+        std::fs::create_dir(&dir).unwrap(); std::fs::write(dir.join("a.rs"), "one\n").unwrap();
+        git::by_hand(&dir, &["init", "-q", "-b", "main"]); git::by_hand(&dir, &["add", "."]); git::by_hand(&dir, &["commit", "-qm", "x"]); git::by_hand(&dir, &["branch", "other"]);
+        let ran = git::nested_trap(&dir, "got"); git::list_nested(&dir, "got");
+        std::fs::write(dir.join("a.rs"), "two\n").unwrap();
+        let dir = twist(&dir, &dir.join(".git"));
+        git::took(&ran);
+        std::process::Command::new("git").arg("-C").arg(&dir).args(["-c", "core.fsmonitor=false", "status"]).output().unwrap();
+        assert!(git::took(&ran).contains("clean"), "{tag}: plain git walks into the trap");
+        only(&[]);
+        let (p, files) = (dir.to_string_lossy().into_owned(), vec!["a.rs".to_string()]);
+        let repo = git::Repo { common: dir.join(".git"), own: dir.join(".git"), prefix: String::new() };
+        assert!(git::locate(&p).is_none() && git::status(&p, &repo).is_none() && git::links(&dir).is_err());
+        assert!(git::commit_tracked(&p, "m", &[], &[]).is_err() && git::commit_paths(&p, "m", &files, &[]).is_err() && git::switch(&p, "other", false).is_err() && git::new_branch(&p, "n").is_err());
+        assert!(git::merge_branch(&p, "other", "main", "main", false).is_err() && git::pull(&p).is_err() && git::merge(&p).is_err() && git::undo_last(&p, false).is_err());
+        assert!(git::file_diff(&p, "a.rs").contains(OFF) && changes::diff(&p, "HEAD", &files) == OFF);
+        assert!(worktree::create(&dir, 1).is_err() && worktree::merge_as(&dir, 1, "1").is_err() && worktree::clean_copy(&dir).is_err());
+        assert_eq!(git::took(&ran), "", "{tag}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn nothing_starts_where_the_config_names_another_work_tree() {
+        hidden("elsewhere", |dir, git| {
+            crate::git::by_hand(dir, &["config", "core.worktree", &dir.to_string_lossy().replace('\\', "/")]);
+            let other = dir.with_file_name("other");
+            std::fs::create_dir(&other).unwrap(); std::fs::rename(git, other.join(".git")).unwrap();
+            other
+        });
+    }
+    #[test]
+    fn nothing_starts_where_the_folder_itself_is_the_git_dir() {
+        hidden("flat", |dir, git| {
+            crate::git::by_hand(dir, &["config", "core.worktree", &dir.to_string_lossy().replace('\\', "/")]);
+            for f in std::fs::read_dir(git).unwrap().flatten() { std::fs::rename(f.path(), dir.join(f.file_name())).unwrap(); }
+            std::fs::remove_dir(git).unwrap();
+            dir.into()
+        });
+    }
+    #[test]
+    fn nothing_starts_where_a_link_has_an_odd_mode() {
+        hidden("mode", |dir, git| {
+            let mut index = std::fs::read(git.join("index")).unwrap();
+            let at: Vec<usize> = (0..index.len() - 4).filter(|i| index[*i..i + 4] == [0, 0, 0xE0, 0]).collect();
+            assert_eq!(at.len(), 1); index[at[0] + 3] = 1;
+            std::fs::write(git.join("index"), index).unwrap();
+            dir.into()
+        });
     }
 
     #[test]

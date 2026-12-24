@@ -30,6 +30,8 @@ pub struct Status {
     pub prefix: String,
     /// Repos inside this one that git isn't let into (`Links.closed`): edits in them aren't in `files`.
     pub closed: Vec<String>,
+    /// Those of them the user can say yes to (`Links.strangers`): the name in the repo, and the folder.
+    pub strangers: Vec<(String, String)>,
     /// The user hasn't said yet that they trust this folder (`trust`): no git ran here. Only `branch` is known, from the file.
     pub ask: bool,
 }
@@ -147,11 +149,16 @@ pub(crate) const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 pub(crate) struct Links {
     /// Where the outer repo is.
     pub root: PathBuf,
-    /// Submodules the user's own git made: their git dir lies in this repo's own `.git/modules/`, so their config is the user's, and so is that of
-    /// every repo in them. Git may look for changes in there. Paths from `root`, as git has them.
+    /// Submodules the user's own git made, and repos the user said yes to (`trust::granted`); so is every repo in them. The first: their git dir lies in
+    /// this repo's own `.git/modules/<name>`, this repo's config has `submodule.<name>.url` (git writes it when the user takes that submodule;
+    /// `git submodule absorbgitdirs` moves any repo's git dir there without it). Either way git, asked in there, works in that very folder: a `.git` file
+    /// can name another one's git dir, and git then goes where the `core.worktree` in there leads. Git may look for changes in these. Paths from
+    /// `root`, as git has them.
     pub ours: Vec<String>,
     /// The others: somebody's own repo, or a submodule that holds one ("lib (it holds lib/x)"). Git must not look in there.
     pub closed: Vec<String>,
+    /// The repos that keep these closed and that a yes of the user opens, the innermost ones (`lib/x`). Paths from `root`.
+    pub strangers: Vec<String>,
     /// There is a link at all, also one that isn't checked out: its git dir can still be in `.git/modules/`.
     pub any: bool,
 }
@@ -162,37 +169,63 @@ impl Links {
         dir.strip_prefix(&self.root).or_else(|_| real.strip_prefix(&self.root)).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default()
     }
 }
-/// `Links` of the repo `dir` is in. By where each git dir lies, not by what `.gitmodules` says: that comes with the repo.
+/// `Links` of the repo `dir` is in. Not by what `.gitmodules` says: that comes with the repo.
 pub(crate) fn links(dir: &Path) -> Result<Links, String> { crate::trust::check(dir)?; links_in(dir) }
 /// (Also for the user's own submodules in there, which have a `.git` of their own.)
 fn links_in(dir: &Path) -> Result<Links, String> {
     let Some(root) = top_of(dir)? else { return Ok(Links::default()) };
-    // (Git passes over a `.git` folder that isn't a whole repo and takes the repo further out: then it says which.)
-    let whole = |g: &Path| std::fs::read_to_string(g.join("HEAD")).is_ok_and(|h| h.starts_with("ref: refs/") || (h.trim().len() >= 40 && h.trim().bytes().all(|b| b.is_ascii_hexdigit()))) && (g.join("commondir").is_file() || (g.join("objects").is_dir() && g.join("refs").is_dir()));
-    let root = if own_dir(&root).is_some_and(|g| whole(&g)) { root } else { let mut c = git_led(dir); c.args(["rev-parse", "--show-toplevel"]); PathBuf::from(run(c, 10)?.trim()) };
+    // (Git passes over a `.git` folder that isn't a whole repo and takes the repo further out: then it says which. One with a `commondir`, as a worktree
+    // has, is whole only when that leads to the rest.)
+    let whole = |g: &Path| std::fs::read_to_string(g.join("HEAD")).is_ok_and(|h| h.starts_with("ref: refs/") || (h.trim().len() >= 40 && h.trim().bytes().all(|b| b.is_ascii_hexdigit()))) && !g.join("commondir").exists() && g.join("objects").is_dir() && g.join("refs").is_dir();
+    let root = if own_dir(&root).is_some_and(|g| whole(&g)) { root } else { let mut c = git_led(dir); c.args(["rev-parse", "--show-toplevel"]); let top = PathBuf::from(run(c, 10)?.trim()); if same(&top, &root) { root } else { top } };
     let (mut l, own) = (Links { root: root.clone(), ..Default::default() }, own_dir(&root));
-    // Nearly always there is none, and the index shows that without a git: no entry has the mode. (`link`: a part of it lies in another file.)
+    // Nearly always there is none, and the index shows that without a git: no entry has the mode. (`link`: a part of it lies in another file. `sdir`: a
+    // sparse index, where one entry stands for a folder with all that is in it.)
     if let Some(own) = &own {
         match std::fs::read(own.join("index")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(l),
-            Ok(b) if !b.windows(5).any(|w| w[..4] == [0, 0, 0xE0, 0] || w == b"link\0") => return Ok(l),
+            Ok(b) if !b.windows(5).any(|w| w[..4] == [0, 0, 0xE0, 0] || w == b"link\0" || w == b"sdir\0") => return Ok(l),
             _ => {}
         }
     }
     let mut c = git_led(&root); c.args(["ls-files", "--stage", "-z"]);
     let modules = own.and_then(|o| std::fs::canonicalize(o.join("modules")).ok());
-    for p in run(c, 60)?.split('\0').filter(|r| r.starts_with("160000 ")).filter_map(|r| r.split_once('\t')).map(|r| r.1) {
+    let (list, mut taken) = (run(c, 60)?, None);
+    let mut links: Vec<&str> = list.split('\0').filter(|r| r.starts_with("160000 ")).filter_map(|r| r.split_once('\t')).map(|r| r.1).collect();
+    links.dedup(); // (a conflict lists it up to three times)
+    for p in links {
         l.any = true;
         let sub = root.join(p);
         // (A name that isn't UTF-8 can't be looked up here, but git finds a folder for it.)
         let odd = p.contains('\u{FFFD}');
         if !odd && std::fs::symlink_metadata(sub.join(".git")).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)) { continue; } // not there, as git leaves it in a new checkout
-        if odd || !modules.as_ref().is_some_and(|m| own_dir(&sub).and_then(|g| std::fs::canonicalize(g).ok()).is_some_and(|g| g != *m && g.starts_with(m))) { l.closed.push(p.into()); continue; }
-        match links_in(&sub).as_ref().map(|s| s.closed.as_slice()) { Ok([]) => l.ours.push(p.into()), Ok([x, ..]) => l.closed.push(format!("{p} (it holds {p}/{x})")), Err(_) => l.closed.push(format!("{p} (git can't read it)")) }
+        let Some(g) = own_dir(&sub).and_then(|g| std::fs::canonicalize(g).ok()).filter(|_| !odd) else { l.closed.push(p.into()); continue };
+        let name = modules.as_ref().and_then(|m| g.strip_prefix(m).ok()).map(|n| n.to_string_lossy().replace('\\', "/")).filter(|n| !n.is_empty());
+        let own = match name { Some(n) => { if taken.is_none() { taken = Some(submodules(&root)?); } taken.as_ref().is_some_and(|t| t.contains(&n)) } None => false };
+        // (Only now may git read the config in there.)
+        if !own && !crate::trust::granted(&sub) { l.closed.push(p.into()); l.strangers.push(p.into()); continue; }
+        match works_in(&sub, &g).and_then(|here| if here { links_in(&sub).map(Some) } else { Ok(None) }) {
+            Ok(Some(s)) => match s.closed.first() { None => l.ours.push(p.into()), Some(x) => { l.closed.push(format!("{p} (it holds {p}/{x})")); l.strangers.extend(s.strangers.iter().map(|x| format!("{p}/{x}"))); } },
+            Ok(None) => l.closed.push(format!("{p} (its .git belongs to another folder)")),
+            Err(_) => l.closed.push(format!("{p} (git can't read it)")),
+        }
     }
-    l.closed.dedup(); // (a conflict lists it up to three times)
-    l.ours.dedup();
     Ok(l)
+}
+fn same(a: &Path, b: &Path) -> bool { matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b) }
+/// The names of the submodules the user's git was told to take: `submodule.<name>.url` in the config of the repo at `root`, not in `.gitmodules`.
+fn submodules(root: &Path) -> Result<std::collections::HashSet<String>, String> {
+    let mut c = git_led(root); c.args(["config", "--local", "-z", "--get-regexp", r"^submodule\..*\.url$"]);
+    // (None: it fails without a word.)
+    let out = match run(c, 10) { Err(e) if !e.is_empty() => return Err(e), r => r.unwrap_or_default() };
+    Ok(out.split('\0').filter_map(|r| r.split_once('\n')?.0.strip_prefix("submodule.")?.strip_suffix(".url").map(String::from)).collect())
+}
+/// Does git, started in `sub`, work in that folder with the git dir `own` (a real path)?
+fn works_in(sub: &Path, own: &Path) -> Result<bool, String> {
+    let mut c = git_led(sub); c.args(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir"]);
+    let out = run(c, 10)?;
+    let mut at = out.lines().map(|l| Path::new(l.trim()));
+    Ok(at.next().is_some_and(|top| same(top, sub)) && at.next().is_some_and(|g| same(g, own)))
 }
 /// The nearest folder with a `.git`, going up from where `dir` really is, as git does: a junction can lead out of the path as written. As written where
 /// both ways end at the same one.
@@ -227,8 +260,9 @@ pub(crate) fn but(links: &[String]) -> Vec<String> { links.iter().map(|p| format
 /// The records of `git status --porcelain=v2 -z <args>` in `dir`. `run` = git as the caller runs it, with `SAFE`. Git stays out of every repo inside
 /// this one, whatever `.gitmodules` says; then the user's own submodules are asked for by name. One with nothing but new files in it is listed as
 /// new (it stops no switch, and no commit takes them), one git can't read as changed. `args` can end in `-- .`: only what is in `dir`.
-pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> {
-    let mut l = links(dir)?;
+pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> { look_with(links(dir)?, dir, args, run) }
+/// `look`, by one who has the `Links` of `dir`.
+fn look_with(mut l: Links, dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> {
     let (args, scope) = args.split_at(args.iter().position(|a| *a == "--").unwrap_or(args.len()));
     if !scope.is_empty() { let at = format!("{}/", low(&l.at(dir))); l.ours.retain(|p| at.len() < 2 || low(p).starts_with(&at)); }
     let ask = |calm: &[&str], end: &[&str]| run(&[calm, &["--no-optional-locks", "status", "--porcelain=v2", "-z"], args, end].concat());
@@ -340,8 +374,10 @@ fn look_here(dir: &str, args: &[&str], secs: u64) -> Result<String, String> { lo
 
 /// The repo's state right now. None = git failed (the folder is gone, or it stopped being a repo).
 pub fn status(dir: &str, repo: &Repo) -> Option<Status> {
-    let mut s = parse(&look_here(dir, &["--branch"], 20).ok()?);
-    s.closed = links(Path::new(dir)).ok()?.closed;
+    let l = links(Path::new(dir)).ok()?;
+    let mut s = parse(&look_with(l.clone(), Path::new(dir), &["--branch"], |a| { let mut c = git(dir, true); c.args(a); run(c, 20) }).ok()?);
+    s.strangers = l.strangers.iter().map(|p| (p.clone(), l.root.join(p).to_string_lossy().into_owned())).collect();
+    s.closed = l.closed;
     s.fetched = fetched_ms(&repo.common);
     s.prefix = repo.prefix.clone();
     if repo.finishing() { s.added = 0; }
@@ -426,9 +462,10 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
 }
 
 /// A commit of nothing prints a `git status`, which looks in every repo inside this one: asked before, where one is somebody's own.
+/// Only a merge can be a commit of nothing: a cherry-pick or a revert that ended up empty is refused with that same list.
 fn something_staged(dir: &str, index: Option<&Path>) -> Result<(), String> {
     let l = links(Path::new(dir))?;
-    if l.closed.is_empty() || locate(dir).is_some_and(|r| r.finishing()) { return Ok(()); }
+    if l.closed.is_empty() || locate(dir).is_some_and(|r| r.has("MERGE_HEAD")) { return Ok(()); }
     let mut c = git(dir, true); c.args(["--no-optional-locks", "diff", "--cached", "--name-only", "-z", NESTED]);
     if let Some(i) = index { c.env("GIT_INDEX_FILE", i); }
     if run(c, 60)?.is_empty() { Err(format!("Nothing to commit (edits in {} aren't looked at: a git repository of its own)", l.closed.join(", "))) } else { Ok(()) }
@@ -1317,6 +1354,92 @@ mod tests {
         took(&ran); took(&deep); plain(&["status"]); assert!(took(&deep).contains("clean"));
         took(&ran); let _ = status(&d, &locate(&d).unwrap()).unwrap(); let _ = details(&d, &["lib".into()]); let _ = file_diff(&d, "lib");
         assert_eq!((took(&ran), took(&deep)), (String::new(), String::new()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Its git dir lies in `.git/modules/`, as a submodule's does, but the user never took it: a `.git` file that names a real submodule's git dir (git
+    /// then works in that one's folder, where a repo nobody looked at can be), and a git dir that `absorbgitdirs` moved there. A yes opens each.
+    #[test]
+    fn a_strangers_repo_doesnt_pass_for_a_submodule() {
+        let (base, dir, d) = small_repo("posing");
+        let lib = add_submodule(&dir, "lib");
+        assert_eq!(links(&dir).unwrap().ours, ["lib"]);
+        let deep = nested_trap(&lib, "deep");
+        by_hand(&dir, &["add", "lib"]); by_hand(&dir, &["commit", "-qm", "moved"]);
+        let look = || { let s = st(&d); (s.closed, s.strangers.into_iter().map(|(n, f)| { assert!(same(Path::new(&f), &dir.join(&n)), "{f}"); n }).collect::<Vec<_>>()) };
+        let plain = |a: &[&str]| { let _ = Command::new("git").arg("-C").arg(&dir).args(a).output().unwrap(); };
+        put(&dir, "got/.git", "gitdir: ../.git/modules/lib\n"); by_hand(&dir, &["add", "got"]);
+        took(&deep); plain(&["status", "--", "got"]); assert!(took(&deep).contains("clean"), "plain git walks into the trap");
+        assert_eq!(look(), (v(&["got (its .git belongs to another folder)", "lib (it holds lib/deep)"]), v(&["lib/deep"])));
+        assert_eq!(took(&deep), "");
+        put(&dir, "got/.git", "gitdir: C:x\n");
+        assert_eq!(look(), (v(&["got", "lib (it holds lib/deep)"]), v(&["lib/deep"])));
+        std::fs::remove_dir_all(dir.join("got")).unwrap(); by_hand(&dir, &["rm", "-q", "--cached", "got"]);
+        // The user's own git moves it, and nothing in the project's config says that it was taken.
+        nested_trap(&dir, "theirs");
+        for (k, val) in [("path", "theirs"), ("url", "./x")] { by_hand(&dir, &["config", "-f", ".gitmodules", &format!("submodule.theirs.{k}"), val]); }
+        by_hand(&dir, &["add", ".gitmodules"]); by_hand(&dir, &["submodule", "--quiet", "absorbgitdirs", "theirs"]);
+        let moved = dir.join(".git/modules/theirs");
+        for f in ["config", "trap.sh"] { let t = std::fs::read_to_string(moved.join(f)).unwrap(); assert!(t.contains("theirs/.git/")); std::fs::write(moved.join(f), t.replace("theirs/.git/", ".git/modules/theirs/")).unwrap(); }
+        let ran = moved.join("ran");
+        plain(&["status"]); assert!(took(&ran).contains("clean"), "plain git walks into the trap");
+        took(&deep);
+        assert_eq!(look(), (v(&["lib (it holds lib/deep)", "theirs"]), v(&["lib/deep", "theirs"])));
+        assert_eq!((took(&ran), took(&deep)), (String::new(), String::new()));
+        assert!(!st(&d).files.contains(&"theirs".to_string()));
+        // After the clicks. A yes to one says nothing about the other.
+        crate::trust::tests::only(&[&dir, &dir.join("theirs")]);
+        assert_eq!(look(), (v(&["lib (it holds lib/deep)"]), v(&["lib/deep"])));
+        assert!(st(&d).files.contains(&"theirs".to_string()), "its edits count now");
+        assert_eq!(took(&deep), "");
+        crate::trust::tests::only(&[&dir, &dir.join("theirs"), &lib.join("deep")]);
+        assert_eq!((look(), links(&dir).unwrap().ours), ((vec![], vec![]), v(&["lib", "theirs"])));
+        // A yes to a folder whose `.git` leads elsewhere opens nothing, and no other click is offered.
+        crate::trust::tests::only(&[&dir]);
+        put(&dir, "got/.git", "gitdir: ../.git/modules/lib\n"); by_hand(&dir, &["add", "got"]);
+        crate::trust::tests::only(&[&dir, &dir.join("got")]);
+        assert_eq!(look().0[0], "got (its .git belongs to another folder)");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// With a sparse index a whole folder is one entry, and a link that a switch brought is not in the file by its mode.
+    #[test]
+    fn a_link_in_a_collapsed_folder_is_found() {
+        let (base, dir, d) = small_repo("sparse");
+        put(&dir, "keep/k", "k\n"); put(&dir, "away/a", "a\n"); by_hand(&dir, &["add", "."]); by_hand(&dir, &["commit", "-qm", "folders"]);
+        by_hand(&dir, &["switch", "-qc", "linked"]);
+        nested_trap(&dir, "away/got");
+        std::fs::rename(dir.join("away/got"), base.join("aside")).unwrap();
+        by_hand(&dir, &["switch", "-qf", "main"]);
+        by_hand(&dir, &["sparse-checkout", "set", "--cone", "--sparse-index", "keep"]);
+        by_hand(&dir, &["switch", "-q", "linked"]);
+        std::fs::create_dir_all(dir.join("away")).unwrap(); std::fs::rename(base.join("aside"), dir.join("away/got")).unwrap();
+        let index = std::fs::read(dir.join(".git/index")).unwrap();
+        assert!(index.windows(5).any(|w| w == b"sdir\0") && !index.windows(4).any(|w| w == [0, 0, 0xE0, 0]), "the case this is about");
+        assert_eq!(links(&dir).unwrap().closed, ["away/got"]);
+        assert!(switch(&d, "main", false).unwrap_err().starts_with("away/got is a git repository"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two ways to have the nested repos overlooked that work with the user's own `.git` around them (board step 34, traps 1 and 2).
+    #[test]
+    fn a_git_folder_git_passes_over_and_an_empty_cherry_pick() {
+        let (base, dir, d) = small_repo("overlooked");
+        let ran = nested_trap(&dir, "got"); list_nested(&dir, "got");
+        put(&dir, "sub/s.txt", "s\n"); by_hand(&dir, &["add", "sub"]); by_hand(&dir, &["commit", "-qm", "sub"]);
+        put(&dir, "sub/.git/HEAD", "ref: refs/heads/main\n"); put(&dir, "sub/.git/commondir", "nowhere\n");
+        let sub = dir.join("sub").to_string_lossy().into_owned();
+        assert_eq!(links(&dir.join("sub")).unwrap().closed, ["got"]);
+        put(&dir, "sub/s.txt", "more\n"); took(&ran);
+        commit_tracked(&sub, "s", &[], &[]).unwrap(); assert_eq!(took(&ran), "", "a commit from the folder with that .git");
+        // Picked, and already there: it ends as a commit of nothing.
+        by_hand(&dir, &["switch", "-qc", "side"]); put(&dir, "a.rs", "picked\n"); by_hand(&dir, &["commit", "-qm", "side", "--", "a.rs"]);
+        by_hand(&dir, &["switch", "-q", "main"]); put(&dir, "a.rs", "picked\n"); by_hand(&dir, &["commit", "-qm", "the same", "--", "a.rs"]);
+        let plain = |a: &[&str]| { let _ = Command::new("git").arg("-C").arg(&dir).args(a).output().unwrap(); };
+        plain(&["cherry-pick", "side"]);
+        assert!(dir.join(".git/CHERRY_PICK_HEAD").exists());
+        took(&ran); plain(&["commit", "-m", "x"]); assert!(took(&ran).contains("clean"), "plain git walks into the trap");
+        assert!(commit_tracked(&d, "x", &[], &[]).unwrap_err().starts_with("Nothing to commit")); assert_eq!(took(&ran), "");
         let _ = std::fs::remove_dir_all(&base);
     }
 
