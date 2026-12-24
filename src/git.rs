@@ -30,11 +30,14 @@ pub struct Status {
     pub prefix: String,
     /// Repos inside this one that git isn't let into (`Links.closed`): edits in them aren't in `files`.
     pub closed: Vec<String>,
-    /// Those of them the user can say yes to (`Links.strangers`): the name in the repo, and the folder.
-    pub strangers: Vec<(String, String)>,
+    /// Those of them the user can say yes to (`Links.strangers`).
+    pub strangers: Vec<Stranger>,
     /// The user hasn't said yet that they trust this folder (`trust`): no git ran here. Only `branch` is known, from the file.
     pub ask: bool,
 }
+/// A repo inside the repo that waits for the user's yes: its name in there, its folder, and the config file with the settings git would go by ("" = not found).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Stranger { pub name: String, pub folder: String, pub config: String }
 impl Status {
     pub fn changed(&self) -> usize { self.files.len() }
     /// Is `files[i]` a new file or folder (untracked, or staged but in no commit yet)?
@@ -150,8 +153,9 @@ pub(crate) struct Links {
     /// Where the outer repo is.
     pub root: PathBuf,
     /// Submodules the user's own git made, and repos the user said yes to (`trust::granted`); so is every repo in them. The first: their git dir lies in
-    /// this repo's own `.git/modules/<name>`, this repo's config has `submodule.<name>.url` (git writes it when the user takes that submodule;
-    /// `git submodule absorbgitdirs` moves any repo's git dir there without it). Either way git, asked in there, works in that very folder: a `.git` file
+    /// this repo's own `.git/modules/<name>`, this repo's config has `submodule.<name>.url` (`git submodule init` writes it, and so do `add`, `update --init` and a clone with them;
+    /// `git submodule absorbgitdirs` moves any repo's git dir there without it. So does an `update` without `--init` where `submodule.active` covers the
+    /// new one: that can't be told from a stranger's, and the user is asked). Either way git, asked in there, works in that very folder: a `.git` file
     /// can name another one's git dir, and git then goes where the `core.worktree` in there leads. Git may look for changes in these. Paths from
     /// `root`, as git has them.
     pub ours: Vec<String>,
@@ -201,9 +205,13 @@ fn links_in(dir: &Path) -> Result<Links, String> {
         if !odd && std::fs::symlink_metadata(sub.join(".git")).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)) { continue; } // not there, as git leaves it in a new checkout
         let Some(g) = own_dir(&sub).and_then(|g| std::fs::canonicalize(g).ok()).filter(|_| !odd) else { l.closed.push(p.into()); continue };
         let name = modules.as_ref().and_then(|m| g.strip_prefix(m).ok()).map(|n| n.to_string_lossy().replace('\\', "/")).filter(|n| !n.is_empty());
-        let own = match name { Some(n) => { if taken.is_none() { taken = Some(submodules(&root)?); } taken.as_ref().is_some_and(|t| t.contains(&n)) } None => false };
+        let granted = crate::trust::granted(&sub);
+        let own = match name.filter(|_| !granted).map(|n| taken.get_or_insert_with(|| submodules(&root)).as_ref().map(|t| t.contains(&n))) {
+            Some(Err(_)) => { l.closed.push(format!("{p} (git can't read it)")); continue; }
+            own => own.is_some_and(|o| o == Ok(true)),
+        };
         // (Only now may git read the config in there.)
-        if !own && !crate::trust::granted(&sub) { l.closed.push(p.into()); l.strangers.push(p.into()); continue; }
+        if !own && !granted { l.closed.push(p.into()); l.strangers.push(p.into()); continue; }
         match works_in(&sub, &g).and_then(|here| if here { links_in(&sub).map(Some) } else { Ok(None) }) {
             Ok(Some(s)) => match s.closed.first() { None => l.ours.push(p.into()), Some(x) => { l.closed.push(format!("{p} (it holds {p}/{x})")); l.strangers.extend(s.strangers.iter().map(|x| format!("{p}/{x}"))); } },
             Ok(None) => l.closed.push(format!("{p} (its .git belongs to another folder)")),
@@ -376,7 +384,7 @@ fn look_here(dir: &str, args: &[&str], secs: u64) -> Result<String, String> { lo
 pub fn status(dir: &str, repo: &Repo) -> Option<Status> {
     let l = links(Path::new(dir)).ok()?;
     let mut s = parse(&look_with(l.clone(), Path::new(dir), &["--branch"], |a| { let mut c = git(dir, true); c.args(a); run(c, 20) }).ok()?);
-    s.strangers = l.strangers.iter().map(|p| (p.clone(), l.root.join(p).to_string_lossy().into_owned())).collect();
+    s.strangers = l.strangers.iter().map(|p| { let f = l.root.join(p); Stranger { name: p.clone(), config: crate::trust::common(&f).map(|g| crate::trust::plain(&g.join("config")).to_string_lossy().into_owned()).unwrap_or_default(), folder: f.to_string_lossy().into_owned() } }).collect();
     s.closed = l.closed;
     s.fetched = fetched_ms(&repo.common);
     s.prefix = repo.prefix.clone();
@@ -1366,7 +1374,7 @@ mod tests {
         assert_eq!(links(&dir).unwrap().ours, ["lib"]);
         let deep = nested_trap(&lib, "deep");
         by_hand(&dir, &["add", "lib"]); by_hand(&dir, &["commit", "-qm", "moved"]);
-        let look = || { let s = st(&d); (s.closed, s.strangers.into_iter().map(|(n, f)| { assert!(same(Path::new(&f), &dir.join(&n)), "{f}"); n }).collect::<Vec<_>>()) };
+        let look = || { let s = st(&d); (s.closed, s.strangers.into_iter().map(|s| { assert!(same(Path::new(&s.folder), &dir.join(&s.name)) && Path::new(&s.config).is_file(), "{s:?}"); s.name }).collect::<Vec<_>>()) };
         let plain = |a: &[&str]| { let _ = Command::new("git").arg("-C").arg(&dir).args(a).output().unwrap(); };
         put(&dir, "got/.git", "gitdir: ../.git/modules/lib\n"); by_hand(&dir, &["add", "got"]);
         took(&deep); plain(&["status", "--", "got"]); assert!(took(&deep).contains("clean"), "plain git walks into the trap");
@@ -1387,6 +1395,7 @@ mod tests {
         assert_eq!(look(), (v(&["lib (it holds lib/deep)", "theirs"]), v(&["lib/deep", "theirs"])));
         assert_eq!((took(&ran), took(&deep)), (String::new(), String::new()));
         assert!(!st(&d).files.contains(&"theirs".to_string()));
+        assert!(same(Path::new(&st(&d).strangers[1].config), &moved.join("config")), "the file to look at first");
         // After the clicks. A yes to one says nothing about the other.
         crate::trust::tests::only(&[&dir, &dir.join("theirs")]);
         assert_eq!(look(), (v(&["lib (it holds lib/deep)"]), v(&["lib/deep"])));
@@ -1399,6 +1408,19 @@ mod tests {
         put(&dir, "got/.git", "gitdir: ../.git/modules/lib\n"); by_hand(&dir, &["add", "got"]);
         crate::trust::tests::only(&[&dir, &dir.join("got")]);
         assert_eq!(look().0[0], "got (its .git belongs to another folder)");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Git took it without a word in the config (`submodule.active` covers it): asked for, not taken for the user's own.
+    #[test]
+    fn a_submodule_git_didnt_write_down_is_asked_for() {
+        let (base, dir, _) = small_repo("unwritten");
+        add_submodule(&dir, "lib"); add_submodule(&dir, "two");
+        by_hand(&dir, &["config", "submodule.active", "."]); by_hand(&dir, &["config", "--unset", "submodule.two.url"]);
+        let l = links(&dir).unwrap();
+        assert_eq!((l.ours, l.closed, l.strangers), (v(&["lib"]), v(&["two"]), v(&["two"])));
+        crate::trust::tests::only(&[&dir, &dir.join("two")]);
+        assert_eq!(links(&dir).unwrap().ours, ["lib", "two"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

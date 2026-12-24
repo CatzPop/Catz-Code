@@ -106,7 +106,7 @@ fn worktree_of(d: &Path, list: &[PathBuf]) -> bool {
     back.as_deref() == Some(d) && text(own.join("commondir")).and_then(|c| real(&own.join(c))).as_deref() == Some(all)
 }
 /// The git folder that all worktrees of the repo of `t` share.
-fn common(t: &Path) -> Option<PathBuf> {
+pub(crate) fn common(t: &Path) -> Option<PathBuf> {
     let own = crate::git::own_dir(repo_of(t)?)?;
     let shared = match std::fs::read_to_string(own.join("commondir")) { Ok(c) => crate::util::git_file_dir(&own, &format!("gitdir: {}", c.trim()))?, Err(_) => own };
     std::fs::canonicalize(shared).ok()

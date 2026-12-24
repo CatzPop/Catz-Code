@@ -90,13 +90,18 @@ fn new_left_out(st: &Status, on: &[usize]) -> Option<String> {
 fn closed_say(st: &Status) -> Option<String> {
     (!st.closed.is_empty()).then(|| format!("Edits inside {} aren't looked at: {} of {} own.", st.closed.join(", "), if st.closed.len() == 1 { "it is a git repository" } else { "they are git repositories" }, if st.closed.len() == 1 { "its" } else { "their" }))
 }
-/// A button for each of them that a yes opens (`Links.strangers`). Some = the folder that was clicked. (More than three: the next ones come after a click.)
+/// A button for each of them that a yes opens (`Links.strangers`); from the fourth on they are in a menu. Some = the folder that was clicked.
 fn trust_buttons(ui: &mut egui::Ui, st: &Status) -> Option<String> {
     let mut hit = None;
     if st.strangers.is_empty() { return None; }
-    ui.horizontal_wrapped(|ui| for (name, folder) in st.strangers.iter().take(3) {
-        let tip = format!("{folder}\nGit then looks for changes in there too, and the settings in its .git folder can start programs on this PC. Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else, look at its .git/config first");
-        if button(ui, &format!("I trust {name}"), Btn::Normal, true).on_hover_text(tip).clicked() { hit = Some(folder.clone()); }
+    let tip = |s: &crate::git::Stranger| format!("{}\nGit then looks for changes in there too, and the repository's settings can start programs on this PC. Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else, look at its settings first{}", s.folder, if s.config.is_empty() { String::new() } else { format!(": {}", s.config) });
+    let (first, more) = st.strangers.split_at(st.strangers.len().min(3));
+    ui.horizontal_wrapped(|ui| {
+        for s in first { if button(ui, &format!("I trust {}", s.name), Btn::Normal, true).on_hover_text(tip(s)).clicked() { hit = Some(s.folder.clone()); } }
+        if !more.is_empty() {
+            let r = button(ui, &format!("{} more ▾", more.len()), Btn::Ghost, true);
+            egui::Popup::menu(&r).show(|ui| { egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| for s in more { if ui.add(egui::Button::new(format!("I trust {}", s.name)).min_size(Vec2::new(0.0, 30.0))).on_hover_text(tip(s)).clicked() { hit = Some(s.folder.clone()); ui.close(); } }); });
+        }
     });
     hit
 }
