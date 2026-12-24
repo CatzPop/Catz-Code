@@ -207,7 +207,7 @@ pub(super) fn not_before_line(line: &str) -> Option<Option<u32>> {
 
 /// `Files: src/board.rs, assets/, src/phone.*` (also `**Files:**`, items in backticks, a `.` at the end, `Files: none`). None = not a Files line;
 /// Some(None) = a Files line that isn't only paths separated by commas (words, brackets, spaces inside an item: "`ui.rs` if needed",
-/// "Not `look.rs`"), so nothing on it can be trusted. Paths come out lower case with `/`, without `./` in front or `/` at the end.
+/// "Not `look.rs`"), so nothing on it can be trusted. A file outside the project is a full `X:/` path. Paths come out lower case with `/`, without `./` in front or `/` at the end.
 pub(crate) fn files_line(line: &str) -> Option<Option<Vec<String>>> {
     let l = line.trim().trim_start_matches(['*', '_']);
     let head = l.get(..6)?;
@@ -219,8 +219,11 @@ pub(crate) fn files_line(line: &str) -> Option<Option<Vec<String>>> {
     for item in rest.split(',') {
         let t = item.trim();
         let t = t.strip_prefix('`').and_then(|x| x.strip_suffix('`')).unwrap_or(t);
+        // The one `:` a path can have is its drive's (`D:/notes.md`).
+        let b = t.as_bytes();
+        let tail = if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') { &t[2..] } else { t };
         // A path has a `/`, `.` or `*` in it: a lone word ("TBD", "all", "docs") isn't trusted.
-        if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '\\' | '*' | '+')) || !t.contains(['/', '\\', '.', '*']) { return Some(None); }
+        if t.is_empty() || !tail.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '\\' | '*' | '+')) || !t.contains(['/', '\\', '.', '*']) { return Some(None); }
         let mut p = t.replace('\\', "/").to_ascii_lowercase();
         while let Some(x) = p.strip_prefix("./") { p = x.to_string(); }
         let p = p.trim_end_matches('/').to_string();
@@ -228,6 +231,20 @@ pub(crate) fn files_line(line: &str) -> Option<Option<Vec<String>>> {
         if !out.contains(&p) { out.push(p); }
     }
     Some(Some(out))
+}
+
+/// `parse` for the board of `project`: a `Files:` path written in full (`X:/...`) that lies in the project becomes relative like the others,
+/// so it meets them. The project folder itself is every file: the list counts as unknown.
+pub fn parse_in(raw: &str, project: &str) -> Board {
+    let mut b = parse(raw);
+    let root = project.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    if root.is_empty() { return b; }
+    for s in &mut b.steps {
+        let Some(files) = &mut s.files else { continue };
+        if files.contains(&root) { s.files = None; continue; }
+        for f in files.iter_mut() { if let Some(r) = f.strip_prefix(root.as_str()).and_then(|r| r.strip_prefix('/')) { *f = r.to_string(); } }
+    }
+    b
 }
 
 /// `*` in a `Files:` path matches any run of characters, `/` included. `prefix` = whether `p` matches some text that starts with `s`.

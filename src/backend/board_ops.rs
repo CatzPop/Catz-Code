@@ -73,6 +73,24 @@ fn carry_on_text(board: &crate::board::Board, step: &crate::board::Step) -> Stri
     format!("Carry on with board step {} ({what}) from where you stopped. {} {}", board.step_ref(id), done_clause(board, id), crate::board::UNFINISHED)
 }
 
+/// The message a "Resolve" chat of a step starts with. Who ticks the step off is said as for any step chat (`done_clause`): the gate
+/// looks at a step's newest chat, so a chat that ticks itself off would let the next steps start before its check.
+fn resolve_text(board: &crate::board::Board, step: &crate::board::Step, project: &str) -> String {
+    let rel = crate::board::REL_PATH;
+    let main = if step.worktree { format!("\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { String::new() };
+    format!("Resolve board step {}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
+        Your job is to get it resolved: look at the repo (git status, git log, the files this step names) and check what is really finished. \
+        If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. {} {}{main}",
+        step_name(board, step.id), step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, done_clause(board, step.id), crate::board::UNFINISHED)
+}
+
+/// The message a "Plan" chat starts with. `exists` = the project has a board already.
+fn plan_text(goal: &str, exists: bool) -> String {
+    format!("Plan this as steps on the project board, for work that will take several sessions. Don't start the work itself.\n\n{goal}\n\n---\n{}\n{}",
+        crate::board::FORMAT,
+        if exists { "The board already exists: keep its steps, numbers, statuses and any feature and stage headings exactly as they are, and add the plan as a new `# Feature` after them, its steps numbered from 1. Every new step gets its `Files:` line. The plan's stages are its own, as few as possible: a step with a readable `Files:` line and no `Needs:` line doesn't wait for the stages above it." } else { "Create BOARD.md." })
+}
+
 /// What a step's chat is told about finishing: with a check the dashboard marks the step done once it passes, else the chat marks it.
 pub(super) fn done_clause(board: &crate::board::Board, id: u32) -> String { done_clause_j(board, id, judge_on()) }
 /// `done_clause` with the reviewer on or off (`judge`): with it no chat ticks its own step off, and its last message is what gets read.
@@ -94,25 +112,48 @@ pub(super) fn done_clause_j(board: &crate::board::Board, id: u32, judge: bool) -
 /// The context (tokens) a step chat of board `b` should stay under: its notes' `Context-cap:` line, else `board::DEFAULT_CONTEXT_CAP`; None = `off`.
 pub(super) fn step_cap(b: &crate::board::Board) -> Option<u64> { match b.context_cap { Some(0) => None, Some(n) => Some(n), None => Some(crate::board::DEFAULT_CONTEXT_CAP) } }
 
-/// Step `id`'s chat is told now to wrap up and hand the rest on (`cap_note`): its turn is running (`live`: a note sent between turns would
-/// start a new one), the context its latest call read is past the board's cap, it wasn't told before and the step isn't done (an old step's
-/// chat you talk to again is left alone). Some(the cap) = tell it.
-pub(super) fn cap_due(b: &crate::board::Board, id: u32, context: u64, live: bool, told: bool) -> Option<u64> {
-    if told || !live { return None; }
+/// The two notes about its size a step chat can get, each with the board's cap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CapNote { /** past 75% of the cap, high and xhigh steps only: commit and review while there is room (`early_note`) */ Early(u64), /** past the cap: wrap up (`cap_note`) */ Wrap(u64) }
+impl CapNote {
+    /// The chat-meta key that says a chat got this note.
+    fn key(self) -> &'static str { match self { CapNote::Early(_) => "capEarly", CapNote::Wrap(_) => "capTold" } }
+}
+
+/// The note step `id`'s chat gets now: its turn is running (`live`: a note sent between turns would start a new one), the context its
+/// latest call read is past the board's cap (or 75% of it), it didn't get that note before (`told` = the early one, the wrap-up) and the
+/// step isn't done (an old step's chat you talk to again is left alone). After the wrap-up there is no early note any more.
+pub(super) fn cap_due(b: &crate::board::Board, id: u32, context: u64, live: bool, told: (bool, bool)) -> Option<CapNote> {
+    if told.1 || !live { return None; }
     let cap = step_cap(b)?;
-    (context > cap && b.step(id).is_some_and(|s| s.status != crate::board::Status::Done)).then_some(cap)
+    let step = b.step(id).filter(|s| s.status != crate::board::Status::Done)?;
+    if context > cap { return Some(CapNote::Wrap(cap)); }
+    (!told.0 && context > cap / 4 * 3 && matches!(step.effort.as_deref(), Some("high" | "xhigh"))).then_some(CapNote::Early(cap))
+}
+
+/// The first note, at 75% of the cap: a chat can't see its own size, and one that hears of it only at the cap mostly skips its code review.
+/// Many chats read this much before their first edit: one with nothing to review just goes on.
+pub(super) fn early_note(b: &crate::board::Board, id: u32, context: u64, cap: u64) -> String {
+    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context; past {}k it will be told to hand the rest to a new step. Stop adding now: finish the edit under way, commit what passes the checks, and run the code review this step calls for on it now, while there is room to fix what it finds. Then go on with what is left. If nothing is changed yet, or all of it is reviewed already, just carry on and keep the rest small.",
+        step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000)
 }
 
 /// The note a step chat past its board's cap gets in its running turn: wrap up, and hand what is left to a new step by `board::UNFINISHED`.
 /// The turn reads it at its next tool boundary, which may be after the work is all done: then it adds no step.
 pub(super) fn cap_note(b: &crate::board::Board, id: u32, context: u64, cap: u64) -> String {
-    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k this board allows one step, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. If the step's work is already all done, finish as its text says and add no new step. {}",
+    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k this board allows one step, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. A code review this step's effort calls for that hasn't run is work left: name it in the new step with the commit hashes. A real problem you found and aren't fixing gets its own step, as your rules say; this note doesn't change that. List every symptom that is still open, side notes too. If the step's work is already all done, finish as its text says and add no new step. {}",
         step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000, crate::board::UNFINISHED)
 }
 
-/// Step chats told about the cap in this run, until their chat-meta `capTold` write lands (a state pass may come first).
-static CAP_TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
-fn cap_told(sid: &str) -> bool { CAP_TOLD.lock().unwrap().iter().any(|x| x == sid) || chat_meta(sid).get("capTold").is_some_and(|v| !v.is_null()) }
+/// Step chats that got a note about the cap in this run (with `CapNote::key`), until their chat-meta write lands (a state pass may come first).
+static CAP_TOLD: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+/// Which notes chat `sid` got: (the early one, the wrap-up).
+fn cap_told(sid: &str) -> (bool, bool) {
+    let meta = chat_meta(sid);
+    let sent = CAP_TOLD.lock().unwrap();
+    let got = |n: CapNote| sent.iter().any(|x| x.0 == sid && x.1 == n.key()) || meta.get(n.key()).is_some_and(|v| !v.is_null());
+    (got(CapNote::Early(0)), got(CapNote::Wrap(0)))
+}
 
 /// What the reviewer is told about the files a step's chat changed (`list` of `n` paths). The list comes from its Edit/Write calls and a guess
 /// at shell commands, so it is only a lower bound: an `echo >>`, a script, a subagent or an MCP tool (Roblox Studio) changes files it never sees.
@@ -278,7 +319,7 @@ pub(super) fn limits_stop_reset(l: &crate::usage::Limits) -> Option<f64> {
 /// malformed and doesn't show the step): try again later.
 pub(super) fn gate_board(project: &str, id: u32) -> Result<Option<crate::board::Board>, String> {
     // (Also when the file isn't there: with the board really gone, the next look forgets the project's gates and what they left undone.)
-    let board = crate::board::parse(&std::fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?);
+    let board = crate::board::parse_in(&std::fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?, project);
     if board.step(id).is_some() { return Ok(Some(board)); }
     match board.errors.first() { Some(e) => Err(format!("Board file needs fixing first: {e}")), None => Ok(None) }
 }
@@ -289,7 +330,7 @@ pub(super) fn step_board(project: &str, id: u32, copy: Option<&crate::board::Boa
 }
 /// The board to start steps from: the start marks its step in the file, so only a file that can be read and written will do.
 pub(super) fn start_board(project: &str) -> Result<crate::board::Board, String> {
-    let b = crate::board::parse(&fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?);
+    let b = crate::board::parse_in(&fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?, project);
     match b.errors.first() { Some(e) => Err(format!("Board file needs fixing first: {e}")), None => Ok(b) }
 }
 /// The board to review step `id` by, or what the review comes to without one: None = go by the check alone (the step is gone, or a check
@@ -493,8 +534,8 @@ impl Backend {
         (view, starts, continues, gate_work)
     }
 
-    /// Step chats whose running turn just passed their board's context cap (`cap_due`) get one note in that turn (`Chat::nudge`, `cap_note`),
-    /// once per chat (chat-meta `capTold`). Called only by `board_auto_tick` past its PASSIVE check, so a read-only copy never sends. The chat
+    /// Step chats whose running turn just passed their board's context cap, or 75% of it (`cap_due`), get a note in that turn (`Chat::nudge`),
+    /// each note once per chat (chat-meta `capTold`, `capEarly`). Called only by `board_auto_tick` past its PASSIVE check, so a read-only copy never sends. The chat
     /// lock is held only to look and to write the stdin line (a channel send), never across the chat-meta write.
     fn cap_watch(&self, boards: &HashMap<String, Arc<crate::board::Board>>, chats: &HashMap<String, HashMap<u32, (String, crate::board::ChatState)>>) {
         for (path, b) in boards {
@@ -502,18 +543,23 @@ impl Backend {
             let Some(steps) = chats.get(path) else { continue };
             for (id, (sid, _)) in steps {
                 let Some(c) = self.chats.get(sid) else { continue };
-                let look = |g: &crate::chat::Chat, told: bool| cap_due(b, *id, g.turn_tokens.context, g.alive && g.busy && g.turn_tokens.open, told);
-                // The chat-meta read only for a chat that is past the cap, and with no chat lock held.
-                if look(&c.lock().unwrap(), false).is_none() { continue; }
+                let look = |g: &crate::chat::Chat, told: (bool, bool)| cap_due(b, *id, g.turn_tokens.context, g.alive && g.busy && g.turn_tokens.open, told);
+                // The chat-meta read only for a chat that is past a limit, and with no chat lock held.
+                if look(&c.lock().unwrap(), (false, false)).is_none() { continue; }
                 let told = cap_told(sid);
                 let sent = {
                     let mut g = c.lock().unwrap();
-                    match look(&g, told) { Some(cap) => { let ctx = g.turn_tokens.context; g.nudge(&cap_note(b, *id, ctx, cap)).then(|| (g.session_id.clone(), ctx, cap)) } None => None }
+                    let ctx = g.turn_tokens.context;
+                    match look(&g, told) {
+                        Some(n) => { let text = match n { CapNote::Early(cap) => early_note(b, *id, ctx, cap), CapNote::Wrap(cap) => cap_note(b, *id, ctx, cap) }; g.nudge(&text).then(|| (g.session_id.clone(), ctx, n)) }
+                        None => None,
+                    }
                 };
-                let Some((now_sid, ctx, cap)) = sent else { continue };
+                let Some((now_sid, ctx, note)) = sent else { continue };
                 let ids: Vec<String> = if &now_sid == sid { vec![now_sid] } else { vec![sid.clone(), now_sid] };
-                CAP_TOLD.lock().unwrap().extend(ids.iter().cloned());
-                self.job(move |_| chat_meta_set_many(&ids, json!({ "capTold": ctx })));
+                CAP_TOLD.lock().unwrap().extend(ids.iter().map(|i| (i.clone(), note.key())));
+                self.job(move |_| chat_meta_set_many(&ids, json!({ note.key(): ctx })));
+                let CapNote::Wrap(cap) = note else { continue }; // the early note asks nothing of the user
                 let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
                 self.toast(format!("{name}: step {}'s chat passed {}k of context (cap {}k); it was told to wrap up and hand the rest to a new step", b.step_ref(*id), ctx.div_ceil(1000), (cap + 500) / 1000), false);
             }
@@ -1074,13 +1120,10 @@ impl Backend {
             let board = match b.board_of(&project, id) { Ok(Some(bd)) => bd, Ok(None) => { b.toast(format!("Step {} isn't on the board any more", sref(id)), true); return } Err(e) => { b.toast(e, true); return } };
             if LAST.get_or_init(Default::default).lock().unwrap().get(&key).is_some_and(recent) { b.toast(format!("A resolve chat for step {} was just started", step_name(&board, id)), false); return; }
             let Some(step) = board.step(id) else { return };
-            let rel = crate::board::REL_PATH;
-            let text = format!("Resolve board step {}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
-                Your job is to get it resolved: look at the repo (git status, git log, the files this step names) and check what is really finished. \
-                If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. \
-                When the step is truly done, change its heading in {rel} to {}. {}",
-                step_name(&board, id), step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, heading_text(&board, id, 'x'), crate::board::UNFINISHED);
-            match b.chat_send_now(None, &text, &[], Some(&project), mode, model, vec![], b.step_agent(&project, step), select) {
+            let text = resolve_text(&board, step, &project);
+            // A `Worktree: yes` step's work is in its worktree, and that is what gets merged.
+            let dir = match step_dir(&project, step) { Ok(d) => d, Err(e) => { b.toast(format!("Step {} can't be resolved in its worktree: {e}", step_name(&board, id)), true); return } };
+            match b.chat_send_now(None, &text, &[], Some(&dir), mode, model, vec![], b.step_agent(&project, step), select) {
                 Ok(sid) => {
                     { let mut last = LAST.get_or_init(Default::default).lock().unwrap(); last.retain(|_, t| recent(t)); last.insert(key, Instant::now()); }
                     chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
@@ -1227,10 +1270,7 @@ impl Backend {
     pub fn board_plan(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>) { self.board_plan_sel(project, goal, mode, model, true) }
     pub fn board_plan_sel(&self, project: &str, goal: &str, mode: Option<String>, model: Option<String>, select: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let exists = crate::board::path_for(project).exists();
-        let text = format!("Plan this as steps on the project board, for work that will take several sessions. Don't start the work itself.\n\n{goal}\n\n---\n{}\n{}",
-            crate::board::FORMAT,
-            if exists { "The board already exists: keep its steps, numbers, statuses and any stage headings exactly as they are, and add the new steps after them, numbered on from its highest step number. Every new step gets its `Files:` line. A new step that can run alongside a stage in which nothing has started yet (every step [ ]) goes into that stage; the rest go in new stages, as few as possible." } else { "Create BOARD.md." });
+        let text = plan_text(goal, crate::board::path_for(project).exists());
         let project = project.to_string();
         self.job(move |b| {
             let agents = crate::board::agents(&project);
@@ -1594,19 +1634,51 @@ mod tests {
         // The cap: the default, the notes line, or none.
         assert_eq!((step_cap(&dflt), step_cap(&big), step_cap(&off)), (Some(crate::board::DEFAULT_CONTEXT_CAP), Some(200_000), None));
         // Past the cap in a running turn, not told yet: fires, with the cap.
-        assert_eq!(cap_due(&dflt, 7002, 150_001, true, false), Some(150_000));
-        assert_eq!(cap_due(&dflt, 7002, 150_000, true, false), None, "at the cap is not past it");
-        assert_eq!(cap_due(&big, 7002, 180_000, true, false), None, "the board's own cap");
-        assert_eq!(cap_due(&big, 7002, 200_001, true, false), Some(200_000));
-        assert_eq!(cap_due(&off, 7002, 900_000, true, false), None, "Context-cap: off");
+        let new = (false, false);
+        assert_eq!(cap_due(&dflt, 7002, 250_001, true, new), Some(CapNote::Wrap(250_000)));
+        assert_eq!(cap_due(&dflt, 7002, 250_000, true, new), None, "at the cap is not past it");
+        assert_eq!(cap_due(&big, 7002, 180_000, true, new), None, "the board's own cap");
+        assert_eq!(cap_due(&big, 7002, 200_001, true, new), Some(CapNote::Wrap(200_000)));
+        assert_eq!(cap_due(&off, 7002, 900_000, true, new), None, "Context-cap: off");
         // Once per chat; only in a running turn (between turns a note would start a new one); never for a step that is done or gone.
-        assert_eq!(cap_due(&dflt, 7002, 160_000, true, true), None, "told before");
-        assert_eq!(cap_due(&dflt, 7002, 160_000, false, false), None, "no turn running");
-        assert_eq!(cap_due(&dflt, 7001, 160_000, true, false), None, "a done step's chat you talk to again");
-        assert_eq!(cap_due(&dflt, 7009, 160_000, true, false), None, "not on the board");
+        assert_eq!(cap_due(&dflt, 7002, 260_000, true, (false, true)), None, "told before");
+        assert_eq!(cap_due(&dflt, 7002, 260_000, false, new), None, "no turn running");
+        assert_eq!(cap_due(&dflt, 7001, 260_000, true, new), None, "a done step's chat you talk to again");
+        assert_eq!(cap_due(&dflt, 7009, 260_000, true, new), None, "not on the board");
         // The note: the size, the cap, the step as written, the wrap-up and the board's rule for handing on, and no new step when all is done.
-        let n = cap_note(&dflt, 7002, 150_001, 150_000);
-        assert!(n.contains("board step 7.2 (Quick replies 2/2)") && n.contains("151k tokens") && n.contains("past the 150k") && !n.contains("7002"), "{n}");
+        let n = cap_note(&dflt, 7002, 250_001, 250_000);
+        assert!(n.contains("board step 7.2 (Quick replies 2/2)") && n.contains("251k tokens") && n.contains("past the 250k") && !n.contains("7002"), "{n}");
         assert!(n.contains("finish the edit under way, make sure it builds, commit what works") && n.contains("add no new step") && n.ends_with(crate::board::UNFINISHED), "{n}");
+        assert!(n.contains("hasn't run is work left: name it in the new step with the commit hashes") && n.contains("gets its own step") && n.contains("every symptom that is still open"), "{n}");
+    }
+
+    #[test]
+    fn high_steps_get_an_early_note_at_three_quarters_of_the_cap() {
+        let b = crate::board::parse("# Board: t\nContext-cap: 200k\n\n# Feature 7: Quick replies\n# Stage 1: A\n## [~] 1. One\nEffort: high\nArea: X\n## [~] 2. Two\nEffort: xhigh\nArea: X\n## [~] 3. Three\nEffort: medium\nArea: X\n## [~] 4. Four\nArea: X\n## [x] 5. Five\nEffort: high\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let new = (false, false);
+        for id in [7001, 7002] { assert_eq!(cap_due(&b, id, 150_001, true, new), Some(CapNote::Early(200_000))); }
+        for id in [7003, 7004, 7005] { assert_eq!(cap_due(&b, id, 150_001, true, new), None, "{id}: medium, no effort line, done"); }
+        assert_eq!(cap_due(&b, 7001, 150_000, true, new), None, "at 75% is not past it");
+        assert_eq!(cap_due(&b, 7001, 150_001, false, new), None, "no turn running");
+        assert_eq!(cap_due(&b, 7001, 180_000, true, (true, false)), None, "once");
+        assert_eq!(cap_due(&b, 7001, 200_001, true, (true, false)), Some(CapNote::Wrap(200_000)), "the wrap-up still comes");
+        assert_eq!(cap_due(&b, 7001, 200_001, true, new), Some(CapNote::Wrap(200_000)), "straight past both: only the wrap-up");
+        assert_eq!(cap_due(&b, 7001, 160_000, true, (false, true)), None, "smaller again after a compact: nothing after the wrap-up");
+        let n = early_note(&b, 7001, 150_001, 200_000);
+        assert!(n.contains("board step 7.1 (Quick replies 1/5)") && n.contains("151k tokens") && n.contains("past 200k") && n.contains("Stop adding") && n.contains("run the code review"), "{n}");
+    }
+
+    #[test]
+    fn resolve_and_plan_texts_agree_with_the_board_rules() {
+        let b = crate::board::parse("# Board: t\nCheck: cargo test\n\n# Feature 7: Quick replies\n# Stage 1: A\n## [~] 1. One\nDo it.\nArea: X\n## [~] 2. Two\nWorktree: yes\nArea: X\n");
+        assert!(b.errors.is_empty(), "{:?}", b.errors);
+        let t = resolve_text(&b, b.step(7001).unwrap(), "C:/demo");
+        assert!(t.starts_with("Resolve board step 7.1 (Quick replies 1/2): One\n\nDo it.") && t.contains("the dashboard runs `cargo test` itself") && t.contains("don't change its heading") && !t.contains("C:/demo"), "{t}");
+        let t = resolve_text(&b, b.step(7002).unwrap(), "C:/demo");
+        assert!(t.contains("This folder is a git worktree") && t.ends_with("The main project folder is C:/demo; its board file (BOARD.md) is there, not here."), "{t}");
+        let p = plan_text("Quick replies", true);
+        assert!(p.contains("add the plan as a new `# Feature` after them, its steps numbered from 1") && !p.contains("highest step number"), "{p}");
+        assert!(plan_text("Quick replies", false).ends_with("Create BOARD.md."));
     }
 }

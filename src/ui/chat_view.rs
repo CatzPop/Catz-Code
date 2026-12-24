@@ -995,7 +995,7 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) 
 }
 
 /// Context (tokens the latest call read) above which a normal chat shows the quiet "new chat or Compact" line under its feed.
-const CONTEXT_HINT: u64 = 150_000;
+const CONTEXT_HINT: u64 = 250_000;
 
 /// "840", "1.8k", "48k", "1.2M": a live counter that still moves at small sizes.
 fn tok_short(n: u64) -> String {

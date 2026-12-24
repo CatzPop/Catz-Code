@@ -246,9 +246,10 @@ pub use edit::*;
 pub use parse::*;
 pub use selftest::selftest;
 
-/// The context (tokens) a step should fit in when the board has no `Context-cap:` line. Keep in line with FORMAT's "about 150k".
+/// The context (tokens) a step should fit in when the board has no `Context-cap:` line. Keep in line with FORMAT's "about 250k".
+/// (At 150k 19 of 74 step chats built nothing, at 250k 6 of 152, and a finished step cost half: audit of 2026-12-23.)
 #[allow(dead_code)] // for the board view and step prompts, which show the cap
-pub const DEFAULT_CONTEXT_CAP: u64 = 150_000;
+pub const DEFAULT_CONTEXT_CAP: u64 = 250_000;
 
 /// The `Not-before:` date that means "not before the user says so" (chats write it on a step that needs a decision).
 pub const HELD_DATE: u32 = 2099_01_01;
@@ -292,7 +293,7 @@ Status goes in the brackets: [ ] to do, [~] in progress, [x] done. \
 Every plan is a feature: a `# Feature <n>: <plan name>` heading (one #; n = the next feature number not used in the file) with its stages and steps under it, numbered from 1 again: its `# Stage 1:`, its `## [ ] 1.`. A board may also have steps above every feature heading (older plans): they keep their plain numbers. \
 Feature and step numbers are fixed ids: step numbers are unique within their feature and count on across its stages; never renumber; a new step of a plan gets the next unused number of that feature, a new plan gets a new feature. \
 Step 2 of feature 7 is called step 7.2; in a `Needs:` line, `2` is step 2 of the same feature, `6.2` is step 2 of feature 6, and from inside a feature `0.124` is the step 124 above the feature headings. \
-Each step must fit in one session of about 150k tokens of context (`Context-cap: 200k` in the board's notes sets another size, `off` none): cut by system or file group, one deliverable per step, and split a step that reads many big files or images.
+Each step must fit in one session of about 250k tokens of context (`Context-cap: 200k` in the board's notes sets another size, `off` none): cut by system or file group, one deliverable per step, and split a step that reads many big files or images.
 
 Stages are how the board saves time: every step of a stage starts at the same moment, each in its own chat, and the next stage starts by itself when all of them are done. A board of one-step stages runs one chat at a time and wastes that. So plan for width, not a list in order:
 1. Cut the work into steps that each own their files (by module, screen, system or asset). If two steps would edit the same file, merge them or move the shared part into its own earlier step.
@@ -349,7 +350,7 @@ impl Cache {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => { self.boards.remove(proj); continue }
                 Ok(stamp) if stamp.is_some() && self.boards.get(proj).is_some_and(|b| b.0 == stamp) => None,
                 // Read errors (mid-write, locked, no access) keep the last good copy until the next tick.
-                stamp => stamp.ok().and_then(|stamp| read(&p).ok().map(|raw| (stamp, std::sync::Arc::new(parse(&raw))))),
+                stamp => stamp.ok().and_then(|stamp| read(&p).ok().map(|raw| (stamp, std::sync::Arc::new(parse_in(&raw, proj))))),
             };
             if let Some(b) = new { self.boards.insert(proj.clone(), b); }
             match self.boards.get(proj) { Some((_, b)) => { out.insert(proj.clone(), b.clone()); } None => { self.unread.insert(proj.clone()); } }
@@ -960,14 +961,28 @@ Check: x
         assert_eq!(f("**Files:** none"), Some(Some(vec![])));
         assert_eq!(f("Files: src/a.rs,src/a.rs"), v(&["src/a.rs"]));
         // Prose the boards already have: unknown, never a guess at some of its words.
-        for bad in ["Files: `src/board.rs` (parse, `needs`), `src/backend.rs` (plan prompts).", "Files: Not `ui.rs`", "Files: `look.rs` if needed", "Files: a.rs and b.rs", "Files:", "Files: a.rs,, b.rs", "Files: C:/x.rs", "Files: .", "Files: TBD", "Files: all", "Files: docs, src/a.rs"] {
+        for bad in ["Files: `src/board.rs` (parse, `needs`), `src/backend.rs` (plan prompts).", "Files: Not `ui.rs`", "Files: `look.rs` if needed", "Files: a.rs and b.rs", "Files:", "Files: a.rs,, b.rs", "Files: C:x.rs", "Files: CD:/x.rs", "Files: a:/b:/x.rs", "Files: C:/x.rs if needed", "Files: .", "Files: TBD", "Files: all", "Files: docs, src/a.rs"] {
             assert_eq!(f(bad), Some(None), "{bad}");
         }
         assert_eq!(f("The files: a.rs"), None);
+        // A file outside the project, by its drive path.
+        assert_eq!(f("Files: src/a.rs, `D:\\Tools\\Notes.md`, e:/shared/"), v(&["src/a.rs", "d:/tools/notes.md", "e:/shared"]));
         // The line stays in the prompt; the first Files line decides.
         let b = parse("## [ ] 1. a\nDo it.\nFiles: src/a.rs\nFiles: src/b.rs\n## [ ] 2. b\nFiles: `x.rs` if needed\n## [ ] 3. c\n");
         assert_eq!((b.steps[0].files.clone(), b.steps[0].body.as_str()), (Some(vec!["src/a.rs".to_string()]), "Do it.\nFiles: src/a.rs\nFiles: src/b.rs"));
         assert_eq!((b.steps[1].files.clone(), b.steps[2].files.clone()), (None, None));
+    }
+
+    #[test]
+    fn drive_paths_hold_only_their_files() {
+        let raw = "## [~] 1. a\nFiles: D:/tools/notes.md, C:/demo/app/src/a.rs\n## [ ] 2. b\nFiles: d:/tools/\n## [ ] 3. c\nFiles: src/a.rs\n## [ ] 4. d\nFiles: src/b.rs\n";
+        let b = parse_in(raw, "C:\\Demo\\App");
+        assert_eq!(b.steps[0].files, Some(vec!["d:/tools/notes.md".to_string(), "src/a.rs".to_string()]), "the project's own files as relative paths");
+        let t = b.tasks(|_| None);
+        assert_eq!([2, 3, 4].map(|i| t[&i].state), [TaskState::Waiting, TaskState::Waiting, TaskState::Ready]);
+        // The whole project is every file; a sibling folder whose name starts the same is outside.
+        let b = parse_in("## [ ] 1. a\nFiles: C:/demo/app/\n## [ ] 2. b\nFiles: C:/demo/app2/x.rs\n", "C:/demo/app/");
+        assert_eq!((b.steps[0].files.clone(), b.steps[1].files.clone()), (None, Some(vec!["c:/demo/app2/x.rs".to_string()])));
     }
 
     #[test]

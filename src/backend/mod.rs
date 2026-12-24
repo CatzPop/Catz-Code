@@ -1365,7 +1365,8 @@ mod tests {
         println!("asked-for look not taken -> {unseen:?}");
         assert!(matches!(unseen, V::Unverified(_)));
         println!("finished step -> {good:?}\nhalf-done step -> {bad:?}\nquestion after the report -> {asked:?}\necho-appended docs -> {echoed:?}\nheads-up answer -> {heads:?}\nmissed budget -> {budget:?}");
-        assert_eq!(good, V::Done);
+        // Its report says the click, which is what the step changed, was never tried.
+        assert!(matches!(good, V::Unverified(_)));
         assert!(matches!(bad, V::Review(_)));
         assert_eq!(asked, V::Done);
         assert_eq!(echoed, V::Done);

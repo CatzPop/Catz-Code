@@ -23,7 +23,7 @@ answer Claude from your phone.
   with model (plus your own model names), effort, permission mode and extra folders per chat. Each chat runs in
   its own small host process, so restarting or updating Catz Code never stops a running chat. Attach files,
   folders and images by dropping them on the window. A message sent to a working chat goes into the turn at once
-  and gets a quick side reply. Past 150k context a Compact button shows up.
+  and gets a quick side reply. Past 250k context a Compact button shows up.
 - **Chat tabs:** **Chat**, **Code** (every file the chat wrote or edited, with a diff; the code streams in live
   while Claude types) and **Console** (its shell commands and their output, drawn as a terminal).
 - **Dock:** split, tab and resize panes by dragging, or pop a pane out into its own window.
