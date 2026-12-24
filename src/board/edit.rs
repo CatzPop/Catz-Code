@@ -151,11 +151,56 @@ pub(super) fn without_empty_stages(raw: &str) -> String {
     out
 }
 
-/// Read, clear steps, write. Runs on a backend job (file IO).
-pub fn clear_steps(project: &str, only_done: bool) -> Result<(), String> {
+/// The steps `without_steps` takes off, as they read on the board, each under its feature and stage heading (with their notes), and how many.
+fn removed_steps(raw: &str, only_done: bool) -> (String, usize) {
+    let gone: Vec<u32> = parse(raw).steps.iter().filter(|s| !only_done || s.status == Status::Done).map(|s| s.id).collect();
+    // `feature` and `stage`: heading + notes not written out yet; `at`: where a text line belongs.
+    #[derive(PartialEq)]
+    enum At { Top, Feature, Stage, Kept, Gone }
+    let (mut out, mut n, mut feature, mut stage, mut at) = (String::new(), 0, String::new(), String::new(), At::Top);
+    for (line, m) in marks(raw) {
+        match m {
+            Mark::Feature(_) => { feature.clear(); stage.clear(); at = At::Feature; }
+            Mark::Stage => { stage.clear(); at = At::Stage; }
+            Mark::Step(id) if gone.contains(&id) => { out.push_str(&std::mem::take(&mut feature)); out.push_str(&std::mem::take(&mut stage)); n += 1; at = At::Gone; }
+            Mark::Step(_) => at = At::Kept,
+            Mark::Text => {}
+        }
+        let to = match at { At::Feature => &mut feature, At::Stage => &mut stage, At::Gone => &mut out, At::Top | At::Kept => continue };
+        to.push_str(line.trim_end_matches(['\r', '\n']));
+        to.push('\n');
+    }
+    (out, n)
+}
+
+/// Where steps cleared off the boards are kept, one file per project folder name.
+pub fn cleared_dir() -> PathBuf { crate::util::data_dir().join("cleared-steps") }
+
+/// Add `text` to the project's file in `dir`, under a line with the date and the project's path (two projects can share a folder name).
+fn keep_cleared(dir: &Path, project: &str, text: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let name = Path::new(project).file_name().map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned());
+    let p = dir.join(format!("{name}.md"));
+    let d = local_today();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p)?;
+    f.write_all(format!("# Cleared {}-{:02}-{:02} from {project}\n\n{}\n\n", d / 10_000, d / 100 % 100, d % 100, text.trim_end()).as_bytes())?;
+    f.sync_all()?;
+    Ok(p)
+}
+
+/// Read, keep a copy of the steps to clear, clear them, write. Returns how many went and the file that holds them (None: no step was
+/// removed). Runs on a backend job (file IO).
+pub fn clear_steps(project: &str, only_done: bool) -> Result<Option<(usize, PathBuf)>, String> { clear_steps_to(&cleared_dir(), project, only_done) }
+
+/// `clear_steps` with the folder for the copies. No copy, no clearing; a board that then fails to save leaves a copy too many, never one too few.
+pub(super) fn clear_steps_to(dir: &Path, project: &str, only_done: bool) -> Result<Option<(usize, PathBuf)>, String> {
     let p = path_for(project);
     let raw = std::fs::read_to_string(&p).map_err(|e| format!("Couldn't read the board: {e}"))?;
     let new = without_steps(&raw, only_done)?;
-    if new == raw { return Ok(()); }
-    write_board(&p, &raw, &new)
+    if new == raw { return Ok(None); }
+    let (text, n) = removed_steps(&raw, only_done);
+    let kept = if n == 0 { None } else { Some((n, keep_cleared(dir, project, &text).map_err(|e| format!("Nothing cleared: couldn't keep a copy of the steps: {e}"))?)) };
+    write_board(&p, &raw, &new)?;
+    Ok(kept)
 }

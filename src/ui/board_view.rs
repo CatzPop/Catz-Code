@@ -221,8 +221,8 @@ impl Ui {
                     if !narrow && ui.button(if lists { "Show as a map" } else { "Show as columns" }).on_hover_text(if lists { "The steps with lines: what waits for what" } else { "Done, Working, Next up and Future" }).clicked() { self.prefs.board_map = lists; self.prefs.save(); ui.close(); }
                     ui.button("Help").on_hover_text(HELP);
                     ui.separator();
-                    if writable && done > 0 && ui.button("Clear done").on_hover_text("Remove the finished steps from BOARD.md, and stages left with no step; the rest stay").clicked() { tool = Some("done"); ui.close(); }
-                    if writable && (total > 0 || b.staged) && ui.button("Clear all").on_hover_text("Remove every step and stage from BOARD.md; the title and notes at the top stay").clicked() { tool = Some("all"); ui.close(); }
+                    if writable && done > 0 && ui.button("Clear done").on_hover_text("Remove the finished steps from BOARD.md, and stages left with no step; the rest stay. A copy is kept").clicked() { tool = Some("done"); ui.close(); }
+                    if writable && (total > 0 || b.staged) && ui.button("Clear all").on_hover_text("Remove every step and stage from BOARD.md; the title and notes at the top stay. A copy of the steps is kept").clicked() { tool = Some("all"); ui.close(); }
                     if writable && (done > 0 || total > 0 || b.staged) { ui.separator(); }
                     if ui.button("Open BOARD.md").on_hover_text(&file).clicked() { tool = Some("open"); ui.close(); }
                     if ui.button("Close board").on_hover_text("Take this board off the Dev board. BOARD.md stays in the project; reopen it from the list of projects.").clicked() { tool = Some("close"); ui.close(); }

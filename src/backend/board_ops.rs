@@ -1045,7 +1045,13 @@ impl Backend {
     pub fn board_clear(&self, project: &str, only_done: bool) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let project = project.to_string();
-        self.job(move |b| { match crate::board::clear_steps(&project, only_done) { Ok(()) => board_detach(b, &project), Err(e) => b.toast(e, true) } b.poke(); });
+        self.job(move |b| { match crate::board::clear_steps(&project, only_done) {
+            Ok(kept) => {
+                board_detach(b, &project);
+                if let Some((n, file)) = kept { b.toast(format!("Cleared {n} step{}; a copy is in {}", if n == 1 { "" } else { "s" }, file.display()), false); }
+            }
+            Err(e) => b.toast(e, true),
+        } b.poke(); });
     }
 
     /// Resolve a step that's stuck or half done: open a new chat that checks what's really finished, completes the rest,

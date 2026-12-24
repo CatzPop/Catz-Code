@@ -517,6 +517,36 @@ mod tests {
     }
 
     #[test]
+    fn clearing_done_steps_keeps_a_copy() {
+        let root = std::env::temp_dir().join(format!("catz-cleared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, proj) = (root.join("kept"), root.join("My Game"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let project = proj.to_string_lossy().into_owned();
+        let raw = "# Board: x\r\nboard note\r\n\r\n# Feature 2: Fish\r\nfish note\r\n\r\n# Stage 1: A\r\n## [x] 1. one\r\nbody 1\r\n```\r\n# Stage 9: fenced\r\n```\r\n\r\n## [ ] 2. two\r\nbody 2\r\n\r\n# Stage 2: B\r\nstage note\r\n## [x] 3. three\r\nbody 3";
+        std::fs::write(path_for(&project), raw).unwrap();
+        let (n, file) = edit::clear_steps_to(&dir, &project, true).unwrap().unwrap();
+        assert_eq!((n, &file), (2, &dir.join("My Game.md")));
+        let d = local_today();
+        let first = format!("# Cleared {}-{:02}-{:02} from {project}\n\n# Feature 2: Fish\nfish note\n\n# Stage 1: A\n## [x] 1. one\nbody 1\n```\n# Stage 9: fenced\n```\n\n# Stage 2: B\nstage note\n## [x] 3. three\nbody 3\n\n", d / 10_000, d / 100 % 100, d % 100);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+        let left = std::fs::read_to_string(path_for(&project)).unwrap();
+        assert_eq!(parse(&left).steps.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2002]);
+        // Nothing finished left: neither file changes. Clear all then adds to the same file.
+        assert_eq!(edit::clear_steps_to(&dir, &project, true).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+        assert_eq!(edit::clear_steps_to(&dir, &project, false).unwrap().unwrap().0, 1);
+        let all = std::fs::read_to_string(&file).unwrap();
+        assert!(all.starts_with(&first) && all.ends_with("## [ ] 2. two\nbody 2\n\n"), "{all}");
+        // No copy possible (the folder's name is taken by a file): the board stays as it was.
+        std::fs::write(path_for(&project), raw).unwrap();
+        std::fs::write(root.join("taken"), "").unwrap();
+        assert!(edit::clear_steps_to(&root.join("taken"), &project, true).is_err());
+        assert_eq!(std::fs::read_to_string(path_for(&project)).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn malformed_is_never_written() {
         for bad in ["## [?] 1. x\n", "## [ ] no number\n", "## [x 1. x\n", "## [ ] 1. a\n## [ ] 1. b\n", "## [", "## [é] 1. x"] {
             let b = parse(bad); // must not panic
