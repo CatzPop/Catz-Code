@@ -121,9 +121,12 @@ pub fn parse(out: &str) -> Status {
 /// moved commit is shown by its number, not by a diff in there. Not covered: a user's own `submodule.recurse` or `push.recurseSubmodules` asks for
 /// git to work in there.
 ///
-/// `safe.bareRepository`: a folder with `HEAD`, `config`, `objects` and `refs` right in it isn't taken for a repo (a project in a folder of its repo
+/// `safe.bareRepository` (the first two; `safe` leaves them out of what can run hooks): a folder with `HEAD`, `config`, `objects` and `refs` right in it isn't taken for a repo (a project in a folder of its repo
 /// can have those from an archive); only a `.git` is. Git stops there with an error, so such a project shows as one without git.
 pub(crate) const SAFE: [&str; 8] = ["-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "diff.submodule=short"];
+/// `SAFE` for a command that can run the user's hooks. Those get the settings too, and one that works in a bare repo of theirs would fail. So
+/// `safe.bareRepository` is only in it where there is a `HEAD` on the way up from `dir`, without which git takes no folder for a repo.
+pub(crate) fn safe(dir: &Path) -> &'static [&'static str] { if dir.ancestors().any(|d| std::fs::symlink_metadata(d.join("HEAD")).is_ok()) { &SAFE } else { &SAFE[2..] } }
 /// For each `status` and `diff` that isn't kept to `Links.ours`: of a repo inside the repo only its commit counts, not the edits in it.
 pub(crate) const NESTED: &str = "--ignore-submodules=dirty";
 /// The same as a setting, for what takes no such flag. An `ignore = none` in `.gitmodules` undoes it, so it is only a second lock (`stay_out`).
@@ -143,6 +146,8 @@ pub(crate) struct Links {
     pub ours: Vec<String>,
     /// The others: somebody's own repo, or a submodule that holds one ("lib (it holds lib/x)"). Git must not look in there.
     pub closed: Vec<String>,
+    /// There is a link at all, also one that isn't checked out: its git dir can still be in `.git/modules/`.
+    pub any: bool,
 }
 /// `Links` of the repo `dir` is in. By where each git dir lies, not by what `.gitmodules` says: that comes with the repo.
 pub(crate) fn links(dir: &Path) -> Result<Links, String> {
@@ -162,6 +167,7 @@ pub(crate) fn links(dir: &Path) -> Result<Links, String> {
     let mut c = git(&root.to_string_lossy(), true); c.args(["ls-files", "--stage", "-z"]);
     let modules = own.and_then(|o| std::fs::canonicalize(o.join("modules")).ok());
     for p in run(c, 60)?.split('\0').filter(|r| r.starts_with("160000 ")).filter_map(|r| r.split_once('\t')).map(|r| r.1) {
+        l.any = true;
         let sub = root.join(p);
         // (A name that isn't UTF-8 can't be looked up here, but git finds a folder for it.)
         let odd = p.contains('\u{FFFD}');
@@ -249,7 +255,7 @@ fn run_or_none(c: Command) -> String { run(c, 10).unwrap_or_default() }
 fn git(dir: &str, silent: bool) -> Command {
     let mut c = Command::new("git");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(SAFE);
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(if silent { &SAFE } else { safe(Path::new(dir)) });
     if !silent { c.args(CALM); }
     if silent { c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(["-c", "credential.interactive=false"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "echo").env("SSH_ASKPASS", "echo").env("SSH_ASKPASS_REQUIRE", "never"); }
     c
@@ -624,19 +630,31 @@ pub fn merge(dir: &str) -> Result<(), String> {
 
 /// Merge `from` into the branch `dir` is on. One that fails is undone, and `conflict` words what git said.
 /// Where both sides moved a submodule git looks for the commits in there, and would fetch one it lacks with the programs of that config. So a real
-/// merge in a project with submodules fetches nothing. A fast-forward doesn't look in there, and a partial clone may need files for it.
+/// merge in a project with submodules fetches nothing on its way; what a partial clone lacks for it is fetched before. (A fast-forward doesn't look
+/// in there.)
 fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Result<(), String> {
     let l = stay_out(Path::new(dir), "merge")?;
     let mut c = git(dir, false); c.args(["merge", "--no-edit", from]);
-    if !l.ours.is_empty() {
+    if l.any {
         let mut f = git(dir, true); f.args(["merge-base", "--is-ancestor", "HEAD", from]);
-        if run(f, 30).is_err() { c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1); }
+        if run(f, 30).is_err() { get_files_for_merge(dir, from)?; c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1); }
     }
     let Err(e) = run(c, 120) else { return Ok(()) };
     let mut a = git(dir, false); a.args(["merge", "--abort"]);
-    // (Nothing to undo: the merge never began.)
-    if run(a, 30).is_err() && e.contains("lazy fetching disabled") { return Err("This merge needs files that this partial clone doesn't have yet, and they aren't fetched during a merge in a project with submodules. Nothing was changed; do the merge by hand in a terminal".into()); }
+    // (No merge to undo, yet git can have taken files away before it missed one.)
+    if run(a, 30).is_err() && e.contains("lazy fetching disabled") { return Err("The merge stopped: this partial clone lacks a file for it. Look at the list of changes before you commit, and do the merge by hand in a terminal".into()); }
     Err(conflict(&e))
+}
+/// In a partial clone: have git fetch, from the project's own remote, every file that either side of a merge changed, as it was and as it is. A
+/// diff of two commits does that, all at once, and stays out of submodules.
+fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
+    let mut k = git(dir, true); k.args(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"]);
+    if run_or_none(k).is_empty() { return Ok(()); }
+    for range in [format!("HEAD...{from}"), format!("{from}...HEAD")] {
+        let mut c = git(dir, false); c.args(["diff", "--shortstat", "--no-renames", "--ignore-submodules=all"]).args(PATCH).args([&range, "--"]);
+        run(c, 180).map_err(|e| format!("Couldn't get the files this merge needs from the remote, so nothing was changed. {}", e.lines().find(|l| l.starts_with("fatal")).unwrap_or(&e)))?;
+    }
+    Ok(())
 }
 /// A branch name that git would read as an option (a cloned repo can bring `--force-create=main`).
 fn no_option(name: &str) -> Result<(), String> { if name.starts_with('-') { Err(format!("The branch name \"{name}\" starts with a \"-\", which git reads as an option; rename the branch first")) } else { Ok(()) } }
@@ -1611,21 +1629,28 @@ mod tests {
         let head = g(&d, &["rev-parse", "HEAD"]);
         assert!(merge_branch(&d, "side", "main", "main", false).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "merge_branch");
         assert!(merge(&d).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "merge");
+        // Not checked out: git finds it in `.git/modules`.
+        by_hand(&dir, &["submodule", "--quiet", "deinit", "-f", "lib"]);
+        let _ = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "merge", "--no-edit", "side"]).output().unwrap();
+        assert!(took(&ran).contains("ssh"), "plain git walks into the trap there too");
+        by_hand(&dir, &["merge", "--abort"]); took(&ran);
+        assert!(merge_branch(&d, "side", "main", "main", false).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "not checked out");
         by_hand(&dir, &["switch", "-qc", "elsewhere"]);
         assert!(merge_branch(&d, "side", "main", "elsewhere", false).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "in a side copy");
         assert_eq!((g(&d, &["rev-parse", "main"]), repo_has(&d, "MERGE_HEAD")), (head, false));
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The user's own partial clone with a submodule: a fast-forward gets the files it lacks, a real merge that can't says why.
+    /// The user's own partial clone with a submodule: a merge gets the files it lacks first, and one that can't get them touches nothing.
     #[test]
-    fn a_partial_clone_with_a_submodule_merges_or_says_why() {
+    fn a_partial_clone_with_a_submodule_merges() {
         let (base, dir, d) = small_repo("partial");
         add_submodule(&dir, "lib");
         by_hand(&dir, &["config", "uploadpack.allowFilter", "true"]);
-        std::fs::write(dir.join("z.txt"), "z\n").unwrap(); by_hand(&dir, &["add", "z.txt"]); by_hand(&dir, &["commit", "-qm", "z"]);
+        for f in ["z.txt", "del.txt", "old.txt"] { std::fs::write(dir.join(f), format!("{f}\n")).unwrap(); by_hand(&dir, &["add", f]); } by_hand(&dir, &["commit", "-qm", "z"]);
         by_hand(&dir, &["branch", "base"]);
-        std::fs::write(dir.join("a.rs"), "newer\n").unwrap(); by_hand(&dir, &["commit", "-qam", "newer"]);
+        std::fs::write(dir.join("a.rs"), "newer\n").unwrap(); std::fs::write(dir.join("new.txt"), "new\n").unwrap(); by_hand(&dir, &["add", "new.txt"]);
+        by_hand(&dir, &["rm", "-q", "del.txt"]); by_hand(&dir, &["mv", "old.txt", "moved.txt"]); by_hand(&dir, &["commit", "-qam", "newer"]);
         by_hand(&base, &["clone", "-q", "--filter=blob:none", "--no-checkout", &format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, d.replace('\\', "/")), "two"]);
         let two = base.join("two"); let t = two.to_string_lossy().into_owned();
         for (k, v) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] { by_hand(&two, &["config", k, v]); }
@@ -1633,9 +1658,14 @@ mod tests {
         by_hand(&two, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "update", "--init"]);
         by_hand(&two, &["branch", "mine"]);
         by_hand(&two, &["switch", "-q", "mine"]); std::fs::write(two.join("z.txt"), "mine\n").unwrap(); by_hand(&two, &["commit", "-qam", "mine"]);
+        std::fs::rename(&dir, base.join("away")).unwrap();
         let e = merge_branch(&t, "origin/main", "mine", "mine", false).unwrap_err();
-        assert!(e.contains("by hand") && !e.contains("conflicts"), "{e}");
-        assert!(st(&t).clean() && !repo_has(&t, "MERGE_HEAD"));
+        assert!(!e.contains("conflicts") && st(&t).clean() && !repo_has(&t, "MERGE_HEAD") && two.join("del.txt").exists(), "{e}");
+        std::fs::rename(base.join("away"), &dir).unwrap();
+        merge_branch(&t, "origin/main", "mine", "mine", false).unwrap();
+        let read = |f: &str| std::fs::read_to_string(two.join(f)).unwrap_or_default();
+        assert_eq!((read("a.rs"), read("z.txt"), read("new.txt"), read("moved.txt"), read("del.txt")), ("newer\n".into(), "mine\n".into(), "new\n".into(), "old.txt\n".into(), String::new()));
+        assert!(st(&t).clean());
         by_hand(&two, &["switch", "-q", "work"]);
         merge_branch(&t, "origin/main", "work", "work", false).unwrap();
         assert_eq!(std::fs::read_to_string(two.join("a.rs")).unwrap(), "newer\n");
@@ -1657,9 +1687,31 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "refs/heads/theirs", "plain git takes it for the repo");
         let _ = Command::new("git").arg("-C").arg(&sub).arg("status").output().unwrap(); assert!(took(&ran).contains("fsmonitor"), "and starts its program");
         let repo = locate(&d).unwrap();
-        assert!(locate(&s).is_none() && status(&s, &repo).is_none() && branches(&s).is_empty() && log(&s, 5, false).is_empty() && new_branch(&s, "x").is_err());
+        assert!(locate(&s).is_none() && status(&s, &repo).is_none() && branches(&s).is_empty() && log(&s, 5, false).is_empty() && new_branch(&s, "x").is_err() && push(&s).is_err() && fetch(&s, false).is_err());
+        let deep = sub.join("deep"); std::fs::create_dir_all(&deep).unwrap(); assert!(new_branch(&deep.to_string_lossy(), "x").is_err(), "from a folder in it too");
         assert_eq!(took(&ran), "");
         assert_eq!(st(&d).branch, "main", "the repo itself goes as before");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A hook that works in a bare repo of the user's goes on working when the app commits or merges.
+    #[test]
+    fn a_hook_can_use_a_bare_repo() {
+        let (base, dir, d) = small_repo("hook-bare");
+        by_hand(&base, &["init", "-q", "--bare", "mirror.git"]);
+        for h in ["pre-commit", "post-checkout"] {
+            let f = dir.join(".git/hooks").join(h);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, format!("#!/bin/sh\nunset GIT_DIR GIT_INDEX_FILE\ncd '{}' && git symbolic-ref HEAD > ../{h}.out\n", base.join("mirror.git").to_string_lossy().replace('\\', "/"))).unwrap();
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        }
+        std::fs::write(dir.join("a.rs"), "two\n").unwrap();
+        commit_tracked(&d, "two", &[], &[]).unwrap();
+        new_branch(&d, "side").unwrap();
+        for h in ["pre-commit", "post-checkout"] { assert!(std::fs::read_to_string(base.join(format!("{h}.out"))).unwrap().starts_with("refs/heads/"), "{h}"); }
+        std::fs::remove_file(base.join("post-checkout.out")).unwrap();
+        crate::worktree::create(&dir, 1).unwrap();
+        assert!(std::fs::read_to_string(base.join("post-checkout.out")).unwrap().starts_with("refs/heads/"), "a step's worktree");
         let _ = std::fs::remove_dir_all(&base);
     }
 

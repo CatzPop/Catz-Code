@@ -4,7 +4,7 @@
 //! branch) once a chat of the finished step is deleted from the dashboard.
 //! `clean_copy` is another kind: one folder per project (`.worktrees/check-clean`) that only the dashboard uses, reset to HEAD by force each time.
 
-use crate::git::{CALM, NESTED, NO_LAZY_FETCH, SAFE};
+use crate::git::{CALM, NESTED, NO_LAZY_FETCH};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,7 +37,7 @@ fn limit(args: &[&str]) -> u64 {
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> { git_within(dir, args, limit(args)) }
 fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, String), String> {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(SAFE).args(["-c", "core.quotepath=off"])
+    c.arg("-C").arg(dir).args(crate::git::safe(dir)).args(["-c", "core.quotepath=off"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
         .env("GIT_OPTIONAL_LOCKS", "0"); // a `status` that is stopped must not leave an index.lock behind
     if args.first() == Some(&"merge") { c.args(CALM); }
