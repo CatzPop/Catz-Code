@@ -165,11 +165,16 @@ fn resolve(cwd: Option<&str>, p: &str) -> Option<String> {
 
 /// Guess at the files a shell command changes, as full paths; `cwd` = the folder it starts in, `cd` in it is followed. Only the obvious
 /// forms; anything else is ignored, and so is a path that can't be known (`$x/a`, a relative one after `cd $x`).
-fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(cmd, cwd, ps).0 }
+fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(cmd, cwd, ps).paths }
 
-/// [`command_paths`], and every folder the command works in as far as it is known (`cwd`, then each `cd` and `git -C`, in order).
-fn command_walk(cmd: &str, cwd: &str, ps: bool) -> (Vec<String>, Vec<String>) {
+/// What a command's text says: `paths` = [`command_paths`], `dirs` = every folder it works in as far as it is known (`cwd`, then each `cd` and
+/// `git -C`, in order), `git` = the git commands it runs (`commit`, `revert`).
+#[derive(Clone, Debug, Default)]
+struct Walk { paths: Vec<String>, dirs: Vec<String>, git: Vec<String> }
+
+fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
     let mut out = vec![];
+    let mut git = vec![];
     let mut dirs = vec![cwd.to_string()];
     let mut cwd: Option<String> = Some(cwd.to_string());
     let (mut subshells, mut pushed) = (vec![], vec![]);
@@ -194,6 +199,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> (Vec<String>, Vec<String>) {
                 rest = rest.get(1 + val as usize..).unwrap_or(&[]);
             }
             dirs.extend(dir.clone());
+            git.extend(rest.first().cloned().flatten());
             kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
             rest = &rest[1..];
         }
@@ -257,12 +263,13 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> (Vec<String>, Vec<String>) {
             out.push(p);
         }
     }
-    (out, dirs)
+    Walk { paths: out, dirs, git }
 }
 
-/// Add the files the shell changed (`code::Edit`s of a Bash / PowerShell call) to a chat's touched paths, named as [`add_touched`] does.
-pub fn add_shell_edits(out: &mut Vec<String>, edits: &[crate::code::Edit], project: &str) {
-    for e in edits.iter().filter(|e| is_shell(&e.tool)) { let p = norm(&e.path, project); if !p.is_empty() && !out.contains(&p) { out.push(p); } }
+/// Add the files the shell changed (full paths, `code::Parser::touched`) to a chat's touched paths, named as [`add_touched`] does.
+pub fn add_shell_paths(out: &mut Vec<String>, paths: &[String], project: &str) {
+    let mut had: HashSet<String> = out.iter().cloned().collect();
+    for p in paths { let p = norm(p, project); if !p.is_empty() && had.insert(p.clone()) { out.push(p); } }
 }
 
 pub fn is_shell(tool: &str) -> bool { matches!(tool, "Bash" | "PowerShell") }
@@ -272,12 +279,13 @@ pub fn is_shell(tool: &str) -> bool { matches!(tool, "Bash" | "PowerShell") }
 pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
+/// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over.
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, cmd: String, cwd: String, out: String }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, /** how often git had failed (`Repos::fails`) when this was first looked at */ fails: Option<u32> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
-pub struct Shells { open: HashMap<String, (String, String, String, f64)>, seen: HashSet<String> }
+pub struct Shells { open: HashMap<String, (String, String, String, f64)>, seen: HashSet<String>, /** by call id: commands that run on in the background */ running: HashMap<String, ShellRun> }
 
 impl Shells {
     /// A `tool_use` block of the assistant line `e`.
@@ -297,19 +305,43 @@ impl Shells {
         let d = &r["bashEditDiff"];
         let mut files: Vec<ShellFile> = vec![];
         if d.is_object() && d["unavailable"].as_bool() != Some(true) {
-            let text = plain(&cmd);
+            let named = Named::new(&cmd, &cwd, tool == "PowerShell");
             let list = |k: &str| d[k].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect::<Vec<_>>();
             let made = list("createdFiles");
             let with_hunks = d["files"].as_array().into_iter().flatten().filter_map(|f| Some((f["filePath"].as_str()?, f["created"].as_bool() == Some(true), f["hunks"].clone())));
             // Hunks come for the first few files only; the rest are just names.
             for (p, created, patch) in with_hunks.chain(["changedFiles", "createdFiles", "deletedFiles"].into_iter().flat_map(list).map(|p| (p, false, Value::Null))) {
-                if files.iter().any(|f| same(&f.path, p)) || !names(&text, p) { continue; }
+                if files.iter().any(|f| same(&f.path, p)) || !named.has(p) { continue; }
                 files.push(ShellFile { path: p.into(), created: created || made.contains(&p), patch });
             }
         }
         // (A failed command's result is plain text.)
         let out = ["stdout", "stderr"].iter().filter_map(|k| r[*k].as_str()).chain(r.as_str()).collect::<Vec<_>>().join("\n");
-        Some(ShellRun { id: id.into(), tool, start, end: stamp(e), files, cmd, cwd, out })
+        let background = r["backgroundTaskId"].is_string();
+        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, fails: None };
+        // (What it waits with needs the paths, not the lines.)
+        if background { self.running.insert(id.into(), ShellRun { files: run.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), ..run.clone() }); }
+        Some(run)
+    }
+
+    /// The background commands the line `e` says are over (a `<task-notification>`: queued while Claude works, else a user message).
+    /// A command that was stopped is mostly a server, up for hours in which others wrote the files it names: it doesn't come back.
+    pub fn ended(&mut self, e: &Value) -> Vec<ShellRun> {
+        if self.running.is_empty() { return vec![]; }
+        let c = &e["message"]["content"];
+        let texts = match e["type"].as_str() {
+            Some("user") => c.as_str().into_iter().chain(c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str())).collect(),
+            Some("queue-operation") => e["content"].as_str().into_iter().collect(),
+            Some("attachment") => e["attachment"]["prompt"].as_str().into_iter().collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let mut out = vec![];
+        for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")) {
+            let tag = |k: &str| t.split_once(&format!("<{k}>")).and_then(|(_, r)| r.split_once(&format!("</{k}>"))).map(|(v, _)| v.trim());
+            let (Some(id), Some(status)) = (tag("tool-use-id"), tag("status")) else { continue };
+            if let Some(run) = self.running.remove(id).filter(|_| matches!(status, "completed" | "failed")) { out.push(ShellRun { end: stamp(e), background: false, ..run }); }
+        }
+        out
     }
 }
 
@@ -319,43 +351,117 @@ fn same(a: &str, b: &str) -> bool { crate::util::norm_path(a) == crate::util::no
 /// A command's text to look for paths in: lower case, `/` for `\` and for an escaped `\\`.
 fn plain(cmd: &str) -> String { cmd.replace('\\', "/").replace("//", "/").to_lowercase() }
 
-/// Does a command (`text` = its [`plain`] text, scripts in it included) name the file with the full path `path`? By its whole path or the end of it from
-/// a folder's start (`src/a.rs`, `$D/a.rs`, `../a.rs`), but not as another folder's file of the same name (`other/a.rs`).
-fn names(text: &str, path: &str) -> bool {
-    let full = plain(path);
-    let base = full.rsplit('/').next().unwrap_or("");
-    if base.is_empty() { return false; }
-    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-    let git_bash = full.split_once(":/").map(|(d, p)| format!("/{d}/{p}")); // `/f/x` is `f:/x`
-    text.match_indices(base).any(|(i, _)| {
-        let end = i + base.len();
-        let mut after = text[end..].chars();
-        match after.next() { Some('.') => if after.next().is_some_and(char::is_alphanumeric) { return false; }, Some(c) if part(c) => return false, _ => {} }
-        [Some(&full), git_bash.as_ref()].into_iter().flatten().any(|p| {
-            let n: usize = p.chars().rev().zip(text[..end].chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
-            if n == p.len() { return true; }
-            let (left, hit) = p.split_at(p.len() - n);
-            if left.ends_with('/') && !text[..end - n].ends_with(part) { return hit.contains(['.', '/']); } // (a bare `build` is a word, not a file)
-            let Some(s) = hit.find('/') else { return false };
-            // What stands before the last `/` they share: nothing known (`"$(x)/`, `{root}/`), a dot folder or a variable.
-            let before = &text[..end - (n - s)];
-            let dir = before.rsplit(|c| !part(c)).next().unwrap_or("");
-            matches!(dir, "" | "." | "..") || before[..before.len() - dir.len()].ends_with(['$', '%'])
+/// What a command (scripts in it included) says about files.
+struct Named { /** its [`plain`] text; with escapes in it also as the shell reads it (`My\ Notes.md`) */ text: String, /** the folders it works in, as [`plain`] full paths */ dirs: Vec<String>, /** the files it changes by name or pattern ([`command_paths`]), the same way */ paths: Vec<String>, walk: Walk }
+
+impl Named {
+    fn new(cmd: &str, cwd: &str, ps: bool) -> Named {
+        let walk = command_walk(cmd, cwd, ps);
+        let full = |v: &[String]| v.iter().filter_map(|p| resolve(None, p)).map(|p| plain(&p)).collect::<Vec<_>>();
+        let (dirs, paths) = (full(&walk.dirs), full(&walk.paths));
+        let mut text = plain(cmd);
+        // `\ `, `\[`: an escape, or a Windows path's own `\` before such a name. Both are looked at.
+        let (mut read, mut it) = (String::new(), cmd.chars().peekable());
+        while let Some(c) = it.next() { if c != '\\' || !it.peek().is_some_and(|n| matches!(n, ' ' | '[' | ']' | '(' | ')' | '+' | '&' | '\'')) { read.push(c); } }
+        if read.len() < cmd.len() { text.push('\n'); text.push_str(&plain(&read)); }
+        Named { text, dirs, paths, walk }
+    }
+
+    /// Does the command name the file with the full path `path`? By its whole path or the end of it from a folder's start (`src/a.rs`, `$D/a.rs`), but
+    /// not as another folder's file of the same name (`other/a.rs`); by its name alone only in a folder the command works in or names; as an
+    /// argument or by the pattern of a command that changes files (`sed -i src/*.rs`).
+    fn has(&self, path: &str) -> bool {
+        let (text, full) = (&self.text, plain(path));
+        if self.paths.iter().any(|p| *p == full || pattern(p, &full)) { return true; }
+        let (folder, base) = full.rsplit_once('/').unwrap_or(("", &full));
+        if base.is_empty() { return false; }
+        let part = name_char;
+        let git_bash = full.split_once(":/").map(|(d, p)| format!("/{d}/{p}")); // `/f/x` is `f:/x`
+        // A name without a dot is mostly just a word (`cargo build`): in quotes, written to, or when no command is spelled like it (`Makefile`) it is a file.
+        let odd = base.contains('.') || path.rsplit(['/', '\\']).next().is_some_and(|n| n.contains(char::is_uppercase));
+        text.match_indices(base).any(|(i, _)| {
+            let end = i + base.len();
+            let mut after = text[end..].chars();
+            match after.next() { Some('.') => if after.next().is_some_and(char::is_alphanumeric) { return false; }, Some(c) if part(c) => return false, _ => {} }
+            [Some(&full), git_bash.as_ref()].into_iter().flatten().any(|p| {
+                let n: usize = p.chars().rev().zip(text[..end].chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+                if n == p.len() { return true; }
+                let (left, hit) = p.split_at(p.len() - n);
+                if left.ends_with('/') && !text[..end - n].ends_with(part) {
+                    if hit.contains('/') { return true; }
+                    let word = odd || text[..i].ends_with(['"', '\'']) && text[end..].starts_with(['"', '\'']) || text[..i].trim_end_matches(' ').ends_with('>');
+                    return word && (self.dirs.iter().any(|d| d == folder) || self.names_folder(folder));
+                }
+                let Some(s) = hit.find('/') else { return false };
+                // What stands before the last `/` they share: nothing known (`"$(x)/`, `{root}/`), a dot folder or a variable.
+                let before = &text[..end - (n - s)];
+                let dir = before.rsplit(|c| !part(c)).next().unwrap_or("");
+                if matches!(dir, "." | "..") && !hit[s + 1..].contains('/') {
+                    // `../a.rs`: which folder that is can be worked out.
+                    let from = before.rfind(|c| !(part(c) || c == '/')).map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+                    return before[from..].starts_with('/') || before[..from].ends_with(['$', '%', '}', ')']) || self.dirs.iter().any(|d| resolve(Some(d), &before[from..]).is_some_and(|d| d == folder));
+                }
+                matches!(dir, "" | "." | "..") || before[..before.len() - dir.len()].ends_with(['$', '%'])
+            })
         })
-    })
+    }
+
+    /// Is `folder` (a [`plain`] full path) written in the command, whole or as seen from a folder it works in?
+    fn names_folder(&self, folder: &str) -> bool {
+        let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':');
+        let has = |f: &str| !f.is_empty() && self.text.match_indices(f).any(|(i, _)| {
+            let mut after = self.text[i + f.len()..].trim_start_matches('/').chars();
+            !self.text[..i].trim_end_matches("./").ends_with(part) && match after.next() { Some('.') => !after.next().is_some_and(part), Some(c) => !part(c), None => true }
+        });
+        has(folder) || folder.split_once(":/").is_some_and(|(d, p)| has(&format!("/{d}/{p}"))) || self.dirs.iter().any(|d| folder.strip_prefix(d.as_str()).and_then(|r| r.strip_prefix('/')).is_some_and(has))
+    }
+}
+
+/// Does the shell pattern `p` (`src/*.rs`, `a?.md`, `{a,b}.rs`) stand for the file `path`? A `*` stays in its folder, `**` doesn't. False without one of these.
+fn pattern(p: &str, path: &str) -> bool {
+    if !p.contains(['*', '?', '{']) { return false; }
+    if let Some((a, r)) = p.split_once('{') { if let Some((list, z)) = r.split_once('}') { return list.split(',').any(|x| { let one = format!("{a}{x}{z}"); one == path || pattern(&one, path) }); } }
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        match p {
+            [] => s.is_empty(),
+            [b'*', b'*', b'/', r @ ..] => go(r, s) || s.iter().enumerate().any(|(i, c)| *c == b'/' && go(r, &s[i + 1..])),
+            [b'*', r @ ..] => { let r = { let mut r = r; while let [b'*', x @ ..] = r { r = x; } r }; let seg = s.iter().position(|c| *c == b'/').unwrap_or(s.len()); (0..=seg).any(|i| go(r, &s[i..])) }
+            [b'?', r @ ..] => s.first().is_some_and(|c| *c != b'/') && go(r, &s[1..]),
+            [c, r @ ..] => s.first() == Some(c) && go(r, &s[1..]),
+        }
+    }
+    go(p.as_bytes(), path.as_bytes())
 }
 
 /// A commit as the reflog has it (`at` in ms, whole seconds). The committer's time: an amended commit keeps its author's, and both are in there.
+/// `how` = what the reflog says of it (`revert: Revert "x"`, `commit (amend): x`), a line per entry.
 #[derive(Clone, Debug)]
-struct Made { sha: String, at: f64, subject: String, files: Vec<String> }
+struct Made { sha: String, at: f64, how: String, subject: String, files: Vec<String> }
 
-/// How long a repo's list of tracked files is good for, and the most files one commit adds to a chat.
+/// How long a repo's list of tracked files is good for, and the most files of one commit whose lines are read (the rest are only named).
 const TRACKED_SECS: u64 = 60;
-const COMMIT_FILES: usize = 100;
+pub const COMMIT_FILES: usize = 100;
+
+/// A repo whose git failed or timed out isn't asked again for this long, and a command goes without its answer after so many failures.
+const RETRY_SECS: u64 = 20;
+const GIVE_UP: u32 = 3;
+
+/// What `Repos::more` found: the files, and the paths of a commit's files past `COMMIT_FILES`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Found { pub files: Vec<ShellFile>, pub rest: Vec<String> }
+
+/// A repo's tracked paths. `odd` = the names the words of a command can't be looked up by: without a dot, or with a space, `+`, `[`...
+#[derive(Default)]
+struct Tracked { /** file name (lower case) -> the paths with that name */ by_name: HashMap<String, Vec<String>>, odd: Vec<String> }
+
+/// The characters of a plain file name: what a command's text is cut into words by.
+fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-#[derive(Default)]
-pub struct Repos { /** root -> file name -> the tracked paths with that name (lower case) */ tracked: HashMap<String, (std::time::Instant, HashMap<String, Vec<String>>)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)> }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root -> how often git failed there, and when last */ fails: HashMap<String, (u32, std::time::Instant)>, retry: std::time::Duration, #[cfg(test)] broken: bool }
+impl Default for Repos {
+    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), #[cfg(test)] broken: false } }
+}
 
 fn git_out(root: &str, args: &[&str]) -> Option<String> {
     let mut c = Command::new("git");
@@ -375,70 +481,96 @@ fn repo_root(dir: &str) -> Option<String> {
 }
 
 impl Repos {
-    /// The files `run` changed that its log line doesn't have: those of the commits it made, and the tracked files it names that were last
-    /// written while it ran. (Written again since: that can't be told any more.) `known` = the changed lines (with their sign) the chat already
-    /// shows for a file, None = all of them: a commit holds everything since the one before, so only its hunks that are mostly new count.
-    pub fn more(&mut self, run: &ShellRun, known: impl Fn(&str) -> Option<HashSet<String>>) -> Vec<ShellFile> {
-        if run.start <= 0.0 || run.end < run.start { return vec![]; }
-        let mut roots: Vec<String> = vec![];
-        for d in command_walk(&run.cmd, &run.cwd, run.tool == "PowerShell").1.iter().rev() { if let Some(r) = repo_root(d) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
-        let mut out: Vec<ShellFile> = vec![];
-        if run.cmd.contains("commit") { for r in &roots { out.extend(self.commits_of(run, r, &known)); } }
-        let text = plain(&run.cmd);
-        let words: HashSet<&str> = text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))).map(|w| w.trim_end_matches('.')).filter(|w| w.contains('.')).collect();
-        if words.is_empty() { return out; }
-        for r in &roots {
-            let tracked = self.tracked(r);
-            for p in words.iter().filter_map(|w| tracked.get(*w)).flatten() {
-                let full = format!("{r}/{p}").replace('/', "\\");
-                if out.iter().chain(&run.files).any(|f| same(&f.path, &full)) || !names(&text, &full) { continue; }
-                let at = std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| crate::util::mtime_ms(&m));
-                if at.is_some_and(|t| t >= run.start && t <= run.end) { out.push(ShellFile { path: full, created: false, patch: Value::Null }); }
-            }
-        }
+    /// git's answer. None = it failed or took too long, just now or less than `retry` ago (then it isn't asked).
+    fn git(&mut self, root: &str, args: &[&str]) -> Option<String> {
+        if self.fails.get(root).is_some_and(|f| f.1.elapsed() < self.retry) { return None; }
+        #[cfg(test)] let out = if self.broken { None } else { git_out(root, args) };
+        #[cfg(not(test))] let out = git_out(root, args);
+        if out.is_none() { let f = self.fails.entry(root.into()).or_insert((0, std::time::Instant::now())); *f = (f.0 + 1, std::time::Instant::now()); }
         out
     }
 
-    fn tracked(&mut self, root: &str) -> &HashMap<String, Vec<String>> {
-        if self.tracked.get(root).is_none_or(|t| t.0.elapsed().as_secs() >= TRACKED_SECS) {
-            let mut m: HashMap<String, Vec<String>> = HashMap::new();
-            for p in git_out(root, &["ls-files", "-z"]).unwrap_or_default().split('\0').filter(|p| !p.is_empty()) { m.entry(p.rsplit('/').next().unwrap_or(p).to_lowercase()).or_default().push(p.to_string()); }
-            self.tracked.insert(root.into(), (std::time::Instant::now(), m));
+    /// The files `run` changed that its log line doesn't have: those of the commits it made, and the tracked files it names that were last
+    /// written while it ran. (Written again since: that can't be told any more.) `known` = the changed lines (with their sign) the chat already
+    /// shows for a file, None = all of them: a commit holds everything since the one before, so only its hunks that are mostly new count.
+    /// None = git didn't answer: ask again later. After `GIVE_UP` failures the answer goes without git's part.
+    pub fn more(&mut self, run: &mut ShellRun, known: impl Fn(&str) -> Option<HashSet<String>>) -> Option<Found> {
+        if run.start <= 0.0 || run.end < run.start { return Some(Found::default()); }
+        let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
+        let mut roots: Vec<String> = vec![];
+        for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
+        let fails = |s: &Repos| roots.iter().filter_map(|r| s.fails.get(r)).map(|f| f.0).sum::<u32>();
+        let first = *run.fails.get_or_insert_with(|| fails(self));
+        let mut out = Found::default();
+        let mut failed = false;
+        let makes: Vec<&str> = named.walk.git.iter().map(String::as_str).filter(|v| matches!(*v, "revert" | "cherry-pick" | "am")).collect();
+        if run.cmd.contains("commit") || !makes.is_empty() { for r in &roots { failed |= self.commits_of(run, r, &makes, &known, &mut out).is_none(); } }
+        let words: HashSet<&str> = named.text.split(|c| !name_char(c)).map(|w| w.trim_end_matches('.')).filter(|w| w.contains('.')).collect();
+        let patterns = named.paths.iter().any(|p| p.contains(['*', '?', '{']));
+        for r in &roots {
+            let Some(tracked) = self.tracked(r) else { failed = true; continue };
+            let by_word = words.iter().filter_map(|w| tracked.by_name.get(*w)).flatten();
+            let odd = tracked.odd.iter().filter(|n| named.text.contains(n.as_str())).filter_map(|n| tracked.by_name.get(n)).flatten();
+            let by_pattern = tracked.by_name.values().flatten().filter(|p| patterns && { let f = plain(&format!("{r}/{p}")); named.paths.iter().any(|x| pattern(x, &f)) });
+            for p in by_word.chain(odd).chain(by_pattern) {
+                let full = format!("{r}/{p}").replace('/', "\\");
+                if out.files.iter().chain(&run.files).any(|f| same(&f.path, &full)) || !named.has(&full) { continue; }
+                let at = std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| crate::util::mtime_ms(&m));
+                if at.is_some_and(|t| t >= run.start && t <= run.end) { out.files.push(ShellFile { path: full, created: false, patch: Value::Null }); }
+            }
         }
-        &self.tracked[root].1
+        (!failed || fails(self) - first >= GIVE_UP).then_some(out)
     }
 
-    /// The commits `run` made in `root`: made while it ran, with the message in the command. A message that isn't there (`-F file`, `--amend`)
-    /// counts when it was the only commit made here meanwhile and the output names it.
-    fn commits_of(&mut self, run: &ShellRun, root: &str, known: &impl Fn(&str) -> Option<HashSet<String>>) -> Vec<ShellFile> {
+    fn tracked(&mut self, root: &str) -> Option<&Tracked> {
+        if self.tracked.get(root).is_none_or(|t| t.0.elapsed().as_secs() >= TRACKED_SECS) {
+            let mut t = Tracked::default();
+            for p in self.git(root, &["ls-files", "-z"])?.split('\0').filter(|p| !p.is_empty()) { t.by_name.entry(p.rsplit('/').next().unwrap_or(p).to_lowercase()).or_default().push(p.to_string()); }
+            t.odd = t.by_name.keys().filter(|n| !n.contains('.') || !n.chars().all(name_char)).cloned().collect();
+            self.tracked.insert(root.into(), (std::time::Instant::now(), t));
+        }
+        Some(&self.tracked[root].1)
+    }
+
+    /// Adds the commits `run` made in `root`: made while it ran, with the message in the command, or by its `git revert`, `cherry-pick` or `am`
+    /// (`makes`: they write their own). A message that isn't there (`-F file`, `--amend`) counts when it was the only commit made here meanwhile
+    /// and the output names it. None = git didn't answer; what is known without it is in `out`.
+    fn commits_of(&mut self, run: &ShellRun, root: &str, makes: &[&str], known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
         if self.made.get(root).is_none_or(|m| m.0 <= run.end + 1000.0) {
             let at = crate::util::now_ms();
             // The reflog is this worktree's own, and still has what was amended or rebased since.
-            let log = git_out(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x1e%h%x1f%ct%x1f%s"]).unwrap_or_default();
-            let made = log.split('\x1e').filter_map(|rec| {
+            let log = self.git(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x1e%h%x1f%ct%x1f%gs%x1f%s"])?;
+            let mut made: Vec<Made> = vec![];
+            let mut place: HashMap<String, usize> = HashMap::new();
+            for rec in log.split('\x1e') {
                 let mut l = rec.lines();
-                let mut h = l.next()?.splitn(3, '\x1f');
-                let sha = h.next()?.to_string();
-                let made_at = h.next()?.parse::<f64>().ok()? * 1000.0;
-                Some(Made { sha, at: made_at, subject: h.next()?.to_string(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() })
-            }).collect();
+                let h: Vec<&str> = l.next().unwrap_or("").splitn(4, '\x1f').collect();
+                let [sha, when, how, subject] = h[..] else { continue };
+                let Ok(when) = when.parse::<f64>() else { continue };
+                // (A checkout or reset to a commit is an entry of it too.)
+                if let Some(&i) = place.get(sha) { made[i].how.push('\n'); made[i].how.push_str(how); continue; }
+                place.insert(sha.into(), made.len());
+                made.push(Made { sha: sha.into(), at: when * 1000.0, how: how.into(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
+            }
             self.made.insert(root.into(), (at, made));
         }
-        let mut seen = HashSet::new();
-        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end && seen.insert(&m.sha)).collect();
-        let bare = |s: &str| s.replace(['\\', '`'], "");
-        let cmd = bare(&run.cmd);
-        let mut mine: Vec<&Made> = meanwhile.iter().copied().filter(|m| !m.subject.is_empty() && cmd.contains(&bare(&m.subject))).collect();
+        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end).collect();
+        let by_itself = |m: &Made| m.how.lines().any(|h| makes.iter().any(|v| h.strip_prefix(v).is_some_and(|r| r.starts_with([':', ' ']))));
+        let mut mine: Vec<&Made> = meanwhile.iter().copied().filter(|m| by_itself(m) || says(&run.cmd, &m.subject)).collect();
         if mine.is_empty() && meanwhile.len() == 1 && run.out.contains(&meanwhile[0].sha) { mine = meanwhile; }
-        let mut out: Vec<ShellFile> = vec![];
+        let mine: Vec<Made> = mine.into_iter().cloned().collect();
+        let mut answered = true;
         for m in mine {
             let full = |f: &str| format!("{root}/{f}").replace('/', "\\");
-            let new: Vec<(&String, HashSet<String>)> = m.files.iter().filter_map(|f| Some((f, known(&full(f))?))).take(COMMIT_FILES).collect();
+            out.rest.extend(m.files.iter().skip(COMMIT_FILES).map(|f| full(f)));
+            let new: Vec<(&String, HashSet<String>)> = m.files.iter().take(COMMIT_FILES).filter_map(|f| Some((f, known(&full(f))?))).collect();
             if new.is_empty() { continue; }
             let specs: Vec<String> = new.iter().map(|(f, _)| format!(":(top,literal){f}")).collect();
             let mut args = vec!["show", "--no-color", "--no-ext-diff", "--no-renames", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/", "--format=", &m.sha, "--"];
             args.extend(specs.iter().map(String::as_str));
-            let mut diffs = patches(&git_out(root, &args).unwrap_or_default());
+            let shown = self.git(root, &args);
+            answered &= shown.is_some();
+            let mut diffs = patches(&shown.unwrap_or_default());
             for (f, had) in new {
                 let (created, mut patch) = diffs.remove(f).unwrap_or_default();
                 // Most of its lines are new: a hunk that only touches up what is already shown would count it all twice.
@@ -449,11 +581,27 @@ impl Repos {
                 };
                 // (No hunks: a binary file.)
                 match patch.as_array_mut() { Some(h) => { if !had.is_empty() { h.retain(fresh); } if h.is_empty() { continue; } } None => if !had.is_empty() { continue; } }
-                out.push(ShellFile { path: full(f), created, patch });
+                out.files.push(ShellFile { path: full(f), created, patch });
             }
         }
-        out
+        answered.then_some(())
     }
+}
+
+/// Does a command give `subject` as a commit message: a whole line of it (a heredoc's, a `\n` in a string's), or all of a quoted text's first
+/// line? Not somewhere inside other text: `fix` is in many a command.
+fn says(cmd: &str, subject: &str) -> bool {
+    let bare = |s: &str| s.replace(['\\', '`'], "");
+    let want = bare(subject);
+    if want.trim().is_empty() { return false; }
+    let hit = |text: &str| text.match_indices(want.as_str()).any(|(i, _)| {
+        let (before, after) = (text[..i].trim_end_matches([' ', '\t']), text[i + want.len()..].trim_start_matches([' ', '\t', '\r']));
+        let quote = before.ends_with(['"', '\'']);
+        // `-m fix`, `-mfix`, `--message=fix`: no quotes, one word.
+        let bare_word = before.rsplit(char::is_whitespace).next().is_some_and(|w| w == "--message=" || w == "--message" || w.starts_with('-') && !w.starts_with("--") && w.ends_with('m'));
+        (before.is_empty() || before.ends_with('\n') || quote || bare_word) && (after.is_empty() || after.starts_with(['\n', '"', '\'']) || bare_word && (after.len() < text.len() - i - want.len() || after.starts_with([';', '&', '|', ')'])))
+    });
+    hit(&bare(cmd)) || hit(&bare(&cmd.replace("\\n", "\n")))
 }
 
 /// The files of a `git diff` text: path -> (is it new, its hunks as a `structuredPatch`).
@@ -654,7 +802,7 @@ mod tests {
             "another folder's a.rs and notes.md are other chats' files");
         assert_eq!((e[0].tool_id.as_str(), e[0].tool.as_str(), e[0].state, e[0].secs(), e[0].hunks[0].new_start), ("t1", "Bash", crate::code::State::Done, Some(2.5), 8));
         let mut touched = vec!["src/ui/a.rs".to_string()];
-        add_shell_edits(&mut touched, &e, "d:/proj");
+        add_shell_paths(&mut touched, &e.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), "d:/proj");
         assert_eq!(touched, ["src/ui/a.rs", "docs/new.md", "tools/far.py"]);
         // The line written twice, an `unavailable` record, a shape nobody knows, a failed command: nothing (more).
         l.extend(l.clone());
@@ -684,9 +832,21 @@ mod tests {
     #[test]
     fn a_command_names_a_file() {
         let p = "F:\\My Game\\src\\Back\\mod.rs";
-        for t in ["sed -i s/a/b/ src/back/mod.rs", "f = 'F:\\\\My Game\\\\src\\\\back\\\\mod.rs'", "\"/f/My Game/src/Back/mod.rs\"", "cd src/ui; x ../back/mod.rs", "cd src/back && x mod.rs.", "x $D/mod.rs", "x \"${D}/mod.rs\"", "x \"$(pwd)/mod.rs\"", "x ../mod.rs"] { assert!(names(&plain(t), p), "{t}"); }
-        for t in ["x src/ui/mod.rs", "x my-mod.rs", "x mod.rs.bak", "x mod.rsx", "x other/back/mod.rs", "x feedback/mod.rs", "cargo build"] { assert!(!names(&plain(t), p), "{t}"); }
+        let names = |cmd: &str, path: &str| Named::new(cmd, "F:\\My Game", false).has(path);
+        for t in ["sed -i s/a/b/ src/back/mod.rs", "f = 'F:\\\\My Game\\\\src\\\\back\\\\mod.rs'", "\"/f/My Game/src/Back/mod.rs\"", "cd src/ui; x ../back/mod.rs", "cd src/back && x mod.rs.", "x $D/mod.rs", "x \"${D}/mod.rs\"", "x \"$(pwd)/mod.rs\"", "cd src/back/sub; x ../mod.rs", "x ./src/back/mod.rs",
+            "cd src/ui; cd ../back; x mod.rs", "for f in ('mod.rs', 'b.rs'): fix('src/back/' + f)", "sed -i s/a/b/ src/*/mod.rs", "sed -i s/a/b/ src/back/*.rs", "cd src && rm {back,ui}/mod.rs"] { assert!(names(t, p), "{t}"); }
+        for t in ["x src/ui/mod.rs", "x my-mod.rs", "x mod.rs.bak", "x mod.rsx", "x other/back/mod.rs", "x feedback/mod.rs", "cargo build",
+            "x mod.rs", "cd src/ui; x mod.rs", "x ../mod.rs", "x src/back.rs mod.rs", "grep x src/back/*.rs", "sed -i s/a/b/ src/*.rs"] { assert!(!names(t, p), "{t}"); }
         assert!(!names("cargo build", "F:\\My Game\\build") && names("x out/build", "F:\\My Game\\out\\build"));
+        assert!(names("open('build', 'w')", "F:\\My Game\\build") && names("echo x >> build", "F:\\My Game\\build") && names("fix Makefile", "F:\\My Game\\Makefile"));
+        for t in ["x 'docs/my notes+[1].md'", "x docs/my\\ notes+\\[1\\].md", "x 'docs\\my notes+[1].md'"] { assert!(names(t, "F:\\My Game\\docs\\My Notes+[1].md"), "{t}"); }
+    }
+
+    #[test]
+    fn a_command_gives_a_message() {
+        for (c, s) in [("git commit -m \"fix\"", "fix"), ("git commit -qm 'fix' && git push", "fix"), ("git commit -m fix; ls", "fix"), ("git commit --message=fix", "fix"), ("git commit -m \"feat: \\\"both\\\" files\"", "feat: \"both\" files"),
+            ("git commit -m \"$(cat <<'EOF'\nfix: `x`\n\nbody\nEOF\n)\"", "fix: `x`"), ("printf 'fix: a\\n\\nbody' | git commit -F -", "fix: a"), ("git commit -m 'fix: a\nbody'", "fix: a"), ("git commit -m 'fix: src\\new.rs'", "fix: src\\new.rs")] { assert!(says(c, s), "{c}"); }
+        for c in ["git commit -m 'fix: the save'", "git commit -m 'docs: fix'", "python fix.py && git commit -m docs", "git commit -m 'docs: y\n\nfix the rest'", "./fix; git commit -F msg", "git commit -m \"fix the 'save' button\""] { assert!(!says(c, "fix"), "{c}"); }
     }
 
     #[test]
@@ -747,6 +907,112 @@ mod tests {
         feed(&mut p, bash("t4", &root, "git commit -qaF msg.txt", [&t(11), &t(13)], "", Value::Null));
         assert!(!p.look(&mut repos, LONG), "no word of whose commit it was");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A repo in the temp folder with one commit at 10:00, for the two tests below.
+    struct Repo { dir: std::path::PathBuf, root: String }
+    impl Repo {
+        fn new(tag: &str, files: &[&str]) -> Repo {
+            let dir = std::env::temp_dir().join(format!("catz-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let r = Repo { root: dir.to_string_lossy().into_owned(), dir };
+            for f in files { r.put(f, "one\n", 0); }
+            r.git(&["init", "-q"], 0); r.git(&["add", "."], 0); r.git(&["commit", "-qm", "start"], 0);
+            r
+        }
+        fn at(m: u32) -> String { format!("2026-12-14T10:{m:02}:00Z") }
+        fn git(&self, a: &[&str], m: u32) {
+            let o = Command::new("git").current_dir(&self.dir).env("GIT_AUTHOR_DATE", Self::at(m)).env("GIT_COMMITTER_DATE", Self::at(m)).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=none"]).args(a).output().unwrap();
+            assert!(o.status.success(), "{a:?} {}", String::from_utf8_lossy(&o.stderr));
+        }
+        fn put(&self, f: &str, t: &str, m: u32) {
+            let p = self.dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, t).unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(crate::util::parse_iso(&Self::at(m)).unwrap() as u64);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+        }
+        fn run(&self, p: &mut crate::code::Parser, id: &str, cmd: &str, from: u32, to: u32) { for e in bash(id, &self.root, cmd, [&Self::at(from), &Self::at(to)], "", Value::Null) { p.feed(&e); } }
+        /// The files the call `id` shows.
+        fn of(&self, p: &crate::code::Parser, id: &str) -> Vec<String> { let mut v: Vec<_> = p.edits.iter().filter(|e| e.tool_id == id).map(|e| crate::code::short_path(&e.path, &self.root)).collect(); v.sort(); v }
+    }
+    impl Drop for Repo { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+
+    #[test]
+    fn git_that_fails_is_asked_again() {
+        let r = Repo::new("shell-retry", &["a.rs"]);
+        r.put("a.rs", "two\n", 2); r.git(&["commit", "-qam", "fix: a"], 3);
+        let mut repos = Repos { broken: true, retry: std::time::Duration::ZERO, ..Default::default() };
+        let mut p = crate::code::Parser::default();
+        r.run(&mut p, "t1", "fix a.rs; git commit -qam 'fix: a'", 1, 4);
+        assert!(!p.look(&mut repos, LONG), "no answer: it waits");
+        repos.broken = false;
+        assert!(p.look(&mut repos, LONG));
+        assert_eq!(r.of(&p, "t1"), ["a.rs"]);
+        // A git that never answers holds a command only for a few failures; one that just failed isn't asked at once.
+        let mut repos = Repos { broken: true, ..Default::default() };
+        r.run(&mut p, "t2", "git commit -qam 'fix: a'", 1, 4);
+        for _ in 0..9 { p.look(&mut repos, LONG); }
+        assert_eq!(repos.fails.values().map(|f| f.0).collect::<Vec<_>>(), [1]);
+        repos.retry = std::time::Duration::ZERO;
+        for _ in 0..3 { p.look(&mut repos, LONG); }
+        repos.broken = false;
+        assert!(!p.look(&mut repos, LONG) && r.of(&p, "t2").is_empty(), "given up");
+    }
+
+    #[test]
+    fn odd_names_patterns_reverts_and_background_commands() {
+        let odd = ["Makefile", "docs/My Notes+[1].md", "src/ui/a.rs", "src/ui/b.rs", "src/a.rs"];
+        let r = Repo::new("shell-odd", &odd);
+        let (mut repos, mut p) = (Repos::default(), crate::code::Parser::default());
+        for f in odd { r.put(f, "two\n", 2); }
+        r.run(&mut p, "t1", "python fix.py Makefile 'docs/My Notes+[1].md'", 1, 3);
+        r.run(&mut p, "t2", "sed -i s/one/two/ src/ui/*.rs", 1, 3);
+        p.look(&mut repos, LONG);
+        assert_eq!((r.of(&p, "t1"), r.of(&p, "t2")), (vec!["Makefile".to_string(), "docs/My Notes+[1].md".into()], vec!["src/ui/a.rs".to_string(), "src/ui/b.rs".into()]));
+
+        // `git revert` and `cherry-pick` write their own message; another chat's commit meanwhile has none of theirs.
+        r.git(&["commit", "-qam", "all two"], 4); r.git(&["revert", "--no-edit", "HEAD"], 6);
+        r.put("src/a.rs", "other\n", 6); r.git(&["commit", "-qam", "fix"], 6);
+        r.run(&mut p, "t3", "git revert --no-edit HEAD # fix", 5, 7);
+        p.look(&mut Repos::default(), LONG);
+        assert_eq!(r.of(&p, "t3").len(), odd.len());
+        assert!(!p.edits.iter().any(|e| e.tool_id == "t3" && e.hunks.iter().flat_map(|h| &h.lines).any(|l| l == "+other")));
+        r.git(&["checkout", "-q", "-b", "side", "HEAD~3"], 7); r.git(&["cherry-pick", "HEAD@{1}"], 8);
+        r.run(&mut p, "t4", "git cherry-pick main", 8, 9);
+        p.look(&mut Repos::default(), LONG);
+        assert_eq!(r.of(&p, "t4"), ["src/a.rs"]);
+
+        // A background command is looked at when it is over: its result comes as it starts. A stopped one (a server) isn't.
+        let launch = |p: &mut crate::code::Parser, id: &str, cmd: &str| { let mut l = bash(id, &r.root, cmd, [&Repo::at(10), &Repo::at(10)], "", Value::Null); l[1]["toolUseResult"]["backgroundTaskId"] = json!("b1"); for e in &l { p.feed(e); } };
+        let note = |id: &str, status: &str| json!({"type":"queue-operation","operation":"enqueue","timestamp":Repo::at(20),"content":format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{id}</tool-use-id>\n<status>{status}</status>\n</task-notification>")}).to_string();
+        launch(&mut p, "t5", "python slow.py src/a.rs"); launch(&mut p, "t6", "serve src/ui/a.rs");
+        r.put("src/a.rs", "late\n", 15); r.put("src/ui/a.rs", "late\n", 15);
+        assert!(!p.look(&mut Repos::default(), LONG));
+        for l in [note("t5", "completed"), note("t5", "completed"), note("t6", "killed")] { p.feed_jsonl(&l); }
+        assert!(p.look(&mut Repos::default(), LONG));
+        assert_eq!((r.of(&p, "t5"), r.of(&p, "t6")), (vec!["src/a.rs".to_string()], vec![]));
+    }
+
+    #[test]
+    fn a_big_commit_names_its_other_files_and_drops_no_edit() {
+        use crate::code::{Parser, KEEP_EDITS};
+        let names: Vec<String> = (0..COMMIT_FILES + 7).map(|i| format!("d/f{i:03}.rs")).collect();
+        let r = Repo::new("shell-big", &["a.rs"]);
+        for f in &names { r.put(f, "x\n", 2); }
+        r.git(&["add", "."], 3); r.git(&["commit", "-qm", "feat: many"], 3);
+        let mut p = Parser::default();
+        for i in 0..KEEP_EDITS { p.feed(&json!({"type":"assistant","timestamp":Repo::at(1),"message":{"content":[{"type":"tool_use","id":format!("e{i}"),"name":"Edit","input":{"file_path":format!("{}\\a.rs", r.root),"old_string":"a","new_string":"b"}}]}})); }
+        r.run(&mut p, "t1", "git commit -m 'feat: many'", 2, 4);
+        assert!(p.look(&mut Repos::default(), LONG));
+        p.trim();
+        assert_eq!((p.edits.iter().filter(|e| e.tool == "Edit").count(), r.of(&p, "t1").len(), p.touched.len()), (KEEP_EDITS, COMMIT_FILES, names.len()));
+        let last = p.edits.iter().rfind(|e| e.tool_id == "t1").unwrap();
+        assert!(last.rest == 7 && last.hunks.last().unwrap().lines[0].contains("7 more files") && last.counts() == (1, 0));
+        let mut out = vec!["d/f000.rs".to_string()];
+        add_shell_paths(&mut out, &p.touched, &r.root);
+        assert_eq!(out.len(), names.len());
     }
 
     #[test]

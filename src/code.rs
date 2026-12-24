@@ -6,7 +6,8 @@
 use crate::changes::{ShellFile, ShellRun, Shells};
 use serde_json::Value;
 
-/// Edits kept per chat (the newest), and lines kept per edit (a huge Write keeps its start).
+/// Edits kept per chat (the newest; the edit tools' and the shell's each have this many, so a commit's files push out no Edit), and lines kept per
+/// edit (a huge Write keeps its start).
 pub const KEEP_EDITS: usize = 300;
 pub const KEEP_LINES: usize = 3000;
 
@@ -33,6 +34,8 @@ pub struct Edit {
     pub state: State,
     /// The error text of a failed call (first line).
     pub error: String,
+    /// Further files the same command changed that aren't listed (a commit past `changes::COMMIT_FILES`; the last hunk says so).
+    pub rest: usize,
 }
 
 impl Edit {
@@ -107,7 +110,7 @@ fn from_patch(p: &Value) -> Option<(Vec<Hunk>, usize)> {
 /// Could this transcript line hold an edit call or its result? Cheap text test before parsing JSON.
 fn wanted(line: &str) -> bool {
     line.contains("\"tool_use\"") && ["\"name\":\"Write\"", "\"name\":\"Edit\"", "\"name\":\"MultiEdit\"", "\"name\":\"NotebookEdit\"", "\"name\":\"Bash\"", "\"name\":\"PowerShell\""].iter().any(|n| line.contains(n))
-        || line.contains("\"tool_result\"")
+        || line.contains("\"tool_result\"") || line.contains("<task-notification")
 }
 
 /// What stands in for the lines of a file the shell changed when nobody logged them (a context line: it counts as none).
@@ -117,13 +120,13 @@ const NO_LINES: &str = " (changed by a shell command; its lines weren't logged)"
 fn shell_edit(run: &ShellRun, f: ShellFile) -> Edit {
     let (hunks, cut) = from_patch(&f.patch).unwrap_or_else(|| (vec![Hunk { lines: vec![NO_LINES.into()], ..Default::default() }], 0));
     let at = |t: f64| (t > 0.0).then_some(t);
-    Edit { tool_id: run.id.clone(), tool: run.tool.clone(), path: f.path, hunks, created: f.created, cut, ts_start: at(run.start), ts_end: at(run.end), state: State::Done, error: String::new() }
+    Edit { tool_id: run.id.clone(), tool: run.tool.clone(), path: f.path, hunks, created: f.created, cut, ts_start: at(run.start), ts_end: at(run.end), state: State::Done, error: String::new(), rest: 0 }
 }
 
 /// [`parse_lines`] a piece at a time, for a transcript that grows: each pass reads only what was appended. `edits` is shared
 /// (`Arc`): a piece without edit lines leaves it alone, and a change copies it only while someone else still holds the old one.
 #[derive(Default)]
-pub struct Parser { pub edits: std::sync::Arc<Vec<Edit>>, by_id: std::collections::HashMap<String, usize>, shells: Shells, /** finished shell commands `look` hasn't seen */ runs: Vec<ShellRun> }
+pub struct Parser { pub edits: std::sync::Arc<Vec<Edit>>, /** every file the shell changed (full paths, first seen first), also those `trim` dropped or a big commit didn't list */ pub touched: std::sync::Arc<Vec<String>>, had: std::collections::HashSet<String>, by_id: std::collections::HashMap<String, usize>, shells: Shells, /** finished shell commands `look` hasn't seen */ runs: Vec<ShellRun> }
 
 impl Parser {
     /// One transcript line, in file order. True when an edit was added or changed.
@@ -132,6 +135,7 @@ impl Parser {
         let mut changed = false;
         let ts = s(e, "timestamp").and_then(crate::util::parse_iso);
         let content = e["message"]["content"].as_array();
+        self.runs.extend(self.shells.ended(e));
         match s(e, "type") {
             Some("assistant") => for c in content.into_iter().flatten() {
                 if s(c, "type") != Some("tool_use") { continue; }
@@ -143,7 +147,7 @@ impl Parser {
                 let (hunks, cut) = from_input(name, inp);
                 let path = s(inp, "file_path").or_else(|| s(inp, "notebook_path")).unwrap_or("").to_string();
                 self.by_id.insert(id.clone(), self.edits.len());
-                std::sync::Arc::make_mut(&mut self.edits).push(Edit { tool_id: id, tool: name.into(), path, hunks, created: false, cut, ts_start: ts, ts_end: None, state: State::Running, error: String::new() });
+                std::sync::Arc::make_mut(&mut self.edits).push(Edit { tool_id: id, tool: name.into(), path, hunks, created: false, cut, ts_start: ts, ts_end: None, state: State::Running, error: String::new(), rest: 0 });
                 changed = true;
             },
             Some("user") => for c in content.into_iter().flatten() {
@@ -151,8 +155,9 @@ impl Parser {
                 if let Some(mut run) = self.shells.result(e, c) {
                     // (The run waits for `look`, which needs the paths, not the lines.)
                     let files: Vec<ShellFile> = run.files.iter_mut().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: f.patch.take() }).collect();
+                    self.touch(files.iter().map(|f| f.path.as_str()));
                     if !files.is_empty() { changed = true; std::sync::Arc::make_mut(&mut self.edits).extend(files.into_iter().map(|f| shell_edit(&run, f))); }
-                    self.runs.push(run);
+                    if !run.background { self.runs.push(run); }
                     continue;
                 }
                 let Some(&i) = s(c, "tool_use_id").and_then(|id| self.by_id.get(id)) else { continue };
@@ -183,28 +188,43 @@ impl Parser {
         changed
     }
 
+    /// Add to `touched`.
+    fn touch<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        for p in paths { if self.had.insert(crate::util::norm_path(p)) { std::sync::Arc::make_mut(&mut self.touched).push(p.to_string()); } }
+    }
+
     /// Ask disk and git about the shell commands fed since the last call (`Repos::more`): the log often misses what they changed. Runs git and
-    /// waits: once `time` is up the rest is left for the next call. True when an edit was added.
+    /// waits: once `time` is up the rest is left for the next call, and so is a command git gave no answer on. True when an edit or a path was added.
     pub fn look(&mut self, repos: &mut crate::changes::Repos, time: std::time::Duration) -> bool {
         let from = std::time::Instant::now();
         let key = crate::util::norm_path;
         let mut new: Vec<Edit> = vec![];
+        let (mut waiting, mut rest) = (vec![], vec![]);
         let mut runs = std::mem::take(&mut self.runs).into_iter();
         while from.elapsed() < time {
-            let Some(run) = runs.next() else { break };
+            let Some(mut run) = runs.next() else { break };
+            let end = run.end;
             let known = |p: &str| {
                 let mut lines = std::collections::HashSet::new();
-                for e in self.edits.iter().chain(&new).filter(|e| e.state == State::Done && e.ts_start.unwrap_or(0.0) <= run.end && key(&e.path) == key(p)) {
+                for e in self.edits.iter().chain(&new).filter(|e| e.state == State::Done && e.ts_start.unwrap_or(0.0) <= end && key(&e.path) == key(p)) {
                     if e.cut > 0 { return None; } // not all of its lines are here to compare with
                     lines.extend(e.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.starts_with(['+', '-'])).cloned());
                 }
                 Some(lines)
             };
-            let more = repos.more(&run, known);
-            new.extend(more.into_iter().map(|f| shell_edit(&run, f)));
+            let Some(mut more) = repos.more(&mut run, known) else { waiting.push(run); continue };
+            // A file the chat's own Edit wrote while a background command ran isn't that command's.
+            more.files.retain(|f| !(f.patch.is_null() && self.edits.iter().any(|e| is_edit_tool(&e.tool) && e.ts_start.is_some_and(|t| t >= run.start && t <= run.end) && key(&e.path) == key(&f.path))));
+            let mut left = more.rest.len();
+            if left > 0 && more.files.is_empty() { left -= 1; more.files.push(ShellFile { path: more.rest[0].clone(), created: false, patch: Value::Null }); }
+            new.extend(more.files.into_iter().map(|f| shell_edit(&run, f)));
+            if left > 0 { if let Some(e) = new.last_mut() { e.rest = left; e.hunks.push(Hunk { lines: vec![format!(" ({left} more files of this commit aren't listed)")], ..Default::default() }); } }
+            rest.extend(more.rest);
         }
-        self.runs = runs.collect();
-        if new.is_empty() { return false; }
+        self.runs = waiting.into_iter().chain(runs).collect();
+        let had = self.touched.len();
+        self.touch(new.iter().map(|e| e.path.as_str()).chain(rest.iter().map(String::as_str)));
+        if new.is_empty() { return self.touched.len() > had; }
         let v = std::sync::Arc::make_mut(&mut self.edits);
         v.extend(new);
         v.sort_by(|a, b| a.ts_start.unwrap_or(0.0).total_cmp(&b.ts_start.unwrap_or(0.0)));
@@ -214,11 +234,12 @@ impl Parser {
 
     fn index(&mut self) { self.by_id = self.edits.iter().enumerate().filter(|(_, e)| is_edit_tool(&e.tool)).map(|(i, e)| (e.tool_id.clone(), i)).collect(); }
 
-    /// Keep the newest `KEEP_EDITS`, the lookup cut to match. True when something was dropped.
+    /// Keep the newest `KEEP_EDITS` of the edit tools and as many of the shell, the lookup cut to match. True when something was dropped.
     pub fn trim(&mut self) -> bool {
-        if self.edits.len() <= KEEP_EDITS { return false; }
-        let v = std::sync::Arc::make_mut(&mut self.edits);
-        v.drain(..v.len() - KEEP_EDITS);
+        let shell = self.edits.iter().filter(|e| crate::changes::is_shell(&e.tool)).count();
+        let mut over = [(self.edits.len() - shell).saturating_sub(KEEP_EDITS), shell.saturating_sub(KEEP_EDITS)];
+        if over == [0, 0] { return false; }
+        std::sync::Arc::make_mut(&mut self.edits).retain(|e| { let n = &mut over[crate::changes::is_shell(&e.tool) as usize]; if *n > 0 { *n -= 1; false } else { true } });
         self.index();
         true
     }
@@ -226,7 +247,7 @@ impl Parser {
     pub fn into_edits(mut self) -> Vec<Edit> { self.trim(); std::sync::Arc::try_unwrap(self.edits).unwrap_or_else(|a| (*a).clone()) }
 }
 
-/// The edits in transcript lines (file order), oldest first, at most `KEEP_EDITS`.
+/// The edits in transcript lines (file order), oldest first, at most `KEEP_EDITS` of a kind.
 pub fn parse_lines(lines: &[Value]) -> Vec<Edit> {
     let mut p = Parser::default();
     for e in lines { p.feed(e); }

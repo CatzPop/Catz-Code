@@ -691,6 +691,7 @@ impl Backend {
         let mut repos = REPOS.lock().unwrap();
         let mut parsed = std::mem::take(&mut *self.code_parsed.lock().unwrap());
         let mut out: HashMap<String, Arc<Vec<crate::code::Edit>>> = HashMap::new();
+        let mut shell: HashMap<String, Arc<Vec<String>>> = HashMap::new();
         let mut kept: HashSet<String> = HashSet::new();
         for (id, _) in ids {
             if self.quitting.load(Ordering::Relaxed) { return; }
@@ -701,21 +702,27 @@ impl Backend {
             st.update(&path, "", 8 * 1024 * 1024, |p: &mut crate::code::Parser, text| { changed |= p.feed_jsonl(text); });
             if changed { st.p.trim(); }
             if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); }
+            if !st.p.touched.is_empty() { shell.insert(id.clone(), st.p.touched.clone()); }
         }
         parsed.retain(|k, _| kept.contains(k));
         // After a start git can take long on a cold disk: what the log has shows at once, the rest comes with this and the next passes.
-        self.code_publish(out.clone());
+        self.code_publish(out.clone(), shell.clone());
         let (from, budget) = (Instant::now(), Duration::from_secs(1));
         let mut more = false;
         for (id, st) in &mut parsed {
             if self.quitting.load(Ordering::Relaxed) { return; }
-            if st.p.look(&mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); out.insert(id.clone(), st.p.edits.clone()); more = true; }
+            if st.p.look(&mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); } shell.insert(id.clone(), st.p.touched.clone()); more = true; }
         }
         *self.code_parsed.lock().unwrap() = parsed;
-        if more { self.code_publish(out); }
+        if more { self.code_publish(out, shell); }
     }
 
-    fn code_publish(&self, out: HashMap<String, Arc<Vec<crate::code::Edit>>>) {
+    /// The files a chat's shell commands changed, as far as the last `code_tick` knows.
+    pub(super) fn shell_files(&self, id: &str) -> Arc<Vec<String>> { self.shell_out.lock().unwrap().get(id).cloned().unwrap_or_default() }
+
+    fn code_publish(&self, out: HashMap<String, Arc<Vec<crate::code::Edit>>>, shell: HashMap<String, Arc<Vec<String>>>) {
+        // (Before the poke: the feed it rebuilds counts these.)
+        let paths = { let mut g = self.shell_out.lock().unwrap(); let n = |m: &HashMap<String, Arc<Vec<String>>>| m.values().map(|v| v.len()).sum::<usize>(); let ch = n(&g) != n(&shell); *g = shell; ch };
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -724,7 +731,7 @@ impl Backend {
             v.sort(); v.hash(&mut h); h.finish()
         };
         let changed = { let mut g = self.code_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
-        if changed { self.poke(); }
+        if changed || paths { self.poke(); }
     }
 
     /// Refresh `live_code` from the running chats (no IO; each chat lock held only to copy its view). True when it changed,
@@ -752,7 +759,7 @@ impl Backend {
         true
     }
 
-    /// Refresh `changes_out`: the files each live or recent (24 h) chat touched, from its transcript and `code_out`. Own thread: reads files.
+    /// Refresh `changes_out`: the files each live or recent (24 h) chat touched, from its transcript and `shell_out`. Own thread: reads files.
     pub(super) fn changes_tick(&self) {
         let snap = self.snapshot.read().unwrap().clone();
         let now = now_ms();
@@ -761,7 +768,6 @@ impl Backend {
         chats.truncate(40);
         let mut parsed = std::mem::take(&mut *self.changes_parsed.lock().unwrap());
         let mut out: HashMap<String, ChatChanges> = HashMap::new();
-        let code = self.code_out.lock().unwrap().1.clone();
         let mut kept: HashSet<String> = HashSet::new();
         for s in chats {
             if self.quitting.load(Ordering::Relaxed) { return; }
@@ -773,8 +779,7 @@ impl Backend {
             let st = parsed.entry(s.session_id.clone()).or_default();
             // Paths are named from the root: another root reads the transcript again.
             st.update(&path, &root, 8 * 1024 * 1024, |touched: &mut Vec<String>, text| { crate::changes::add_touched_jsonl(touched, text, &root); });
-            // (Kept in `p`: the edit list drops its oldest.)
-            if let Some(edits) = code.get(&s.session_id) { crate::changes::add_shell_edits(&mut st.p, edits, &root); }
+            crate::changes::add_shell_paths(&mut st.p, &self.shell_files(&s.session_id), &root);
             if st.p.is_empty() { continue; }
             let files = s.board_step.filter(|_| !s.board_gone).and_then(|id| snap.boards.iter().find(|(p, _)| same_path(p, &project)).and_then(|(_, b)| b.steps.iter().find(|st| st.id == id)).and_then(|st| st.files.clone()));
             out.insert(s.session_id.clone(), chat_changes(st.p.clone(), files.as_deref()));
@@ -1406,7 +1411,8 @@ impl Backend {
         let sum = self.transcripts.lock().unwrap().summarize(&id, 400, 6000);
         // One piece a build, before the key: `partial` is in it, so a long transcript's feed shows at once with the last full counts and
         // once more when all of it is read, not for every piece.
-        let (stats, more) = self.transcripts.lock().unwrap().stats_step(&id, crate::transcript::STATS_PIECE);
+        let shell = self.shell_files(&id);
+        let (stats, more) = self.transcripts.lock().unwrap().stats_step(&id, crate::transcript::STATS_PIECE, &shell);
         if more { self.live_poke(); }
         let chat = self.chats.get(&id);
         let live = match &chat { Some(c) => c.lock().unwrap().alive, None => self.live_ids.lock().unwrap().contains(&id) };
@@ -1419,7 +1425,7 @@ impl Backend {
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())
             .or(sum.as_ref().and_then(|s| s.model.clone())).or(chat_model).or(session_status_line(&id).and_then(|s| s.model));
-        let key = format!("{id}|{}|{}|{}|{:?}|{}|{}|{}", stats.partial,
+        let key = format!("{id}|{}|{}|{}|{}|{:?}|{}|{}|{}", stats.partial, stats.files_changed,
             sum.as_ref().map_or(0.0, |s| s.mtime), sum.as_ref().map_or(0, |s| s.feed.len()),
             cv.as_ref().map(chat_view_sig),
             subagents.iter().map(|a| format!("{}{}{:?}", a.state, a.mtime, a.last_activity)).collect::<String>(), model.clone().unwrap_or_default(),

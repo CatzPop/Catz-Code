@@ -462,6 +462,8 @@ pub struct Backend {
     /// Code edits per chat, refreshed by their own thread; (hash of what changed, edits), and what was read of each transcript (shares the edits).
     code_out: Mutex<(u64, Arc<HashMap<String, Arc<Vec<crate::code::Edit>>>>)>,
     code_parsed: Mutex<HashMap<String, TailState<crate::code::Parser>>>,
+    /// Every file each chat's shell commands changed (`code::Parser::touched`), also those whose edits `code_out` no longer has.
+    shell_out: Mutex<HashMap<String, Arc<Vec<String>>>>,
     /// The tool call each running chat is writing right now (`chat::LiveTool::view`), refreshed on every poke; the Code tab streams it.
     live_code: Mutex<Arc<HashMap<String, crate::chat::LiveView>>>,
     /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
@@ -562,6 +564,7 @@ impl Backend {
             console_parsed: Mutex::new(HashMap::new()),
             code_out: Mutex::new((0, Arc::new(HashMap::new()))),
             code_parsed: Mutex::new(HashMap::new()),
+            shell_out: Mutex::new(HashMap::new()),
             live_code: Mutex::new(Arc::new(HashMap::new())),
             changes_out: Mutex::new((0, Arc::new(HashMap::new()))),
             changes_parsed: Mutex::new(HashMap::new()),
@@ -765,8 +768,9 @@ impl Backend {
     /// What a chat did over its whole session (the PC header's facts), for the phone. Incremental, like the PC's.
     /// A long transcript's first read goes piece by piece, so the state pass and the open chats get `transcripts` in between.
     pub fn phone_stats(&self, id: &str) -> crate::transcript::Stats {
+        let shell = self.shell_files(id);
         loop {
-            let (stats, more) = self.transcripts.lock().unwrap().stats_step(id, crate::transcript::STATS_PIECE);
+            let (stats, more) = self.transcripts.lock().unwrap().stats_step(id, crate::transcript::STATS_PIECE, &shell);
             if !more { return stats; }
             std::thread::sleep(Duration::from_millis(1)); // the lock isn't fair: taken again at once, nobody waiting would get it
         }
@@ -1236,6 +1240,7 @@ mod tests {
         use super::board_ops::{changed_fact, heading_fact};
         assert!(heading_fact(crate::board::Status::Working).contains("as expected") && !heading_fact(crate::board::Status::Working).contains("in progress"));
         assert!(changed_fact("", 0).contains("none seen") && changed_fact("", 0).contains("not seen") && changed_fact("src/a.rs", 1).ends_with(": src/a.rs"));
+        for n in [0, 1] { assert!(changed_fact("src/a.rs", n).contains("through the shell") && changed_fact("src/a.rs", n).contains("a file missing here is no sign it wasn't changed")); }
         assert!(done_clause_j(&b, 2, true).contains("runs `cargo test` itself") && done_clause_j(&b, 2, true).contains("A reviewer then reads your last message") && !done_clause_j(&b, 2, false).contains("reviewer"));
     }
 

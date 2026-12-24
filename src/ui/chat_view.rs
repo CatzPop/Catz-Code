@@ -782,13 +782,22 @@ pub(super) fn turn_files(feed: &[FeedItem], stats: &crate::transcript::Stats, ed
     if ends.is_empty() { return vec![]; }
     let only = stats.prompts == 1 && ends.len() == 1;
     let shown = feed.iter().filter(|m| m.kind == FeedKind::Tool && tool_cat(&m.text) == ToolCat::Edit).count();
-    let more = edits.len() >= crate::code::KEEP_EDITS || (!only && stats.edits > shown);
+    // (Of the shell's steps only those that changed files say anything: one of them the feed no longer has.)
+    let more = !only && (stats.edits > shown || edits.iter().any(|e| crate::changes::is_shell(&e.tool) && !turn_of.contains_key(e.tool_id.as_str())));
     let mut turns: Vec<TurnFiles> = ends.into_iter().enumerate().map(|(t, end)| TurnFiles { end, id: String::new(), files: vec![], more: more && t == 0 }).collect();
+    // A full list has dropped its oldest: every turn up to the oldest one left may miss some.
+    for shell in [false, true] {
+        let mut of = edits.iter().filter(|e| crate::changes::is_shell(&e.tool) == shell);
+        let Some(oldest) = of.next().filter(|_| of.count() + 1 >= crate::code::KEEP_EDITS) else { continue };
+        let last = turn_of.get(oldest.tool_id.as_str()).copied().unwrap_or(0);
+        for t in &mut turns[..=last] { t.more = true; }
+    }
     for e in edits.iter().filter(|e| e.state == crate::code::State::Done && !e.path.is_empty()) {
         let Some(t) = (if only { Some(0) } else { turn_of.get(e.tool_id.as_str()).copied() }) else { continue };
         let (path, (added, removed)) = (e.path.replace('\\', "/"), e.counts());
         let turn = &mut turns[t];
         turn.id = e.tool_id.clone();
+        turn.more |= e.rest > 0;
         match turn.files.iter_mut().find(|f| f.0.to_lowercase() == path.to_lowercase()) { Some(f) => { f.1 += added; f.2 += removed; } None => turn.files.push((path, added, removed)) }
     }
     turns.retain(|t| !t.files.is_empty());
@@ -906,6 +915,17 @@ mod tests {
         // A full list has dropped edits, also of a chat with one prompt.
         let full: Vec<_> = (0..crate::code::KEEP_EDITS).map(|i| edit(&format!("e{i}"), "a.rs", 1, 0)).collect();
         assert_eq!(n(&turn_files(&[user(), say()], &stats(1, 900), &full)), [(1, format!("e{}", full.len() - 1), 1, true)]);
+    }
+    #[test]
+    fn turn_files_says_more_when_shell_steps_are_gone() {
+        let sh = |id: &str, path: &str| crate::code::Edit { tool: "Bash".into(), ..edit(id, path, 1, 0) };
+        let feed = [tool("b", true), say(), user(), tool("c", true)];
+        let more = |edits: &[crate::code::Edit], prompts| turn_files(&feed, &stats(prompts, 0), edits).iter().map(|t| (t.files.len(), t.more)).collect::<Vec<_>>();
+        assert_eq!(more(&[sh("a", "a.rs"), sh("b", "b.rs"), sh("c", "c.rs")], 3), [(1, true), (1, false)], "the feed no longer has step a");
+        assert_eq!(more(&[sh("b", "b.rs"), sh("c", "c.rs")], 3), [(1, false), (1, false)]);
+        assert_eq!(more(&[sh("b", "b.rs"), crate::code::Edit { rest: 7, ..sh("c", "c.rs") }], 3), [(1, false), (1, true)], "a big commit lists only some of its files");
+        let full: Vec<_> = (0..crate::code::KEEP_EDITS).map(|_| sh("c", "c.rs")).collect();
+        assert_eq!(more(&full, 3), [(1, true)], "a full list lost some of the last turn too");
     }
     #[test]
     fn last_run_stays_open_while_the_turn_runs() {

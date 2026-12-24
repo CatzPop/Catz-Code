@@ -193,6 +193,9 @@ fn read_piece(file: &Path, offset: u64, size: u64, piece: u64) -> Piece {
     Piece::End
 }
 
+/// A file as `StatsAcc` counts it.
+fn file_key(p: &str) -> String { p.to_lowercase().replace('\\', "/") }
+
 impl StatsAcc {
     /// The end is reached: these are the full counts now.
     fn finished(&mut self) -> Stats { self.full = self.st.clone(); self.shown() }
@@ -201,14 +204,13 @@ impl StatsAcc {
     fn add(&mut self, kind: FeedKind, text: &str, ts: f64, file: Option<&str>) {
         let st = &mut self.st;
         if st.first_ts == 0.0 && ts > 0.0 { st.first_ts = ts; }
-        let key = |a: &str| a.to_lowercase().replace('\\', "/");
         match kind {
             FeedKind::User => st.prompts += 1,
             FeedKind::Claude => st.replies += 1,
             FeedKind::Tool => match tool_cat(text) {
                 ToolCat::Command => st.commands += 1,
-                ToolCat::Read => { st.reads += 1; if let Some(f) = file { self.read.insert(key(f)); } }
-                ToolCat::Edit => { st.edits += 1; if let Some(f) = file { self.changed.insert(key(f)); } }
+                ToolCat::Read => { st.reads += 1; if let Some(f) = file { self.read.insert(file_key(f)); } }
+                ToolCat::Edit => { st.edits += 1; if let Some(f) = file { self.changed.insert(file_key(f)); } }
                 ToolCat::Search => st.searches += 1,
                 ToolCat::Web => st.web += 1,
                 ToolCat::Agent => st.agents += 1,
@@ -229,8 +231,8 @@ impl StatsAcc {
                 let arr = m["content"].as_array();
                 let mut counted = false;
                 for c in arr.into_iter().flatten() {
-                    // The files a shell command changed count too, as far as its own log line has them.
-                    for f in self.shells.result(e, c).into_iter().flat_map(|r| r.files) { self.changed.insert(f.path.to_lowercase().replace('\\', "/")); self.st.files_changed = self.changed.len(); }
+                    // The files a shell command changed count too: here those its own log line has, in `stats_step` the rest.
+                    for f in self.shells.result(e, c).into_iter().flat_map(|r| r.files) { self.changed.insert(file_key(&f.path)); self.st.files_changed = self.changed.len(); }
                     if vstr(c, "type") == Some("text") && !is_noise(vstr(c, "text").unwrap_or("")) { self.add(FeedKind::User, "", ts, None); counted = true; }
                 }
                 // An image-only message is still a message from you.
@@ -612,8 +614,19 @@ impl Transcripts {
 
     /// What Claude did over the whole session (for the chat HUD). Reads the file once, then only new bytes: at most `piece` of them a call
     /// (more only for a line longer than that). Returns the counts and whether to call again now for the next piece; until the end is
-    /// reached the counts are `partial`.
-    pub fn stats_step(&mut self, session_id: &str, piece: u64) -> (Stats, bool) {
+    /// reached the counts are `partial`. `shell` = the files the chat's shell commands changed (full paths, `code::Parser::touched`): the log
+    /// line has only some of them, disk and commits the rest; each file counts once.
+    pub fn stats_step(&mut self, session_id: &str, piece: u64, shell: &[String]) -> (Stats, bool) {
+        let (mut st, more) = self.stats_read(session_id, piece);
+        if !st.partial && !shell.is_empty() {
+            let had = self.paths.get(session_id).and_then(|f| self.stats.get(f)).map(|a| &a.changed);
+            let new: HashSet<String> = shell.iter().map(|p| file_key(p)).filter(|p| !had.is_some_and(|h| h.contains(p))).collect();
+            st.files_changed += new.len();
+        }
+        (st, more)
+    }
+
+    fn stats_read(&mut self, session_id: &str, piece: u64) -> (Stats, bool) {
         let Some(file) = self.find(session_id) else { return (Stats::default(), false) };
         let acc = self.stats.entry(file.clone()).or_default();
         acc.used = Some(std::time::Instant::now());
@@ -633,7 +646,7 @@ impl Transcripts {
 
     /// `stats_step` to the end.
     #[cfg(test)]
-    fn stats(&mut self, session_id: &str) -> Stats { loop { let (s, more) = self.stats_step(session_id, STATS_PIECE); if !more { return s; } } }
+    fn stats(&mut self, session_id: &str) -> Stats { loop { let (s, more) = self.stats_step(session_id, STATS_PIECE, &[]); if !more { return s; } } }
 
     /// How many background jobs a session still has running (`BgJobs`), and whether to call again now for the next piece, like
     /// `stats_step`: until then the count is a half one. Counted as of the list's summary (when there is one), so the two agree: a job
@@ -1271,6 +1284,18 @@ mod tests {
         let _ = fs::remove_file(&p);
     }
 
+    /// The head's "N files": the log's and those disk and commits showed, each once.
+    #[test]
+    fn stats_count_the_shells_files() {
+        let p = std::env::temp_dir().join(format!("catz-transcript-shell-{}.jsonl", std::process::id()));
+        fs::write(&p, "{\"type\":\"assistant\",\"message\":{\"id\":\"m\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Edit\",\"input\":{\"file_path\":\"D:\\\\Proj\\\\a.rs\"}}]}}\n").unwrap();
+        let mut t = Transcripts::default();
+        t.paths.insert("s".into(), p.clone());
+        let mut n = |shell: &[&str]| t.stats_step("s", STATS_PIECE, &shell.iter().map(|s| s.to_string()).collect::<Vec<_>>()).0.files_changed;
+        assert_eq!((n(&[]), n(&["d:/proj/A.rs", "D:\\Proj\\b.rs", "D:/Proj/B.rs"]), n(&[])), (1, 2, 1));
+        let _ = fs::remove_file(&p);
+    }
+
     /// `stats_step` in small pieces: no half counts on the way, a line longer than a piece is read whole, a half-written last line
     /// and a file that can't be read end the loop, and later only what was appended is read.
     #[test]
@@ -1287,7 +1312,7 @@ mod tests {
             let mut calls = 1;
             loop {
                 let from = t.stats.get(&p).map_or(0, |a| a.offset);
-                let (s, more) = t.stats_step("s", PIECE);
+                let (s, more) = t.stats_step("s", PIECE, &[]);
                 assert_eq!(s.partial, more);
                 if !more { return (s.prompts, calls); }
                 assert_eq!(s.prompts, before, "half counts");
@@ -1313,7 +1338,7 @@ mod tests {
         assert_eq!(run(&mut t, 422).0, 423);
         // Gone: the last full counts, and no "call again".
         fs::remove_file(&p).unwrap();
-        let (s, more) = t.stats_step("s", PIECE);
+        let (s, more) = t.stats_step("s", PIECE, &[]);
         assert!(!more && (s.prompts == 423 || s.prompts == 0), "{s:?}");
     }
 

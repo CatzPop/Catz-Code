@@ -227,11 +227,12 @@ fn cap_told(sid: &str) -> (bool, bool) {
     (got(CapNote::Early(0)), got(CapNote::Wrap(0)))
 }
 
-/// What the reviewer is told about the files a step's chat changed (`list` of `n` paths). The list comes from its Edit/Write calls and a guess
-/// at shell commands, so it is only a lower bound: an `echo >>`, a script, a subagent or an MCP tool (Roblox Studio) changes files it never sees.
+/// What the reviewer is told about the files a step's chat changed (`list` of `n` paths). The list comes from its Edit/Write calls and from what the
+/// log, the disk and git show of its shell commands (`code::Parser::touched`), so it is only a lower bound: a script that doesn't name its files,
+/// a subagent or an MCP tool (Roblox Studio) changes files it never sees.
 pub(super) fn changed_fact(list: &str, n: usize) -> String {
-    let note = "edits made through shell redirects, scripts, subagents or MCP tools are not seen, so a file missing here is no sign it wasn't changed";
-    if n == 0 { format!("Files its chat edited with its file tools: none seen ({note}).") } else { format!("Files its chat edited with its file tools at some point ({n}; an edit it undid later still counts; {note}): {list}") }
+    let note = "edits by shell commands and scripts are seen only in part, those by subagents or MCP tools are not seen, so a file missing here is no sign it wasn't changed";
+    if n == 0 { format!("Files its chat changed, with its file tools or through the shell: none seen ({note}).") } else { format!("Files its chat changed at some point, with its file tools or through the shell ({n}; an edit it undid later still counts; {note}): {list}") }
 }
 
 /// The step's heading, for the reviewer. With the reviewer on no chat ticks its own step off (`done_clause_j`): [~] is how a finished step looks.
