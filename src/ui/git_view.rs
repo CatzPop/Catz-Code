@@ -66,7 +66,7 @@ fn sync_say(st: &Status) -> (String, bool) {
     let dv = st.diverged();
     if !st.upstream { ("No remote to push to".into(), false) }
     else if st.gone { ("Branch not on the remote".into(), false) }
-    else if dv && st.changed() > 0 { (format!("Commit first, then merge {} ↓ {} ↑", st.behind, st.ahead), true) }
+    else if dv && st.tracked() > 0 { (format!("Commit first, then merge {} ↓ {} ↑", st.behind, st.ahead), true) }
     else if dv { ("Both sides have new commits".into(), true) }
     else if st.behind > 0 { (format!("{} on GitHub", plural(st.behind as usize, "new commit")), false) }
     else if st.ahead > 0 { (format!("{} not on GitHub", plural(st.ahead as usize, "commit")), false) }
@@ -75,7 +75,7 @@ fn sync_say(st: &Status) -> (String, bool) {
 /// The next step's button (label, what it runs, hover); None = nothing to do, or commit first.
 fn sync_step(st: &Status) -> Option<(String, GitOp, &'static str)> {
     let dv = st.diverged();
-    if !st.upstream || (dv && st.changed() > 0) { None }
+    if !st.upstream || (dv && st.tracked() > 0) { None }
     else if st.gone { Some(("Push".into(), GitOp::Push, "Put this branch on the remote (never forced)")) }
     else if dv { Some((format!("Merge {} ↓ {} ↑", st.behind, st.ahead), GitOp::Merge, "Merge the remote's commits into yours (undone if they conflict), then push")) }
     else if st.behind > 0 { Some((format!("Pull {} ↓", st.behind), GitOp::Pull, "Fetch, then move the branch forward to the remote's")) }
@@ -105,10 +105,11 @@ pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, p
 /// The commit a "Commit" click asks for (`on` = the ticked indexes of `st.files`): when every tracked file is ticked, all their changes
 /// (also renames) and the ticked new files; else exactly the ticked paths.
 fn commit_op(msg: &str, st: &Status, on: &[usize]) -> GitOp {
-    let paths = |new_only: bool| on.iter().filter(|&&i| !new_only || st.is_new(i)).map(|&i| st.files[i].clone()).collect::<Vec<_>>();
-    let tracked = st.files.len().saturating_sub(st.untracked as usize);
-    let all = tracked > 0 && on.iter().filter(|&&i| !st.is_new(i)).count() == tracked;
-    if all { GitOp::Commit(msg.trim().to_string(), paths(true)) } else { GitOp::CommitPaths(msg.trim().to_string(), paths(false)) }
+    let msg = msg.trim().to_string();
+    if on.iter().filter(|&&i| !st.is_new(i)).count() < st.tracked() { return GitOp::CommitPaths(msg, on.iter().map(|&i| st.files[i].clone()).collect()); }
+    let (new, out): (Vec<usize>, Vec<usize>) = (st.tracked()..st.files.len()).partition(|i| on.binary_search(i).is_ok());
+    let names = |v: Vec<usize>| v.into_iter().map(|i| st.files[i].clone()).collect();
+    GitOp::Commit { msg, new: names(new), out: names(out) }
 }
 /// Summary + description as one commit message.
 fn full_msg(summary: &str, desc: &str) -> String { if desc.trim().is_empty() { summary.trim().to_string() } else { format!("{}\n\n{}", summary.trim(), desc.trim()) } }
@@ -387,7 +388,7 @@ impl Ui {
         let branches: Arc<Vec<crate::git::Branch>> = if demo { Arc::new(crate::ui::demo::demo_git_branches(now)) } else { self.b.git_branches(&project, &st).unwrap_or_default() };
         if self.demo.as_deref() == Some("git-merge") && self.git.merge.is_none() { self.git.merge = Some((project.clone(), "master".into(), "release".into())); }
         let busy_chats = snap.sessions.iter().filter(|s| s.level == Level::Busy && project_key(&snap.projects, &s.cwd).as_deref() == Some(project.as_str()) && chat_worktree(&project, &s.cwd, s.board_step).is_none()).count();
-        let tracked = st.changed().saturating_sub(st.untracked as usize);
+        let tracked = st.tracked();
         let lock: Option<String> = match (busy_chats, tracked) {
             (0, 0) => None,
             (c, 0) => Some(format!("{} working in this project. Switch once {} finished.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if c == 1 { "it has" } else { "they have" })),
@@ -412,7 +413,7 @@ impl Ui {
             j.append(&sync_txt, 0.0, f(sync_col));
             if long { j.append(&checked, 0.0, f(*DIM)); }
             let mut tip = format!("{sync_txt}{checked}");
-            if dv && st.changed() > 0 { tip += "\nBoth sides have new commits: commit your changes, then merge the remote's in"; }
+            if dv && st.tracked() > 0 { tip += "\nBoth sides have new commits: commit your changes, then merge the remote's in"; }
             ui.add(egui::Label::new(j).truncate().selectable(false)).on_hover_text(tip);
         };
 
@@ -721,7 +722,7 @@ impl Ui {
     fn git_apply(&mut self, project: &str, st: &Status, demo: bool, op: Option<GitOp>, go: Option<String>) {
         if let Some(p) = go { self.select(Sel::Git(p)); }
         if let Some(op) = op {
-            if matches!(op, GitOp::Commit(..) | GitOp::CommitPaths(..) | GitOp::CommitPush(_)) { if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
+            if matches!(op, GitOp::Commit { .. } | GitOp::CommitPaths(..) | GitOp::CommitPush(_)) { if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
             if !demo { self.b.git_run(project, op); }
         }
     }
@@ -993,15 +994,15 @@ mod tests {
         let on = |g: &GitUi| (0..4).filter(|&i| g.on("C:/p", &st, i)).collect::<Vec<_>>();
         assert_eq!(on(&g), [0, 1]);
         assert_eq!(new_left_out(&st, &on(&g)).as_deref(), Some("1 new file and 1 new folder aren't ticked"));
-        assert_eq!(commit_op(" m ", &st, &on(&g)), GitOp::Commit("m".into(), vec![]), "every tracked change, nothing new");
+        assert_eq!(commit_op(" m ", &st, &on(&g)), GitOp::Commit { msg: "m".into(), new: vec![], out: v(&["new.rs", "shots/"]) }, "every tracked change, nothing new");
         g.tick("C:/p", "new.rs", true);
         assert_eq!(new_left_out(&st, &on(&g)).as_deref(), Some("1 new folder isn't ticked"));
-        assert_eq!(commit_op("m", &st, &on(&g)), GitOp::Commit("m".into(), v(&["new.rs"])));
+        assert_eq!(commit_op("m", &st, &on(&g)), GitOp::Commit { msg: "m".into(), new: v(&["new.rs"]), out: v(&["shots/"]) });
         g.tick("C:/p", "a.rs", false);
         assert_eq!(commit_op("m", &st, &on(&g)), GitOp::CommitPaths("m".into(), v(&["b.rs", "new.rs"])));
         assert_eq!(new_left_out(&st, &[2, 3]), None);
         let only_new = Status { files: v(&["x", "y"]), untracked: 2, ..Default::default() };
-        assert_eq!(commit_op("m", &only_new, &[0]), GitOp::CommitPaths("m".into(), v(&["x"])), "no tracked change was shown, so none goes in");
+        assert_eq!(commit_op("m", &only_new, &[0]), GitOp::Commit { msg: "m".into(), new: v(&["x"]), out: v(&["y"]) });
     }
 
     #[test]
@@ -1016,6 +1017,7 @@ mod tests {
         assert_eq!(say(&Status { behind: 1, ..up.clone() }), ("1 new commit on GitHub".into(), Some(("Pull 1 ↓".into(), GitOp::Pull))));
         let dv = Status { ahead: 1, behind: 2, ..up };
         assert_eq!(say(&dv), ("Both sides have new commits".into(), Some(("Merge 2 ↓ 1 ↑".into(), GitOp::Merge))));
+        assert_eq!(say(&Status { files: vec!["a".into()], untracked: 1, ..dv.clone() }), say(&dv), "a new file left out doesn't block the merge");
         assert_eq!(say(&Status { files: vec!["a".into()], ..dv }), ("Commit first, then merge 2 ↓ 1 ↑".into(), None));
     }
 

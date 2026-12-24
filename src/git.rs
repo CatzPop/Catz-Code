@@ -30,6 +30,8 @@ impl Status {
     pub fn changed(&self) -> usize { self.files.len() }
     /// Is `files[i]` untracked (a file or folder git doesn't know yet)?
     pub fn is_new(&self, i: usize) -> bool { i + self.untracked as usize >= self.files.len() }
+    /// How many changed files git tracks: the ones that stand in the way of a merge or a branch switch.
+    pub fn tracked(&self) -> usize { self.files.len().saturating_sub(self.untracked as usize) }
     pub fn diverged(&self) -> bool { self.ahead > 0 && self.behind > 0 }
     #[cfg(test)] pub fn clean(&self) -> bool { self.files.is_empty() && self.ahead == 0 && self.behind == 0 }
     /// Is this project-relative path (lower case, `/`) among the changed files?
@@ -78,8 +80,9 @@ fn git(dir: &str, silent: bool) -> Command {
 pub(crate) fn limit(secs: u64) -> u64 { if cfg!(test) { 600 } else { secs } }
 
 /// Run git; Ok(stdout) or Err(what git said, one short text).
-fn run(mut c: Command, secs: u64) -> Result<String, String> {
-    match crate::util::run_timeout(c_take(&mut c), None, limit(secs)) {
+fn run(c: Command, secs: u64) -> Result<String, String> { run_in(c, None, secs) }
+fn run_in(mut c: Command, stdin: Option<String>, secs: u64) -> Result<String, String> {
+    match crate::util::run_timeout(c_take(&mut c), stdin, limit(secs)) {
         Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
         Some((false, out, err)) => { let e = String::from_utf8_lossy(&err); let e = if e.trim().is_empty() { String::from_utf8_lossy(&out).into_owned() } else { e.into_owned() }; Err(e.trim().to_string()) }
         None => Err("git didn't answer (not installed, or it timed out)".into()),
@@ -119,11 +122,23 @@ pub fn fetch(dir: &str, silent: bool) -> Result<(), String> {
 }
 
 /// Commit every change to the files git tracks (also renames, and a merge being finished) plus `new`, the untracked paths picked (from
-/// `Status.files`). Any other untracked file stays out, also one made a moment ago. Ok = the new commit's short line.
-pub fn commit_tracked(dir: &str, msg: &str, new: &[String]) -> Result<String, String> {
+/// `Status.files`). Any other untracked file stays out, also one made a moment ago. `out` = the untracked paths left unticked: one that
+/// was staged since stops the commit, as it would go along. Ok = the new commit's short line.
+pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> Result<String, String> {
+    // Is this path (as git prints it) one of `picked`, or in a folder of it?
+    let within = |f: &str, picked: &[String]| { let f = f.to_lowercase(); picked.iter().any(|p| *p == f || (p.ends_with('/') && f.starts_with(p.as_str()))) };
+    if !out.is_empty() {
+        let mut d = git(dir, true); d.args(["--no-optional-locks", "diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z"]);
+        if let Some(f) = run(d, 60)?.split('\0').find(|f| !f.is_empty() && within(f, out)) { return Err(format!("{f} isn't ticked but was staged meanwhile; look at the list again")); }
+    }
     let mut a = git(dir, false); a.args(["add", "-u"]);
     run(a, 60)?;
-    if !new.is_empty() { let mut a = git(dir, false); a.args(["add", "--"]).args(new.iter().map(|p| spec(p))); run(a, 60)?; }
+    if !new.is_empty() {
+        // By the names on disk (git's icase knows only ASCII), over stdin (any number of files); one that is gone by now is skipped.
+        let mut l = git(dir, true); l.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"]);
+        let found: String = run(l, 60)?.split('\0').filter(|f| !f.is_empty() && within(f, new)).map(|f| format!(":(top,literal){f}\0")).collect();
+        if !found.is_empty() { let mut a = git(dir, false); a.args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(found), 60)?; }
+    }
     let mut c = git(dir, false); c.args(["commit", "-m", msg]);
     run(c, 120)?;
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
@@ -451,7 +466,7 @@ mod tests {
     }
 
     /// Every change, new files too.
-    fn commit_all(dir: &str, msg: &str) -> Result<String, String> { let mut a = git(dir, false); a.args(["add", "-A"]); run(a, 60)?; commit_tracked(dir, msg, &[]) }
+    fn commit_all(dir: &str, msg: &str) -> Result<String, String> { let mut a = git(dir, false); a.args(["add", "-A"]); run(a, 60)?; commit_tracked(dir, msg, &[], &[]) }
 
     #[test]
     fn new_files_are_last_and_stay_out_unless_picked() {
@@ -465,12 +480,16 @@ mod tests {
         for f in ["m.txt", "old.txt", "z.txt"] { put(f, &format!("{f}\nsome lines\nthat stay\n")); }
         commit_all(&dir, "first").unwrap();
         g(&["mv", "old.txt", "renamed.txt"]);
-        put("z.txt", "changed\n"); put("a.txt", "new\n"); put("Picked.txt", "new\n"); put("pics/1.png", "x");
+        put("z.txt", "changed\n"); put("a.txt", "new\n"); put("Picked.txt", "new\n"); put("pics/1.png", "x"); put("Übersicht.md", "new\n");
         let st = status(&dir, &locate(&dir).unwrap()).unwrap();
         let new: Vec<&str> = st.files.iter().enumerate().filter(|(i, _)| st.is_new(*i)).map(|(_, f)| f.as_str()).collect();
-        assert_eq!((new, st.files.len()), (vec!["picked.txt", "a.txt", "pics/"], 5));
-        commit_tracked(&dir, "second", &["picked.txt".into()]).unwrap();
-        assert_eq!(g(&["ls-tree", "-r", "--name-only", "HEAD"]).lines().collect::<Vec<_>>(), ["Picked.txt", "m.txt", "renamed.txt", "z.txt"], "the rename is whole, a.txt and pics/ stay out");
+        assert_eq!((new, st.files.len()), (vec!["picked.txt", "a.txt", "pics/", "übersicht.md"], 6));
+        let (new, out): (Vec<String>, Vec<String>) = (vec!["picked.txt".into(), "übersicht.md".into(), "gone.txt".into()], vec!["a.txt".into(), "pics/".into()]);
+        g(&["add", "pics/1.png"]);
+        assert!(commit_tracked(&dir, "x", &new, &out).unwrap_err().starts_with("pics/1.png isn't ticked"), "staged since the list was read");
+        g(&["reset", "-q", "--", "pics/1.png"]);
+        commit_tracked(&dir, "second", &new, &out).unwrap();
+        assert_eq!(g(&["ls-tree", "-r", "-z", "--name-only", "HEAD"]).split_terminator('\0').collect::<Vec<_>>(), ["Picked.txt", "m.txt", "renamed.txt", "z.txt", "Übersicht.md"], "the rename is whole, a.txt and pics/ stay out");
         assert_eq!(status(&dir, &locate(&dir).unwrap()).unwrap().files, ["a.txt", "pics/"]);
         let _ = std::fs::remove_dir_all(&base);
     }

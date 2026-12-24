@@ -7,7 +7,7 @@ use crate::git;
 
 /// What the Git pane's buttons ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change to tracked files, and these untracked paths */ Commit(String, Vec<String>), /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>), /** undo the last commit, keep its changes (never a pushed one) */ Undo,
+pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change to tracked files and the untracked paths `new`; `out` = the untracked ones left unticked */ Commit { msg: String, new: Vec<String>, out: Vec<String> }, /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>), /** undo the last commit, keep its changes (never a pushed one) */ Undo,
     /** switch to this branch (`git::Branch.name`; `remote` = only on the remote, becomes a local one) */ Switch(String, bool), /** start a new branch here and switch to it */ NewBranch(String),
     /** merge branch `from` into `into` (in a side copy unless `into` is the current branch), push `into` after when `push` */ MergeInto { from: String, into: String, push: bool },
     /** this commit (`Commit` / `CommitPaths`), then push when it worked */ CommitPush(Box<GitOp>) }
@@ -295,7 +295,7 @@ impl Backend {
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit(..) | GitOp::CommitPaths(..) | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
+        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit { .. } | GitOp::CommitPaths(..) | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
         self.wake();
         let (me, p) = (self.arc(), project.to_string());
@@ -315,7 +315,7 @@ fn git_exec(me: &Backend, p: &str, op: &GitOp) -> Result<String, String> {
         GitOp::Push => git::push(p).map(|_| "Pushed".into()),
         GitOp::Pull => git::pull(p).map(|_| "Pulled".into()),
         GitOp::Merge => git::merge(p).map(|_| "Merged".into()),
-        GitOp::Commit(msg, new) => git::commit_tracked(p, msg, new).map(|l| format!("Committed {l}")),
+        GitOp::Commit { msg, new, out } => git::commit_tracked(p, msg, new, out).map(|l| format!("Committed {l}")),
         GitOp::CommitPaths(msg, paths) => git::commit_paths(p, msg, paths).map(|l| format!("Committed {l}")),
         GitOp::CommitPush(c) => { let done = git_exec(me, p, c)?; git::push(p).map(|_| format!("{done} and pushed it")).map_err(|e| format!("{done}, but the push failed: {}", e.lines().next().unwrap_or(""))) }
         GitOp::Switch(name, remote) => git::switch(p, name, *remote).map(|_| format!("Switched to {}", if *remote { name.split_once('/').map_or(name.as_str(), |x| x.1) } else { name })),
