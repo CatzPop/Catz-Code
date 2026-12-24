@@ -53,20 +53,20 @@ fn norm(p: &str, project: &str) -> String {
 
 /// One word of a shell command, quotes taken off. `None` = its text can't be known (`$x`, `$(...)`, backticks, `~`).
 type Word = Option<String>;
-enum Tok { Cmd(Vec<Word>), /** `(` and `)`: a Bash subshell, its `cd` ends with it */ Open, Close }
+enum Tok { Cmd(Vec<Word>), /** a `>` or `>>` writes to it */ Into(Word), /** `(` and `)`: a Bash subshell, its `cd` ends with it */ Open, Close }
 
-/// Split a Bash / PowerShell (`ps`) command text into its simple commands. Redirects, comments, heredoc bodies and here-strings are left out.
+/// Split a Bash / PowerShell (`ps`) command text into its simple commands, each with where it ends in the text. Comments, heredoc bodies and here-strings are left out.
 /// `nested` = inside a `$(`: ends after the `)` that closes it.
 #[allow(unused_assignments)] // the macros reset the word's state also where nothing reads it again
-fn lex(c: &[char], i: &mut usize, ps: bool, nested: bool) -> Vec<Tok> {
+fn lex(c: &[char], i: &mut usize, ps: bool, nested: bool) -> Vec<(Tok, usize)> {
     let mut out = vec![];
     let mut words: Vec<Word> = vec![];
     let (mut w, mut open, mut known) = (String::new(), false, true); // the word being read
-    let mut redirect = false; // the next word is a redirect's target
+    let (mut redirect, mut into) = (false, false); // the next word is a redirect's target; one that is written
     let mut heredocs: Vec<String> = vec![];
     let mut depth = 0;
-    macro_rules! word { () => {{ if open { let t = std::mem::take(&mut w); if !std::mem::take(&mut redirect) { words.push(known.then_some(t)); } open = false; known = true; } }} }
-    macro_rules! end { () => {{ word!(); redirect = false; if !words.is_empty() { out.push(Tok::Cmd(std::mem::take(&mut words))); } }} }
+    macro_rules! word { () => {{ if open { let t = std::mem::take(&mut w); if !std::mem::take(&mut redirect) { words.push(known.then_some(t)); } else if into { out.push((Tok::Into(known.then_some(t)), *i)); } open = false; known = true; } }} }
+    macro_rules! end { () => {{ word!(); redirect = false; if !words.is_empty() { out.push((Tok::Cmd(std::mem::take(&mut words)), *i)); } }} }
     let at = |i: usize| c.get(i).copied().unwrap_or('\0');
     while *i < c.len() {
         let ch = c[*i];
@@ -133,13 +133,13 @@ fn lex(c: &[char], i: &mut usize, ps: bool, nested: bool) -> Vec<Tok> {
                 if w.chars().all(|x| x.is_ascii_digit() || x == '*') { w.clear(); open = false; } // `2>`: a stream, not a word
                 word!();
                 while matches!(at(*i), '>' | '<' | '&' | '|') { *i += 1; }
-                redirect = true;
+                (redirect, into) = (true, ch == '>');
             }
             '&' if at(*i) == '>' => word!(),
             ';' | '|' | '&' => end!(),
             '{' | '}' if ps => end!(),
-            '(' => { end!(); depth += 1; out.push(Tok::Open); }
-            ')' => { end!(); if depth == 0 && nested { return out; } depth -= 1; out.push(Tok::Close); }
+            '(' => { end!(); depth += 1; out.push((Tok::Open, *i)); }
+            ')' => { end!(); if depth == 0 && nested { return out; } depth -= 1; out.push((Tok::Close, *i)); }
             ',' if ps => word!(),
             _ if ch.is_whitespace() => word!(),
             _ => { if ch == '~' && !open { known = false; } open = true; w.push(ch); }
@@ -170,19 +170,47 @@ fn resolve(cwd: Option<&str>, p: &str) -> Option<String> {
 fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(cmd, cwd, ps).paths }
 
 /// What a command's text says: `paths` = [`command_paths`], `dirs` = every folder it works in as far as it is known (`cwd`, then each `cd` and
-/// `git -C`, in order), `lost` = it also went into one that can't be known (`cd $x/src`), `git` = the git commands it runs (`commit`, `revert`).
+/// `git -C`, in order), `lost` = the text of what runs in a folder that can't be known (after `cd $x/src`), `loose` = as `paths`, but seen from such a
+/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `script` = it runs a script, which can write any file it is given.
 #[derive(Clone, Debug, Default)]
-struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: bool, git: Vec<String> }
+struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<String>, into: Vec<String>, git: Vec<String>, script: bool }
+
+/// Does the simple command `words` run a script or a program that runs one (`python fix.py`, `nice -n 19 node x.js`, `./fix.sh`)?
+fn runs_script(words: &[Word]) -> bool {
+    let mut it = words.iter().map(|w| w.as_deref().unwrap_or("").replace('\\', "/").to_lowercase());
+    let mut wrapped = false;
+    it.find_map(|w| {
+        let name = w.rsplit('/').next().unwrap_or("").trim_end_matches(".exe");
+        if matches!(name, "nice" | "nohup" | "timeout" | "time" | "env" | "exec") { wrapped = true; return None; }
+        if wrapped && (w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit()) || w.contains('=')) { return None; }
+        let ext = name.rsplit_once('.').map_or("", |x| x.1);
+        Some(name.starts_with("python") || matches!(name, "py" | "uv" | "node" | "deno" | "bun" | "tsx" | "npx" | "perl" | "ruby" | "php" | "bash" | "sh" | "pwsh" | "powershell")
+            || matches!(ext, "py" | "sh" | "js" | "mjs" | "ts" | "ps1" | "rb" | "pl" | "bat" | "cmd"))
+    }).unwrap_or(false)
+}
+
+/// A path seen from a folder that can't be known, for `Walk::loose`. No pattern: it would be every folder's files.
+fn loose_name(n: &str) -> Option<String> {
+    let n = n.replace('\\', "/");
+    let n = n.trim_start_matches("./");
+    (!n.is_empty() && !n.contains(['*', '?', '{', ':']) && !n.split('/').any(|s| s == "..")).then(|| n.to_string())
+}
 
 fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
     let mut out = vec![];
-    let (mut git, mut lost) = (vec![], false);
+    let (mut git, mut lost, mut loose, mut into, mut script_run) = (vec![], String::new(), vec![], vec![], false);
     let mut dirs = vec![cwd.to_string()];
     let mut cwd: Option<String> = Some(cwd.to_string());
+    let mut back = cwd.clone(); // where `cd -` goes
     let (mut subshells, mut pushed) = (vec![], vec![]);
     let chars: Vec<char> = cmd.chars().collect();
-    for tok in lex(&chars, &mut 0, ps, false) {
+    let mut from = 0;
+    for (tok, end) in lex(&chars, &mut 0, ps, false) {
+        let text = &chars[from.min(chars.len())..end.min(chars.len())]; // (a heredoc's body comes with what follows it)
+        from = end;
+        if cwd.is_none() { lost.extend(text); }
         let words = match tok {
+            Tok::Into(w) => { if let Some(w) = w { match resolve(cwd.as_deref(), &w) { Some(p) => into.push(p), None => loose.extend(loose_name(&w)) } } continue; }
             Tok::Cmd(w) => w,
             Tok::Open => { subshells.push(cwd.clone()); continue; }
             Tok::Close => { if let Some(c) = subshells.pop() { if !ps { cwd = c; } } continue; }
@@ -191,6 +219,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
         let env = |w: &str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         let skip = words.iter().take_while(|w| w.as_deref().is_some_and(|w| matches!(w, "do" | "then" | "else" | "if" | "while" | "{" | "!") || env(w))).count();
         let words = &words[skip..];
+        script_run |= runs_script(words);
         let Some(Some(first)) = words.first() else { continue };
         let (mut kind, mut rest) = (first.to_ascii_lowercase(), &words[1..]);
         let mut dir = cwd.clone(); // where this one command runs
@@ -201,7 +230,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
                 rest = rest.get(1 + val as usize..).unwrap_or(&[]);
             }
             dirs.extend(dir.clone());
-            lost |= dir.is_none();
+            if dir.is_none() && cwd.is_some() { lost.extend(text); lost.push('\n'); }
             git.extend(rest.first().cloned().flatten());
             kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
             rest = &rest[1..];
@@ -240,9 +269,10 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
         match kind {
             "cd" | "pushd" => {
                 if kind == "pushd" { pushed.push(cwd.clone()); }
-                cwd = match args.last() { Some(Some(p)) => resolve(cwd.as_deref(), p), _ => None }; // `cd`, `cd -`, `cd $x`
+                // (`cd` alone and `cd $x`: not known.)
+                let to = match args.last() { Some(Some(p)) if p == "-" => back.clone(), Some(Some(p)) => resolve(cwd.as_deref(), p), _ => None };
+                back = std::mem::replace(&mut cwd, to);
                 dirs.extend(cwd.clone());
-                lost |= cwd.is_none();
                 continue;
             }
             "sed" if !script && !args.is_empty() => { args.remove(0); }
@@ -261,13 +291,14 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
         } else { names.extend(args.iter().filter_map(|a| (*a).clone())); }
         for n in names {
             if n.is_empty() || n.contains(['\n', '<', '>']) { continue; }
-            let Some(p) = resolve(dir.as_deref(), &n) else { continue };
+            let Some(p) = resolve(dir.as_deref(), &n) else { loose.extend(loose_name(&n)); continue };
             // `/q` is a flag, `/dev/null` no file; a `:` that isn't the drive's is `Env:X`.
             if p.starts_with('/') && !p.contains('.') || p.char_indices().any(|(i, c)| c == ':' && i != 1) { continue; }
             out.push(p);
         }
     }
-    Walk { paths: out, dirs, lost, git }
+    if cwd.is_none() { lost.extend(&chars[from.min(chars.len())..]); }
+    Walk { paths: out, dirs, lost, loose, into, git, script: script_run }
 }
 
 /// Add the files the shell changed (full paths, `code::Parser::touched`) to a chat's touched paths, named as [`add_touched`] does.
@@ -285,7 +316,7 @@ pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
 /// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over (`late`).
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** git's failures (`Repos::fails`) at the last look at this, and the looks that saw a new one */ fails: Option<(u32, u32)> }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
@@ -328,6 +359,9 @@ impl Shells {
         Some(run)
     }
 
+    #[cfg(test)]
+    pub fn running(&self) -> usize { self.running.len() }
+
     /// The background commands the line `e` says are over (a `<task-notification>`: queued while Claude works, else a user message).
     /// A command that was stopped is mostly a server, up for hours in which others wrote the files it names: it doesn't come back.
     pub fn ended(&mut self, e: &Value) -> Vec<ShellRun> {
@@ -357,23 +391,26 @@ fn same(a: &str, b: &str) -> bool { crate::util::norm_path(a) == crate::util::no
 fn plain(cmd: &str) -> String { cmd.replace('\\', "/").replace("//", "/").to_lowercase() }
 
 /// What a command (scripts in it included) says about files.
-struct Named { /** its [`plain`] text; with escapes in it also as the shell reads it (`My\ Notes.md`) */ text: String, /** the folders it works in, as [`plain`] full paths */ dirs: Vec<String>, /** the files it changes by name or pattern ([`command_paths`]), the same way */ paths: Vec<String>, walk: Walk }
+struct Named { /** its [`plain`] text; with escapes in it also as the shell reads it (`My\ Notes.md`) */ text: String, /** the folders it works in, as [`plain`] full paths */ dirs: Vec<String>, /** the files it changes by name or pattern ([`command_paths`]), the same way */ paths: Vec<String>, /** `walk.lost` as `text` */ lost: String, walk: Walk }
 
 impl Named {
     fn new(cmd: &str, cwd: &str, ps: bool) -> Named {
         let walk = command_walk(cmd, cwd, ps);
         let full = |v: &[String]| v.iter().filter_map(|p| resolve(None, p)).map(|p| plain(&p)).collect::<Vec<_>>();
         let (dirs, paths) = (full(&walk.dirs), full(&walk.paths));
-        let mut text = plain(cmd);
-        // `\ `, `\[`: an escape, or a Windows path's own `\` before such a name. Both are looked at.
-        let (mut read, mut it) = (String::new(), cmd.chars().peekable());
-        while let Some(c) = it.next() { if c != '\\' || !it.peek().is_some_and(|n| matches!(n, ' ' | '[' | ']' | '(' | ')' | '+' | '&' | '\'')) { read.push(c); } }
-        if read.len() < cmd.len() { text.push('\n'); text.push_str(&plain(&read)); }
-        Named { text, dirs, paths, walk }
+        let text = |cmd: &str| {
+            let mut text = plain(cmd);
+            // `\ `, `\[`: an escape, or a Windows path's own `\` before such a name. Both are looked at.
+            let (mut read, mut it) = (String::new(), cmd.chars().peekable());
+            while let Some(c) = it.next() { if c != '\\' || !it.peek().is_some_and(|n| matches!(n, ' ' | '[' | ']' | '(' | ')' | '+' | '&' | '\'')) { read.push(c); } }
+            if read.len() < cmd.len() { text.push('\n'); text.push_str(&plain(&read)); }
+            text
+        };
+        Named { text: text(cmd), dirs, paths, lost: text(&walk.lost), walk }
     }
 
     /// Does the command name the file with the full path `path`? By its whole path or the end of it from a folder's start (`src/a.rs`, `$D/a.rs`), but
-    /// not as another folder's file of the same name (`other/a.rs`); by its name alone only in a folder the command works in or names (any, when it went into one that can't be known); as an
+    /// not as another folder's file of the same name (`other/a.rs`); by its name alone only in a folder the command works in or names (any, where it is in one that can't be known); as an
     /// argument or by the pattern of a command that changes files (`sed -i src/*.rs`).
     fn has(&self, path: &str) -> bool {
         let (text, full) = (&self.text, plain(path));
@@ -384,6 +421,7 @@ impl Named {
         let git_bash = full.split_once(":/").map(|(d, p)| format!("/{d}/{p}")); // `/f/x` is `f:/x`
         // A name without a dot is mostly just a word (`cargo build`): in quotes, written to, or when no command is spelled like it (`Makefile`) it is a file.
         let odd = base.contains('.') || path.rsplit(['/', '\\']).next().is_some_and(|n| n.contains(char::is_uppercase));
+        let lost = || self.lost.match_indices(base).any(|(i, _)| !self.lost[..i].ends_with(|c| part(c) || c == '/') && !self.lost[i + base.len()..].starts_with(name_char));
         text.match_indices(base).any(|(i, _)| {
             let end = i + base.len();
             let mut after = text[end..].chars();
@@ -395,7 +433,7 @@ impl Named {
                 if left.ends_with('/') && !text[..end - n].ends_with(part) {
                     if hit.contains('/') { return true; }
                     let word = odd || text[..i].ends_with(['"', '\'']) && text[end..].starts_with(['"', '\'']) || text[..i].trim_end_matches(' ').ends_with('>');
-                    return word && (self.walk.lost || self.dirs.iter().any(|d| d == folder) || self.names_folder(folder));
+                    return word && (lost() || self.dirs.iter().any(|d| d == folder) || self.names_folder(folder));
                 }
                 let Some(s) = hit.find('/') else { return false };
                 // What stands before the last `/` they share: nothing known (`"$(x)/`, `{root}/`), a dot folder or a variable.
@@ -409,6 +447,13 @@ impl Named {
                 matches!(dir, "" | "." | "..") || before[..before.len() - dir.len()].ends_with(['$', '%'])
             })
         })
+    }
+
+    /// Is the file with the full path `path` one the command writes by itself, not only names: as an argument of `sed -i`, `mv`..., or with a `>`?
+    fn writes(&self, path: &str) -> bool {
+        let full = plain(path);
+        self.paths.iter().any(|x| *x == full || pattern(x, &full)) || self.walk.into.iter().any(|x| plain(x) == full)
+            || self.walk.loose.iter().any(|x| full.strip_suffix(&plain(x)).is_some_and(|r| r.ends_with('/')))
     }
 
     /// Is `folder` (a [`plain`] full path) written in the command, whole or as seen from a folder it works in?
@@ -463,16 +508,19 @@ struct Tracked { /** file name (lower case) -> the paths with that name */ by_na
 fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, #[cfg(test)] broken: bool }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command ("" = any: one ran into its time limit) -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** file ([`crate::util::norm_path`]) -> chat, start and end of each Edit or Write that wrote it */ edits: HashMap<String, Vec<(String, f64, f64)>>, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, /** what every git command gives: it failed, or it timed out */ #[cfg(test)] broken: Option<GitFail> }
 impl Default for Repos {
-    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), projects: vec![], ours: None, #[cfg(test)] broken: false } }
+    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), edits: HashMap::new(), projects: vec![], ours: None, #[cfg(test)] broken: None } }
 }
 
-fn git_out(root: &str, args: &[&str]) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GitFail { Failed, TimedOut }
+
+fn git_out(root: &str, args: &[&str]) -> Result<String, GitFail> {
     let mut c = Command::new("git");
     c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE).args(["-c", "core.quotePath=false"]).args(args);
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
-    match crate::util::run_timeout(c, None, crate::git::limit(DIFF_SECS)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
+    match crate::util::run_timeout(c, None, crate::git::limit(DIFF_SECS)) { Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()), Some((_, _, e)) if e == b"timed out" => Err(GitFail::TimedOut), _ => Err(GitFail::Failed) }
 }
 
 /// The repo or worktree a folder is in.
@@ -508,6 +556,12 @@ impl Repos {
     /// starts, and a chat's command also goes into folders that came from somebody else. Call it before each round of `more`.
     pub fn projects(&mut self, paths: impl IntoIterator<Item = String>) { self.projects = paths.into_iter().collect(); self.ours = None; }
 
+    /// What the edit tools of the chats wrote: (chat, file, start, end). A file last written by another chat's Edit isn't the shell command's that names it.
+    pub fn edits<'a>(&mut self, list: impl IntoIterator<Item = (&'a str, &'a str, f64, f64)>) {
+        self.edits.clear();
+        for (chat, path, start, end) in list { self.edits.entry(crate::util::norm_path(path)).or_default().push((chat.to_string(), start, end)); }
+    }
+
     fn is_ours(&mut self, root: &str) -> bool {
         let projects = &self.projects;
         self.ours.get_or_insert_with(|| {
@@ -520,49 +574,55 @@ impl Repos {
 
     /// git's answer. None = it failed or took too long, just now or less than `retry` ago (then it isn't asked).
     fn git(&mut self, root: &str, args: &[&str]) -> Option<String> {
-        let key = (root.to_string(), args[0].to_string());
-        if self.fails.get(&key).is_some_and(|f| f.1.elapsed() < self.retry) { return None; }
-        #[cfg(test)] let out = if self.broken { None } else { git_out(root, args) };
+        // After a time limit nothing is asked there: the next command would hold the thread as long again.
+        let key = |cmd: &str| (root.to_string(), cmd.to_string());
+        if ["", args[0]].iter().any(|c| self.fails.get(&key(c)).is_some_and(|f| f.1.elapsed() < self.retry)) { return None; }
+        #[cfg(test)] let out = self.broken.map_or_else(|| git_out(root, args), Err);
         #[cfg(not(test))] let out = git_out(root, args);
-        if out.is_none() { let f = self.fails.entry(key).or_insert((0, std::time::Instant::now())); *f = (f.0 + 1, std::time::Instant::now()); }
-        out
+        if let Err(why) = out { let f = self.fails.entry(key(if why == GitFail::TimedOut { "" } else { args[0] })).or_insert((0, std::time::Instant::now())); *f = (f.0 + 1, std::time::Instant::now()); }
+        out.ok()
     }
 
     /// The files `run` changed that its log line doesn't have: those of the commits it made, and the tracked files it names that were last
     /// written while it ran. (Written again since: that can't be told any more.) `known` = the changed lines (with their sign) the chat already
     /// shows for a file, None = all of them: a commit holds everything since the one before, so only its hunks that are mostly new count.
     /// None = git didn't answer: ask again later. After `GIVE_UP` failures the answer goes without git's part. Of a repo that isn't a listed
-    /// project's (`projects`) there is only what the log line says.
-    pub fn more(&mut self, run: &mut ShellRun, known: impl Fn(&str) -> Option<HashSet<String>>) -> Option<Found> {
+    /// project's (`projects`) there is only what the log line says. `chat` = whose command it is.
+    pub fn more(&mut self, chat: &str, run: &mut ShellRun, known: impl Fn(&str) -> Option<HashSet<String>>) -> Option<Found> {
         if run.start <= 0.0 || run.end < run.start { return Some(Found::default()); }
         let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
         let mut roots: Vec<String> = vec![];
         for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
         let fails = |s: &Repos| s.fails.iter().filter(|(k, _)| roots.contains(&k.0)).map(|(_, f)| f.0).sum::<u32>();
-        let (seen, looks) = run.fails.unwrap_or_else(|| (fails(self), 0));
+        // (A folder can have become part of another repo since the last look: that one's failures are no news.)
+        let (seen, looks) = match run.fails.take() { Some((r, seen, looks)) if r == roots => (seen, looks), Some((_, _, looks)) => (fails(self), looks), None => (fails(self), 0) };
         let mut out = Found::default();
         let mut failed = false;
         let makes: Vec<&str> = named.walk.git.iter().map(String::as_str).filter(|v| matches!(*v, "revert" | "cherry-pick" | "am")).collect();
         if run.cmd.contains("commit") || !makes.is_empty() { for r in &roots { failed |= self.commits_of(run, r, &makes, &known, &mut out).is_none(); } }
+        // A background command can take an hour in which others write the files it only names (`test src/a.rs`), and a merge writes what others made:
+        // then a file counts when the command writes it by itself, or runs a script, which may.
+        let strict = (run.late || named.walk.git.iter().any(|g| matches!(g.as_str(), "merge" | "pull" | "rebase"))) && !named.walk.script;
         let words: HashSet<&str> = named.text.split(|c| !name_char(c)).map(|w| w.trim_end_matches('.')).filter(|w| w.contains('.')).collect();
         let patterns = named.paths.iter().any(|p| p.contains(['*', '?', '{']));
         for r in &roots {
-            let Some(tracked) = self.tracked(r) else { failed = true; continue };
+            if self.tracked(r).is_none() { failed = true; continue; }
+            let tracked = &self.tracked[r].1;
             let by_word = words.iter().filter_map(|w| tracked.by_name.get(*w)).flatten();
             let odd = tracked.odd.iter().filter(|n| named.text.contains(n.as_str())).filter_map(|n| tracked.by_name.get(n)).flatten();
             let by_pattern = tracked.by_name.values().flatten().filter(|p| patterns && { let f = plain(&format!("{r}/{p}")); named.paths.iter().any(|x| pattern(x, &f)) });
             for p in by_word.chain(odd).chain(by_pattern) {
                 let full = format!("{r}/{p}").replace('/', "\\");
                 if out.files.iter().chain(&run.files).any(|f| same(&f.path, &full)) || !named.has(&full) { continue; }
-                // A background command can take an hour in which others write the files it only names (`test src/a.rs`): those it changes by name count.
-                if run.late && !named.paths.iter().any(|x| { let f = plain(&full); *x == f || pattern(x, &f) }) { continue; }
+                if strict && !named.writes(&full) { continue; }
                 let at = std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| crate::util::mtime_ms(&m));
-                if at.is_some_and(|t| t >= run.start && t <= run.end) { out.files.push(ShellFile { path: full, created: false, patch: Value::Null }); }
+                let theirs = |t: f64| self.edits.get(&crate::util::norm_path(&full)).is_some_and(|w| w.iter().any(|(c, from, to)| c != chat && t >= *from && t <= *to));
+                if at.is_some_and(|t| t >= run.start && t <= run.end && !theirs(t)) { out.files.push(ShellFile { path: full, created: false, patch: Value::Null }); }
             }
         }
         let now = fails(self);
         let looks = looks + (now != seen) as u32;
-        run.fails = Some((now, looks));
+        run.fails = Some((roots, now, looks));
         (!failed || looks >= GIVE_UP).then_some(out)
     }
 
@@ -578,7 +638,8 @@ impl Repos {
 
     /// Adds the commits `run` made in `root`: made while it ran, with the message in the command, or by its `git revert`, `cherry-pick` or `am`
     /// (`makes`: they write their own). A message that isn't there (`-F file`, `--amend`) counts when it was the only commit made here meanwhile
-    /// and the output names it. None = git didn't answer; what is known without it is in `out`.
+    /// and the output names it. What `git merge`, `pull` and `rebase` bring in counts for nobody: it is others' work, or the chat's own that counted when it
+    /// was committed (a rebase only writes it again); a conflict's solution shows as the Edit or command that wrote it. None = git didn't answer; what is known without it is in `out`.
     fn commits_of(&mut self, run: &ShellRun, root: &str, makes: &[&str], known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
         if self.made.get(root).is_none_or(|m| m.0 <= run.end + 1000.0) {
             let at = crate::util::now_ms();
@@ -598,8 +659,11 @@ impl Repos {
             }
             self.made.insert(root.into(), (at, made));
         }
-        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end).collect();
-        let by_itself = |m: &Made| m.how.lines().any(|h| makes.iter().any(|v| h.strip_prefix(v).is_some_and(|r| r.starts_with([':', ' ']))));
+        let verb = |h: &str, v: &str| h.strip_prefix(v).is_some_and(|r| r.starts_with([':', ' ']));
+        // (Those of a merge or rebase say `merge x: Fast-forward`, `pull: ...`, `rebase (pick): ...`.)
+        let here = |m: &Made| m.how.lines().any(|h| ["commit", "revert", "cherry-pick", "am"].iter().any(|v| verb(h, v)));
+        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| here(m) && m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end).collect();
+        let by_itself = |m: &Made| m.how.lines().any(|h| makes.iter().any(|v| verb(h, v)));
         let mut mine: Vec<&Made> = meanwhile.iter().copied().filter(|m| by_itself(m) || says(&run.cmd, &m.subject)).collect();
         if mine.is_empty() && meanwhile.len() == 1 && run.out.contains(&meanwhile[0].sha) { mine = meanwhile; }
         let mine: Vec<Made> = mine.into_iter().cloned().collect();
@@ -615,8 +679,10 @@ impl Repos {
             let shown = self.git(root, &args);
             answered &= shown.is_some();
             let mut diffs = patches(&shown.unwrap_or_default());
-            for (f, had) in new {
+            for (f, mut had) in new {
                 let (created, mut patch) = diffs.remove(f).unwrap_or_default();
+                // (Committed and amended by one command: the newest comes first and has it all.)
+                for l in out.files.iter().filter(|x| same(&x.path, &full(f))).flat_map(|x| x.patch.as_array().into_iter().flatten()).flat_map(|h| h["lines"].as_array().into_iter().flatten()).filter_map(|l| l.as_str()).filter(|l| l.starts_with(['+', '-'])) { had.insert(l.trim_end_matches('\r').to_string()); }
                 // Most of its lines are new: a hunk that only touches up what is already shown would count it all twice.
                 let fresh = |h: &Value| {
                     let (mut new, mut all) = (0, 0);
@@ -832,6 +898,12 @@ mod tests {
         [json!({"parentUuid":"p1","isSidechain":false,"type":"assistant","timestamp":at[0],"cwd":cwd,"message":{"role":"assistant","content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":cmd,"description":"d"}}]}}),
             json!({"parentUuid":"p2","isSidechain":false,"promptId":"q","type":"user","message":{"role":"user","content":[{"tool_use_id":id,"type":"tool_result","content":out,"is_error":false}]},"timestamp":at[1],"toolUseResult":r,"sandboxed":false,"userType":"external","entrypoint":"sdk-cli","cwd":cwd,"version":"2.1.335"})]
     }
+    fn over(id: &str, at: &str) -> Value { json!({"type":"queue-operation","operation":"enqueue","timestamp":at,"content":format!("<task-notification>\n<tool-use-id>{id}</tool-use-id>\n<status>completed</status>\n</task-notification>")}) }
+    /// An Edit call and its result.
+    fn edit(id: &str, path: &str, at: [&str; 2], failed: bool) -> [Value; 2] {
+        [json!({"type":"assistant","timestamp":at[0],"message":{"content":[{"type":"tool_use","id":id,"name":"Edit","input":{"file_path":path,"old_string":"a","new_string":"b"}}]}}),
+            json!({"type":"user","timestamp":at[1],"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"x","is_error":failed}]}})]
+    }
     const LONG: std::time::Duration = std::time::Duration::from_secs(600);
     fn hunk(old: &str, new: &str) -> Value { json!([{"oldStart":8,"oldLines":2,"newStart":8,"newLines":2,"lines":[" same",format!("-{old}"),format!("+{new}")]}]) }
 
@@ -870,7 +942,7 @@ mod tests {
             p.feed_jsonl(&std::fs::read_to_string(f).unwrap());
             let logged = crate::code::files(&p.edits).len();
             let t = std::time::Instant::now();
-            p.look(&mut repos, LONG);
+            p.look("me", &mut repos, LONG);
             println!("{f}: {logged} files from the log, {} with disk and git ({} ms)", crate::code::files(&p.edits).len(), t.elapsed().as_millis());
             for x in crate::code::files(&p.edits) { println!("  {} +{} -{} ({} edits)", x.path, x.added, x.removed, x.edits.len()); }
         }
@@ -883,10 +955,21 @@ mod tests {
         for t in ["sed -i s/a/b/ src/back/mod.rs", "f = 'F:\\\\My Game\\\\src\\\\back\\\\mod.rs'", "\"/f/My Game/src/Back/mod.rs\"", "cd src/ui; x ../back/mod.rs", "cd src/back && x mod.rs.", "x $D/mod.rs", "x \"${D}/mod.rs\"", "x \"$(pwd)/mod.rs\"", "cd src/back/sub; x ../mod.rs", "x ./src/back/mod.rs",
             "cd src/ui; cd ../back; x mod.rs", "for f in ('mod.rs', 'b.rs'): fix('src/back/' + f)", "sed -i s/a/b/ src/*/mod.rs", "sed -i s/a/b/ src/back/*.rs", "cd src && rm {back,ui}/mod.rs", "cd $R/src/back && x mod.rs"] { assert!(names(t, p), "{t}"); }
         for t in ["x src/ui/mod.rs", "x my-mod.rs", "x mod.rs.bak", "x mod.rsx", "x other/back/mod.rs", "x feedback/mod.rs", "cargo build",
-            "x mod.rs", "cd src/ui; x mod.rs", "x ../mod.rs", "x src/back.rs mod.rs", "grep x src/back/*.rs", "sed -i s/a/b/ src/*.rs"] { assert!(!names(t, p), "{t}"); }
+            "x mod.rs", "cd src/ui; x mod.rs", "x ../mod.rs", "x src/back.rs mod.rs", "grep x src/back/*.rs", "sed -i s/a/b/ src/*.rs",
+            "cd src/ui && fix mod.rs && cd - && cargo test", "x mod.rs; cd $R && cargo test", "(cd $R; ls); x mod.rs", "git -C $R log; x mod.rs"] { assert!(!names(t, p), "{t}"); }
         assert!(!names("cargo build", "F:\\My Game\\build") && names("x out/build", "F:\\My Game\\out\\build"));
         assert!(names("open('build', 'w')", "F:\\My Game\\build") && names("echo x >> build", "F:\\My Game\\build") && names("fix Makefile", "F:\\My Game\\Makefile"));
         for t in ["x 'docs/my notes+[1].md'", "x docs/my\\ notes+\\[1\\].md", "x 'docs\\my notes+[1].md'"] { assert!(names(t, "F:\\My Game\\docs\\My Notes+[1].md"), "{t}"); }
+    }
+
+    #[test]
+    fn a_command_runs_a_script_or_writes() {
+        let w = |c: &str| command_walk(c, "F:/G", false);
+        for c in ["python fix.py a.rs", "cd src && nice -n 19 python3 fix.py", "timeout 60 ./fix.sh a.rs", "C:/Py/python.exe x", "env A=1 node x.js", "nohup bash go"] { assert!(w(c).script, "{c}"); }
+        for c in ["cargo test a.rs", "grep python a.rs", "sed -i s/a/b/ fix.py", "nice -n 19 cargo test x.py", "git add fix.py"] { assert!(!w(c).script, "{c}"); }
+        let writes = |c: &str| Named::new(c, "F:\\G", false).writes("F:\\G\\src\\a.rs");
+        for c in ["gen > src/a.rs", "cd src; gen 2>&1 >>a.rs", "rm src/a.rs", "cd $R && sed -i s/a/b/ ./src/a.rs", "cd $R/src; mv x a.rs", "cd $R && gen > src/a.rs"] { assert!(writes(c), "{c}"); }
+        for c in ["cat < src/a.rs", "test src/a.rs", "cd $R && sed -i s/a/b/ other/a.rs", "cd $R && sed -i s/a/b/ *.rs", "gen > a.rs", "cd $R && rm da.rs"] { assert!(!writes(c), "{c}"); }
     }
 
     #[test]
@@ -925,34 +1008,34 @@ mod tests {
         put("src/A.rs", "two\n", &t(2)); put("src/late.rs", "two\n", &t(5)); put("c.md", "two\n", &t(2));
         feed(&mut p, bash("t1", &root, "cd src; python - <<'E'\nfor f in ('a.rs', 'b.rs', 'late.rs', 'none.rs'): fix(f)\nE", [&t(1), &t(3)], "", Value::Null));
         assert!(p.edits.is_empty());
-        assert!(p.look(&mut repos, LONG));
+        assert!(p.look("me", &mut repos, LONG));
         let seen = |p: &crate::code::Parser| p.edits.iter().map(|e| (e.tool_id.clone(), crate::code::short_path(&e.path, &root), e.counts())).collect::<Vec<_>>();
         let named = ("t1".to_string(), "src/A.rs".to_string(), (0, 0));
         assert_eq!(seen(&p), [named.clone()]);
-        assert!(!p.look(&mut repos, LONG), "each command is looked at once");
+        assert!(!p.look("me", &mut repos, LONG), "each command is looked at once");
 
         // Its own commit (the message in a heredoc) brings the lines; another chat's, made while this command ran, is not its.
         git(&["commit", "-qm", "feat: \"both\" files", "--", "src/A.rs", "src/late.rs"], &t(7));
         put("src/b.rs", "two\n", &t(8)); git(&["commit", "-qm", "fix: not ours", "--", "src/b.rs"], &t(8));
         feed(&mut p, bash("t2", &root, "cargo test && git commit -qm \"feat: \\\"both\\\" files\" -- src", [&t(6), &t(9)], "", Value::Null));
-        assert!(p.look(&mut repos, LONG));
+        assert!(p.look("me", &mut repos, LONG));
         assert_eq!(seen(&p), [named, ("t2".into(), "src/A.rs".into(), (1, 1)), ("t2".into(), "src/late.rs".into(), (1, 1))]);
         // A message that isn't in the command: the only commit made meanwhile, named in the output. Files with lines of their own aren't counted twice.
         put("c.md", "three\n", &t(11)); put("src/A.rs", "three\n", &t(11)); git(&["commit", "-qam", "docs: from a file"], &t(12));
         let sha = git_out(&root, &["rev-parse", "--short", "HEAD"]).unwrap();
         feed(&mut p, bash("t3", &root, "git commit -qaF msg.txt; git log --oneline -1", [&t(11), &t(13)], &format!("{} docs: from a file", sha.trim()), Value::Null));
         let mut repos = asks(&root); // (commits are read once per moment, and these are dated back)
-        assert!(p.look(&mut repos, LONG));
+        assert!(p.look("me", &mut repos, LONG));
         assert_eq!(seen(&p)[3..], [("t3".into(), "c.md".into(), (1, 1)), ("t3".into(), "src/A.rs".into(), (1, 1))], "A.rs changed again");
         // What the chat already shows isn't counted again: here all of a new file but one line touched up since.
         put("new.md", "a\nb\nc\nd\n", &t(21)); git(&["add", "new.md"], &t(21)); git(&["commit", "-qm", "docs: new"], &t(21));
         let mut repos = asks(&root);
         feed(&mut p, bash("t5", &root, "cat > new.md", [&t(19), &t(20)], "", json!({"files":[{"filePath":format!("{root}\\new.md"),"created":true,"hunks":[{"oldStart":0,"newStart":1,"lines":["+a","+b","+c","+e"]}]}]})));
         feed(&mut p, bash("t6", &root, "git commit -qm 'docs: new'", [&t(21), &t(22)], "", Value::Null));
-        p.look(&mut repos, LONG);
+        p.look("me", &mut repos, LONG);
         assert_eq!(seen(&p)[5..], [("t5".into(), "new.md".into(), (4, 0))]);
         feed(&mut p, bash("t4", &root, "git commit -qaF msg.txt", [&t(11), &t(13)], "", Value::Null));
-        assert!(!p.look(&mut repos, LONG), "no word of whose commit it was");
+        assert!(!p.look("me", &mut repos, LONG), "no word of whose commit it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -984,6 +1067,9 @@ mod tests {
             std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
         }
         fn run(&self, p: &mut crate::code::Parser, id: &str, cmd: &str, from: u32, to: u32) { for e in bash(id, &self.root, cmd, [&Self::at(from), &Self::at(to)], "", Value::Null) { p.feed(&e); } }
+        /// A command that goes to the background at once, and the word that it is over.
+        fn launch(&self, p: &mut crate::code::Parser, id: &str, cmd: &str, m: u32) { let mut l = bash(id, &self.root, cmd, [&Self::at(m), &Self::at(m)], "", Value::Null); l[1]["toolUseResult"]["backgroundTaskId"] = json!("b1"); for e in &l { p.feed(e); } }
+        fn over(p: &mut crate::code::Parser, id: &str, m: u32) { p.feed(&over(id, &Self::at(m))); }
         /// The files the call `id` shows.
         fn of(&self, p: &crate::code::Parser, id: &str) -> Vec<String> { let mut v: Vec<_> = p.edits.iter().filter(|e| e.tool_id == id).map(|e| crate::code::short_path(&e.path, &self.root)).collect(); v.sort(); v }
     }
@@ -993,28 +1079,28 @@ mod tests {
     fn git_that_fails_is_asked_again() {
         let r = Repo::new("shell-retry", &["a.rs"]);
         r.put("a.rs", "two\n", 2); r.git(&["commit", "-qam", "fix: a"], 3);
-        let mut repos = Repos { broken: true, retry: std::time::Duration::ZERO, ..asks(&r.root) };
+        let mut repos = Repos { broken: Some(GitFail::Failed), retry: std::time::Duration::ZERO, ..asks(&r.root) };
         let mut p = crate::code::Parser::default();
         r.run(&mut p, "t1", "fix a.rs; git commit -qam 'fix: a'", 1, 4);
-        assert!(!p.look(&mut repos, LONG), "no answer: it waits");
-        repos.broken = false;
-        assert!(p.look(&mut repos, LONG));
+        assert!(!p.look("me", &mut repos, LONG), "no answer: it waits");
+        repos.broken = None;
+        assert!(p.look("me", &mut repos, LONG));
         assert_eq!(r.of(&p, "t1"), ["a.rs"]);
         // A git that never answers holds a command only for a few failures; one that just failed isn't asked at once.
-        let mut repos = Repos { broken: true, ..asks(&r.root) };
+        let mut repos = Repos { broken: Some(GitFail::Failed), ..asks(&r.root) };
         r.run(&mut p, "t2", "git commit -qam 'fix: a'", 1, 4);
-        for _ in 0..9 { p.look(&mut repos, LONG); }
+        for _ in 0..9 { p.look("me", &mut repos, LONG); }
         assert_eq!(repos.fails.values().map(|f| f.0).collect::<Vec<_>>(), [1, 1], "the log and the file list, once each");
         repos.retry = std::time::Duration::ZERO;
-        for _ in 0..3 { p.look(&mut repos, LONG); }
-        repos.broken = false;
-        assert!(!p.look(&mut repos, LONG) && r.of(&p, "t2").is_empty(), "given up");
+        for _ in 0..3 { p.look("me", &mut repos, LONG); }
+        repos.broken = None;
+        assert!(!p.look("me", &mut repos, LONG) && r.of(&p, "t2").is_empty(), "given up");
         // Only the log fails: what the disk shows is still found at the end.
         r.run(&mut p, "t3", "fix a.rs; git commit -qF msg", 1, 4);
         let mut repos = Repos { retry: std::time::Duration::ZERO, ..asks(&r.root) };
         std::fs::rename(r.dir.join(".git/logs"), r.dir.join(".git/logs-off")).unwrap();
         std::fs::write(r.dir.join(".git/HEAD"), "ref: refs/heads/none\n").unwrap();
-        for _ in 0..GIVE_UP { p.look(&mut repos, LONG); }
+        for _ in 0..GIVE_UP { p.look("me", &mut repos, LONG); }
         assert_eq!(r.of(&p, "t3"), ["a.rs"]);
     }
 
@@ -1032,17 +1118,17 @@ mod tests {
         let mut p = crate::code::Parser::default();
         r.run(&mut p, "t1", "cd got/it && sed -i s/one/two/ b.rs && git commit -qam 'fix: b'", 1, 3);
         let mut repos = asks(&r.root);
-        assert!(!p.look(&mut repos, LONG) && p.edits.is_empty(), "git isn't asked there");
+        assert!(!p.look("me", &mut repos, LONG) && p.edits.is_empty(), "git isn't asked there");
         assert!(repos.fails.is_empty() && repos.tracked.keys().all(|k| same(k, &r.root)) && repos.made.keys().all(|k| same(k, &r.root)));
         assert_eq!(took(), "");
         // Listed as a project: asked, and still none of its programs runs.
         r.run(&mut p, "t2", "cd got/it && sed -i s/one/two/ b.rs && git commit -qam 'fix: b'", 1, 3);
-        assert!(p.look(&mut asks(&inner.root), LONG));
+        assert!(p.look("me", &mut asks(&inner.root), LONG));
         assert_eq!((r.of(&p, "t2"), p.edits[0].counts()), (vec!["got/it/b.rs".to_string()], (1, 1)));
         assert!(diff(&inner.root, "HEAD~1", &["b.rs".into()]).contains("+two"));
         assert_eq!(took(), "");
         crate::git::lose_blob(&inner.dir, "b.rs");
-        assert!(git_out(&inner.root, &["show", PATCH[0], PATCH[1], "HEAD"]).is_none());
+        assert!(git_out(&inner.root, &["show", PATCH[0], PATCH[1], "HEAD"]).is_err());
         assert_eq!(took(), "");
     }
 
@@ -1090,19 +1176,19 @@ mod tests {
         for f in odd { r.put(f, "two\n", 2); }
         r.run(&mut p, "t1", "python fix.py Makefile 'docs/My Notes+[1].md'", 1, 3);
         r.run(&mut p, "t2", "sed -i s/one/two/ src/ui/*.rs", 1, 3);
-        p.look(&mut repos, LONG);
+        p.look("me", &mut repos, LONG);
         assert_eq!((r.of(&p, "t1"), r.of(&p, "t2")), (vec!["Makefile".to_string(), "docs/My Notes+[1].md".into()], vec!["src/ui/a.rs".to_string(), "src/ui/b.rs".into()]));
 
         // `git revert` and `cherry-pick` write their own message; another chat's commit meanwhile has none of theirs.
         r.git(&["commit", "-qam", "all two"], 4); r.git(&["revert", "--no-edit", "HEAD"], 6);
         r.put("src/a.rs", "other\n", 6); r.git(&["commit", "-qam", "fix"], 6);
         r.run(&mut p, "t3", "git revert --no-edit HEAD # fix", 5, 7);
-        p.look(&mut asks(&r.root), LONG);
+        p.look("me", &mut asks(&r.root), LONG);
         assert_eq!(r.of(&p, "t3").len(), odd.len());
         assert!(!p.edits.iter().any(|e| e.tool_id == "t3" && e.hunks.iter().flat_map(|h| &h.lines).any(|l| l == "+other")));
         r.git(&["checkout", "-q", "-b", "side", "HEAD~3"], 7); r.git(&["cherry-pick", "HEAD@{1}"], 8);
         r.run(&mut p, "t4", "git cherry-pick main", 8, 9);
-        p.look(&mut asks(&r.root), LONG);
+        p.look("me", &mut asks(&r.root), LONG);
         assert_eq!(r.of(&p, "t4"), ["src/a.rs"]);
 
         // A background command is looked at when it is over: its result comes as it starts. A stopped one (a server) isn't.
@@ -1110,16 +1196,130 @@ mod tests {
         let note = |id: &str, status: &str| json!({"type":"queue-operation","operation":"enqueue","timestamp":Repo::at(20),"content":format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{id}</tool-use-id>\n<status>{status}</status>\n</task-notification>")}).to_string();
         r.put("src/ui/b.rs", "at once\n", 10);
         launch(&mut p, "t6", "sed -i s/a/b/ src/ui/a.rs src/ui/b.rs; serve");
-        assert!(p.look(&mut asks(&r.root), LONG));
+        assert!(p.look("me", &mut asks(&r.root), LONG));
         assert_eq!(r.of(&p, "t6"), ["src/ui/b.rs"], "changed before it went to the background");
         launch(&mut p, "t5", "sleep 9; sed -i s/a/b/ src/a.rs"); launch(&mut p, "t7", "test src/a.rs");
         r.put("src/a.rs", "late\n", 15); r.put("src/ui/a.rs", "late\n", 15);
-        assert!(!p.look(&mut asks(&r.root), LONG));
+        assert!(!p.look("me", &mut asks(&r.root), LONG));
         let two = note("t5", "completed").replace("</task-notification>", &format!("</task-notification>{}", "\\n<task-notification>\\n<tool-use-id>t7</tool-use-id><status>completed</status></task-notification>"));
         for l in [two.clone(), two, note("t6", "killed")] { p.feed_jsonl(&l); }
-        assert!(p.look(&mut asks(&r.root), LONG));
+        assert!(p.look("me", &mut asks(&r.root), LONG));
         assert_eq!((r.of(&p, "t5"), r.of(&p, "t6")), (vec!["src/a.rs".to_string()], vec!["src/ui/b.rs".to_string()]), "stopped: not looked at again");
         assert!(r.of(&p, "t7").is_empty(), "a test only names the file, and it ran for long");
+    }
+
+    /// What came in from another branch is nobody's here; `git am` commits count, and one command's commit and its amend count once.
+    #[test]
+    fn merges_and_rebases_count_for_nobody() {
+        let r = Repo::new("shell-merge", &["a.rs", "b.rs", "c.rs"]);
+        let mut p = crate::code::Parser::default();
+        r.git(&["branch", "-M", "main"], 0);
+        // Committed by another chat on its branch while the merge's command ran.
+        r.git(&["worktree", "add", "-q", "-b", "side", "tree"], 1);
+        let tree = Repo { dir: r.dir.join("tree"), root: format!("{}\\tree", r.root) };
+        tree.put("a.rs", "side\n", 6); tree.git(&["commit", "-qam", "fix: side"], 6);
+        r.git(&["merge", "-q", "side"], 7);
+        let sha = git_out(&r.root, &["rev-parse", "--short", "HEAD"]).unwrap();
+        let line = |id: &str, cmd: &str, from: u32, to: u32| bash(id, &r.root, cmd, [&Repo::at(from), &Repo::at(to)], sha.trim(), Value::Null);
+        r.put("a.rs", "side\n", 7); // (the merge wrote it)
+        for e in line("ff", "git merge side # the commit 'fix: side'; test a.rs", 5, 8) { p.feed(&e); }
+        p.look("me", &mut asks(&r.root), LONG);
+        assert!(r.of(&p, "ff").is_empty(), "{:?}", r.of(&p, "ff"));
+        // A merge commit of its own, and a rebase that writes a commit again.
+        r.git(&["checkout", "-q", "-b", "two"], 10); r.put("b.rs", "two\n", 10); r.git(&["commit", "-qam", "feat: two"], 10);
+        r.git(&["checkout", "-q", "main"], 11); r.put("c.rs", "main\n", 11); r.git(&["commit", "-qam", "feat: main"], 11);
+        r.git(&["merge", "-q", "--no-ff", "-m", "merge two", "two"], 13);
+        r.run(&mut p, "no-ff", "git merge --no-ff -m 'merge two' two", 12, 14);
+        r.git(&["checkout", "-q", "two"], 15); r.git(&["rebase", "-q", "main~1"], 16);
+        r.run(&mut p, "rebase", "git rebase main~1 # 'feat: two'\n# commit", 16, 17);
+        p.look("me", &mut asks(&r.root), LONG);
+        assert!(r.of(&p, "no-ff").is_empty() && r.of(&p, "rebase").is_empty());
+        // `git am` writes the patch's own message.
+        r.git(&["checkout", "-q", "main"], 20); r.put("c.rs", "patched\n", 20); r.git(&["commit", "-qam", "fix: by mail"], 20);
+        r.git(&["format-patch", "-1", "-o", "out"], 20); r.git(&["reset", "-q", "--hard", "HEAD~1"], 21);
+        let mail = std::fs::read_dir(r.dir.join("out")).unwrap().next().unwrap().unwrap().path();
+        r.git(&["am", "-q", &mail.to_string_lossy()], 23);
+        r.run(&mut p, "am", "git am out/*.patch", 22, 24);
+        r.put("b.rs", "x\n", 26); r.git(&["commit", "-qam", "fix: twice"], 26); r.git(&["commit", "-q", "--amend", "--no-edit", "--reset-author"], 27);
+        r.run(&mut p, "amend", "git commit -qam 'fix: twice'; git commit -q --amend --no-edit", 25, 28);
+        p.look("me", &mut asks(&r.root), LONG);
+        assert_eq!((r.of(&p, "am"), r.of(&p, "amend")), (vec!["c.rs".to_string()], vec!["b.rs".to_string()]));
+    }
+
+    /// A script in the background counts for what it names once it is over, but not for what another chat's Edit wrote meanwhile.
+    #[test]
+    fn slow_scripts_and_edits_meanwhile() {
+        let r = Repo::new("shell-slow", &["a.rs", "b.rs", "c.rs"]);
+        let (mut repos, mut p) = (asks(&r.root), crate::code::Parser::default());
+        let path = |f: &str| format!("{}\\{f}", r.root);
+        r.launch(&mut p, "slow", "nice -n 19 python fix.py a.rs b.rs c.rs", 1);
+        r.launch(&mut p, "gone", "cd \"$ROOT\" && sleep 5 && sed -i s/a/b/ a.rs", 1);
+        assert!(!p.look("me", &mut repos, LONG));
+        for (f, m) in [("a.rs", 5), ("b.rs", 6), ("c.rs", 7)] { r.put(f, "late\n", m); }
+        Repo::over(&mut p, "slow", 9); Repo::over(&mut p, "gone", 9);
+        let (b, c) = (path("b.rs").to_uppercase(), path("c.rs"));
+        let t = |m: u32| crate::util::parse_iso(&Repo::at(m)).unwrap();
+        repos.edits([("other", b.as_str(), t(5), t(6)), ("other", c.as_str(), t(2), t(3)), ("me", c.as_str(), t(6), t(8))]);
+        assert!(p.waits() && p.look("me", &mut repos, LONG) && !p.waits());
+        assert_eq!((r.of(&p, "slow"), r.of(&p, "gone")), (vec!["a.rs".to_string(), "c.rs".into()], vec!["a.rs".to_string()]));
+
+        // The chat's own Edits while a command runs: one that worked wrote the file, one that failed didn't.
+        for (f, m) in [("a.rs", 12), ("b.rs", 12)] { r.put(f, "again\n", m); }
+        for e in edit("e1", &path("a.rs"), [&Repo::at(12), &Repo::at(12)], false).into_iter().chain(edit("e2", &path("b.rs"), [&Repo::at(12), &Repo::at(12)], true)) { p.feed(&e); }
+        r.run(&mut p, "both", "python fix.py a.rs b.rs", 11, 13);
+        assert!(p.look("me", &mut repos, LONG));
+        assert_eq!(r.of(&p, "both"), ["b.rs"]);
+        assert_eq!(p.written().map(|w| crate::code::short_path(w.0, &r.root)).collect::<Vec<_>>(), ["a.rs"]);
+    }
+
+    /// What a background command showed when it went there isn't shown again at its end.
+    #[test]
+    fn a_background_commands_two_looks_add_up() {
+        let names = |d: &str, n: usize| (0..COMMIT_FILES + n).map(|i| format!("{d}/f{i:03}.rs")).collect::<Vec<_>>();
+        let r = Repo::new("shell-two-looks", &["a.rs"]);
+        let mut p = crate::code::Parser::default();
+        r.put("a.rs", "two\n", 1);
+        for f in names("one", 5) { r.put(&f, "x\n", 1); }
+        r.git(&["add", "one"], 1); r.git(&["commit", "-qm", "feat: one"], 1);
+        r.launch(&mut p, "t", "sed -i s/one/two/ a.rs; git add one; git commit -qm 'feat: one'; cargo test; git commit -qam 'feat: two'", 1);
+        p.look("me", &mut asks(&r.root), LONG);
+        let rest = |p: &crate::code::Parser| p.edits.iter().map(|e| e.rest).sum::<usize>();
+        assert!(p.edits.iter().any(|e| e.path.ends_with("a.rs") && e.counts() == (0, 0)) && rest(&p) == 5);
+        for f in names("two", 9) { r.put(&f, "y\n", 3); }
+        r.git(&["add", "two"], 4); r.git(&["commit", "-qam", "feat: two"], 4);
+        Repo::over(&mut p, "t", 6);
+        assert!(p.look("me", &mut asks(&r.root), LONG));
+        let a: Vec<_> = p.edits.iter().filter(|e| e.path.ends_with("\\a.rs")).map(|e| e.counts()).collect();
+        assert_eq!(a, [(1, 1)], "its lines take the place of the bare name");
+        // (a.rs is one of the second commit's first hundred.)
+        assert_eq!((rest(&p), r.of(&p, "t").len(), p.touched.len()), (5 + 10, 2 * COMMIT_FILES, 1 + names("one", 5).len() + names("two", 9).len()));
+    }
+
+    #[test]
+    fn a_repo_that_changes_between_two_tries() {
+        let r = Repo::new("shell-root", &["a.rs", "in/b.rs"]);
+        r.put("in/b.rs", "two\n", 2);
+        std::fs::create_dir_all(r.dir.join("in/.git")).unwrap();
+        let mut repos = Repos { broken: Some(GitFail::Failed), retry: std::time::Duration::ZERO, ..Default::default() };
+        repos.projects([r.root.clone(), format!("{}\\in", r.root)]);
+        let run = |repos: &mut Repos, run: &mut ShellRun| repos.more("me", run, |_| Some(HashSet::new()));
+        let shell = |cwd: &str| { let mut s = Shells::default(); let [a, b] = bash("t", cwd, "fix b.rs; git commit -qF m", [&Repo::at(1), &Repo::at(3)], "", Value::Null); s.call(&a, &a["message"]["content"][0]); s.result(&b, &b["message"]["content"][0]).unwrap() };
+        let mut other = shell(&r.root);
+        for _ in 0..2 { assert!(run(&mut repos, &mut other).is_none()); }
+        let mut one = shell(&format!("{}\\in", r.root));
+        assert!(run(&mut repos, &mut one).is_none());
+        assert_eq!(one.fails.as_ref().unwrap().2, 1);
+        // Now the folder is part of the outer repo, whose earlier failures aren't this command's.
+        std::fs::remove_dir(r.dir.join("in/.git")).unwrap();
+        repos.retry = LONG;
+        assert!(run(&mut repos, &mut one).is_none());
+        assert_eq!(one.fails.as_ref().unwrap().2, 1, "not asked: no failure more");
+        (repos.retry, repos.broken) = (std::time::Duration::ZERO, None);
+        assert_eq!(run(&mut repos, &mut one).unwrap().files.iter().map(|f| crate::code::short_path(&f.path, &r.root)).collect::<Vec<_>>(), ["in/b.rs"]);
+        // One git command that ran into its time limit: the repo's others wait too.
+        let mut repos = Repos { broken: Some(GitFail::TimedOut), ..asks(&r.root) };
+        assert!(run(&mut repos, &mut shell(&r.root)).is_none());
+        assert_eq!(repos.fails.iter().map(|(k, f)| (k.1.as_str(), f.0)).collect::<Vec<_>>(), [("", 1)]);
     }
 
     #[test]
@@ -1132,7 +1332,7 @@ mod tests {
         let mut p = Parser::default();
         for i in 0..KEEP_EDITS { p.feed(&json!({"type":"assistant","timestamp":Repo::at(1),"message":{"content":[{"type":"tool_use","id":format!("e{i}"),"name":"Edit","input":{"file_path":format!("{}\\a.rs", r.root),"old_string":"a","new_string":"b"}}]}})); }
         r.run(&mut p, "t1", "git commit -m 'feat: many'", 2, 4);
-        assert!(p.look(&mut asks(&r.root), LONG));
+        assert!(p.look("me", &mut asks(&r.root), LONG));
         p.trim();
         assert_eq!((p.edits.iter().filter(|e| e.tool == "Edit").count(), r.of(&p, "t1").len(), p.touched.len()), (KEEP_EDITS, COMMIT_FILES, names.len()));
         let last = p.edits.iter().rfind(|e| e.tool_id == "t1").unwrap();

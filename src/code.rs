@@ -116,6 +116,9 @@ fn wanted(line: &str) -> bool {
 /// What stands in for the lines of a file the shell changed when nobody logged them (a context line: it counts as none).
 const NO_LINES: &str = " (changed by a shell command; its lines weren't logged)";
 
+/// Is this only the word that a file changed (and not also of further files)?
+fn no_lines(e: &Edit) -> bool { e.rest == 0 && e.hunks.len() == 1 && e.hunks[0].lines == [NO_LINES] }
+
 /// The edit of one file by the shell command `run`.
 fn shell_edit(run: &ShellRun, f: ShellFile) -> Edit {
     let (hunks, cut) = from_patch(&f.patch).unwrap_or_else(|| (vec![Hunk { lines: vec![NO_LINES.into()], ..Default::default() }], 0));
@@ -193,13 +196,20 @@ impl Parser {
         for p in paths { if self.had.insert(crate::util::norm_path(p)) { std::sync::Arc::make_mut(&mut self.touched).push(p.to_string()); } }
     }
 
+    /// Are there commands `look` hasn't seen?
+    pub fn waits(&self) -> bool { !self.runs.is_empty() }
+
+    /// What the edit tools wrote, for `Repos::edits`: (file, start, end).
+    pub fn written(&self) -> impl Iterator<Item = (&str, f64, f64)> { self.edits.iter().filter(|e| is_edit_tool(&e.tool) && e.state == State::Done).filter_map(|e| Some((e.path.as_str(), e.ts_start?, e.ts_end?))) }
+
     /// Ask disk and git about the shell commands fed since the last call (`Repos::more`): the log often misses what they changed. Runs git and
     /// waits: once `time` is up the rest is left for the next call, and so is a command git gave no answer on. True when an edit or a path was added.
-    pub fn look(&mut self, repos: &mut crate::changes::Repos, time: std::time::Duration) -> bool {
+    /// `chat` = whose transcript this is.
+    pub fn look(&mut self, chat: &str, repos: &mut crate::changes::Repos, time: std::time::Duration) -> bool {
         let from = std::time::Instant::now();
         let key = crate::util::norm_path;
         let mut new: Vec<Edit> = vec![];
-        let (mut waiting, mut rest) = (vec![], vec![]);
+        let (mut waiting, mut rest, mut lined) = (vec![], vec![], vec![]);
         let mut runs = std::mem::take(&mut self.runs).into_iter();
         while from.elapsed() < time {
             let Some(mut run) = runs.next() else { break };
@@ -212,16 +222,25 @@ impl Parser {
                 }
                 Some(lines)
             };
-            let Some(mut more) = repos.more(&mut run, known) else { waiting.push(run); continue };
+            let Some(mut more) = repos.more(chat, &mut run, known) else { waiting.push(run); continue };
             // A file the chat's own Edit wrote while a background command ran isn't that command's.
             more.files.retain(|f| !(f.patch.is_null() && self.edits.iter().any(|e| is_edit_tool(&e.tool) && e.state != State::Failed && e.ts_start.is_some_and(|t| t >= run.start && t <= run.end) && key(&e.path) == key(&f.path))));
             // Found when it went to the background, and again now that it is over.
             let shown = |f: &ShellFile| self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(&f.path));
             more.files.retain(|f| !(f.patch.is_null() && shown(f)));
-            let mut left = if self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && e.rest > 0) { 0 } else { more.rest.len() };
-            if left > 0 && more.files.is_empty() { left -= 1; more.files.push(ShellFile { path: more.rest[0].clone(), created: false, patch: Value::Null }); }
+            // (The last look finds the commits of the first one again: only what neither listed nor counted.)
+            let unlisted: Vec<&String> = more.rest.iter().filter(|p| !self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(p))).collect();
+            let mut left = unlisted.len().saturating_sub(self.edits.iter().chain(&new).filter(|e| e.tool_id == run.id).map(|e| e.rest).sum());
+            if left > 0 && more.files.is_empty() { left -= 1; more.files.push(ShellFile { path: unlisted[0].clone(), created: false, patch: Value::Null }); }
+            // Shown without lines when it went to the background, and now a commit has them.
+            let now: Vec<(String, String)> = more.files.iter().filter(|f| !f.patch.is_null()).map(|f| (run.id.clone(), key(&f.path))).collect();
+            new.retain(|e| !(no_lines(e) && now.contains(&(e.tool_id.clone(), key(&e.path)))));
+            lined.extend(now);
+            let first = new.len();
             new.extend(more.files.into_iter().map(|f| shell_edit(&run, f)));
-            if left > 0 { if let Some(e) = new.last_mut() { e.rest = left; e.hunks.push(Hunk { lines: vec![format!(" ({left} more files of this commit aren't listed)")], ..Default::default() }); } }
+            // (The word of the rest goes to a file of the commit, not to one only named, which can still get its lines.)
+            let at = (first..new.len()).rev().find(|i| !no_lines(&new[*i])).or(new.len().checked_sub(1));
+            if left > 0 { if let Some(e) = at.map(|i| &mut new[i]) { e.rest = left; e.hunks.push(Hunk { lines: vec![format!(" ({left} more files of this commit aren't listed)")], ..Default::default() }); } }
             rest.extend(more.rest);
         }
         self.runs = waiting.into_iter().chain(runs).collect();
@@ -229,6 +248,7 @@ impl Parser {
         self.touch(new.iter().map(|e| e.path.as_str()).chain(rest.iter().map(String::as_str)));
         if new.is_empty() { return self.touched.len() > had; }
         let v = std::sync::Arc::make_mut(&mut self.edits);
+        v.retain(|e| !(no_lines(e) && lined.contains(&(e.tool_id.clone(), key(&e.path)))));
         v.extend(new);
         v.sort_by(|a, b| a.ts_start.unwrap_or(0.0).total_cmp(&b.ts_start.unwrap_or(0.0)));
         self.index();

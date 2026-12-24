@@ -225,6 +225,7 @@ impl StatsAcc {
         if e["isSidechain"].as_bool() == Some(true) { return; }
         let ts = vstr(e, "timestamp").and_then(parse_iso).unwrap_or(0.0);
         let m = &e["message"];
+        self.shells.ended(e); // (its files counted when it went to the background; only so it isn't kept)
         match vstr(e, "type") {
             Some("user") => {
                 if let Some(c) = m["content"].as_str() { if !is_noise(c) { self.add(FeedKind::User, "", ts, None); } }
@@ -1294,6 +1295,20 @@ mod tests {
         let mut n = |shell: &[&str]| t.stats_step("s", STATS_PIECE, &shell.iter().map(|s| s.to_string()).collect::<Vec<_>>()).0.files_changed;
         assert_eq!((n(&[]), n(&["d:/proj/A.rs", "D:\\Proj\\b.rs", "D:/Proj/B.rs"]), n(&[])), (1, 2, 1));
         let _ = fs::remove_file(&p);
+    }
+
+    /// A background command's files count from its start, and it isn't kept once it is over (or stopped).
+    #[test]
+    fn stats_let_go_of_background_commands_that_ended() {
+        let mut a = StatsAcc::default();
+        let feed = |a: &mut StatsAcc, l: &str| a.feed_line(&serde_json::from_str(l).unwrap());
+        for id in ["t1", "t2", "t3"] {
+            feed(&mut a, &format!(r#"{{"type":"assistant","cwd":"D:\\Proj","message":{{"id":"m","content":[{{"type":"tool_use","id":"{id}","name":"Bash","input":{{"command":"fix a.rs"}}}}]}}}}"#));
+            feed(&mut a, &format!(r#"{{"type":"user","toolUseResult":{{"backgroundTaskId":"b","bashEditDiff":{{"changedFiles":["D:\\Proj\\a.rs"]}}}},"message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","content":"x"}}]}}}}"#));
+        }
+        assert_eq!((a.st.files_changed, a.shells.running()), (1, 3));
+        for (id, s) in [("t1", "completed"), ("t2", "killed")] { feed(&mut a, &format!(r#"{{"type":"queue-operation","content":"<task-notification><tool-use-id>{id}</tool-use-id><status>{s}</status></task-notification>"}}"#)); }
+        assert_eq!((a.st.files_changed, a.shells.running()), (1, 1));
     }
 
     /// `stats_step` in small pieces: no half counts on the way, a line longer than a piece is read whole, a half-written last line

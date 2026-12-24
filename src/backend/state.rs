@@ -732,9 +732,10 @@ impl Backend {
         // While the project list can't be read nothing would count as a project's: the commands wait. (Not `snap`'s list: it can be from before.)
         let known = projects_known();
         if known { repos.projects(load_projects().into_iter().map(|p| p.path)); }
+        if known && parsed.values().any(|st| st.p.waits()) { repos.edits(parsed.iter().flat_map(|(id, st)| st.p.written().map(move |(f, from, to)| (id.as_str(), f, from, to)))); }
         for (id, st) in parsed.iter_mut().filter(|_| known) {
             if self.quitting.load(Ordering::Relaxed) { return; }
-            if st.p.look(&mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); } shell.insert(id.clone(), st.p.touched.clone()); more = true; }
+            if st.p.look(id, &mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); } shell.insert(id.clone(), st.p.touched.clone()); more = true; }
         }
         *self.code_parsed.lock().unwrap() = parsed;
         if more { self.code_publish(out, shell); }
@@ -1464,6 +1465,74 @@ mod diff_tests {
         snap.projects = vec![Project { name: "theirs".into(), path: theirs }];
         assert!(diff_text(&snap, "a", false).contains("+two"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    /// A file only disk and git know of, all the way: the Changes list, the open chat's feed (with nothing new in the transcript) and the phone's count.
+    /// In a process of its own, with an empty home: the backend reads the user's folders.
+    #[cfg(windows)]
+    #[test]
+    fn shell_files_reach_the_lists() {
+        use std::os::windows::process::CommandExt;
+        let home = std::env::temp_dir().join(format!("catz-shell-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "backend::state::shell_tests::shell_files_in_a_home_of_their_own", "--ignored", "--nocapture"])
+            .env("CATZ_SHELL_HOME", &home).env("USERPROFILE", &home).env("CLAUDE_BIN", home.join("no-claude.exe")).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap();
+        let _ = fs::remove_dir_all(&home);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed") && text.contains("whole way: ok"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by shell_files_reach_the_lists, with a home of its own"]
+    fn shell_files_in_a_home_of_their_own() {
+        let Some(home) = std::env::var_os("CATZ_SHELL_HOME").map(PathBuf::from) else { return };
+        assert_eq!(crate::util::home(), home);
+        let d = home.join("game");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("a.rs"), "one").unwrap();
+        crate::git::by_hand(&d, &["init", "-q"]); crate::git::by_hand(&d, &["add", "a.rs"]);
+        let cwd = d.to_string_lossy().into_owned();
+        fs::write(projects_file(), projects_to_json(&[Project { name: "game".into(), path: cwd.clone() }]).to_string()).unwrap();
+        // The log line says nothing of a.rs, which was written while the command ran.
+        let id = "11111111-2222-4333-8444-555555555555";
+        let at = |ms: f64| {
+            let s = ((now_ms() + ms) / 1000.0) as i64;
+            let z = s.div_euclid(86400) + 719468;
+            let (era, doe) = (z.div_euclid(146097), z.rem_euclid(146097));
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            format!("{:04}-{m:02}-{:02}T{:02}:{:02}:{:02}Z", yoe + era * 400 + (m <= 2) as i64, doy - (153 * mp + 2) / 5 + 1, s / 3600 % 24, s / 60 % 60, s % 60)
+        };
+        let lines = [json!({ "type": "user", "sessionId": id, "cwd": cwd, "timestamp": at(-60e3), "message": { "role": "user", "content": "go" } }),
+            json!({ "type": "assistant", "sessionId": id, "cwd": cwd, "timestamp": at(-50e3), "message": { "id": "m", "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "fix a.rs" } }] } }),
+            // (The last line's folder is the chat's: one in the temp folder isn't listed.)
+            json!({ "type": "user", "sessionId": id, "cwd": "D:\\Made up", "timestamp": at(30e3), "toolUseResult": { "stdout": "" }, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "" }] } })];
+        let log = crate::util::projects_dir().join("game").join(format!("{id}.jsonl"));
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let b = Backend::new(Arc::new(|| {}));
+        let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(60), "{what}"); std::thread::sleep(Duration::from_millis(50)); } };
+        *b.selected.lock().unwrap() = vec![id.to_string()];
+        until("the Changes list has it", &|| b.changes_out.lock().unwrap().1.get(id).is_some_and(|c| c.touched.len() == 1 && c.touched[0].ends_with("/game/a.rs")));
+        assert_eq!(b.phone_stats(id).files_changed, 1);
+        let shown = || b.feeds.read().unwrap().get(id).map(|f| f.stats.files_changed);
+        until("the open chat's feed counts it", &|| shown() == Some(1));
+        // One more, with the transcript as it was. (A pass of the code thread puts its own list back: then once more.)
+        until("the feed is built again for the list alone", &|| {
+            b.shell_out.lock().unwrap().insert(id.to_string(), Arc::new(vec![format!("{cwd}\\a.rs"), format!("{cwd}\\b.rs")]));
+            b.build_feed();
+            shown() == Some(2)
+        });
+        println!("whole way: ok");
     }
 }
 
