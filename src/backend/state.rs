@@ -751,7 +751,7 @@ impl Backend {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             // (Every edit: a commit's files come in between older ones.)
-            let mut v: Vec<_> = out.iter().map(|(k, e)| (k, e.iter().map(|l| (&l.tool_id, &l.path, l.state as u8, l.hunks.len(), crate::code::lines(std::slice::from_ref(l)), l.ts_end.map(|t| t as u64))).collect::<Vec<_>>())).collect();
+            let mut v: Vec<_> = out.iter().map(|(k, e)| (k, crate::code::sig(e))).collect();
             v.sort(); v.hash(&mut h); h.finish()
         };
         let changed = { let mut g = self.code_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };

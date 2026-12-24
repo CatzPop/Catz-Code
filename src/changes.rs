@@ -187,11 +187,8 @@ fn runs_script(words: &[Word]) -> bool {
         Some(name.starts_with("python") || matches!(name, "py" | "uv" | "node" | "deno" | "bun" | "tsx" | "npx" | "perl" | "ruby" | "php" | "bash" | "sh" | "pwsh" | "powershell")
             || matches!(ext, "py" | "sh" | "js" | "mjs" | "ts" | "ps1" | "rb" | "pl" | "bat" | "cmd"))
     }).unwrap_or(false);
-    // A test or a linter only reads the files it is given (`python -m pytest a.py`, `npx eslint a.js`, `node test.js`).
-    let what = words.iter().flatten().map(|w| w.replace('\\', "/").to_lowercase()).map(|w| w.rsplit('/').next().unwrap_or("").to_string()).filter(|w| !w.contains(' '));
-    let reads = |w: &String| w.contains("test") || matches!(w.as_str(), "mypy" | "pylint" | "flake8" | "eslint" | "tsc");
-    // (The first two words of interest: the program and its script or module.)
-    runs && !what.filter(|w| !w.starts_with('-') && !w.starts_with(|c: char| c.is_ascii_digit()) && !w.contains('=') && !matches!(w.as_str(), "nice" | "nohup" | "timeout" | "time" | "env" | "exec")).take(2).any(|w| reads(&w))
+    // (A test run only reads the files it is given. Only the runners' own names: what else a script does with them can't be known.)
+    runs && !words.iter().flatten().any(|w| matches!(w.as_str(), "pytest" | "unittest" | "jest" | "vitest"))
 }
 
 /// A path seen from a folder that can't be known, for `Walk::loose`. No pattern: it would be every folder's files.
@@ -606,12 +603,13 @@ impl Repos {
         let mut out = Found::default();
         let mut failed = false;
         let makes: Vec<&str> = named.walk.git.iter().map(String::as_str).filter(|v| matches!(*v, "revert" | "cherry-pick" | "am")).collect();
-        // (The file lists first: a log that runs into the time limit stops everything else there.)
+        // (The file lists first, every other look the logs: what runs into the time limit stops everything else there, and what was read is kept.)
+        let logs = run.cmd.contains("commit") || !makes.is_empty();
+        if logs && looks % 2 == 1 { for r in &roots { self.read_log(run, r); } }
         let listed: Vec<bool> = roots.iter().map(|r| self.tracked(r).is_some()).collect();
-        if run.cmd.contains("commit") || !makes.is_empty() {
+        if logs {
             let read: Vec<bool> = roots.iter().map(|r| self.read_log(run, r).is_some()).collect();
-            let commits = named.walk.git.iter().any(|g| g == "commit");
-            for (r, _) in roots.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, r, &makes, commits, &known, &mut out).is_none(); }
+            for (r, _) in roots.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, r, &makes, &known, &mut out).is_none(); }
             failed |= read.contains(&false);
         }
         // A background command can take an hour in which others write the files it only names (`test src/a.rs`): then a file counts when the command
@@ -676,14 +674,14 @@ impl Repos {
     /// Adds the commits `run` made in `root`: made while it ran, with the message in the command, or by its `git revert`, `cherry-pick` or `am`
     /// (`makes`: they write their own). A message that isn't there (`-F file`, `--amend`) counts when it was the only commit made here meanwhile
     /// and the output names it. What `git merge`, `pull` and `rebase` bring in counts for nobody: it is others' work, or the chat's own that counted when it
-    /// was committed (a rebase only writes it again); a conflict's solution shows as the Edit or command that wrote it. But a commit this very command
-    /// made (`commits` = it runs `git commit`) in a worktree it then merged and removed is only in the log it was merged into. After `read_log`. None = git didn't answer; what is known without it is in `out`.
-    fn commits_of(&mut self, run: &ShellRun, root: &str, makes: &[&str], commits: bool, known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
+    /// was committed (a rebase only writes it again); a conflict's solution shows as the Edit or command that wrote it. So a commit made in a
+    /// worktree that the same command merges and removes is lost, but not the Edits in it: those would count twice, once under each folder. After
+    /// `read_log`. None = git didn't answer; what is known without it is in `out`.
+    fn commits_of(&mut self, run: &ShellRun, root: &str, makes: &[&str], known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
         let verb = |h: &str, v: &str| h.strip_prefix(v).is_some_and(|r| r.starts_with([':', ' ']));
         // (Those of a merge or rebase say `merge x: Fast-forward`, `pull: ...`, `rebase (pick): ...`.)
         let here = |m: &Made| m.how.lines().any(|h| ["commit", "revert", "cherry-pick", "am"].iter().any(|v| verb(h, v)));
-        let moved = |m: &Made| commits && m.how.lines().any(|h| verb(h, "merge") && h.ends_with("Fast-forward")) && says(&run.cmd, &m.subject) && !self.made.values().any(|(_, l)| l.iter().any(|x| x.sha == m.sha && here(x)));
-        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| (here(m) || moved(m)) && m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end).collect();
+        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| here(m) && m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end).collect();
         let by_itself = |m: &Made| m.how.lines().any(|h| makes.iter().any(|v| verb(h, v)));
         let mut mine: Vec<&Made> = meanwhile.iter().copied().filter(|m| by_itself(m) || says(&run.cmd, &m.subject)).collect();
         if mine.is_empty() && meanwhile.len() == 1 && run.out.contains(&meanwhile[0].sha) { mine = meanwhile; }
@@ -986,8 +984,8 @@ mod tests {
     #[test]
     fn a_command_runs_a_script_or_writes() {
         let w = |c: &str| command_walk(c, "F:/G", false);
-        for c in ["python fix.py a.rs", "cd src && nice -n 19 python3 fix.py", "timeout 60 ./fix.sh a.rs", "C:/Py/python.exe x", "env A=1 node x.js", "nohup bash go", "python fix.py test_a.py"] { assert!(w(c).script, "{c}"); }
-        for c in ["cargo test a.rs", "grep python a.rs", "sed -i s/a/b/ fix.py", "nice -n 19 cargo test x.py", "git add fix.py", "nice -n 19 python -m pytest a.py", "node test.js a.js", "tools/run_tests.sh a.rs"] { assert!(!w(c).script, "{c}"); }
+        for c in ["python fix.py a.rs", "cd src && nice -n 19 python3 fix.py", "timeout 60 ./fix.sh a.rs", "C:/Py/python.exe x", "env A=1 node x.js", "nohup bash go", "python fix.py test_a.py", "python update_tests.py a.py", "npx eslint --fix a.js"] { assert!(w(c).script, "{c}"); }
+        for c in ["cargo test a.rs", "grep python a.rs", "sed -i s/a/b/ fix.py", "nice -n 19 cargo test x.py", "git add fix.py", "nice -n 19 python -m pytest a.py", "npx vitest a.js"] { assert!(!w(c).script, "{c}"); }
         let writes = |c: &str| Named::new(c, "F:\\G", false).writes("F:\\G\\src\\a.rs");
         for c in ["gen > src/a.rs", "cd src; gen 2>&1 >>a.rs", "rm src/a.rs", "cd $R && sed -i s/a/b/ ./src/a.rs", "cd $R/src; mv x a.rs", "cd $R && gen > src/a.rs"] { assert!(writes(c), "{c}"); }
         for c in ["cat < src/a.rs", "test src/a.rs", "cd $R && sed -i s/a/b/ other/a.rs", "cd $R && sed -i s/a/b/ *.rs", "gen > a.rs", "cd $R && rm da.rs"] { assert!(!writes(c), "{c}"); }
@@ -1245,7 +1243,7 @@ mod tests {
         for e in line("ff", "git merge side # the commit 'fix: side'", 5, 8) { p.feed(&e); }
         p.look("me", &mut asks(&r.root), LONG);
         assert!(r.of(&p, "ff").is_empty(), "{:?}", r.of(&p, "ff"));
-        // Committed in a worktree, merged and the worktree removed, all by one command.
+        // Committed in a worktree and merged by one command.
         r.git(&["worktree", "add", "-q", "-b", "gone", "gone"], 8);
         let gone = Repo { dir: r.dir.join("gone"), root: format!("{}\\gone", r.root) };
         gone.put("b.rs", "gone\n", 9); gone.git(&["commit", "-qam", "fix: gone"], 9);
@@ -1254,10 +1252,6 @@ mod tests {
         r.run(&mut p, "both-there", cmd, 8, 10);
         p.look("me", &mut asks(&r.root), LONG);
         assert_eq!(r.of(&p, "both-there"), ["gone/b.rs"], "once, where it was made");
-        r.git(&["worktree", "remove", "--force", "gone"], 9);
-        r.run(&mut p, "removed", &format!("{cmd} && git worktree remove gone"), 8, 10);
-        p.look("me", &mut asks(&r.root), LONG);
-        assert_eq!(r.of(&p, "removed"), ["b.rs"]);
         // A merge commit of its own, and a rebase that writes a commit again.
         r.git(&["checkout", "-q", "-b", "two"], 10); r.put("b.rs", "two\n", 10); r.git(&["commit", "-qam", "feat: two"], 10);
         r.git(&["checkout", "-q", "main"], 11); r.put("c.rs", "main\n", 11); r.git(&["commit", "-qam", "feat: main"], 11);
@@ -1360,6 +1354,13 @@ mod tests {
         assert!(run(&mut repos, &mut slow).is_none());
         repos.retry = std::time::Duration::ZERO;
         assert!(run(&mut repos, &mut slow).is_none());
+        assert_eq!(run(&mut repos, &mut slow).unwrap().files.len(), 1);
+        // Only the file list does: the commits are found.
+        r.git(&["commit", "-qam", "m"], 3);
+        let mut repos = Repos { broken: Some(GitFail::TimedOut), breaks: "ls-files", ..asks(&r.root) };
+        let mut slow = shell(&r.root);
+        slow.cmd = "git commit -qam m".into();
+        for _ in 0..GIVE_UP - 1 { assert!(run(&mut repos, &mut slow).is_none()); for f in repos.fails.values_mut() { f.1 -= std::time::Duration::from_secs(60); } }
         assert_eq!(run(&mut repos, &mut slow).unwrap().files.len(), 1);
     }
 
