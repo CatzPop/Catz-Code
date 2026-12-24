@@ -498,7 +498,13 @@ pub(crate) fn by_hand(dir: &Path, args: &[&str]) {
 }
 /// For tests: the programs a trap started since the last look.
 #[cfg(test)]
-pub(crate) fn took(ran: &Path) -> String { let t = std::fs::read_to_string(ran).unwrap_or_default(); let _ = std::fs::remove_file(ran); t }
+pub(crate) fn took(ran: &Path) -> String { let t = std::fs::read_to_string(ran).unwrap_or_default(); remove(ran); t }
+/// (Something else on the PC, a virus scanner say, can hold a new file for a moment. Left there, its lines would count again at the next look.)
+#[cfg(test)]
+fn remove(p: &Path) {
+    for _ in 0..250 { match std::fs::remove_file(p) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(20)), _ => return } }
+    panic!("can't remove {}", p.display());
+}
 /// For tests: somebody else's repo unpacked in `dir/name` and committed there with everything else, so `dir` holds a link to it. Its file
 /// `b.rs` was changed since: a git that looks for changes in there starts its programs. Returns the file `took` reads.
 #[cfg(test)]
@@ -529,7 +535,7 @@ pub(crate) fn lose_blob(dir: &Path, file: &str) {
     let mut perm = std::fs::metadata(&p).unwrap().permissions();
     #[allow(clippy::permissions_set_readonly_false)] perm.set_readonly(false);
     std::fs::set_permissions(&p, perm).unwrap();
-    std::fs::remove_file(&p).unwrap();
+    remove(&p);
 }
 
 #[cfg(test)]
