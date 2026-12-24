@@ -302,14 +302,14 @@ fn git_read(dir: &str, args: &[&str]) -> Option<String> {
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     let no_fetch = crate::git::NO_LAZY_FETCH;
     c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env(no_fetch.0, no_fetch.1).args(crate::git::SAFE).args(["--no-optional-locks", "-c", "core.quotePath=false"]);
-    crate::git::with_args(&mut c, std::path::Path::new(dir), args);
+    c.args(args);
     match run_timeout(c, None, crate::git::limit(30)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
 }
 /// The state of `dir`, every untracked file by its own name (a new folder's ignored files, and paths that never existed, must not pass for
 /// changed ones), and git's raw answer.
 fn git_state(dir: &str) -> Option<(crate::git::Status, String)> {
     let prefix = crate::git::locate(dir)?.prefix;
-    let raw = git_read(dir, &["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all", crate::git::NESTED, "--", "."])?;
+    let raw = crate::git::look(std::path::Path::new(dir), &["--branch", "--no-renames", "--untracked-files=all"], |a| git_read(dir, a).ok_or_else(String::new)).ok()?;
     let mut status = crate::git::parse(&raw);
     status.prefix = prefix;
     Some((status, raw))

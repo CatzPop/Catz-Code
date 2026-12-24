@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use crate::git::{NESTED, NO_LAZY_FETCH, PATCH, SAFE};
+use crate::git::{CALM, NESTED, NO_LAZY_FETCH, PATCH, SAFE};
 
 /// Paths a chat touched, from transcript / stream-json lines (the same lines `console.rs` reads): `file_path` / `notebook_path` of
 /// Edit, Write, MultiEdit, NotebookEdit, plus a guess from Bash / PowerShell commands (`rm`, `mv`, `cp`, `sed -i`, `git mv|rm`, `Remove-Item`...), seen from the folder the command ran in.
@@ -816,11 +816,10 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     if paths.is_empty() { return String::new(); }
     // The paths are lower case (`touched`), and git matches a path by exact case unless told otherwise.
     let specs: Vec<String> = paths.iter().map(|p| format!(":(icase,literal){p}")).collect();
-    let run = |args: &[&str]| -> Result<String, String> {
+    let run = |args: &[&str], specs: &[String]| -> Result<String, String> {
         let mut c = Command::new("git");
         c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE);
-        crate::git::with_args(&mut c, Path::new(root), args);
-        c.arg("--").args(&specs);
+        c.args(args).arg("--").args(specs);
         #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
         match crate::util::run_timeout(c, None, DIFF_SECS) {
             Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
@@ -828,8 +827,14 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
             None => Err("git failed: it couldn't be started".into()),
         }
     };
-    let mut text = match run(&["diff", "--no-color", NESTED, PATCH[0], PATCH[1], base]) { Ok(t) => t, Err(e) => return e };
-    match run(&["ls-files", "--others", "--exclude-standard"]) {
+    // Git stays out of the repos inside this one; then the user's own submodules among the paths.
+    let l = match crate::git::links(Path::new(root)) { Ok(l) => l, Err(e) => return format!("git failed: {e}") };
+    let at = Path::new(root).strip_prefix(&l.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let asked = |link: &String| { let link = link.to_lowercase(); paths.iter().any(|p| { let p = format!("{at}/{p}").to_lowercase(); let p = p.trim_matches('/'); link == p || link.starts_with(&format!("{p}/")) }) };
+    let ours: Vec<String> = l.ours.iter().filter(|p| asked(p)).cloned().collect();
+    let mut text = match run(&[CALM[0], CALM[1], "diff", "--no-color", NESTED, PATCH[0], PATCH[1], base], &[&specs[..], &crate::git::but(&l.ours)].concat()) { Ok(t) => t, Err(e) => return e };
+    if !ours.is_empty() { match run(&["diff", "--no-color", PATCH[0], PATCH[1], base], &crate::git::only(&ours)) { Ok(t) => text.push_str(&t), Err(e) => return e } }
+    match run(&["ls-files", "--others", "--exclude-standard"], &specs) {
         Ok(l) => for f in l.lines().filter(|l| !l.is_empty()) { text.push_str(&format!("new file (untracked): {f}\n")); },
         Err(e) => text.push_str(&format!("{e}\n")),
     }

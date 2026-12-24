@@ -4,7 +4,7 @@
 //! branch) once a chat of the finished step is deleted from the dashboard.
 //! `clean_copy` is another kind: one folder per project (`.worktrees/check-clean`) that only the dashboard uses, reset to HEAD by force each time.
 
-use crate::git::{NESTED, NO_LAZY_FETCH, SAFE};
+use crate::git::{CALM, NESTED, NO_LAZY_FETCH, SAFE};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -40,8 +40,8 @@ fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, Str
     c.arg("-C").arg(dir).args(SAFE).args(["-c", "core.quotepath=off"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
         .env("GIT_OPTIONAL_LOCKS", "0"); // a `status` that is stopped must not leave an index.lock behind
-    crate::git::with_args(&mut c, dir, args);
-    if args.first() == Some(&"merge") { crate::git::hush_modules(&mut c, dir); }
+    if args.first() == Some(&"merge") { c.args(CALM); }
+    c.args(args);
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     let (ok, out, err) = crate::util::run_timeout(c, None, secs).ok_or("can't run git (is it installed?)")?;
@@ -64,8 +64,7 @@ fn is_repo(project: &Path) -> Result<(), String> {
 /// Tracked files with uncommitted changes (staged or not). Untracked files don't count: they can't be lost by a merge,
 /// and git itself refuses a merge that would overwrite one.
 fn dirty(dir: &Path) -> Result<Vec<String>, String> {
-    let out = git_ok(dir, &["status", "--porcelain", "--untracked-files=no", NESTED])?;
-    Ok(out.lines().map(|l| l.get(3..).unwrap_or(l).trim().to_string()).filter(|l| !l.is_empty()).collect())
+    crate::git::look(dir, &["--untracked-files=no"], |a| git_ok(dir, a)).map(|o| crate::git::paths(&o))
 }
 
 fn dirty_msg(what: &str, files: &[String]) -> String {
@@ -154,6 +153,7 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
         if !d.is_empty() { return Err(dirty_msg(&format!("the worktree of {branch}"), &d)); }
     }
     if is_ancestor(project, &branch, "HEAD") { return Ok(Merged::UpToDate); }
+    crate::git::stay_out(project, "merge")?;
     let ff = is_ancestor(project, "HEAD", &branch);
     let msg = format!("Merge board step {written}");
     let args: Vec<&str> = if ff { vec!["merge", "--ff-only", &branch] } else { vec!["merge", "--no-ff", "--no-edit", "-m", &msg, &branch] };
@@ -313,8 +313,8 @@ fn take_out(project: &Path, step: u32) -> Result<(), Cleanup> {
     if locked { return Err(Cleanup::Kept(format!("the worktree of {branch} is locked; `git worktree unlock` it first"))); }
     let d = dirty(&wt).map_err(Cleanup::Kept)?;
     if !d.is_empty() { return Err(Cleanup::Kept(dirty_msg(&format!("the worktree of {branch}"), &d))); }
-    let all = git_ok(&wt, &["status", "--porcelain", NESTED]).map_err(Cleanup::Kept)?; // (the edits in a repo inside it: `holds_repos`)
-    let loose: Vec<&str> = all.lines().map(|l| l.get(3..).unwrap_or(l).trim()).filter(|l| !l.is_empty()).take(5).collect();
+    let all = crate::git::look(&wt, &[], |a| git_ok(&wt, a)).map_err(Cleanup::Kept)?; // (the edits in somebody's own repo inside it: `holds_repos`)
+    let loose: Vec<String> = crate::git::paths(&all).into_iter().take(5).collect();
     if !loose.is_empty() { return Err(Cleanup::Kept(format!("the worktree of {branch} has files that aren't committed ({}); commit or delete them first", loose.join(", ")))); }
     let admin = git_ok(&wt, &["rev-parse", "--absolute-git-dir"]).map_err(Cleanup::Kept)?;
     if wt.join(".gitmodules").exists() || Path::new(&admin).join("modules").exists() || holds_repos(&wt).map_err(Cleanup::Kept)? { return Err(Cleanup::Kept(format!("the worktree of {branch} has submodules; remove it by hand with `git worktree remove`"))); }
@@ -579,8 +579,9 @@ mod tests {
             if step == 2 { list_nested(&wt, &its); }
             walk_in(&wt, ran.last().unwrap(), "clean");
             clear(&ran);
-            assert_eq!(merge(&p, step).unwrap(), Merged::FastForward);
+            assert!(merge(&p, step).unwrap_err().starts_with("got is a git repository"));
             nothing(&ran, "merge");
+            crate::git::by_hand(&p, &["merge", "-q", "--ff-only", &branch_name(step)]); clear(&ran);
             // What it holds is nowhere else, so the worktree isn't thrown away.
             match remove_merged(&p, step) { Cleanup::Kept(why) => assert!(why.contains("submodules"), "{why}"), x => panic!("{x:?}") }
             nothing(&ran, "remove");
@@ -597,8 +598,8 @@ mod tests {
         let wt = create(&p, 4).unwrap();
         for (d, t) in [(&wt, "theirs\n"), (&p, "ours\n")] { std::fs::write(d.join("a.txt"), t).unwrap(); crate::git::by_hand(d, &["commit", "-qm", "both", "--", "a.txt"]); }
         for r in &ran { took(r); }
-        assert_eq!(merge(&p, 4).unwrap(), Merged::Conflict(vec!["a.txt".into()]));
-        nothing("a conflict");
+        assert!(merge(&p, 4).unwrap_err().starts_with("got is a git repository"));
+        nothing("a merge of two sides");
         clean_copy(&p).unwrap(); clean_copy(&p).unwrap();
         nothing("the clean copy");
         // A partial clone that lacks something: git doesn't go and get it.
@@ -606,6 +607,38 @@ mod tests {
         lose_blob(&p, "a.txt");
         assert!(clean_copy(&p).is_err());
         nothing("a missing object");
+        cleanup(&p);
+    }
+
+    /// A step's work in a submodule, in its worktree or in the main tree, that isn't committed: no merge, so the step isn't ticked off.
+    #[test]
+    fn edits_in_a_submodule_stop_a_merge() {
+        let p = repo("submodule");
+        let lib = crate::git::add_submodule(&p, "lib");
+        let wt = create(&p, 1).unwrap();
+        crate::git::by_hand(&wt, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "update", "--init"]);
+        std::fs::write(wt.join("b.txt"), "b\n").unwrap(); commit(&wt, "step");
+        for (at, who) in [(wt.join("lib"), "worktree"), (lib, "main tree")] {
+            std::fs::write(at.join("b.rs"), "my unsaved work\n").unwrap();
+            let e = merge(&p, 1).unwrap_err();
+            assert!(e.contains(who) && e.contains("lib"), "{e}");
+            assert_eq!(std::fs::read_to_string(at.join("b.rs")).unwrap(), "my unsaved work\n");
+            crate::git::by_hand(&at, &["checkout", "-q", "--", "b.rs"]);
+        }
+        assert_eq!(merge(&p, 1).unwrap(), Merged::FastForward);
+        cleanup(&p);
+    }
+
+    /// Somebody's repo in an ignored folder of the main tree, and the step has ordinary files there.
+    #[test]
+    fn a_merge_doesnt_overwrite_a_nested_repo() {
+        let p = repo("overwrite");
+        let wt = create(&p, 1).unwrap();
+        std::fs::create_dir_all(wt.join("got")).unwrap(); std::fs::write(wt.join("got/b.rs"), "ordinary\n").unwrap(); commit(&wt, "files");
+        crate::git::nested_trap(&p, "got");
+        std::fs::write(p.join(".gitignore"), "got/\n").unwrap(); git_ok(&p, &["add", ".gitignore"]).unwrap(); git_ok(&p, &["commit", "-qm", "ignored"]).unwrap();
+        assert!(merge(&p, 1).unwrap_err().contains("got"));
+        assert_eq!(std::fs::read_to_string(p.join("got/b.rs")).unwrap(), "two\n");
         cleanup(&p);
     }
 

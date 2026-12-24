@@ -86,6 +86,10 @@ fn new_left_out(st: &Status, on: &[usize]) -> Option<String> {
     let parts: Vec<String> = [(files.len(), "new file"), (dirs.len(), "new folder")].iter().filter(|p| p.0 > 0).map(|p| plural(p.0, p.1)).collect();
     (n > 0).then(|| format!("{} {} ticked", parts.join(" and "), if n == 1 { "isn't" } else { "aren't" }))
 }
+/// Repos inside this one that git isn't let into: what the pane says about them.
+fn closed_say(st: &Status) -> Option<String> {
+    (!st.closed.is_empty()).then(|| format!("Edits inside {} aren't looked at: {} of {} own.", st.closed.join(", "), if st.closed.len() == 1 { "it is a git repository" } else { "they are git repositories" }, if st.closed.len() == 1 { "its" } else { "their" }))
+}
 fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 || s.gone }
 /// Where the branch stands against GitHub in a few words; true = something is in the way (drawn red).
 fn sync_say(st: &Status) -> (String, bool) {
@@ -443,7 +447,7 @@ impl Ui {
         let busy_chats = snap.sessions.iter().filter(|s| s.level == Level::Busy && project_key(&snap.projects, &s.cwd).as_deref() == Some(project.as_str()) && chat_worktree(&project, &s.cwd, s.board_step).is_none()).count();
         let tracked = st.tracked();
         let lock: Option<String> = match (busy_chats, tracked) {
-            (0, 0) => None,
+            (0, 0) => st.closed.first().map(|_| format!("{} is a git repository of its own inside this project, and git would start programs it names. Switch by hand in a terminal.", st.closed.join(", "))),
             (c, 0) => Some(format!("{} working in this project. Switch once {} finished.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if c == 1 { "it has" } else { "they have" })),
             (0, k) => Some(format!("{} committed. Commit first, then switch.", if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),
             (c, k) => Some(format!("{} working in this project and {} committed. Switch once they finish, and commit first.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),
@@ -638,6 +642,7 @@ impl Ui {
                     let who = still.iter().map(|(c, k)| format!("{c} ({})", plural(*k, "file"))).collect::<Vec<_>>().join(", ");
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(format!("{who}\nThey may change these files again after you commit. Untick them or wait until they finish"));
                 }
+                if let Some(t) = closed_say(&st) { ui.add(egui::Label::new(RichText::new(&t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(&t); }
                 if let Some(t) = &new_out {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text("New files are only committed when you tick them, also when git add already ran on them. Ticking a new folder takes everything in it");
                 }
@@ -928,6 +933,7 @@ impl Ui {
                 ui.label(RichText::new("No local changes").font(semibold(20.0)).color(TEXT));
                 ui.add_space(2.0);
                 ui.label(RichText::new("Nothing here is waiting to be committed. What you can do next:").size(13.0).color(DIM));
+                if let Some(t) = closed_say(st) { ui.label(RichText::new(t).size(12.5).color(TEXT)); }
                 ui.add_space(12.0);
                 let card = |ui: &mut egui::Ui, title: &str, sub: &str, btn: &str, primary: bool| -> bool {
                     let mut hit = false;

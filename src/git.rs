@@ -28,6 +28,8 @@ pub struct Status {
     pub fetched: u64,
     /// The project folder inside the repo ("" = the repo root; else lower case, ending in `/`).
     pub prefix: String,
+    /// Repos inside this one that git isn't let into (`Links.closed`): edits in them aren't in `files`.
+    pub closed: Vec<String>,
 }
 impl Status {
     pub fn changed(&self) -> usize { self.files.len() }
@@ -84,6 +86,9 @@ fn changes(out: &str) -> Vec<Change> {
     v
 }
 
+/// The changed paths in such records, by their names on disk.
+pub(crate) fn paths(out: &str) -> Vec<String> { changes(out).into_iter().map(|c| c.path).collect() }
+
 /// Parse `git status --porcelain=v2 --branch -z`.
 pub fn parse(out: &str) -> Status {
     let mut s = Status::default();
@@ -112,48 +117,121 @@ pub fn parse(out: &str) -> Status {
 /// `core.fsmonitor`, no `gpg.program` for signatures nobody asked to see. A command that prints a patch also gets `PATCH`, one that only reads
 /// `NO_LAZY_FETCH`. Not covered: `filter.<name>.clean` of a file git has to compare, `merge.<name>.driver`, the remote's `core.sshCommand` in a fetch.
 ///
-/// A repo inside the repo (a submodule, or a folder with its own `.git` that `git add -A` took along) has a config too, and git runs its own
-/// `status` or `diff` in there to see what changed. So only its commit counts, not the edits in it: `ignoreSubmodules`, and as an `ignore = none`
-/// in `.gitmodules` undoes that key, `NESTED` for each `status` and `diff` and `hush_modules` for what looks at the changes on its way (a merge,
-/// a switch, a commit). `diff.submodule`: a moved commit is shown by its number, not by a diff in there.
-/// Not covered: `git add` of tracked files (`-u`, or the nested repo's own path; a click on Commit) knows none of them, and a user's own
-/// `submodule.recurse` or `push.recurseSubmodules` asks for git to work in there.
-pub(crate) const SAFE: [&str; 8] = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "diff.ignoreSubmodules=dirty", "-c", "diff.submodule=short"];
-/// For each `status` and `diff` (see `SAFE`), put on by `with_args`.
+/// A repo inside the repo has a config too, and git runs its own `status` or `diff` in there to see what changed: see `Links`. `diff.submodule`: a
+/// moved commit is shown by its number, not by a diff in there. Not covered: a user's own `submodule.recurse` or `push.recurseSubmodules` asks for
+/// git to work in there.
+pub(crate) const SAFE: [&str; 6] = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "diff.submodule=short"];
+/// For each `status` and `diff` that isn't kept to `Links.ours`: of a repo inside the repo only its commit counts, not the edits in it.
 pub(crate) const NESTED: &str = "--ignore-submodules=dirty";
-/// `args` for git in `dir`, with `NESTED` as each repo's `.gitmodules` allows: the flag would also undo an `ignore = all`, which starts nothing
-/// and whose moved commit must not count as a change. Then the others are quieted by name.
-pub(crate) fn with_args(c: &mut Command, dir: &Path, args: &[&str]) {
-    for a in args { if *a != NESTED || !(modules(dir).is_some_and(|m| m.1.to_lowercase().contains("all")) && hush_modules(c, dir)) { c.arg(a); } }
-}
-/// The root of the repo `dir` is in and its `.gitmodules`, if it has one.
-fn modules(dir: &Path) -> Option<(&Path, String)> { let root = dir.ancestors().find(|d| d.join(".git").exists())?; Some((root, String::from_utf8_lossy(&std::fs::read(root.join(".gitmodules")).ok()?).into_owned())) }
+/// The same as a setting, for what takes no such flag. An `ignore = none` in `.gitmodules` undoes it, so it is only a second lock (`stay_out`).
+pub(crate) const CALM: [&str; 2] = ["-c", "diff.ignoreSubmodules=dirty"];
 /// Text as it is in the repo, not through a `diff.external` or `diff.<name>.textconv` program.
 pub(crate) const PATCH: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
 /// An object a partial clone doesn't have is missing, not fetched (which would run `core.sshCommand` or an `ext::` remote).
 pub(crate) const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
 
-/// For a command that takes no `NESTED` but looks at the changes as well: what `.gitmodules` says about them, said again where it counts for more.
-/// By environment, as a name can hold a `=`. Returns whether one of them is `all`: that stays.
-pub(crate) fn hush_modules(c: &mut Command, dir: &Path) -> bool {
-    let Some((root, _)) = modules(dir) else { return false };
-    let mut l = git(&root.to_string_lossy(), true);
-    l.args(["config", "--file", ".gitmodules", "-z", "--get-regexp", r"^submodule\..*\.ignore$"]);
-    let mut n = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-    let mut all = false;
-    // (`key\nvalue\0`; the last value of a key counts)
-    let keys: std::collections::HashMap<String, bool> = run(l, 10).unwrap_or_default().split('\0').filter_map(|r| r.split_once('\n')).map(|(k, v)| (k.to_string(), v == "all")).collect();
-    for (key, is_all) in &keys { if *is_all { all = true; continue; } c.env(format!("GIT_CONFIG_KEY_{n}"), key).env(format!("GIT_CONFIG_VALUE_{n}"), "dirty"); n += 1; }
-    if n > 0 { c.env("GIT_CONFIG_COUNT", n.to_string()); }
-    all
+/// The repos inside a repo that git has a link to (a `160000` entry in the index) and that are there on the disk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Links {
+    /// Where the outer repo is.
+    pub root: PathBuf,
+    /// Submodules the user's own git made: their git dir lies in this repo's own `.git/modules/`, so their config is the user's, and so is that of
+    /// every repo in them. Git may look for changes in there. Paths from `root`, as git has them.
+    pub ours: Vec<String>,
+    /// The others: somebody's own repo, or a submodule that holds one ("lib (it holds lib/x)"). Git must not look in there.
+    pub closed: Vec<String>,
 }
+/// `Links` of the repo `dir` is in. By where each git dir lies, not by what `.gitmodules` says: that comes with the repo.
+pub(crate) fn links(dir: &Path) -> Result<Links, String> {
+    let Some(root) = dir.ancestors().find(|d| d.join(".git").exists()) else { return Ok(Links::default()) };
+    let mut l = Links { root: root.into(), ..Default::default() };
+    let own = own_dir(root);
+    // Nearly always there is none, and the index shows that without a git: no entry has the mode. (`link`: a part of it lies in another file.)
+    if let Some(own) = &own {
+        match std::fs::read(own.join("index")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(l),
+            Ok(b) if !b.windows(5).any(|w| w[..4] == [0, 0, 0xE0, 0] || w == b"link\0") => return Ok(l),
+            _ => {}
+        }
+    }
+    let mut c = git(&root.to_string_lossy(), true); c.args(["ls-files", "--stage", "-z"]);
+    let modules = own.and_then(|o| std::fs::canonicalize(o.join("modules")).ok());
+    for p in run(c, 60)?.split('\0').filter(|r| r.starts_with("160000 ")).filter_map(|r| r.split_once('\t')).map(|r| r.1) {
+        let sub = root.join(p);
+        // (A name that isn't UTF-8 can't be looked up here, but git finds a folder for it.)
+        let odd = p.contains('\u{FFFD}');
+        if !odd && std::fs::symlink_metadata(sub.join(".git")).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)) { continue; } // not there, as git leaves it in a new checkout
+        if odd || !modules.as_ref().is_some_and(|m| own_dir(&sub).and_then(|g| std::fs::canonicalize(g).ok()).is_some_and(|g| g != *m && g.starts_with(m))) { l.closed.push(p.into()); continue; }
+        match links(&sub)?.closed.as_slice() { [] => l.ours.push(p.into()), [x, ..] => l.closed.push(format!("{p} (it holds {p}/{x})")) }
+    }
+    l.closed.dedup(); // (a conflict lists it up to three times)
+    l.ours.dedup();
+    Ok(l)
+}
+/// The git dir of the checkout at `d`. None = the text of its `.git` file isn't as git writes it, or names a place `git_file_dir` doesn't open.
+fn own_dir(d: &Path) -> Option<PathBuf> {
+    let g = d.join(".git");
+    if g.is_dir() { return Some(g); }
+    let t = std::fs::read_to_string(g).ok()?;
+    let to = t.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ")?;
+    (to.trim() == to).then(|| crate::util::git_file_dir(d, &t)).flatten()
+}
+/// For a merge or a switch: git may look for changes in every repo inside this one on its way, and no flag stops it. Or it puts other files over the
+/// edits in there, which `look` doesn't see. So not where one is somebody's own.
+pub(crate) fn stay_out(dir: &Path, what: &str) -> Result<(), String> {
+    match links(dir)?.closed.as_slice() { [] => Ok(()), v => Err(format!("{} is a git repository of its own inside this one. A {what} could start programs its settings name, or overwrite edits in it, so do the {what} by hand in a terminal", v.join(", "))) }
+}
+/// Pathspecs that keep a git command to these links, or leave them out.
+pub(crate) fn only(links: &[String]) -> Vec<String> { links.iter().map(|p| format!(":(top,literal){p}")).collect() }
+pub(crate) fn but(links: &[String]) -> Vec<String> { links.iter().map(|p| format!(":(top,exclude,literal){p}")).collect() }
+
+/// The records of `git status --porcelain=v2 -z <args>` in `dir`. `run` = git as the caller runs it, with `SAFE`. Git stays out of every repo inside
+/// this one, whatever `.gitmodules` says; then the user's own submodules are asked for by name.
+pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> {
+    let l = links(dir)?;
+    let ask = |calm: &[&str], end: &[&str]| run(&[calm, &["--no-optional-locks", "status", "--porcelain=v2", "-z"], args, end].concat());
+    let all = ask(&CALM, &[NESTED])?;
+    if l.ours.is_empty() && l.closed.is_empty() { return Ok(all); }
+    let hidden = if l.closed.is_empty() { vec![] } else { ignored(&l.root) };
+    let (mut out, mut kept) = (String::new(), std::collections::HashSet::new());
+    for r in all.split_terminator('\0') {
+        // `1 .M SC.. 160000 160000 160000 <id> <id> <path>`: a link whose commit moved.
+        let link = r.starts_with("1 ") && r.get(5..6) == Some("S");
+        let path = r.splitn(9, ' ').nth(8).unwrap_or("");
+        if link && l.ours.iter().any(|p| p == path) { continue; } // (asked for below)
+        // `ignore = all`: git doesn't list the move, unless it is staged. The flag lists it.
+        if link && hidden.iter().any(|p| p == path) { if r.get(2..3) != Some(".") { out += &format!("{}.{}\0", &r[..3], &r[4..]); } continue; }
+        kept.extend(changes(r).into_iter().map(|c| c.path));
+        out += r; out.push('\0');
+    }
+    if !l.ours.is_empty() {
+        let specs = only(&l.ours);
+        let end: Vec<&str> = std::iter::once("--").chain(specs.iter().map(String::as_str)).collect();
+        // (One in a conflict, or renamed, is in the list already.)
+        out.extend(ask(&[], &end)?.split_terminator('\0').filter(|r| r.starts_with("1 ") && !changes(r).iter().any(|c| kept.contains(&c.path))).map(|r| format!("{r}\0")));
+    }
+    Ok(out)
+}
+/// The links that `.gitmodules` or the repo's config wants left out of every list (`ignore = all`). Only for what is shown.
+fn ignored(root: &Path) -> Vec<String> {
+    let (mut path, mut all) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    for from in [&["--file", ".gitmodules"][..], &[]] {
+        let mut c = git(&root.to_string_lossy(), true);
+        c.arg("config").args(from).args(["-z", "--get-regexp", r"^submodule\..*\.(path|ignore)$"]);
+        for (k, v) in run_or_none(c).split('\0').filter_map(|r| r.split_once('\n')) {
+            if let Some(n) = k.strip_suffix(".ignore") { all.insert(n.to_string(), v == "all"); } else if let Some(n) = k.strip_suffix(".path") { path.insert(n.to_string(), v.to_string()); }
+        }
+    }
+    path.into_iter().filter(|(n, _)| all.get(n) == Some(&true)).map(|(_, p)| p).collect()
+}
+fn run_or_none(c: Command) -> String { run(c, 10).unwrap_or_default() }
 
 fn git(dir: &str, silent: bool) -> Command {
     let mut c = Command::new("git");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(SAFE);
+    if !silent { c.args(CALM); }
     if silent { c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(["-c", "credential.interactive=false"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "echo").env("SSH_ASKPASS", "echo").env("SSH_ASKPASS_REQUIRE", "never"); }
-    else { hush_modules(&mut c, Path::new(dir)); }
     c
 }
 
@@ -186,11 +264,12 @@ fn fetched_ms(common: &Path) -> u64 {
     std::fs::metadata(common.join("FETCH_HEAD")).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+fn look_here(dir: &str, args: &[&str], secs: u64) -> Result<String, String> { look(Path::new(dir), args, |a| { let mut c = git(dir, true); c.args(a); run(c, secs) }) }
+
 /// The repo's state right now. None = git failed (the folder is gone, or it stopped being a repo).
 pub fn status(dir: &str, repo: &Repo) -> Option<Status> {
-    let mut c = git(dir, true);
-    with_args(&mut c, Path::new(dir), &["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", NESTED]);
-    let mut s = parse(&run(c, 20).ok()?);
+    let mut s = parse(&look_here(dir, &["--branch"], 20).ok()?);
+    s.closed = links(Path::new(dir)).ok()?.closed;
     s.fetched = fetched_ms(&repo.common);
     s.prefix = repo.prefix.clone();
     if repo.finishing() { s.added = 0; }
@@ -249,15 +328,22 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     if let Some(f) = now.files[now.known()..now.tracked()].iter().find(|f| !ticked(f, new, out)) { return meanwhile(f); }
     // (`out` once more without rename detection: staged beside a deleted file, a new one can pass for its new name.)
     if !out.is_empty() {
-        let mut d = git(dir, true); with_args(&mut d, Path::new(dir), &["--no-optional-locks", "diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", NESTED]);
+        let mut d = git(dir, true); d.args(["--no-optional-locks", "diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", NESTED]);
         if let Some(f) = run(d, 60)?.split('\0').find(|f| !f.is_empty() && named(f, out) > named(f, new)) { return meanwhile(f); }
     }
-    let mut a = git(dir, false); a.args(["add", "-u"]);
-    run(a, 60)?;
+    let l = links(Path::new(dir))?;
+    if l.closed.is_empty() { let mut a = git(dir, false); a.args(["add", "-u"]); run(a, 60)?; }
+    else {
+        // `add -u` would look in every repo inside this one: the changed files by name.
+        let names: String = changes_now(dir)?.iter().filter(|c| !matches!(c.y, '.' | '?')).map(|c| format!("{}\0", c.path)).collect();
+        let mut a = git(&l.root.to_string_lossy(), false); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
+        run_in(a, Some(names), 60)?;
+    }
     // (One that is gone by now is skipped.)
     let all = if new.is_empty() { vec![] } else { untracked_files(dir)? };
     let found: Vec<&str> = all.iter().map(String::as_str).filter(|f| ticked(f, new, out)).collect();
     if !found.is_empty() { let mut a = git(dir, false); a.args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(specs(&found)), 60)?; }
+    something_staged(dir, None)?;
     let mut c = git(dir, false); c.args(["commit", "-m", msg]);
     // Refused (by a hook, say): the new files are as new as before.
     if let Err(e) = run(c, 120) { if !found.is_empty() { let _ = unstage(dir, &found); } return Err(e); }
@@ -265,11 +351,18 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
 
+/// A commit of nothing prints a `git status`, which looks in every repo inside this one: asked before, where one is somebody's own.
+fn something_staged(dir: &str, index: Option<&Path>) -> Result<(), String> {
+    let l = links(Path::new(dir))?;
+    if l.closed.is_empty() || locate(dir).is_some_and(|r| r.finishing()) { return Ok(()); }
+    let mut c = git(dir, true); c.args(["--no-optional-locks", "diff", "--cached", "--name-only", "-z", NESTED]);
+    if let Some(i) = index { c.env("GIT_INDEX_FILE", i); }
+    if run(c, 60)?.is_empty() { Err(format!("Nothing to commit (edits in {} aren't looked at: a git repository of its own)", l.closed.join(", "))) } else { Ok(()) }
+}
+
 /// Every changed path as it is right now, each untracked file by its own name.
 fn changes_now(dir: &str) -> Result<Vec<Change>, String> {
-    let mut c = git(dir, true);
-    with_args(&mut c, Path::new(dir), &["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all", NESTED]);
-    Ok(changes(&run(c, 60)?))
+    Ok(changes(&look_here(dir, &["--untracked-files=all"], 60)?))
 }
 
 /// Pathspec for a path from `Status.files` (repo-root-relative, lower case, `dir/` = a whole untracked folder): from the repo's top,
@@ -393,6 +486,7 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
     // The real index for after the commit: these paths as they are committed, what else is staged stays. Ready before it, for `free_index`.
     let after = lock.copy("after")?;
     stage(&after)?;
+    something_staged(&top, Some(&index.0))?;
     step(&index, &["commit", "-m", msg], None, 120)?;
     let done: Vec<&str> = gone.iter().chain(&there).copied().collect(); // (as committed: a hook can have changed them)
     step(&after, &RESET, Some(specs(&done)), 60).and_then(|_| lock.put(&after)).map_err(|e| format!("Committed, but git still lists the files as staged: {e}"))?;
@@ -405,18 +499,27 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileInfo { pub mark: char, pub add: u32, pub del: u32, pub files: u32 }
 
+/// `git diff <args>` in `dir`, of `spec` only when there is one: git stays out of the repos inside this one, and then what the user's own submodules
+/// among them add to it.
+fn diffs(dir: &str, args: &[&str], spec: Option<&str>) -> Vec<Result<String, String>> {
+    let l = match links(Path::new(dir)) { Ok(l) => l, Err(e) => return vec![Err(e)] };
+    let mut c = git(dir, true); c.args(CALM).args(["--no-optional-locks", "diff", NESTED]).args(args).arg("--").arg(spec.unwrap_or(":/")).args(but(&l.ours));
+    let mut v = vec![run(c, 30)];
+    // (`spec` names one path, or a new folder, which holds no link.)
+    let ours: Vec<String> = l.ours.into_iter().filter(|p| spec.is_none_or(|s| low(s).ends_with(&format!("){}", low(p))))).collect();
+    if !ours.is_empty() { let mut c = git(dir, true); c.args(["--no-optional-locks", "diff"]).args(args).arg("--").args(only(&ours)); v.push(run(c, 30)); }
+    v
+}
+
 /// `FileInfo` of each of `files` (a path from `Status.files`; keys are the same strings). A file git doesn't list against HEAD is `?`.
 pub fn details(dir: &str, files: &[String]) -> std::collections::HashMap<String, FileInfo> {
     let mut by: std::collections::HashMap<String, FileInfo> = std::collections::HashMap::new();
-    let mut c = git(dir, true);
-    with_args(&mut c, Path::new(dir), &["--no-optional-locks", "diff", "HEAD", "--name-status", "-z", "--no-renames", NESTED]);
-    if let Ok(o) = run(c, 30) {
+    let diff = |how: &str| -> Vec<String> { diffs(dir, &["HEAD", how, "-z", "--no-renames"], None).into_iter().flatten().collect() };
+    for o in diff("--name-status") {
         let mut it = o.split('\0');
         while let (Some(k), Some(p)) = (it.next(), it.next()) { if let Some(m) = k.chars().next() { by.insert(low(p), FileInfo { mark: if m == 'T' { 'M' } else { m }, ..Default::default() }); } }
     }
-    let mut c = git(dir, true);
-    with_args(&mut c, Path::new(dir), &["--no-optional-locks", "diff", "HEAD", "--numstat", "-z", "--no-renames", NESTED]);
-    if let Ok(o) = run(c, 30) {
+    for o in diff("--numstat") {
         for rec in o.split('\0') {
             let mut f = rec.splitn(3, '\t');
             let (Some(a), Some(d), Some(p)) = (f.next(), f.next(), f.next()) else { continue };
@@ -445,10 +548,9 @@ fn capped_at(text: &str, max: usize) -> String {
 /// Reads only (`--no-optional-locks`). Long diffs are cut at `DIFF_LINES` lines.
 pub fn file_diff(dir: &str, path: &str) -> String {
     let spec = spec_in(dir, path);
-    let mut c = git(dir, true);
-    with_args(&mut c, Path::new(dir), &["--no-optional-locks", "diff", "HEAD", "--no-color", NESTED]);
-    c.args(PATCH).arg("--").arg(&spec);
-    match run(c, 30) { Ok(t) if !t.trim().is_empty() => return capped(&t), Err(e) if !e.is_empty() && !e.contains("unknown revision") && !e.contains("bad revision") => return format!("git: {e}"), _ => {} }
+    for r in diffs(dir, &["HEAD", "--no-color", PATCH[0], PATCH[1]], Some(&spec)) {
+        match r { Ok(t) if !t.trim().is_empty() => return capped(&t), Err(e) if !e.is_empty() && !e.contains("unknown revision") && !e.contains("bad revision") => return format!("git: {e}"), _ => {} }
+    }
     let mut c = git(dir, true);
     c.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--"]).arg(&spec);
     let Ok(o) = run(c, 30) else { return "No changes.".into() };
@@ -489,6 +591,7 @@ pub fn push(dir: &str) -> Result<(), String> { let mut c = git(dir, false); c.ar
 /// Fetch, then move the branch forward to the remote's. Fails (changing nothing) when the two have diverged.
 pub fn pull(dir: &str) -> Result<(), String> {
     fetch(dir, false)?;
+    stay_out(Path::new(dir), "merge")?;
     let mut c = git(dir, false); c.args(["merge", "--ff-only", "@{u}"]);
     run(c, 120).map(|_| ())
 }
@@ -496,6 +599,7 @@ pub fn pull(dir: &str) -> Result<(), String> {
 /// Fetch, then merge the remote branch into the local one (a merge commit). On a conflict the merge is undone and the error says so.
 pub fn merge(dir: &str) -> Result<(), String> {
     fetch(dir, false)?;
+    stay_out(Path::new(dir), "merge")?;
     let mut c = git(dir, false); c.args(["merge", "--no-edit", "@{u}"]);
     match run(c, 120) {
         Ok(_) => Ok(()),
@@ -539,14 +643,14 @@ pub fn branches(dir: &str) -> Vec<Branch> {
 
 /// Changes to tracked files (staged or not); untracked files don't count. None = git failed.
 fn tracked_changes(dir: &str) -> Option<usize> {
-    let mut c = git(dir, true); with_args(&mut c, Path::new(dir), &["--no-optional-locks", "status", "--porcelain", "--untracked-files=no", NESTED]);
-    run(c, 20).ok().map(|o| o.lines().filter(|l| !l.trim().is_empty()).count())
+    look_here(dir, &["--untracked-files=no"], 20).ok().map(|o| changes(&o).len())
 }
 
 /// Switch the project to another branch. `name` from `Branch.name`: a remote-only one (`origin/x`) becomes a local branch `x` that tracks it.
 /// Refused while tracked files have changes (they would move along, or block halfway).
 pub fn switch(dir: &str, name: &str, remote: bool) -> Result<(), String> {
     match tracked_changes(dir) { Some(0) => {} Some(n) => return Err(format!("{n} changed file(s) aren't committed; commit them first, then switch")), None => return Err("git couldn't read the folder's state".into()) }
+    stay_out(Path::new(dir), "switch")?;
     let mut c = git(dir, false);
     c.args(["switch", "--quiet"]); // (else it ends with a list of the changes, by the `.gitmodules` of the branch it went to)
     if remote { c.args(["--track", name]); } else { c.arg(name); }
@@ -558,7 +662,7 @@ pub fn new_branch(dir: &str, name: &str) -> Result<(), String> {
     let name = name.trim();
     let mut k = git(dir, true); k.args(["check-ref-format", "--branch", name]);
     if name.is_empty() || name.starts_with('-') || run(k, 10).is_err() { return Err(format!("\"{name}\" can't be a branch name")); }
-    let mut c = git(dir, false); c.args(["switch", "-c", name]);
+    let mut c = git(dir, false); c.args(["switch", "--quiet", "-c", name]);
     run(c, 30).map(|_| ())
 }
 
@@ -600,6 +704,7 @@ pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after
         match run(p, 180) { Ok(_) => format!("Merged {from} into {into} and pushed it"), Err(e) => format!("Merged {from} into {into}, but the push failed: {}", e.lines().next().unwrap_or("")) }
     };
     if into == current {
+        stay_out(Path::new(dir), "merge")?;
         let mut c = git(dir, false); c.args(["merge", "--no-edit", from]);
         return match run(c, 120) { Ok(_) => Ok(tail(dir)), Err(e) => { let mut a = git(dir, false); a.args(["merge", "--abort"]); let _ = run(a, 30); Err(conflict(&e)) } };
     }
@@ -665,7 +770,7 @@ pub fn undo_last(dir: &str, upstream: bool) -> Result<(String, Vec<String>), Str
     let head = parse_log(&run(c, 20)?).into_iter().next().ok_or("No commit to undo")?;
     if head.parents != 1 { return Err("Only an ordinary commit can be undone here (this one is the first commit or a merge)".into()); }
     if upstream && !unpushed(dir).ok_or("Can't tell whether that commit is pushed (the remote branch is gone?), so it isn't undone")?.contains(&head.sha) { return Err("That commit is already pushed; undoing it here would rewrite the remote's history".into()); }
-    let mut n = git(dir, true); with_args(&mut n, Path::new(dir), &["diff", "HEAD~1", "HEAD", "--name-only", "--diff-filter=A", "--no-renames", "-z", NESTED]);
+    let mut n = git(dir, true); n.args(["diff", "HEAD~1", "HEAD", "--name-only", "--diff-filter=A", "--no-renames", "-z", NESTED]);
     let new = run(n, 60)?.split('\0').filter(|f| !f.is_empty()).map(low).collect();
     let mut r = git(dir, false); r.args(["reset", "--soft", "HEAD~1"]);
     run(r, 30)?;
@@ -727,8 +832,21 @@ pub(crate) fn nested_trap(dir: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 pub(crate) fn list_nested(dir: &Path, name: &str) {
     let f = dir.join(".gitmodules");
-    std::fs::write(&f, format!("{}[submodule \"{name}\"]\n\tpath = {name}\n\turl = ./x\n\tignore = none\n", std::fs::read_to_string(&f).unwrap_or_default())).unwrap();
+    // (One is left out of every list, and the name of the other isn't UTF-8.)
+    let mut t = std::fs::read(&f).unwrap_or_default();
+    t.extend(format!("[submodule \"quiet-{name}\"]\n\tpath = quiet-{name}\n\turl = ./x\n\tignore = all\n[submodule \"g").bytes().chain([0xE9]).chain(format!("t-{name}\"]\n\tpath = {name}\n\turl = ./x\n\tignore = none\n").bytes()));
+    std::fs::write(&f, t).unwrap();
     by_hand(dir, &["add", ".gitmodules"]); by_hand(dir, &["commit", "-qm", "modules"]);
+}
+/// For tests: a submodule `name` in `dir` as `git submodule add` makes it, committed, with the file `b.rs`. Returns its folder.
+#[cfg(test)]
+pub(crate) fn add_submodule(dir: &Path, name: &str) -> PathBuf {
+    let from = dir.join(".git").join(format!("from-{name}"));
+    std::fs::create_dir_all(&from).unwrap(); std::fs::write(from.join("b.rs"), "one\n").unwrap();
+    by_hand(&from, &["init", "-q", "-b", "main"]); by_hand(&from, &["add", "."]); by_hand(&from, &["commit", "-qm", "lib"]);
+    by_hand(dir, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &from.to_string_lossy(), name]);
+    by_hand(dir, &["commit", "-qm", "submodule"]);
+    dir.join(name)
 }
 /// For tests: take the blob of `file` in HEAD out of the repo, as in a partial clone.
 #[cfg(test)]
@@ -814,9 +932,13 @@ mod tests {
             assert!(show(&d, "HEAD").contains(&format!("+{listed}")) && log(&d, 5, false).len() > 2 && !branches(&d).is_empty()); nothing("history");
             let side = format!("side-{listed}");
             new_branch(&d, &side).unwrap(); nothing("new_branch");
-            by_hand(&dir, &["commit", "-q", "--allow-empty", "-m", "there"]); switch(&d, "main", false).unwrap(); nothing("switch");
+            by_hand(&dir, &["commit", "-q", "--allow-empty", "-m", "there"]); assert!(switch(&d, "main", false).unwrap_err().starts_with("got is a git repository")); nothing("switch");
+            by_hand(&dir, &["switch", "-q", "main"]); took(&ran);
             by_hand(&dir, &["commit", "-q", "--allow-empty", "-m", "here"]);
-            merge_branch(&d, &side, "main", "main", false).unwrap(); nothing("merge");
+            assert!(merge_branch(&d, &side, "main", "main", false).unwrap_err().starts_with("got is a git repository")); nothing("merge");
+            assert_eq!(status(&d, &repo).unwrap().closed, ["got"]);
+            std::fs::write(dir.join("a.rs"), format!("{listed} again\n")).unwrap(); commit_tracked(&d, "all", &[], &[]).unwrap(); nothing("commit_tracked");
+            assert!(commit_tracked(&d, "none", &[], &[]).unwrap_err().contains("got")); nothing("a commit of nothing at all");
         }
         // The branch switched to is the one that asks for all its changes.
         by_hand(&dir, &["switch", "-qc", "asks"]); by_hand(&dir, &["switch", "-q", "main"]);
@@ -824,7 +946,7 @@ mod tests {
         took(&ran);
         plain(&["switch", "asks"]); assert!(took(&ran).contains("clean"));
         by_hand(&dir, &["switch", "-q", "main"]); took(&ran);
-        switch(&d, "asks", false).unwrap(); switch(&d, "main", false).unwrap();
+        assert!(switch(&d, "asks", false).is_err());
         assert_eq!(took(&ran), "");
         // Its commit moved: that is a change of the project. With `diff.submodule` git shows it by a diff in there.
         let sub = dir.join("got");
@@ -839,8 +961,8 @@ mod tests {
         // But not where the project's `.gitmodules` says so; the others beside it stay quiet too.
         let mut rans = vec![ran.clone(), nested_trap(&dir, "loud")];
         list_nested(&dir, "loud");
-        let modules = std::fs::read_to_string(dir.join(".gitmodules")).unwrap();
-        std::fs::write(dir.join(".gitmodules"), format!("{modules}[submodule \"got\"]\n\tpath = got\n\turl = ./x\n\tignore = all\n")).unwrap();
+        let modules = std::fs::read(dir.join(".gitmodules")).unwrap();
+        std::fs::write(dir.join(".gitmodules"), [&modules[..], b"[submodule \"got\"]\n\tpath = got\n\turl = ./x\n\tignore = all\n"].concat()).unwrap();
         by_hand(&dir, &["add", ".gitmodules"]); by_hand(&dir, &["commit", "-qm", "all"]);
         for r in &rans { took(r); }
         plain(&["status"]); assert!(took(&rans[1]).contains("clean"));
@@ -850,6 +972,80 @@ mod tests {
         by_hand(&dir, &["commit", "-qam", "moved"]); took(&ran);
         assert!(show(&d, "HEAD").contains("+Subproject commit"));
         assert_eq!(took(&ran), "");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Uncommitted edits in a submodule the user's own git made count as changes, and stand in the way of a switch and a merge.
+    #[test]
+    fn edits_in_a_real_submodule_count() {
+        let (base, dir, d) = small_repo("submodule");
+        let lib = add_submodule(&dir, "Lib");
+        by_hand(&dir, &["branch", "side"]);
+        std::fs::write(dir.join("a.rs"), "ours\n").unwrap(); by_hand(&dir, &["commit", "-qam", "ours"]);
+        let files = || status(&d, &locate(&d).unwrap()).unwrap().files;
+        assert!(files().is_empty());
+        std::fs::write(lib.join("b.rs"), "my unsaved work\n").unwrap();
+        assert_eq!((files(), tracked_changes(&d)), (vec!["lib".to_string()], Some(1)));
+        let i = &details(&d, &["lib".into()])["lib"];
+        assert_eq!((i.mark, file_diff(&d, "lib").contains("-dirty")), ('M', true));
+        assert!(switch(&d, "side", false).unwrap_err().contains("aren't committed"));
+        // What the project says about its own submodule goes as before, for a moved commit too.
+        by_hand(&dir, &["config", "submodule.Lib.ignore", "dirty"]); assert!(files().is_empty());
+        by_hand(&lib, &["commit", "-qam", "more"]); assert_eq!(files(), ["lib"]);
+        by_hand(&dir, &["config", "submodule.Lib.ignore", "all"]); assert!(files().is_empty());
+        by_hand(&dir, &["config", "--unset", "submodule.Lib.ignore"]);
+        commit_tracked(&d, "moved", &[], &[]).unwrap(); assert!(files().is_empty());
+        switch(&d, "side", false).unwrap(); assert_eq!(files(), ["lib"], "its folder stays on the newer commit");
+        by_hand(&dir, &["submodule", "--quiet", "update"]); switch(&d, "main", false).unwrap(); by_hand(&dir, &["submodule", "--quiet", "update"]);
+        merge_branch(&d, "side", "main", "main", false).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Somebody's repo in an ignored folder, and another branch with ordinary files there: git would write over the edits in it.
+    #[test]
+    fn a_nested_repos_edits_arent_overwritten() {
+        let (base, dir, d) = small_repo("overwrite");
+        by_hand(&dir, &["switch", "-qc", "files"]);
+        std::fs::create_dir_all(dir.join("got")).unwrap(); std::fs::write(dir.join("got/b.rs"), "ordinary\n").unwrap();
+        by_hand(&dir, &["add", "."]); by_hand(&dir, &["commit", "-qm", "files"]); by_hand(&dir, &["switch", "-q", "main"]);
+        nested_trap(&dir, "got");
+        std::fs::write(dir.join(".gitignore"), "got/\n").unwrap(); by_hand(&dir, &["add", ".gitignore"]); by_hand(&dir, &["commit", "-qm", "ignored"]);
+        for r in [switch(&d, "files", false), merge_branch(&d, "files", "main", "main", false).map(|_| ())] { assert!(r.unwrap_err().contains("got"), "it says which folder"); }
+        assert_eq!(std::fs::read_to_string(dir.join("got/b.rs")).unwrap(), "two\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `ignore = none` can be asked for in more places than `.gitmodules` on the disk.
+    #[test]
+    fn no_setting_lets_git_into_a_nested_repo() {
+        let (base, dir, d) = small_repo("doors");
+        let ran = nested_trap(&dir, "got");
+        by_hand(&dir, &["branch", "side"]);
+        list_nested(&dir, "got");
+        by_hand(&dir, &["branch", "-f", "files", "side"]);
+        let plain = |a: &[&str]| { let _ = Command::new("git").arg("-C").arg(&dir).args(a).output().unwrap(); };
+        for door in ["disk", "index", "config"] {
+            if door == "index" { std::fs::remove_file(dir.join(".gitmodules")).unwrap(); }
+            if door == "config" {
+                std::fs::write(dir.join(".gitmodules"), "[submodule \"got\"]\n\tpath = got\n[submodule \"zz\"]\n\tpath = zz\n\tignore = all\n").unwrap();
+                by_hand(&dir, &["commit", "-qm", "all", "--", ".gitmodules"]);
+                by_hand(&dir, &["config", "submodule.got.ignore", "none"]);
+            }
+            took(&ran); plain(&["-c", "diff.ignoreSubmodules=dirty", "status"]); assert!(took(&ran).contains("clean"), "plain git walks into the trap: {door}");
+            let _ = status(&d, &locate(&d).unwrap()).unwrap(); assert_eq!(took(&ran), "", "status: {door}");
+            let _ = tracked_changes(&d); let _ = details(&d, &["a.rs".into()]); let _ = file_diff(&d, "got"); assert_eq!(took(&ran), "", "reads: {door}");
+            assert!(commit_paths(&d, "x", &["a.rs".into()], &[]).is_err()); assert_eq!(took(&ran), "", "commit_paths: {door}");
+            if door != "index" { assert!(commit_tracked(&d, "x", &[], &[]).is_err()); assert_eq!(took(&ran), "", "commit_tracked: {door}"); }
+            let _ = merge_branch(&d, "side", "main", "main", false); let _ = switch(&d, "side", false); assert_eq!(took(&ran), "", "merge and switch: {door}");
+            by_hand(&dir, &["switch", "-qf", "main"]);
+        }
+        // One inside a real submodule: git would go through that one.
+        let lib = add_submodule(&dir, "lib");
+        let deep = nested_trap(&lib, "deep"); list_nested(&lib, "deep");
+        by_hand(&dir, &["add", "lib"]); by_hand(&dir, &["commit", "-qm", "moved"]);
+        took(&ran); took(&deep); plain(&["status"]); assert!(took(&deep).contains("clean"));
+        took(&ran); let _ = status(&d, &locate(&d).unwrap()).unwrap(); let _ = details(&d, &["lib".into()]); let _ = file_diff(&d, "lib");
+        assert_eq!((took(&ran), took(&deep)), (String::new(), String::new()));
         let _ = std::fs::remove_dir_all(&base);
     }
 
