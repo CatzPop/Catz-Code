@@ -171,6 +171,8 @@ pub struct AutoMem {
     began: std::collections::HashMap<u32, f64>,
     /// When the last check of a step began (ms, memory only), also while its reviewer reads: what its chat changed after that, the check didn't see.
     checked: std::collections::HashMap<u32, f64>,
+    /// Steps whose dropped result (`gate_outdated`) was a pass, with their gate's `at` then (memory only): nothing is known to be broken, so no other check waits for them.
+    ahead: std::collections::HashMap<u32, f64>,
     /// Checks that run on their own (a board without `Checks: shared`), by step: the latest one started (memory only). Only its result
     /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost, on purpose: it ends at its
     /// own, it holds up no other step's check, and it may wait for the clean copy as long as other checks build there. (Its thread can't die
@@ -494,12 +496,13 @@ impl AutoMem {
     pub fn checked_from(&self, id: u32) -> Option<f64> { self.checked.get(&id).copied() }
     /// Step `id`'s chat changed something since its check began, so the result says nothing about the step as it is now: no fix round, ask or
     /// tick comes of it, and the check runs again after the chat's next finish, also when that is over already (`gate_look` drops a finish
-    /// it sees while the check still runs). Until then it stands as a step whose chat is at a fix.
-    pub fn gate_outdated(&mut self, id: u32, now: f64) {
+    /// it sees while the check still runs). Until then it stands as a step whose chat is at a fix. `passed` = that result was a pass.
+    pub fn gate_outdated(&mut self, id: u32, passed: bool, now: f64) {
         let Some(g) = self.gates.get_mut(&id) else { return };
         g.phase = CheckPhase::Fixing;
         g.attempt.resumes = 0; // (the turn that was checked got to its end)
         g.at = now;
+        if passed { self.ahead.insert(id, now); } else { self.ahead.remove(&id); }
         self.ran.remove(&id);
         self.worked.insert(id);
     }
@@ -558,7 +561,7 @@ impl AutoMem {
     }
     /// Step `id` is at a fix (or a retry, also one that still waits for its next try to start) whose check will be asked for again (see `fix_under_way`).
     fn fixing(&self, id: u32, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
-        self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying)
+        self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Fixing | CheckPhase::Retrying) && self.ahead.get(&id) != Some(&g.at)
             && (now - g.at < FIX_START_MS || self.retry_waits(id) || match chats.get(&id) {
                 Some(ChatState::Busy | ChatState::NeedsYou | ChatState::LimitHit) => true,
                 // Just finished: the look asks for its check once it has settled. (A chat that is no longer listed asks for nothing.)
@@ -690,7 +693,7 @@ impl AutoMem {
     pub fn set_note(&mut self, id: u32, note: Option<&str>) { self.notes.insert(id, note.unwrap_or("").to_string()); }
     pub fn note(&self, id: u32) -> Option<&str> { self.notes.get(&id).map(String::as_str) }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
-    pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); self.checked.remove(&id); }
+    pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); self.checked.remove(&id); self.ahead.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
     /// The steps whose check is paused although their chat has said "done" since (`done_at`: when it said so, ms, per step): checked again,
@@ -1447,7 +1450,7 @@ mod shared_tests {
         gate_look(&mut m, &b, &one(C::Busy), true, 30e3);
         for t in [40e3, 40e3 + GATE_SETTLE_MS] { assert!(gate_look(&mut m, &b, &one(C::Finished), true, t).is_empty()); }
         assert!(m.gate_reviewing(1, 55e3) && m.checked_from(1) == Some(20e3), "the reviewer's turn doesn't move the check's begin");
-        m.gate_outdated(1, 60e3);
+        m.gate_outdated(1, true, 60e3);
         assert_eq!((phase(&m, 1), m.gates[&1].attempt.fixes, m.gates[&1].attempt.asks, m.gates[&1].result.is_none()), (CheckPhase::Fixing, 0, 0, true));
         assert!(m.saved_look().worked == [1], "a restart knows it too");
         assert!(gate_look(&mut m, &b, &one(C::Finished), true, 61e3).is_empty());
@@ -1455,7 +1458,7 @@ mod shared_tests {
         // It is still at work when the result comes.
         let mut m = checking(&b);
         gate_look(&mut m, &b, &one(C::Busy), true, 30e3);
-        m.gate_outdated(1, 60e3);
+        m.gate_outdated(1, true, 60e3);
         for (c, t) in [(C::Busy, 90e3), (C::Finished, 100e3)] { assert!(gate_look(&mut m, &b, &one(c), true, t).is_empty()); }
         assert_eq!(gate_look(&mut m, &b, &one(C::Finished), true, 100e3 + GATE_SETTLE_MS), run());
         // Only a question: the result counts, and the finish after it asks for nothing more.
@@ -1467,7 +1470,7 @@ mod shared_tests {
         // Its chat had ticked it off: what it does before the check is through is no follow-up, so the reviewer still reads it.
         let mut m = checking(&b);
         gate_look(&mut m, &done, &one(C::Busy), true, 30e3);
-        m.gate_outdated(1, 60e3);
+        m.gate_outdated(1, true, 60e3);
         for t in [70e3, 70e3 + GATE_SETTLE_MS] { gate_look(&mut m, &done, &one(C::Finished), true, t); }
         assert!(!m.follow_up(1));
         // In a shared run only that step's part goes.
@@ -1476,8 +1479,12 @@ mod shared_tests {
         for id in [1, 2] { m.gate_queue(id, &ctx("cargo test"), id as f64); }
         let r = m.next_run(&b, 600, 10.0).unwrap();
         assert_eq!(m.checked_from(1), Some(10.0));
-        m.gate_outdated(1, 20.0);
+        m.gate_outdated(1, true, 20.0);
         assert!(!m.run_covers(r.seq, 1) && m.run_covers(r.seq, 2) && phase(&m, 2) == CheckPhase::Running);
+        // After a pass the others' checks go on while its chat works; after a failure they wait for it, as for any fix.
+        assert!(m.fixing_main(&b, &one(C::Busy), 30.0).is_empty());
+        m.gate_outdated(1, false, 40.0);
+        assert_eq!(m.fixing_main(&b, &one(C::Busy), 50.0), [1]);
         m.gate_reset(1);
         assert_eq!(m.checked_from(1), None);
     }

@@ -412,18 +412,20 @@ pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut
         if !e["timestamp"].as_str().and_then(crate::util::parse_iso).is_some_and(|t| t > since) { continue; }
         for c in e["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
             let Some(call) = c["tool_use_id"].as_str().and_then(|id| calls.get(id)).map(|i| &lines[*i]) else { continue };
-            if c["is_error"] != true { crate::changes::add_touched(&mut named, call, dir); }
+            // (A command that failed can have changed files before that: `rm a.rs && cargo test`.)
+            if c["is_error"] != true || call["message"]["content"].as_array().into_iter().flatten().any(|c| c["name"].as_str().is_some_and(crate::changes::is_shell)) { crate::changes::add_touched(&mut named, call, dir); }
             p.feed(call);
         }
         p.feed(&e);
     }
-    // (Named from `dir`; what lies elsewhere has a full path.)
-    let here = |v: &[String]| v.iter().any(|f| !f.starts_with('/') && !f.contains(':') && !f.starts_with(".."));
+    // (Named from `dir`; what lies elsewhere has a full path. The board is every chat's to write, and no check is about it.)
+    let here = |v: &[String]| v.iter().any(|f| f != "board.md" && !f.starts_with('/') && !f.contains(':') && !f.starts_with(".."));
     if here(&named) { return true; }
     p.look(chat, repos, Duration::from_secs(5));
     let mut shell = vec![];
     crate::changes::add_shell_paths(&mut shell, &p.touched, dir);
-    here(&shell)
+    // (git gave no answer on some command: checking once more is cheaper than ticking off work nobody checked.)
+    here(&shell) || p.waits()
 }
 
 /// When a chat started (ms): `started_at` is set anew each time its process starts again, so the first time in its transcript counts when that is earlier.
@@ -1020,8 +1022,10 @@ impl Backend {
             // (Started afresh during that look: the result is nobody's.)
             let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id) && m.checked_from(id) == from) else { return };
             if outdated {
-                m.gate_outdated(id, now_ms());
+                m.gate_outdated(id, !failed, now_ms());
                 drop(mem);
+                // (Its chat may have ticked it off: nothing after it starts on unchecked work.)
+                self.board_reopen(project, &[id]);
                 self.board_checks_save();
                 self.board_auto_save();
                 self.toast(format!("Board step {}: its chat changed something while the check ran; it is checked again when the chat is done", sref(id)), false);
@@ -2095,6 +2099,8 @@ mod tests {
         assert!(!new(&[("Write", json!({ "file_path": "D:\\Made up\\note.md" }), 30, 31)]), "elsewhere");
         assert!(new(&[("Edit", file("src\\a.rs"), 30, 31)]));
         assert!(new(&[("Bash", sh("rm src/old.rs"), 30, 31)]));
+        assert!(new(&[("!Bash", sh("rm src/old.rs && cargo test"), 30, 31)]), "it failed after the change");
+        assert!(!new(&[("Edit", file("BOARD.md"), 30, 31)]), "the board");
         assert!(new(&[("Edit", file("src\\b.rs"), 4, 5), ("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "a commit of an older edit");
         assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]), "another chat's commit meanwhile");
         let _ = fs::remove_dir_all(&d);
@@ -2170,7 +2176,7 @@ mod tests {
         until("the slot is free", &|| b.board_mem.lock().unwrap()[&two].run.is_none());
 
         // A result that comes after its chat worked on (the state thread is stopped, so the made-up chats stay listed).
-        let three = project("three", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: b.txt\n\n## [~] 3. c\nFiles: c.txt\n"));
+        let three = project("three", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [x] 2. b\nFiles: b.txt\n\n## [~] 3. c\nFiles: c.txt\n"));
         b.quitting.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_secs(6));
         let since = crate::util::parse_iso("2026-01-05T10:00:20.000Z").unwrap();
