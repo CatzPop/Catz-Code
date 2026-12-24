@@ -140,6 +140,22 @@ pub fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Add `v` as one line to the log `p` and take out lines whose `at` (ms) is more than `keep_ms` before `v`'s. For logs that get a line now and then.
+pub fn log_line(p: &Path, v: &Value, keep_ms: f64) -> std::io::Result<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let from = v["at"].as_f64().unwrap_or(0.0) - keep_ms;
+    let old = |l: &str| serde_json::from_str::<Value>(l).ok().and_then(|x| x["at"].as_f64()).is_some_and(|at| at < from);
+    let text = match fs::read(p) { Ok(b) => String::from_utf8_lossy(&b).into_owned(), Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(e) };
+    // (The oldest line comes first.)
+    if text.lines().next().is_some_and(old) {
+        let kept: String = text.lines().filter(|l| !old(l)).map(|l| format!("{l}\n")).collect();
+        return write_atomic(p, format!("{kept}{v}\n").as_bytes());
+    }
+    let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    fs::OpenOptions::new().append(true).create(true).open(p)?.write_all(format!("{gap}{v}\n").as_bytes())
+}
+
 /// Parse ISO-8601 timestamps like "2026-11-18T14:04:22.856Z" into epoch ms.
 pub fn parse_iso(s: &str) -> Option<f64> {
     let b = s.as_bytes();

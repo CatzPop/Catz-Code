@@ -2,6 +2,7 @@
 //! Never forces anything and never touches uncommitted work in the main tree: it refuses and says why.
 //! The board makes one when a `Worktree: yes` step starts, merges it when the step's check passes, and removes it (with the merged
 //! branch) once a chat of the finished step is deleted from the dashboard.
+//! `clean_copy` is another kind: one folder per project (`.worktrees/check-clean`) that only the dashboard uses, reset to HEAD by force each time.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -170,6 +171,67 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     Ok(Merged::Conflict(files))
 }
 
+/// The project's clean copy, for a check that failed among other chats' uncommitted files.
+fn clean_dir(project: &Path) -> PathBuf { project.join(".worktrees").join("check-clean") }
+/// Touched each time the clean copy is used (`drop_old_clean`).
+fn clean_stamp(project: &Path) -> PathBuf { project.join(".worktrees").join("check-clean.used") }
+
+/// Held while a project's clean copy is made, used or removed: there is one per project.
+pub fn clean_lock(project: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    static LOCKS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
+    LOCKS.lock().unwrap().get_or_insert_default().entry(crate::util::norm_path(&project.to_string_lossy())).or_default().clone()
+}
+
+/// The project as its last commit has it, in a folder of its own: (the folder that stands for `project` there, the commit). What git ignores
+/// (build output) stays from the time before, so a later run builds only what changed. Hold `clean_lock`.
+pub fn clean_copy(project: &Path) -> Result<(PathBuf, String), String> {
+    let sha = git_ok(project, &["rev-parse", "--verify", "HEAD"])?;
+    let prefix = git_ok(project, &["rev-parse", "--show-prefix"])?;
+    exclude_worktrees(project)?;
+    let wt = clean_dir(project);
+    if reset_clean(project, &wt, &sha).is_err() {
+        // Not there yet, or broken (git was stopped halfway, its record is gone): made anew.
+        remove_clean(project)?;
+        let (ok, out, err) = git_within(project, &["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", &wt.to_string_lossy(), &sha], 300)?;
+        if !ok { return Err(format!("git worktree add failed: {}", if err.is_empty() { out } else { err })); }
+    }
+    let _ = std::fs::write(clean_stamp(project), "");
+    Ok((if prefix.is_empty() { wt } else { wt.join(prefix) }, sha.chars().take(7).collect()))
+}
+
+/// Put the clean copy on `sha`, without a trace of what the last run changed. Its git dir is named outright: without it git would look for
+/// one further up and do this to the project itself.
+fn reset_clean(project: &Path, wt: &Path, sha: &str) -> Result<(), String> {
+    if !wt.join(".git").is_file() || !linked(project)?.iter().any(|w| same_dir(&w.0, wt)) { return Err("no clean copy".into()); }
+    let (gd, tree) = (format!("--git-dir={}", wt.join(".git").display()), format!("--work-tree={}", wt.display()));
+    for args in [&["checkout", "--quiet", "--force", "--detach", sha][..], &["clean", "-ffdq"]] {
+        let all: Vec<&str> = [&gd, &tree, "-c", "core.hooksPath=/dev/null"].into_iter().chain(args.iter().copied()).collect();
+        let (ok, _, err) = git_within(wt, &all, 300)?;
+        if !ok { return Err(err); }
+    }
+    Ok(())
+}
+
+fn remove_clean(project: &Path) -> Result<(), String> {
+    let wt = clean_dir(project);
+    if wt.exists() {
+        let _ = std::fs::remove_file(wt.join(".git"));
+        std::fs::remove_dir_all(&wt).map_err(|e| format!("can't remove {}: {e}", wt.display()))?;
+    }
+    let _ = std::fs::remove_file(clean_stamp(project));
+    git(project, &["worktree", "prune"]).map(|_| ())
+}
+
+/// Remove a clean copy that hasn't been used for `max` (it holds a whole build, gigabytes of it). Nothing to do is the usual case, and cheap.
+pub fn drop_old_clean(project: &Path, max: std::time::Duration) {
+    let old = || std::fs::metadata(clean_stamp(project)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= max);
+    if !old() { return; }
+    let lock = clean_lock(project);
+    let Ok(_held) = lock.try_lock() else { return };
+    if old() { let _ = remove_clean(project); }
+}
+
 /// The commit a step's work is compared with: where branch `board/<step>` left the branch of the main tree. Once nothing separates
 /// the two (no commit yet, or merged), the commit the branch was made from: the oldest entry of its reflog. None = no such branch
 /// (or no reflog to tell).
@@ -311,6 +373,44 @@ mod tests {
     }
     fn commit(d: &Path, msg: &str) { git_ok(d, &["add", "-A"]).unwrap(); git_ok(d, &["commit", "-q", "-m", msg]).unwrap(); }
     fn cleanup(d: &Path) { let _ = git(d, &["worktree", "prune"]); let _ = std::fs::remove_dir_all(d); }
+
+    #[test]
+    fn a_clean_copy_is_the_last_commit_and_leaves_the_project_alone() {
+        let p = repo("clean");
+        std::fs::write(p.join(".gitignore"), "out/\n").unwrap();
+        std::fs::create_dir_all(p.join("sub")).unwrap();
+        std::fs::write(p.join("sub/s.txt"), "s\n").unwrap();
+        commit(&p, "sub");
+        // Another chat's work: a changed and a new file. Neither is in the copy, both stay where they are.
+        std::fs::write(p.join("a.txt"), "half\n").unwrap();
+        std::fs::write(p.join("new.txt"), "new\n").unwrap();
+        let read = |f: PathBuf| std::fs::read_to_string(f).unwrap_or_default().trim().to_string();
+        let (c, sha) = clean_copy(&p).unwrap();
+        assert!(git_ok(&p, &["rev-parse", "HEAD"]).unwrap().starts_with(&sha) && sha.len() == 7);
+        assert_eq!((read(c.join("a.txt")), c.join("new.txt").exists()), ("one".into(), false));
+        // A run leaves things behind; the next copy is on the new commit, without them, but with its build folder.
+        std::fs::create_dir_all(c.join("out")).unwrap();
+        for f in ["out/built", "left.txt", "a.txt"] { std::fs::write(c.join(f), "x").unwrap(); }
+        git_ok(&p, &["add", "new.txt"]).unwrap(); git_ok(&p, &["commit", "-q", "-m", "new", "--", "new.txt"]).unwrap();
+        let (c, _) = clean_copy(&p).unwrap();
+        assert_eq!((read(c.join("a.txt")), read(c.join("new.txt")), read(c.join("out/built")), c.join("left.txt").exists()), ("one".into(), "new".into(), "x".into(), false));
+        // Its link to the repo is gone: made anew, and the project's own files are never what is reset.
+        std::fs::remove_file(c.join(".git")).unwrap();
+        let (c, _) = clean_copy(&p).unwrap();
+        assert!(c.join("a.txt").exists() && !c.join("out").exists());
+        assert_eq!(read(p.join("a.txt")), "half");
+        assert_eq!(dirty(&p).unwrap(), ["a.txt"]);
+        assert!(!git_ok(&p, &["status", "--porcelain"]).unwrap().contains(".worktrees"));
+        // A project that is a folder of its repo.
+        assert_eq!(read(clean_copy(&p.join("sub")).unwrap().0.join("s.txt")), "s");
+        // Unused for long enough: gone, and git has forgotten it.
+        drop_old_clean(&p, std::time::Duration::from_secs(3600));
+        assert!(c.exists());
+        drop_old_clean(&p, std::time::Duration::ZERO);
+        drop_old_clean(&p.join("sub"), std::time::Duration::ZERO);
+        assert!(!c.exists() && linked(&p).unwrap().len() == 1);
+        cleanup(&p);
+    }
 
     thread_local! {
         /// The limit of a `worktree add` and of a merge commit in this test, in place of the real 300 s.

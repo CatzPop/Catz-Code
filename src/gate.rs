@@ -55,7 +55,22 @@ pub fn run_until(project: &str, cmd: &str, timeout: Duration, cancel: &std::sync
     let fail = |m: String| Some(CheckResult { outcome: Outcome::NotStarted(m), tail: String::new(), files: vec![] });
     if !crate::util::is_dir(project) { return fail(format!("project folder not found: {project}")); }
     if cmd.trim().is_empty() { return fail("empty check command".into()); }
+    run_in(shell(cmd), project, cmd, timeout, cancel, skip_warnings)
+}
+
+/// How long a check may run on a clean copy at least: the first run there builds everything from nothing.
+pub const CLEAN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// `run_until` in a clean copy of the project (`worktree::clean_copy`), which has a build folder of its own: one set for the whole PC would be
+/// the shared one again.
+pub fn run_clean(dir: &str, cmd: &str, timeout: Duration, cancel: &std::sync::atomic::AtomicBool) -> Option<CheckResult> {
     let mut c = shell(cmd);
+    c.env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET_DIR");
+    run_in(c, dir, cmd, timeout, cancel, true)
+}
+
+fn run_in(mut c: Command, project: &str, cmd: &str, timeout: Duration, cancel: &std::sync::atomic::AtomicBool, skip_warnings: bool) -> Option<CheckResult> {
+    let fail = |m: String| Some(CheckResult { outcome: Outcome::NotStarted(m), tail: String::new(), files: vec![] });
     c.current_dir(project).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("NO_COLOR", "1").env("CARGO_TERM_COLOR", "never");
     let mut child = match c.spawn() { Ok(c) => c, Err(e) => return fail(format!("could not start the check: {e}")) };
     #[cfg(windows)]
@@ -85,8 +100,19 @@ pub fn run_until(project: &str, cmd: &str, timeout: Duration, cancel: &std::sync
     if !whole { take(b"[the rest of the output couldn't be read]"); }
     let tail = tail.into_iter().collect::<Vec<_>>().join("\n");
     if stopped { return None; }
-    let outcome = match status { Some(st) => Outcome::Exited(st.code().unwrap_or(-1)), None => Outcome::TimedOut };
+    let outcome = match status { Some(st) => { let code = st.code().unwrap_or(-1); cant_run(cmd, code, &tail).map_or(Outcome::Exited(code), Outcome::NotStarted) } None => Outcome::TimedOut };
     Some(CheckResult { outcome, tail, files })
+}
+
+/// Why a command that ended with `code` could not run at all: the shell didn't find a program or script it names (127 from `sh`/`bash`, 9009
+/// or its own message from cmd.exe, which exits with 1). None = it ran. A fix prompt can't help there: the `Check:` line is what's wrong.
+fn cant_run(cmd: &str, code: i32, tail: &str) -> Option<String> {
+    let mut last = tail.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    let (end, before) = (last.next().unwrap_or(""), last.next().unwrap_or(""));
+    let unknown = end == "operable program or batch file." && before.ends_with("is not recognized as an internal or external command,");
+    if !(code == 127 || code == 9009 || (code == 1 && unknown)) { return None; }
+    let said = if unknown { before.trim_end_matches(',') } else { end };
+    Some(format!("a program or script that `{cmd}` needs was not found (exit code {code}){}", if said.is_empty() { String::new() } else { format!(": {said}") }))
 }
 
 /// `run` on its own thread; the result arrives on the channel (UI/automation threads never block on a check).
@@ -103,7 +129,8 @@ fn shell(cmd: &str) -> Command {
     let mut c = Command::new("cmd.exe");
     // `(...) 2>&1` so a `a && b` chain has stderr in the same pipe; `/S` strips exactly the outer quotes.
     c.raw_arg(format!("/S /C \"({}) 2>&1\"", expand_tilde(cmd, &crate::util::home().to_string_lossy())));
-    c.creation_flags(crate::util::CREATE_NO_WINDOW);
+    // Below normal, and so is all it starts: a build must not slow down what the user is doing. (Not in the chats' shared job: its memory cap isn't for checks.)
+    c.creation_flags(crate::util::CREATE_NO_WINDOW | windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS);
     c
 }
 #[cfg(not(windows))]
@@ -200,6 +227,48 @@ pub fn in_scope(path: &str, files: &[String]) -> bool {
 pub fn all_outside(result: &CheckResult, files: Option<&[String]>) -> bool {
     let Some(files) = files else { return false };
     !result.files.is_empty() && result.files.iter().all(|f| !in_scope(f, files))
+}
+
+// ---------- a failed check on a clean copy ----------
+
+/// Files with uncommitted changes, as one step sees them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loose {
+    /// Its chat changed them, or its `Files:` names them: a clean copy of the last commit lacks this work and can't speak for the step.
+    pub own: Vec<String>,
+    /// Everybody else's.
+    pub others: Vec<String>,
+    /// Something is known about the step's own files (else its own work may be among `others`).
+    pub known: bool,
+}
+
+impl Loose {
+    /// `dirty`, `touched` and `files`: lower case, `/`, from the project folder. BOARD.md is left out: the dashboard and every chat write it.
+    pub fn of(dirty: &[String], touched: &[String], files: Option<&[String]>) -> Loose {
+        // (`touched` may name a folder or a wildcard, as a shell command did.)
+        let (own, others) = dirty.iter().filter(|f| *f != "board.md").cloned().partition(|f| in_scope(f, touched) || files.is_some_and(|l| in_scope(f, l)));
+        Loose { own, others, known: files.is_some() || !touched.is_empty() }
+    }
+    /// A pass on a clean copy of the last commit is a pass of this step, and may tell something the run in the shared folder didn't.
+    pub fn clean_tells(&self) -> bool { self.known && self.own.is_empty() && !self.others.is_empty() }
+
+    /// What the step's chat is told with a fix prompt. `clean` = the commit on whose clean copy the check failed too.
+    pub fn note(&self, clean: Option<&str>) -> Option<String> {
+        if self.others.is_empty() { return None; }
+        let list = |v: &[String]| format!("{}{}", v.iter().take(12).cloned().collect::<Vec<_>>().join(", "), if v.len() > 12 { format!(" and {} more", v.len() - 12) } else { String::new() });
+        let mut s = format!("The check ran in the shared project folder, where these uncommitted files are not known to be yours: {}. If the failure comes from another chat's uncommitted files, message that chat to commit them or take them out of the folder; don't change them yourself.", list(&self.others));
+        if let Some(sha) = clean { s += &format!(" The check failed on a clean copy of the last commit ({sha}) as well, so look at what is committed first."); }
+        else if !self.own.is_empty() { s += &format!(" Your own uncommitted files ({}) kept the check from being tried on a clean copy of the last commit: commit them once they are finished.", list(&self.own)); }
+        Some(s)
+    }
+}
+
+/// Whether a failed check is worth another run on a clean copy: it ran and failed, or something it needs was missing (another chat may have
+/// moved it). Not one stopped at its time limit, and not a command that names the project folder itself: it would look there again.
+pub fn clean_worth(r: &CheckResult, cmd: &str, project: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let ran = match &r.outcome { Outcome::Exited(c) => *c != 0, Outcome::NotStarted(_) => !r.tail.trim().is_empty(), Outcome::TimedOut => false };
+    ran && !norm(cmd).contains(&norm(project))
 }
 
 // ---------- shared checks: one run for several steps (`Checks: shared`) ----------
@@ -839,6 +908,56 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         assert_eq!(expand_tilde("cargo test --manifest-path ~/p/Cargo.toml", h), "cargo test --manifest-path C:\\Users\\me\\p\\Cargo.toml");
         assert_eq!(expand_tilde("~/bin/x", "C:\\Users\\my name"), "\"C:\\Users\\my name\\bin\\x\"");
         assert_eq!(expand_tilde("npm test", h), "npm test");
+    }
+
+    #[test]
+    fn whose_uncommitted_files_they_are() {
+        let dirty = fs(&["board.md", "src/a.rs", "src/b.rs", "docs/x.md"]);
+        let l = Loose::of(&dirty, &fs(&["docs/x.md"]), Some(&fs(&["src/a.rs"])));
+        assert_eq!((l.own.clone(), l.others.clone()), (fs(&["src/a.rs", "docs/x.md"]), fs(&["src/b.rs"])));
+        assert!(!l.clean_tells(), "its own work isn't in the last commit");
+        let n = l.note(None).unwrap();
+        assert!(n.contains("not known to be yours: src/b.rs.") && n.contains("message that chat to commit them or take them out") && n.contains("(src/a.rs, docs/x.md) kept the check"), "{n}");
+        // All of its own is committed: a clean copy can tell. A folder or wildcard from a shell command counts as touched.
+        let l = Loose::of(&dirty[..3], &[], Some(&fs(&["src/c.rs"])));
+        assert!(l.clean_tells() && l.note(Some("abc1234")).unwrap().contains("clean copy of the last commit (abc1234) as well"));
+        assert!(Loose::of(&dirty, &fs(&["src", "docs/*.md"]), None).others.is_empty());
+        // Nothing is known about the step's files: its own work may be among them. Only its own, or nothing: no second run either.
+        assert!(!Loose::of(&dirty, &[], None).clean_tells() && Loose::of(&dirty, &[], Some(&[])).clean_tells());
+        let l = Loose::of(&dirty[..1], &[], Some(&[]));
+        assert!(!l.clean_tells() && l.note(None).is_none());
+    }
+
+    #[test]
+    fn what_is_worth_a_clean_run() {
+        let w = |r: &CheckResult, cmd: &str| clean_worth(r, cmd, "C:\\demo\\app");
+        assert!(w(&failed(&[]), "cargo test") && w(&res(Outcome::NotStarted("not found".into()), &[]), "bash check.sh"));
+        assert!(!w(&res(Outcome::Exited(0), &[]), "cargo test") && !w(&res(Outcome::TimedOut, &[]), "cargo test"));
+        assert!(!w(&failed(&[]), "cargo test --manifest-path c:/Demo/App/Cargo.toml"));
+        assert!(!w(&CheckResult { outcome: Outcome::NotStarted("no folder".into()), tail: String::new(), files: vec![] }, "cargo test"));
+    }
+
+    #[test]
+    fn a_command_that_is_not_found_is_no_failure_of_the_code() {
+        let d = std::env::temp_dir().to_string_lossy().into_owned();
+        let t = Duration::from_secs(60);
+        for cmd in ["catz-no-such-program --test", "echo a && catz-no-such-program", "exit 127", "exit 9009"] {
+            let r = run(&d, cmd, t);
+            assert!(matches!(&r.outcome, Outcome::NotStarted(w) if w.contains("was not found")), "{cmd}: {r:?}");
+            assert!(matches!(decide(&input(End::Finished, Some(&r), &Attempt::new(None, None), None, false)), Action::Pause { reason } if reason.starts_with("the check could not run: ")));
+        }
+        // A test that only prints the words, or fails by itself, did run.
+        for cmd in ["exit 1", "echo 'x' is not recognized as an internal or external command, && exit 1"] { assert_eq!(run(&d, cmd, t).outcome, Outcome::Exited(1), "{cmd}"); }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_check_runs_below_normal_priority() {
+        use std::os::windows::io::AsRawHandle;
+        let mut c = shell(sleep_cmd()).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        let p = unsafe { windows_sys::Win32::System::Threading::GetPriorityClass(c.as_raw_handle() as _) };
+        kill_tree(&mut c);
+        assert_eq!(p, windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS);
     }
 
     // ----- runner (real shell; temp folder) -----

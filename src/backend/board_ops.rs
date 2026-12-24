@@ -15,7 +15,65 @@ pub(super) enum GateWork {
 
 /// One step of a finished shared run: the reviewer's word (the run passed), or what kind of failure it is; `waits` = the failure
 /// isn't this step's to deal with.
-pub(super) struct RunPart { pub id: u32, pub verdict: Option<crate::gate::Verdict>, pub triage: Option<crate::gate::Triage>, pub waits: bool }
+pub(super) struct RunPart { pub id: u32, pub verdict: Option<crate::gate::Verdict>, pub triage: Option<crate::gate::Triage>, pub waits: bool, /** its own result where the run's isn't: it passed on a clean copy */ pub result: Option<crate::gate::CheckResult>, /** for its fix prompt: other chats' uncommitted files */ pub note: Option<String> }
+
+/// How each step of a failed check stands to the uncommitted files in the project folder (`Backend::board_loose`).
+pub(super) type LooseBy = HashMap<u32, crate::gate::Loose>;
+
+/// A failed check's second run, on a clean copy of the last commit.
+pub(super) enum Clean {
+    /// Not run (no step it could speak for, no repo, git failed), or it says nothing (it couldn't run there, or not to its end).
+    No,
+    /// "Stop check" was clicked.
+    Stopped,
+    /// It passed: the result to go on with. The failure came from uncommitted files.
+    Passed(crate::gate::CheckResult),
+    /// It failed there too, on this commit.
+    Failed(String),
+}
+
+impl Clean {
+    /// The commit it failed on.
+    fn failed(&self) -> Option<&str> { if let Clean::Failed(sha) = self { Some(sha) } else { None } }
+}
+
+/// How the output of a check starts that passed on a clean copy only.
+const CLEAN_MARK: &str = "[failed in the project folder";
+
+/// How long a project's clean copy (with its whole build) is kept after its last use.
+const CLEAN_KEPT: Duration = Duration::from_secs(3 * 86400);
+
+/// Run a check that failed in `project` once more on a clean copy of the last commit, when `loose` holds a step that can be judged there
+/// (blocks for as long as a whole build takes: the check's thread only).
+pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResult, loose: &LooseBy, limit: Duration, cancel: &std::sync::atomic::AtomicBool) -> Clean {
+    let mut others: Vec<&str> = loose.values().filter(|l| l.clean_tells()).flat_map(|l| &l.others).map(String::as_str).collect();
+    if others.is_empty() || !crate::gate::clean_worth(r, command, project) { return Clean::No; }
+    others.sort(); others.dedup();
+    let root = std::path::Path::new(project);
+    let lock = crate::worktree::clean_lock(root);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok((dir, sha)) = crate::worktree::clean_copy(root) else { return Clean::No };
+    let Some(mut c) = crate::gate::run_clean(&dir.to_string_lossy(), command, limit, cancel) else { return Clean::Stopped };
+    if c.passed() {
+        c.tail = format!("{CLEAN_MARK}, where other chats' files are not committed ({}{}); passed on a clean copy of the last commit, {sha}]\n{}", others[..others.len().min(12)].join(", "), if others.len() > 12 { ", ..." } else { "" }, c.tail);
+        return Clean::Passed(c);
+    }
+    if matches!(c.outcome, crate::gate::Outcome::Exited(_)) { Clean::Failed(sha) } else { Clean::No }
+}
+
+/// One line per answer of the reviewer or the triage call in `board-verdicts.log` (90 days), to see later how good they are.
+fn log_verdict(project: &str, step: String, chat: Option<&String>, kind: &str, answer: String, check: &str) {
+    if PASSIVE.load(Ordering::Relaxed) { return; }
+    let _ = crate::util::log_line(&data_dir().join("board-verdicts.log"), &json!({ "at": now_ms().round(), "project": project, "step": step, "chat": chat, "kind": kind, "answer": answer, "check": check }), 90.0 * 86400e3);
+}
+fn verdict_word(v: &crate::gate::Verdict) -> String {
+    use crate::gate::Verdict as V;
+    match v { V::Done => "done".into(), V::Unverified(w) => format!("done, unverified: {w}"), V::Review(w) | V::Doubt(w) => format!("review: {w}"), V::Unavailable(w) => format!("no answer: {w}") }
+}
+fn triage_word(t: Option<&crate::gate::Triage>) -> String {
+    use crate::gate::Triage as T;
+    match t { Some(T::Mine) => "mine".into(), Some(T::Other(w)) => format!("other: {w}"), Some(T::Flaky(w)) => format!("flaky: {w}"), None => "no answer".into() }
+}
 
 /// What each step of a failed shared run gets: `owners` = the steps the failure went to (`gate::blame`), `triage` = what the triage
 /// call made of it for those it was asked about. A failure that is nothing in the code ("flaky": a locked file, the network) is
@@ -27,8 +85,8 @@ pub(super) fn run_parts(ids: &[u32], owners: &[u32], triage: &HashMap<u32, crate
     // (Some of it is a step's own code, by the triage's word: that step fixes, and each is decided on its own word.)
     if triage.values().any(|t| *t == crate::gate::Triage::Mine) { flaky.clear(); }
     match flaky.first() {
-        Some((_, f)) => ids.iter().map(|id| RunPart { id: *id, verdict: None, triage: Some((*f).clone()), waits: false }).collect(),
-        None => ids.iter().map(|id| RunPart { id: *id, verdict: None, triage: triage.get(id).cloned(), waits: !owners.contains(id) }).collect(),
+        Some((_, f)) => ids.iter().map(|id| RunPart { id: *id, verdict: None, triage: Some((*f).clone()), waits: false, result: None, note: None }).collect(),
+        None => ids.iter().map(|id| RunPart { id: *id, verdict: None, triage: triage.get(id).cloned(), waits: !owners.contains(id), result: None, note: None }).collect(),
     }
 }
 
@@ -193,24 +251,35 @@ pub(super) struct Commit { pub id: String, /** ms */ pub at: f64, pub subject: S
 /// What git shows about the folder a step's chat worked in: its state right now and the commits since a moment (newest first).
 pub(super) struct GitFacts { dir: std::path::PathBuf, status: crate::git::Status, pub commits: Vec<Commit> }
 
+/// One short git call that only reads. None = it failed.
+fn git_read(dir: &str, args: &[&str]) -> Option<String> {
+    let mut c = std::process::Command::new("git");
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(["--no-optional-locks", "-c", "core.quotePath=false"]).args(args);
+    match run_timeout(c, None, crate::git::limit(30)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
+}
+/// The state of `dir`, every untracked file by its own name (a new folder's ignored files, and paths that never existed, must not pass for
+/// changed ones), and git's raw answer.
+fn git_state(dir: &str) -> Option<(crate::git::Status, String)> {
+    let prefix = crate::git::locate(dir)?.prefix;
+    let raw = git_read(dir, &["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all", "--", "."])?;
+    let mut status = crate::git::parse(&raw);
+    status.prefix = prefix;
+    Some((status, raw))
+}
+/// The files in `dir` with uncommitted changes, from there (lower case, `/`).
+pub(super) fn uncommitted_in(dir: &str) -> Vec<String> {
+    git_state(dir).map(|(s, _)| s.files.iter().filter_map(|f| f.strip_prefix(s.prefix.as_str())).map(String::from).collect()).unwrap_or_default()
+}
+
 impl GitFacts {
     /// Asks git (three short calls: the check's thread only). None = there is nothing to go by: `since` (ms) is unknown, no repo, or git failed.
     pub(super) fn read(dir: &str, since: f64) -> Option<GitFacts> {
         if since <= 0.0 { return None; }
-        let git = |args: &[&str]| {
-            let mut c = std::process::Command::new("git");
-            #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
-            c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(["--no-optional-locks", "-c", "core.quotePath=false"]).args(args);
-            match run_timeout(c, None, crate::git::limit(30)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
-        };
-        let prefix = crate::git::locate(dir)?.prefix;
-        // Every untracked file by its own name: a new folder's ignored files, and paths that never existed, must not pass for changed ones.
-        let raw = git(&["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all", "--", "."])?;
-        let mut status = crate::git::parse(&raw);
-        status.prefix = prefix;
+        let (status, raw) = git_state(dir)?;
         // (Before the first commit `git log` is an error.)
         let log = if raw.contains("# branch.oid (initial)") { String::new() } else {
-            git(&["log", &format!("--since={}", (since / 1000.0).floor() as u64), "--no-renames", "--no-color", "--no-show-signature", "--relative", "--name-only", "--format=%x1e%h%x1f%ct%x1f%s"])?
+            git_read(dir, &["log", &format!("--since={}", (since / 1000.0).floor() as u64), "--no-renames", "--no-color", "--no-show-signature", "--relative", "--name-only", "--format=%x1e%h%x1f%ct%x1f%s"])?
         };
         let commits = log.split('\x1e').filter_map(|rec| {
             let mut lines = rec.lines();
@@ -634,20 +703,29 @@ impl Backend {
                 let me = self.me.clone();
                 std::thread::spawn(move || {
                     // No check on a worktree step: nothing to run, it passes (the merge is what follows).
-                    let r = if command.trim().is_empty() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
+                    let (mut clean, mut note) = (None, None);
+                    let mut r = if command.trim().is_empty() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
                         else {
                             // The board's `Check-timeout:` line, when it has one.
                             let Some((board, dir)) = me.upgrade().map(|b| { let bd = b.board_of(&project, id); let dir = step_run_dir(&project, &bd, id); (bd, dir) }) else { return };
                             let limit = board.ok().flatten().and_then(|b| b.check_timeout).map(|s| Duration::from_secs(s as u64)).unwrap_or(crate::gate::CHECK_TIMEOUT);
                             let mut r = crate::gate::run(&dir, &command, limit);
                             crate::gate::mark_timeout(&mut r, limit);
+                            // It failed among other chats' uncommitted files: once more without them.
+                            if !r.passed() {
+                                let Some(loose) = me.upgrade().map(|b| b.board_loose(&project, &[id], &dir)) else { return };
+                                clean = Some(clean_run(&project, &command, &r, &loose, limit.max(crate::gate::CLEAN_TIMEOUT), &AtomicBool::new(false)));
+                                note = loose.get(&id).and_then(|l| l.note(clean.as_ref().and_then(Clean::failed)));
+                            } else { crate::worktree::drop_old_clean(std::path::Path::new(&project), CLEAN_KEPT); }
                             r
                         };
+                    let on = clean.as_ref().and_then(Clean::failed).map(String::from);
+                    if let Some(Clean::Passed(c)) = clean { r = c; }
                     // The check passed: the reviewer reads how the chat ended (one blocking call, so here and not on the job worker).
-                    let verdict = if r.passed() { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_review(&project, id, &command)) } else { None };
+                    let verdict = if r.passed() { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_review(&project, id, &command, &r)) } else { None };
                     // It failed: whose failure is it (this step's, other work in the repo, or nothing in the code)?
-                    let triage = if !r.passed() && !matches!(r.outcome, crate::gate::Outcome::NotStarted(_)) { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_triage(&project, id, &command, &r)) } else { None };
-                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result(&project, id, &command, r, verdict, triage)); } }
+                    let triage = if !r.passed() && !matches!(r.outcome, crate::gate::Outcome::NotStarted(_)) { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_triage(&project, id, &command, &r, on.as_deref())) } else { None };
+                    if let Some(b) = me.upgrade() { if !b.quitting.load(Ordering::Relaxed) { b.job(move |b| b.board_gate_result_n(&project, id, &command, r, verdict, triage, note.as_deref())); } }
                 });
             }
             GateWork::Act { project, id, action, again } => self.job(move |b| {
@@ -667,6 +745,17 @@ impl Backend {
                     let mut r = crate::gate::run_until(&dir, &run.command, limit, &run.cancel, true);
                     if let Some(r) = r.as_mut() { crate::gate::mark_timeout(r, limit); }
                     let secs = t0.elapsed().as_secs() as u32;
+                    // It failed among other chats' uncommitted files: once more without them, for the steps whose own work is all committed.
+                    let (mut loose, mut clean) = (LooseBy::new(), Clean::No);
+                    if let Some(f) = r.as_ref().filter(|r| !r.passed()) {
+                        let more = limit.max(crate::gate::CLEAN_TIMEOUT);
+                        // (The run goes on, so its clock starts again: `reclaim_lost_run` would take it for lost, and its time is no guide to the usual one.)
+                        let Some(l) = me.upgrade().map(|b| { let l = b.board_loose(&project, &ids, &dir); if l.values().any(|l| l.clean_tells()) { if let Some(x) = b.board_mem.lock().unwrap().get_mut(&project).and_then(|m| m.run.as_mut()).filter(|x| x.seq == run.seq) { x.started = now_ms(); x.limit_secs = more.as_secs() as u32; x.warned = true; } } l }) else { return };
+                        loose = l;
+                        clean = clean_run(&project, &run.command, f, &loose, more, &run.cancel);
+                    } else if r.is_some() { crate::worktree::drop_old_clean(std::path::Path::new(&project), CLEAN_KEPT); }
+                    if matches!(clean, Clean::Stopped) { r = None; }
+                    let cleared: Vec<u32> = if matches!(clean, Clean::Passed(_)) { ids.iter().copied().filter(|id| loose.get(id).is_some_and(|l| l.clean_tells())).collect() } else { vec![] };
                     let Some(b) = me.upgrade() else { return };
                     // It passed: the next run may start at once (the review calls below don't hold it up). A run that failed or was
                     // stopped keeps the slot until every step it stood for is decided (`board_run_result`): the next run must not
@@ -684,17 +773,26 @@ impl Backend {
                     let mut per: Vec<RunPart> = vec![];
                     if r.passed() {
                         // (The slot is free by now: a step that was started afresh and is in a newer run is not this run's to review.)
-                        for id in &ids { if b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.run_covers(seq, *id)) { per.push(RunPart { id: *id, verdict: b.board_review(&project, *id, &run.command), triage: None, waits: false }); } }
+                        for id in &ids { if b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.run_covers(seq, *id)) { per.push(RunPart { id: *id, verdict: b.board_review(&project, *id, &run.command, &r), triage: None, waits: false, result: None, note: None }); } }
                     } else {
-                        let owners = if matches!(r.outcome, O::Exited(_)) { b.board_blame(&project, &run.steps, &r) } else { ids.clone() };
+                        // The steps that passed on the clean copy are through; the failure is for the rest.
+                        let rest: Vec<(u32, f64)> = run.steps.iter().filter(|s| !cleared.contains(&s.0)).copied().collect();
+                        if rest.is_empty() { b.board_run_free(&project, seq, None); }
+                        let on = clean.failed();
+                        let ids: Vec<u32> = rest.iter().map(|s| s.0).collect();
+                        let owners = if matches!(r.outcome, O::Exited(_)) { b.board_blame(&project, &rest, &r) } else { ids.clone() };
                         // What kind of failure it is: a run stopped at its time limit says nothing about anybody's code (once more, then it
                         // waits for the user; never a fix prompt); else the triage call is asked about each step the failure went to.
                         let triage: HashMap<u32, Triage> = match &r.outcome {
                             O::TimedOut => ids.iter().map(|id| (*id, Triage::Flaky(format!("timed out after {} minutes", crate::gate::mins(run.limit_secs as u64))))).collect(),
-                            O::Exited(_) => owners.iter().filter_map(|id| b.board_triage(&project, *id, &run.command, &r).map(|t| (*id, t))).collect(),
+                            O::Exited(_) => owners.iter().filter_map(|id| b.board_triage(&project, *id, &run.command, &r, on).map(|t| (*id, t))).collect(),
                             O::NotStarted(_) => HashMap::new(),
                         };
                         per = run_parts(&ids, &owners, &triage);
+                        for p in &mut per { p.note = loose.get(&p.id).and_then(|l| l.note(on)); }
+                        if let Clean::Passed(c) = &clean {
+                            for id in &cleared { if b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.run_covers(seq, *id)) { per.push(RunPart { id: *id, verdict: b.board_review(&project, *id, &run.command, c), triage: None, waits: false, result: Some(c.clone()), note: None }); } }
+                        }
                     }
                     let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.",
                         { let bd = b.board_of_any(&project, &ids); ids.iter().map(|i| bd.as_ref().map_or_else(|| sref(*i), |bd| bd.step_ref(*i))).collect::<Vec<_>>().join(", ") }));
@@ -736,7 +834,10 @@ impl Backend {
             if !self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.run_covers(seq, p.id)) { continue; }
             if p.waits {
                 if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_wait(p.id, result.clone(), now_ms()); }
-            } else { self.board_gate_result_n(project, p.id, command, result.clone(), p.verdict, p.triage, note.as_deref()); }
+            } else {
+                let note = [note.as_deref(), p.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+                self.board_gate_result_n(project, p.id, command, p.result.unwrap_or_else(|| result.clone()), p.verdict, p.triage, Some(note.as_str()).filter(|n| !n.is_empty()));
+            }
         }
         // Every step is decided (fix prompts sent, steps back in the queue): now the next run may start.
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.run_end(seq, None); }
@@ -760,12 +861,24 @@ impl Backend {
         if let Some(r) = self.board_mem.lock().unwrap().get(project).and_then(|m| m.run.as_ref()) { r.cancel.store(true, Ordering::Relaxed); }
     }
 
-    /// A step's check finished: decide, record it, carry it out. Runs on the job worker.
-    pub(super) fn board_gate_result(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>, triage: Option<crate::gate::Triage>) {
-        self.board_gate_result_n(project, id, command, result, verdict, triage, None)
+    /// How these steps, whose check failed in `dir`, stand to the uncommitted files there. Empty for a worktree: only the step's own chat works in it.
+    pub(super) fn board_loose(&self, project: &str, ids: &[u32], dir: &str) -> LooseBy {
+        if !same_path(dir, project) { return LooseBy::new(); }
+        let dirty = uncommitted_in(dir);
+        if dirty.is_empty() { return LooseBy::new(); }
+        let board = self.board_of_any(project, ids).unwrap_or_default();
+        let snap = self.snapshot.read().unwrap().clone();
+        ids.iter().map(|&id| {
+            // Every chat the step had (an earlier try may have left work behind).
+            let now = snap.board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.as_ref());
+            let chats = snap.sessions.iter().filter(|s| s.board_step == Some(id) && !s.board_gone && same_path(&s.cwd, project)).map(|s| &s.session_id).chain(now);
+            let touched: Vec<String> = chats.filter_map(|s| snap.changes.get(s)).flat_map(|c| &c.touched).map(|f| f.replace('\\', "/").to_lowercase()).collect();
+            (id, crate::gate::Loose::of(&dirty, &touched, board.step(id).and_then(|s| s.files.as_deref())))
+        }).collect()
     }
 
-    /// `board_gate_result` with a note that is added to a fix prompt (a shared run tells the chat which steps it stood for).
+    /// A step's check finished: decide, record it, carry it out. `note` is added to a fix prompt (which steps a shared run stood for, other
+    /// chats' uncommitted files). Runs on the job worker.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn board_gate_result_n(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>, triage: Option<crate::gate::Triage>, note: Option<&str>) {
         let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
@@ -822,7 +935,8 @@ impl Backend {
     /// Whose failure a failed check of step `id` is, by one API call (blocks: the check's thread only). None = the helpers are off or it
     /// gave no answer: `gate::decide` goes by its file-name rule, as without a key. An exe that was locked by a running copy is known without
     /// the call, also with the helpers off; it is waited for here, so the run that follows can build it.
-    pub(super) fn board_triage(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult) -> Option<crate::gate::Triage> {
+    /// `clean` = the commit on whose clean copy the check failed as well.
+    pub(super) fn board_triage(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult, clean: Option<&str>) -> Option<crate::gate::Triage> {
         use crate::{board::Status, gate::Outcome};
         if let Some(exe) = crate::gate::locked_exe(r) {
             crate::gate::wait_unlocked(exe, crate::gate::UNLOCK_WAIT, || self.quitting.load(Ordering::Relaxed));
@@ -845,13 +959,16 @@ impl Backend {
         let others: Vec<String> = board.steps.iter().filter(|s| s.id != id && s.status == Status::Working).map(|s| format!("step {} ({}){}", board.step_ref(s.id), s.title, s.files.as_ref().filter(|f| !f.is_empty()).map(|f| format!(", files: {}", f.join(", "))).unwrap_or_default())).collect();
         facts.push(if others.is_empty() { "Other steps in progress in this repo: none.".to_string() } else { format!("Other steps in progress in this repo: {}", others.join("; ")) });
         let what = match &r.outcome { Outcome::Exited(c) => format!("exited with code {c}"), Outcome::TimedOut => format!("did not finish within {} minutes and was stopped", crate::gate::timed_out_mins(r)), Outcome::NotStarted(m) => format!("could not start: {m}") };
-        ask_triage(&triage_question(step_name(&board, id), &step.title, command, &what, &r.tail, &facts))
+        if let Some(sha) = clean { facts.push(format!("The check also failed on a clean copy of the last commit ({sha}), without anybody's uncommitted files")); }
+        let t = ask_triage(&triage_question(step_name(&board, id), &step.title, command, &what, &r.tail, &facts));
+        log_verdict(project, board.step_ref(id), sid.as_ref(), "triage", triage_word(t.as_ref()), &what);
+        t
     }
 
     /// The reviewer's word on step `id`, whose chat finished and whose check just passed. Blocks on one API call: the check's thread only.
     /// None = go by the check alone, as without a reviewer: it is off, or it could not be asked and the step has something else that
     /// vouches for it (a real check that passed, a worktree merge, or its own chat's [x]). A step with nothing else is never ticked off unread.
-    pub(super) fn board_review(&self, project: &str, id: u32, command: &str) -> Option<crate::gate::Verdict> {
+    pub(super) fn board_review(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult) -> Option<crate::gate::Verdict> {
         use crate::{board::Status, gate::Verdict as V};
         let seen = self.board_of(project, id);
         let run = step_run_dir(project, &seen, id);
@@ -878,6 +995,8 @@ impl Backend {
         let sum = sid.as_ref().and_then(|s| self.transcripts.lock().unwrap().summarize_ttl(s, 8, 900, Duration::ZERO));
         let mut facts = vec![];
         facts.push(if command.trim().is_empty() { "The step has no check command.".to_string() } else { format!("The check `{command}` was run by the dashboard just now and passed.") });
+        // Passed on a clean copy only: what is still uncommitted was not in it.
+        if let Some(l) = r.tail.lines().next().filter(|l| l.starts_with(CLEAN_MARK)) { facts.push(format!("How that went: {} Those files were not part of the run; if one of them is this step's work, that work is unchecked.", l.trim_matches(['[', ']']))); }
         // What git shows since the step's first chat started. (A step's chat = as in `build_state`; numbers repeat across projects.)
         let start_of = |s: &SessionView| { let path = self.transcripts.lock().unwrap().find(&s.session_id); chat_start(s.started_at, path.as_deref().and_then(first_stamp)) };
         let starts: Vec<(&SessionView, f64)> = snap.sessions.iter().filter(|s| s.board_step == Some(id) && !s.board_gone && (same_path(&s.cwd, project) || chat_worktree(project, &s.cwd, s.board_step).is_some()))
@@ -905,6 +1024,7 @@ impl Backend {
         let told = sum.as_ref().and_then(|s| s.told.as_deref());
         let earlier = sum.as_ref().and_then(|s| Some((s.last_user_prompt.as_deref()?, s.reply_before.as_deref()?)));
         let v = ask_judge(&judge_question(step_name(&board, id), &step.title, &step.body, sum.as_ref().and_then(|s| s.reply_end.as_deref()), told, earlier, &facts));
+        log_verdict(project, board.step_ref(id), sid.as_ref(), "review", verdict_word(&v), if command.trim().is_empty() { "no check" } else if r.tail.starts_with(CLEAN_MARK) { "passed on a clean copy" } else { "passed" });
         match v {
             // The chat gets the reviewer's doubt first (`gate::MAX_ASKS`), unless it said itself that it waits on the user.
             V::Review(why) if !told.is_some_and(|t| t.starts_with("reply") || t.starts_with("decision")) => Some(V::Doubt(why)),
@@ -1553,6 +1673,53 @@ mod tests {
         assert_eq!(g.real(&ch, START), ChatChanges { touched: strs(&["src/own.rs", "src/clean.rs"]), out_of_scope: strs(&["src/clean.rs"]) });
         assert_eq!(g.uncommitted(&strs(&["src/own.rs", "src/clean.rs", "src/gone.rs", "src/committed.rs", "fresh/x.log"])), 2);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A step whose work is committed, a check that another chat's unsaved file breaks, for real: git, a shell and a clean copy.
+    #[test]
+    fn a_check_broken_by_another_chats_unsaved_file_passes_on_a_clean_copy() {
+        let d = repo("clean-run");
+        let p = d.to_str().unwrap();
+        fs::create_dir_all(d.join("src")).unwrap();
+        for f in ["mine", "theirs"] { fs::write(d.join(format!("src/{f}.txt")), "good\n").unwrap(); }
+        commit(&d, OLD, "init");
+        let check = r#"findstr good src\mine.txt && findstr good src\theirs.txt"#;
+        let go = |files: &[&str]| {
+            let r = crate::gate::run(p, check, Duration::from_secs(120));
+            assert!(!r.passed(), "{r:?}");
+            let loose = LooseBy::from([(1, crate::gate::Loose::of(&uncommitted_in(p), &[], Some(&strs(files))))]);
+            clean_run(p, check, &r, &loose, Duration::from_secs(120), &AtomicBool::new(false))
+        };
+        fs::write(d.join("src/theirs.txt"), "half\n").unwrap();
+        assert_eq!(uncommitted_in(p), ["src/theirs.txt"]);
+        match go(&["src/mine.txt"]) { Clean::Passed(c) => assert!(c.passed() && c.tail.starts_with(CLEAN_MARK) && c.tail.contains("(src/theirs.txt)"), "{c:?}"), _ => panic!("passes without the other chat's file") }
+        assert!(matches!(go(&["src/theirs.txt"]), Clean::No), "its own unsaved work: a clean copy can't speak for it");
+        // The step's own commit is broken: it fails there too, and the chat hears on which commit.
+        fs::write(d.join("src/mine.txt"), "bad\n").unwrap();
+        git(&d, NEW, &["commit", "-q", "-m", "mine", "--", "src/mine.txt"]);
+        let c = go(&["src/mine.txt"]);
+        assert!(c.failed().is_some_and(|s| s.len() == 7));
+        assert_eq!(fs::read_to_string(d.join("src/theirs.txt")).unwrap(), "half\n", "the other chat's file is untouched");
+        let stop = clean_run(p, "ping -n 600 127.0.0.1 > nul", &crate::gate::run(p, "exit 1", Duration::from_secs(60)), &LooseBy::from([(1, crate::gate::Loose::of(&strs(&["x"]), &[], Some(&[])))]), Duration::from_secs(120), &AtomicBool::new(true));
+        assert!(matches!(stop, Clean::Stopped));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verdict_lines_are_kept_for_a_while() {
+        let f = std::env::temp_dir().join(format!("catz-verdicts-{}.log", std::process::id()));
+        let _ = fs::remove_file(&f);
+        let put = |at: f64, a: &str| crate::util::log_line(&f, &json!({ "at": at, "answer": a }), 100.0).unwrap();
+        put(1000.0, &verdict_word(&crate::gate::Verdict::Doubt("two\nlines".into())));
+        put(1050.0, &triage_word(None));
+        let read = || fs::read_to_string(&f).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["answer"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(read(), ["review: two\nlines", "no answer"]);
+        // A line cut short by a crash doesn't swallow the next one; the first is over its time.
+        { use std::io::Write; fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(b"{\"at\":10").unwrap(); }
+        put(1120.0, "mine");
+        let t = fs::read_to_string(&f).unwrap();
+        assert!(t.lines().count() == 3 && t.contains("no answer") && !t.contains("review") && t.contains("\"mine\"") && t.ends_with("}\n"), "{t}");
+        let _ = fs::remove_file(&f);
     }
 
     #[test]
