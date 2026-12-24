@@ -206,6 +206,8 @@ impl Parser {
 
     /// Are there commands `look` hasn't seen?
     pub fn waits(&self) -> bool { !self.runs.is_empty() }
+    /// Are there some that don't wait for the user's yes to their folder (`Repos::holds`)?
+    pub fn due(&self, repos: &mut crate::changes::Repos) -> bool { self.runs.iter().any(|r| !repos.holds(r)) }
 
     /// What the edit tools wrote, for `Repos::edits`: (file, start, end).
     pub fn written(&self) -> impl Iterator<Item = (&str, f64, f64)> { self.edits.iter().filter(|e| is_edit_tool(&e.tool) && e.state == State::Done).filter_map(|e| Some((e.path.as_str(), e.ts_start?, e.ts_end?))) }

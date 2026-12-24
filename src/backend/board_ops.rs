@@ -2119,6 +2119,9 @@ mod tests {
         assert!(!new(&[("Edit", file("BOARD.md"), 30, 31)]), "the board");
         assert!(new(&[("Edit", file("src\\b.rs"), 4, 5), ("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "a commit of an older edit");
         assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]), "another chat's commit meanwhile");
+        crate::trust::tests::only(&[]);
+        assert!(new(&[("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "git is off here, so nothing says what the commit holds");
+        assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]));
         let _ = fs::remove_dir_all(&d);
     }
 

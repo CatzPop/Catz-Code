@@ -159,10 +159,10 @@ pub(crate) struct Links {
 pub(crate) fn links(dir: &Path) -> Result<Links, String> { crate::trust::check(dir)?; links_in(dir) }
 /// (Also for the user's own submodules in there, which have a `.git` of their own.)
 fn links_in(dir: &Path) -> Result<Links, String> {
-    let Some(root) = dir.ancestors().find(|d| d.join(".git").exists()) else { return Ok(Links::default()) };
+    let Some(root) = top_of(dir)? else { return Ok(Links::default()) };
     // (Git passes over a `.git` folder that isn't a whole repo and takes the repo further out: then it says which.)
     let whole = |g: &Path| std::fs::read_to_string(g.join("HEAD")).is_ok_and(|h| h.starts_with("ref: refs/") || (h.trim().len() >= 40 && h.trim().bytes().all(|b| b.is_ascii_hexdigit()))) && (g.join("commondir").is_file() || (g.join("objects").is_dir() && g.join("refs").is_dir()));
-    let root = if own_dir(root).is_some_and(|g| whole(&g)) { root.to_path_buf() } else { let mut c = git_led(dir); c.args(["rev-parse", "--show-toplevel"]); PathBuf::from(run(c, 10)?.trim()) };
+    let root = if own_dir(&root).is_some_and(|g| whole(&g)) { root } else { let mut c = git_led(dir); c.args(["rev-parse", "--show-toplevel"]); PathBuf::from(run(c, 10)?.trim()) };
     let (mut l, own) = (Links { root: root.clone(), ..Default::default() }, own_dir(&root));
     // Nearly always there is none, and the index shows that without a git: no entry has the mode. (`link`: a part of it lies in another file.)
     if let Some(own) = &own {
@@ -186,6 +186,14 @@ fn links_in(dir: &Path) -> Result<Links, String> {
     l.closed.dedup(); // (a conflict lists it up to three times)
     l.ours.dedup();
     Ok(l)
+}
+/// The nearest folder with a `.git`, going up from where `dir` really is, as git does: a junction can lead out of the path as written. As written where
+/// both ways end at the same one.
+fn top_of(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let up = |d: &Path| d.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf);
+    let real = std::fs::canonicalize(dir).map_err(|e| format!("{} can't be opened: {e}", dir.display()))?;
+    let Some(top) = up(&real) else { return Ok(None) };
+    Ok(Some(up(dir).filter(|t| std::fs::canonicalize(t).is_ok_and(|t| t == top)).unwrap_or_else(|| crate::trust::plain(&top))))
 }
 /// The git dir of the checkout at `d`. None = the text of its `.git` file isn't as git writes it, or names a place `git_file_dir` doesn't open.
 pub(crate) fn own_dir(d: &Path) -> Option<PathBuf> {
@@ -215,7 +223,7 @@ pub(crate) fn but(links: &[String]) -> Vec<String> { links.iter().map(|p| format
 pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> {
     let mut l = links(dir)?;
     let (args, scope) = args.split_at(args.iter().position(|a| *a == "--").unwrap_or(args.len()));
-    if !scope.is_empty() { let at = dir.strip_prefix(&l.root).map(|p| format!("{}/", low(&p.to_string_lossy()))).unwrap_or_default(); l.ours.retain(|p| at.len() < 2 || low(p).starts_with(&at)); }
+    if !scope.is_empty() { let real = std::fs::canonicalize(dir).map(|d| crate::trust::plain(&d)).unwrap_or_default(); let at = dir.strip_prefix(&l.root).or_else(|_| real.strip_prefix(&l.root)).map(|p| format!("{}/", low(&p.to_string_lossy()))).unwrap_or_default(); l.ours.retain(|p| at.len() < 2 || low(p).starts_with(&at)); }
     let ask = |calm: &[&str], end: &[&str]| run(&[calm, &["--no-optional-locks", "status", "--porcelain=v2", "-z"], args, end].concat());
     let all = ask(&CALM, &[&[NESTED], scope].concat())?;
     let hidden = std::cell::LazyCell::new(|| ignored(&l.root));
@@ -563,7 +571,7 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
     // The real index for after the commit: these paths as they are committed, what else is staged stays. Ready before it, for `free_index`.
     let after = lock.copy("after")?;
     stage(&after)?;
-    something_staged(&top, Some(&index.0))?;
+    something_staged(dir, Some(&index.0))?;
     // (A clean-up would go by this index, and delete what is staged of the others when that is old enough.)
     step(&index, &[&NO_CLEAN_UP[..], &["commit", "-m", msg]].concat(), None, NO_LIMIT)?;
     let done: Vec<&str> = gone.iter().chain(&there).chain(&staged).copied().collect(); // (as committed: a hook can have changed them)
@@ -1760,6 +1768,36 @@ mod tests {
     }
 
     /// A cloned repo can bring a branch whose name git would read as an option.
+    /// A project in a folder of a larger repo: the user trusts that folder, and git works in the repo's top one too.
+    #[test]
+    fn a_trusted_folder_of_a_larger_repo_works() {
+        let (base, dir, _) = small_repo("part");
+        put(&dir, "app/a.txt", "one\n"); put(&dir, "app/b.txt", "one\n"); by_hand(&dir, &["add", "."]); by_hand(&dir, &["commit", "-qm", "app"]);
+        let ran = nested_trap(&dir, "app/got"); list_nested(&dir, "app/got"); took(&ran);
+        let app = dir.join("app");
+        crate::trust::tests::only(&[&app]);
+        put(&dir, "app/a.txt", "two\n"); put(&dir, "app/b.txt", "two\n");
+        // Through a junction from inside somebody else's repo: git goes by where it leads, and so do the links.
+        let theirs = base.join("theirs"); std::fs::create_dir(&theirs).unwrap(); by_hand(&theirs, &["init", "-q"]);
+        let link = theirs.join("link");
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&app).output().unwrap().status.success());
+        for p in [&app, &link] {
+            let d = p.to_string_lossy().into_owned();
+            let s = st(&d);
+            assert_eq!((s.files, s.prefix.as_str(), s.closed), (v(&["app/a.txt", "app/b.txt"]), "app/", v(&["app/got"])), "{d}");
+            assert_eq!(links(p).unwrap().root.file_name().unwrap(), "one", "{d}");
+            assert!(switch(&d, "main", false).is_err());
+        }
+        let d = app.to_string_lossy().into_owned();
+        commit_paths(&d, "a", &v(&["app/a.txt"]), &v(&["app/b.txt"])).unwrap();
+        assert_eq!((last(&d), st(&d).files), (v(&["app/a.txt"]), v(&["app/b.txt"])));
+        commit_tracked(&d, "b", &[], &[]).unwrap();
+        assert!(links(&theirs).is_err() && locate(&theirs.to_string_lossy()).is_none() && locate(&dir.join("app/got").to_string_lossy()).is_none());
+        assert_eq!(took(&ran), "");
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_branch_name_is_never_an_option() {
         let (base, dir, d) = small_repo("dash");

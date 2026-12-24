@@ -732,7 +732,7 @@ impl Backend {
         // While the project list can't be read nothing would count as a project's: the commands wait. (Not `snap`'s list: it can be from before.)
         let known = projects_known();
         if known { repos.projects(load_projects().into_iter().map(|p| p.path)); }
-        if known && parsed.values().any(|st| st.p.waits()) { repos.edits(parsed.iter().flat_map(|(id, st)| st.p.written().map(move |(f, from, to)| (id.as_str(), f, from, to)))); }
+        if known && parsed.values().any(|st| st.p.due(&mut repos)) { repos.edits(parsed.iter().flat_map(|(id, st)| st.p.written().map(move |(f, from, to)| (id.as_str(), f, from, to)))); }
         for (id, st) in parsed.iter_mut().filter(|_| known) {
             if self.quitting.load(Ordering::Relaxed) { return; }
             if st.p.look(id, &mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); } shell.insert(id.clone(), st.p.touched.clone()); more = true; }

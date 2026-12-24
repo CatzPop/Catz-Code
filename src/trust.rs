@@ -1,78 +1,94 @@
 //! "Do you trust this folder?": the app runs git in a folder only after the user said so once, with the button in the Git pane (`Backend::trust_folder`).
 //! A repo's `.git/config` names programs that git starts, and a folder from an archive can bring its own.
 //! `check` stands in front of every git the app starts (`git::git`, `worktree::git_within`, `changes::git_out` and `diff`, `board_ops::git_read`), so no
-//! caller can forget it. The list is `trusted-folders.json` in the data folder, by real path. Nothing else writes it: no phone route, no chat, no file in a project.
+//! caller can forget it. A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path. Nothing else writes it: no phone route, no chat, no file in a project.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Why a git call wasn't made. Boards, diffs and toasts show it as it is.
 pub(crate) const OFF: &str = "Git is off in this folder until you say on the PC that you trust it: open its Git pane";
 
-/// The trusted folders, once read. None = not read yet, or the file can't be read (then nothing is trusted, and the next look tries again).
-static LIST: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
+/// The trusted folders. `dirs` None = not known: the file is damaged or can't be read now, or there is none yet and the project list can't be read. Then
+/// nothing is trusted, and the next look tries again. `saved` = the file has them (or is there already).
+struct List { dirs: Option<Vec<PathBuf>>, saved: bool }
+static LIST: Mutex<List> = Mutex::new(List { dirs: None, saved: false });
 fn file() -> PathBuf { crate::util::data_dir().join("trusted-folders.json") }
 
-/// What the file says. Ok(None) = there is none yet; Err = it can't be read, which must not pass for that.
-fn saved(file: &Path) -> Result<Option<Vec<PathBuf>>, String> {
-    let t = match std::fs::read_to_string(file) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None), r => r.map_err(|e| e.to_string())? };
-    let v: serde_json::Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-    Ok(Some(v["folders"].as_array().ok_or("no list in it")?.iter().filter_map(|f| f.as_str().map(PathBuf::from)).collect()))
-}
+/// What the file says. Ok(None) = there is none yet, Ok(Some(None)) = it is damaged, Err = it can't be read now: neither must pass for "none yet".
+fn saved(file: &Path, tries: u32) -> Result<Option<Option<Vec<PathBuf>>>, String> { crate::util::load_saved_as(file, tries, true, |b| Some(paths(b, |v| Some(v["folders"].as_array()?.iter().filter_map(|f| f.as_str().map(PathBuf::from)).collect())))) }
+fn paths(json: &[u8], of: impl Fn(&serde_json::Value) -> Option<Vec<PathBuf>>) -> Option<Vec<PathBuf>> { of(&serde_json::from_slice(json.strip_prefix(b"\xef\xbb\xbf").unwrap_or(json)).ok()?) }
 /// The first start of a version that asks: the projects listed until then count as trusted. (Not those a new install takes over from Claude Code: there is
 /// no `projects.json` yet. One whose folder isn't there now, on a drive that is off say, asks later.) None = the list can't be read.
-fn first(projects: &Path) -> Option<Vec<PathBuf>> {
-    let t = match std::fs::read_to_string(projects) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]), r => r.ok()? };
-    let v: serde_json::Value = serde_json::from_str(&t).ok()?;
-    Some(v["projects"].as_array()?.iter().filter_map(|p| std::fs::canonicalize(p["path"].as_str()?).ok()).collect())
+fn first(projects: &Path, tries: u32) -> Option<Vec<PathBuf>> {
+    let real = |v: &serde_json::Value| Some(v["projects"].as_array()?.iter().filter_map(|p| std::fs::canonicalize(p["path"].as_str()?).ok()).collect());
+    crate::util::load_saved_as(projects, tries, true, |b| paths(b, real)).ok().map(Option::unwrap_or_default)
 }
-fn read(file: &Path, projects: &Path) -> Option<Vec<PathBuf>> { match saved(file) { Ok(Some(l)) => Some(l), Ok(None) => first(projects), Err(_) => None } }
 fn write(file: &Path, list: &[PathBuf]) -> Result<(), String> {
     let v = serde_json::json!({ "folders": list.iter().filter_map(|p| p.to_str()).collect::<Vec<_>>() });
     crate::util::write_atomic(file, serde_json::to_string_pretty(&v).unwrap_or_default().as_bytes()).map_err(|e| format!("{} can't be written: {e}", file.display()))
 }
 
-/// Called before anything reads or edits the project list: what is listed now is what `first` means. `save` = not in a second copy (`PASSIVE`).
-pub(crate) fn start(save: bool) {
-    let (file, mut l) = (file(), LIST.lock().unwrap_or_else(|e| e.into_inner()));
-    *l = read(&file, &crate::util::data_dir().join("projects.json"));
-    if let Some(list) = l.as_ref().filter(|_| save && !file.exists()) { if let Err(e) = write(&file, list) { eprintln!("{e}"); } }
+/// Before anything reads the project list, and before each change to it (`save_projects`): what is listed at the first start is what `first` means, so that
+/// has to be known, and in the file, before another project is. Err = it couldn't be written: a later start would take a new project for an old one.
+pub(crate) fn settle() -> Result<(), String> {
+    settle_in(&mut LIST.lock().unwrap_or_else(|e| e.into_inner()), &file(), &crate::util::data_dir().join("projects.json"), crate::util::LOAD_TRIES, !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// `save` = not in a second copy of the app.
+fn settle_in(l: &mut List, file: &Path, projects: &Path, tries: u32, save: bool) -> Result<(), String> {
+    if l.dirs.is_none() { (l.dirs, l.saved) = match saved(file, tries) { Ok(Some(dirs)) => (dirs, true), Ok(None) => (first(projects, tries), false), Err(_) => (None, true) }; }
+    if let Some(dirs) = l.dirs.as_ref().filter(|_| save && !l.saved) { write(file, dirs)?; l.saved = true; }
+    Ok(())
 }
 
 /// The user's click: git may run in `dir` from now on.
 pub(crate) fn grant(dir: &str) -> Result<(), String> { grant_in(&file(), &mut LIST.lock().unwrap_or_else(|e| e.into_inner()), dir) }
-fn grant_in(file: &Path, known: &mut Option<Vec<PathBuf>>, dir: &str) -> Result<(), String> {
+fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
     let real = std::fs::canonicalize(dir).map_err(|e| format!("{dir} can't be opened: {e}"))?;
     if real.to_str().is_none() { return Err(format!("{dir} has a name that can't be saved")); }
     // (The file first: another copy of the app can have added to it.)
-    let mut list = match saved(file) {
-        Ok(l) => l.or_else(|| known.clone()).unwrap_or_default(),
-        // Damaged: kept beside the new one, whose list starts anew.
-        Err(_) => { std::fs::rename(file, file.with_extension(format!("bad-{}.json", crate::util::now_ms() as u64))).map_err(|e| format!("{} can't be read or replaced: {e}", file.display()))?; vec![] }
+    let mut list = match saved(file, crate::util::LOAD_TRIES)? {
+        Some(Some(l)) => l,
+        // Damaged: kept beside the new one.
+        Some(None) => { std::fs::rename(file, file.with_extension(format!("bad-{}.json", crate::util::now_ms() as u64))).map_err(|e| format!("{} is damaged and can't be replaced: {e}", file.display()))?; known.dirs.clone().unwrap_or_default() }
+        None => known.dirs.clone().unwrap_or_default(),
     };
     if !list.contains(&real) { list.push(real); }
     write(file, &list)?;
-    *known = Some(list);
+    *known = List { dirs: Some(list), saved: true };
     Ok(())
 }
 
 /// May git run in `dir`? Yes in a trusted folder and in the folders in it, but not in a repo of its own in there, unless that is a worktree git made for
-/// a trusted folder's repo.
-pub(crate) fn check(dir: &Path) -> Result<(), String> {
-    #[cfg(test)] let list = match tests::TRUSTED.with_borrow(|t| t.clone()) { Some(l) => l, None => return Ok(()) };
-    #[cfg(not(test))] let list = { let mut l = LIST.lock().unwrap_or_else(|e| e.into_inner()); if l.is_none() { *l = read(&file(), &crate::util::data_dir().join("projects.json")); } l.clone().unwrap_or_default() };
-    if allowed(dir, &list) { Ok(()) } else { Err(OFF.into()) }
+/// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
+pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
+/// Did the user say yes to this very folder? For a repo inside a trusted one (`git::links`).
+pub(crate) fn granted(dir: &Path) -> bool { list().is_some_and(|l| std::fs::canonicalize(dir).is_ok_and(|d| l.contains(&d))) }
+/// The trusted folders. None = only in a test that is about something else: git runs everywhere.
+fn list() -> Option<Vec<PathBuf>> {
+    #[cfg(test)] return tests::TRUSTED.with_borrow(|t| t.clone());
+    #[cfg(not(test))] {
+        let mut l = LIST.lock().unwrap_or_else(|e| e.into_inner());
+        if l.dirs.is_none() || !l.saved { let _ = settle_in(&mut l, &file(), &crate::util::data_dir().join("projects.json"), 1, !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed)); }
+        Some(l.dirs.clone().unwrap_or_default())
+    }
 }
 fn allowed(dir: &Path, list: &[PathBuf]) -> bool {
     let Ok(real) = std::fs::canonicalize(dir) else { return false };
     for d in real.ancestors() {
         if list.iter().any(|t| t == d) { return true; }
-        if has_git(d) { return worktree_of(d, list); }
+        if has_git(d) { return list.iter().any(|t| repo_of(t) == Some(d)) || worktree_of(d, list); }
     }
     false
 }
 fn has_git(d: &Path) -> bool { std::fs::symlink_metadata(d.join(".git")).is_ok() }
-/// The folder whose `.git` git would use in `dir`, looked up without git. None = no repo there: nothing to ask.
+/// The folder whose `.git` git would use in `dir` (a real path: git goes up from where a link leads), looked up without git. None = no repo there:
+/// nothing to ask.
 pub(crate) fn repo_of(dir: &Path) -> Option<&Path> { dir.ancestors().find(|d| has_git(d)) }
+/// A real path as git takes it and a person writes it: `canonicalize` gives `\\?\C:\x`.
+pub(crate) fn plain(real: &Path) -> PathBuf {
+    let Some(t) = real.to_str() else { return real.into() };
+    match (t.strip_prefix(r"\\?\UNC\"), t.strip_prefix(r"\\?\")) { (Some(share), _) => format!(r"\\{share}").into(), (_, Some(p)) => p.into(), _ => real.into() }
+}
 
 /// Is `d` a worktree on record in a trusted folder's repo? Its `.git` file alone says nothing (anybody can write one): the repo has to name `d` too.
 fn worktree_of(d: &Path, list: &[PathBuf]) -> bool {
@@ -108,25 +124,42 @@ pub(crate) mod tests {
     fn listed_projects_count_at_the_first_start_and_a_later_one_asks() {
         let d = folder("list");
         let (file, projects) = (d.join("trusted-folders.json"), d.join("projects.json"));
-        assert_eq!(read(&file, &projects), Some(vec![]), "a new install: what it takes over from Claude Code asks");
+        // (As at a start: nothing known yet.)
+        let read = |save: bool| { let mut l = List { dirs: None, saved: false }; let r = settle_in(&mut l, &file, &projects, 1, save); (l.dirs, r.is_ok()) };
+        assert_eq!(read(false), (Some(vec![]), true), "a new install: what it takes over from Claude Code asks");
         for n in ["old", "new", "later"] { std::fs::create_dir(d.join(n)).unwrap(); }
         let list = |names: &[&str]| std::fs::write(&projects, serde_json::json!({ "projects": names.iter().map(|n| serde_json::json!({ "name": n, "path": d.join(n) })).collect::<Vec<_>>() }).to_string()).unwrap();
         list(&["old", "gone"]);
-        let mut known = read(&file, &projects);
-        assert_eq!(known, Some(vec![d.join("old")]));
-        write(&file, known.as_ref().unwrap()).unwrap();
+        // The list can't be written: said before another project is listed, and tried again until it is in the file.
+        let mut known = List { dirs: None, saved: false };
+        assert!(settle_in(&mut known, &d.join("missing/trusted-folders.json"), &projects, 1, true).is_err());
+        assert_eq!(known.dirs, Some(vec![d.join("old")]));
         list(&["old", "new"]);
-        assert_eq!(read(&file, &projects), Some(vec![d.join("old")]), "added later: not trusted by itself");
+        settle_in(&mut known, &file, &projects, 1, true).unwrap();
+        assert_eq!(read(true).0, Some(vec![d.join("old")]), "added later: not trusted by itself");
         grant_in(&file, &mut known, &d.join("new").to_string_lossy()).unwrap();
-        assert_eq!((read(&file, &projects), &known), (known.clone(), &Some(vec![d.join("old"), d.join("new")])));
-        // A file that can't be read trusts nothing (and isn't a first start); a click starts a new list and keeps the old file.
+        assert_eq!((read(true).0, &known.dirs), (known.dirs.clone(), &Some(vec![d.join("old"), d.join("new")])));
+        // Edited by hand with Notepad or PowerShell, which put a mark in front.
+        let text = std::fs::read(&file).unwrap(); std::fs::write(&file, [b"\xef\xbb\xbf", &text[..]].concat()).unwrap();
+        assert_eq!(read(true).0, known.dirs);
+        // Another program has it open: not damaged, and no first start. A click then changes nothing.
+        let held = crate::util::hold_locked(&file);
+        assert_eq!(read(true), (None, true));
+        assert!(grant_in(&file, &mut known, &d.join("later").to_string_lossy()).is_err());
+        drop(held);
+        assert_eq!(read(true).0, known.dirs);
+        // A damaged file trusts nothing (and isn't a first start); a click starts a new list with what is known, and keeps the old file.
         std::fs::write(&file, "{ damaged").unwrap();
-        assert_eq!(read(&file, &projects), None);
+        assert_eq!(read(true), (None, true));
         grant_in(&file, &mut known, &d.join("later").to_string_lossy()).unwrap();
-        assert_eq!(read(&file, &projects), Some(vec![d.join("later")]));
+        assert_eq!(read(true).0, Some(vec![d.join("old"), d.join("new"), d.join("later")]));
+        std::fs::write(&file, "{ damaged").unwrap();
+        grant_in(&file, &mut List { dirs: None, saved: true }, &d.join("later").to_string_lossy()).unwrap();
+        assert_eq!(read(true).0, Some(vec![d.join("later")]));
         assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".bad-")));
         std::fs::write(&projects, "{ damaged").unwrap(); std::fs::remove_file(&file).unwrap();
-        assert_eq!(read(&file, &projects), None, "no telling what was listed");
+        assert_eq!(read(true), (None, true), "no telling what was listed");
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -168,9 +201,7 @@ pub(crate) mod tests {
         let (a, wt) = (d.join("a"), d.join("wt"));
         std::fs::create_dir_all(a.join("src")).unwrap(); std::fs::write(a.join("src/x"), "x").unwrap();
         by_hand(&a, &["init", "-q", "-b", "main"]); by_hand(&a, &["add", "."]); by_hand(&a, &["commit", "-qm", "x"]);
-        // (`dunce`-like: git doesn't take the `\\?\` form.)
-        let plain = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
-        by_hand(&a, &["worktree", "add", "-q", &plain(&wt)]);
+        by_hand(&a, &["worktree", "add", "-q", &plain(&wt).to_string_lossy()]);
         for n in ["got", "fake", "odd"] { std::fs::create_dir_all(a.join(n).join("in")).unwrap(); }
         by_hand(&a.join("got"), &["init", "-q"]);
         // `.git` files that lead into the trusted repo, but aren't the ones git wrote; one that leads nowhere.
@@ -182,9 +213,10 @@ pub(crate) mod tests {
         for p in ["got", "got/in", "fake", "fake/in", "odd", "missing"] { assert!(!ok(&a.join(p), &t), "{p}"); }
         assert!(!ok(&d, &t), "nor what is above it");
         assert!(ok(&a.join("got/in"), &[a.clone(), a.join("got")]));
-        // Only a folder in the repo is trusted: its worktrees go with it, the rest of the repo doesn't.
+        // Only a folder in the repo is trusted: git reads the same `.git` for the rest of it, and its worktrees go with it. The other repos in there don't.
         let sub = [a.join("src")];
-        assert!(ok(&a.join("src"), &sub) && ok(&wt, &sub) && !ok(&a, &sub));
+        assert!(ok(&a.join("src"), &sub) && ok(&wt, &sub) && ok(&a, &sub) && !ok(&a.join("got"), &sub) && !ok(&d, &sub));
+        assert_eq!([r"\\?\C:\x", r"\\?\UNC\host\share\x", r"C:\x"].map(|p| plain(Path::new(p))), [r"C:\x", r"\\host\share\x", r"C:\x"].map(PathBuf::from));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

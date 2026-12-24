@@ -324,7 +324,7 @@ pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
 /// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over (`late`).
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repo of a listed project (its real path) where git is off until the user trusts it (`trust`): this waits for that */ asks: Option<PathBuf>, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
@@ -361,7 +361,7 @@ impl Shells {
         // (A failed command's result is plain text.)
         let out = ["stdout", "stderr"].iter().filter_map(|k| r[*k].as_str()).chain(r.as_str()).collect::<Vec<_>>().join("\n");
         let background = r["backgroundTaskId"].is_string();
-        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, fails: None };
+        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, asks: None, fails: None };
         // (What it waits with needs the paths, not the lines.)
         if background { self.running.insert(id.into(), ShellRun { files: run.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), ..run.clone() }); }
         Some(run)
@@ -516,9 +516,9 @@ struct Tracked { /** file name (lower case) -> the paths with that name */ by_na
 fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command ("" = any: one ran into its time limit) -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** file ([`crate::util::norm_path`]) -> chat, start and end of each Edit or Write that wrote it */ edits: HashMap<String, Vec<(String, f64, f64)>>, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, /** what every git command gives: it failed, or it timed out */ #[cfg(test)] broken: Option<GitFail>, /** only this command of it, "" = all */ #[cfg(test)] breaks: &'static str }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command ("" = any: one ran into its time limit) -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** file ([`crate::util::norm_path`]) -> chat, start and end of each Edit or Write that wrote it */ edits: HashMap<String, Vec<(String, f64, f64)>>, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, /** the repos of listed projects the user hasn't trusted yet (real paths), worked out with `ours` */ asks: HashSet<PathBuf>, /** what every git command gives: it failed, or it timed out */ #[cfg(test)] broken: Option<GitFail>, /** only this command of it, "" = all */ #[cfg(test)] breaks: &'static str }
 impl Default for Repos {
-    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), edits: HashMap::new(), projects: vec![], ours: None, #[cfg(test)] broken: None, #[cfg(test)] breaks: "" } }
+    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), edits: HashMap::new(), projects: vec![], ours: None, asks: HashSet::new(), #[cfg(test)] broken: None, #[cfg(test)] breaks: "" } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -571,12 +571,18 @@ impl Repos {
         for (chat, path, start, end) in list { self.edits.entry(crate::util::norm_path(path)).or_default().push((chat.to_string(), start, end)); }
     }
 
+    fn sort_projects(&mut self) {
+        if self.ours.is_some() { return; }
+        let (yes, no): (Vec<&String>, Vec<&String>) = self.projects.iter().partition(|p| crate::trust::check(Path::new(p)).is_ok());
+        let roots: HashSet<String> = yes.into_iter().filter_map(|p| repo_root(p)).collect();
+        self.asks = no.into_iter().filter_map(|p| Some(crate::trust::repo_of(&std::fs::canonicalize(p).ok()?)?.to_path_buf())).collect();
+        self.ours = Some(roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok())).collect());
+    }
+    /// Does this command wait for the user's yes to its project's folder? (Known once `more` has seen it.)
+    pub fn holds(&mut self, run: &ShellRun) -> bool { self.sort_projects(); run.asks.as_ref().is_some_and(|r| self.asks.contains(r)) }
+
     fn is_ours(&mut self, root: &str) -> bool {
-        let projects = &self.projects;
-        self.ours.get_or_insert_with(|| {
-            let roots: HashSet<String> = projects.iter().filter(|p| crate::trust::check(Path::new(p)).is_ok()).filter_map(|p| repo_root(p)).collect();
-            roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok())).collect()
-        });
+        self.sort_projects();
         // (Real paths: a project can be listed through a junction, and git writes the real path of a worktree.)
         std::fs::canonicalize(root).is_ok_and(|r| self.ours.as_ref().is_some_and(|o| o.contains(&r)))
     }
@@ -595,11 +601,15 @@ impl Repos {
     /// The files `run` changed that its log line doesn't have: those of the commits it made, and the tracked files it names that were last
     /// written while it ran. (Written again since: that can't be told any more.) `known` = the changed lines (with their sign) the chat already
     /// shows for a file, None = all of them: a commit holds everything since the one before, so only its hunks that are mostly new count.
-    /// None = git didn't answer: ask again later. After `GIVE_UP` failures the answer goes without git's part. Of a repo that isn't a listed
+    /// None = git didn't answer, or may not run there yet (`holds`): ask again later. After `GIVE_UP` failures the answer goes without git's part. Of a repo that isn't a listed
     /// project's (`projects`) there is only what the log line says. `chat` = whose command it is.
     pub fn more(&mut self, chat: &str, run: &mut ShellRun, known: impl Fn(&str) -> Option<HashSet<String>>) -> Option<Found> {
+        if self.holds(run) { return None; }
         if run.start <= 0.0 || run.end < run.start { return Some(Found::default()); }
         let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
+        self.sort_projects();
+        run.asks = named.walk.dirs.iter().filter(|_| !self.asks.is_empty()).find_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r)));
+        if run.asks.is_some() { return None; }
         let mut roots: Vec<String> = vec![];
         for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
         let fails = |s: &Repos| s.fails.iter().filter(|(k, _)| roots.contains(&k.0)).map(|(_, f)| f.0).sum::<u32>();
@@ -1286,6 +1296,24 @@ mod tests {
         r.run(&mut p, "amend", "git commit -qam 'fix: twice'; git commit -q --amend --no-edit", 25, 28);
         p.look("me", &mut asks(&r.root), LONG);
         assert_eq!((r.of(&p, "am"), r.of(&p, "amend")), (vec!["c.rs".to_string()], vec!["b.rs".to_string()]));
+    }
+
+    /// Git is off in the project until the user says that they trust it: what a chat's commands did there waits for that, and isn't lost.
+    #[test]
+    fn commands_wait_for_the_users_yes() {
+        let r = Repo::new("shell-trust", &["a.rs"]);
+        let (mut repos, mut p) = (asks(&r.root), crate::code::Parser::default());
+        crate::trust::tests::only(&[]);
+        r.put("a.rs", "new\n", 26); r.git(&["commit", "-qam", "fix: a"], 26);
+        r.run(&mut p, "it", "git commit -qam 'fix: a'", 25, 27);
+        for _ in 0..GIVE_UP + 2 { assert!(!p.look("me", &mut repos, LONG)); }
+        assert!(p.waits() && !p.due(&mut repos), "nothing to ask git for meanwhile");
+        // A folder of a larger repo is trusted: the repo's root is where git is asked.
+        std::fs::create_dir(Path::new(&r.root).join("in")).unwrap();
+        crate::trust::tests::only(&[&Path::new(&r.root).join("in")]);
+        repos.projects([format!("{}\\in", r.root)]);
+        assert!(p.due(&mut repos) && p.look("me", &mut repos, LONG) && !p.waits());
+        assert_eq!(r.of(&p, "it"), ["a.rs"]);
     }
 
     /// A script in the background counts for what it names once it is over, but not for what another chat's Edit wrote meanwhile.

@@ -357,7 +357,7 @@ pub fn load_projects() -> Vec<Project> {
     }
     list
 }
-pub(super) fn save_projects(list: &[Project]) -> Result<(), String> { PROJECTS.replace(projects_to_json(list)) }
+pub(super) fn save_projects(list: &[Project]) -> Result<(), String> { crate::trust::settle()?; PROJECTS.replace(projects_to_json(list)) }
 
 pub(super) fn meta_dirs(m: &Value) -> Vec<String> { m["addDirs"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() }
 /// The chat runs its commands in a visible terminal (`terminal` MCP server): set when the chat is created, read at every start / reattach.

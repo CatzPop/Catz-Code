@@ -148,6 +148,7 @@ pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, p
     match st {
         _ if worktree => Some("This chat works in its own git worktree, which the Git pane doesn't show"),
         None => Some("This chat's folder is not in a git repository"),
+        Some(st) if st.ask => Some("Git is off here until you say that you trust this folder: open its Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() && !in_folders(st, project, paths).is_empty() => Some("These files are in a new folder and git hasn't listed them. Try again in a moment, or tick the folder in the Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() => Some("Nothing to commit: none of these files has changes any more"),
         Some(_) => None,
@@ -1065,6 +1066,7 @@ mod tests {
         assert_eq!(block(Some(&st), false, "c:/p/gone.rs"), Some("Nothing"));
         assert_eq!(block(Some(&st), false, "c:/p/docs/new.md"), Some("These"), "in a new folder, without an entry of its own yet");
         assert_eq!(block(None, false, "c:/p/src/b.rs"), Some("This"), "no repo");
+        assert_eq!(block(Some(&Status { ask: true, ..Default::default() }), false, "c:/p/src/b.rs"), Some("Git"), "not trusted yet: nothing is known");
         let sub = Status { files: v(&["src/a.rs", "app/src/a.rs"]), prefix: "app/".into(), ..Default::default() };
         assert_eq!(files_to_tick(&sub, "C:\\P\\app", &v(&["c:/p/app/src/a.rs"])), [1], "a project in a folder of the repo");
     }
