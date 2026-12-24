@@ -157,7 +157,7 @@ impl Parser {
                     let files: Vec<ShellFile> = run.files.iter_mut().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: f.patch.take() }).collect();
                     self.touch(files.iter().map(|f| f.path.as_str()));
                     if !files.is_empty() { changed = true; std::sync::Arc::make_mut(&mut self.edits).extend(files.into_iter().map(|f| shell_edit(&run, f))); }
-                    if !run.background { self.runs.push(run); }
+                    self.runs.push(run); // (one that runs on comes again when it is over)
                     continue;
                 }
                 let Some(&i) = s(c, "tool_use_id").and_then(|id| self.by_id.get(id)) else { continue };
@@ -214,8 +214,11 @@ impl Parser {
             };
             let Some(mut more) = repos.more(&mut run, known) else { waiting.push(run); continue };
             // A file the chat's own Edit wrote while a background command ran isn't that command's.
-            more.files.retain(|f| !(f.patch.is_null() && self.edits.iter().any(|e| is_edit_tool(&e.tool) && e.ts_start.is_some_and(|t| t >= run.start && t <= run.end) && key(&e.path) == key(&f.path))));
-            let mut left = more.rest.len();
+            more.files.retain(|f| !(f.patch.is_null() && self.edits.iter().any(|e| is_edit_tool(&e.tool) && e.state != State::Failed && e.ts_start.is_some_and(|t| t >= run.start && t <= run.end) && key(&e.path) == key(&f.path))));
+            // Found when it went to the background, and again now that it is over.
+            let shown = |f: &ShellFile| self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(&f.path));
+            more.files.retain(|f| !(f.patch.is_null() && shown(f)));
+            let mut left = if self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && e.rest > 0) { 0 } else { more.rest.len() };
             if left > 0 && more.files.is_empty() { left -= 1; more.files.push(ShellFile { path: more.rest[0].clone(), created: false, patch: Value::Null }); }
             new.extend(more.files.into_iter().map(|f| shell_edit(&run, f)));
             if left > 0 { if let Some(e) = new.last_mut() { e.rest = left; e.hunks.push(Hunk { lines: vec![format!(" ({left} more files of this commit aren't listed)")], ..Default::default() }); } }

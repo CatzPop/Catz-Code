@@ -168,13 +168,13 @@ fn resolve(cwd: Option<&str>, p: &str) -> Option<String> {
 fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(cmd, cwd, ps).paths }
 
 /// What a command's text says: `paths` = [`command_paths`], `dirs` = every folder it works in as far as it is known (`cwd`, then each `cd` and
-/// `git -C`, in order), `git` = the git commands it runs (`commit`, `revert`).
+/// `git -C`, in order), `lost` = it also went into one that can't be known (`cd $x/src`), `git` = the git commands it runs (`commit`, `revert`).
 #[derive(Clone, Debug, Default)]
-struct Walk { paths: Vec<String>, dirs: Vec<String>, git: Vec<String> }
+struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: bool, git: Vec<String> }
 
 fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
     let mut out = vec![];
-    let mut git = vec![];
+    let (mut git, mut lost) = (vec![], false);
     let mut dirs = vec![cwd.to_string()];
     let mut cwd: Option<String> = Some(cwd.to_string());
     let (mut subshells, mut pushed) = (vec![], vec![]);
@@ -199,6 +199,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
                 rest = rest.get(1 + val as usize..).unwrap_or(&[]);
             }
             dirs.extend(dir.clone());
+            lost |= dir.is_none();
             git.extend(rest.first().cloned().flatten());
             kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
             rest = &rest[1..];
@@ -239,6 +240,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
                 if kind == "pushd" { pushed.push(cwd.clone()); }
                 cwd = match args.last() { Some(Some(p)) => resolve(cwd.as_deref(), p), _ => None }; // `cd`, `cd -`, `cd $x`
                 dirs.extend(cwd.clone());
+                lost |= cwd.is_none();
                 continue;
             }
             "sed" if !script && !args.is_empty() => { args.remove(0); }
@@ -263,7 +265,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
             out.push(p);
         }
     }
-    Walk { paths: out, dirs, git }
+    Walk { paths: out, dirs, lost, git }
 }
 
 /// Add the files the shell changed (full paths, `code::Parser::touched`) to a chat's touched paths, named as [`add_touched`] does.
@@ -279,9 +281,9 @@ pub fn is_shell(tool: &str) -> bool { matches!(tool, "Bash" | "PowerShell") }
 pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
-/// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over.
+/// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over (`late`).
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, /** how often git had failed (`Repos::fails`) when this was first looked at */ fails: Option<u32> }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** git's failures (`Repos::fails`) at the last look at this, and the looks that saw a new one */ fails: Option<(u32, u32)> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
@@ -318,7 +320,7 @@ impl Shells {
         // (A failed command's result is plain text.)
         let out = ["stdout", "stderr"].iter().filter_map(|k| r[*k].as_str()).chain(r.as_str()).collect::<Vec<_>>().join("\n");
         let background = r["backgroundTaskId"].is_string();
-        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, fails: None };
+        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, fails: None };
         // (What it waits with needs the paths, not the lines.)
         if background { self.running.insert(id.into(), ShellRun { files: run.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), ..run.clone() }); }
         Some(run)
@@ -336,10 +338,11 @@ impl Shells {
             _ => vec![],
         };
         let mut out = vec![];
-        for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")) {
+        // (One text can hold several.)
+        for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")).flat_map(|t| t.split("<task-notification>")) {
             let tag = |k: &str| t.split_once(&format!("<{k}>")).and_then(|(_, r)| r.split_once(&format!("</{k}>"))).map(|(v, _)| v.trim());
             let (Some(id), Some(status)) = (tag("tool-use-id"), tag("status")) else { continue };
-            if let Some(run) = self.running.remove(id).filter(|_| matches!(status, "completed" | "failed")) { out.push(ShellRun { end: stamp(e), background: false, ..run }); }
+            if let Some(run) = self.running.remove(id).filter(|_| matches!(status, "completed" | "failed")) { out.push(ShellRun { end: stamp(e), background: false, late: true, ..run }); }
         }
         out
     }
@@ -368,7 +371,7 @@ impl Named {
     }
 
     /// Does the command name the file with the full path `path`? By its whole path or the end of it from a folder's start (`src/a.rs`, `$D/a.rs`), but
-    /// not as another folder's file of the same name (`other/a.rs`); by its name alone only in a folder the command works in or names; as an
+    /// not as another folder's file of the same name (`other/a.rs`); by its name alone only in a folder the command works in or names (any, when it went into one that can't be known); as an
     /// argument or by the pattern of a command that changes files (`sed -i src/*.rs`).
     fn has(&self, path: &str) -> bool {
         let (text, full) = (&self.text, plain(path));
@@ -390,7 +393,7 @@ impl Named {
                 if left.ends_with('/') && !text[..end - n].ends_with(part) {
                     if hit.contains('/') { return true; }
                     let word = odd || text[..i].ends_with(['"', '\'']) && text[end..].starts_with(['"', '\'']) || text[..i].trim_end_matches(' ').ends_with('>');
-                    return word && (self.dirs.iter().any(|d| d == folder) || self.names_folder(folder));
+                    return word && (self.walk.lost || self.dirs.iter().any(|d| d == folder) || self.names_folder(folder));
                 }
                 let Some(s) = hit.find('/') else { return false };
                 // What stands before the last `/` they share: nothing known (`"$(x)/`, `{root}/`), a dot folder or a variable.
@@ -442,7 +445,7 @@ struct Made { sha: String, at: f64, how: String, subject: String, files: Vec<Str
 const TRACKED_SECS: u64 = 60;
 pub const COMMIT_FILES: usize = 100;
 
-/// A repo whose git failed or timed out isn't asked again for this long, and a command goes without its answer after so many failures.
+/// A git command that failed or timed out in a repo isn't tried there again for this long, and a shell command goes without its answer after so many failures.
 const RETRY_SECS: u64 = 20;
 const GIVE_UP: u32 = 3;
 
@@ -458,7 +461,7 @@ struct Tracked { /** file name (lower case) -> the paths with that name */ by_na
 fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root -> how often git failed there, and when last */ fails: HashMap<String, (u32, std::time::Instant)>, retry: std::time::Duration, #[cfg(test)] broken: bool }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, #[cfg(test)] broken: bool }
 impl Default for Repos {
     fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), #[cfg(test)] broken: false } }
 }
@@ -483,10 +486,11 @@ fn repo_root(dir: &str) -> Option<String> {
 impl Repos {
     /// git's answer. None = it failed or took too long, just now or less than `retry` ago (then it isn't asked).
     fn git(&mut self, root: &str, args: &[&str]) -> Option<String> {
-        if self.fails.get(root).is_some_and(|f| f.1.elapsed() < self.retry) { return None; }
+        let key = (root.to_string(), args[0].to_string());
+        if self.fails.get(&key).is_some_and(|f| f.1.elapsed() < self.retry) { return None; }
         #[cfg(test)] let out = if self.broken { None } else { git_out(root, args) };
         #[cfg(not(test))] let out = git_out(root, args);
-        if out.is_none() { let f = self.fails.entry(root.into()).or_insert((0, std::time::Instant::now())); *f = (f.0 + 1, std::time::Instant::now()); }
+        if out.is_none() { let f = self.fails.entry(key).or_insert((0, std::time::Instant::now())); *f = (f.0 + 1, std::time::Instant::now()); }
         out
     }
 
@@ -499,8 +503,8 @@ impl Repos {
         let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
         let mut roots: Vec<String> = vec![];
         for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
-        let fails = |s: &Repos| roots.iter().filter_map(|r| s.fails.get(r)).map(|f| f.0).sum::<u32>();
-        let first = *run.fails.get_or_insert_with(|| fails(self));
+        let fails = |s: &Repos| s.fails.iter().filter(|(k, _)| roots.contains(&k.0)).map(|(_, f)| f.0).sum::<u32>();
+        let (seen, looks) = run.fails.unwrap_or_else(|| (fails(self), 0));
         let mut out = Found::default();
         let mut failed = false;
         let makes: Vec<&str> = named.walk.git.iter().map(String::as_str).filter(|v| matches!(*v, "revert" | "cherry-pick" | "am")).collect();
@@ -515,11 +519,16 @@ impl Repos {
             for p in by_word.chain(odd).chain(by_pattern) {
                 let full = format!("{r}/{p}").replace('/', "\\");
                 if out.files.iter().chain(&run.files).any(|f| same(&f.path, &full)) || !named.has(&full) { continue; }
+                // A background command can take an hour in which others write the files it only names (`test src/a.rs`): those it changes by name count.
+                if run.late && !named.paths.iter().any(|x| { let f = plain(&full); *x == f || pattern(x, &f) }) { continue; }
                 let at = std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| crate::util::mtime_ms(&m));
                 if at.is_some_and(|t| t >= run.start && t <= run.end) { out.files.push(ShellFile { path: full, created: false, patch: Value::Null }); }
             }
         }
-        (!failed || fails(self) - first >= GIVE_UP).then_some(out)
+        let now = fails(self);
+        let looks = looks + (now != seen) as u32;
+        run.fails = Some((now, looks));
+        (!failed || looks >= GIVE_UP).then_some(out)
     }
 
     fn tracked(&mut self, root: &str) -> Option<&Tracked> {
@@ -834,7 +843,7 @@ mod tests {
         let p = "F:\\My Game\\src\\Back\\mod.rs";
         let names = |cmd: &str, path: &str| Named::new(cmd, "F:\\My Game", false).has(path);
         for t in ["sed -i s/a/b/ src/back/mod.rs", "f = 'F:\\\\My Game\\\\src\\\\back\\\\mod.rs'", "\"/f/My Game/src/Back/mod.rs\"", "cd src/ui; x ../back/mod.rs", "cd src/back && x mod.rs.", "x $D/mod.rs", "x \"${D}/mod.rs\"", "x \"$(pwd)/mod.rs\"", "cd src/back/sub; x ../mod.rs", "x ./src/back/mod.rs",
-            "cd src/ui; cd ../back; x mod.rs", "for f in ('mod.rs', 'b.rs'): fix('src/back/' + f)", "sed -i s/a/b/ src/*/mod.rs", "sed -i s/a/b/ src/back/*.rs", "cd src && rm {back,ui}/mod.rs"] { assert!(names(t, p), "{t}"); }
+            "cd src/ui; cd ../back; x mod.rs", "for f in ('mod.rs', 'b.rs'): fix('src/back/' + f)", "sed -i s/a/b/ src/*/mod.rs", "sed -i s/a/b/ src/back/*.rs", "cd src && rm {back,ui}/mod.rs", "cd $R/src/back && x mod.rs"] { assert!(names(t, p), "{t}"); }
         for t in ["x src/ui/mod.rs", "x my-mod.rs", "x mod.rs.bak", "x mod.rsx", "x other/back/mod.rs", "x feedback/mod.rs", "cargo build",
             "x mod.rs", "cd src/ui; x mod.rs", "x ../mod.rs", "x src/back.rs mod.rs", "grep x src/back/*.rs", "sed -i s/a/b/ src/*.rs"] { assert!(!names(t, p), "{t}"); }
         assert!(!names("cargo build", "F:\\My Game\\build") && names("x out/build", "F:\\My Game\\out\\build"));
@@ -954,11 +963,18 @@ mod tests {
         let mut repos = Repos { broken: true, ..Default::default() };
         r.run(&mut p, "t2", "git commit -qam 'fix: a'", 1, 4);
         for _ in 0..9 { p.look(&mut repos, LONG); }
-        assert_eq!(repos.fails.values().map(|f| f.0).collect::<Vec<_>>(), [1]);
+        assert_eq!(repos.fails.values().map(|f| f.0).collect::<Vec<_>>(), [1, 1], "the log and the file list, once each");
         repos.retry = std::time::Duration::ZERO;
         for _ in 0..3 { p.look(&mut repos, LONG); }
         repos.broken = false;
         assert!(!p.look(&mut repos, LONG) && r.of(&p, "t2").is_empty(), "given up");
+        // Only the log fails: what the disk shows is still found at the end.
+        r.run(&mut p, "t3", "fix a.rs; git commit -qF msg", 1, 4);
+        let mut repos = Repos { retry: std::time::Duration::ZERO, ..Default::default() };
+        std::fs::rename(r.dir.join(".git/logs"), r.dir.join(".git/logs-off")).unwrap();
+        std::fs::write(r.dir.join(".git/HEAD"), "ref: refs/heads/none\n").unwrap();
+        for _ in 0..GIVE_UP { p.look(&mut repos, LONG); }
+        assert_eq!(r.of(&p, "t3"), ["a.rs"]);
     }
 
     #[test]
@@ -987,12 +1003,18 @@ mod tests {
         // A background command is looked at when it is over: its result comes as it starts. A stopped one (a server) isn't.
         let launch = |p: &mut crate::code::Parser, id: &str, cmd: &str| { let mut l = bash(id, &r.root, cmd, [&Repo::at(10), &Repo::at(10)], "", Value::Null); l[1]["toolUseResult"]["backgroundTaskId"] = json!("b1"); for e in &l { p.feed(e); } };
         let note = |id: &str, status: &str| json!({"type":"queue-operation","operation":"enqueue","timestamp":Repo::at(20),"content":format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{id}</tool-use-id>\n<status>{status}</status>\n</task-notification>")}).to_string();
-        launch(&mut p, "t5", "python slow.py src/a.rs"); launch(&mut p, "t6", "serve src/ui/a.rs");
+        r.put("src/ui/b.rs", "at once\n", 10);
+        launch(&mut p, "t6", "sed -i s/a/b/ src/ui/a.rs src/ui/b.rs; serve");
+        assert!(p.look(&mut Repos::default(), LONG));
+        assert_eq!(r.of(&p, "t6"), ["src/ui/b.rs"], "changed before it went to the background");
+        launch(&mut p, "t5", "sleep 9; sed -i s/a/b/ src/a.rs"); launch(&mut p, "t7", "test src/a.rs");
         r.put("src/a.rs", "late\n", 15); r.put("src/ui/a.rs", "late\n", 15);
         assert!(!p.look(&mut Repos::default(), LONG));
-        for l in [note("t5", "completed"), note("t5", "completed"), note("t6", "killed")] { p.feed_jsonl(&l); }
+        let two = note("t5", "completed").replace("</task-notification>", &format!("</task-notification>{}", "\\n<task-notification>\\n<tool-use-id>t7</tool-use-id><status>completed</status></task-notification>"));
+        for l in [two.clone(), two, note("t6", "killed")] { p.feed_jsonl(&l); }
         assert!(p.look(&mut Repos::default(), LONG));
-        assert_eq!((r.of(&p, "t5"), r.of(&p, "t6")), (vec!["src/a.rs".to_string()], vec![]));
+        assert_eq!((r.of(&p, "t5"), r.of(&p, "t6")), (vec!["src/a.rs".to_string()], vec!["src/ui/b.rs".to_string()]), "stopped: not looked at again");
+        assert!(r.of(&p, "t7").is_empty(), "a test only names the file, and it ran for long");
     }
 
     #[test]
