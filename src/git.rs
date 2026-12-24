@@ -984,7 +984,9 @@ mod tests {
     /// merge that was called undone was made after all.
     #[test]
     fn a_slow_hook_is_waited_for() {
-        PROGRAM.set(wrapper()); HOOK_SECS.set(Some(1));
+        PROGRAM.set(wrapper());
+        // (Only the calls this is about: a commit that prepares something may take its time on a busy PC.)
+        let short = |call: &dyn Fn() -> Result<String, String>| { HOOK_SECS.set(Some(1)); let r = call(); HOOK_SECS.set(None); r };
         let (base, dir) = repo_of("slow-hook", &["a.txt", "b.txt", "c.txt"]);
         for h in ["pre-commit", "pre-merge-commit"] {
             put(&base, &format!(".git/hooks/{h}"), &format!("#!/bin/sh\nsleep 3\necho x >> '{}/.git/hook-ended'\n", dir.replace('\\', "/")));
@@ -994,12 +996,12 @@ mod tests {
         let ended = |n: usize| { for _ in 0..600 { if std::fs::read_to_string(base.join(".git/hook-ended")).is_ok_and(|t| t.lines().count() >= n) { return; } std::thread::sleep(std::time::Duration::from_millis(100)); } panic!("the hook never ran") };
         let tree = || g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]).lines().map(String::from).collect::<Vec<_>>();
         put(&base, "a.txt", "edited\n"); put(&base, "b.txt", "edited\n");
-        let r = commit_paths(&dir, "part", &v(&["a.txt"]), &v(&["b.txt"]));
+        let r = short(&|| commit_paths(&dir, "part", &v(&["a.txt"]), &v(&["b.txt"])));
         ended(1);
         if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(2)); }
         assert_eq!((r.is_ok(), tree(), st(&dir).files), (true, v(&["a.txt", "b.txt", "c.txt"]), v(&["b.txt"])), "a partial commit: {r:?}");
         put(&base, "new.txt", "x\n");
-        let r = commit_tracked(&dir, "all", &v(&["new.txt"]), &[]);
+        let r = short(&|| commit_tracked(&dir, "all", &v(&["new.txt"]), &[]));
         ended(2);
         if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(2)); }
         assert_eq!((r.is_ok(), tree(), st(&dir).files), (true, v(&["a.txt", "b.txt", "c.txt", "new.txt"]), vec![]), "a commit of everything: {r:?}");
@@ -1008,12 +1010,12 @@ mod tests {
         for (at, f) in [("side", "s.txt"), ("into", "i.txt")] { g(&dir, &["switch", "-q", at]); put(&base, f, "x\n"); g(&dir, &["add", f]); g(&dir, &["-c", "core.hooksPath=none", "commit", "-qm", at]); }
         g(&dir, &["switch", "-q", "main"]);
         for (n, into) in [(3, "main"), (4, "into")] {
-            let r = merge_branch(&dir, "side", into, "main", false);
+            let r = short(&|| merge_branch(&dir, "side", into, "main", false));
             ended(n);
             if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(2)); }
             assert_eq!((r.is_ok(), log_of(&dir, into), st(&dir).files), (true, 2, vec![]), "a merge into {into}: {r:?}");
         }
-        PROGRAM.set(None); HOOK_SECS.set(None);
+        PROGRAM.set(None);
         let _ = std::fs::remove_dir_all(&base);
     }
     /// How many parents a branch's last commit has.
