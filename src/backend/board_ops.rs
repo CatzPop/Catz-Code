@@ -309,7 +309,7 @@ fn git_read(dir: &str, args: &[&str]) -> Option<String> {
 /// changed ones), and git's raw answer.
 fn git_state(dir: &str) -> Option<(crate::git::Status, String)> {
     let prefix = crate::git::locate(dir)?.prefix;
-    let raw = crate::git::look(std::path::Path::new(dir), &["--branch", "--no-renames", "--untracked-files=all"], |a| git_read(dir, a).ok_or_else(String::new)).ok()?;
+    let raw = crate::git::look(std::path::Path::new(dir), &["--branch", "--no-renames", "--untracked-files=all", "--", "."], |a| git_read(dir, a).ok_or_else(String::new)).ok()?;
     let mut status = crate::git::parse(&raw);
     status.prefix = prefix;
     Some((status, raw))
@@ -1835,6 +1835,7 @@ mod tests {
         git(&d, NEW, &["status"]);
         assert!(took(&nested).contains("clean") && took(&own).contains("fsmonitor"), "plain git walks into the trap");
         assert_eq!(uncommitted_in(p), ["src/b.rs"]);
+        write(&d, "loose.txt"); assert_eq!(git_state(d.join("src").to_str().unwrap()).unwrap().0.files, ["src/b.rs"], "only the project's own folder is read"); fs::remove_file(d.join("loose.txt")).unwrap();
         assert_eq!(GitFacts::read(p, START).unwrap().commits.len(), 3);
         assert_eq!((took(&nested), took(&own)), (String::new(), String::new()));
         // A partial clone that lacks something: git doesn't go and get it.

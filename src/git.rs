@@ -144,8 +144,10 @@ pub(crate) struct Links {
 /// `Links` of the repo `dir` is in. By where each git dir lies, not by what `.gitmodules` says: that comes with the repo.
 pub(crate) fn links(dir: &Path) -> Result<Links, String> {
     let Some(root) = dir.ancestors().find(|d| d.join(".git").exists()) else { return Ok(Links::default()) };
-    let mut l = Links { root: root.into(), ..Default::default() };
-    let own = own_dir(root);
+    // (Git passes over a `.git` folder that isn't a whole repo and takes the repo further out: then it says which.)
+    let whole = |g: &Path| std::fs::read_to_string(g.join("HEAD")).is_ok_and(|h| h.starts_with("ref: refs/") || (h.trim().len() >= 40 && h.trim().bytes().all(|b| b.is_ascii_hexdigit()))) && (g.join("commondir").is_file() || (g.join("objects").is_dir() && g.join("refs").is_dir()));
+    let root = if own_dir(root).is_some_and(|g| whole(&g)) { root.to_path_buf() } else { let mut c = git(&dir.to_string_lossy(), true); c.args(["rev-parse", "--show-toplevel"]); PathBuf::from(run(c, 10)?.trim()) };
+    let (mut l, own) = (Links { root: root.clone(), ..Default::default() }, own_dir(&root));
     // Nearly always there is none, and the index shows that without a git: no entry has the mode. (`link`: a part of it lies in another file.)
     if let Some(own) = &own {
         match std::fs::read(own.join("index")) {
@@ -162,7 +164,7 @@ pub(crate) fn links(dir: &Path) -> Result<Links, String> {
         let odd = p.contains('\u{FFFD}');
         if !odd && std::fs::symlink_metadata(sub.join(".git")).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)) { continue; } // not there, as git leaves it in a new checkout
         if odd || !modules.as_ref().is_some_and(|m| own_dir(&sub).and_then(|g| std::fs::canonicalize(g).ok()).is_some_and(|g| g != *m && g.starts_with(m))) { l.closed.push(p.into()); continue; }
-        match links(&sub)?.closed.as_slice() { [] => l.ours.push(p.into()), [x, ..] => l.closed.push(format!("{p} (it holds {p}/{x})")) }
+        match links(&sub).as_ref().map(|s| s.closed.as_slice()) { Ok([]) => l.ours.push(p.into()), Ok([x, ..]) => l.closed.push(format!("{p} (it holds {p}/{x})")), Err(_) => l.closed.push(format!("{p} (git can't read it)")) }
     }
     l.closed.dedup(); // (a conflict lists it up to three times)
     l.ours.dedup();
@@ -186,13 +188,15 @@ pub(crate) fn only(links: &[String]) -> Vec<String> { links.iter().map(|p| forma
 pub(crate) fn but(links: &[String]) -> Vec<String> { links.iter().map(|p| format!(":(top,exclude,literal){p}")).collect() }
 
 /// The records of `git status --porcelain=v2 -z <args>` in `dir`. `run` = git as the caller runs it, with `SAFE`. Git stays out of every repo inside
-/// this one, whatever `.gitmodules` says; then the user's own submodules are asked for by name.
+/// this one, whatever `.gitmodules` says; then the user's own submodules are asked for by name. One with nothing but new files in it is listed as
+/// new (it stops no switch, and no commit takes them), one git can't read as changed. `args` can end in `-- .`: only what is in `dir`.
 pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> {
-    let l = links(dir)?;
+    let mut l = links(dir)?;
+    let (args, scope) = args.split_at(args.iter().position(|a| *a == "--").unwrap_or(args.len()));
+    if !scope.is_empty() { let at = dir.strip_prefix(&l.root).map(|p| format!("{}/", low(&p.to_string_lossy()))).unwrap_or_default(); l.ours.retain(|p| at.len() < 2 || low(p).starts_with(&at)); }
     let ask = |calm: &[&str], end: &[&str]| run(&[calm, &["--no-optional-locks", "status", "--porcelain=v2", "-z"], args, end].concat());
-    let all = ask(&CALM, &[NESTED])?;
-    if l.ours.is_empty() && l.closed.is_empty() { return Ok(all); }
-    let hidden = if l.closed.is_empty() { vec![] } else { ignored(&l.root) };
+    let all = ask(&CALM, &[&[NESTED], scope].concat())?;
+    let hidden = std::cell::LazyCell::new(|| ignored(&l.root));
     let (mut out, mut kept) = (String::new(), std::collections::HashSet::new());
     for r in all.split_terminator('\0') {
         // `1 .M SC.. 160000 160000 160000 <id> <id> <path>`: a link whose commit moved.
@@ -205,10 +209,12 @@ pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<St
         out += r; out.push('\0');
     }
     if !l.ours.is_empty() {
-        let specs = only(&l.ours);
-        let end: Vec<&str> = std::iter::once("--").chain(specs.iter().map(String::as_str)).collect();
-        // (One in a conflict, or renamed, is in the list already.)
-        out.extend(ask(&[], &end)?.split_terminator('\0').filter(|r| r.starts_with("1 ") && !changes(r).iter().any(|c| kept.contains(&c.path))).map(|r| format!("{r}\0")));
+        let of = |links: &[String]| { let specs = only(links); ask(&[], &std::iter::once("--").chain(specs.iter().map(String::as_str)).collect::<Vec<_>>()) };
+        let theirs = of(&l.ours).unwrap_or_else(|_| l.ours.iter().map(|p| of(std::slice::from_ref(p)).unwrap_or_else(|_| format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0"))).collect());
+        for r in theirs.split_terminator('\0').filter(|r| r.starts_with("1 ")) {
+            let Some(c) = changes(r).pop().filter(|c| !kept.contains(&c.path)) else { continue }; // (one in a conflict, or renamed, is in the list already)
+            out += &if r.starts_with("1 .M S..U ") { format!("? {}\0", c.path) } else { format!("{r}\0") };
+        }
     }
     Ok(out)
 }
@@ -335,7 +341,7 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     if l.closed.is_empty() { let mut a = git(dir, false); a.args(["add", "-u"]); run(a, 60)?; }
     else {
         // `add -u` would look in every repo inside this one: the changed files by name.
-        let names: String = changes_now(dir)?.iter().filter(|c| !matches!(c.y, '.' | '?')).map(|c| format!("{}\0", c.path)).collect();
+        let names: String = changes_now(dir)?.iter().filter(|c| !matches!(c.y, '.' | '?')).flat_map(|c| [Some(&c.path), c.from.as_ref().filter(|_| c.y == 'R')]).flatten().map(|p| format!("{p}\0")).collect();
         let mut a = git(&l.root.to_string_lossy(), false); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
         run_in(a, Some(names), 60)?;
     }
@@ -993,8 +999,16 @@ mod tests {
         by_hand(&dir, &["config", "submodule.Lib.ignore", "dirty"]); assert!(files().is_empty());
         by_hand(&lib, &["commit", "-qam", "more"]); assert_eq!(files(), ["lib"]);
         by_hand(&dir, &["config", "submodule.Lib.ignore", "all"]); assert!(files().is_empty());
+        // Its folder gone: not listed either, as the project wants it. Git can't read it: that isn't "no changes", and the rest is still listed.
+        std::fs::rename(&lib, base.join("aside")).unwrap(); assert!(files().is_empty()); std::fs::rename(base.join("aside"), &lib).unwrap();
         by_hand(&dir, &["config", "--unset", "submodule.Lib.ignore"]);
+        let index = dir.join(".git/modules/Lib/index"); let was = std::fs::read(&index).unwrap();
+        std::fs::write(&index, &was[..was.len() / 2]).unwrap(); std::fs::write(dir.join("a.rs"), "edited\n").unwrap();
+        assert_eq!(files(), ["a.rs", "lib"]);
+        std::fs::write(&index, was).unwrap(); by_hand(&dir, &["checkout", "-q", "--", "a.rs"]);
         commit_tracked(&d, "moved", &[], &[]).unwrap(); assert!(files().is_empty());
+        std::fs::write(lib.join("built.o"), "x").unwrap();
+        let s = status(&d, &locate(&d).unwrap()).unwrap(); assert_eq!((s.files.clone(), s.tracked()), (vec!["lib".to_string()], 0), "only new files in it: no switch is stopped");
         switch(&d, "side", false).unwrap(); assert_eq!(files(), ["lib"], "its folder stays on the newer commit");
         by_hand(&dir, &["submodule", "--quiet", "update"]); switch(&d, "main", false).unwrap(); by_hand(&dir, &["submodule", "--quiet", "update"]);
         merge_branch(&d, "side", "main", "main", false).unwrap();
@@ -1039,6 +1053,16 @@ mod tests {
             let _ = merge_branch(&d, "side", "main", "main", false); let _ = switch(&d, "side", false); assert_eq!(took(&ran), "", "merge and switch: {door}");
             by_hand(&dir, &["switch", "-qf", "main"]);
         }
+        // A project in a folder of the repo, with a `.git` that git passes over; a rename that is only half staged.
+        by_hand(&dir, &["config", "submodule.got.ignore", "none"]);
+        std::fs::create_dir_all(dir.join("sub/.git")).unwrap(); std::fs::write(dir.join("sub/old.txt"), "some\nlines\nthat stay\n").unwrap();
+        by_hand(&dir, &["add", "sub/old.txt"]); by_hand(&dir, &["commit", "-qm", "sub"]);
+        std::fs::rename(dir.join("sub/old.txt"), dir.join("sub/new.txt")).unwrap(); by_hand(&dir, &["add", "-N", "sub/new.txt"]);
+        let sub = dir.join("sub").to_string_lossy().into_owned();
+        took(&ran); commit_tracked(&sub, "renamed", &["sub/new.txt".into()], &[]).unwrap(); assert!(switch(&sub, "side", false).is_err()); assert_eq!(took(&ran), "");
+        let o = Command::new("git").arg("-C").arg(&dir).args(["ls-tree", "-r", "--name-only", "HEAD", "sub"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "sub/new.txt");
+        by_hand(&dir, &["config", "--unset", "submodule.got.ignore"]);
         // One inside a real submodule: git would go through that one.
         let lib = add_submodule(&dir, "lib");
         let deep = nested_trap(&lib, "deep"); list_nested(&lib, "deep");
