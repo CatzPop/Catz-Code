@@ -1,6 +1,6 @@
 //! Git state of a project folder for the home tree's git line (mockups/git-designs.html #2): branch, changed files, commits to push / pull.
 //! `parse` is pure; everything else runs git and waits: backend threads only, never the UI thread. Every call hides its console window and
-//! has a timeout. Reading never takes `index.lock` (`--no-optional-locks`), so it can't make a chat's own git command fail.
+//! has a timeout, but for those that commit (`NO_LIMIT`). Reading never takes `index.lock` (`--no-optional-locks`), so it can't make a chat's own git command fail.
 //! The background calls (`silent`) can't ask for a password in any way; the ones the user clicked may show git's own sign-in window.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -257,7 +257,8 @@ fn ignored(root: &Path) -> Vec<String> {
 fn run_or_none(c: Command) -> String { run(c, 10).unwrap_or_default() }
 
 fn git(dir: &str, silent: bool) -> Command {
-    let mut c = Command::new("git");
+    #[cfg(not(test))] let mut c = Command::new("git");
+    #[cfg(test)] let mut c = Command::new(tests::PROGRAM.with_borrow(|p| p.clone().unwrap_or("git".into())));
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(if silent { &SAFE } else { safe(Path::new(dir)) });
     if !silent { c.args(CALM); }
@@ -268,11 +269,21 @@ fn git(dir: &str, silent: bool) -> Command {
 /// How long a git call may take. On a busy PC git can take longer than the app would wait, and that must not decide a test.
 pub(crate) fn limit(secs: u64) -> u64 { if cfg!(test) { 600 } else { secs } }
 
+/// For a git that makes a commit: it can run the user's hooks, and those take as long as they take. Stopping it isn't possible from here: on Windows
+/// the program we start is a small one (`Git\cmd\git.exe`) that starts the real git, which goes on alone. With its index taken away it then commits
+/// an empty tree, and a merge that was called undone still comes. Ending the hook too could lose edits it has set aside. So it is waited for, and
+/// the Git pane says so (`Backend::git_busy`).
+const NO_LIMIT: u64 = crate::util::NO_LIMIT;
+
 /// Run git; Ok(stdout) or Err(what git said, one short text).
 fn run(c: Command, secs: u64) -> Result<String, String> { run_in(c, None, secs) }
 fn run_in(mut c: Command, stdin: Option<String>, secs: u64) -> Result<String, String> {
-    match crate::util::run_timeout(c_take(&mut c), stdin, limit(secs)) {
+    #[cfg(test)] let short = tests::HOOK_SECS.get().filter(|_| c.get_args().any(|a| a == "commit" || a == "merge"));
+    #[cfg(not(test))] let short = None;
+    match crate::util::run_timeout(c_take(&mut c), stdin, if secs == NO_LIMIT { secs } else { short.unwrap_or(limit(secs)) }) {
         Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
+        // (See `NO_LIMIT`: it may still finish.)
+        Some((false, _, err)) if err == b"timed out" => Err("git took too long, and may still be working on it. Look again in a moment".into()),
         Some((false, out, err)) => { let e = String::from_utf8_lossy(&err); let e = if e.trim().is_empty() { String::from_utf8_lossy(&out).into_owned() } else { e.into_owned() }; Err(e.trim().to_string()) }
         None => Err("git didn't answer (not installed, or it timed out)".into()),
     }
@@ -332,11 +343,13 @@ pub fn split_folders(dir: &str, st: &mut Status, touched: &[String]) {
     st.files.append(&mut out);
 }
 
+/// No clean-up by git after this command.
+const NO_CLEAN_UP: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 /// Update what is known about the remote (never touches the working tree or the local branch). `silent`: it may not ask for anything.
 /// Not of the repos inside this one: git would fetch those with the programs of their own config.
 pub fn fetch(dir: &str, silent: bool) -> Result<(), String> {
     let mut c = git(dir, silent);
-    c.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-recurse-submodules"]);
+    c.args(NO_CLEAN_UP).args(["fetch", "--quiet", "--no-recurse-submodules"]);
     c.env_remove(NO_LAZY_FETCH.0); // it talks to the remote anyway, and in a partial clone it may need an object from there
     run(c, 90).map(|_| ())
 }
@@ -376,7 +389,7 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     something_staged(dir, None)?;
     let mut c = git(dir, false); c.args(["commit", "-m", msg]);
     // Refused (by a hook, say): the new files are as new as before.
-    if let Err(e) = run(c, 120) { if !found.is_empty() { let _ = unstage(dir, &found); } return Err(e); }
+    if let Err(e) = run(c, NO_LIMIT) { if !found.is_empty() { let _ = unstage(dir, &found); } return Err(e); }
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
@@ -492,16 +505,20 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
     let torn: Vec<&str> = all.iter().filter(|c| c.is('u')).map(|c| c.path.as_str()).collect();
     if repo.has("MERGE_HEAD") || repo.has("CHERRY_PICK_HEAD") { return Err(format!("A merge is being finished, and its commit takes every changed file git tracks: {}tick them all", if torn.is_empty() { String::new() } else { format!("resolve the conflicts in {}, then ", torn.join(", ")) })); }
     if !torn.is_empty() { return Err(format!("Resolve the conflicts first in {}", torn.join(", "))); }
-    let (mut gone, mut there, mut others): (Vec<&str>, Vec<&str>, Vec<&str>) = (vec![], vec![], vec![]);
+    let (mut gone, mut there, mut staged, mut others): (Vec<&str>, Vec<&str>, Vec<&str>, Vec<&str>) = (vec![], vec![], vec![], vec![]);
     for c in &all {
         // (Taken out of git but still on disk, a file is listed twice under one name: as deleted, ticked, and as new, not ticked.)
         let (yes, no) = (named(&c.path, paths), named(&c.path, out));
         let old = c.from.as_deref().filter(|_| c.is('R'));
         if yes.is_none() || yes < no || (yes == no && c.is('?')) { if !c.is('?') { others.push(&c.path); others.extend(old); } continue; }
-        if c.y == 'D' || (c.x == 'D' && c.y == '.') { gone.push(&c.path); } else { there.push(c.path.trim_end_matches('/')); } // (`/`: a repo in the repo)
+        if c.y == 'D' || (c.x == 'D' && c.y == '.') { gone.push(&c.path); }
+        // In the index as it is to be. Not read from the disk again: there it can be missing without being deleted (a sparse checkout, or the
+        // user told git not to look: `--skip-worktree`, `--assume-unchanged`), and it would go out of the commit.
+        else if c.y == '.' { staged.push(&c.path); }
+        else { there.push(c.path.trim_end_matches('/')); } // (`/`: a repo in the repo)
         gone.extend(old);
     }
-    if gone.is_empty() && there.is_empty() { return Err("None of the ticked files has changes any more".into()); }
+    if gone.is_empty() && there.is_empty() && staged.is_empty() { return Err("None of the ticked files has changes any more".into()); }
     let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = git(&top, false); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
     let list = |names: &[&str]| Some(names.iter().map(|n| format!("{n}\0")).collect::<String>());
     const RESET: [&str; 4] = ["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"];
@@ -517,8 +534,9 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
     let after = lock.copy("after")?;
     stage(&after)?;
     something_staged(&top, Some(&index.0))?;
-    step(&index, &["commit", "-m", msg], None, 120)?;
-    let done: Vec<&str> = gone.iter().chain(&there).copied().collect(); // (as committed: a hook can have changed them)
+    // (A clean-up would go by this index, and delete what is staged of the others when that is old enough.)
+    step(&index, &[&NO_CLEAN_UP[..], &["commit", "-m", msg]].concat(), None, NO_LIMIT)?;
+    let done: Vec<&str> = gone.iter().chain(&there).chain(&staged).copied().collect(); // (as committed: a hook can have changed them)
     step(&after, &RESET, Some(specs(&done)), 60).and_then(|_| lock.put(&after)).map_err(|e| format!("Committed, but git still lists the files as staged: {e}"))?;
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
@@ -623,7 +641,7 @@ pub fn pull(dir: &str) -> Result<(), String> {
     fetch(dir, false)?;
     stay_out(Path::new(dir), "merge")?;
     let mut c = git(dir, false); c.args(["merge", "--ff-only", "@{u}"]);
-    run(c, 120).map(|_| ())
+    run(c, NO_LIMIT).map(|_| ())
 }
 
 /// Fetch, then merge the remote branch into the local one (a merge commit). On a conflict the merge is undone and the error says so.
@@ -643,7 +661,7 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
         let holds = |newer: &str, older: &str| { let mut f = git(dir, true); f.args(["merge-base", "--is-ancestor", older, newer]); run(f, 30).is_ok() };
         if !holds(from, "HEAD") && !holds("HEAD", from) { get_files_for_merge(dir, from)?; c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1); }
     }
-    let Err(e) = run(c, 120) else { return Ok(()) };
+    let Err(e) = run(c, NO_LIMIT) else { return Ok(()) };
     let mut a = git(dir, false); a.args(["merge", "--abort"]);
     // (No merge to undo, yet git can have taken files away before it missed one.)
     if run(a, 30).is_err() && e.contains("lazy fetching disabled") { return Err("The merge stopped: this partial clone lacks a file for it. Look at the list of changes before you commit, and do the merge by hand in a terminal".into()); }
@@ -785,7 +803,7 @@ pub fn merge_branch(dir: &str, from: &str, into: &str, current: &str, push_after
         return Err(if e.contains("already") { format!("{into} is open in another folder (a worktree), so it can't be merged into from here") } else { format!("Couldn't make a side copy of {into}: {}", e.lines().next().unwrap_or("")) });
     }
     let mut c = git(&t, false); c.args(["merge", "--no-edit", from]);
-    let r = match run(c, 120) { Ok(_) => Ok(tail(&t)), Err(e) => { let mut a = git(&t, false); a.args(["merge", "--abort"]); let _ = run(a, 30); Err(conflict(&e)) } };
+    let r = match run(c, NO_LIMIT) { Ok(_) => Ok(tail(&t)), Err(e) => { let mut a = git(&t, false); a.args(["merge", "--abort"]); let _ = run(a, 30); Err(conflict(&e)) } };
     // The side copy is ours alone: remove it (forced only if git still finds something in it), then forget it.
     let mut rm = git(dir, false); rm.args(["worktree", "remove", &t]);
     if run(rm, 60).is_err() { let mut f = git(dir, false); f.args(["worktree", "remove", "--force", &t]); let _ = run(f, 60); }
@@ -935,6 +953,98 @@ pub(crate) fn lose_blob(dir: &Path, file: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The git this test's calls start, in place of the one in the PATH.
+        pub(super) static PROGRAM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        /// The limit of this test's commits and merges, where they have one.
+        pub(super) static HOOK_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+    /// The git the app gets from the PATH on Windows: a program that starts the real one, which outlives it. (In Git Bash the PATH has the real one.)
+    fn wrapper() -> Option<PathBuf> {
+        let o = Command::new("git").arg("--exec-path").output().unwrap();
+        Path::new(String::from_utf8_lossy(&o.stdout).trim()).ancestors().map(|d| d.join("cmd/git.exe")).find(|p| p.is_file())
+    }
+
+    /// A hook that takes longer than the app would wait. Stopped there, the real git went on without its index and committed an empty tree, and a
+    /// merge that was called undone was made after all.
+    #[test]
+    fn a_slow_hook_is_waited_for() {
+        PROGRAM.set(wrapper()); HOOK_SECS.set(Some(1));
+        let (base, dir) = repo_of("slow-hook", &["a.txt", "b.txt", "c.txt"]);
+        for h in ["pre-commit", "pre-merge-commit"] {
+            put(&base, &format!(".git/hooks/{h}"), &format!("#!/bin/sh\nsleep 3\necho x >> '{}/.git/hook-ended'\n", dir.replace('\\', "/")));
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(base.join(".git/hooks").join(h), std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        }
+        // (What a git that was given up on does, it has done a moment after its hook ended.)
+        let ended = |n: usize| { for _ in 0..600 { if std::fs::read_to_string(base.join(".git/hook-ended")).is_ok_and(|t| t.lines().count() >= n) { return; } std::thread::sleep(std::time::Duration::from_millis(100)); } panic!("the hook never ran") };
+        let tree = || g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]).lines().map(String::from).collect::<Vec<_>>();
+        put(&base, "a.txt", "edited\n"); put(&base, "b.txt", "edited\n");
+        let r = commit_paths(&dir, "part", &v(&["a.txt"]), &v(&["b.txt"]));
+        ended(1);
+        if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(2)); }
+        assert_eq!((r.is_ok(), tree(), st(&dir).files), (true, v(&["a.txt", "b.txt", "c.txt"]), v(&["b.txt"])), "a partial commit: {r:?}");
+        put(&base, "new.txt", "x\n");
+        let r = commit_tracked(&dir, "all", &v(&["new.txt"]), &[]);
+        ended(2);
+        if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(2)); }
+        assert_eq!((r.is_ok(), tree(), st(&dir).files), (true, v(&["a.txt", "b.txt", "c.txt", "new.txt"]), vec![]), "a commit of everything: {r:?}");
+        // Both sides moved: in the project's folder, then in a side copy.
+        g(&dir, &["branch", "side", "HEAD~1"]); g(&dir, &["branch", "into", "HEAD~1"]);
+        for (at, f) in [("side", "s.txt"), ("into", "i.txt")] { g(&dir, &["switch", "-q", at]); put(&base, f, "x\n"); g(&dir, &["add", f]); g(&dir, &["-c", "core.hooksPath=none", "commit", "-qm", at]); }
+        g(&dir, &["switch", "-q", "main"]);
+        for (n, into) in [(3, "main"), (4, "into")] {
+            let r = merge_branch(&dir, "side", into, "main", false);
+            ended(n);
+            if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(2)); }
+            assert_eq!((r.is_ok(), log_of(&dir, into), st(&dir).files), (true, 2, vec![]), "a merge into {into}: {r:?}");
+        }
+        PROGRAM.set(None); HOOK_SECS.set(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// How many parents a branch's last commit has.
+    fn log_of(dir: &str, branch: &str) -> usize { g(dir, &["log", "-1", "--format=%P", branch]).split_whitespace().count() }
+
+    /// A ticked file with a staged change that isn't on the disk because the user told git not to look there: it goes as it is staged.
+    #[test]
+    fn a_ticked_file_that_isnt_checked_out_stays() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let (base, dir) = repo_of(&format!("flag{flag}"), &["a.txt", "b.txt", "c.txt"]);
+            put(&base, "c.txt", "newer\n"); g(&dir, &["commit", "-qam", "newer"]);
+            g(&dir, &["update-index", flag, "c.txt"]); std::fs::remove_file(base.join("c.txt")).unwrap();
+            undo_last(&dir, false).unwrap();
+            put(&base, "a.txt", "edited\n"); put(&base, "b.txt", "edited\n");
+            assert_eq!(st(&dir).files, ["a.txt", "b.txt", "c.txt"]);
+            commit_paths(&dir, "again", &v(&["b.txt", "c.txt"]), &v(&["a.txt"])).unwrap();
+            assert_eq!((last(&dir), g(&dir, &["show", "HEAD:c.txt"]), st(&dir).files), (v(&["b.txt", "c.txt"]), "newer\n".to_string(), v(&["a.txt"])), "{flag}");
+            // Unticked, it stays staged.
+            undo_last(&dir, false).unwrap();
+            commit_paths(&dir, "without", &v(&["b.txt"]), &v(&["a.txt", "c.txt"])).unwrap();
+            assert_eq!((last(&dir), g(&dir, &["show", ":c.txt"]), g(&dir, &["show", "HEAD:c.txt"]).lines().count()), (v(&["b.txt"]), "newer\n".to_string(), 3), "{flag}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// Git cleans up after a commit now and then, by the index it is told of: in a partial commit that is a copy without what is staged of the others.
+    #[test]
+    fn a_partial_commit_cleans_nothing_up() {
+        let (base, dir) = repo_of("clean-up", &["a.txt", "b.txt"]);
+        for (k, val) in [("maintenance.strategy", "gc"), ("gc.auto", "1"), ("gc.autoDetach", "false"), ("maintenance.autoDetach", "false")] { g(&dir, &["config", k, val]); }
+        put(&base, "b.txt", "staged long ago\n"); g(&dir, &["add", "b.txt"]); put(&base, "b.txt", "later\n");
+        // Two loose objects in the one folder by which git guesses their number.
+        for t in ["x163", "x453"] { put(&base, ".git/loose", t); g(&dir, &["hash-object", "-w", "--no-filters", ".git/loose"]); }
+        assert_eq!(std::fs::read_dir(base.join(".git/objects/17")).unwrap().count(), 2);
+        let id = g(&dir, &["rev-parse", ":b.txt"]); let id = id.trim();
+        let f = base.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let mut perm = std::fs::metadata(&f).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)] perm.set_readonly(false);
+        std::fs::set_permissions(&f, perm).unwrap();
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(20 * 86400)).unwrap();
+        put(&base, "a.txt", "edited\n");
+        commit_paths(&dir, "part", &v(&["a.txt"]), &v(&["b.txt"])).unwrap();
+        assert_eq!(g(&dir, &["show", ":b.txt"]), "staged long ago\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_repos_config_starts_no_program() {

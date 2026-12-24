@@ -23,7 +23,7 @@ mod terms;
 pub use state::*;
 pub use store::*;
 pub use chats::closed_text;
-pub use gitops::GitOp;
+pub use gitops::{busy_say, GitOp};
 
 /// Backend wakes of the window so far, per call site (file name, line): `main.rs`'s frames log prints the ones of each period.
 pub static WAKES: Mutex<std::collections::BTreeMap<(&'static str, u32), u64>> = Mutex::new(std::collections::BTreeMap::new());
@@ -490,7 +490,7 @@ pub struct Backend {
     git_repos: Mutex<HashMap<String, (Instant, Option<crate::git::Repo>)>>,
     /// When a background fetch of a project was last tried, and the git action running on a project right now.
     git_tried: Mutex<HashMap<String, Instant>>,
-    git_busy: Mutex<HashMap<String, &'static str>>,
+    git_busy: Mutex<HashMap<String, (&'static str, Instant)>>,
     /// The `git diff` asked for with `request_diff`: (chat id, text; None while git runs).
     pub chat_diff: Mutex<Option<(String, Option<String>)>>,
     /// Chats kept until deleted (`kept-chats.json`).

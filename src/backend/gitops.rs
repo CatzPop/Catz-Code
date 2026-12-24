@@ -120,8 +120,8 @@ impl Backend {
         self.git_publish(move |m| { match s { Some(s) => { m.insert(p, s); } None => { m.remove(&p); } } });
     }
 
-    /// What is running on this project's repo right now ("Pushing…"), for the Git pane.
-    pub fn git_busy(&self, project: &str) -> Option<&'static str> { self.git_busy.lock().unwrap().get(project).copied() }
+    /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.
+    pub fn git_busy(&self, project: &str) -> Option<&'static str> { self.git_busy.lock().unwrap().get(project).map(|(label, since)| busy_say(label, since.elapsed())) }
 
     /// The Git pane's per-file marks and line counts for a project (the last read; None until the first one is done). Starts a new read
     /// on a thread when the changed files differ from the last read or it is older than `DETAIL_MAX_AGE`. Call every frame the pane is open.
@@ -303,7 +303,7 @@ impl Backend {
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
-        { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
+        { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), (label, Instant::now())); }
         self.wake();
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
@@ -313,6 +313,17 @@ impl Backend {
             me.wake();
             match r { Ok(t) => me.toast(clip(&t, 120), false), Err(e) => me.toast(clip(&format!("git: {e}"), 300), true) }
         });
+    }
+}
+
+/// A commit or a merge waits for the user's hooks without a limit (`git::NO_LIMIT`): one that takes long says what it may be waiting for.
+pub fn busy_say(label: &'static str, since: Duration) -> &'static str {
+    if since < Duration::from_secs(20) { return label; }
+    match label {
+        "Committing…" => "Committing… (a git hook may still be running)",
+        "Merging…" => "Merging… (a git hook may still be running)",
+        "Pulling…" => "Pulling… (a git hook may still be running)",
+        l => l,
     }
 }
 

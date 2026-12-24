@@ -571,8 +571,12 @@ pub fn drain_child(child: &mut std::process::Child, pipes: Vec<Box<dyn OutPipe>>
 /// What `run_timeout` gives as stderr (with "it failed") for a command whose output couldn't be read to the end, whatever it exited with.
 pub const CUT_SHORT: &[u8] = b"its output couldn't be read to the end";
 
+/// `run_timeout` without a deadline: it waits until the command ends.
+pub const NO_LIMIT: u64 = u64::MAX;
+
 /// Run a command with a deadline (kills it if it hangs). Returns (success, stdout, stderr). Success = it exited with 0 and this is all it
 /// wrote. Stopped at the deadline: stderr is "timed out". Output that was cut: stderr is `CUT_SHORT`.
+/// Only the process started here is stopped, not what that one started: the git in the PATH on Windows is such a one, and the real git goes on.
 pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, secs: u64) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -583,8 +587,8 @@ pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, s
     if let (Some(data), Some(mut si)) = (stdin_data, child.stdin.take()) { let _ = si.write_all(data.as_bytes()); }
     let pipes: Vec<Box<dyn OutPipe>> = vec![Box::new(child.stdout.take()?), Box::new(child.stderr.take()?)];
     let (mut out, mut err) = (vec![], vec![]);
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    let (status, whole) = drain_child(&mut child, pipes, || Instant::now() >= deadline, |c| { let _ = c.kill(); let _ = c.wait(); },
+    let deadline = Instant::now().checked_add(Duration::from_secs(secs)); // (None: `NO_LIMIT`)
+    let (status, whole) = drain_child(&mut child, pipes, || deadline.is_some_and(|d| Instant::now() >= d), |c| { let _ = c.kill(); let _ = c.wait(); },
         |i, b| if i == 0 { out.extend_from_slice(b) } else { err.extend_from_slice(b) });
     Some(match status {
         None => (false, out, b"timed out".to_vec()),

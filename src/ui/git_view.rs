@@ -392,7 +392,7 @@ impl Ui {
         };
         if !demo { ui.ctx().request_repaint_after(Duration::from_secs(3)); self.b.git_watch(&project); }
         let now = now_ms();
-        let busy = if demo { None } else { self.b.git_busy(&project) };
+        let busy = if demo { (self.demo.as_deref() == Some("git-busy")).then(|| crate::backend::busy_say("Committing…", Duration::from_secs(60))) } else { self.b.git_busy(&project) };
         let idle = busy.is_none();
         if let Some((before, seen)) = &mut self.git.committing {
             if busy.is_some() { *seen = true; }
@@ -418,7 +418,7 @@ impl Ui {
 
         // Keep the tick set to files that are still changed, and the pick on one of them.
         if let Some(new) = self.b.git_undone_take(&project) { self.git.awaited.extend(new.into_iter().map(|f| (project.clone(), f, Instant::now()))); }
-        if busy == Some("Committing…") { let pfx = tkey(&project, ""); for (_, at) in self.git.spent.iter_mut().filter(|(k, _)| k.starts_with(&pfx)) { *at = Instant::now(); } }
+        if busy.is_some_and(|b| b.starts_with("Committing…")) { let pfx = tkey(&project, ""); for (_, at) in self.git.spent.iter_mut().filter(|(k, _)| k.starts_with(&pfx)) { *at = Instant::now(); } }
         self.git.follow(&project, &st);
         if !self.git.pick.as_ref().is_some_and(|(p, f)| *p == project && st.files.contains(f)) { self.git.pick = None; }
         if self.git.commit.as_ref().is_some_and(|(p, sha)| *p != project || log.as_ref().is_some_and(|l| !l.iter().any(|c| c.sha == *sha))) { self.git.commit = None; }
