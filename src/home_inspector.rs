@@ -1381,6 +1381,14 @@ mod tests {
         p.frame(vec![]); // `read_response` is one frame behind
         assert!(p.live("Working now", "Resume downloads").contains(at));
         assert_eq!(p.frame(vec![PageRig::button(at, false)]), []);
+        // Pressed on a chat's row; it starts to need you, and "Your turn" grows a row above, which moves the whole list down.
+        let at = on_text(p.live("Working now", "Resume downloads"));
+        p.frame(vec![egui::Event::PointerMoved(at)]);
+        p.frame(vec![PageRig::button(at, true)]);
+        sess(&mut p.snap, "Resume downloads").level = Level::You;
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert_eq!(p.frame(vec![PageRig::button(at, false)]), []);
     }
 
     #[test]
