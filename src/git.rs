@@ -176,7 +176,7 @@ impl Links {
     }
 }
 /// `Links` of the repo `dir` is in. Not by what `.gitmodules` says: that comes with the repo.
-pub(crate) fn links(dir: &Path) -> Result<Links, String> { crate::trust::check(dir)?; links_in(dir) }
+pub(crate) fn links(dir: &Path) -> Result<Links, String> { #[cfg(test)] tests::LOOKS.set(tests::LOOKS.get() + 1); crate::trust::check(dir)?; links_in(dir) }
 /// (Also for the user's own submodules in there, which have a `.git` of their own.)
 fn links_in(dir: &Path) -> Result<Links, String> {
     let Some(root) = top_of(dir)? else { return Ok(Links::default()) };
@@ -289,7 +289,7 @@ fn look_with(mut l: Links, dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> R
         kept.extend(changes(r).into_iter().map(|c| c.path));
         out += r; out.push('\0');
     }
-    for p in l.unread.iter().filter(|p| !kept.contains(*p)) { out += &unanswered(p); }
+    for p in l.unread.iter().filter(|p| !kept.contains(*p) && !hidden.contains(p)) { out += &unanswered(p); }
     if !l.ours.is_empty() {
         let of = |links: &[String]| { let specs = only(links); ask(&[], &std::iter::once("--").chain(specs.iter().map(String::as_str)).collect::<Vec<_>>()) };
         for r in at_once_or_each(&l.ours, limit(20), of).split_terminator('\0').filter(|r| r.starts_with("1 ")) {
@@ -357,6 +357,7 @@ fn run(c: Git, secs: u64) -> Result<String, String> { run_in(c, None, secs) }
 fn run_in(c: Git, stdin: Option<String>, secs: u64) -> Result<String, String> {
     if let Some(why) = c.off { return Err(why); }
     let c = c.c;
+    #[cfg(test)] if tests::MUTE.get().is_some_and(|m| c.get_args().any(|a| a == m)) { return Err("no answer".into()); }
     #[cfg(test)] let short = tests::HOOK_SECS.get().filter(|_| c.get_args().any(|a| a == "commit" || a == "merge"));
     #[cfg(not(test))] let short = None;
     match crate::util::run_timeout(c, stdin, if secs == NO_LIMIT { secs } else { short.unwrap_or(limit(secs)) }) {
@@ -831,8 +832,9 @@ fn tracked_changes(dir: &str) -> Option<usize> {
 /// Refused while tracked files have changes (they would move along, or block halfway).
 pub fn switch(dir: &str, name: &str, remote: bool) -> Result<(), String> {
     no_option(name)?;
-    match tracked_changes(dir) { Some(0) => {} Some(n) => return Err(format!("{n} changed file(s) aren't committed; commit them first, then switch")), None => return Err("git couldn't read the folder's state".into()) }
+    // (First: a submodule git can't read counts as changed, and no commit takes that away.)
     stay_out(Path::new(dir), "switch")?;
+    match tracked_changes(dir) { Some(0) => {} Some(n) => return Err(format!("{n} changed file(s) aren't committed; commit them first, then switch")), None => return Err("git couldn't read the folder's state".into()) }
     let mut c = git(dir, false);
     c.args(["switch", "--quiet"]); // (else it ends with a list of the changes, by the `.gitmodules` of the branch it went to)
     if remote { c.args(["--track", name]); } else { c.arg(name); }
@@ -1055,6 +1057,10 @@ mod tests {
         pub(super) static PROGRAM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         /// The limit of this test's commits and merges, where they have one.
         pub(super) static HOOK_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        /// A call of this test's with this argument gets no answer.
+        pub(super) static MUTE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+        /// How often this test asked for `links`.
+        pub(super) static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     /// The git the app gets from the PATH on Windows: a program that starts the real one, which outlives it. (In Git Bash the PATH has the real one.)
     fn wrapper() -> Option<PathBuf> {
@@ -1431,6 +1437,53 @@ mod tests {
         let s = st(&d);
         assert_eq!((s.closed, s.strangers, s.files), (v(&["lib (git can't read it)"]), vec![], v(&["lib"])));
         assert_eq!(tracked_changes(&d), Some(1));
+        // No commit takes that entry away, so nothing asks for one: what stands in the way is said instead.
+        by_hand(&dir, &["branch", "other"]);
+        let e = switch(&d, "other", false).unwrap_err(); assert!(e.contains("lib (git can't read it)") && e.contains("by hand"), "{e}");
+        let e = crate::worktree::merge_as(&dir, 1, "1").unwrap_err(); assert!(e.contains("doesn't exist"), "{e}");
+        by_hand(&dir, &["branch", "board/1"]);
+        let e = crate::worktree::merge_as(&dir, 1, "1").unwrap_err(); assert!(e.contains("lib (git can't read it)") && e.contains("by hand"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The project's own config gives no answer, so nobody can tell whose the submodules are: closed, listed as changed, and no yes is offered.
+    #[test]
+    fn a_config_that_gives_no_answer_closes_the_submodules() {
+        let (base, dir, d) = small_repo("mute");
+        add_submodule(&dir, "lib"); add_submodule(&dir, "two");
+        MUTE.set(Some(r"^submodule\..*\.url$"));
+        assert!(submodules(&dir).is_err());
+        let s = st(&d);
+        assert_eq!((s.closed, s.strangers, s.files), (v(&["lib (git can't read it)", "two (git can't read it)"]), vec![], v(&["lib", "two"])));
+        MUTE.set(None);
+        let s = st(&d); assert_eq!((s.closed, s.files), (vec![], vec![]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `ignore = all` holds for a submodule git can't read too, and one with a staged commit is in the list once.
+    #[test]
+    fn an_ignored_submodule_git_cant_read_isnt_listed_twice() {
+        let (base, dir, d) = small_repo("ignored");
+        let lib = add_submodule(&dir, "lib");
+        by_hand(&dir, &["config", "submodule.lib.ignore", "all"]);
+        let unread = |on: bool| by_hand(&dir, &["config", "-f", ".git/modules/lib/config", "core.repositoryFormatVersion", if on { "99" } else { "0" }]);
+        unread(true);
+        let s = st(&d); assert_eq!((s.closed, s.files), (v(&["lib (git can't read it)"]), vec![]));
+        unread(false);
+        by_hand(&lib, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "more"]); by_hand(&dir, &["add", "-f", "lib"]);
+        unread(true);
+        assert_eq!(st(&d).files, ["lib"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Each poll of a project looks its submodules up once (that starts several gits).
+    #[test]
+    fn a_status_looks_the_submodules_up_once() {
+        let (base, dir, d) = small_repo("once");
+        add_submodule(&dir, "lib");
+        let repo = locate(&d).unwrap();
+        LOOKS.set(0); status(&d, &repo).unwrap();
+        assert_eq!(LOOKS.get(), 1);
         let _ = std::fs::remove_dir_all(&base);
     }
 

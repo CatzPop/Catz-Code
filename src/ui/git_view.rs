@@ -94,7 +94,7 @@ fn closed_say(st: &Status) -> Option<String> {
 fn trust_buttons(ui: &mut egui::Ui, project: &str, st: &Status) -> Option<String> {
     let mut hit = None;
     if st.strangers.is_empty() { return None; }
-    let tip = |s: &crate::git::Stranger| format!("{}\nGit then looks for changes in there too, and the repository's settings can start programs on this PC. Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else, look at its settings first{}", s.folder, if s.config.is_empty() { String::new() } else { format!(": {} (a config.worktree beside it, and files an [include] in it names, count too)", s.config) });
+    let tip = |s: &crate::git::Stranger| format!("{}\nGit then looks for changes in there too, and the repository's settings can start programs on this PC. Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else, look at its settings first{}", s.folder, if s.config.is_empty() { String::new() } else { format!(": {} (a config.worktree beside it or in the folder its .git file names, and files an [include] names, count too)", s.config) });
     let (first, more) = st.strangers.split_at(st.strangers.len().min(3));
     ui.horizontal_wrapped(|ui| {
         for s in first { if button(ui, &format!("I trust {}", s.name), Btn::Normal, true).on_hover_text(tip(s)).clicked() { hit = Some(s.folder.clone()); } }
@@ -107,13 +107,28 @@ fn trust_buttons(ui: &mut egui::Ui, project: &str, st: &Status) -> Option<String
     });
     hit
 }
+/// Changes a commit takes out of the way of a merge or a switch. Not where git is kept out of a repo inside this one: that stops both anyway
+/// (`git::stay_out`), and one git can't read stays in the list after every commit.
+fn commit_first(s: &Status) -> bool { s.tracked() > 0 && s.closed.is_empty() }
+/// Why the branch can't be switched now: a repo inside the project that git is kept out of, chats working in it, tracked files not committed.
+fn switch_lock(st: &Status, busy_chats: usize) -> Option<String> {
+    if !st.closed.is_empty() { return Some(format!("{} inside this project, and git could start programs named in the settings there. Switch by hand in a terminal.", crate::git::closed_are(&st.closed))); }
+    let chats = if busy_chats == 1 { "A chat is".to_string() } else { format!("{busy_chats} chats are") };
+    let files = if st.tracked() == 1 { "1 file isn't".to_string() } else { format!("{} files aren't", st.tracked()) };
+    match (busy_chats, st.tracked()) {
+        (0, 0) => None,
+        (c, 0) => Some(format!("{chats} working in this project. Switch once {} finished.", if c == 1 { "it has" } else { "they have" })),
+        (0, _) => Some(format!("{files} committed. Commit first, then switch.")),
+        _ => Some(format!("{chats} working in this project and {files} committed. Switch once they finish, and commit first.")),
+    }
+}
 fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 || s.gone }
 /// Where the branch stands against GitHub in a few words; true = something is in the way (drawn red).
 fn sync_say(st: &Status) -> (String, bool) {
     let dv = st.diverged();
     if !st.upstream { ("No remote to push to".into(), false) }
     else if st.gone { ("Branch not on the remote".into(), false) }
-    else if dv && st.tracked() > 0 { (format!("Commit first, then merge {} ↓ {} ↑", st.behind, st.ahead), true) }
+    else if dv && commit_first(st) { (format!("Commit first, then merge {} ↓ {} ↑", st.behind, st.ahead), true) }
     else if dv { ("Both sides have new commits".into(), true) }
     else if st.behind > 0 { (format!("{} on GitHub", plural(st.behind as usize, "new commit")), false) }
     else if st.ahead > 0 { (format!("{} not on GitHub", plural(st.ahead as usize, "commit")), false) }
@@ -122,7 +137,7 @@ fn sync_say(st: &Status) -> (String, bool) {
 /// The next step's button (label, what it runs, hover); None = nothing to do, or commit first.
 fn sync_step(st: &Status) -> Option<(String, GitOp, &'static str)> {
     let dv = st.diverged();
-    if !st.upstream || (dv && st.tracked() > 0) { None }
+    if !st.upstream || (dv && commit_first(st)) { None }
     else if st.gone { Some(("Push".into(), GitOp::Push, "Put this branch on the remote (never forced)")) }
     else if dv { Some((format!("Merge {} ↓ {} ↑", st.behind, st.ahead), GitOp::Merge, "Merge the remote's commits into yours (undone if they conflict), then push")) }
     else if st.behind > 0 { Some((format!("Pull {} ↓", st.behind), GitOp::Pull, "Fetch, then move the branch forward to the remote's")) }
@@ -465,13 +480,7 @@ impl Ui {
         let branches: Arc<Vec<crate::git::Branch>> = if demo { Arc::new(crate::ui::demo::demo_git_branches(now)) } else { self.b.git_branches(&project, &st).unwrap_or_default() };
         if self.demo.as_deref() == Some("git-merge") && self.git.merge.is_none() { self.git.merge = Some((project.clone(), "master".into(), "release".into())); }
         let busy_chats = snap.sessions.iter().filter(|s| s.level == Level::Busy && project_key(&snap.projects, &s.cwd).as_deref() == Some(project.as_str()) && chat_worktree(&project, &s.cwd, s.board_step).is_none()).count();
-        let tracked = st.tracked();
-        let lock: Option<String> = match (busy_chats, tracked) {
-            (0, 0) => st.closed.first().map(|_| format!("{} inside this project, and git could start programs named in the settings there. Switch by hand in a terminal.", crate::git::closed_are(&st.closed))),
-            (c, 0) => Some(format!("{} working in this project. Switch once {} finished.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if c == 1 { "it has" } else { "they have" })),
-            (0, k) => Some(format!("{} committed. Commit first, then switch.", if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),
-            (c, k) => Some(format!("{} working in this project and {} committed. Switch once they finish, and commit first.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),
-        };
+        let lock = switch_lock(&st, busy_chats);
         let mut op: Option<GitOp> = None;
         let mut go: Option<String> = None;
         let msg_ok = !self.git.msg.trim().is_empty();
@@ -490,7 +499,7 @@ impl Ui {
             j.append(&sync_txt, 0.0, f(sync_col));
             if long { j.append(&checked, 0.0, f(*DIM)); }
             let mut tip = format!("{sync_txt}{checked}");
-            if dv && st.tracked() > 0 { tip += "\nBoth sides have new commits: commit your changes, then merge the remote's in"; }
+            if dv && commit_first(&st) { tip += "\nBoth sides have new commits: commit your changes, then merge the remote's in"; }
             ui.add(egui::Label::new(j).truncate().selectable(false)).on_hover_text(tip);
         };
 
@@ -663,7 +672,7 @@ impl Ui {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(format!("{who}\nThey may change these files again after you commit. Untick them or wait until they finish"));
                 }
                 if let Some(t) = closed_say(&st) { ui.add(egui::Label::new(RichText::new(&t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(&t); }
-                if let Some(f) = trust_buttons(ui, &project, &st) { me.b.trust_folder(&project, &f); }
+                if let Some(f) = trust_buttons(ui, &project, &st) { me.trust(&project, &f); }
                 if let Some(t) = &new_out {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text("New files are only committed when you tick them, also when git add already ran on them. Ticking a new folder takes everything in it");
                 }
@@ -940,6 +949,9 @@ impl Ui {
         });
     }
 
+    /// A click on "I trust ...". Not in a demo: its folders are made up. (No test: it takes a window; `trust_folder` itself does nothing under PASSIVE.)
+    fn trust(&self, project: &str, folder: &str) { if self.demo.is_none() { self.b.trust_folder(project, folder); } }
+
     /// Git hasn't run in this project: why, and the one click that lets it (`trust`). The only place that asks.
     fn git_trust(&mut self, ui: &mut egui::Ui, project: &str, st: &Status) {
         let w = (ui.available_width() - 24.0).min(560.0);
@@ -957,7 +969,7 @@ impl Ui {
             ui.add_space(4.0);
             ui.label(RichText::new("Yes, if you made it. If it came from somebody else, look first at the Check: lines in its BOARD.md (a clone brings them along), and when it came with a .git folder, as in a zip, at .git/config.").size(13.0).color(DIM));
             ui.add_space(12.0);
-            if button(ui, "I trust this folder", Btn::Primary, true).clicked() { self.b.trust_folder(project, project); }
+            if button(ui, "I trust this folder", Btn::Primary, true).clicked() { self.trust(project, project); }
         }); });
     }
 
@@ -976,7 +988,7 @@ impl Ui {
                 ui.add_space(2.0);
                 ui.label(RichText::new("Nothing here is waiting to be committed. What you can do next:").size(13.0).color(DIM));
                 if let Some(t) = closed_say(st) { ui.label(RichText::new(t).size(12.5).color(TEXT)); }
-                if let Some(f) = trust_buttons(ui, project, st) { self.b.trust_folder(project, &f); }
+                if let Some(f) = trust_buttons(ui, project, st) { self.trust(project, &f); }
                 ui.add_space(12.0);
                 let card = |ui: &mut egui::Ui, title: &str, sub: &str, btn: &str, primary: bool| -> bool {
                     let mut hit = false;
@@ -1192,7 +1204,18 @@ mod tests {
         let dv = Status { ahead: 1, behind: 2, ..up };
         assert_eq!(say(&dv), ("Both sides have new commits".into(), Some(("Merge 2 ↓ 1 ↑".into(), GitOp::Merge))));
         assert_eq!(say(&Status { files: vec!["a".into()], untracked: 1, ..dv.clone() }), say(&dv), "a new file left out doesn't block the merge");
-        assert_eq!(say(&Status { files: vec!["a".into()], ..dv }), ("Commit first, then merge 2 ↓ 1 ↑".into(), None));
+        assert_eq!(say(&Status { files: vec!["a".into()], ..dv.clone() }), ("Commit first, then merge 2 ↓ 1 ↑".into(), None));
+        assert_eq!(say(&Status { files: vec!["lib".into()], closed: vec!["lib (git can't read it)".into()], ..dv.clone() }), say(&dv), "a commit doesn't help there: the click says why");
+    }
+
+    #[test]
+    fn the_switch_lock_names_what_really_stands_in_the_way() {
+        let say = |files: &[&str], closed: &[&str], chats| switch_lock(&Status { files: files.iter().map(|f| f.to_string()).collect(), closed: closed.iter().map(|f| f.to_string()).collect(), ..Default::default() }, chats);
+        assert_eq!(say(&[], &[], 0), None);
+        assert_eq!(say(&["a"], &[], 0).unwrap(), "1 file isn't committed. Commit first, then switch.");
+        assert_eq!(say(&["a", "b"], &[], 2).unwrap(), "2 chats are working in this project and 2 files aren't committed. Switch once they finish, and commit first.");
+        assert_eq!(say(&[], &[], 1).unwrap(), "A chat is working in this project. Switch once it has finished.");
+        let e = say(&["lib"], &["lib (git can't read it)"], 1).unwrap(); assert!(e.contains("lib (git can't read it)") && e.contains("by hand") && !e.contains("ommit"), "{e}");
     }
 
     #[test]

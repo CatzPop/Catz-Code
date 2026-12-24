@@ -145,13 +145,15 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     if cur == "HEAD" { return Err("the main tree is on a detached HEAD; check out a branch first".into()); }
     if cur == branch { return Err(format!("the main tree is on {branch} itself; check out the branch to merge into first")); }
     if git(project, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])?.0 { return Err("a merge is already under way in the main tree; finish or abort it first".into()); }
+    // (`stay_out` first: a submodule git can't read counts as changed, and no commit takes that away.)
+    let in_the_way = |what: &str, at: &Path, d: &[String]| crate::git::stay_out(at, "merge").err().unwrap_or_else(|| dirty_msg(what, d));
     let d = dirty(project)?;
-    if !d.is_empty() { return Err(dirty_msg("the main tree", &d)); }
+    if !d.is_empty() { return Err(in_the_way("the main tree", project, &d)); }
     let wt = dir(project, step);
     if wt.exists() {
         if wt.join(".git").exists() && on_record(project, &wt)?.is_none() { return Err(format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display())); }
         let d = dirty(&wt)?;
-        if !d.is_empty() { return Err(dirty_msg(&format!("the worktree of {branch}"), &d)); }
+        if !d.is_empty() { return Err(in_the_way(&format!("the worktree of {branch}"), &wt, &d)); }
     }
     if is_ancestor(project, &branch, "HEAD") { return Ok(Merged::UpToDate); }
     crate::git::stay_out(project, "merge")?;
