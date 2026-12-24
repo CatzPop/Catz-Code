@@ -300,14 +300,15 @@ pub(super) struct GitFacts { dir: std::path::PathBuf, status: crate::git::Status
 fn git_read(dir: &str, args: &[&str]) -> Option<String> {
     let mut c = std::process::Command::new("git");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(["--no-optional-locks", "-c", "core.quotePath=false"]).args(args);
+    let no_fetch = crate::git::NO_LAZY_FETCH;
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env(no_fetch.0, no_fetch.1).args(crate::git::SAFE).args(["--no-optional-locks", "-c", "core.quotePath=false"]).args(args);
     match run_timeout(c, None, crate::git::limit(30)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
 }
 /// The state of `dir`, every untracked file by its own name (a new folder's ignored files, and paths that never existed, must not pass for
 /// changed ones), and git's raw answer.
 fn git_state(dir: &str) -> Option<(crate::git::Status, String)> {
     let prefix = crate::git::locate(dir)?.prefix;
-    let raw = git_read(dir, &["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all", "--", "."])?;
+    let raw = git_read(dir, &["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all", crate::git::NESTED, "--", "."])?;
     let mut status = crate::git::parse(&raw);
     status.prefix = prefix;
     Some((status, raw))
@@ -1742,6 +1743,30 @@ mod tests {
         d
     }
     fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    /// The project's own config names programs, and so does that of a repo somebody unpacked in it.
+    #[test]
+    fn a_checks_look_at_git_starts_no_program() {
+        use crate::git::{booby_trap, list_nested, lose_blob, nested_trap, took};
+        let d = repo("trap");
+        let p = d.to_str().unwrap();
+        write(&d, "src/a.rs"); commit(&d, NEW, "a");
+        let nested = nested_trap(&d, "got");
+        list_nested(&d, "got");
+        let own = booby_trap(&d);
+        write(&d, "src/b.rs");
+        took(&nested); took(&own);
+        git(&d, NEW, &["status"]);
+        assert!(took(&nested).contains("clean") && took(&own).contains("fsmonitor"), "plain git walks into the trap");
+        assert_eq!(uncommitted_in(p), ["src/b.rs"]);
+        assert_eq!(GitFacts::read(p, START).unwrap().commits.len(), 3);
+        assert_eq!((took(&nested), took(&own)), (String::new(), String::new()));
+        // A partial clone that lacks something: git doesn't go and get it.
+        lose_blob(&d, "src");
+        assert!(GitFacts::read(p, START).is_none());
+        assert_eq!((took(&nested), took(&own)), (String::new(), String::new()));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn git_facts_keep_only_files_that_changed_since_the_chat_started() {

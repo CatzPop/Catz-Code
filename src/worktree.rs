@@ -4,6 +4,7 @@
 //! branch) once a chat of the finished step is deleted from the dashboard.
 //! `clean_copy` is another kind: one folder per project (`.worktrees/check-clean`) that only the dashboard uses, reset to HEAD by force each time.
 
+use crate::git::{NESTED, NO_LAZY_FETCH, SAFE};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,9 +37,10 @@ fn limit(args: &[&str]) -> u64 {
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> { git_within(dir, args, limit(args)) }
 fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, String), String> {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(["-c", "core.quotepath=off"]).args(args)
-        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true")
+    c.arg("-C").arg(dir).args(SAFE).args(["-c", "core.quotepath=off"]).args(args)
+        .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
         .env("GIT_OPTIONAL_LOCKS", "0"); // a `status` that is stopped must not leave an index.lock behind
+    if args.first() == Some(&"merge") { crate::git::hush_modules(&mut c, dir); }
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     let (ok, out, err) = crate::util::run_timeout(c, None, secs).ok_or("can't run git (is it installed?)")?;
@@ -61,7 +63,7 @@ fn is_repo(project: &Path) -> Result<(), String> {
 /// Tracked files with uncommitted changes (staged or not). Untracked files don't count: they can't be lost by a merge,
 /// and git itself refuses a merge that would overwrite one.
 fn dirty(dir: &Path) -> Result<Vec<String>, String> {
-    let out = git_ok(dir, &["status", "--porcelain", "--untracked-files=no"])?;
+    let out = git_ok(dir, &["status", "--porcelain", "--untracked-files=no", NESTED])?;
     Ok(out.lines().map(|l| l.get(3..).unwrap_or(l).trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
@@ -158,7 +160,7 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     let (ok, out, err, stopped) = match git(project, &args) { Ok((ok, out, err)) => (ok, out, err, false), Err(e) => (false, String::new(), e, true) };
     // No answer, yet the branch is in: it was stopped after the merge itself (in a post-merge hook, say), so it did merge.
     if ok || (stopped && is_ancestor(project, &branch, "HEAD")) { return Ok(if ff { Merged::FastForward } else { Merged::Merge }); }
-    let files = git_ok(project, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+    let files = git_ok(project, &["diff", "--name-only", "--diff-filter=U", NESTED]).unwrap_or_default();
     let files: Vec<String> = files.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     if files.is_empty() {
         // Not a content conflict (e.g. an untracked file in the way, no git identity). Make sure nothing is left half-done.
@@ -284,6 +286,13 @@ fn sweep(project: &Path) {
     for e in rd.flatten() { if e.file_name().to_string_lossy().starts_with("removing-board-") { let _ = std::fs::remove_dir_all(e.path()); } }
 }
 
+/// Is there anything in a repo inside `wt` that git has a link to? What is in there only that repo knows (its edits, commits it pushed nowhere),
+/// and asking it would start the programs its config names. An empty folder is how git makes a link in a new worktree.
+fn holds_repos(wt: &Path) -> Result<bool, String> {
+    let all = git_ok(wt, &["ls-files", "--stage", "-z"])?;
+    Ok(all.split('\0').filter(|l| l.starts_with("160000 ")).filter_map(|l| l.split_once('\t')).any(|(_, p)| std::fs::read_dir(wt.join(p)).is_ok_and(|mut d| d.next().is_some())))
+}
+
 /// Take the folder of step `step`'s worktree away, all or nothing (no folder: nothing to do). `Err` = it is exactly as it was, and why.
 /// `git worktree remove` can't be used for it: it empties the folder before it finds that it can't delete it (a process still sitting
 /// in it) and drops its record of it anyway, which leaves a dead folder that stops `create`. So the folder is first moved aside in
@@ -303,11 +312,11 @@ fn take_out(project: &Path, step: u32) -> Result<(), Cleanup> {
     if locked { return Err(Cleanup::Kept(format!("the worktree of {branch} is locked; `git worktree unlock` it first"))); }
     let d = dirty(&wt).map_err(Cleanup::Kept)?;
     if !d.is_empty() { return Err(Cleanup::Kept(dirty_msg(&format!("the worktree of {branch}"), &d))); }
-    let all = git_ok(&wt, &["status", "--porcelain", "--ignore-submodules=none"]).map_err(Cleanup::Kept)?;
+    let all = git_ok(&wt, &["status", "--porcelain", NESTED]).map_err(Cleanup::Kept)?; // (the edits in a repo inside it: `holds_repos`)
     let loose: Vec<&str> = all.lines().map(|l| l.get(3..).unwrap_or(l).trim()).filter(|l| !l.is_empty()).take(5).collect();
     if !loose.is_empty() { return Err(Cleanup::Kept(format!("the worktree of {branch} has files that aren't committed ({}); commit or delete them first", loose.join(", ")))); }
     let admin = git_ok(&wt, &["rev-parse", "--absolute-git-dir"]).map_err(Cleanup::Kept)?;
-    if wt.join(".gitmodules").exists() || Path::new(&admin).join("modules").exists() { return Err(Cleanup::Kept(format!("the worktree of {branch} has submodules; remove it by hand with `git worktree remove`"))); }
+    if wt.join(".gitmodules").exists() || Path::new(&admin).join("modules").exists() || holds_repos(&wt).map_err(Cleanup::Kept)? { return Err(Cleanup::Kept(format!("the worktree of {branch} has submodules; remove it by hand with `git worktree remove`"))); }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let aside = wt.with_file_name(format!("removing-board-{step}-{}-{stamp}", std::process::id()));
     if let Err(e) = std::fs::rename(&wt, &aside) {
@@ -545,6 +554,58 @@ mod tests {
             if reached { return; }
         }
         panic!("git never got to its post-merge hook");
+    }
+
+    /// Repos somebody unpacked, in the project and in a step's worktree, and a project whose own config names programs.
+    #[test]
+    fn a_step_in_its_worktree_starts_no_strangers_program() {
+        use crate::git::{booby_trap, list_nested, lose_blob, nested_trap, took};
+        let p = repo("trap");
+        let mut ran = vec![nested_trap(&p, "got"), booby_trap(&p)];
+        let plain = |d: &Path| { let _ = Command::new("git").arg("-C").arg(d).arg("status").output().unwrap(); };
+        let walk_in = |d: &Path, trap: &Path, what: &str| { took(trap); plain(d); let t = took(trap); assert!(t.contains(what), "plain git walks into the trap: {t}"); };
+        for step in [1, 2] {
+            if step == 2 { list_nested(&p, "got"); }
+            let clear = |ran: &[PathBuf]| for r in ran { took(r); };
+            let nothing = |ran: &[PathBuf], what: &str| for r in ran { assert_eq!(took(r), "", "{what} of step {step}: {}", r.display()); };
+            walk_in(&p, &ran[0], "clean"); walk_in(&p, &ran[1], "fsmonitor");
+            clear(&ran);
+            let wt = create(&p, step).unwrap();
+            nothing(&ran, "create");
+            // The step's chat unpacks one too, and works in it.
+            let its = format!("its{step}");
+            ran.push(nested_trap(&wt, &its));
+            if step == 2 { list_nested(&wt, &its); }
+            walk_in(&wt, ran.last().unwrap(), "clean");
+            clear(&ran);
+            assert_eq!(merge(&p, step).unwrap(), Merged::FastForward);
+            nothing(&ran, "merge");
+            // What it holds is nowhere else, so the worktree isn't thrown away.
+            match remove_merged(&p, step) { Cleanup::Kept(why) => assert!(why.contains("submodules"), "{why}"), x => panic!("{x:?}") }
+            nothing(&ran, "remove");
+            assert_eq!(std::fs::read_to_string(wt.join(&its).join("b.rs")).unwrap(), "two\n");
+            if step == 1 {
+                // Links to repos that aren't there (as git makes them in a worktree) are nothing to lose.
+                let wt = create(&p, 3).unwrap();
+                assert!(wt.join("got").is_dir());
+                assert_eq!(remove_merged(&p, 3), Cleanup::Removed);
+                nothing(&ran, "remove");
+            }
+        }
+        let nothing = |what: &str| for r in &ran { assert_eq!(took(r), "", "{what}: {}", r.display()); };
+        let wt = create(&p, 4).unwrap();
+        for (d, t) in [(&wt, "theirs\n"), (&p, "ours\n")] { std::fs::write(d.join("a.txt"), t).unwrap(); crate::git::by_hand(d, &["commit", "-qm", "both", "--", "a.txt"]); }
+        for r in &ran { took(r); }
+        assert_eq!(merge(&p, 4).unwrap(), Merged::Conflict(vec!["a.txt".into()]));
+        nothing("a conflict");
+        clean_copy(&p).unwrap(); clean_copy(&p).unwrap();
+        nothing("the clean copy");
+        // A partial clone that lacks something: git doesn't go and get it.
+        remove_clean(&p).unwrap();
+        lose_blob(&p, "a.txt");
+        assert!(clean_copy(&p).is_err());
+        nothing("a missing object");
+        cleanup(&p);
     }
 
     #[test]

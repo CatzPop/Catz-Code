@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use crate::git::{NO_LAZY_FETCH, PATCH, SAFE};
+use crate::git::{NESTED, NO_LAZY_FETCH, PATCH, SAFE};
 
 /// Paths a chat touched, from transcript / stream-json lines (the same lines `console.rs` reads): `file_path` / `notebook_path` of
 /// Edit, Write, MultiEdit, NotebookEdit, plus a guess from Bash / PowerShell commands (`rm`, `mv`, `cp`, `sed -i`, `git mv|rm`, `Remove-Item`...), seen from the folder the command ran in.
@@ -733,7 +733,7 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
             None => Err("git failed: it couldn't be started".into()),
         }
     };
-    let mut text = match run(&["diff", "--no-color", PATCH[0], PATCH[1], base]) { Ok(t) => t, Err(e) => return e };
+    let mut text = match run(&["diff", "--no-color", NESTED, PATCH[0], PATCH[1], base]) { Ok(t) => t, Err(e) => return e };
     match run(&["ls-files", "--others", "--exclude-standard"]) {
         Ok(l) => for f in l.lines().filter(|l| !l.is_empty()) { text.push_str(&format!("new file (untracked): {f}\n")); },
         Err(e) => text.push_str(&format!("{e}\n")),
@@ -1042,6 +1042,18 @@ mod tests {
         crate::git::lose_blob(&inner.dir, "b.rs");
         assert!(git_out(&inner.root, &["show", PATCH[0], PATCH[1], "HEAD"]).is_none());
         assert_eq!(took(), "");
+    }
+
+    #[test]
+    fn a_diff_stays_out_of_a_nested_repo() {
+        let r = Repo::new("diff-nested", &["a.rs"]);
+        let ran = crate::git::nested_trap(&r.dir, "got");
+        crate::git::list_nested(&r.dir, "got");
+        r.put("a.rs", "two\n", 2);
+        crate::git::took(&ran);
+        r.git(&["diff", "HEAD"], 3); assert!(crate::git::took(&ran).contains("clean"), "plain git walks into the trap");
+        assert!(diff(&r.root, "HEAD", &["a.rs".into(), "got".into()]).contains("+two"));
+        assert_eq!(crate::git::took(&ran), "");
     }
 
     #[test]

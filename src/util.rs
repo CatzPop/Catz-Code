@@ -405,6 +405,24 @@ pub fn git_branch_ttl(dir: &str, ttl: std::time::Duration) -> Option<String> {
     b
 }
 
+/// The git dir that the text of the `.git` file in `d` names (`gitdir: <path>`: a worktree, a submodule). None = none, or it lies on a network
+/// path or device that `d` itself isn't on: Windows signs in with the user's account to any host whose path is opened, and the file may be somebody else's.
+fn git_file_dir(d: &Path, text: &str) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    let to = d.join(text.trim().strip_prefix("gitdir:")?.trim()); // (`join` takes a full path as it is)
+    // The share a path is on, lower case; "" = a drive of this PC.
+    let share = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(x)) => match x.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => Some(String::new()),
+            // (`//?/UNC/host/share`, with these slashes, is a "host" `?` to Rust and a network path to Windows)
+            Prefix::UNC(h, s) | Prefix::VerbatimUNC(h, s) if h != "?" && h != "." => Some(format!("{}\\{}", h.to_string_lossy(), s.to_string_lossy()).to_lowercase()),
+            _ => None,
+        },
+        _ => if p.to_string_lossy().starts_with(['/', '\\']) { None } else { Some(String::new()) },
+    };
+    share(&to).filter(|s| s.is_empty() || share(d).as_ref() == Some(s)).map(|_| to)
+}
+
 /// Current git branch of the repo that holds `dir`, read straight from .git/HEAD (no git process).
 /// Detached HEAD gives "detached @ <short sha>". None = not in a git repo.
 pub fn git_branch(dir: &str) -> Option<String> {
@@ -413,8 +431,7 @@ pub fn git_branch(dir: &str) -> Option<String> {
     while let Some(d) = cur {
         let g = d.join(".git");
         let git_dir = if g.is_dir() { Some(g) } else if g.is_file() {
-            // Worktree / submodule: ".git" is a file "gitdir: <path>".
-            fs::read_to_string(&g).ok().and_then(|t| t.trim().strip_prefix("gitdir:").map(|p| { let p = PathBuf::from(p.trim()); if p.is_absolute() { p } else { d.join(p) } }))
+            Some(git_file_dir(d, &fs::read_to_string(&g).ok()?)?)
         } else { None };
         if let Some(gd) = git_dir {
             let head = fs::read_to_string(gd.join("HEAD")).ok()?;
@@ -735,6 +752,37 @@ pub(crate) mod tests_pipe {
         let (ok, out, _) = run_timeout(cmd("echo the answer& start /b ping -n 600 127.0.0.1"), None, 900).unwrap();
         assert!(ok && out.starts_with(b"the answer\r\n"), "{ok} {:?}", String::from_utf8_lossy(&out));
         assert!(t.elapsed() < Duration::from_secs(300), "{:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod git_branch_tests {
+    use super::*;
+    /// `//./C:/x` is opened as a device path, as `//host/share` is as a network path: neither is on this PC's drives by name.
+    #[test]
+    fn a_git_file_is_followed_on_the_drives_only() {
+        let d = std::env::temp_dir().join(format!("catz-gitfile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for p in ["main/.git/worktrees/x", "wt/sub"] { fs::create_dir_all(d.join(p)).unwrap(); }
+        let git_dir = d.join("main/.git/worktrees/x");
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/x\n").unwrap();
+        let full = git_dir.to_string_lossy().replace('\\', "/");
+        let branch = |to: &str| { fs::write(d.join("wt/.git"), format!("gitdir: {to}\n")).unwrap(); git_branch(&d.join("wt/sub").to_string_lossy()) };
+        for to in [full.as_str(), &full.replace('/', "\\"), "../main/.git/worktrees/x", &format!(r"\\?\{}", full.replace('/', "\\"))] { assert_eq!(branch(to).as_deref(), Some("feat/x"), "{to}"); }
+        assert!(fs::read_to_string(format!("//./{full}/HEAD")).is_ok(), "Windows opens it");
+        assert_eq!(branch(&format!("//./{full}")), None);
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn a_git_file_is_not_followed_to_another_host() {
+        let to = |d: &str, p: &str| git_file_dir(Path::new(d), &format!("gitdir: {p}\n")).map(|p| p.join("HEAD").to_string_lossy().replace('\\', "/"));
+        for p in ["//host/share/x", r"\\host\share\x", r"/\host/share", r"\\?\UNC\host\share\x", "//?/UNC/host/share/x", "//./UNC/host/share/x", r"\\.\UNC\host\share", r"\\?\GLOBALROOT\Device\Mup\host\share", "//host@80/share"] {
+            for d in [r"C:\p", "C:/p", r"\\?\C:\p", r"\\nas\work\p", "//nas/work/p", r"\\?\UNC\nas\work\p", r"\\host\other\p"] { assert_eq!(to(d, p), None, "{p} from {d}"); }
+        }
+        // Not a share to Rust: it stays on the drive, or isn't followed.
+        for p in ["//host", "///host/share", r"\??\UNC\host\share", "/x"] { for d in ["C:/p", "//nas/work/p"] { if let Some(t) = to(d, p) { assert!(t.starts_with("C:") || t.starts_with("//nas/work/"), "{p} from {d}: {t}"); } } }
+        // The folder is on that share itself, by any of its names.
+        for (d, p) in [("//nas/work/p", r"\\NAS\Work\main\.git\worktrees\p"), (r"\\nas\work\p", "//nas/work/main/.git/worktrees/p"), (r"\\?\UNC\nas\work\p", "//nas/work/main/.git/worktrees/p"), ("//nas/work/p", "../main/.git/worktrees/p"), ("//nas/work/p", "D:/main/.git/worktrees/p"), ("C:/p", "../main/.git/worktrees/p")] { assert!(to(d, p).is_some_and(|t| t.to_lowercase().ends_with("main/.git/worktrees/p/head")), "{p} from {d}"); }
     }
 }
 

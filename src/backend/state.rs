@@ -125,6 +125,26 @@ fn project_key_of(projects: &[Project], cwd: &str) -> Option<String> {
         .max_by_key(|p| norm_path(&p.path).len()).map(|p| p.path.clone())
 }
 
+/// The text `request_diff` shows. Runs git and waits.
+fn diff_text(snap: &Snapshot, chat: &str, out_of_scope: bool) -> String {
+    let none = || "No changes against HEAD.".to_string();
+    let (Some(s), Some(c)) = (snap.sessions.iter().find(|s| s.session_id == chat), snap.changes.get(chat)) else { return none() };
+    // Git runs in the listed projects only: another folder's repo may be somebody else's, and its config names programs git starts.
+    let Some(project) = project_key(&snap.projects, &s.cwd) else { return "This chat's folder isn't in a listed project, so its changes aren't compared with git here.".into() };
+    // A path outside the project (absolute) is not in this repo's diff.
+    let paths: Vec<String> = (if out_of_scope { &c.out_of_scope } else { &c.touched }).iter().filter(|p| !p.contains(':') && !p.starts_with('/')).cloned().collect();
+    if paths.is_empty() { return none(); }
+    let Some(step) = chat_worktree(&project, &s.cwd, s.board_step) else {
+        let text = crate::changes::diff(&project, "HEAD", &paths);
+        return if text.trim().is_empty() { none() } else { text };
+    };
+    // A step in its own worktree commits its work there, so against HEAD it always looks unchanged: it is compared with the commit its branch started from.
+    let branch = crate::worktree::branch_name(step);
+    if !std::path::Path::new(&s.cwd).is_dir() { return format!("The worktree of {branch} is gone, so its changes can't be shown here. What was merged is in the main tree's history."); }
+    let text = crate::changes::diff(&s.cwd, crate::worktree::base(std::path::Path::new(&project), step).as_deref().unwrap_or("HEAD"), &paths);
+    if text.trim().is_empty() { format!("No changes on {branch} since it started.") } else { text }
+}
+
 /// What a chat did last, for one line: its newest shell command (running or not), else its last activity text.
 pub fn last_action_line(console: Option<&[crate::console::Entry]>, activity: Option<&str>) -> Option<String> {
     if let Some(e) = console.and_then(|c| c.last()) {
@@ -217,7 +237,7 @@ fn new_notices(last: &mut HashMap<String, Level>, out: &[SessionView], hold: boo
 #[cfg(test)]
 mod notice_tests {
     use super::*;
-    fn chat(id: &str, level: Level) -> SessionView {
+    pub(super) fn chat(id: &str, level: Level) -> SessionView {
         SessionView { session_id: id.into(), bg_id: None, remote_url: None, kind: "dashboard".into(), name: id.into(), cwd: String::new(), live: true, level, label: String::new(), wait: Wait::None,
             last_activity: None, last_ts: 0.0, started_at: 0.0, tokens_today: None, cost_usd: None, tokens_total: None, model: None, agents_running: 0, context_pct: None, is_our_chat: true,
             saved_model: None, saved_effort: None, credit: false, saved_billing: None, add_dirs: vec![], branch: None, board_step: None, board_gone: false, recap: None }
@@ -807,29 +827,7 @@ impl Backend {
         *self.chat_diff.lock().unwrap() = Some((chat.clone(), None));
         self.job(move |b| {
             let snap = b.snapshot.read().unwrap().clone();
-            let paths_of = || {
-                let s = snap.sessions.iter().find(|s| s.session_id == chat)?;
-                let c = snap.changes.get(&chat)?;
-                let project = project_key(&snap.projects, &s.cwd).unwrap_or_else(|| s.cwd.clone());
-                // A path outside the project (absolute) is not in this repo's diff.
-                let paths: Vec<String> = (if out_of_scope { &c.out_of_scope } else { &c.touched }).iter().filter(|p| !p.contains(':') && !p.starts_with('/')).cloned().collect();
-                let worktree = chat_worktree(&project, &s.cwd, s.board_step).map(|step| (step, s.cwd.clone()));
-                Some((project, worktree, paths))
-            };
-            let text = match paths_of() {
-                // A step in its own worktree commits its work there, so against HEAD it always looks unchanged: it is compared with the commit its branch started from.
-                Some((project, Some((step, dir)), paths)) if !paths.is_empty() => {
-                    let branch = crate::worktree::branch_name(step);
-                    if !std::path::Path::new(&dir).is_dir() { format!("The worktree of {branch} is gone, so its changes can't be shown here. What was merged is in the main tree's history.") }
-                    else {
-                        let text = crate::changes::diff(&dir, crate::worktree::base(std::path::Path::new(&project), step).as_deref().unwrap_or("HEAD"), &paths);
-                        if text.trim().is_empty() { format!("No changes on {branch} since it started.") } else { text }
-                    }
-                }
-                Some((project, None, paths)) if !paths.is_empty() => crate::changes::diff(&project, "HEAD", &paths),
-                _ => String::new(),
-            };
-            let text = if text.trim().is_empty() { "No changes against HEAD.".to_string() } else { text };
+            let text = diff_text(&snap, &chat, out_of_scope);
             { let mut g = b.chat_diff.lock().unwrap(); if g.as_ref().is_some_and(|(id, _)| *id == chat) { *g = Some((chat.clone(), Some(text))); } }
             b.wake();
         });
@@ -1442,6 +1440,31 @@ impl Backend {
         key
     }
 
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+    use crate::git::{nested_trap, took};
+
+    /// A chat in somebody else's repo: its diff is shown only once that folder is a listed project.
+    #[test]
+    fn no_diff_in_a_folder_no_project_holds() {
+        let d = std::env::temp_dir().join(format!("catz-diff-unlisted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        crate::git::by_hand(&d, &["init", "-q"]);
+        let ran = nested_trap(&d, "theirs");
+        let theirs = d.join("theirs").to_string_lossy().into_owned();
+        let mut snap = Snapshot { sessions: vec![SessionView { cwd: theirs.clone(), ..super::notice_tests::chat("a", Level::Ready) }], changes: Arc::new(HashMap::from([("a".to_string(), ChatChanges { touched: vec!["b.rs".into()], out_of_scope: vec![] })])), ..Default::default() };
+        took(&ran);
+        let text = diff_text(&snap, "a", false);
+        assert_eq!(took(&ran), "");
+        assert!(text.contains("isn't in a listed project"), "{text}");
+        snap.projects = vec![Project { name: "theirs".into(), path: theirs }];
+        assert!(diff_text(&snap, "a", false).contains("+two"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[cfg(test)]
