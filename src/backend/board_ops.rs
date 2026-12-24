@@ -588,6 +588,7 @@ impl Backend {
             let Some(t) = tasks.get(path) else { continue };
             let m = mem.entry(path.clone()).or_default();
             m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
+            m.after_crash = crate::autostart::after_crash();
             m.stop_reset = limits_stop_reset(limits);
             let queue_before = m.saved_queue();
             let look_before = m.saved_look();

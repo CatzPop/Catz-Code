@@ -411,7 +411,7 @@ pub fn next_rung(effort: Option<&str>, model: Option<&str>) -> Option<(String, O
 
 /// The chat's current attempt at a step. A retry starts a new attempt with no fix rounds used.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Attempt { /** times its check was started again after a restart cut it short, since the last one that gave a result */ pub restarts: u32, pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32, /** times the reviewer's doubt went back to the chat (`Action::Ask`) */ pub asks: u32, /** times in a row the chat was told to carry on after an API error (`Action::Resume`); a turn that ends normally starts the count again */ pub resumes: u32 }
+pub struct Attempt { /** times its check was started again after a crash cut it short, since the last one that gave a result */ pub restarts: u32, pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32, /** times the reviewer's doubt went back to the chat (`Action::Ask`) */ pub asks: u32, /** times in a row the chat was told to carry on after an API error (`Action::Resume`); a turn that ends normally starts the count again */ pub resumes: u32 }
 
 impl Attempt {
     pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { restarts: 0, effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0, asks: 0, resumes: 0 } }

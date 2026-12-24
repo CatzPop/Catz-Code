@@ -177,6 +177,8 @@ pub struct AutoMem {
     pub gates: std::collections::HashMap<u32, StepCheck>,
     /// Set by the backend before each look: another chat in this project is working (a failing check may be its doing).
     pub siblings_busy: bool,
+    /// Set by the backend before each look: this run of the app was started after a crash. Only such a restart counts against `RESTART_TRIES`.
+    pub after_crash: bool,
     /// Set by the backend before each look (`stop_reset`): when a chat that is stopped on the limit now may go on. Holds nothing else back.
     pub stop_reset: Option<f64>,
     /// `Checks: shared`: the one check run of this project that is under way (memory only; a restart puts its steps back in the queue).
@@ -287,7 +289,8 @@ pub const PASS_KEPT: usize = 5;
 pub const RESTARTED: &str = "the dashboard restarted while this was waiting";
 /// A step that is [x] goes on after a restart (`AutoMem::restarted_again`) when its check was cut short less than this long ago.
 pub const RESTART_DONE_MS: f64 = 24.0 * 3600e3;
-/// How often a check that a restart cut short starts again by itself before it has given a result; then it waits for the user.
+/// How often a check that was cut short starts again by itself after a crash before it has given a result; then it waits for the user.
+/// (The user's own restarts don't count: a long check may see many.)
 pub const RESTART_TRIES: u32 = 2;
 /// Why the steps of a run the user stopped are paused.
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
@@ -625,9 +628,9 @@ impl AutoMem {
     /// once no fix is under way (one of them may have been waiting for it). True = something changed.
     pub fn requeue_restarted(&mut self, has_check: impl Fn(u32) -> bool, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> bool {
         if self.fix_under_way(None, chats, now) { return false; }
-        let mut any = false;
+        let (mut any, crash) = (false, self.after_crash as u32);
         for (id, g) in self.gates.iter_mut() {
-            if matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && has_check(*id) && g.attempt.restarts < RESTART_TRIES { g.attempt.restarts += 1; g.phase = CheckPhase::Queued; g.at = now; any = true; }
+            if matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && has_check(*id) && g.attempt.restarts < RESTART_TRIES { g.attempt.restarts += crash; g.phase = CheckPhase::Queued; g.at = now; any = true; }
         }
         any
     }
@@ -758,7 +761,7 @@ impl AutoMem {
     /// go to a chat long done with). On a `Checks: shared` board the steps with a command are `requeue_restarted`'s. Call it before
     /// `gate_look`, which has the chats it saw working itself.
     /// - A step whose last check failed waits on while another chat works in the project: it may have been waiting for just that one (`Waiting`).
-    /// - A command goes again `RESTART_TRIES` times at most: one that brings the app down with it would else do so for ever.
+    /// - After a crash a command goes again `RESTART_TRIES` times at most: one that brings the app down with it would else do so for ever.
     pub fn restarted_again(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, judge: bool, now: f64) -> Vec<GateAct> {
         if !b.errors.is_empty() { return vec![]; }
         let mut acts = vec![];
@@ -767,7 +770,7 @@ impl AutoMem {
             match b.check_for(s.id) {
                 Some(_) if b.shared_checks || g.attempt.restarts >= RESTART_TRIES => {}
                 Some(_) if self.siblings_busy && g.result.as_ref().is_some_and(|r| !r.passed()) => g.phase = CheckPhase::Waiting,
-                Some(c) => { g.attempt.restarts += 1; acts.push(GateAct::Check { id: s.id, command: c.to_string() }); }
+                Some(c) => { g.attempt.restarts += self.after_crash as u32; acts.push(GateAct::Check { id: s.id, command: c.to_string() }); }
                 None => if s.worktree || judge { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
             }
         }
@@ -1809,15 +1812,20 @@ mod shared_tests {
         assert_eq!(look("Checks: shared\n", "~", "", RESTARTED, C::Finished, true, 1.0), run(""));
         let b = parse("# Board: t\nCheck: cargo test\n\n## [~] 1. one\nFiles: a.rs\n");
         let fin = std::collections::HashMap::from([(1, C::Finished)]);
-        // Cut short again and again with no result: it stops. A result, and it may go again.
-        let mut m = AutoMem::default();
+        // Cut short by crash after crash with no result: it stops. A result, and it may go again.
+        let mut m = AutoMem { after_crash: true, ..Default::default() };
         let cut = |m: &mut AutoMem| { m.gate_begin(1, &ctx("cargo test"), 1.0); m.gate_pause(1, RESTARTED, 1.0); m.restarted_again(&b, &fin, false, 1.0).len() };
         assert_eq!([cut(&mut m), cut(&mut m), cut(&mut m), cut(&mut m)], [1, 1, 0, 0]);
         m.gate_decide(1, crate::gate::End::Finished, Some(bad()), &ctx("cargo test"), 2.0);
         assert_eq!(cut(&mut m), 1);
+        // The user's own restarts never use it up.
         let mut m = AutoMem::default();
-        m.gate_begin(1, &ctx("cargo test"), 1.0);
-        assert_eq!([0; 3].map(|_| { m.gate_pause(1, RESTARTED, 1.0); m.requeue_restarted(|_| true, &fin, 1.0) }), [true, true, false]);
+        assert_eq!([0; 5].map(|_| cut(&mut m)), [1; 5]);
+        for (after_crash, want) in [(true, [true, true, false]), (false, [true; 3])] {
+            let mut m = AutoMem { after_crash, ..Default::default() };
+            m.gate_begin(1, &ctx("cargo test"), 1.0);
+            assert_eq!([0; 3].map(|_| { m.gate_pause(1, RESTARTED, 1.0); m.requeue_restarted(|_| true, &fin, 1.0) }), want);
+        }
         // It had failed and waited for another chat, which still works: it waits on, and is checked when that one is through.
         let mut m = AutoMem::default();
         m.gate_begin(1, &ctx("cargo test"), 1.0);

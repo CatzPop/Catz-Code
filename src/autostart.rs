@@ -124,6 +124,9 @@ fn crash_next(code: u32, quit: bool, ran: Duration, before: u32) -> Option<u32> 
     (n <= CRASH_TRIES).then_some(n)
 }
 
+/// This run of the app was started by the watcher, after a crash.
+pub fn after_crash() -> bool { static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *A.get_or_init(|| std::env::args().any(|a| a == AFTER_CRASH)) }
+
 fn arg_num(args: &[String], flag: &str) -> Option<u32> { args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) }
 /// Set by the app when the user quits it: a crash on the way out is no reason to start it again.
 fn quit_event(pid: u32) -> Vec<u16> { wide(&format!("Local\\CatzCodeQuit.{pid}")) }
