@@ -1105,6 +1105,7 @@ function homeTab(m) {
     if (o.open) { r.style.cursor = "pointer"; r.onclick = o.open; } return r; };
   const open = (id) => () => { location.hash = "#" + encodeURIComponent(id); };
   // On a wide screen these stand on top of the tree beside it.
+  if (state.stuck && !wide()) w.append(el("div", "notice bad", state.stuck));
   const mine = wide() ? [] : yourTurn();
   if (mine.length) { cap1("Your turn"); mine.forEach(s => w.append(row(s, false, { flat: true, where: true }))); }
   const live = (col, on) => (x) => { const s = by[x.id]; return s ? line({ dot: col, live: on, title: s.name, where: s.project, sub: x.text, age: age(s.ts), open: open(x.id) }) : null; };
