@@ -653,11 +653,14 @@ impl AutoMem {
     pub fn solo_limit(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>, limit_secs: u32, now: f64) { if self.solo_is(id, cancel) && let Some(s) = self.solo.get_mut(&id) { s.limit_secs = limit_secs; s.started = now; } }
     /// It is over. False = it was out of date: its result is nobody's.
     pub fn solo_end(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool { let own = self.solo_is(id, cancel) && self.gates.contains_key(&id); if own { self.solo.remove(&id); } own }
-    /// The check that has run longest of those that run on their own: the one the board shows as running and "Stop check" stops.
+    /// The check that has run longest of those that run on their own: the one the board shows as running and "Stop check" stops. One that is
+    /// being stopped stays it until it has: a second click must not stop the next one.
     pub fn solo_first(&self) -> Option<(u32, &Solo)> {
-        self.solo.iter().filter(|(id, s)| !s.cancel.load(std::sync::atomic::Ordering::Relaxed) && self.gates.get(id).is_some_and(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()))
+        self.solo.iter().filter(|(id, _)| self.gates.get(id).is_some_and(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()))
             .min_by(|a, b| a.1.started.total_cmp(&b.1.started).then(a.0.cmp(b.0))).map(|(id, s)| (*id, s))
     }
+    /// Stop the check that runs for step `id` alone, if there is one.
+    pub fn solo_stop(&self, id: u32) { if let Some(s) = self.solo.get(&id) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
     /// What goes with the output of step `id`'s last check (None = nothing).
     pub fn set_note(&mut self, id: u32, note: Option<&str>) { match note { Some(n) => { self.notes.insert(id, n.to_string()); } None => { self.notes.remove(&id); } } }
     pub fn note(&self, id: u32) -> Option<&str> { self.notes.get(&id).map(String::as_str) }
@@ -832,6 +835,8 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
     let mut acts = vec![];
     if !b.errors.is_empty() { return acts; }
     mem.gates.retain(|id, _| b.step(*id).is_some());
+    mem.notes.retain(|id, _| b.step(*id).is_some());
+    for id in mem.solo.keys().copied().filter(|id| b.step(*id).is_none()).collect::<Vec<_>>() { mem.solo_drop(id); }
     for s in &b.steps {
         match chats.get(&s.id) {
             Some(C::Busy | C::NeedsYou) => {
@@ -895,11 +900,18 @@ mod shared_tests {
         // Its second run, on the clean copy, has a clock of its own.
         m.solo_limit(2, &two, 1800, 9e3);
         assert_eq!(m.solo_first().map(|s| (s.0, s.1.started)), Some((1, 3e3)));
+        m.solo_stop(1);
+        assert!(new.load(Relaxed) && !two.load(Relaxed) && m.solo_first().map(|s| s.0) == Some(1), "still the one that shows until it has stopped");
         assert!(m.solo_end(1, &new) && !m.solo_end(1, &new));
         assert_eq!(m.solo_first().map(|s| (s.0, s.1.limit_secs)), Some((2, 1800)));
         m.set_note(2, Some("why"));
         m.gate_reset(2);
         assert!(two.load(Relaxed) && !m.solo_end(2, &two) && m.solo_first().is_none() && m.note(2).is_none());
+        // A step that left the board: its check stops, nobody could do that any more.
+        m.gate_begin(9, &ctx("cargo test"), 1e3);
+        let gone = m.solo_begin(9, 600, 1e3);
+        gate_look(&mut m, &parse(BOARD), &Default::default(), false, 2e3);
+        assert!(gone.load(Relaxed) && !m.solo_end(9, &gone));
         // A step with nothing to run, and one being read by the reviewer, have no check to stop.
         m.gate_begin(3, &ctx(""), 1e3);
         m.solo_begin(3, 600, 1e3);

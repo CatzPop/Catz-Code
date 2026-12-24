@@ -82,8 +82,11 @@ pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResu
     if matches!(c.outcome, crate::gate::Outcome::Exited(_)) && !crate::gate::not_found(&c.tail) { Clean::Failed(sha, c) } else { Clean::No }
 }
 
-/// A chat's `touched` list names `f` (lower case, `/`), itself or by a folder or wildcard of a shell command.
-fn claims(touched: &[String], f: &str) -> bool { crate::gate::in_scope(f, &touched.iter().map(|t| t.replace('\\', "/").to_lowercase()).collect::<Vec<_>>()) }
+/// A chat's `touched` list names `f` (lower case, `/`), itself or by a folder or wildcard of a shell command. These are paths from the project
+/// folder: `readme.md` is the one there, not one of that name in any folder as on a `Files:` line.
+fn claims(touched: &[String], f: &str) -> bool {
+    touched.iter().any(|t| { let t = t.replace('\\', "/").trim_end_matches('/').to_lowercase(); crate::gate::in_scope(if t.contains('/') { f } else { f.split('/').next().unwrap_or(f) }, &[t]) })
+}
 
 /// The steps of a failed shared run that passed on the clean copy, and the rest, whose failure it stays.
 fn clean_split(steps: &[(u32, f64)], loose: &LooseBy, clean: &Clean) -> (Vec<u32>, Vec<(u32, f64)>) {
@@ -772,10 +775,12 @@ impl Backend {
                             r
                         };
                     if let Some(Clean::Passed(c)) = &clean { r = c.clone(); }
+                    // (Out of date or stopped by now: the reviewer's turn belongs to the check that replaced it.)
+                    if cancel.load(Ordering::Relaxed) { if let Some(b) = me.upgrade() { stopped(b); } return; }
                     // The check passed: the reviewer reads how the chat ended (one blocking call, so here and not on the job worker).
                     let verdict = if r.passed() { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_review(&project, id, &command, &r)) } else { None };
                     // It failed: whose failure is it (this step's, other work in the repo, or nothing in the code)?
-                    let triage = if !r.passed() && !matches!(r.outcome, crate::gate::Outcome::NotStarted(_)) { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_triage(&project, id, &command, &r, clean.as_ref().and_then(Clean::failed))) } else { None };
+                    let triage = if !r.passed() && !matches!(r.outcome, crate::gate::Outcome::NotStarted(_)) { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_triage(&project, id, &command, &r, clean.as_ref().and_then(Clean::failed), &cancel)) } else { None };
                     let Some(b) = me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)) else { return };
                     // (Stopped while the failure was being looked into.)
                     if cancel.load(Ordering::Relaxed) { stopped(b); return; }
@@ -842,7 +847,7 @@ impl Backend {
                         // waits for the user; never a fix prompt); else the triage call is asked about each step the failure went to.
                         let triage: HashMap<u32, Triage> = match &r.outcome {
                             O::TimedOut => ids.iter().map(|id| (*id, Triage::Flaky(format!("timed out after {} minutes", crate::gate::mins(run.limit_secs as u64))))).collect(),
-                            O::Exited(_) => owners.iter().filter_map(|id| b.board_triage(&project, *id, &run.command, &r, on).map(|t| (*id, t))).collect(),
+                            O::Exited(_) => owners.iter().filter_map(|id| b.board_triage(&project, *id, &run.command, &r, on, &run.cancel).map(|t| (*id, t))).collect(),
                             O::NotStarted(_) => HashMap::new(),
                         };
                         per = split_parts(&ids, &cleared, &owners, &triage, &loose, &clean, |id, c| b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.run_covers(seq, id)).then(|| b.board_review(&project, id, &run.command, c)));
@@ -925,7 +930,11 @@ impl Backend {
     /// steps then wait for "Re-run check").
     pub fn board_check_stop(&self, project: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        if let Some(m) = self.board_mem.lock().unwrap().get(project) { if let Some(c) = m.run.as_ref().map(|r| &r.cancel).or_else(|| m.solo_first().map(|s| &s.1.cancel)) { c.store(true, Ordering::Relaxed); } }
+        // (Without a shared run: the step the board shows, not one whose check became the longest since.)
+        let shown = self.snapshot.read().unwrap().board_auto.runs.get(project).map(|r| r.steps.clone()).unwrap_or_default();
+        if let Some(m) = self.board_mem.lock().unwrap().get(project) {
+            match m.run.as_ref().filter(|r| !r.over) { Some(r) => r.cancel.store(true, Ordering::Relaxed), None => for id in shown { m.solo_stop(id); } }
+        }
     }
 
     /// How these steps, whose check failed in `dir`, stand to the uncommitted files there. Empty for a worktree: only the step's own chat works in it.
@@ -953,9 +962,13 @@ impl Backend {
         }).collect()
     }
     /// What a chat is told with step `id`'s failed check when it gets that later than right after the run ("Fix it", a retry): what the run
-    /// itself found (other chats' files then, how the clean copy did). Nothing is known of it after a restart: then nothing is said.
+    /// itself found (other chats' files then, how the clean copy did). After a restart that isn't known: the files there now, and nothing on a clean copy.
     fn loose_note(&self, project: &str, id: u32) -> String {
-        self.board_mem.lock().unwrap().get(project).and_then(|m| m.note(id)).map(|n| format!("\n\n{n}")).unwrap_or_default()
+        let kept = self.board_mem.lock().unwrap().get(project).and_then(|m| m.note(id)).map(String::from);
+        kept.or_else(|| {
+            let dir = step_run_dir(project, &self.board_of(project, id), id);
+            self.board_loose(project, &[id], &dir).remove(&id).and_then(|l| crate::gate::Loose { own: vec![], ..l }.note(None))
+        }).map(|n| format!("\n\n{n}")).unwrap_or_default()
     }
 
     /// A step's check finished: decide, record it, carry it out. `note` is added to a fix prompt (which steps a shared run stood for, other
@@ -1017,11 +1030,11 @@ impl Backend {
     /// Whose failure a failed check of step `id` is, by one API call (blocks: the check's thread only). None = the helpers are off or it
     /// gave no answer: `gate::decide` goes by its file-name rule, as without a key. An exe that was locked by a running copy is known without
     /// the call, also with the helpers off; it is waited for here, so the run that follows can build it.
-    /// `clean` = the commit on whose clean copy the check failed as well.
-    pub(super) fn board_triage(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult, clean: Option<(&str, &crate::gate::CheckResult)>) -> Option<crate::gate::Triage> {
+    /// `clean` = the commit on whose clean copy the check failed as well; `cancel` = "Stop check" ends the wait.
+    pub(super) fn board_triage(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult, clean: Option<(&str, &crate::gate::CheckResult)>, cancel: &AtomicBool) -> Option<crate::gate::Triage> {
         use crate::{board::Status, gate::Outcome};
         if let Some(exe) = crate::gate::locked_exe(r) {
-            crate::gate::wait_unlocked(exe, crate::gate::UNLOCK_WAIT, || self.quitting.load(Ordering::Relaxed));
+            crate::gate::wait_unlocked(exe, crate::gate::UNLOCK_WAIT, || self.quitting.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed));
             return crate::gate::locked_triage(r);
         }
         if !extras_on() { return None; }
@@ -1854,6 +1867,8 @@ mod tests {
     fn a_chat_claims_what_its_shell_commands_name() {
         let t = strs(&["Src\\*.rs", "docs"]);
         assert!(claims(&t, "src/b.rs") && claims(&t, "docs/x.md") && !claims(&t, "other/b.py"));
+        let t = strs(&["README.md", "*.txt", "out/"]);
+        assert!(claims(&t, "readme.md") && claims(&t, "a.txt") && claims(&t, "out/x") && !claims(&t, "docs/readme.md") && !claims(&t, "docs/a.txt") && !claims(&t, "docs/out/x"));
     }
 
     #[test]

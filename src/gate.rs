@@ -111,7 +111,7 @@ fn cant_run(cmd: &str, code: i32, tail: &str) -> Option<String> {
     let (end, before) = (last.next().unwrap_or(""), last.next().unwrap_or(""));
     let unknown = not_found(tail);
     // (Named in the command itself: a script the check runs may call a program that isn't there, and that is the code's fault.)
-    let named = || before.strip_prefix('\'').and_then(|b| b.split('\'').next()).is_some_and(|p| expand_vars(&expand_tilde(cmd, &crate::util::home().to_string_lossy()), |k| std::env::var(k).ok()).contains(p));
+    let named = || before.strip_prefix('\'').and_then(|b| b.split('\'').next()).is_some_and(|p| names(&expand_tilde(cmd, &crate::util::home().to_string_lossy()), p, |k| std::env::var(k).ok()));
     if !(code == 127 || code == 9009 || (code == 1 && unknown && named())) { return None; }
     let said = if unknown { before.trim_end_matches(',') } else { end };
     Some(format!("a program or script that `{cmd}` needs was not found (exit code {code}){}", if said.is_empty() { String::new() } else { format!(": {said}") }))
@@ -121,6 +121,13 @@ fn cant_run(cmd: &str, code: i32, tail: &str) -> Option<String> {
 pub fn not_found(tail: &str) -> bool {
     let mut last = tail.lines().rev().map(str::trim).filter(|l| !l.is_empty());
     last.next() == Some("operable program or batch file.") && last.next().is_some_and(|l| l.ends_with("is not recognized as an internal or external command,"))
+}
+
+/// The command names program `p` itself, as written or through a variable. (Filled in, `%PATH%` holds many a word: there only a path, or a
+/// variable that is the whole word, counts.)
+fn names(cmd: &str, p: &str, get: impl Fn(&str) -> Option<String>) -> bool {
+    cmd.contains(p) || p.contains(['\\', '/']) && expand_vars(cmd, &get).contains(p)
+        || cmd.split(|c: char| c.is_whitespace() || "&|();\"".contains(c)).any(|w| w.contains('%') && expand_vars(w, &get) == p)
 }
 
 /// `%NAME%` as cmd.exe puts it in: a name `get` doesn't know stays as it is.
@@ -983,6 +990,9 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         assert!(matches!(&r.outcome, Outcome::NotStarted(_)), "{r:?}");
         let var = |k: &str| (k == "A").then(|| "x y".to_string());
         assert_eq!([expand_vars("%A%\\b 50% %B% %A%", var), expand_vars("%%A%", var), expand_vars("a%", var)], ["x y\\b 50% %B% x y", "%x y", "a%"]);
+        let env = |k: &str| match k { "PATH" => Some("C:\\Demo\\VS code\\bin".to_string()), "TOOL" => Some("frob".into()), "DIR" => Some("C:\\Demo".into()), _ => None };
+        assert!(names("%TOOL% --test", "frob", env) && names("%DIR%\\x\\frob --test", "C:\\Demo\\x\\frob", env));
+        assert!(!names("set PATH=%PATH%;tools&& npm test", "code", env), "a folder of PATH has the word in it");
         // A test that only prints the words, or fails by itself, did run.
         for cmd in ["exit 1", "echo 'x' is not recognized as an internal or external command, && exit 1"] { assert_eq!(run(&d, cmd, t).outcome, Outcome::Exited(1), "{cmd}"); }
     }
