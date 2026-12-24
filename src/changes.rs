@@ -3,6 +3,7 @@
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use crate::git::{NO_LAZY_FETCH, PATCH, SAFE};
 
 /// Paths a chat touched, from transcript / stream-json lines (the same lines `console.rs` reads): `file_path` / `notebook_path` of
 /// Edit, Write, MultiEdit, NotebookEdit, plus a guess from Bash / PowerShell commands (`rm`, `mv`, `cp`, `sed -i`, `git mv|rm`, `Remove-Item`...), seen from the folder the command ran in.
@@ -461,14 +462,14 @@ struct Tracked { /** file name (lower case) -> the paths with that name */ by_na
 fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, #[cfg(test)] broken: bool }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (`norm_path`), worked out when first needed */ ours: Option<HashSet<String>>, #[cfg(test)] broken: bool }
 impl Default for Repos {
-    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), #[cfg(test)] broken: false } }
+    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), projects: vec![], ours: None, #[cfg(test)] broken: false } }
 }
 
 fn git_out(root: &str, args: &[&str]) -> Option<String> {
     let mut c = Command::new("git");
-    c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").args(["-c", "core.quotePath=false"]).args(args);
+    c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE).args(["-c", "core.quotePath=false"]).args(args);
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     match crate::util::run_timeout(c, None, crate::git::limit(DIFF_SECS)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
 }
@@ -483,7 +484,35 @@ fn repo_root(dir: &str) -> Option<String> {
     })
 }
 
+/// The folder a `.git` file (a linked worktree's, a submodule's) points to.
+fn pointed(root: &str) -> Option<String> { resolve(Some(root), std::fs::read_to_string(format!("{root}/.git")).ok()?.strip_prefix("gitdir:")?.trim()) }
+
+/// The worktrees registered in the repo of `root` (a [`repo_root`]), read from its own files. Only those whose `.git` points back: another
+/// repo may have been put where a removed one was.
+fn worktrees(root: &str) -> Vec<String> {
+    let read = |p: String| std::fs::read_to_string(p).ok();
+    let git = pointed(root).unwrap_or_else(|| format!("{root}/.git"));
+    let common = read(format!("{git}/commondir")).and_then(|c| resolve(Some(&git), c.trim())).unwrap_or(git);
+    std::fs::read_dir(format!("{common}/worktrees")).into_iter().flatten().flatten().filter_map(|e| {
+        let own = e.path();
+        let dir = resolve(own.to_str(), read(format!("{}/gitdir", own.to_str()?))?.trim())?.strip_suffix("/.git")?.to_string();
+        (std::fs::canonicalize(pointed(&dir)?).ok()? == std::fs::canonicalize(&own).ok()?).then_some(dir)
+    }).collect()
+}
+
 impl Repos {
+    /// The folders of the listed projects. git is asked only in their repos and the worktrees of these: a repo's config names programs git
+    /// starts, and a chat's command also goes into folders that came from somebody else. Call it before each round of `more`.
+    pub fn projects(&mut self, paths: impl IntoIterator<Item = String>) { self.projects = paths.into_iter().collect(); self.ours = None; }
+
+    fn is_ours(&mut self, root: &str) -> bool {
+        let projects = &self.projects;
+        self.ours.get_or_insert_with(|| {
+            let roots: HashSet<String> = projects.iter().filter_map(|p| repo_root(p)).collect();
+            roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().cloned()).map(|r| crate::util::norm_path(&r)).collect()
+        }).contains(&crate::util::norm_path(root))
+    }
+
     /// git's answer. None = it failed or took too long, just now or less than `retry` ago (then it isn't asked).
     fn git(&mut self, root: &str, args: &[&str]) -> Option<String> {
         let key = (root.to_string(), args[0].to_string());
@@ -497,12 +526,13 @@ impl Repos {
     /// The files `run` changed that its log line doesn't have: those of the commits it made, and the tracked files it names that were last
     /// written while it ran. (Written again since: that can't be told any more.) `known` = the changed lines (with their sign) the chat already
     /// shows for a file, None = all of them: a commit holds everything since the one before, so only its hunks that are mostly new count.
-    /// None = git didn't answer: ask again later. After `GIVE_UP` failures the answer goes without git's part.
+    /// None = git didn't answer: ask again later. After `GIVE_UP` failures the answer goes without git's part. Of a repo that isn't a listed
+    /// project's (`projects`) there is only what the log line says.
     pub fn more(&mut self, run: &mut ShellRun, known: impl Fn(&str) -> Option<HashSet<String>>) -> Option<Found> {
         if run.start <= 0.0 || run.end < run.start { return Some(Found::default()); }
         let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
         let mut roots: Vec<String> = vec![];
-        for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
+        for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
         let fails = |s: &Repos| s.fails.iter().filter(|(k, _)| roots.contains(&k.0)).map(|(_, f)| f.0).sum::<u32>();
         let (seen, looks) = run.fails.unwrap_or_else(|| (fails(self), 0));
         let mut out = Found::default();
@@ -575,7 +605,7 @@ impl Repos {
             let new: Vec<(&String, HashSet<String>)> = m.files.iter().take(COMMIT_FILES).filter_map(|f| Some((f, known(&full(f))?))).collect();
             if new.is_empty() { continue; }
             let specs: Vec<String> = new.iter().map(|(f, _)| format!(":(top,literal){f}")).collect();
-            let mut args = vec!["show", "--no-color", "--no-ext-diff", "--no-renames", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/", "--format=", &m.sha, "--"];
+            let mut args = vec!["show", "--no-color", PATCH[0], PATCH[1], "--no-renames", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/", "--format=", &m.sha, "--"];
             args.extend(specs.iter().map(String::as_str));
             let shown = self.git(root, &args);
             answered &= shown.is_some();
@@ -690,7 +720,7 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     let specs: Vec<String> = paths.iter().map(|p| format!(":(icase,literal){p}")).collect();
     let run = |args: &[&str]| -> Result<String, String> {
         let mut c = Command::new("git");
-        c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").args(args).arg("--").args(&specs);
+        c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE).args(args).arg("--").args(&specs);
         #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
         match crate::util::run_timeout(c, None, DIFF_SECS) {
             Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
@@ -698,7 +728,7 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
             None => Err("git failed: it couldn't be started".into()),
         }
     };
-    let mut text = match run(&["diff", "--no-color", base]) { Ok(t) => t, Err(e) => return e };
+    let mut text = match run(&["diff", "--no-color", PATCH[0], PATCH[1], base]) { Ok(t) => t, Err(e) => return e };
     match run(&["ls-files", "--others", "--exclude-standard"]) {
         Ok(l) => for f in l.lines().filter(|l| !l.is_empty()) { text.push_str(&format!("new file (untracked): {f}\n")); },
         Err(e) => text.push_str(&format!("{e}\n")),
@@ -827,6 +857,7 @@ mod tests {
     #[ignore]
     fn shell_files_of_real_chats() {
         let mut repos = Repos::default();
+        repos.projects(crate::backend::load_projects().into_iter().map(|p| p.path));
         for f in std::env::var("CHATS").unwrap_or_default().split(';').filter(|f| !f.is_empty()) {
             let mut p = crate::code::Parser::default();
             p.feed_jsonl(&std::fs::read_to_string(f).unwrap());
@@ -880,7 +911,7 @@ mod tests {
         for f in ["src/A.rs", "src/b.rs", "src/late.rs", "c.md"] { put(f, "one\n", &t(0)); }
         git(&["init", "-q"], &t(0)); git(&["add", "."], &t(0)); git(&["commit", "-qm", "start"], &t(0));
 
-        let mut repos = Repos::default();
+        let mut repos = asks(&root);
         let mut p = crate::code::Parser::default();
         let feed = |p: &mut crate::code::Parser, l: [Value; 2]| for e in &l { p.feed(e); };
         // Written during the command: A.rs. After it: late.rs. Not named: c.md. Not written: b.rs.
@@ -903,12 +934,12 @@ mod tests {
         put("c.md", "three\n", &t(11)); put("src/A.rs", "three\n", &t(11)); git(&["commit", "-qam", "docs: from a file"], &t(12));
         let sha = git_out(&root, &["rev-parse", "--short", "HEAD"]).unwrap();
         feed(&mut p, bash("t3", &root, "git commit -qaF msg.txt; git log --oneline -1", [&t(11), &t(13)], &format!("{} docs: from a file", sha.trim()), Value::Null));
-        let mut repos = Repos::default(); // (commits are read once per moment, and these are dated back)
+        let mut repos = asks(&root); // (commits are read once per moment, and these are dated back)
         assert!(p.look(&mut repos, LONG));
         assert_eq!(seen(&p)[3..], [("t3".into(), "c.md".into(), (1, 1)), ("t3".into(), "src/A.rs".into(), (1, 1))], "A.rs changed again");
         // What the chat already shows isn't counted again: here all of a new file but one line touched up since.
         put("new.md", "a\nb\nc\nd\n", &t(21)); git(&["add", "new.md"], &t(21)); git(&["commit", "-qm", "docs: new"], &t(21));
-        let mut repos = Repos::default();
+        let mut repos = asks(&root);
         feed(&mut p, bash("t5", &root, "cat > new.md", [&t(19), &t(20)], "", json!({"files":[{"filePath":format!("{root}\\new.md"),"created":true,"hunks":[{"oldStart":0,"newStart":1,"lines":["+a","+b","+c","+e"]}]}]})));
         feed(&mut p, bash("t6", &root, "git commit -qm 'docs: new'", [&t(21), &t(22)], "", Value::Null));
         p.look(&mut repos, LONG);
@@ -917,6 +948,9 @@ mod tests {
         assert!(!p.look(&mut repos, LONG), "no word of whose commit it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// `Repos` with one listed project.
+    fn asks(project: &str) -> Repos { let mut r = Repos::default(); r.projects([project.to_string()]); r }
 
     /// A repo in the temp folder with one commit at 10:00, for the two tests below.
     struct Repo { dir: std::path::PathBuf, root: String }
@@ -952,7 +986,7 @@ mod tests {
     fn git_that_fails_is_asked_again() {
         let r = Repo::new("shell-retry", &["a.rs"]);
         r.put("a.rs", "two\n", 2); r.git(&["commit", "-qam", "fix: a"], 3);
-        let mut repos = Repos { broken: true, retry: std::time::Duration::ZERO, ..Default::default() };
+        let mut repos = Repos { broken: true, retry: std::time::Duration::ZERO, ..asks(&r.root) };
         let mut p = crate::code::Parser::default();
         r.run(&mut p, "t1", "fix a.rs; git commit -qam 'fix: a'", 1, 4);
         assert!(!p.look(&mut repos, LONG), "no answer: it waits");
@@ -960,7 +994,7 @@ mod tests {
         assert!(p.look(&mut repos, LONG));
         assert_eq!(r.of(&p, "t1"), ["a.rs"]);
         // A git that never answers holds a command only for a few failures; one that just failed isn't asked at once.
-        let mut repos = Repos { broken: true, ..Default::default() };
+        let mut repos = Repos { broken: true, ..asks(&r.root) };
         r.run(&mut p, "t2", "git commit -qam 'fix: a'", 1, 4);
         for _ in 0..9 { p.look(&mut repos, LONG); }
         assert_eq!(repos.fails.values().map(|f| f.0).collect::<Vec<_>>(), [1, 1], "the log and the file list, once each");
@@ -970,7 +1004,7 @@ mod tests {
         assert!(!p.look(&mut repos, LONG) && r.of(&p, "t2").is_empty(), "given up");
         // Only the log fails: what the disk shows is still found at the end.
         r.run(&mut p, "t3", "fix a.rs; git commit -qF msg", 1, 4);
-        let mut repos = Repos { retry: std::time::Duration::ZERO, ..Default::default() };
+        let mut repos = Repos { retry: std::time::Duration::ZERO, ..asks(&r.root) };
         std::fs::rename(r.dir.join(".git/logs"), r.dir.join(".git/logs-off")).unwrap();
         std::fs::write(r.dir.join(".git/HEAD"), "ref: refs/heads/none\n").unwrap();
         for _ in 0..GIVE_UP { p.look(&mut repos, LONG); }
@@ -978,10 +1012,53 @@ mod tests {
     }
 
     #[test]
+    fn a_strangers_repo_starts_no_program() {
+        // Somebody's unpacked repo inside a listed project; the chat's command went there.
+        let r = Repo::new("shell-trap", &["a.rs"]);
+        let inner = Repo { dir: r.dir.join("got/it"), root: format!("{}\\got\\it", r.root) };
+        inner.put("b.rs", "one\n", 0); inner.git(&["init", "-q"], 0); inner.git(&["add", "."], 0); inner.git(&["commit", "-qm", "start"], 0);
+        inner.put("b.rs", "two\n", 2); inner.git(&["commit", "-qam", "fix: b"], 2);
+        let ran = crate::git::booby_trap(&inner.dir);
+        let took = || { let t = std::fs::read_to_string(&ran).unwrap_or_default(); let _ = std::fs::remove_file(&ran); t };
+        inner.git(&["ls-files", "-z"], 0); assert!(took().contains("fsmonitor"), "plain git walks into the trap");
+        inner.git(&["show", "HEAD"], 0); assert!(took().contains("textconv"));
+        let mut p = crate::code::Parser::default();
+        r.run(&mut p, "t1", "cd got/it && sed -i s/one/two/ b.rs && git commit -qam 'fix: b'", 1, 3);
+        let mut repos = asks(&r.root);
+        assert!(!p.look(&mut repos, LONG) && p.edits.is_empty(), "git isn't asked there");
+        assert!(repos.fails.is_empty() && repos.tracked.keys().all(|k| same(k, &r.root)) && repos.made.keys().all(|k| same(k, &r.root)));
+        assert_eq!(took(), "");
+        // Listed as a project: asked, and still none of its programs runs.
+        r.run(&mut p, "t2", "cd got/it && sed -i s/one/two/ b.rs && git commit -qam 'fix: b'", 1, 3);
+        assert!(p.look(&mut asks(&inner.root), LONG));
+        assert_eq!((r.of(&p, "t2"), p.edits[0].counts()), (vec!["got/it/b.rs".to_string()], (1, 1)));
+        assert!(diff(&inner.root, "HEAD~1", &["b.rs".into()]).contains("+two"));
+        assert_eq!(took(), "");
+        crate::git::lose_blob(&inner.dir, "b.rs");
+        assert!(git_out(&inner.root, &["show", PATCH[0], PATCH[1], "HEAD"]).is_none());
+        assert_eq!(took(), "");
+    }
+
+    #[test]
+    fn a_projects_worktrees_are_asked_too() {
+        let r = Repo::new("shell-trees", &["a.rs", "sub/b.rs"]);
+        let (one, two) = (format!("{}/.worktrees/one", r.root), format!("{}/.worktrees/two", r.root));
+        r.git(&["worktree", "add", "-q", "-b", "one", &one], 1); r.git(&["-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "two", &two], 1);
+        let mut repos = asks(&format!("{}\\sub", r.root));
+        assert!([&r.root, &one, &two].into_iter().all(|d| repos.is_ours(&repo_root(d).unwrap())), "of a project that is a folder in the repo");
+        assert!(asks(&one).is_ours(&two) && !Repos::default().is_ours(&r.root));
+        assert!(!repos.is_ours(&format!("{}/sub", r.root)));
+        // Another repo where a worktree was.
+        std::fs::remove_dir_all(&one).unwrap(); std::fs::create_dir_all(format!("{one}/.git")).unwrap();
+        repos.projects([r.root.clone()]);
+        assert!(!repos.is_ours(&one) && repos.is_ours(&two));
+    }
+
+    #[test]
     fn odd_names_patterns_reverts_and_background_commands() {
         let odd = ["Makefile", "docs/My Notes+[1].md", "src/ui/a.rs", "src/ui/b.rs", "src/a.rs"];
         let r = Repo::new("shell-odd", &odd);
-        let (mut repos, mut p) = (Repos::default(), crate::code::Parser::default());
+        let (mut repos, mut p) = (asks(&r.root), crate::code::Parser::default());
         for f in odd { r.put(f, "two\n", 2); }
         r.run(&mut p, "t1", "python fix.py Makefile 'docs/My Notes+[1].md'", 1, 3);
         r.run(&mut p, "t2", "sed -i s/one/two/ src/ui/*.rs", 1, 3);
@@ -992,12 +1069,12 @@ mod tests {
         r.git(&["commit", "-qam", "all two"], 4); r.git(&["revert", "--no-edit", "HEAD"], 6);
         r.put("src/a.rs", "other\n", 6); r.git(&["commit", "-qam", "fix"], 6);
         r.run(&mut p, "t3", "git revert --no-edit HEAD # fix", 5, 7);
-        p.look(&mut Repos::default(), LONG);
+        p.look(&mut asks(&r.root), LONG);
         assert_eq!(r.of(&p, "t3").len(), odd.len());
         assert!(!p.edits.iter().any(|e| e.tool_id == "t3" && e.hunks.iter().flat_map(|h| &h.lines).any(|l| l == "+other")));
         r.git(&["checkout", "-q", "-b", "side", "HEAD~3"], 7); r.git(&["cherry-pick", "HEAD@{1}"], 8);
         r.run(&mut p, "t4", "git cherry-pick main", 8, 9);
-        p.look(&mut Repos::default(), LONG);
+        p.look(&mut asks(&r.root), LONG);
         assert_eq!(r.of(&p, "t4"), ["src/a.rs"]);
 
         // A background command is looked at when it is over: its result comes as it starts. A stopped one (a server) isn't.
@@ -1005,14 +1082,14 @@ mod tests {
         let note = |id: &str, status: &str| json!({"type":"queue-operation","operation":"enqueue","timestamp":Repo::at(20),"content":format!("<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>{id}</tool-use-id>\n<status>{status}</status>\n</task-notification>")}).to_string();
         r.put("src/ui/b.rs", "at once\n", 10);
         launch(&mut p, "t6", "sed -i s/a/b/ src/ui/a.rs src/ui/b.rs; serve");
-        assert!(p.look(&mut Repos::default(), LONG));
+        assert!(p.look(&mut asks(&r.root), LONG));
         assert_eq!(r.of(&p, "t6"), ["src/ui/b.rs"], "changed before it went to the background");
         launch(&mut p, "t5", "sleep 9; sed -i s/a/b/ src/a.rs"); launch(&mut p, "t7", "test src/a.rs");
         r.put("src/a.rs", "late\n", 15); r.put("src/ui/a.rs", "late\n", 15);
-        assert!(!p.look(&mut Repos::default(), LONG));
+        assert!(!p.look(&mut asks(&r.root), LONG));
         let two = note("t5", "completed").replace("</task-notification>", &format!("</task-notification>{}", "\\n<task-notification>\\n<tool-use-id>t7</tool-use-id><status>completed</status></task-notification>"));
         for l in [two.clone(), two, note("t6", "killed")] { p.feed_jsonl(&l); }
-        assert!(p.look(&mut Repos::default(), LONG));
+        assert!(p.look(&mut asks(&r.root), LONG));
         assert_eq!((r.of(&p, "t5"), r.of(&p, "t6")), (vec!["src/a.rs".to_string()], vec!["src/ui/b.rs".to_string()]), "stopped: not looked at again");
         assert!(r.of(&p, "t7").is_empty(), "a test only names the file, and it ran for long");
     }
@@ -1027,7 +1104,7 @@ mod tests {
         let mut p = Parser::default();
         for i in 0..KEEP_EDITS { p.feed(&json!({"type":"assistant","timestamp":Repo::at(1),"message":{"content":[{"type":"tool_use","id":format!("e{i}"),"name":"Edit","input":{"file_path":format!("{}\\a.rs", r.root),"old_string":"a","new_string":"b"}}]}})); }
         r.run(&mut p, "t1", "git commit -m 'feat: many'", 2, 4);
-        assert!(p.look(&mut Repos::default(), LONG));
+        assert!(p.look(&mut asks(&r.root), LONG));
         p.trim();
         assert_eq!((p.edits.iter().filter(|e| e.tool == "Edit").count(), r.of(&p, "t1").len(), p.touched.len()), (KEEP_EDITS, COMMIT_FILES, names.len()));
         let last = p.edits.iter().rfind(|e| e.tool_id == "t1").unwrap();

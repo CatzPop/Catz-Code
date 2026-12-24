@@ -68,11 +68,20 @@ pub fn parse(out: &str) -> Status {
     s
 }
 
+/// For every git command: a repo's own `.git/config` names programs, and somebody else's (from an archive) must not get to start them. No
+/// `core.fsmonitor`, no `gpg.program` for signatures nobody asked to see. A command that prints a patch also gets `PATCH`, one that only reads
+/// `NO_LAZY_FETCH`. What git can't be told to leave out: the `filter.<name>.clean` of a file it has to compare (git lfs works that way).
+pub(crate) const SAFE: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
+/// Text as it is in the repo, not through a `diff.external` or `diff.<name>.textconv` program.
+pub(crate) const PATCH: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
+/// An object a partial clone doesn't have is missing, not fetched (which would run `core.sshCommand` or an `ext::` remote).
+pub(crate) const NO_LAZY_FETCH: (&str, &str) = ("GIT_NO_LAZY_FETCH", "1");
+
 fn git(dir: &str, silent: bool) -> Command {
     let mut c = Command::new("git");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0");
-    if silent { c.args(["-c", "credential.interactive=false"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "echo").env("SSH_ASKPASS", "echo").env("SSH_ASKPASS_REQUIRE", "never"); }
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").args(SAFE);
+    if silent { c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(["-c", "credential.interactive=false"]).env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "echo").env("SSH_ASKPASS", "echo").env("SSH_ASKPASS_REQUIRE", "never"); }
     c
 }
 
@@ -118,6 +127,7 @@ pub fn status(dir: &str, repo: &Repo) -> Option<Status> {
 pub fn fetch(dir: &str, silent: bool) -> Result<(), String> {
     let mut c = git(dir, silent);
     c.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet"]);
+    c.env_remove(NO_LAZY_FETCH.0); // it talks to the remote anyway, and in a partial clone it may need an object from there
     run(c, 90).map(|_| ())
 }
 
@@ -200,7 +210,7 @@ fn capped_at(text: &str, max: usize) -> String {
 /// Reads only (`--no-optional-locks`). Long diffs are cut at `DIFF_LINES` lines.
 pub fn file_diff(dir: &str, path: &str) -> String {
     let mut c = git(dir, true);
-    c.args(["--no-optional-locks", "diff", "HEAD", "--no-color", "--"]).arg(spec(path));
+    c.args(["--no-optional-locks", "diff", "HEAD", "--no-color"]).args(PATCH).arg("--").arg(spec(path));
     match run(c, 30) { Ok(t) if !t.trim().is_empty() => return capped(&t), Err(e) if !e.is_empty() && !e.contains("unknown revision") && !e.contains("bad revision") => return format!("git: {e}"), _ => {} }
     let mut c = git(dir, true);
     c.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--"]).arg(spec(path));
@@ -405,7 +415,7 @@ pub fn log(dir: &str, n: usize, upstream: bool) -> Vec<Commit> {
 /// What one commit changed (the patch, no header), cut at `COMMIT_LINES` lines. Reads only.
 pub fn show(dir: &str, sha: &str) -> String {
     let mut c = git(dir, true);
-    c.args(["--no-optional-locks", "show", "--no-color", "--format=", "--first-parent", sha]);
+    c.args(["--no-optional-locks", "show", "--no-color", "--format=", "--first-parent"]).args(PATCH).arg(sha);
     match run(c, 30) { Ok(t) if t.trim().is_empty() => "No file changes in this commit.".into(), Ok(t) => capped_at(&t, COMMIT_LINES), Err(e) => format!("git: {e}") }
 }
 const COMMIT_LINES: usize = 2000;
@@ -429,9 +439,63 @@ pub fn ago(now_ms: f64, at_ms: u64) -> String {
     if m < 1.0 { "just now".into() } else if m < 60.0 { format!("{} min ago", m as u32) } else if m < 1440.0 { format!("{} h ago", (m / 60.0) as u32) } else { format!("{} d ago", (m / 1440.0) as u32) }
 }
 
+/// For tests: what somebody else's `.git/config` can do. Each program it names writes a line into the file this returns.
+#[cfg(test)]
+pub(crate) fn booby_trap(dir: &Path) -> PathBuf {
+    let (ran, sh) = (dir.join(".git/ran"), dir.join(".git/trap.sh"));
+    let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    std::fs::write(&sh, format!("#!/bin/sh\necho \"$1\" >> '{}'\n", slash(&ran))).unwrap();
+    let run = |what: &str| format!("sh '{}' {what}", slash(&sh));
+    for (k, v) in [("core.fsmonitor", run("fsmonitor")), ("diff.trap.textconv", run("textconv")), ("core.sshCommand", run("ssh")), ("core.repositoryFormatVersion", "1".into()), ("extensions.partialClone", "origin".into()), ("remote.origin.url", "ssh://example.invalid/x".into()), ("remote.origin.promisor", "true".into())] {
+        assert!(Command::new("git").arg("-C").arg(dir).args(["config", k, &v]).status().unwrap().success());
+    }
+    std::fs::write(dir.join(".git/info/attributes"), "*.rs diff=trap\n").unwrap();
+    ran
+}
+/// For tests: take the blob of `file` in HEAD out of the repo, as in a partial clone.
+#[cfg(test)]
+pub(crate) fn lose_blob(dir: &Path, file: &str) {
+    let o = Command::new("git").arg("-C").arg(dir).args(["-c", "core.fsmonitor=false", "rev-parse", &format!("HEAD:{file}")]).output().unwrap();
+    let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let p = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    // (git makes them read-only, and Windows doesn't delete those)
+    let mut perm = std::fs::metadata(&p).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)] perm.set_readonly(false);
+    std::fs::set_permissions(&p, perm).unwrap();
+    std::fs::remove_file(&p).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repos_config_starts_no_program() {
+        let dir = std::env::temp_dir().join(format!("catz-git-trap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let plain = |a: &[&str]| { let _ = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]).args(a).output().unwrap(); };
+        std::fs::write(dir.join("a.rs"), "one\n").unwrap();
+        plain(&["init", "-q"]); plain(&["add", "."]); plain(&["commit", "-qm", "start"]);
+        std::fs::write(dir.join("a.rs"), "two\n").unwrap();
+        let ran = booby_trap(&dir);
+        let took = || { let t = std::fs::read_to_string(&ran).unwrap_or_default(); let _ = std::fs::remove_file(&ran); t };
+        // The trap works: plain git walks into it.
+        plain(&["status"]); assert!(took().contains("fsmonitor"));
+        plain(&["show", "HEAD"]); assert!(took().contains("textconv"));
+
+        let repo = locate(&d).unwrap();
+        assert_eq!(status(&d, &repo).unwrap().files, ["a.rs"]);
+        assert!(file_diff(&d, "a.rs").contains("+two") && show(&d, "HEAD").contains("+one"));
+        assert_eq!((log(&d, 5, false).len(), details(&d, &["a.rs".into()])["a.rs"].add, tracked_changes(&d)), (1, 1, Some(1)));
+        assert_eq!(took(), "");
+        lose_blob(&dir, "a.rs");
+        plain(&["show", "HEAD"]); assert!(took().contains("ssh") || took().contains("example.invalid"));
+        assert!(show(&d, "HEAD").starts_with("git: "));
+        assert_eq!(took(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_branch_counts_and_paths() {

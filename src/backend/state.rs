@@ -709,7 +709,9 @@ impl Backend {
         self.code_publish(out.clone(), shell.clone());
         let (from, budget) = (Instant::now(), Duration::from_secs(1));
         let mut more = false;
-        for (id, st) in &mut parsed {
+        repos.projects(snap.projects.iter().map(|p| p.path.clone()));
+        // (While the project list can't be read nothing would count as a project's: the commands wait.)
+        for (id, st) in parsed.iter_mut().filter(|_| projects_known()) {
             if self.quitting.load(Ordering::Relaxed) { return; }
             if st.p.look(&mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); } shell.insert(id.clone(), st.p.touched.clone()); more = true; }
         }
