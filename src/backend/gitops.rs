@@ -308,8 +308,9 @@ impl Backend {
         let (me, p) = (self.arc(), project.to_string());
         std::thread::spawn(move || {
             let r = git_exec(&me, &p, &op);
+            me.git_refresh(&p); // (first: when the pane sees it done, it has the new list)
             me.git_busy.lock().unwrap().remove(&p);
-            me.git_refresh(&p);
+            me.wake();
             match r { Ok(t) => me.toast(clip(&t, 120), false), Err(e) => me.toast(clip(&format!("git: {e}"), 300), true) }
         });
     }

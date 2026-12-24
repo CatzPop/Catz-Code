@@ -414,7 +414,7 @@ impl Ui {
 
         // Keep the tick set to files that are still changed, and the pick on one of them.
         if let Some(new) = self.b.git_undone_take(&project) { self.git.awaited.extend(new.into_iter().map(|f| (project.clone(), f, Instant::now()))); }
-        if !idle { let pfx = tkey(&project, ""); for (_, at) in self.git.spent.iter_mut().filter(|(k, _)| k.starts_with(&pfx)) { *at = Instant::now(); } }
+        if busy == Some("Committing…") { let pfx = tkey(&project, ""); for (_, at) in self.git.spent.iter_mut().filter(|(k, _)| k.starts_with(&pfx)) { *at = Instant::now(); } }
         self.git.follow(&project, &st);
         if !self.git.pick.as_ref().is_some_and(|(p, f)| *p == project && st.files.contains(f)) { self.git.pick = None; }
         if self.git.commit.as_ref().is_some_and(|(p, sha)| *p != project || log.as_ref().is_some_and(|l| !l.iter().any(|c| c.sha == *sha))) { self.git.commit = None; }
