@@ -195,7 +195,7 @@ pub struct AutoMem {
     /// Checks that run on their own (a board without `Checks: shared`), by step: the latest one started (memory only). Only its result
     /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost, on purpose: it ends at its
     /// own, it holds up no other step's check, and it may wait for the clean copy as long as other checks build there. (Its thread can't die
-    /// and leave it "running" either: in a release build a panic ends the whole app, and after the restart the step is paused, `RESTARTED`.)
+    /// and leave it "running" either: in a release build a panic ends the whole app, and after the restart its check runs again, `restarted_again`.)
     solo: std::collections::HashMap<u32, Solo>,
     /// What the chat is told along with the last failed check's output, by step (memory only): the same again for "Fix it" or a retry.
     notes: std::collections::HashMap<u32, String>,
@@ -283,8 +283,10 @@ pub const FIX_START_MS: f64 = 30e3;
 /// How many passing run times are kept per project.
 pub const PASS_KEPT: usize = 5;
 /// Why a check that a restart cut short is paused (`board-checks.json` is read without the board, so the pause is the same for every
-/// board; one with `Checks: shared` puts such a step back in its queue at the first look).
+/// board; such a step goes on by itself at the first look: `requeue_restarted`, `AutoMem::restarted_again`).
 pub const RESTARTED: &str = "the dashboard restarted while this was waiting";
+/// A step that is [x] goes on after a restart (`AutoMem::restarted_again`) when its check was cut short less than this long ago.
+pub const RESTART_DONE_MS: f64 = 24.0 * 3600e3;
 /// Why the steps of a run the user stopped are paused.
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
 /// A shared run that never gave a result (`AutoMem::reclaim_lost_run`).
@@ -485,6 +487,10 @@ pub enum GateAct {
     Check { id: u32, command: String },
     /// The chat stopped early: `AutoMem::gate_decide` with the end its transcript tells (`End::of_failed`; no check runs).
     Stopped(u32),
+}
+
+impl GateAct {
+    pub fn id(&self) -> u32 { match self { GateAct::Check { id, .. } | GateAct::Stopped(id) => *id } }
 }
 
 /// What `gate_decide` needs to know about the step beyond the check's result.
@@ -745,6 +751,20 @@ impl AutoMem {
         }
         acts
     }
+    /// The steps whose check, review or wait a restart cut short (`RESTARTED`) and whose chat has finished: they go on by themselves, with the
+    /// fix rounds they had left. Not one set back to "to do", nor a [x] one that was cut short over `RESTART_DONE_MS` ago (a fix prompt would
+    /// go to a chat long done with). On a `Checks: shared` board the steps with a command are `requeue_restarted`'s. Call it before
+    /// `gate_look`, which has the chats it saw working itself.
+    pub fn restarted_again(&self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, judge: bool, now: f64) -> Vec<GateAct> {
+        if !b.errors.is_empty() { return vec![]; }
+        b.steps.iter().filter(|s| s.status != Status::Todo && chats.get(&s.id) == Some(&ChatState::Finished) && !self.worked.contains(&s.id))
+            .filter(|s| self.gates.get(&s.id).is_some_and(|g| matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && (s.status != Status::Done || now - g.at < RESTART_DONE_MS)))
+            .filter_map(|s| match b.check_for(s.id) {
+                Some(_) if b.shared_checks => None,
+                Some(c) => Some(GateAct::Check { id: s.id, command: c.to_string() }),
+                None => (s.worktree || judge).then(|| GateAct::Check { id: s.id, command: String::new() }),
+            }).collect()
+    }
     /// The gate decided to pause step `id` (`gate_decide` set it so) and that is now carried out. False = a check that began in between, or
     /// its chat at work again, has the step: the old pause isn't written over it.
     pub fn pause_carried_out(&mut self, id: u32, why: &str, now: f64) -> bool {
@@ -882,7 +902,7 @@ impl AutoMem {
 /// - finished: its check runs when the step has one (`Check:` line); the step's own chat marking it [x] doesn't skip it;
 /// - stopped early (error, not the usage limit): only with `auto` on, and not for a step that is already [x];
 /// - a failure that waited for the other chats in the project is checked again once none of them is working.
-/// A chat already finished when the dashboard started is left alone; so is a step whose check is running right now.
+/// A chat already finished when the dashboard started is left alone (but for `AutoMem::restarted_again`); so is a step whose check is running right now.
 pub fn gate_look(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, auto: bool, now: f64) -> Vec<GateAct> { gate_look_j(mem, b, chats, auto, false, now) }
 /// `gate_look` with the reviewer on (`judge`): every finished step goes through the gate, one without a check with an empty command
 /// (it "passes" at once and the reviewer decides).
@@ -1750,6 +1770,42 @@ mod shared_tests {
         assert!(paused("why").paused_again(&plain, &one(C::Finished), &done(300e3), false, 900e3).is_empty());
         assert_eq!(paused("why").paused_again(&plain, &one(C::Finished), &done(300e3), true, 900e3), vec![GateAct::Check { id: 1, command: String::new() }]);
         for box_ in ["[x]", "[ ]"] { assert!(paused("why").paused_again(&parse(&format!("# Board: t\nCheck: cargo test\n\n## {box_} 1. one\nFiles: a.rs\n")), &one(C::Finished), &done(300e3), false, 900e3).is_empty(), "{box_}"); }
+    }
+
+    #[test]
+    fn what_a_restart_cut_short_goes_on() {
+        use ChatState as C;
+        let day = RESTART_DONE_MS;
+        let look = |head: &str, box_: &str, extra: &str, why: &str, chat: C, judge: bool, now: f64| {
+            let b = parse(&format!("# Board: t\n{head}\n## [{box_}] 1. one\n{extra}Files: a.rs\n"));
+            let mut m = AutoMem::default();
+            m.gate_begin(1, &ctx("cargo test"), 0.0);
+            m.gate_pause(1, why, 0.0);
+            m.restarted_again(&b, &std::collections::HashMap::from([(1, chat)]), judge, now)
+        };
+        let run = |c: &str| vec![GateAct::Check { id: 1, command: c.into() }];
+        let own = "Check: cargo test\n";
+        assert_eq!(look(own, "~", "", RESTARTED, C::Finished, false, 9.0 * day), run("cargo test"), "however long ago");
+        for why in [STOPPED, "why"] { assert!(look(own, "~", "", why, C::Finished, true, 1.0).is_empty(), "{why}"); }
+        for chat in [C::Busy, C::NeedsYou, C::Failed, C::LimitHit] { assert!(look(own, "~", "", RESTARTED, chat, true, 1.0).is_empty(), "{chat:?}"); }
+        // To do: nothing to check. Done: only when that was lately.
+        assert!(look(own, " ", "", RESTARTED, C::Finished, true, 1.0).is_empty());
+        assert_eq!(look(own, "x", "", RESTARTED, C::Finished, false, day - 1.0), run("cargo test"));
+        assert!(look(own, "x", "", RESTARTED, C::Finished, false, day).is_empty());
+        // No check: only its review or its merge was cut short.
+        assert!(look("", "~", "", RESTARTED, C::Finished, false, 1.0).is_empty());
+        assert_eq!(look("", "~", "", RESTARTED, C::Finished, true, 1.0), run(""));
+        assert_eq!(look("", "~", "Worktree: yes\n", RESTARTED, C::Finished, false, 1.0), run(""));
+        // `Checks: shared`: a step with a command goes back in the queue instead, one that only had its review goes on here.
+        assert!(look("Checks: shared\nCheck: cargo test\n", "~", "", RESTARTED, C::Finished, true, 1.0).is_empty());
+        assert_eq!(look("Checks: shared\n", "~", "", RESTARTED, C::Finished, true, 1.0), run(""));
+        // Its chat was seen working: `gate_look` checks it when it is through.
+        let b = parse("# Board: t\nCheck: cargo test\n\n## [~] 1. one\nFiles: a.rs\n");
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx("cargo test"), 0.0);
+        m.gate_pause(1, RESTARTED, 0.0);
+        m.worked.insert(1);
+        assert!(m.restarted_again(&b, &std::collections::HashMap::from([(1, C::Finished)]), true, 1.0).is_empty());
     }
 
     #[test]

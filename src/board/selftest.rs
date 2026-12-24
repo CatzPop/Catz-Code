@@ -542,7 +542,9 @@ Files: `ui.rs` if needed
         fn tick(m: &mut AutoMem, b: &Board, chats: &Chats, now: f64) -> (Option<Run>, Vec<u32>) {
             m.siblings_busy = chats.values().any(|c| matches!(c, ChatState::Busy));
             let mut begun = vec![];
-            for act in gate_look_j(m, b, chats, true, false, now) {
+            let mut looks = m.restarted_again(b, chats, false, now);
+            looks.extend(gate_look_j(m, b, chats, true, false, now));
+            for act in looks {
                 let GateAct::Check { id, command } = act else { continue };
                 let ctx = sctx(b, id);
                 if b.shared_checks && !command.trim().is_empty() { m.shared_ask(id, &ctx, chats, now); }
@@ -703,8 +705,8 @@ Files: `ui.rs` if needed
         let (r, begun) = tick(&mut m, &plain, &idle, tf + 300e3 + g);
         check("...and after the fix only that step's check runs again", r.is_none() && begun == [1] && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Passed) && m.run.is_none() && m.pass_secs.is_empty());
         let mut m = AutoMem::with_gates(gates());
-        let (r, begun) = tick(&mut m, &plain, &Chats::new(), now);
-        check("...a restart leaves its cut-short checks paused for the user", r.is_none() && begun.is_empty() && ph(&m, 1) == Some(P::Paused(RESTARTED.into())) && ph(&m, 2) == Some(P::Paused(RESTARTED.into())) && !m.gates.values().any(|g| g.phase == P::Queued));
+        let (r, begun) = tick(&mut m, &plain, &st(&[(1, C::Finished), (2, C::Busy), (3, C::Finished), (4, C::Finished)]), now);
+        check("...after a restart a cut-short check runs again by itself once its chat has finished, and nothing else does", r.is_none() && begun == [1] && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Fixing) && ph(&m, 3) == Some(P::Paused(review.clone())) && ph(&m, 4) == Some(P::Paused(STOPPED.into())));
     }
     // 9. `# Feature N:` headings: steps and stages number from 1 again inside each feature, old boards read as before.
     {

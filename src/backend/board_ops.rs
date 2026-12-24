@@ -606,9 +606,12 @@ impl Backend {
             let states: HashMap<u32, crate::board::ChatState> = chats.get(path).map(|c| c.iter().map(|(id, x)| (*id, x.1)).collect()).unwrap_or_default();
             let (before, owed_before) = (m.gates.clone(), m.saved_owed());
             let mut looks = done_at.get(path).map(|d| m.paused_again(b, &states, d, judge, now)).unwrap_or_default();
+            // What a restart cut short goes on by itself (one whose chat said "done" since is in there already).
+            let cut: Vec<_> = m.restarted_again(b, &states, judge, now).into_iter().filter(|c| !looks.iter().any(|l| l.id() == c.id())).collect();
+            looks.extend(cut);
             looks.extend(crate::board::gate_look_j(m, b, &states, on.contains_key(path), judge, now));
             for g in looks {
-                let id = match &g { crate::board::GateAct::Check { id, .. } => *id, crate::board::GateAct::Stopped(id) => *id };
+                let id = g.id();
                 let Some(step) = b.step(id) else { continue };
                 // The step's chat says what the first attempt ran with.
                 let sess = chats.get(path).and_then(|c| c.get(&id)).and_then(|c| sessions.iter().find(|s| s.session_id == c.0));
