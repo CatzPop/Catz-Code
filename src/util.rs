@@ -514,6 +514,19 @@ pub fn new_uuid() -> String { uuid::Uuid::new_v4().to_string() }
 #[link(name = "kernel32")]
 unsafe extern "system" { fn PeekNamedPipe(pipe: *mut std::ffi::c_void, buf: *mut std::ffi::c_void, size: u32, read: *mut u32, waiting: *mut u32, left: *mut u32) -> i32; }
 
+/// Wait for `child` to end, but not for longer than `most`: one that was killed can stay for good, held by a driver or a dead network drive.
+/// Whether it ended.
+pub fn wait_at_most(child: &mut std::process::Child, most: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + most;
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) { return true; }
+        if std::time::Instant::now() >= until { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+/// How long a killed process gets to be gone before nobody waits for it any more.
+pub const GONE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The reading end of a child's stdout or stderr.
 pub trait OutPipe: Read + std::os::windows::io::AsRawHandle {}
 impl<T: Read + std::os::windows::io::AsRawHandle> OutPipe for T {}
@@ -591,7 +604,7 @@ pub fn run_timeout(mut cmd: std::process::Command, stdin_data: Option<String>, s
     let pipes: Vec<Box<dyn OutPipe>> = vec![Box::new(child.stdout.take()?), Box::new(child.stderr.take()?)];
     let (mut out, mut err) = (vec![], vec![]);
     let deadline = Instant::now().checked_add(Duration::from_secs(secs)); // (None: `NO_LIMIT`)
-    let (status, whole) = drain_child(&mut child, pipes, || deadline.is_some_and(|d| Instant::now() >= d), |c| { let _ = c.kill(); let _ = c.wait(); },
+    let (status, whole) = drain_child(&mut child, pipes, || deadline.is_some_and(|d| Instant::now() >= d), |c| { let _ = c.kill(); wait_at_most(c, GONE_WAIT); },
         |i, b| if i == 0 { out.extend_from_slice(b) } else { err.extend_from_slice(b) });
     Some(match status {
         None => (false, out, b"timed out".to_vec()),
@@ -751,6 +764,15 @@ pub(crate) mod tests_pipe {
         let (ok, out, _) = run_timeout(cmd(&format!("type \"{}\"", f.display())), None, 600).unwrap();
         let _ = fs::remove_file(&f);
         assert!(ok && out == text.as_bytes(), "{ok}, {} of {} bytes", out.len(), text.len());
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_limit() {
+        let mut c = cmd("ping -n 600 127.0.0.1 > nul").spawn().unwrap();
+        let t = Instant::now();
+        assert!(!wait_at_most(&mut c, Duration::from_millis(300)) && t.elapsed() >= Duration::from_millis(300));
+        c.kill().unwrap();
+        assert!(wait_at_most(&mut c, Duration::from_secs(120)));
     }
 
     /// What a command leaves running with its pipes open neither holds up the answer nor spoils it.

@@ -193,13 +193,18 @@ fn shell(cmd: &str) -> Command {
 #[cfg(not(windows))]
 fn shell(cmd: &str) -> Command { let mut c = Command::new("sh"); c.arg("-c").arg(format!("({cmd}) 2>&1")); c }
 
+/// How long `taskkill` gets for a check's process tree: many seconds on a busy PC.
+#[cfg(windows)]
+const TREE_WAIT: Duration = Duration::from_secs(60);
 #[cfg(windows)]
 fn kill_tree(child: &mut std::process::Child) {
     use std::os::windows::process::CommandExt;
     // `child.kill()` would leave cargo & co. running under cmd.exe.
-    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(crate::util::CREATE_NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    // (Every wait here has an end: the check's time limit is over, and nothing may hold its thread any longer.)
+    if let Ok(mut t) = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(crate::util::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        && !crate::util::wait_at_most(&mut t, TREE_WAIT) { let _ = t.kill(); }
     let _ = child.kill();
-    let _ = child.wait();
+    crate::util::wait_at_most(child, crate::util::GONE_WAIT);
 }
 #[cfg(not(windows))]
 fn kill_tree(child: &mut std::process::Child) { let _ = child.kill(); let _ = child.wait(); }
@@ -1140,6 +1145,18 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         // Not stopped: the same call is a plain run.
         let ok = run_until(&d, "echo fine", Duration::from_secs(30), &AtomicBool::new(false), false).unwrap();
         assert!(ok.passed() && ok.tail.contains("fine"));
+    }
+
+    /// `start /b` in a shell that is gone at once: `taskkill /T` doesn't find what it started, which keeps the output open.
+    #[cfg(windows)]
+    #[test]
+    fn the_limit_ends_a_check_whose_grandchild_keeps_the_output_open() {
+        let d = tmp();
+        let t = Instant::now();
+        let r = run(&d, "echo begun& cmd /c start /b ping -n 600 127.0.0.1& ping -n 600 127.0.0.1 > nul", Duration::from_secs(3));
+        assert!(r.outcome == Outcome::TimedOut && r.tail.starts_with("begun"), "{r:?}");
+        assert!(t.elapsed() < STOPPED_BY, "{:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

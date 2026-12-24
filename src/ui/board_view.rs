@@ -308,6 +308,11 @@ impl Ui {
                 for e in &b.errors { ui.label(RichText::new(e).size(12.5).color(TEXT)); }
             });
         }
+        // Nothing moves any more, on no board: what is drawn below is old.
+        if let Some(why) = self.b.stuck_note() {
+            ui.add_space(6.0);
+            notice(ui, BAD, |ui| { ui.set_width(ui.available_width()); ui.label(RichText::new(why).font(semibold(12.5)).color(BAD)); });
+        }
         if let Some(pz) = auto.pause {
             ui.add_space(6.0);
             notice(ui, YOU, |ui| {

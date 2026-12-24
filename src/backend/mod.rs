@@ -355,6 +355,55 @@ fn flush_jobs<T>(jobs: &Mutex<Sender<JobFor<T>>>, max: Duration) -> bool {
     rx.recv_timeout(max) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
 }
 
+/// A `Mutex` that knows which thread holds it: one that locks it again waits for itself for good, and everybody after it too (2026-12-24: a
+/// check's thread did that with `board_mem`, and every board stood still). A debug build, so every test, panics there; a release build says
+/// where in the log and hangs as before (a panic ends the whole app there); `Watch` tells the user.
+pub(super) struct BoardLock<T> { m: Mutex<T>, by: std::sync::atomic::AtomicUsize }
+pub(super) struct BoardGuard<'a, T> { g: std::sync::MutexGuard<'a, T>, by: &'a std::sync::atomic::AtomicUsize }
+impl<T> BoardLock<T> {
+    fn new(v: T) -> Self { Self { m: Mutex::new(v), by: Default::default() } }
+    #[track_caller]
+    fn lock(&self) -> std::sync::LockResult<BoardGuard<'_, T>> {
+        thread_local! { static ME: u8 = const { 0 }; }
+        let me = ME.with(|x| x as *const u8 as usize); // no two live threads share it
+        if self.by.load(Ordering::Relaxed) == me {
+            let at = format!("deadlock: {} locks the boards' memory, which its thread holds already", std::panic::Location::caller());
+            if cfg!(debug_assertions) { panic!("{at}"); }
+            eprintln!("{at}");
+        }
+        let own = |g| { self.by.store(me, Ordering::Relaxed); BoardGuard { g, by: &self.by } };
+        self.m.lock().map(own).map_err(|e| std::sync::PoisonError::new(own(e.into_inner())))
+    }
+}
+impl<T> Drop for BoardGuard<'_, T> { fn drop(&mut self) { self.by.store(0, Ordering::Relaxed); } }
+impl<T> std::ops::Deref for BoardGuard<'_, T> { type Target = T; fn deref(&self) -> &T { &self.g } }
+impl<T> std::ops::DerefMut for BoardGuard<'_, T> { fn deref_mut(&mut self) -> &mut T { &mut self.g } }
+
+/// Which of the two threads that move the boards hangs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stuck { /** the state thread: no board is looked at */ Look, /** the job worker: no chat starts, no check's result counts */ Job }
+
+fn stuck_words(what: Stuck, mins: u32) -> String {
+    let why = match what { Stuck::Look => "the dashboard's look at them hasn't come back, so what you see here is old and no step starts", Stuck::Job => "one job (a chat's start, a merge or a check's result) isn't finished, and the next ones wait for it" };
+    format!("The boards have stood still for {mins} min: {why}. Running chats go on. If it stays like this, restart the dashboard from the tray.")
+}
+
+/// Counts how many looks in a row, one every `WATCH_SECS`, found the same beat of the state thread and the same job running. (Looks, not the
+/// clock: the PC may have slept.)
+#[derive(Default)]
+struct Watch { look: (u64, u32), job: (u64, u32) }
+const WATCH_SECS: u64 = 10;
+/// The boards stood still for this long: said on the board.
+const STUCK_MINS: u32 = 3;
+impl Watch {
+    /// `look` = `Backend::look_beat`, `job` = `Backend::job_beat` (odd while a job runs). What hangs, and for how many minutes.
+    fn see(&mut self, look: u64, job: u64) -> Option<(Stuck, u32)> {
+        let still = |last: &mut (u64, u32), now: u64, on: bool| { *last = (now, if on && last.0 == now { last.1 + 1 } else { 0 }); last.1 * WATCH_SECS as u32 / 60 };
+        let (l, j) = (still(&mut self.look, look, true), still(&mut self.job, job, job % 2 == 1));
+        if l >= STUCK_MINS { Some((Stuck::Look, l)) } else if j >= STUCK_MINS { Some((Stuck::Job, j)) } else { None }
+    }
+}
+
 /// A thread with a name (a debugger, a profiler and a panic in the log show it).
 fn named(name: &str, f: impl FnOnce() + Send + 'static) { std::thread::Builder::new().name(name.into()).spawn(f).expect("start a thread"); }
 
@@ -465,7 +514,12 @@ pub struct Backend {
     /// Boards with auto-advance on: project path -> the (mode, model) their chats start with. Saved in `board-auto.json`.
     board_auto: Mutex<HashMap<String, (Option<String>, Option<String>)>>,
     /// What the automation remembers per board. In memory only: a restart starts nothing unasked.
-    board_mem: Mutex<HashMap<String, crate::board::AutoMem>>,
+    board_mem: BoardLock<HashMap<String, crate::board::AutoMem>>,
+    /// Goes up with each turn of the state thread's loop, and with each start and end of a job (`Watch`).
+    look_beat: AtomicU64,
+    job_beat: AtomicU64,
+    /// The boards stand still: what hangs, for how many minutes. Not in the snapshot: the thread that makes it may be the one that hangs.
+    stuck: Mutex<Option<(Stuck, u32)>>,
     /// "Start now anyway": the limit pause is ignored until this time (ms).
     board_override: AtomicU64,
     /// Little memory left, at the last look at the boards (`board_auto_tick`). One answer for all of them.
@@ -580,7 +634,8 @@ impl Backend {
             chats_seen: AtomicU64::new(0),
             boards: Mutex::new(Default::default()),
             board_auto: Mutex::new(board_auto_from(&auto)),
-            board_mem: Mutex::new(board_mem_from(&checks, &auto)),
+            board_mem: BoardLock::new(board_mem_from(&checks, &auto)),
+            look_beat: AtomicU64::new(0), job_beat: AtomicU64::new(0), stuck: Mutex::new(None),
             board_override: AtomicU64::new(0),
             low_mem: Mutex::new(None),
             mem_ask: Mutex::new(if cfg!(test) { |_| None } else { crate::board::LowMem::now }),
@@ -610,7 +665,23 @@ impl Backend {
     fn spawn_threads(self: Arc<Self>, rx: Receiver<()>, live_rx: Receiver<()>, jobs: Receiver<Job>) {
         // Action worker: holds only a weak ref so it never keeps the backend alive.
         { let me = self.me.clone(); named("jobs", move || {
-            for job in jobs { let Some(b) = me.upgrade() else { return }; job(&b); }
+            for job in jobs { let Some(b) = me.upgrade() else { return }; b.job_beat.fetch_add(1, Ordering::Relaxed); job(&b); b.job_beat.fetch_add(1, Ordering::Relaxed); }
+        }); }
+        // Says so when the boards stand still because the state thread or the job worker hangs.
+        if !PASSIVE.load(Ordering::Relaxed) { let b = self.clone(); named("watch", move || {
+            let mut w = Watch::default();
+            loop {
+                std::thread::sleep(Duration::from_secs(WATCH_SECS));
+                if b.quitting.load(Ordering::Relaxed) { return; }
+                let now = w.see(b.look_beat.load(Ordering::Relaxed), b.job_beat.load(Ordering::Relaxed));
+                let was = std::mem::replace(&mut *b.stuck.lock().unwrap(), now);
+                if now == was { continue; }
+                if let Some((what, mins)) = now.filter(|n| was.is_none_or(|w| w.0 != n.0)) {
+                    eprintln!("the boards stand still: {what:?} hangs for {mins} min, at unix {}", (now_ms() / 1000.0) as u64);
+                    b.toast(stuck_words(what, mins), true);
+                }
+                b.wake();
+            }
         }); }
         // `claude agents --json --all`: the only source of "needs input"; slow, so its own thread.
         { let b = self.clone(); named("claude-agents", move || loop {
@@ -766,6 +837,7 @@ impl Backend {
             // `CATZ_PROF`: every 10 s, how many full passes ran (poked / on the clock) and what the feed and link ticks cost.
             let mut prof = (state::Prof::new(), 0u32, 0u32, Instant::now());
             loop {
+                b.look_beat.fetch_add(1, Ordering::Relaxed);
                 let poked = rx.recv_timeout(Duration::from_millis(250)).is_ok();
                 while rx.try_recv().is_ok() {}
                 if b.quitting.load(Ordering::Relaxed) { return; }
@@ -788,6 +860,9 @@ impl Backend {
             }
         }); }
     }
+
+    /// The boards have stood still for some minutes: why, in words, for the board and the phone.
+    pub fn stuck_note(&self) -> Option<String> { self.stuck.lock().unwrap().map(|(what, mins)| stuck_words(what, mins)) }
 
     /// Window shown, or the phone page asked for something in the last minute.
     pub fn fast_poll(&self) -> bool {
@@ -942,6 +1017,34 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
+    /// Taken twice by one thread it says so at once instead of waiting for itself; other threads just wait their turn.
+    #[test]
+    fn the_boards_lock_names_a_second_lock_by_its_own_thread() {
+        let l = std::sync::Arc::new(super::BoardLock::new(0));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _one = l.lock().unwrap(); let _two = l.lock(); }));
+        let why = r.unwrap_err().downcast::<String>().unwrap();
+        assert!(why.starts_with("deadlock: src") && why.contains("mod.rs"), "{why}");
+        let l = std::sync::Arc::new(super::BoardLock::new(0));
+        let all: Vec<_> = (0..4).map(|_| { let l = l.clone(); std::thread::spawn(move || for _ in 0..1000 { *l.lock().unwrap() += 1; }) }).collect();
+        for t in all { t.join().unwrap(); }
+        assert_eq!(*l.lock().unwrap(), 4000);
+    }
+
+    /// The boards' note comes after three minutes without a beat, and goes with the next one. An idle job worker is no hang.
+    #[test]
+    fn a_hang_is_seen_after_three_minutes() {
+        use super::Stuck;
+        let mut w = super::Watch::default();
+        assert_eq!((0..100).filter_map(|i| w.see(i, 4)).count(), 0, "it moves, and no job runs");
+        let seen: Vec<_> = (0..30).map(|_| w.see(100, 4)).collect();
+        assert!(seen[..18].iter().all(|x| x.is_none()) && seen[18] == Some((Stuck::Look, 3)) && seen[29] == Some((Stuck::Look, 4)), "{seen:?}");
+        assert_eq!(w.see(101, 4), None);
+        let job: Vec<_> = (0..20).map(|i| w.see(200 + i, 5)).collect();
+        assert!(job[17].is_none() && job[18] == Some((Stuck::Job, 3)), "{job:?}");
+        assert_eq!(w.see(300, 7), None, "the next job runs");
+        for what in [Stuck::Look, Stuck::Job] { let t = super::stuck_words(what, 3); assert!(t.starts_with("The boards have stood still for 3 min") && t.contains("restart"), "{t}"); }
+    }
+
     /// Waiting files are written in order, each once with its latest value, and `flush` also waits for the one being written.
     #[test]
     fn write_later_keeps_the_latest_value_in_order_and_flush_waits() {

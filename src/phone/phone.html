@@ -617,6 +617,7 @@ function chatsTab(top, body, r) {
   }
   if (nClosed) { const c = el("button", "fchip end" + (prefs.closed ? " on" : ""), "Closed"); c.append(el("i", null, String(nClosed))); c.title = "Show closed chats too"; c.onclick = () => { prefs.closed = !prefs.closed; savePrefs(); renderTab(true); }; chips.append(c); }
   const mb = top.querySelector(".minibox"); mb.replaceChildren();
+  if (state.stuck) mb.append(el("div", "notice bad", state.stuck));
   if (state.pause) mb.append(el("div", "notice", "Board starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%."));
   if (state.lowMem) mb.append(el("div", "notice", "Board starts and checks wait for memory: the PC has " + state.lowMem + " left."));
   const cur = r.v === "chat" ? r.id : null, m = body;
@@ -990,6 +991,7 @@ function boardTab(m) {
   }
   const pr = el("div", "prog"), pi = el("i"); pi.style.width = (n ? cols[0].length / n * 100 : 0) + "%"; pr.append(pi); w.append(pr);
   if (b.bad) w.append(el("div", "notice bad", "BOARD.md has a problem, so nothing can start until it is fixed: " + b.bad));
+  if (state.stuck) w.append(el("div", "notice bad", state.stuck));
   if (state.pause) { const p = el("div", "notice", "New starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%" + (state.pause.until ? " (resets " + until(state.pause.until) + ")" : "") + ". ");
     const go = el("button", "btn sm", "Start now anyway"); go.onclick = () => act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); p.append(go); w.append(p); }
   if (state.lowMem) w.append(el("div", "notice", "New starts and checks wait for memory: the PC has " + state.lowMem + " left." + (state.pause ? "" : " A step you start yourself goes at once.")));

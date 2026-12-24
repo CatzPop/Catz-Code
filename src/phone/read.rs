@@ -118,7 +118,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     // The PC's Home page: the same lists by the same rules.
     let unseen = seen.as_ref().map(|x| x.unseen(&snap.sessions)).unwrap_or_default();
     let home = crate::ui::phone_view::home(&snap, &crate::home_inspector::home_page(&snap, &std::collections::HashMap::new(), &unseen, &closed, now_ms()));
-    json!({ "ready": snap.ready, "home": home, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "lowMem": low_mem, "now": now_ms(),
+    json!({ "ready": snap.ready, "home": home, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "stuck": b.stuck_note(), "lowMem": low_mem, "now": now_ms(),
         "links": links, "topics": topics, "plans": plans, "console": console, "efforts": efforts })
 }
 

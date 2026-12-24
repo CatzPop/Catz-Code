@@ -919,7 +919,11 @@ impl Backend {
                             O::Exited(_) => owners.iter().filter_map(|id| b.board_triage(&project, *id, &run.command, &r, on, &run.cancel).map(|t| (*id, t))).collect(),
                             O::NotStarted(_) => HashMap::new(),
                         };
-                        per = split_parts(&ids, &cleared, &owners, &triage, &loose, &clean, |id, c| b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.run_covers(seq, id)).then(|| b.board_review(&project, id, &run.command, c)));
+                        per = split_parts(&ids, &cleared, &owners, &triage, &loose, &clean, |id, c| {
+                            // (A statement of its own: `.lock()...then(|| review)` keeps the lock through the review, which locks it again.)
+                            let covers = b.board_mem.lock().unwrap().get(&project).is_some_and(|m| m.run_covers(seq, id));
+                            covers.then(|| b.board_review(&project, id, &run.command, c))
+                        });
                     }
                     let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.",
                         { let bd = b.board_of_any(&project, &ids); ids.iter().map(|i| bd.as_ref().map_or_else(|| sref(*i), |bd| bd.step_ref(*i))).collect::<Vec<_>>().join(", ") }));
@@ -2216,16 +2220,18 @@ mod tests {
             fs::write(d.join("BOARD.md"), board).unwrap();
             d.to_string_lossy().into_owned()
         };
-        let one = project("one", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n\n## [~] 3. c\nCheck: ping -n 600 127.0.0.1 > nul\nFiles: c.txt\n\n## [~] 4. d\nCheck: echo no& exit 1\nFiles: d.txt\n\n## [ ] 5. e\nFiles: e.txt\n\n## [ ] 6. f\nFiles: e.txt\n\n## [ ] 7. g\nFiles: d.txt\n"));
-        let two = project("two", &format!("# Board: t\nChecks: shared\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n"));
-        fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: one.clone() }, Project { name: "two".into(), path: two.clone() }]).to_string()).unwrap();
+        let one = project("one", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n\n## [~] 3. c\nCheck: ping -n 600 127.0.0.1 > nul\nFiles: c.txt\n\n## [~] 4. d\nCheck: echo no& exit 1\nFiles: d.txt\n\n## [ ] 5. e\nFiles: e.txt\n\n## [ ] 6. f\nFiles: e.txt\n\n## [ ] 7. g\nFiles: d.txt\n\n## [~] 8. h\nCheck: echo fine\nFiles: h.txt\n"));
+        let two = project("two", &format!("# Board: t\nChecks: shared\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n\n## [x] 3. c\nFiles: c.txt\n"));
+        // Its check hangs, and what it left behind (`start /b` in a shell of its own, gone at once) keeps the output open after it is stopped.
+        let hung = project("hung", "# Board: t\nChecks: shared\nCheck: cmd /c start /b ping -n 600 127.0.0.1& ping -n 600 127.0.0.1 > nul\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n");
+        fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: one.clone() }, Project { name: "two".into(), path: two.clone() }, Project { name: "hung".into(), path: hung.clone() }]).to_string()).unwrap();
         let b = Backend::new(Arc::new(|| {}));
         let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(120), "{what}: {:?}", b.board_mem.lock().unwrap().iter().map(|(p, m)| (p.clone(), m.gates.clone())).collect::<Vec<_>>()); std::thread::sleep(Duration::from_millis(50)); } };
         let gate = |p: &str, id: u32| b.board_mem.lock().unwrap().get(p).and_then(|m| m.gates.get(&id).cloned());
         let paused = |p: &str, id: u32, why: &str| gate(p, id).is_some_and(|g| matches!(&g.phase, P::Paused(w) if w.contains(why)));
         let note = |p: &str, id: u32| b.board_mem.lock().unwrap()[p].note(id).unwrap_or_default().to_string();
         let ticked = |p: &str, id: u32| fs::read_to_string(crate::board::path_for(p)).unwrap().contains(&format!("## [x] {id}."));
-        until("both boards are read", &|| { let s = b.snapshot.read().unwrap(); s.boards.contains_key(&one) && s.boards.contains_key(&two) });
+        until("the boards are read", &|| { let s = b.snapshot.read().unwrap(); [&one, &two, &hung].iter().all(|p| s.boards.contains_key(*p)) });
 
         // Without `Checks: shared`: the long one shows and can be stopped; the others, begun after it, go on.
         let shown = || b.snapshot.read().unwrap().board_auto.solos.get(&one).map(|v| v.iter().flat_map(|r| r.steps.clone()).collect::<Vec<_>>());
@@ -2245,12 +2251,27 @@ mod tests {
         assert!(note(&one, 4).contains("not known to be yours: bad.txt") && note(&one, 4).contains("on a clean copy of the last commit"), "{}", note(&one, 4));
         assert!(!ticked(&one, 3) && !ticked(&one, 4) && b.board_mem.lock().unwrap()[&one].solo_running().is_empty());
 
-        // `Checks: shared`: one run for both. Step 1 is through on the clean copy, the failure stays with step 2, whose file it is.
-        { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(two.clone()).or_default(); for id in [1, 2] { m.gate_queue(id, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); } }
+        // `Checks: shared`: one run for all. Step 1 is through on the clean copy and so is step 3, which its chat had ticked off (a look at that one's
+        // gate while the boards' lock was held once froze every board); the failure stays with step 2, whose file it is.
+        { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(two.clone()).or_default(); for id in [1, 2, 3] { m.gate_queue(id, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); } }
         b.poke();
         until("the shared run is split", &|| ticked(&two, 1) && paused(&two, 2, "nobody to send the fix to"));
-        assert!(gate(&two, 1).unwrap().result.unwrap().tail.starts_with(CLEAN_MARK) && !gate(&two, 2).unwrap().result.unwrap().passed() && !ticked(&two, 2));
+        assert!([1, 3].iter().all(|id| gate(&two, *id).unwrap().result.unwrap().tail.starts_with(CLEAN_MARK)) && !gate(&two, 2).unwrap().result.unwrap().passed() && !ticked(&two, 2));
         until("the slot is free", &|| b.board_mem.lock().unwrap()[&two].run.is_none());
+
+        // A check that never ends: its limit ends it, and another project's board goes on meanwhile. (Begun here: a board's own limit is a minute at least.)
+        let bd = crate::board::parse(&fs::read_to_string(crate::board::path_for(&hung)).unwrap());
+        let (t, limit) = (Instant::now(), 15);
+        let run = { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(hung.clone()).or_default(); m.gate_queue(1, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); m.next_run(&bd, limit, now_ms()).unwrap() };
+        b.board_gate_run(GateWork::Run { project: hung.clone(), run });
+        b.board_check_rerun(&one, 8);
+        until("the other board goes on", &|| ticked(&one, 8));
+        assert!(gate(&hung, 1).unwrap().phase == P::Running && t.elapsed() < Duration::from_secs(limit as u64), "while the check still hangs");
+        until("the limit ends it", &|| gate(&hung, 1).is_some_and(|g| g.result.is_some_and(|r| r.outcome == crate::gate::Outcome::TimedOut)));
+        assert!(t.elapsed() >= Duration::from_secs(limit as u64));
+        // (Once more, as after any time limit; that run is stopped here.)
+        until("it is tried again", &|| b.board_check_stop(&hung, &[1]));
+        until("and stops", &|| paused(&hung, 1, crate::board::STOPPED));
 
         // Little memory left: a retry, several starts and the checks wait, a review doesn't. Then the checks run.
         use crate::board::LowMem;
