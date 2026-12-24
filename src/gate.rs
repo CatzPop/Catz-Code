@@ -110,7 +110,9 @@ fn cant_run(cmd: &str, code: i32, tail: &str) -> Option<String> {
     let mut last = tail.lines().rev().map(str::trim).filter(|l| !l.is_empty());
     let (end, before) = (last.next().unwrap_or(""), last.next().unwrap_or(""));
     let unknown = end == "operable program or batch file." && before.ends_with("is not recognized as an internal or external command,");
-    if !(code == 127 || code == 9009 || (code == 1 && unknown)) { return None; }
+    // (Named in the command itself: a script the check runs may call a program that isn't there, and that is the code's fault.)
+    let named = || before.strip_prefix('\'').and_then(|b| b.split('\'').next()).is_some_and(|p| expand_tilde(cmd, &crate::util::home().to_string_lossy()).contains(p));
+    if !(code == 127 || code == 9009 || (code == 1 && unknown && named())) { return None; }
     let said = if unknown { before.trim_end_matches(',') } else { end };
     Some(format!("a program or script that `{cmd}` needs was not found (exit code {code}){}", if said.is_empty() { String::new() } else { format!(": {said}") }))
 }
@@ -253,11 +255,14 @@ impl Loose {
     pub fn clean_tells(&self) -> bool { self.known && self.own.is_empty() && !self.others.is_empty() }
 
     /// What the step's chat is told with a fix prompt. `clean` = the commit on whose clean copy the check failed too.
-    pub fn note(&self, clean: Option<&str>) -> Option<String> {
+    pub fn note(&self, clean: Option<(&str, &CheckResult)>) -> Option<String> {
         if self.others.is_empty() { return None; }
         let list = |v: &[String]| format!("{}{}", v.iter().take(12).cloned().collect::<Vec<_>>().join(", "), if v.len() > 12 { format!(" and {} more", v.len() - 12) } else { String::new() });
         let mut s = format!("The check ran in the shared project folder, where these uncommitted files are not known to be yours: {}. If the failure comes from another chat's uncommitted files, message that chat to commit them or take them out of the folder; don't change them yourself.", list(&self.others));
-        if let Some(sha) = clean { s += &format!(" The check failed on a clean copy of the last commit ({sha}) as well, so look at what is committed first."); }
+        if let Some((sha, r)) = clean {
+            let end: Vec<&str> = r.tail.lines().rev().take(40).collect();
+            s += &format!(" The check failed on a clean copy of the last commit ({sha}) as well. When the errors there are about the code, they are in what is committed; the copy has no files that git ignores, so an error about a missing file may only come from that. Its last output:\n```\n{}\n```", end.into_iter().rev().collect::<Vec<_>>().join("\n"));
+        }
         else if !self.own.is_empty() { s += &format!(" Your own uncommitted files ({}) kept the check from being tried on a clean copy of the last commit: commit them once they are finished.", list(&self.own)); }
         Some(s)
     }
@@ -268,7 +273,9 @@ impl Loose {
 pub fn clean_worth(r: &CheckResult, cmd: &str, project: &str) -> bool {
     let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
     let ran = match &r.outcome { Outcome::Exited(c) => *c != 0, Outcome::NotStarted(_) => !r.tail.trim().is_empty(), Outcome::TimedOut => false };
-    ran && !norm(cmd).contains(&norm(project))
+    let (cmd, dir) = (norm(&expand_tilde(cmd, &crate::util::home().to_string_lossy())), norm(project));
+    // (`C:/app` is `/c/app` in Git Bash.)
+    ran && !cmd.contains(&dir) && !dir.split_once(":/").is_some_and(|(drive, rest)| cmd.contains(&format!("/{drive}/{rest}")))
 }
 
 // ---------- shared checks: one run for several steps (`Checks: shared`) ----------
@@ -478,7 +485,7 @@ pub fn wait_unlocked(path: &str, max: Duration, stop: impl Fn() -> bool) {
 /// asked for a look, or its check failed and wasn't sent back for a fix (a flaky failure that came twice). Else the next stage would start on it.
 pub fn reopens(action: &Action, verdict: Option<&Verdict>, triage: Option<&Triage>, check_failed: bool) -> bool {
     // (A doubt that goes back to the chat reopens too: the message may be held by the plan limit, and the step must not stay ticked meanwhile.)
-    matches!(action, Action::Ask { .. }) || matches!(action, Action::Pause { .. }) && (matches!(verdict, Some(Verdict::Review(_) | Verdict::Doubt(_))) || (check_failed && matches!(triage, Some(Triage::Flaky(_)))))
+    matches!(action, Action::Ask { .. }) || matches!(action, Action::Pause { reason } if reason.starts_with(COULD_NOT_RUN)) || matches!(action, Action::Pause { .. }) && (matches!(verdict, Some(Verdict::Review(_) | Verdict::Doubt(_))) || (check_failed && matches!(triage, Some(Triage::Flaky(_)))))
 }
 
 /// A failure that looks like no code's fault is run again this many times (per fix round) before the step waits for the user.
@@ -500,6 +507,9 @@ pub enum Verdict {
     Unavailable(String),
 }
 
+/// How a pause reason starts when the check itself couldn't run.
+const COULD_NOT_RUN: &str = "the check could not run: ";
+
 /// How a pause reason starts when the reviewer asked for it (the board words such a step "Needs review").
 pub const REVIEW_SAYS: &str = "the reviewer says: ";
 
@@ -514,7 +524,7 @@ pub fn decide(i: &Input) -> Action {
     }
     let Some(r) = i.result else { return reviewed(i) };
     if r.passed() { return reviewed(i); }
-    if let Outcome::NotStarted(why) = &r.outcome { return Action::Pause { reason: format!("the check could not run: {why}") }; }
+    if let Outcome::NotStarted(why) = &r.outcome { return Action::Pause { reason: format!("{COULD_NOT_RUN}{why}") }; }
     if let Some(Triage::Flaky(why)) = i.triage {
         return if i.attempt.reruns < MAX_RERUNS { Action::Recheck } else { Action::Pause { reason: format!("the check keeps failing on something that doesn't look like the step's code ({why}); sort that out, then use \"Re-run check\"") } };
     }
@@ -920,7 +930,7 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         assert!(n.contains("not known to be yours: src/b.rs.") && n.contains("message that chat to commit them or take them out") && n.contains("(src/a.rs, docs/x.md) kept the check"), "{n}");
         // All of its own is committed: a clean copy can tell. A folder or wildcard from a shell command counts as touched.
         let l = Loose::of(&dirty[..3], &[], Some(&fs(&["src/c.rs"])));
-        assert!(l.clean_tells() && l.note(Some("abc1234")).unwrap().contains("clean copy of the last commit (abc1234) as well"));
+        assert!(l.clean_tells() && l.note(Some(("abc1234", &failed(&[])))).is_some_and(|n| n.contains("clean copy of the last commit (abc1234) as well") && n.contains("```\nboom\n```")));
         assert!(Loose::of(&dirty, &fs(&["src", "docs/*.md"]), None).others.is_empty());
         // Nothing is known about the step's files: its own work may be among them. Only its own, or nothing: no second run either.
         assert!(!Loose::of(&dirty, &[], None).clean_tells() && Loose::of(&dirty, &[], Some(&[])).clean_tells());
@@ -933,7 +943,9 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         let w = |r: &CheckResult, cmd: &str| clean_worth(r, cmd, "C:\\demo\\app");
         assert!(w(&failed(&[]), "cargo test") && w(&res(Outcome::NotStarted("not found".into()), &[]), "bash check.sh"));
         assert!(!w(&res(Outcome::Exited(0), &[]), "cargo test") && !w(&res(Outcome::TimedOut, &[]), "cargo test"));
-        assert!(!w(&failed(&[]), "cargo test --manifest-path c:/Demo/App/Cargo.toml"));
+        assert!(!w(&failed(&[]), "cargo test --manifest-path c:/Demo/App/Cargo.toml") && !w(&failed(&[]), "bash /c/demo/app/check.sh"));
+        let home = crate::util::home().join("app").to_string_lossy().into_owned();
+        assert!(!clean_worth(&failed(&[]), "cargo test --manifest-path ~/app/Cargo.toml", &home));
         assert!(!w(&CheckResult { outcome: Outcome::NotStarted("no folder".into()), tail: String::new(), files: vec![] }, "cargo test"));
     }
 
@@ -944,8 +956,11 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         for cmd in ["catz-no-such-program --test", "echo a && catz-no-such-program", "exit 127", "exit 9009"] {
             let r = run(&d, cmd, t);
             assert!(matches!(&r.outcome, Outcome::NotStarted(w) if w.contains("was not found")), "{cmd}: {r:?}");
-            assert!(matches!(decide(&input(End::Finished, Some(&r), &Attempt::new(None, None), None, false)), Action::Pause { reason } if reason.starts_with("the check could not run: ")));
+            let act = decide(&input(End::Finished, Some(&r), &Attempt::new(None, None), None, false));
+            assert!(matches!(&act, Action::Pause { reason } if reason.starts_with("the check could not run: ")) && reopens(&act, None, None, true), "a ticked step opens again");
         }
+        // A program that a script of the check calls isn't there: the step's chat can fix that.
+        assert_eq!(cant_run("npm test", 1, "> run\n'jset' is not recognized as an internal or external command,\noperable program or batch file."), None);
         // A test that only prints the words, or fails by itself, did run.
         for cmd in ["exit 1", "echo 'x' is not recognized as an internal or external command, && exit 1"] { assert_eq!(run(&d, cmd, t).outcome, Outcome::Exited(1), "{cmd}"); }
     }

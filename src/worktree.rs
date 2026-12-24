@@ -220,6 +220,7 @@ fn remove_clean(project: &Path) -> Result<(), String> {
         std::fs::remove_dir_all(&wt).map_err(|e| format!("can't remove {}: {e}", wt.display()))?;
     }
     let _ = std::fs::remove_file(clean_stamp(project));
+    let _ = git(project, &["worktree", "unlock", &wt.to_string_lossy()]); // one that was cut off while it was made stays locked, and `prune` skips it
     git(project, &["worktree", "prune"]).map(|_| ())
 }
 
@@ -401,6 +402,10 @@ mod tests {
         assert_eq!(read(p.join("a.txt")), "half");
         assert_eq!(dirty(&p).unwrap(), ["a.txt"]);
         assert!(!git_ok(&p, &["status", "--porcelain"]).unwrap().contains(".worktrees"));
+        // Cut off while git was making it: its folder is half there and git's record is locked.
+        std::fs::remove_file(c.join(".git")).unwrap();
+        git_ok(&p, &["worktree", "lock", &c.to_string_lossy()]).unwrap();
+        assert!(clean_copy(&p).unwrap().0.join("a.txt").exists());
         // A project that is a folder of its repo.
         assert_eq!(read(clean_copy(&p.join("sub")).unwrap().0.join("s.txt")), "s");
         // Unused for long enough: gone, and git has forgotten it.
