@@ -63,12 +63,24 @@ pub(super) fn set_seg(ui: &mut egui::Ui, names: [&str; 2], tips: [&str; 2], on: 
     out
 }
 
+/// At most 3 toasts at a time, newest kept; one with a Reopen button goes only when all of them have one.
+fn trim_toasts(v: &mut Vec<Toast>) { while v.len() > 3 { let i = v.iter().position(|t| t.reopen.is_none()).unwrap_or(0); v.remove(i); } }
+
+#[cfg(test)]
+#[test]
+fn a_reopen_toast_outlives_the_plain_ones() {
+    let t = |text: &str, re: bool| Toast { text: text.into(), error: false, at: std::time::Instant::now(), reopen: re.then(|| crate::backend::Reopen { id: "a".into(), name: "a".into(), was: None, cut: false }) };
+    let left = |mut v: Vec<Toast>| { trim_toasts(&mut v); v.into_iter().map(|t| t.text).collect::<Vec<_>>() };
+    assert_eq!(left(vec![t("closed", true), t("1", false), t("2", false), t("3", false)]), ["closed", "2", "3"]);
+    assert_eq!(left(vec![t("a", true), t("b", true), t("c", true), t("d", true)]), ["b", "c", "d"]);
+}
+
 impl Ui {
     // ---------- toasts & modals ----------
     pub(super) fn toasts(&mut self, ui: &mut egui::Ui) {
         self.shown_toasts.extend(self.b.toasts.lock().unwrap().drain(..));
         self.shown_toasts.retain(|t| t.at.elapsed() < t.stays());
-        if self.shown_toasts.len() > 3 { let n = self.shown_toasts.len() - 3; self.shown_toasts.drain(..n); } // at most 3 at a time, newest kept
+        trim_toasts(&mut self.shown_toasts);
         if self.shown_toasts.is_empty() { return; }
         // Toasts don't move: the next frame they need is the one that drops the oldest.
         let left = self.shown_toasts.iter().map(|t| t.stays().saturating_sub(t.at.elapsed())).min().unwrap_or_default();
@@ -109,6 +121,8 @@ impl Ui {
     /// "Close <name>?" for a working chat, in the window it was asked in (called in each; the main one stands in for a popped-out one that is gone).
     pub(super) fn confirm_close_window(&mut self, ctx: &egui::Context) {
         let Some((id, at)) = self.confirm_close.clone() else { return };
+        // Its session id may have changed since the click; a chat that ended or was deleted needs no question.
+        let id = if self.demo.is_some() { id } else { match self.b.running_id(&id) { Some(n) => n, None => { self.confirm_close = None; return; } } };
         let here = ctx.viewport_id();
         let gone = || !self.panes.floats().iter().any(|i| egui::ViewportId::from_hash_of(("catz_float", *i)) == at);
         if here != at && !(here == egui::ViewportId::ROOT && gone()) { return; }

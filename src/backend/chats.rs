@@ -1099,11 +1099,22 @@ impl Backend {
         let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone());
         let was = self.chat_close_quiet(id);
         let name = name.filter(|n| !n.trim().is_empty()).or_else(|| was.as_ref().and_then(|c| c.lock().unwrap().name.clone())).unwrap_or_default();
-        // Not one of ours (it ended meanwhile): nothing was stopped, so nothing to start again.
-        let reopen = was.map(|c| Reopen { id: id.into(), name: name.clone(), was: Some(c), cut });
+        // Not one of ours (deleted meanwhile): nothing was stopped, so nothing to start again.
+        let Some(was) = was else { self.toast("That chat isn't running here any more", false); return self.poke(); };
+        let reopen = Some(Reopen { id: id.into(), name: name.clone(), was: Some(was), cut });
         self.toasts.lock().unwrap().push(Toast { text: closed_text(&name), error: false, at: Instant::now(), reopen });
         self.wake();
         self.poke();
+    }
+
+    /// The id a chat has now (its session id is remapped on init), when it still runs here.
+    pub fn running_id(&self, id: &str) -> Option<String> {
+        let mut id = id.to_string();
+        for _ in 0..4 {
+            if self.chats.get(&id).is_some() { return Some(id); }
+            id = self.phone_remap.lock().unwrap().get(&id).cloned()?;
+        }
+        None
     }
 
     /// Closing this chat now would cut something off: a turn, a prompt that waits for an answer, queued messages or running subagents.
@@ -1127,6 +1138,13 @@ impl Backend {
                 if b.is_live_elsewhere(&r.id) { return b.toast("That session is still open in another window", true); }
                 let (cwd, name, mode) = { let g = was.lock().unwrap(); (g.cwd.clone(), g.name.clone(), g.permission_mode.clone()) };
                 if !is_dir(&cwd) { return b.toast("Folder not found for this session", true); }
+                // What was picked since it closed is in chat-meta and wins over what it ran with.
+                let meta = chat_meta(&r.id);
+                let name = vstr(&meta, "name").map(String::from).or(name);
+                let mode = vstr(&meta, "permissionMode").map_or(mode, String::from);
+                // Deleted after it was closed: wanted again, or it would run without a row.
+                if b.kept.lock().unwrap().deleted.remove(&r.id).is_some() { b.save_kept(); }
+                if b.quitting.load(Ordering::Relaxed) { return; } // the wait above can outlast a quit, which stops only the chats it knows
                 if let Err(e) = b.start_chat(&r.id, true, &cwd, name, Some(mode), None, None) { return b.toast(e, true); }
                 b.toast(reopened_text(&r.name, r.cut), false);
             }

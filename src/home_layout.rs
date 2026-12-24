@@ -782,7 +782,7 @@ pub fn build_dims(snap: &Snapshot, asks: &HashMap<String, Ask>, st: &HomeState, 
     for lk in &snap.links { l.link_pairs.insert(pair(&lk.a, &lk.b)); }
     let linked_ids: HashSet<&str> = snap.links.iter().flat_map(|k| [k.a.as_str(), k.b.as_str()]).collect();
     for items in by_proj.values_mut() { items.sort_by_key(rank_key); }
-    l.done = order.iter().flat_map(|(k, _)| by_proj.get(k).into_iter().flatten()).filter(|i| i.status == Status::Done && i.s.level != Level::Failed && !snap.stopped_early.contains(&i.s.session_id)).map(|i| i.s.session_id.clone()).collect();
+    l.done = order.iter().flat_map(|(k, _)| by_proj.get(k).into_iter().flatten()).filter(|i| i.status == Status::Done && !(st.hide_done && is_closed(i.s)) /* hidden ones a search brought in stay */ && i.s.level != Level::Failed && !snap.stopped_early.contains(&i.s.session_id)).map(|i| i.s.session_id.clone()).collect();
     let none = order.iter().all(|(k, _)| by_proj.get(k).is_none_or(|v| v.is_empty()));
     l.no_match = none && (narrowed || st.project.is_some()) && !snap.sessions.is_empty();
     l.empty = none && !l.no_match && snap.plans.projects.is_empty();
@@ -1306,6 +1306,7 @@ mod tests {
         let find = |hide_done, search: &str| build(&s2, &HashMap::new(), &HomeState { hide_done, search: search.into(), ..Default::default() }, 1400.0, 0.0);
         let row = find(true, &gone.name).chats.into_iter().find(|c| c.id == gone.session_id).expect("the search lists a closed chat");
         assert_eq!((row_wait_text(&row).as_str(), row.wait.as_str()), ("closed", "closed"));
+        assert!(!find(true, &gone.name).done.contains(&gone.session_id) && find(false, &gone.name).done.contains(&gone.session_id), "Clear done leaves the hidden ones");
         assert!(find(true, " ").chats.iter().all(|c| c.id != gone.session_id) && find(false, "").chats.iter().all(|c| !c.closed));
         let open = s2.sessions.iter().find(|x| x.live).unwrap();
         assert!(!find(true, &open.name).chats.iter().find(|c| c.id == open.session_id).unwrap().closed);
