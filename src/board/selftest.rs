@@ -548,9 +548,10 @@ Files: `ui.rs` if needed
                 let GateAct::Check { id, command } = act else { continue };
                 let ctx = sctx(b, id);
                 if b.shared_checks && !command.trim().is_empty() { m.shared_ask(id, &ctx, chats, now); }
-                else { m.gate_begin(id, &ctx, now); begun.push(id); }
+                else if m.solo_ask(id, &ctx, now) { begun.push(id); }
             }
-            if !b.shared_checks { return (None, begun); }
+            m.drop_reset(b);
+            if !b.shared_checks { begun.extend(m.next_solo(b, now).map(|x| x.0)); return (None, begun); }
             m.requeue_restarted(|id| b.check_for(id).is_some() && b.step(id).is_some_and(|s| s.status != Status::Todo), chats, now);
             let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
             (m.next_run_when_clear(b, chats, limit, now), begun)
@@ -707,6 +708,18 @@ Files: `ui.rs` if needed
         let mut m = AutoMem::with_gates(gates());
         let (r, begun) = tick(&mut m, &plain, &st(&[(1, C::Finished), (2, C::Busy), (3, C::Finished), (4, C::Finished)]), now);
         check("...after a restart a cut-short check runs again by itself once its chat has finished, and nothing else does", r.is_none() && begun == [1] && ph(&m, 1) == Some(P::Running) && ph(&m, 2) == Some(P::Fixing) && ph(&m, 3) == Some(P::Paused(review.clone())) && ph(&m, 4) == Some(P::Paused(STOPPED.into())));
+
+        // ...and while memory is low: every check waits, then one after the other
+        for (what, b) in [("each step its own check", &plain), ("`Checks: shared`", &sh)] {
+            let (mut m, r, begun) = { let mut m = AutoMem::default(); m.low_mem = true; both_finish(m, b, now) };
+            check(&format!("low memory, {what}: finished steps wait their turn"), r.is_none() && begun.is_empty() && m.solo_waits() && [1, 2].iter().all(|id| ph(&m, *id) == Some(P::Queued)));
+            m.low_mem = false;
+            let both = st(&[(1, C::Finished), (2, C::Finished)]);
+            let (r, begun) = tick(&mut m, b, &both, tf);
+            let one = tick(&mut m, b, &both, tf + 1e3).1.is_empty();
+            let ok = if b.shared_checks { run_ids(&got(r)) == [1, 2] } else { r.is_none() && begun == [1] && ph(&m, 2) == Some(P::Queued) && { m.gate_decide(1, End::Finished, Some(ok_r2()), &sctx(b, 1), tf); tick(&mut m, b, &both, tf + 2e3).1 == [2] } };
+            check(&format!("...{what}: with memory back they run, one at a time"), one && ok);
+        }
     }
     // 9. `# Feature N:` headings: steps and stages number from 1 again inside each feature, old boards read as before.
     {

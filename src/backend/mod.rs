@@ -258,7 +258,9 @@ pub struct BoardAuto {
     pub on: HashSet<String>,
     /// A plan limit is at 90%+ and "Start now anyway" wasn't pressed: nothing new starts.
     pub pause: Option<crate::board::Pause>,
-    /// Steps that start by themselves when the pause ends: project path -> step ids.
+    /// Windows has little memory left: until there is more, nothing new starts by itself and no check with a command begins, on any board.
+    pub low_mem: Option<crate::board::LowMem>,
+    /// Steps that start by themselves when the pause ends, or when there is memory again: project path -> step ids.
     pub held: HashMap<String, Vec<u32>>,
     /// Limit-stopped steps that continue by themselves, and about when (ms): project path -> step id.
     pub resume_at: HashMap<String, HashMap<u32, f64>>,
@@ -460,6 +462,10 @@ pub struct Backend {
     board_mem: Mutex<HashMap<String, crate::board::AutoMem>>,
     /// "Start now anyway": the limit pause is ignored until this time (ms).
     board_override: AtomicU64,
+    /// Little memory left, at the last look at the boards (`board_auto_tick`). One answer for all of them.
+    low_mem: Mutex<Option<crate::board::LowMem>>,
+    /// Who is asked for it: `LowMem::now`; in tests "enough", or what the test puts here, or they would wait on a full PC.
+    mem_ask: Mutex<fn(bool) -> Option<crate::board::LowMem>>,
     /// Agent picked on the dev board for a step, over the one its `Agent:` line suggests ("" = no agent). Memory only.
     board_agent: Mutex<HashMap<(String, u32), String>>,
     /// Change key of each open chat's feed; clearing it forces fresh `FeedView`s.
@@ -570,6 +576,8 @@ impl Backend {
             board_auto: Mutex::new(board_auto_from(&auto)),
             board_mem: Mutex::new(board_mem_from(&checks, &auto)),
             board_override: AtomicU64::new(0),
+            low_mem: Mutex::new(None),
+            mem_ask: Mutex::new(if cfg!(test) { |_| None } else { crate::board::LowMem::now }),
             board_agent: Mutex::new(HashMap::new()),
             links: Mutex::new(crate::links::Links::load(&links_file())),
             link_told: Mutex::new(HashSet::new()),

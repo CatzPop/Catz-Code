@@ -228,7 +228,7 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
             { let w = bd.open_needs(id); if !w.is_empty() { return Err(bad(format!("Waits on step {}", w.iter().map(|n| bd.step_ref(*n)).collect::<Vec<_>>().join(", ")))); } }
             if let Some(e) = broken() { return Err(e); }
             if passive() { return Err(no_tokens("Starting steps")); }
-            b.board_start_many(&path, vec![id], mode, model); // not `board_start`: that one opens the chat on the PC
+            b.board_start_quiet(&path, id, mode, model); // not `board_start`: that one opens the chat on the PC
         }
         "retry" => {
             if !matches!(state, Some(TaskState::Failed | TaskState::Check | TaskState::Paused)) { return Err(bad("That step has nothing to carry on with")); }

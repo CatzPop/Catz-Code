@@ -1341,6 +1341,7 @@ impl Backend {
             let a = &snap.board_auto;
             let mut on: Vec<_> = a.on.iter().collect(); on.sort(); on.hash(&mut h);
             a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);
+            a.low_mem.map(|l| l.free >> 30).hash(&mut h); // (whole GB: the number moves all the time)
             let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
             let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
             let mut wr: Vec<(&String, &String, usize)> = a.wraps.iter().flat_map(|(k, m)| m.iter().map(move |(s, t)| (k, s, t.len()))).collect(); wr.sort(); wr.hash(&mut h);
