@@ -918,6 +918,9 @@ impl Backend {
     /// Stop the automation on a step of `board` for the user, and say so.
     pub(super) fn board_gate_pause(&self, project: &str, board: &crate::board::Board, id: u32, why: &str) {
         if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.gate_pause(id, why, now_ms()); }
+        self.board_pause_tell(board, id, why);
+    }
+    fn board_pause_tell(&self, board: &crate::board::Board, id: u32, why: &str) {
         self.board_checks_save();
         self.toast(format!("Board step {} needs you: {why}", step_name(board, id)), true);
     }
@@ -1010,7 +1013,10 @@ impl Backend {
                     match stop { Some(why) => self.board_gate_pause(project, &board, id, &why), None => return Some((merged, format!("the retry could not be started: {}", clip(&e, 400)))) }
                 }
             }
-            A::Pause { reason } => self.board_gate_pause(project, &board, id, &reason),
+            A::Pause { reason } => {
+                let stands = self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| m.pause_carried_out(id, &reason, now_ms()));
+                if stands { self.board_pause_tell(&board, id, &reason); }
+            }
             A::WaitForSiblings => {}
             // The failure looked like nothing in the code: the same check once more (the gate is already back to "running").
             A::Recheck => {

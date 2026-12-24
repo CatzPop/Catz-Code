@@ -166,7 +166,8 @@ pub struct AutoMem {
     /// `Checks: shared`: which run (its `seq`) set a step's gate to `Running`. Gone as soon as the gate is started, queued or reset
     /// again, so an old run's result never lands on a newer gate (`run_covers`).
     ran: std::collections::HashMap<u32, u64>,
-    /// When the last check of a step began (ms, memory only): a "done" its chat said after that is one no check has seen (`paused_again`).
+    /// When the last check of a step began, or its reviewer started reading (ms, memory only): a "done" its chat said after that is one
+    /// nobody has seen (`paused_again`).
     began: std::collections::HashMap<u32, f64>,
     /// `Checks: shared`: how long the last passing runs took (seconds, newest last, at most `PASS_KEPT`). Saved in `board-checks.json`.
     pub pass_secs: Vec<u32>,
@@ -478,7 +479,7 @@ impl AutoMem {
     pub fn gate_decide(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, ctx: &GateCtx, now: f64) -> crate::gate::Action { self.gate_decide_v(id, end, result, None, None, ctx, now) }
     /// The reviewer is being asked about step `id` (its check just passed). Only a gate that is still running moves on to it.
     pub fn gate_reviewing(&mut self, id: u32, now: f64) -> bool {
-        match self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { Some(g) => { g.phase = CheckPhase::Reviewing; g.at = now; true } None => false }
+        match self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { Some(g) => { g.phase = CheckPhase::Reviewing; g.at = now; self.began.insert(id, now); true } None => false }
     }
     /// The turn that just ended in step `id`'s chat was a follow-up in a step that was already done: not the reviewer's to judge.
     pub fn follow_up(&self, id: u32) -> bool { self.follow.contains(&id) }
@@ -653,6 +654,13 @@ impl AutoMem {
             acts.push(GateAct::Check { id: s.id, command });
         }
         acts
+    }
+    /// The gate decided to pause step `id` (`gate_decide` set it so) and that is now carried out. False = a check that began in between, or
+    /// its chat at work again, has the step: the old pause isn't written over it.
+    pub fn pause_carried_out(&mut self, id: u32, why: &str, now: f64) -> bool {
+        let stands = self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Paused(_)));
+        if stands { self.gate_pause(id, why, now); }
+        stands
     }
     /// The chat of step `id`'s retry couldn't be started (`e`). None = try again (`keep_undone`: what was in the way may pass), Some = that was
     /// the last try: the reason to pause the step with (the first error, and the last one when it differs). A gate that moved on meanwhile isn't paused for an old retry.
@@ -1450,6 +1458,17 @@ mod shared_tests {
         assert_eq!(m.paused_again(&b, &one(C::Finished), &done(120e3), false, 210e3), check());
         assert!(paused(STOPPED).paused_again(&b, &one(C::Finished), &done(120e3), false, 210e3).is_empty());
         assert_eq!(paused(STOPPED).paused_again(&b, &one(C::Finished), &done(220e3), false, 900e3), check());
+        // ...nor when the reviewer read that "done" before it paused the step; one said while it was reading counts.
+        let reviewed = || { let mut m = AutoMem::default(); m.gate_begin(1, &ctx("cargo test"), 100e3); assert!(m.gate_reviewing(1, 150e3)); m.gate_pause(1, "why", 200e3); m };
+        assert!(reviewed().paused_again(&b, &one(C::Finished), &done(120e3), false, 210e3).is_empty());
+        assert_eq!(reviewed().paused_again(&b, &one(C::Finished), &done(160e3), false, 210e3), check());
+        // The pause is carried out a moment after it was decided: not over a check that began in between.
+        let mut m = paused("why");
+        assert!(m.pause_carried_out(1, "why", 201e3) && phase(&m, 1) == CheckPhase::Paused("why".into()));
+        m.gate_begin(1, &ctx("cargo test"), 202e3);
+        assert!(!m.pause_carried_out(1, "why", 203e3) && phase(&m, 1) == CheckPhase::Running);
+        m.gate_reset(1);
+        assert!(!m.pause_carried_out(1, "why", 204e3));
         // After a restart only the time of the pause is known.
         let mut m = AutoMem::with_gates(paused("why").gates);
         assert!(m.paused_again(&b, &one(C::Finished), &done(150e3), false, 900e3).is_empty());
