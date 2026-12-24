@@ -53,7 +53,8 @@ pub struct Repo { pub common: PathBuf, pub own: PathBuf, pub prefix: String }
 impl Repo {
     /// A merge (or a cherry-pick, a revert, a rebase) stopped here and its commit is still to be made: what it staged belongs to it.
     /// (Not `merge --squash`: its `SQUASH_MSG` stays behind when the merge is thrown away.)
-    fn finishing(&self) -> bool { ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"].iter().any(|f| self.has(f)) }
+    /// (Nor a rebase that stopped to let its commit be edited: that one is made.)
+    fn finishing(&self) -> bool { ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|f| self.has(f)) || (self.has("REBASE_HEAD") && !self.has("rebase-merge/amend")) }
     fn has(&self, f: &str) -> bool { self.own.join(f).exists() }
 }
 
@@ -282,16 +283,34 @@ fn spec_in(dir: &str, p: &str) -> String {
     changes_now(dir).ok().and_then(|v| v.iter().find_map(real)).map_or_else(|| spec(p), |f| format!(":(top,literal){f}"))
 }
 
-/// A copy of the repo's index (it keeps what git knows about the files on disk, so nothing is read again), gone when dropped.
-struct OwnIndex(PathBuf);
-impl OwnIndex {
-    fn new(own: &Path) -> OwnIndex {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let p = own.join(format!("catz-index-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        let _ = std::fs::copy(own.join("index"), &p); // (none before the first `git add`)
-        OwnIndex(p)
+/// The repo's index, locked as git does it (`index.lock`): until this is dropped no other git stages or commits in this checkout.
+struct IndexLock { own: PathBuf, lock: PathBuf, held: bool }
+impl IndexLock {
+    fn take(own: &Path) -> Result<IndexLock, String> {
+        let lock = own.join("index.lock");
+        for i in 0..20 {
+            if i > 0 { std::thread::sleep(std::time::Duration::from_millis(250)); }
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) { Ok(_) => return Ok(IndexLock { own: own.into(), lock, held: true }), Err(_) if lock.exists() => {} Err(e) => return Err(format!("can't lock git's index: {e}")) }
+        }
+        Err("another git command is still working in this folder (index.lock); try again when it is done".into())
+    }
+    /// A copy of the index as it is, to change apart from it.
+    fn copy(&self, name: &str) -> Result<OwnIndex, String> {
+        let p = self.own.join(format!("catz-index-{name}-{}", std::process::id()));
+        let from = self.own.join("index");
+        if from.exists() { std::fs::copy(&from, &p).map_err(|e| format!("can't copy git's index: {e}"))?; } // (none before the first `git add`)
+        Ok(OwnIndex(p))
+    }
+    /// Make this copy the index and let go of it.
+    fn put(mut self, new: &OwnIndex) -> Result<(), String> {
+        std::fs::copy(&new.0, &self.lock).map_err(|e| e.to_string())?;
+        let to = self.own.join("index");
+        for i in 0.. { match std::fs::rename(&self.lock, &to) { Err(_) if i < 20 => std::thread::sleep(std::time::Duration::from_millis(100)), r => { self.held = r.is_err(); return r.map_err(|e| e.to_string()) } } } // (someone is reading it)
+        Ok(())
     }
 }
+impl Drop for IndexLock { fn drop(&mut self) { if self.held { let _ = std::fs::remove_file(&self.lock); } } } // (once it is the index, a new lock is somebody else's)
+struct OwnIndex(PathBuf);
 impl Drop for OwnIndex { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); let _ = std::fs::remove_file(self.0.with_extension("lock")); } }
 
 /// Put these names in the index back to what the last commit has. Waits a moment for another git that is writing the index.
@@ -309,31 +328,40 @@ fn unstage(dir: &str, names: &[&str]) -> Result<(), String> {
 pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> Result<String, String> {
     if paths.is_empty() { return Err("No files picked".into()); }
     let repo = locate(dir).ok_or("git couldn't read the folder's state")?;
+    let mut t = git(dir, true); t.args(["rev-parse", "--show-toplevel"]);
+    let top = run(t, 10)?.trim().to_string();
+    // Not `commit --only`: that takes what is on disk under each name, so a file taken out of git (`rm --cached`) or a renamed one's old name
+    // would come back. A copy of the index without what is staged of the others; the real one stays as it is if the commit is refused.
+    // Locked all the while: a commit made in between by another chat would be undone by this one.
+    let lock = IndexLock::take(&repo.own)?;
     let all = changes_now(dir)?;
-    if repo.has("MERGE_HEAD") || repo.has("CHERRY_PICK_HEAD") || all.iter().any(|c| c.is('u')) { return Err("A merge is being finished, and its commit takes every changed file git tracks: tick them all".into()); }
-    let (mut gone, mut there): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+    let torn: Vec<&str> = all.iter().filter(|c| c.is('u')).map(|c| c.path.as_str()).collect();
+    if repo.has("MERGE_HEAD") || repo.has("CHERRY_PICK_HEAD") { return Err(format!("A merge is being finished, and its commit takes every changed file git tracks: {}tick them all", if torn.is_empty() { String::new() } else { format!("resolve the conflicts in {}, then ", torn.join(", ")) })); }
+    if !torn.is_empty() { return Err(format!("Resolve the conflicts first in {}", torn.join(", "))); }
+    let (mut gone, mut there, mut others): (Vec<&str>, Vec<&str>, Vec<&str>) = (vec![], vec![], vec![]);
     for c in &all {
         // (Taken out of git but still on disk, a file is listed twice under one name: as deleted, ticked, and as new, not ticked.)
         let (yes, no) = (named(&c.path, paths), named(&c.path, out));
-        if yes.is_none() || yes < no || (yes == no && c.is('?')) { continue; }
+        let old = c.from.as_deref().filter(|_| c.is('R'));
+        if yes.is_none() || yes < no || (yes == no && c.is('?')) { if !c.is('?') { others.push(&c.path); others.extend(old); } continue; }
         if c.y == 'D' || (c.x == 'D' && c.y == '.') { gone.push(&c.path); } else { there.push(c.path.trim_end_matches('/')); } // (`/`: a repo in the repo)
-        if c.is('R') { gone.extend(c.from.as_deref()); }
+        gone.extend(old);
     }
     if gone.is_empty() && there.is_empty() { return Err("None of the ticked files has changes any more".into()); }
-    // Not `commit --only`: that takes what is on disk under each name, so a file taken out of git (`rm --cached`) or a renamed one's old name
-    // would come back. An index of its own, the last commit's plus these changes; the real one stays as it is if the commit is refused.
-    let mut t = git(dir, true); t.args(["rev-parse", "--show-toplevel"]);
-    let top = run(t, 10)?.trim().to_string();
-    let index = OwnIndex::new(&repo.own);
-    let step = |args: &[&str], names: &[&str], secs: u64| { let mut c = git(&top, false); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, (!names.is_empty()).then(|| names.iter().map(|n| format!("{n}\0")).collect()), secs) };
-    let mut h = git(dir, true); h.args(["rev-parse", "-q", "--verify", "HEAD"]);
-    step(if run(h, 10).is_ok() { &["read-tree", "--reset", "HEAD"] } else { &["read-tree", "--empty"] }, &[], 60)?;
-    if !gone.is_empty() { step(&["update-index", "-z", "--force-remove", "--stdin"], &gone, 60)?; }
-    if !there.is_empty() { step(&["update-index", "-z", "--add", "--remove", "--replace", "--stdin"], &there, 60)?; }
-    step(&["commit", "-m", msg], &[], 120)?;
+    let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = git(&top, false); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
+    let list = |names: &[&str]| Some(names.iter().map(|n| format!("{n}\0")).collect::<String>());
+    const RESET: [&str; 4] = ["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"];
+    {
+        let index = lock.copy("commit")?;
+        if !others.is_empty() { step(&index, &RESET, Some(specs(&others)), 60)?; }
+        if !gone.is_empty() { step(&index, &["update-index", "-z", "--force-remove", "--stdin"], list(&gone), 60)?; }
+        if !there.is_empty() { step(&index, &["update-index", "-z", "--add", "--remove", "--replace", "--stdin"], list(&there), 60)?; }
+        step(&index, &["commit", "-m", msg], None, 120)?;
+    }
     // The real index gets these paths as they are committed now; what else is staged there stays.
     gone.extend(there);
-    unstage(dir, &gone).map_err(|e| format!("Committed, but git still lists the files as staged: {e}"))?;
+    let after = lock.copy("after").and_then(|index| { step(&index, &RESET, Some(specs(&gone)), 60)?; lock.put(&index) });
+    after.map_err(|e| format!("Committed, but git still lists the files as staged: {e}"))?;
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
@@ -934,6 +962,7 @@ mod tests {
     fn g(dir: &str, args: &[&str]) -> String { let mut c = git(dir, true); c.args(args); run(c, 60).unwrap_or_else(|e| panic!("git {args:?}: {e}")) }
     fn put(base: &Path, f: &str, t: &str) { let p = base.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
     fn st(dir: &str) -> Status { status(dir, &locate(dir).unwrap()).unwrap() }
+    fn repo_has(dir: &str, f: &str) -> bool { locate(dir).unwrap().has(f) }
     /// The files of the last commit, sorted.
     fn last(dir: &str) -> Vec<String> { let mut v: Vec<String> = g(dir, &["show", "-z", "--no-renames", "--name-only", "--format=", "HEAD"]).split('\0').filter(|f| !f.is_empty()).map(String::from).collect(); v.sort(); v }
     fn v(x: &[&str]) -> Vec<String> { x.iter().map(|s| s.to_string()).collect() }
@@ -1038,6 +1067,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Nobody else commits while a partial commit is made (a hook looks for the lock), and a lock that stays is waited for, then said. A staged
+    /// executable bit goes along, `git add -N` files too.
+    #[test]
+    fn a_partial_commit_holds_the_index() {
+        let (base, dir) = repo_of("lock", &["a.txt", "b.txt", "run.sh"]);
+        g(&dir, &["config", "core.fileMode", "false"]);
+        put(&base, "a.txt", "edited\n"); put(&base, "b.txt", "edited\n"); put(&base, "new.sh", "x\n"); put(&base, "intent.txt", "x\n");
+        g(&dir, &["update-index", "--chmod=+x", "run.sh"]); g(&dir, &["add", "--chmod=+x", "new.sh"]); g(&dir, &["add", "-N", "intent.txt"]);
+        put(&base, ".git/hooks/pre-commit", "#!/bin/sh\ntest -f .git/index.lock && touch .git/was-locked\n");
+        commit_paths(&dir, "scripts", &v(&["a.txt", "run.sh", "new.sh", "intent.txt"]), &v(&["b.txt"])).unwrap();
+        assert!(base.join(".git/was-locked").exists() && !base.join(".git/index.lock").exists());
+        assert_eq!(last(&dir), ["a.txt", "intent.txt", "new.sh", "run.sh"]);
+        assert_eq!(g(&dir, &["ls-tree", "HEAD"]).lines().filter(|l| l.starts_with("100755")).count(), 2);
+        assert_eq!(st(&dir).files, ["b.txt"]);
+        put(&base, ".git/index.lock", "");
+        assert!(commit_paths(&dir, "x", &v(&["b.txt"]), &[]).unwrap_err().contains("another git command"));
+        assert!(base.join(".git/index.lock").exists(), "not ours to remove");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A refused commit leaves new files as they were, an undone one says which were new, a stopped rebase's new files aren't new, and a merge
     /// can't be committed in part.
     #[test]
@@ -1060,6 +1109,11 @@ mod tests {
         g(&dir, &["merge", "--abort"]); g(&dir, &["switch", "-q", "feat"]);
         fails(&["rebase", "main"]);
         assert_eq!((st(&dir).conflicts, st(&dir).added), (1, 0), "{:?}", st(&dir));
+        assert_eq!(commit_paths(&dir, "x", &v(&["docs/a.md"]), &v(&["a.txt"])).unwrap_err(), "Resolve the conflicts first in a.txt");
+        g(&dir, &["rebase", "--abort"]);
+        g(&dir, &["-c", "sequence.editor=sed -i s/^pick/edit/", "rebase", "-q", "-i", "HEAD~1"]);
+        put(&base, "n.txt", "x"); g(&dir, &["add", "n.txt"]);
+        assert_eq!((repo_has(&dir, "REBASE_HEAD"), st(&dir).added), (true, 1), "stopped to edit a commit that is made: a new file is new");
         let _ = std::fs::remove_dir_all(&base);
     }
 

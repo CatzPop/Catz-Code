@@ -21,8 +21,10 @@ pub struct GitUi {
     ticks: HashMap<String, bool>,
     /// Files to tick once git lists them under their own name: (project, path as in `Status.files`, asked for when). Dropped after `AWAIT`.
     awaited: Vec<(String, String, Instant)>,
-    /// The changed files of each project when the pane last looked: what is new since can come from a folder that was ticked.
-    listed: HashMap<String, Vec<String>>,
+    /// The changed files of each project when the pane last looked, and when: what is new since can come from a folder that was ticked.
+    listed: HashMap<String, (Vec<String>, Instant)>,
+    /// Ticked folders (`tkey`) a commit was asked for: a file that shows up in one now was made later, so the tick isn't for it.
+    spent: HashSet<String>,
     /// The file whose diff shows (beside the list, or dropped open under it): (project, path as in `Status.files`). None = all closed.
     pick: Option<(String, String)>,
     /// What the side diff shows while nothing is picked. Kept, so it doesn't jump when the chats change order.
@@ -53,20 +55,22 @@ pub struct GitUi {
 }
 /// How long a file is waited for (`GitUi::awaited`): a few reads of the open pane.
 const AWAIT: Duration = Duration::from_secs(30);
+/// A tick on a folder goes over to its files only while the pane is on screen: after a longer gap they can be made by anyone since.
+const LOOKED: Duration = Duration::from_secs(10);
 fn tkey(project: &str, path: &str) -> String { format!("{project}\0{path}") }
 impl GitUi {
     /// Is `st.files[i]` ticked?
     fn on(&self, project: &str, st: &Status, i: usize) -> bool { self.ticks.get(&tkey(project, &st.files[i])).copied().unwrap_or(!st.is_new(i)) }
-    fn tick(&mut self, project: &str, path: &str, on: bool) { self.ticks.insert(tkey(project, path), on); }
+    fn tick(&mut self, project: &str, path: &str, on: bool) { let k = tkey(project, path); self.spent.remove(&k); self.ticks.insert(k, on); }
     /// Bring the ticks in line with the files that are changed now. A file that got an entry of its own (a chat wrote it, or it was staged)
-    /// takes over the tick of the folder it was listed under; an awaited one is ticked; a tick of a file that isn't changed any more goes.
+    /// takes over the tick of the folder it was listed under a moment ago; an awaited one is ticked; a tick of a file that isn't changed any more goes.
     fn follow(&mut self, project: &str, st: &Status) {
-        let was = self.listed.get(project);
-        if was != Some(&st.files) {
-            let ticked: Vec<&String> = was.into_iter().flatten().filter(|d| d.ends_with('/') && self.ticks.get(&tkey(project, d)) == Some(&true)).collect();
+        let was = self.listed.get(project).filter(|l| l.1.elapsed() < LOOKED).map(|l| &l.0);
+        if was == Some(&st.files) { if let Some(l) = self.listed.get_mut(project) { l.1 = Instant::now(); } } else {
+            let ticked: Vec<&String> = was.into_iter().flatten().filter(|d| { let k = tkey(project, d); d.ends_with('/') && self.ticks.get(&k) == Some(&true) && !self.spent.contains(&k) }).collect();
             let from_folder: Vec<String> = st.files.iter().filter(|f| ticked.iter().any(|d| f.len() > d.len() && f.starts_with(d.as_str())) && !was.is_some_and(|w| w.contains(f))).map(|f| tkey(project, f)).collect();
             for k in from_folder { self.ticks.entry(k).or_insert(true); }
-            self.listed.insert(project.to_string(), st.files.clone());
+            self.listed.insert(project.to_string(), (st.files.clone(), Instant::now()));
         }
         let ticks = &mut self.ticks;
         self.awaited.retain(|(p, f, at)| { let here = p == project && st.files.contains(f); if here { ticks.insert(tkey(p, f), true); } !here && at.elapsed() < AWAIT });
@@ -363,7 +367,7 @@ impl Ui {
         let on = files_to_tick(st, project, paths);
         if on.is_empty() { return; }
         for (i, f) in st.files.iter().enumerate() { self.git.tick(project, f, on.contains(&i)); }
-        self.git.listed.insert(project.to_string(), st.files.clone());
+        self.git.listed.remove(project);
         self.git.awaited.retain(|a| a.0 != project);
         self.git.awaited.extend(in_folders(st, project, paths).into_iter().map(|f| (project.to_string(), f, Instant::now())));
         self.git.history = false;
@@ -769,7 +773,7 @@ impl Ui {
     fn git_apply(&mut self, project: &str, st: &Status, demo: bool, op: Option<GitOp>, go: Option<String>) {
         if let Some(p) = go { self.select(Sel::Git(p)); }
         if let Some(op) = op {
-            if matches!(op, GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_)) { if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
+            if matches!(op, GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_)) { self.git.spent.extend(st.files.iter().filter(|f| f.ends_with('/')).map(|f| tkey(project, f))); if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
             if !demo { self.b.git_run(project, op); }
         }
     }
@@ -1070,6 +1074,14 @@ mod tests {
         let c = st(&["a.rs", "docs/new.md", "docs/other.md", "pics/"], 3);
         g.follow("C:/p", &c);
         assert_eq!(on(&g, &c), [0, 2], "the folder is gone, its other file was ticked with it");
+        // Committed: what a chat writes there after that isn't what was ticked. Nor after a while out of sight.
+        for away in [false, true] {
+            let mut g = GitUi::default();
+            g.follow("C:/p", &a); g.tick("C:/p", "docs/", true);
+            if away { g.listed.get_mut("C:/p").unwrap().1 = Instant::now().checked_sub(LOOKED).unwrap(); } else { g.spent.insert(tkey("C:/p", "docs/")); }
+            g.follow("C:/p", &b);
+            assert_eq!(on(&g, &b), [0, 2], "{away}");
+        }
         // A file asked for before git listed it by name (a chat's feed, an undone commit).
         g.awaited.push(("C:/p".into(), "pics/2.png".into(), Instant::now()));
         g.follow("C:/p", &c);
