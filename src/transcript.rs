@@ -33,8 +33,6 @@ pub struct Summary {
     /// Set when the last thing in the chat is Claude Code's own error note (limit hit, login, server error)
     /// instead of a real reply: (error kind, message). The turn stopped early; it did not finish.
     pub api_error: Option<(String, String)>,
-    /// Background commands/monitors Claude started that haven't reported back yet (the turn ended but the work didn't).
-    pub bg_running: usize,
     /// The turn ended on a question for you (an open AskUserQuestion/plan approval, or a last reply ending in "?").
     pub asks_you: bool,
     /// The reply the chat ends on (start and end of it when long); None when the last thing isn't Claude's text.
@@ -108,7 +106,58 @@ pub fn tool_cat(text: &str) -> ToolCat {
 #[derive(Default)]
 struct StatsAcc { offset: u64, seen: HashSet<String>, read: HashSet<String>, changed: HashSet<String>, st: Stats, full: Stats, reading: bool, used: Option<std::time::Instant> }
 
-/// How much of a transcript one `stats_step`, `prompts_step` or `titles_step` reads: the lock around it is held for one piece, not for a
+/// The background commands and monitors a chat started that haven't reported back yet, followed through the whole transcript and fed only
+/// the bytes appended since last time. (Counted from the summary's 256 KB tail, a job was forgotten as soon as one screenshot came
+/// after its start, and the board sent a chat back that was still waiting on it: 2026-12-23.)
+#[derive(Default)]
+struct BgJobs { offset: u64, /** tool call id -> when it started */ open: HashMap<String, f64>, /** task id (from the start message) -> tool call id */ task: HashMap<String, String>, /** every call that started one: a line written twice opens nothing again */ seen: HashSet<String> }
+
+/// A task whose end was never reported (its notice got lost, the session restarted) stops counting after this.
+pub const JOB_STALE_MS: f64 = 2.0 * 3600e3;
+
+impl BgJobs {
+    /// Whether a line can say anything about a job: cheap words, so screenshots and the rest are never parsed.
+    fn wants(&self, l: &str) -> bool {
+        ["run_in_background", "\"Monitor\"", "<task-notification", "\"TaskStop\"", "\"KillShell\""].iter().any(|k| l.contains(k)) || self.open.keys().any(|id| l.contains(id.as_str()))
+    }
+
+    fn feed_line(&mut self, e: &Value) {
+        if e["isSidechain"].as_bool() == Some(true) { return; }
+        let (ty, m) = (vstr(e, "type").unwrap_or(""), &e["message"]);
+        let blocks = || m["content"].as_array().into_iter().flatten();
+        // A finished background task reports back as a <task-notification> naming the tool call that started it: a user
+        // message when Claude was idle, a queued command (queue-operation + attachment, no message) when it came mid-turn.
+        let mut texts: Vec<&str> = vec![];
+        if ty == "user" { texts.extend(m["content"].as_str()); texts.extend(blocks().filter_map(|c| vstr(c, "text"))); }
+        if ty == "queue-operation" { texts.extend(vstr(e, "content")); }
+        if ty == "attachment" && vstr(&e["attachment"], "type") == Some("queued_command") { texts.extend(vstr(&e["attachment"], "prompt")); }
+        for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")) {
+            for part in t.split("<tool-use-id>").skip(1) { if let Some(id) = part.split("</tool-use-id>").next() { self.open.remove(id.trim()); } }
+            // A monitor's notices name only the task. Its events don't end it; a status, or the notice that it expired or ended, does.
+            let over = t.contains("<status>") || t.contains("Monitor expired") || t.contains("Monitor ended") || t.contains("Monitor stopped");
+            if over { for part in t.split("<task-id>").skip(1) { if let Some(tool) = part.split("</task-id>").next().and_then(|id| self.task.get(id.trim())) { self.open.remove(tool); } } }
+        }
+        for c in blocks() {
+            match (ty, vstr(c, "type")) {
+                ("user", Some("tool_result")) => if let Some(id) = vstr(c, "tool_use_id") {
+                    // A denied/failed background call never started, so no notification will close it.
+                    if c["is_error"].as_bool() == Some(true) { self.open.remove(id); }
+                    else if self.open.contains_key(id) { if let Some(task) = bg_task_id(&c["content"]) { self.task.insert(task, id.into()); } }
+                },
+                ("assistant", Some("tool_use")) => {
+                    let (id, name) = (vstr(c, "id").unwrap_or(""), vstr(c, "name").unwrap_or(""));
+                    if (c["input"]["run_in_background"].as_bool() == Some(true) || name == "Monitor") && self.seen.insert(id.into()) { self.open.insert(id.into(), vstr(e, "timestamp").and_then(parse_iso).unwrap_or(0.0)); }
+                    if name == "TaskStop" || name == "KillShell" { if let Some(tool) = vstr(&c["input"], "task_id").or(vstr(&c["input"], "shell_id")).and_then(|t| self.task.get(t)) { self.open.remove(tool); } }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn running(&self) -> usize { let now = now_ms(); self.open.values().filter(|&&at| at <= 0.0 || now - at < JOB_STALE_MS).count() }
+}
+
+/// How much of a transcript one `stats_step`, `jobs_step`, `prompts_step` or `titles_step` reads: the lock around it is held for one piece, not for a
 /// 150 MB file.
 pub const STATS_PIECE: u64 = 4 << 20;
 
@@ -287,6 +336,7 @@ pub struct Transcripts {
     prompts: HashMap<PathBuf, Prompts>,
     sub_tails: HashMap<PathBuf, (f64, Option<String>, Option<String>)>,
     stats: HashMap<PathBuf, StatsAcc>,
+    jobs: HashMap<PathBuf, BgJobs>,
     /// Last size + mtime seen per file, and when: closed chats' files don't change, so they're looked at less often.
     stat_at: HashMap<PathBuf, (std::time::Instant, u64, f64)>,
 }
@@ -375,8 +425,7 @@ impl Transcripts {
         match serde_json::from_str::<SummaryScanIn>(text.trim_start_matches('\u{feff}')) {
             Ok(m) if m.stamp == build_stamp() => {
                 let now = std::time::Instant::now();
-                // One with background tasks open is read again: `bg_running` ages out by the clock when it was made.
-                for (id, (size, mt, v)) in m.s.into_iter().filter(|x| x.1.2.bg_running == 0) { self.summaries.entry((id, LIST_KEY)).or_insert((size, mt, Arc::new(v), now)); }
+                for (id, (size, mt, v)) in m.s { self.summaries.entry((id, LIST_KEY)).or_insert((size, mt, Arc::new(v), now)); }
             }
             Ok(_) => {} // another build's: read the transcripts again, the next save replaces it
             // Never overwrite a file we couldn't read: move it aside (a torn copy).
@@ -575,6 +624,23 @@ impl Transcripts {
     #[cfg(test)]
     fn stats(&mut self, session_id: &str) -> Stats { loop { let (s, more) = self.stats_step(session_id, STATS_PIECE); if !more { return s; } } }
 
+    /// How many background jobs a session still has running (`BgJobs`), and whether to call again now for the next piece, like
+    /// `stats_step`: until then the count is a half one. Counted as of the list's summary (when there is one), so the two agree: a job
+    /// that reports back just after it isn't taken for a chat that says "waiting" with nothing running.
+    pub fn jobs_step(&mut self, session_id: &str, piece: u64) -> (usize, bool) {
+        let Some(file) = self.find(session_id) else { return (0, false) };
+        let known = self.summaries.get(&(session_id.to_string(), LIST_KEY)).filter(|x| x.2.file == file).map(|x| x.0);
+        let Some(size) = known.or_else(|| fs::metadata(&file).ok().map(|m| m.len())) else { return (0, false) };
+        let j = self.jobs.entry(file.clone()).or_default();
+        if size < j.offset { *j = BgJobs::default(); } // rewritten
+        let mut more = false;
+        if let Piece::Lines(text, off, m) = read_piece(&file, j.offset, size, piece) {
+            for l in text.split('\n') { if j.wants(l) { if let Ok(e) = serde_json::from_str::<Value>(l) { j.feed_line(&e); } } }
+            (j.offset, more) = (off, m);
+        }
+        (j.running(), more)
+    }
+
     /// Drop caches for transcripts we no longer look at (keeps a long-running app small).
     /// `keep` = sessions whose summaries stay; `listed` = every session still listed (or open): the per-file caches
     /// (paths, prompts, stats, stat times, subagent tails) of any other session are dropped so a long run stays small.
@@ -592,6 +658,7 @@ impl Transcripts {
         // Saved title scans go only once loaded (a first pass that never asked for titles drops nothing).
         if self.title_state.0 { self.title_scan.retain(|f, _| files.contains(f)); }
         self.stats.retain(|f, a| files.contains(f) && (open_files.contains(f) || a.used.is_none_or(|u| u.elapsed() < STATS_IDLE)));
+        self.jobs.retain(|f, _| files.contains(f));
         self.stat_at.retain(|f, _| files.contains(f));
         self.sub_tails.retain(|jf, _| jf.parent().is_some_and(|p| sub_dirs.contains(p)));
     }
@@ -621,8 +688,6 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     let mut tool_uses: Vec<(String, String)> = vec![];
     let mut results: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut bg_open: HashMap<String, f64> = HashMap::new(); // tool call id -> when it started
-    let mut bg_task: HashMap<String, String> = HashMap::new(); // task id (from the start message) -> tool call id
     let mut ask_tools: HashSet<String> = HashSet::new();
     let mut s = Summary { file: file.to_path_buf(), mtime, ..Default::default() };
     let mut last_ts = None;
@@ -637,23 +702,6 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
         if ty == "custom-title" { if let Some(t) = vstr(e, "customTitle") { s.custom_title = Some(t.into()); } }
         if ty == "ai-title" { if let Some(t) = vstr(e, "aiTitle") { s.ai_title = Some(t.into()); } }
         let m = &e["message"];
-        // A finished background task reports back as a <task-notification> naming the tool call that started it: a user
-        // message when Claude was idle, a queued command (queue-operation + attachment, no message) when it came mid-turn.
-        {
-            let mut texts: Vec<&str> = vec![];
-            if ty == "user" {
-                if let Some(c) = m["content"].as_str() { texts.push(c); }
-                for c in m["content"].as_array().into_iter().flatten() { if let Some(t) = vstr(c, "text") { texts.push(t); } }
-            }
-            if ty == "queue-operation" { if let Some(c) = vstr(e, "content") { texts.push(c); } }
-            if ty == "attachment" && vstr(&e["attachment"], "type") == Some("queued_command") { if let Some(c) = vstr(&e["attachment"], "prompt") { texts.push(c); } }
-            for t in texts.into_iter().filter(|t| t.trim_start().starts_with("<task-notification")) {
-                for part in t.split("<tool-use-id>").skip(1) { if let Some(id) = part.split("</tool-use-id>").next() { bg_open.remove(id.trim()); } }
-                // A monitor's notices name only the task. Its events don't end it; a status, or the notice that it expired or ended, does.
-                let over = t.contains("<status>") || t.contains("Monitor expired") || t.contains("Monitor ended") || t.contains("Monitor stopped");
-                if over { for part in t.split("<task-id>").skip(1) { if let Some(tool) = part.split("</task-id>").next().and_then(|id| bg_task.get(id.trim())) { bg_open.remove(tool); } } }
-            }
-        }
         if m.is_null() { continue; }
         // isMeta = text Claude Code injected (skill bodies, hook context), not something you typed.
         if ty == "user" && e["isMeta"].as_bool() != Some(true) {
@@ -671,7 +719,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 let mut tag = (imgs > 0).then(|| if imgs == 1 { "[image attached]".to_string() } else { format!("[{imgs} images attached]") });
                 for c in arr {
                     match vstr(c, "type") {
-                        Some("tool_result") => { s.cut_off = true; if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); if c["is_error"].as_bool() == Some(true) { bg_open.remove(id); } else if bg_open.contains_key(id) { if let Some(task) = bg_task_id(&c["content"]) { bg_task.insert(task, id.into()); } } } } // a denied/failed background call never started, so no notification will close it
+                        Some("tool_result") => { s.cut_off = true; if let Some(id) = vstr(c, "tool_use_id") { results.insert(id.into()); } }
                         Some("text") => {
                             let t = vstr(c, "text").unwrap_or("");
                             if !is_noise(t) {
@@ -726,8 +774,6 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                     let d = describe_tool(vstr(c, "name").unwrap_or("?"), &c["input"]);
                     let name = vstr(c, "name").unwrap_or("");
                     if name == "AskUserQuestion" || name == "ExitPlanMode" { ask_tools.insert(id.clone()); }
-                    if c["input"]["run_in_background"].as_bool() == Some(true) || name == "Monitor" { bg_open.insert(id.clone(), ts); }
-                    if name == "TaskStop" || name == "KillShell" { if let Some(tool) = vstr(&c["input"], "task_id").or(vstr(&c["input"], "shell_id")).and_then(|t| bg_task.get(t)) { bg_open.remove(tool); } }
                     tool_uses.push((id.clone(), d.clone()));
                     last_text = None;
                     feed.push(FeedItem { kind: FeedKind::Tool, text: d, ts, tool_id: Some(id), done: false });
@@ -741,9 +787,6 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     s.last_activity = if let Some(p) = &s.pending_tool { Some(format!("Running {p}")) } else {
         feed.last().map(|f| format!("{}{}", match f.kind { FeedKind::Tool => "Last: ", FeedKind::User => "You: ", FeedKind::Claude => "" }, clip(&f.text, 200)))
     };
-    // A task whose end was never reported (its notice got lost, the session restarted) stops counting after 2 hours.
-    let now = now_ms();
-    s.bg_running = bg_open.values().filter(|&&at| at <= 0.0 || now - at < 2.0 * 3600e3).count();
     let (last_text, told) = match last_text.map(split_state) { Some((t, told)) => (Some(t).filter(|t| !t.trim().is_empty()), told), None => (None, None) };
     s.told = told.filter(|_| s.api_error.is_none()).map(str::to_string);
     s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
@@ -797,6 +840,7 @@ mod tests {
         let p = projects_dir().join(rel);
         p.exists().then(|| summarize_file(&p, 8, 900, 0.0))
     }
+    fn jobs(p: &Path) -> usize { let mut t = Transcripts::default(); t.paths.insert("s".into(), p.into()); t.jobs_step("s", STATS_PIECE).0 }
     /// Real transcripts from this PC (skipped if they've been deleted).
     #[test]
     fn background_task_closes_on_any_notification_shape() {
@@ -820,16 +864,44 @@ mod tests {
         for (tag, end, open) in ends {
             let p = std::env::temp_dir().join(format!("catz-transcript-test-{}-{tag}.jsonl", std::process::id()));
             fs::write(&p, format!("{start}\n{end}\n")).unwrap();
-            let s = summarize_file(&p, 8, 900, 0.0);
+            let n = jobs(&p);
             let _ = fs::remove_file(&p);
-            assert_eq!(s.bg_running, open, "{tag}");
+            assert_eq!(n, open, "{tag}");
         }
         // A task started long ago whose end was never reported no longer counts.
         let p = std::env::temp_dir().join(format!("catz-transcript-test-{}-old.jsonl", std::process::id()));
         fs::write(&p, start.replace(r#""type":"assistant","#, r#""type":"assistant","timestamp":"2026-12-02T06:08:43.543Z","#)).unwrap();
-        let s = summarize_file(&p, 8, 900, 0.0);
+        let n = jobs(&p);
         let _ = fs::remove_file(&p);
-        assert_eq!(s.bg_running, 0, "old");
+        assert_eq!(n, 0, "old");
+    }
+
+    /// A job counts however much was written after its start: its start behind the summary's tail, more than one piece, a line longer than
+    /// a piece, a last line still being written. Its end is seen when it comes, and a line written twice doesn't start it again.
+    #[test]
+    fn a_job_is_followed_past_the_tail_and_in_pieces() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join(format!("catz-transcript-jobs-{}.jsonl", std::process::id()));
+        let start = |n: u32| format!("{{\"type\":\"assistant\",\"message\":{{\"id\":\"m{n}\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"toolu_{n}\",\"name\":\"Bash\",\"input\":{{\"run_in_background\":true}}}}]}}}}\n");
+        let end = |n: u32| format!("{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"<task-notification>\\n<tool-use-id>toolu_{n}</tool-use-id>\\n<status>completed</status>\"}}\n");
+        let shot = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n", "A".repeat(TAIL_BYTES as usize + 1000));
+        fs::write(&p, format!("{}{}{shot}{}", start(1), start(2), end(1))).unwrap();
+        let mut t = Transcripts::default();
+        t.paths.insert("s".into(), p.clone());
+        let mut run = |more: &str| {
+            write!(fs::OpenOptions::new().append(true).open(&p).unwrap(), "{more}").unwrap();
+            for _ in 0..1000 { let (n, more) = t.jobs_step("s", 300); if !more { return n; } }
+            panic!("never ends");
+        };
+        assert_eq!(run(""), 1);
+        assert_eq!(run(&start(1)), 1, "a line written twice");
+        let e = end(2);
+        assert_eq!(run(&e[..40]), 1, "half a line");
+        assert_eq!(run(&e[40..]), 0);
+        fs::write(&p, start(3)).unwrap();
+        assert_eq!(t.jobs_step("s", 300), (1, false), "rewritten: from the start again");
+        let _ = fs::remove_file(&p);
+        assert_eq!(t.jobs_step("s", 300).1, false);
     }
 
     #[test]

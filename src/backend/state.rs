@@ -17,6 +17,20 @@ fn board_level(shown: Level, live: bool, died: bool, sum: Option<&Summary>) -> (
     (Level::Failed, sum.and_then(|x| x.api_error.as_ref()).is_some_and(|(kind, text)| is_limit_stop(kind, text)))
 }
 
+/// Background jobs a chat still has running. The lock is let go between pieces (the first look reads the whole transcript).
+fn jobs_running(t: &Mutex<Transcripts>, id: &str) -> usize {
+    loop { let (n, more) = t.lock().unwrap().jobs_step(id, crate::transcript::STATS_PIECE); if !more { return n; } }
+}
+
+/// What a chat whose turn ended still waits on when jobs it started run on (`jobs` counts them): it is working, not finished, unless it
+/// said it is done or needs the user (`told`, or a closing question).
+fn job_wait(x: &Summary, told: Option<&Wait>, now: f64, jobs: impl FnOnce() -> usize) -> Option<Wait> {
+    let waits = match told { Some(w) => matches!(w, Wait::On(_)), None => !x.asks_you };
+    if !waits || now - x.mtime >= crate::transcript::JOB_STALE_MS { return None; }
+    let n = jobs();
+    (n > 0).then(|| Wait::On(format!("{n} background task{}", if n > 1 { "s" } else { "" })))
+}
+
 /// What the reviewer said was not verified in each ticked step, from the meta (`meta` = the whole file) of the step's chat: a step
 /// started afresh has a new chat without it.
 pub(super) fn unverified_steps(boards: &HashMap<String, Arc<crate::board::Board>>, tasks: &HashMap<String, HashMap<u32, crate::board::Task>>, meta: &Value) -> HashMap<String, HashMap<u32, String>> {
@@ -261,6 +275,60 @@ mod dead_chat_tests {
         let limit = state("closed", false, false, Some(&stopped_on("rate_limit", "You've hit your limit")));
         assert_eq!(limit, C::LimitHit);
         assert_eq!(acts(limit), []);
+    }
+
+    /// Beyond chat a0434eb7, 2026-12-24T00:50-00:53Z: two jobs, one reports back, a screenshot bigger than the summary's tail, "waiting" with
+    /// the other job still running. It was checked, reviewed and sent back.
+    #[test]
+    fn a_step_chat_that_waits_on_its_job_is_checked_only_after_the_job_ended() {
+        use std::io::Write;
+        let p = std::env::temp_dir().join(format!("catz-waiting-job-{}.jsonl", std::process::id()));
+        let start = |n: u32| json!({ "type": "assistant", "message": { "id": format!("s{n}"), "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": format!("toolu_{n}"), "name": "Bash", "input": { "command": "x", "run_in_background": true } }] } });
+        let started = |n: u32| json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": format!("toolu_{n}"), "content": format!("Command running in background with ID: b{n}. Output is being written to: x"), "is_error": false }] } });
+        let note = |n: u32| json!({ "type": "user", "message": { "content": format!("<task-notification>\n<task-id>b{n}</task-id>\n<tool-use-id>toolu_{n}</tool-use-id>\n<status>completed</status>\n</task-notification>") } });
+        let says = |id: &str, t: &str| json!({ "type": "assistant", "message": { "id": id, "stop_reason": "end_turn", "content": [{ "type": "text", "text": t }] } });
+        let shot = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_shot", "content": [{ "type": "image", "source": { "type": "base64", "data": "A".repeat(327_000) } }] }] } });
+        fs::write(&p, "").unwrap();
+        let t = Mutex::new(Transcripts::default());
+        t.lock().unwrap().seed(&[(p.clone(), 0, 0.0)]);
+        let id = p.file_stem().unwrap().to_string_lossy().into_owned();
+        // The chat is idle after these lines: what the board makes of it, the way `build_state` works it out.
+        let after = |lines: &[Value]| {
+            let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+            for l in lines { writeln!(f, "{l}").unwrap(); }
+            drop(f);
+            let sum = t.lock().unwrap().summarize(&id, 8, 900).unwrap();
+            let told = sum.told.as_deref().and_then(parse_turn_state);
+            assert!(told.is_some(), "{:?}", sum.told);
+            if job_wait(&sum, told.as_ref(), now_ms(), || jobs_running(&t, &id)).is_some() { C::Busy } else { state("idle", true, false, Some(&sum)) }
+        };
+        let two = after(&[start(1), started(1), start(2), started(2), says("a", "Two left.\n\n<state>waiting: last test flights</state>")]);
+        assert_eq!((two, acts(two)), (C::Busy, vec![]));
+        let one = after(&[note(1), shot, says("b", "Only the memory runs are left.\n\n<state>waiting: the two memory test flights</state>")]);
+        assert_eq!((one, acts(one)), (C::Busy, vec![]), "sent to the reviewer with its job still running");
+        // It reports back between the reading of the summary and the counting: the two still agree, no pass sees a finished chat.
+        writeln!(fs::OpenOptions::new().append(true).open(&p).unwrap(), "{}", note(2)).unwrap();
+        assert_eq!(jobs_running(&t, &id), 1);
+        // The last job is over. Still saying "waiting", with nothing left that runs, doesn't keep it from the reviewer.
+        for end in ["All flown.\n\n<state>done</state>", "Nothing runs any more.\n\n<state>waiting: another chat</state>"] {
+            let over = after(&[says(end, end)]);
+            assert_eq!((over, acts(over)), (C::Finished, vec![GateAct::Check { id: 1, command: "cargo test".into() }]), "{end}");
+        }
+        let _ = fs::remove_file(&p);
+    }
+
+    /// Jobs count only for a chat that waits: one that said done, asks something, or went quiet hours ago isn't even looked up.
+    #[test]
+    fn a_job_keeps_only_a_waiting_chat_working() {
+        let sum = |asks_you: bool| Summary { asks_you, mtime: 1e9, ..Default::default() };
+        let (on, one) = (Wait::On("a build".into()), Some(Wait::On("1 background task".into())));
+        assert_eq!(job_wait(&sum(false), Some(&on), 1e9, || 1), one);
+        assert_eq!(job_wait(&sum(false), None, 1e9, || 1), one);
+        assert_eq!(job_wait(&sum(false), Some(&on), 1e9, || 0), None);
+        let never = || -> usize { panic!("looked up") };
+        assert_eq!(job_wait(&sum(true), None, 1e9, never), None);
+        for told in [Wait::None, Wait::Reply("x".into()), Wait::Decision("x".into())] { assert_eq!(job_wait(&sum(false), Some(&told), 1e9, never), None); }
+        assert_eq!(job_wait(&sum(false), Some(&on), 1e9 + 2.0 * 3600e3, never), None);
     }
 
     #[test]
@@ -1031,8 +1099,7 @@ impl Backend {
                     // (a reply ending in "?"), whatever is shown here, so nothing new can stall them.
                     let old = if x.asks_you { Level::You } else { Level::Ready };
                     let told = x.told.as_deref().and_then(parse_turn_state);
-                    let bg = x.bg_running > 0 && now - x.mtime < 2.0 * 3600e3;
-                    if bg && (matches!(told, Some(Wait::On(_))) || (told.is_none() && !x.asks_you)) { level = Level::Busy; wait = Wait::On(format!("{} background task{}", x.bg_running, if x.bg_running > 1 { "s" } else { "" })); }
+                    if let Some(w) = prof.time("jobs", || job_wait(x, told.as_ref(), now, || jobs_running(&self.transcripts, &s.session_id))) { level = Level::Busy; wait = w; }
                     else if let Some(w) = told {
                         // A board step has its own reviewer; any other chat that says done or waiting, but reads like it needs you, gets a second look.
                         let (second, asking) = if m["boardStep"].is_null() { self.second_look(&s.session_id, x, &w, extras && now - x.last_ts < RECAP_FRESH_MS) } else { (None, false) };
