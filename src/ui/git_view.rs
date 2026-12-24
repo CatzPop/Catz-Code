@@ -19,6 +19,10 @@ use egui::Rect;
 pub struct GitUi {
     /// Files the user ticked or unticked (`tkey`). Without a choice a changed file is ticked and a new one (untracked, or only staged) isn't.
     ticks: HashMap<String, bool>,
+    /// Files to tick once git lists them under their own name: (project, path as in `Status.files`, asked for when). Dropped after `AWAIT`.
+    awaited: Vec<(String, String, Instant)>,
+    /// The changed files of each project when the pane last looked: what is new since can come from a folder that was ticked.
+    listed: HashMap<String, Vec<String>>,
     /// The file whose diff shows (beside the list, or dropped open under it): (project, path as in `Status.files`). None = all closed.
     pick: Option<(String, String)>,
     /// What the side diff shows while nothing is picked. Kept, so it doesn't jump when the chats change order.
@@ -47,11 +51,28 @@ pub struct GitUi {
     /// The parsed diff last drawn: (its text, `one_file`, rows). Holds the text itself: a freed one's address can be reused by the next file's.
     rows: Option<(Arc<String>, bool, Arc<Vec<DRow>>)>,
 }
+/// How long a file is waited for (`GitUi::awaited`): a few reads of the open pane.
+const AWAIT: Duration = Duration::from_secs(30);
 fn tkey(project: &str, path: &str) -> String { format!("{project}\0{path}") }
 impl GitUi {
     /// Is `st.files[i]` ticked?
     fn on(&self, project: &str, st: &Status, i: usize) -> bool { self.ticks.get(&tkey(project, &st.files[i])).copied().unwrap_or(!st.is_new(i)) }
     fn tick(&mut self, project: &str, path: &str, on: bool) { self.ticks.insert(tkey(project, path), on); }
+    /// Bring the ticks in line with the files that are changed now. A file that got an entry of its own (a chat wrote it, or it was staged)
+    /// takes over the tick of the folder it was listed under; an awaited one is ticked; a tick of a file that isn't changed any more goes.
+    fn follow(&mut self, project: &str, st: &Status) {
+        let was = self.listed.get(project);
+        if was != Some(&st.files) {
+            let ticked: Vec<&String> = was.into_iter().flatten().filter(|d| d.ends_with('/') && self.ticks.get(&tkey(project, d)) == Some(&true)).collect();
+            let from_folder: Vec<String> = st.files.iter().filter(|f| ticked.iter().any(|d| f.len() > d.len() && f.starts_with(d.as_str())) && !was.is_some_and(|w| w.contains(f))).map(|f| tkey(project, f)).collect();
+            for k in from_folder { self.ticks.entry(k).or_insert(true); }
+            self.listed.insert(project.to_string(), st.files.clone());
+        }
+        let ticks = &mut self.ticks;
+        self.awaited.retain(|(p, f, at)| { let here = p == project && st.files.contains(f); if here { ticks.insert(tkey(p, f), true); } !here && at.elapsed() < AWAIT });
+        let pfx = format!("{project}\0");
+        self.ticks.retain(|k, _| match k.strip_prefix(&pfx) { Some(f) => st.files.iter().any(|x| x == f), None => true });
+    }
 }
 /// "2 new files and 1 new folder aren't ticked" (None = every new one is, or there is none). `on` = the ticked indexes of `st.files`, in order.
 fn new_left_out(st: &Status, on: &[usize]) -> Option<String> {
@@ -90,9 +111,19 @@ fn file_count(st: &Status, info: &HashMap<String, FileInfo>, on: &[usize]) -> us
 /// The changed files by the chat that touched them (`changes::group_files`). A new folder is a chat's only when the chat touched the folder
 /// itself: the files a chat wrote in it have entries of their own (`git::split_folders`), the folder's entry is what else is in there.
 fn groups_of(st: &Status, touched: &[&[String]]) -> Vec<crate::changes::Group> {
+    // (`group_files` lowers ASCII letters only, git's list has `Ü` lowered too.)
+    if touched.iter().any(|t| t.iter().any(|p| !p.is_ascii())) {
+        let low: Vec<Vec<String>> = touched.iter().map(|t| t.iter().map(|p| p.to_lowercase()).collect()).collect();
+        if low.iter().zip(touched).any(|(l, t)| l != t) { return groups_of(st, &low.iter().map(Vec::as_slice).collect::<Vec<_>>()); }
+    }
     if !st.files.iter().any(|f| f.ends_with('/')) { return crate::changes::group_files(&st.files, &st.prefix, touched); }
     let names: Vec<String> = st.files.iter().map(|f| f.trim_end_matches('/').to_string()).collect();
     crate::changes::group_files(&names, &st.prefix, touched)
+}
+/// Those of `paths` (see `files_to_tick`) that are only listed as part of a new folder, by the name they will get as an entry of their own.
+fn in_folders(st: &Status, project: &str, paths: &[String]) -> Vec<String> {
+    let rel = |p: &String| crate::code::short_path(p, project).to_lowercase();
+    paths.iter().filter(|p| files_to_tick(st, project, std::slice::from_ref(*p)).is_empty()).map(rel).filter(|r| st.dirty(r)).map(|r| format!("{}{r}", st.prefix)).collect()
 }
 
 /// Which of the repo's changed files (indexes into `st.files`) are `paths`: full paths, or relative to `project`, in any case and with
@@ -108,7 +139,7 @@ pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, p
     match st {
         _ if worktree => Some("This chat works in its own git worktree, which the Git pane doesn't show"),
         None => Some("This chat's folder is not in a git repository"),
-        Some(st) if files_to_tick(st, project, paths).is_empty() && paths.iter().any(|p| st.dirty(&crate::code::short_path(p, project).to_lowercase())) => Some("These files are in a new folder and git hasn't listed them. Try again in a moment, or tick the folder in the Git pane"),
+        Some(st) if files_to_tick(st, project, paths).is_empty() && !in_folders(st, project, paths).is_empty() => Some("These files are in a new folder and git hasn't listed them. Try again in a moment, or tick the folder in the Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() => Some("Nothing to commit: none of these files has changes any more"),
         Some(_) => None,
     }
@@ -332,6 +363,9 @@ impl Ui {
         let on = files_to_tick(st, project, paths);
         if on.is_empty() { return; }
         for (i, f) in st.files.iter().enumerate() { self.git.tick(project, f, on.contains(&i)); }
+        self.git.listed.insert(project.to_string(), st.files.clone());
+        self.git.awaited.retain(|a| a.0 != project);
+        self.git.awaited.extend(in_folders(st, project, paths).into_iter().map(|f| (project.to_string(), f, Instant::now())));
         self.git.history = false;
         self.select(Sel::Git(project.to_string()));
     }
@@ -374,8 +408,8 @@ impl Ui {
         let working = |ci: usize| chats[ci].0.level == Level::Busy;
 
         // Keep the tick set to files that are still changed, and the pick on one of them.
-        let pfx = format!("{project}\0");
-        self.git.ticks.retain(|k, _| match k.strip_prefix(&pfx) { Some(f) => st.files.iter().any(|x| x == f), None => true });
+        if let Some(new) = self.b.git_undone_take(&project) { self.git.awaited.extend(new.into_iter().map(|f| (project.clone(), f, Instant::now()))); }
+        self.git.follow(&project, &st);
         if !self.git.pick.as_ref().is_some_and(|(p, f)| *p == project && st.files.contains(f)) { self.git.pick = None; }
         if self.git.commit.as_ref().is_some_and(|(p, sha)| *p != project || log.as_ref().is_some_and(|l| !l.iter().any(|c| c.sha == *sha))) { self.git.commit = None; }
         let ticked: Vec<usize> = (0..st.files.len()).filter(|&i| self.git.on(&project, &st, i)).collect();
@@ -1018,6 +1052,33 @@ mod tests {
         assert_eq!(new_left_out(&st, &[2, 3]), None);
         let only_new = Status { files: v(&["x", "y"]), untracked: 2, ..Default::default() };
         assert_eq!(commit_op("m", &only_new, &[0]), GitOp::Commit { msg: "m".into(), new: v(&["x"]), out: v(&["y"]) });
+    }
+
+    #[test]
+    fn a_tick_follows_a_file_out_of_its_folder() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let st = |files: &[&str], new: u32| Status { files: v(files), untracked: new, ..Default::default() };
+        let on = |g: &GitUi, st: &Status| (0..st.files.len()).filter(|&i| g.on("C:/p", st, i)).collect::<Vec<_>>();
+        let mut g = GitUi::default();
+        let a = st(&["a.rs", "docs/", "pics/"], 2);
+        g.follow("C:/p", &a); g.tick("C:/p", "docs/", true);
+        let b = st(&["a.rs", "docs/new.md", "docs/", "pics/1.png", "pics/"], 4);
+        g.follow("C:/p", &b);
+        assert_eq!(on(&g, &b), [0, 1, 2], "docs/ was ticked, pics/ wasn't");
+        g.tick("C:/p", "docs/new.md", false); g.follow("C:/p", &b);
+        assert_eq!(on(&g, &b), [0, 2], "unticked by hand");
+        let c = st(&["a.rs", "docs/new.md", "docs/other.md", "pics/"], 3);
+        g.follow("C:/p", &c);
+        assert_eq!(on(&g, &c), [0, 2], "the folder is gone, its other file was ticked with it");
+        // A file asked for before git listed it by name (a chat's feed, an undone commit).
+        g.awaited.push(("C:/p".into(), "pics/2.png".into(), Instant::now()));
+        g.follow("C:/p", &c);
+        let d = st(&["a.rs", "pics/2.png", "pics/"], 2);
+        g.follow("C:/p", &d);
+        assert_eq!((on(&g, &d), g.awaited.len()), (vec![0, 1], 0));
+        let s = st(&["src/a.rs", "docs/", "übersicht.md"], 2);
+        assert_eq!(in_folders(&s, "C:\\P", &v(&["C:\\P\\src\\a.rs", "C:\\P\\Docs\\New.md", "C:\\P\\gone.rs"])), ["docs/new.md"]);
+        assert_eq!(groups_of(&s, &[&v(&["Übersicht.md"])])[0], crate::changes::Group { chat: Some(0), files: vec![2] }, "a capital outside ASCII");
     }
 
     /// On a real repo: a file a chat only staged starts unticked, is counted in the line, and a plain Commit leaves it out.

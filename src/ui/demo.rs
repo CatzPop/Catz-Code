@@ -317,9 +317,9 @@ pub(super) fn demo_git(snap: &mut Snapshot, gone: bool) {
     let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };
     d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone();
     let Some(path) = d.projects.first().map(|p| p.path.clone()) else { return };
-    let files: Vec<String> = ["src/world/erosion.rs", "src/world/mod.rs", "assets/noise.png", "src/player/jump.rs", "src/player/mod.rs", "tests/movement.rs",
-        "src/ui/inventory.rs", "src/ui/hud.rs", "src/ui/mod.rs", "src/data/recipes.rs", "cargo.lock", "cargo.toml", "readme.md", "docs/", "examples/erosion.rs"].iter().map(|s| s.to_string()).collect();
-    if let Some(g) = Arc::make_mut(&mut d.git).get_mut(&path) { g.files = files; g.untracked = 2; g.branch = "master".into(); g.ahead = 1; g.behind = 0; if gone { g.files.clear(); g.untracked = 0; g.conflicts = 0; g.ahead = 0; g.upstream = true; g.gone = true; } }
+    let files: Vec<String> = ["src/world/erosion.rs", "src/world/mod.rs", "assets/noise.png", "src/player/jump.rs", "src/player/mod.rs",
+        "src/ui/inventory.rs", "src/ui/hud.rs", "src/ui/mod.rs", "src/data/recipes.rs", "cargo.lock", "cargo.toml", "readme.md", "tests/movement.rs", "docs/", "examples/erosion.rs"].iter().map(|s| s.to_string()).collect();
+    if let Some(g) = Arc::make_mut(&mut d.git).get_mut(&path) { g.files = files; g.untracked = 2; g.added = 1; g.branch = "master".into(); g.ahead = 1; g.behind = 0; if gone { g.files.clear(); g.untracked = 0; g.added = 0; g.conflicts = 0; g.ahead = 0; g.upstream = true; g.gone = true; } }
     let touch = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let id = |d: &Snapshot, t: &str| d.sessions.iter().find(|s| s.name == t).map(|s| s.session_id.clone());
     let mut set: Vec<(String, Vec<String>)> = vec![];

@@ -51,8 +51,10 @@ impl Status {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repo { pub common: PathBuf, pub own: PathBuf, pub prefix: String }
 impl Repo {
-    /// A merge (or a cherry-pick, a revert) stopped here and its commit is still to be made: what it staged belongs to it.
-    fn finishing(&self) -> bool { ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|f| self.own.join(f).exists()) }
+    /// A merge (or a cherry-pick, a revert, a rebase) stopped here and its commit is still to be made: what it staged belongs to it.
+    /// (Not `merge --squash`: its `SQUASH_MSG` stays behind when the merge is thrown away.)
+    fn finishing(&self) -> bool { ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"].iter().any(|f| self.has(f)) }
+    fn has(&self, f: &str) -> bool { self.own.join(f).exists() }
 }
 
 /// A path as `Status.files` has it.
@@ -251,14 +253,13 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     }
     let mut a = git(dir, false); a.args(["add", "-u"]);
     run(a, 60)?;
-    if !new.is_empty() {
-        // (One that is gone by now is skipped.)
-        let all = untracked_files(dir)?;
-        let found: Vec<&str> = all.iter().map(String::as_str).filter(|f| ticked(f, new, out)).collect();
-        if !found.is_empty() { let mut a = git(dir, false); a.args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(specs(&found)), 60)?; }
-    }
+    // (One that is gone by now is skipped.)
+    let all = if new.is_empty() { vec![] } else { untracked_files(dir)? };
+    let found: Vec<&str> = all.iter().map(String::as_str).filter(|f| ticked(f, new, out)).collect();
+    if !found.is_empty() { let mut a = git(dir, false); a.args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(specs(&found)), 60)?; }
     let mut c = git(dir, false); c.args(["commit", "-m", msg]);
-    run(c, 120)?;
+    // Refused (by a hook, say): the new files are as new as before.
+    if let Err(e) = run(c, 120) { if !found.is_empty() { let _ = unstage(dir, &found); } return Err(e); }
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
@@ -281,24 +282,58 @@ fn spec_in(dir: &str, p: &str) -> String {
     changes_now(dir).ok().and_then(|v| v.iter().find_map(real)).map_or_else(|| spec(p), |f| format!(":(top,literal){f}"))
 }
 
+/// A copy of the repo's index (it keeps what git knows about the files on disk, so nothing is read again), gone when dropped.
+struct OwnIndex(PathBuf);
+impl OwnIndex {
+    fn new(own: &Path) -> OwnIndex {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let p = own.join(format!("catz-index-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let _ = std::fs::copy(own.join("index"), &p); // (none before the first `git add`)
+        OwnIndex(p)
+    }
+}
+impl Drop for OwnIndex { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); let _ = std::fs::remove_file(self.0.with_extension("lock")); } }
+
+/// Put these names in the index back to what the last commit has. Waits a moment for another git that is writing the index.
+fn unstage(dir: &str, names: &[&str]) -> Result<(), String> {
+    for i in 0.. {
+        let mut r = git(dir, false); r.args(["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+        match run_in(r, Some(specs(names)), 60) { Err(e) if i < 10 && e.contains("index.lock") => std::thread::sleep(std::time::Duration::from_millis(300)), r => return r.map(|_| ()) }
+    }
+    Ok(())
+}
+
 /// Commit exactly these paths (from `Status.files`) with this message; every other change, staged or not, stays as it was. `out` = the paths
-/// left unticked (one can lie in a folder that is ticked). New files are added first, a renamed file goes with its old name. Ok = the new
+/// left unticked (one can lie in a folder that is ticked). A renamed file goes with its old name. Ok = the new
 /// commit's short line.
 pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> Result<String, String> {
     if paths.is_empty() { return Err("No files picked".into()); }
+    let repo = locate(dir).ok_or("git couldn't read the folder's state")?;
     let all = changes_now(dir)?;
-    // What git still has to stage (it knows no path whose deletion is staged already), and what goes into the commit.
-    let (mut add, mut names): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
-    for c in all.iter().filter(|c| ticked(&c.path, paths, out)) {
-        let path = c.path.trim_end_matches('/'); // (a repo in the repo)
-        if c.y != '.' { add.push(path); }
-        if !(c.x == 'A' && c.y == 'D') { names.push(path); } // (staged, then deleted: nothing is left to commit)
-        if let Some(old) = c.from.as_deref().filter(|_| c.is('R')) { names.push(old); if c.y == 'R' { add.push(old); } }
+    if repo.has("MERGE_HEAD") || repo.has("CHERRY_PICK_HEAD") || all.iter().any(|c| c.is('u')) { return Err("A merge is being finished, and its commit takes every changed file git tracks: tick them all".into()); }
+    let (mut gone, mut there): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+    for c in &all {
+        // (Taken out of git but still on disk, a file is listed twice under one name: as deleted, ticked, and as new, not ticked.)
+        let (yes, no) = (named(&c.path, paths), named(&c.path, out));
+        if yes.is_none() || yes < no || (yes == no && c.is('?')) { continue; }
+        if c.y == 'D' || (c.x == 'D' && c.y == '.') { gone.push(&c.path); } else { there.push(c.path.trim_end_matches('/')); } // (`/`: a repo in the repo)
+        if c.is('R') { gone.extend(c.from.as_deref()); }
     }
-    if names.is_empty() { return Err("None of the ticked files has changes any more".into()); }
-    if !add.is_empty() { let mut a = git(dir, false); a.args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(specs(&add)), 60)?; }
-    let mut c = git(dir, false); c.args(["commit", "-m", msg, "--only", "--pathspec-from-file=-", "--pathspec-file-nul"]);
-    run_in(c, Some(specs(&names)), 120)?;
+    if gone.is_empty() && there.is_empty() { return Err("None of the ticked files has changes any more".into()); }
+    // Not `commit --only`: that takes what is on disk under each name, so a file taken out of git (`rm --cached`) or a renamed one's old name
+    // would come back. An index of its own, the last commit's plus these changes; the real one stays as it is if the commit is refused.
+    let mut t = git(dir, true); t.args(["rev-parse", "--show-toplevel"]);
+    let top = run(t, 10)?.trim().to_string();
+    let index = OwnIndex::new(&repo.own);
+    let step = |args: &[&str], names: &[&str], secs: u64| { let mut c = git(&top, false); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, (!names.is_empty()).then(|| names.iter().map(|n| format!("{n}\0")).collect()), secs) };
+    let mut h = git(dir, true); h.args(["rev-parse", "-q", "--verify", "HEAD"]);
+    step(if run(h, 10).is_ok() { &["read-tree", "--reset", "HEAD"] } else { &["read-tree", "--empty"] }, &[], 60)?;
+    if !gone.is_empty() { step(&["update-index", "-z", "--force-remove", "--stdin"], &gone, 60)?; }
+    if !there.is_empty() { step(&["update-index", "-z", "--add", "--remove", "--replace", "--stdin"], &there, 60)?; }
+    step(&["commit", "-m", msg], &[], 120)?;
+    // The real index gets these paths as they are committed now; what else is staged there stays.
+    gone.extend(there);
+    unstage(dir, &gone).map_err(|e| format!("Committed, but git still lists the files as staged: {e}"))?;
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
@@ -562,15 +597,17 @@ pub fn show(dir: &str, sha: &str) -> String {
 const COMMIT_LINES: usize = 2000;
 
 /// Undo the last commit and keep its changes (`reset --soft HEAD~1`): only for an ordinary commit (one parent) the remote doesn't have yet,
-/// so nothing pushed is ever rewritten. Ok = the undone commit's subject.
-pub fn undo_last(dir: &str, upstream: bool) -> Result<String, String> {
+/// so nothing pushed is ever rewritten. Ok = the undone commit's subject and the files that were new in it (as in `Status.files`).
+pub fn undo_last(dir: &str, upstream: bool) -> Result<(String, Vec<String>), String> {
     let mut c = git(dir, false); c.args(["log", "-1", &format!("--format={LOG_FORMAT}")]);
     let head = parse_log(&run(c, 20)?).into_iter().next().ok_or("No commit to undo")?;
     if head.parents != 1 { return Err("Only an ordinary commit can be undone here (this one is the first commit or a merge)".into()); }
     if upstream && !unpushed(dir).ok_or("Can't tell whether that commit is pushed (the remote branch is gone?), so it isn't undone")?.contains(&head.sha) { return Err("That commit is already pushed; undoing it here would rewrite the remote's history".into()); }
+    let mut n = git(dir, true); with_args(&mut n, Path::new(dir), &["diff", "HEAD~1", "HEAD", "--name-only", "--diff-filter=A", "--no-renames", "-z", NESTED]);
+    let new = run(n, 60)?.split('\0').filter(|f| !f.is_empty()).map(low).collect();
     let mut r = git(dir, false); r.args(["reset", "--soft", "HEAD~1"]);
     run(r, 30)?;
-    Ok(head.subject)
+    Ok((head.subject, new))
 }
 
 /// "4m ago" for the popover's "Fetched" row.
@@ -974,6 +1011,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// What `commit --only` gets wrong: a file taken out of git that stays on disk, a rename in upper / lower case alone, one deleted after its
+    /// rename, and a new file under a renamed one's old name.
+    #[test]
+    fn commit_paths_takes_removals_and_renames_as_they_are() {
+        let (base, dir) = repo_of("removals", &["secret.env", "readme.md", "o.txt", "moved.txt", "k.txt", "twice.txt"]);
+        g(&dir, &["rm", "-q", "--cached", "secret.env", "twice.txt"]); put(&base, ".gitignore", "secret.env\n"); g(&dir, &["add", ".gitignore"]);
+        g(&dir, &["mv", "readme.md", "README.md"]); g(&dir, &["mv", "o.txt", "p.txt"]); std::fs::remove_file(base.join("p.txt")).unwrap();
+        g(&dir, &["mv", "moved.txt", "to.txt"]); put(&base, "moved.txt", "another file\n"); put(&base, "k.txt", "edited\n");
+        put(&base, "intent.txt", "x"); g(&dir, &["add", "-N", "intent.txt"]); std::fs::remove_file(base.join("intent.txt")).unwrap();
+        let s = st(&dir);
+        assert_eq!(s.files.iter().filter(|f| *f == "twice.txt").count(), 2, "deleted and new: {s:?}");
+        commit_paths(&dir, "known", &s.files[..s.known()], &s.files[s.known()..]).unwrap();
+        assert_eq!(g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]).lines().collect::<Vec<_>>(), ["README.md", "k.txt", "to.txt"]);
+        let left = st(&dir);
+        assert_eq!((left.known(), left.files[left.tracked()..].to_vec()), (0, v(&["moved.txt", "twice.txt"])), "{left:?}");
+        assert!(left.files.contains(&".gitignore".to_string()) && base.join("secret.env").exists());
+        assert!(std::fs::read_dir(base.join(".git")).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with("catz-index")));
+        // Before the first commit there is nothing to start from.
+        let (b2, d2) = (base.join("unborn"), format!("{dir}/unborn"));
+        std::fs::create_dir_all(&b2).unwrap(); g(&d2, &["init", "-q"]);
+        for a in [["user.email", "t@example.com"], ["user.name", "T"], ["commit.gpgsign", "false"]] { g(&d2, &["config", a[0], a[1]]); }
+        put(&b2, "a.txt", "a"); put(&b2, "b.txt", "b"); g(&d2, &["add", "b.txt"]);
+        commit_paths(&d2, "one", &v(&["a.txt"]), &v(&["b.txt"])).unwrap();
+        assert_eq!((last(&d2), st(&d2).files, st(&d2).added), (v(&["a.txt"]), v(&["b.txt"]), 1));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A refused commit leaves new files as they were, an undone one says which were new, a stopped rebase's new files aren't new, and a merge
+    /// can't be committed in part.
+    #[test]
+    fn refused_undone_and_half_done_commits() {
+        let (base, dir) = repo_of("refused", &["a.txt"]);
+        put(&base, "a.txt", "edited\n"); put(&base, "docs/a.md", "x"); put(&base, "docs/b.md", "x"); put(&base, ".git/hooks/pre-commit", "#!/bin/sh\nexit 1\n");
+        let before = st(&dir);
+        assert_eq!(before.files, ["a.txt", "docs/"]);
+        assert!(commit_tracked(&dir, "x", &v(&["docs/"]), &[]).is_err() && commit_paths(&dir, "x", &v(&["docs/"]), &v(&["a.txt"])).is_err());
+        assert_eq!((st(&dir).files, st(&dir).untracked), (before.files, 1));
+        std::fs::remove_file(base.join(".git/hooks/pre-commit")).unwrap();
+        commit_tracked(&dir, "docs", &v(&["docs/"]), &[]).unwrap();
+        assert_eq!(undo_last(&dir, false).unwrap(), ("docs".to_string(), v(&["docs/a.md", "docs/b.md"])));
+        assert_eq!((st(&dir).files, st(&dir).added), (v(&["a.txt", "docs/a.md", "docs/b.md"]), 2));
+        g(&dir, &["switch", "-q", "-c", "feat"]); g(&dir, &["commit", "-q", "-am", "feat"]);
+        g(&dir, &["switch", "-q", "main"]); put(&base, "a.txt", "main\n"); g(&dir, &["commit", "-q", "-am", "main"]);
+        let fails = |a: &[&str]| { let mut c = git(&dir, true); c.args(a); assert!(run(c, 60).is_err(), "{a:?}") };
+        fails(&["merge", "feat"]);
+        assert!(commit_paths(&dir, "x", &v(&["docs/a.md"]), &v(&["a.txt"])).unwrap_err().starts_with("A merge is being finished"));
+        g(&dir, &["merge", "--abort"]); g(&dir, &["switch", "-q", "feat"]);
+        fails(&["rebase", "main"]);
+        assert_eq!((st(&dir).conflicts, st(&dir).added), (1, 0), "{:?}", st(&dir));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A tracked file is unticked: names are taken as they are on disk, and any number of them fits.
     #[test]
     fn commit_paths_takes_any_name_and_any_number() {
@@ -1060,7 +1149,7 @@ mod tests {
         let l = log(&one, 10, true);
         assert_eq!(l.iter().map(|c| (c.subject.as_str(), c.pushed)).collect::<Vec<_>>(), [("second", false), ("first", true)]);
         assert!(show(&one, &l[0].sha).contains("+2"));
-        assert_eq!(undo_last(&one, true).unwrap(), "second");
+        assert_eq!(undo_last(&one, true).unwrap(), ("second".to_string(), vec![]));
         let s = status(&one, &repo).unwrap();
         assert_eq!((s.ahead, s.changed()), (0, 1));
         assert!(undo_last(&one, true).unwrap_err().contains("first commit"), "the root commit is never undone");

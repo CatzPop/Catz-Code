@@ -27,6 +27,8 @@ static DETAILS: std::sync::LazyLock<Mutex<HashMap<String, Slot<Arc<GitDetail>>>>
 static DIFFS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<GitDiff>>>> = std::sync::LazyLock::new(Default::default);
 /// Commit-message drafts per project: `busy` while one is written, `value` = a finished one the pane hasn't taken yet.
 static DRAFTS: std::sync::LazyLock<Mutex<HashMap<String, Slot<String>>>> = std::sync::LazyLock::new(Default::default);
+/// The files that were new in a commit undone just now, per project, until the pane takes them (`git_undone_take`).
+static UNDONE: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> = std::sync::LazyLock::new(Default::default);
 /// The History tab's commits per project (`sig` = the status they were read for) and each commit's patch ((project, sha), never stale).
 static LOGS: std::sync::LazyLock<Mutex<HashMap<String, Slot<(u64, Instant, Arc<Vec<git::Commit>>)>>>> = std::sync::LazyLock::new(Default::default);
 static SHOWS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<Arc<String>>>>> = std::sync::LazyLock::new(Default::default);
@@ -293,6 +295,9 @@ impl Backend {
     /// The finished draft, handed over once.
     pub fn git_draft_take(&self, project: &str) -> Option<String> { DRAFTS.lock().unwrap().get_mut(project).and_then(|s| s.value.take()) }
 
+    /// The files that were new in the commit undone just now (as in `git::Status.files`), handed over once.
+    pub fn git_undone_take(&self, project: &str) -> Option<Vec<String>> { UNDONE.lock().unwrap().remove(project) }
+
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
@@ -322,7 +327,7 @@ fn git_exec(me: &Backend, p: &str, op: &GitOp) -> Result<String, String> {
         GitOp::Switch(name, remote) => git::switch(p, name, *remote).map(|_| format!("Switched to {}", if *remote { name.split_once('/').map_or(name.as_str(), |x| x.1) } else { name })),
         GitOp::NewBranch(name) => git::new_branch(p, name).map(|_| format!("Made branch {} and switched to it", name.trim())),
         GitOp::MergeInto { from, into, push } => { let cur = me.git_out.lock().unwrap().1.get(p).map(|s| s.branch.clone()).unwrap_or_default(); git::merge_branch(p, from, into, &cur, *push) }
-        GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(p).is_none_or(|s| s.upstream); git::undo_last(p, up).map(|s| format!("Undid \"{s}\"; its changes are back in the list")) }
+        GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(p).is_none_or(|s| s.upstream); git::undo_last(p, up).map(|(s, new)| { UNDONE.lock().unwrap().insert(p.to_string(), new); format!("Undid \"{s}\"; its changes are back in the list") }) }
     }
 }
 
