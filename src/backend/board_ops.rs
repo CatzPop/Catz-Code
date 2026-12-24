@@ -776,13 +776,15 @@ impl Backend {
                         };
                     if let Some(Clean::Passed(c)) = &clean { r = c.clone(); }
                     // (Out of date or stopped by now: the reviewer's turn belongs to the check that replaced it.)
-                    if cancel.load(Ordering::Relaxed) { if let Some(b) = me.upgrade() { stopped(b); } return; }
+                    // One look for a pass and the click on "Stop check": a click after it finds nothing to stop, whatever the reviewer takes.
+                    let stands = if r.passed() { me.upgrade().is_some_and(|b| b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| m.solo_passed(id, &cancel))) } else { !cancel.load(Ordering::Relaxed) };
+                    if !stands { if let Some(b) = me.upgrade() { stopped(b); } return; }
                     // The check passed: the reviewer reads how the chat ended (one blocking call, so here and not on the job worker).
                     let verdict = if r.passed() { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_review(&project, id, &command, &r)) } else { None };
                     // It failed: whose failure is it (this step's, other work in the repo, or nothing in the code)?
                     let triage = if !r.passed() && !matches!(r.outcome, crate::gate::Outcome::NotStarted(_)) { me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)).and_then(|b| b.board_triage(&project, id, &command, &r, clean.as_ref().and_then(Clean::failed), &cancel)) } else { None };
                     let Some(b) = me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)) else { return };
-                    // (Stopped while the failure was being looked into.)
+                    // (Stopped while the failure was being looked into, or out of date.)
                     if cancel.load(Ordering::Relaxed) { stopped(b); return; }
                     let (project, cancel) = (project.clone(), cancel.clone());
                     b.job(move |b| {
@@ -1964,6 +1966,77 @@ mod tests {
         // A run stopped at its limit: the same word for every step.
         let t = Triage::Flaky("timed out after 25 minutes".into());
         assert!(view(run_parts(&[4, 5], &[4, 5], &HashMap::from([(4, t.clone()), (5, t.clone())]))).iter().all(|p| p.1 == Some(t.clone()) && !p.2));
+    }
+
+    /// Checks as they really run (`board_gate_run`: threads, clean copy, "Stop check"), in a process of its own whose home is a temporary
+    /// folder: nothing of the user's is read or written, and there is no key and no claude to call.
+    #[cfg(windows)]
+    #[test]
+    fn checks_run_the_whole_way() {
+        use std::os::windows::process::CommandExt;
+        let home = std::env::temp_dir().join(format!("catz-gate-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "backend::board_ops::tests::checks_in_a_home_of_their_own", "--ignored", "--nocapture"])
+            .env("CATZ_GATE_HOME", &home).env("USERPROFILE", &home).env("CLAUDE_BIN", home.join("no-claude.exe")).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap();
+        let _ = fs::remove_dir_all(&home);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed") && text.contains("whole way: ok"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by checks_run_the_whole_way, with a home of its own"]
+    fn checks_in_a_home_of_their_own() {
+        use crate::board::{CheckPhase as P, GateCtx};
+        let Some(home) = std::env::var_os("CATZ_GATE_HOME").map(PathBuf::from) else { return };
+        assert_eq!(crate::util::home(), home);
+        // `bad.txt` is step 2's, not committed, and breaks the check of the others.
+        let check = "Check: if exist bad.txt (echo bad.txt:1: broke& exit 1) else echo fine";
+        let project = |name: &str, board: &str| {
+            let d = home.join(name);
+            fs::create_dir_all(&d).unwrap();
+            let git = |args: &[&str]| assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).current_dir(&d).output().unwrap().status.success(), "{args:?}");
+            fs::write(d.join("a.txt"), "a").unwrap();
+            git(&["init", "-q"]); git(&["add", "a.txt"]); git(&["commit", "-q", "-m", "a"]);
+            fs::write(d.join("bad.txt"), "b").unwrap();
+            fs::write(d.join("BOARD.md"), board).unwrap();
+            d.to_string_lossy().into_owned()
+        };
+        let one = project("one", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n\n## [~] 3. c\nCheck: ping -n 600 127.0.0.1 > nul\nFiles: c.txt\n\n## [~] 4. d\nCheck: echo no& exit 1\nFiles: d.txt\n"));
+        let two = project("two", &format!("# Board: t\nChecks: shared\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n"));
+        fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: one.clone() }, Project { name: "two".into(), path: two.clone() }]).to_string()).unwrap();
+        let b = Backend::new(Arc::new(|| {}));
+        let until = |what: &str, f: &dyn Fn() -> bool| { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(120), "{what}: {:?}", b.board_mem.lock().unwrap().iter().map(|(p, m)| (p.clone(), m.gates.clone())).collect::<Vec<_>>()); std::thread::sleep(Duration::from_millis(50)); } };
+        let gate = |p: &str, id: u32| b.board_mem.lock().unwrap().get(p).and_then(|m| m.gates.get(&id).cloned());
+        let paused = |p: &str, id: u32, why: &str| gate(p, id).is_some_and(|g| matches!(&g.phase, P::Paused(w) if w.contains(why)));
+        let note = |p: &str, id: u32| b.board_mem.lock().unwrap()[p].note(id).unwrap_or_default().to_string();
+        let ticked = |p: &str, id: u32| fs::read_to_string(crate::board::path_for(p)).unwrap().contains(&format!("## [x] {id}."));
+        until("both boards are read", &|| { let s = b.snapshot.read().unwrap(); s.boards.contains_key(&one) && s.boards.contains_key(&two) });
+
+        // Without `Checks: shared`: the long one shows and can be stopped; the others, begun after it, go on.
+        let shown = || b.snapshot.read().unwrap().board_auto.runs.get(&one).map(|r| r.steps.clone());
+        b.board_check_rerun(&one, 3);
+        until("the long check shows", &|| shown() == Some(vec![3]));
+        for id in [1, 4] { b.board_check_rerun(&one, id); }
+        b.board_check_stop(&one);
+        until("it stops", &|| paused(&one, 3, crate::board::STOPPED));
+        // Failed among step 2's uncommitted files and passed without them: done.
+        until("the pass on the clean copy ticks the step off", &|| ticked(&one, 1));
+        let g = gate(&one, 1).unwrap();
+        assert!(g.phase == P::Passed && g.result.is_some_and(|r| r.passed() && r.tail.starts_with(CLEAN_MARK) && r.tail.contains("bad.txt")));
+        // Failed there as well: the fix prompt would say so (it has no chat to go to here).
+        until("a failure goes to the step's chat", &|| paused(&one, 4, "nobody to send the fix to"));
+        assert!(note(&one, 4).contains("not known to be yours: bad.txt") && note(&one, 4).contains("on a clean copy of the last commit"), "{}", note(&one, 4));
+        assert!(!ticked(&one, 3) && !ticked(&one, 4) && b.board_mem.lock().unwrap()[&one].solo_first().is_none());
+
+        // `Checks: shared`: one run for both. Step 1 is through on the clean copy, the failure stays with step 2, whose file it is.
+        { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(two.clone()).or_default(); for id in [1, 2] { m.gate_queue(id, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); } }
+        b.poke();
+        until("the shared run is split", &|| ticked(&two, 1) && paused(&two, 2, "nobody to send the fix to"));
+        assert!(gate(&two, 1).unwrap().result.unwrap().tail.starts_with(CLEAN_MARK) && !gate(&two, 2).unwrap().result.unwrap().passed() && !ticked(&two, 2));
+        until("the slot is free", &|| b.board_mem.lock().unwrap()[&two].run.is_none());
+        println!("whole way: ok");
     }
 
     #[test]

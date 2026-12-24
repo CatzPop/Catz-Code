@@ -170,7 +170,9 @@ pub struct AutoMem {
     /// nobody has seen (`paused_again`).
     began: std::collections::HashMap<u32, f64>,
     /// Checks that run on their own (a board without `Checks: shared`), by step: the latest one started (memory only). Only its result
-    /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost: it ends at its own.
+    /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost, on purpose: it ends at its
+    /// own, it holds up no other step's check, and it may wait for the clean copy as long as other checks build there. (Its thread can't die
+    /// and leave it "running" either: in a release build a panic ends the whole app, and after the restart the step is paused, `RESTARTED`.)
     solo: std::collections::HashMap<u32, Solo>,
     /// What the chat is told along with the last failed check's output, by step (memory only): the same again for "Fix it" or a retry.
     notes: std::collections::HashMap<u32, String>,
@@ -188,7 +190,7 @@ pub struct AutoMem {
 
 /// A check that runs for one step alone.
 #[derive(Clone, Debug)]
-pub struct Solo { /** ms */ pub started: f64, /** seconds */ pub limit_secs: u32, /** set to stop it */ pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool> }
+pub struct Solo { /** ms */ pub started: f64, /** seconds */ pub limit_secs: u32, /** set to stop it */ pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, /** its command passed: nothing left to stop */ pub passed: bool }
 
 /// The [~] of a started step that is tried again until it is in the file.
 #[derive(Clone, Copy, Debug)]
@@ -643,7 +645,7 @@ impl AutoMem {
     pub fn solo_begin(&mut self, id: u32, limit_secs: u32, now: f64) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.solo_drop(id);
         let cancel = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
-        self.solo.insert(id, Solo { started: now, limit_secs, cancel: cancel.clone() });
+        self.solo.insert(id, Solo { started: now, limit_secs, cancel: cancel.clone(), passed: false });
         cancel
     }
     fn solo_drop(&mut self, id: u32) { if let Some(s) = self.solo.remove(&id) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
@@ -651,16 +653,22 @@ impl AutoMem {
     pub fn solo_is(&self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool { self.solo.get(&id).is_some_and(|s| std::sync::Arc::ptr_eq(&s.cancel, cancel)) }
     /// It got its time limit, or goes on with another one (its second run, on the clean copy): its clock starts now.
     pub fn solo_limit(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>, limit_secs: u32, now: f64) { if self.solo_is(id, cancel) && let Some(s) = self.solo.get_mut(&id) { s.limit_secs = limit_secs; s.started = now; } }
+    /// Its command passed: from now on a click on "Stop check" doesn't throw that away. False = it was stopped, or out of date, before that.
+    pub fn solo_passed(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        let own = self.solo_is(id, cancel) && !cancel.load(std::sync::atomic::Ordering::Relaxed);
+        if own && let Some(s) = self.solo.get_mut(&id) { s.passed = true; }
+        own
+    }
     /// It is over. False = it was out of date: its result is nobody's.
     pub fn solo_end(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool { let own = self.solo_is(id, cancel) && self.gates.contains_key(&id); if own { self.solo.remove(&id); } own }
     /// The check that has run longest of those that run on their own: the one the board shows as running and "Stop check" stops. One that is
     /// being stopped stays it until it has: a second click must not stop the next one.
     pub fn solo_first(&self) -> Option<(u32, &Solo)> {
-        self.solo.iter().filter(|(id, _)| self.gates.get(id).is_some_and(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()))
+        self.solo.iter().filter(|(id, s)| !s.passed && self.gates.get(id).is_some_and(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()))
             .min_by(|a, b| a.1.started.total_cmp(&b.1.started).then(a.0.cmp(b.0))).map(|(id, s)| (*id, s))
     }
-    /// Stop the check that runs for step `id` alone, if there is one. (Not once it has passed and the reviewer reads: that is no check any more.)
-    pub fn solo_stop(&self, id: u32) { if self.gates.get(&id).is_some_and(|g| g.phase == CheckPhase::Running) && let Some(s) = self.solo.get(&id) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
+    /// Stop the check that runs for step `id` alone, if there is one. (Not once it has passed, `solo_passed`: that is no check any more.)
+    pub fn solo_stop(&self, id: u32) { if let Some(s) = self.solo.get(&id).filter(|s| !s.passed) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
     /// What goes with the output of step `id`'s last check (None = nothing: kept as "", for `note`'s None says that nobody knows, as after a restart).
     pub fn set_note(&mut self, id: u32, note: Option<&str>) { self.notes.insert(id, note.unwrap_or("").to_string()); }
     pub fn note(&self, id: u32) -> Option<&str> { self.notes.get(&id).map(String::as_str) }
@@ -916,11 +924,17 @@ mod shared_tests {
         m.gate_begin(3, &ctx(""), 1e3);
         m.solo_begin(3, 600, 1e3);
         m.gate_begin(4, &ctx("cargo test"), 1e3);
-        m.solo_begin(4, 600, 1e3);
-        m.gate_reviewing(4, 2e3);
+        let four = m.solo_begin(4, 600, 1e3);
+        assert!(m.solo_first().is_some() && m.solo_passed(4, &four));
+        // It passed: a late click doesn't throw that away, also not before (or without) the reviewer. A fresh start of the step still does.
         assert!(m.solo_first().is_none());
         m.solo_stop(4);
-        assert!(!m.solo[&4].cancel.load(Relaxed), "it passed: a late click doesn't throw that away");
+        assert!(!four.load(Relaxed) && m.gate_reviewing(4, 2e3) && m.solo_first().is_none());
+        m.gate_begin(4, &ctx("cargo test"), 3e3);
+        let next = m.solo_begin(4, 600, 3e3);
+        assert!(four.load(Relaxed) && !m.solo_passed(4, &four));
+        m.solo_stop(4);
+        assert!(next.load(Relaxed) && !m.solo_passed(4, &next), "the click came first");
         m.set_note(4, None);
         assert_eq!((m.note(4), m.note(3)), (Some(""), None));
     }

@@ -123,12 +123,39 @@ pub fn not_found(tail: &str) -> bool {
     last.next() == Some("operable program or batch file.") && last.next().is_some_and(|l| l.ends_with("is not recognized as an internal or external command,"))
 }
 
-/// The command names program `p` itself, as written or through a variable. (Filled in, `%PATH%` holds many a word: there only a path, or a
-/// variable at the start of a word that holds the program, maybe with arguments, counts.) cmd.exe repeats the quotes around it.
+/// The command itself calls program `p`, as cmd.exe names it in its message (with the quotes around it, if any). As an argument it doesn't
+/// count: in `npm run lint` a missing `lint` is the script's.
 fn names(cmd: &str, p: &str, get: impl Fn(&str) -> Option<String>) -> bool {
     let p = p.trim_matches('"');
-    cmd.contains(p) || p.contains(['\\', '/']) && expand_vars(cmd, &get).contains(p)
-        || cmd.split(|c: char| c.is_whitespace() || "&|();<>\"".contains(c)).any(|w| w.starts_with('%') && { let v = expand_vars(w, &get); v == p || v.split_whitespace().next() == Some(p) })
+    // (cmd.exe ends the name at these too: `./x` is `.` to it.)
+    !p.is_empty() && called(&expand_vars(cmd, get)).iter().any(|w| w.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with(['/', ',', ';', '='])))
+}
+
+/// The words of a cmd.exe command (variables filled in) that stand where a program is called, without quotes: the first one of each command
+/// in it. Of `if ...`, `call ...` and the like every word: where the program stands there isn't worked out.
+fn called(cmd: &str) -> Vec<String> {
+    let lead = |w: &str| ["if", "for", "do", "else", "call", "start", "cmd", "cmd.exe"].iter().any(|k| w.eq_ignore_ascii_case(k));
+    let (mut out, mut seg, mut quoted, mut depth) = (vec![], vec![String::new()], false, 0);
+    // (A word that starts with `>` is where the output goes.)
+    let mut end = |seg: &mut Vec<String>| { let w: Vec<String> = std::mem::replace(seg, vec![String::new()]).into_iter().filter(|w| !w.is_empty() && !w.starts_with('>')).collect(); let n = if w.first().is_some_and(|f| lead(f)) { w.len() } else { 1 }; out.extend(w.into_iter().take(n)); };
+    for c in cmd.chars() {
+        let at = seg.len() - 1; // the word being read
+        let blank = at == 0 && seg[0].is_empty();
+        match c {
+            '"' => quoted = !quoted,
+            _ if quoted => seg[at].push(c),
+            '^' => {}
+            '@' if blank => {}
+            '&' | '|' => end(&mut seg),
+            '(' if blank || lead(&seg[0]) => { depth += 1; end(&mut seg); }
+            ')' if depth > 0 => { depth -= 1; end(&mut seg); }
+            '<' | '>' => { if seg[at].chars().all(|c| c.is_ascii_digit()) { seg[at].clear(); } if seg[at].is_empty() { seg[at].push('>'); } else if seg[at] != ">" { seg.push(">".into()); } }
+            c if c.is_whitespace() => if !seg[at].is_empty() && seg[at] != ">" { seg.push(String::new()); },
+            _ => seg[at].push(c),
+        }
+    }
+    end(&mut seg);
+    out
 }
 
 /// `%NAME%` as cmd.exe puts it in: a name `get` doesn't know stays as it is.
@@ -555,6 +582,7 @@ pub fn decide(i: &Input) -> Action {
     }
     // A sibling chat in the repo can break the check: wait for siblings and look again. Whose fault it is: the triage's word when there is one,
     // else the rule (nothing the check names is this step's). Never without a busy sibling: the wait would end at once and check again, for ever.
+    // (`r` is the run in the project folder, also when it failed on a clean copy too: that one may name files only because something git ignores is missing.)
     let others = match i.triage { Some(Triage::Mine) => false, Some(Triage::Other(_)) => true, _ => all_outside(r, i.files) };
     if i.siblings_busy && others { return Action::WaitForSiblings; }
     if i.attempt.fixes < MAX_FIX_ROUNDS { return Action::Fix { prompt: fix_prompt(i.command, r, i.attempt.fixes + 1) }; }
@@ -991,10 +1019,13 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         assert!(matches!(&r.outcome, Outcome::NotStarted(_)), "{r:?}");
         let var = |k: &str| (k == "A").then(|| "x y".to_string());
         assert_eq!([expand_vars("%A%\\b 50% %B% %A%", var), expand_vars("%%A%", var), expand_vars("a%", var)], ["x y\\b 50% %B% x y", "%x y", "a%"]);
-        let env = |k: &str| match k { "PATH" => Some("C:\\Demo\\VS code\\bin".to_string()), "TOOL" => Some("frob".into()), "ARGS" => Some("frob --x".into()), "DIR" => Some("C:\\Demo".into()), _ => None };
-        assert!(names("%TOOL% --test", "frob", env) && names("%DIR%\\x\\frob --test", "C:\\Demo\\x\\frob", env));
-        for c in ["\"%TOOL%\" --test", "%TOOL%>out.txt", "%ARGS% x"] { assert!(names(c, if c.starts_with('"') { "\"frob\"" } else { "frob" }, env), "{c}"); }
-        assert!(!names("set PATH=%PATH%;tools&& npm test", "code", env), "a folder of PATH has the word in it");
+        let env = |k: &str| match k { "PATH" => Some("C:\\Demo\\VS code (x86)\\bin".to_string()), "TOOL" => Some("frob".into()), "QUOTED" => Some("\"frob\"".into()), "ARGS" => Some("frob --x".into()), "EXT" => Some(".cmd".into()), "DIR" => Some("C:\\Demo".into()), _ => None };
+        // (What cmd.exe itself prints for each, tried on Windows 11.)
+        for (c, p) in [("%TOOL% --test", "frob"), ("%DIR%\\x\\frob --test", "C:\\Demo\\x\\frob"), ("\"%TOOL%\" --test", "\"frob\""), ("%TOOL%>out.txt", "frob"), ("%ARGS% x", "frob"), ("%QUOTED% --test", "\"frob\""), ("frob%EXT% --test", "frob.cmd"), ("%NOPE% x", "%NOPE%"),
+            ("./frob x", "."), ("bin/frob.sh", "bin"), ("frob,x", "frob"), ("@frob x", "frob"), ("fr^ob x", "frob"), ("2>nul frob x", "frob"), ("> nul frob x", "frob"), ("npm test 2>&1 | frob", "frob"), ("npm test&&frob", "frob"), ("(cd x && frob)", "frob"),
+            ("call frob x", "frob"), ("cmd /c frob x", "frob"), ("if exist a.txt (npm test) else frob x", "frob"), ("if exist a.txt (frob x)", "frob"), ("\"my frob\" x", "\"my frob\"")] { assert!(names(c, p, env), "{c}"); }
+        // Called by a script of the check, not by the check: the code's fault, also when the check has the word as an argument.
+        for (c, p) in [("npm test", "\"\""), ("npm run lint", "lint"), ("npm run lint", "\"lint\""), ("npm run check -- %ARGS%", "frob"), ("npm run a(b) frob", "frob"), ("npm test >frob", "frob"), ("frobnicate x", "frob"), ("set PATH=%PATH%;tools&& npm test", "code"), ("", "frob")] { assert!(!names(c, p, env), "{c}"); }
         // A test that only prints the words, or fails by itself, did run.
         for cmd in ["exit 1", "echo 'x' is not recognized as an internal or external command, && exit 1"] { assert_eq!(run(&d, cmd, t).outcome, Outcome::Exited(1), "{cmd}"); }
     }
