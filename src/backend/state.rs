@@ -1343,6 +1343,7 @@ impl Backend {
             a.pause.map(|p| ((p.pct * 10.0) as i64, p.weekly, p.until.map(|u| u as i64))).hash(&mut h);
             a.low_mem.map(|l| l.free >> 30).hash(&mut h); // (whole GB: the number moves all the time)
             let mut held: Vec<_> = a.held.iter().collect(); held.sort(); held.hash(&mut h);
+            let mut tw: Vec<_> = a.trust_waits.iter().collect(); tw.sort(); tw.hash(&mut h);
             let mut at: Vec<(&String, u32, i64)> = a.held_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); at.sort(); at.hash(&mut h);
             let mut res: Vec<(&String, u32, i64)> = a.resume_at.iter().flat_map(|(k, m)| m.iter().map(move |(id, t)| (k, *id, *t as i64))).collect(); res.sort(); res.hash(&mut h);
             let mut wr: Vec<(&String, &String, usize)> = a.wraps.iter().flat_map(|(k, m)| m.iter().map(move |(s, t)| (k, s, t.len()))).collect(); wr.sort(); wr.hash(&mut h);
@@ -1362,7 +1363,7 @@ impl Backend {
         // For the phone alerts (`notify.rs`): the chats that are live with their level, and the boards with auto-advance on that stopped for the user.
         let project_name = |cwd: &str| project_key(&snap.projects, cwd).and_then(|k| snap.projects.iter().find(|p| p.path == k)).map(|p| p.name.clone()).unwrap_or_default();
         let alert_chats: Vec<(String, String, String, Level)> = snap.sessions.iter().filter(|s| s.live).map(|s| (s.session_id.clone(), project_name(&s.cwd), s.name.clone(), s.level)).collect();
-        let alert_boards: Vec<(String, String, bool)> = snap.board_auto.on.iter().map(|p| (p.clone(), project_name(p), snap.board_auto.checks.get(p).is_some_and(|m| m.values().any(|c| matches!(c.phase, crate::board::CheckPhase::Paused(_)))))).collect();
+        let alert_boards: Vec<(String, String, bool)> = snap.board_auto.on.iter().map(|p| (p.clone(), project_name(p), snap.board_auto.trust_waits.contains(p) || snap.board_auto.checks.get(p).is_some_and(|m| m.values().any(|c| matches!(c.phase, crate::board::CheckPhase::Paused(_)))))).collect();
         let n_shown = snap.sessions.len();
         *self.snapshot.write().unwrap() = Arc::new(snap);
         prof.mark("sig");

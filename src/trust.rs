@@ -1,7 +1,7 @@
 //! "Do you trust this folder?": the app runs git in a folder only after the user said so once, with the button in the Git pane (`Backend::trust_folder`).
 //! A repo's `.git/config` names programs that git starts, and a folder from an archive can bring its own.
 //! `check` stands in front of every git the app starts (`git::git`, `worktree::git_within`, `changes::git_out` and `diff`, `board_ops::git_read`), so no
-//! caller can forget it. A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path. Nothing else writes it: no phone route, no chat, no file in a project.
+//! caller can forget it. A board's `Check:` command waits for the same yes (`asks`, `AutoMem::untrusted`). A repo inside a trusted one is asked for by itself (`granted`, `git::links`). The list is `trusted-folders.json` in the data folder, by real path. Nothing else writes it: no phone route, no chat, no file in a project.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -64,12 +64,15 @@ fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
 /// May git run in `dir`? Yes in a trusted folder and in the folders in it, but not in a repo of its own in there, unless that is a worktree git made for
 /// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
 pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
+/// Does `dir` wait for the user's yes? Where there is no repo nobody asks (the Git pane has nothing to show), so nothing waits there.
+pub(crate) fn asks(dir: &Path) -> bool { check(dir).is_err() && std::fs::canonicalize(dir).is_ok_and(|d| repo_of(&d).is_some()) }
 /// Did the user say yes to this very folder, with the Git pane's button for a repo inside a trusted one (`git::links`)?
 pub(crate) fn granted(dir: &Path) -> bool { list().is_some_and(|l| std::fs::canonicalize(dir).is_ok_and(|d| l.contains(&d))) }
 /// The trusted folders. None = only in a test that is about something else: git runs everywhere.
 fn list() -> Option<Vec<PathBuf>> {
-    #[cfg(test)] return tests::TRUSTED.with_borrow(|t| t.clone());
-    #[cfg(not(test))] {
+    // (The test with a home of its own goes by the real list, on every thread.)
+    #[cfg(test)] if std::env::var_os("CATZ_GATE_HOME").is_none() { return tests::TRUSTED.with_borrow(|t| t.clone()); }
+    {
         let mut l = LIST.lock().unwrap_or_else(|e| e.into_inner());
         if l.dirs.is_none() || !l.saved { let _ = settle_in(&mut l, &file(), &crate::util::data_dir().join("projects.json"), 1, !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed)); }
         Some(l.dirs.clone().unwrap_or_default())

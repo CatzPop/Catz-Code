@@ -204,8 +204,8 @@ impl Parser {
         for p in paths { if self.had.insert(crate::util::norm_path(p)) { std::sync::Arc::make_mut(&mut self.touched).push(p.to_string()); } }
     }
 
-    /// Are there commands `look` hasn't seen?
-    pub fn waits(&self) -> bool { !self.runs.is_empty() }
+    /// Are there commands `look` has no answer on yet? (Not one that only waits for the user's yes to one more folder it went into.)
+    pub fn waits(&self) -> bool { self.runs.iter().any(|r| !r.answered()) }
     /// Are there some that don't wait for the user's yes to their folder (`Repos::holds`)?
     pub fn due(&self, repos: &mut crate::changes::Repos) -> bool { self.runs.iter().any(|r| !repos.holds(r)) }
 
@@ -235,10 +235,10 @@ impl Parser {
             let Some(mut more) = repos.more(chat, &mut run, known) else { waiting.push(run); continue };
             // A file the chat's own Edit wrote while a background command ran isn't that command's.
             more.files.retain(|f| !(f.patch.is_null() && self.edits.iter().any(|e| is_edit_tool(&e.tool) && e.state != State::Failed && e.ts_start.is_some_and(|t| t >= run.start && t <= run.end) && key(&e.path) == key(&f.path))));
-            // Found when it went to the background, and again now that it is over.
+            // Found when it went to the background, and again now that it is over; or before the user's yes to another folder it went into.
             let shown = |f: &ShellFile| self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(&f.path));
             more.files.retain(|f| !(f.patch.is_null() && shown(f)));
-            // (The last look finds the commits of the first one again: only what neither listed nor counted.)
+            // (The last look finds the commits of the first one again, also when the first waited for the user's yes to one of its folders: only what neither listed nor counted.)
             let unlisted: Vec<&String> = more.rest.iter().filter(|p| !self.edits.iter().chain(&new).any(|e| e.tool_id == run.id && key(&e.path) == key(p))).collect();
             let mut left = unlisted.len().saturating_sub(self.edits.iter().chain(&new).filter(|e| e.tool_id == run.id).map(|e| e.rest).sum());
             if left > 0 && more.files.is_empty() { left -= 1; more.files.push(ShellFile { path: unlisted[0].clone(), created: false, patch: Value::Null }); }
@@ -252,6 +252,7 @@ impl Parser {
             let at = (first..new.len()).rev().find(|i| !no_lines(&new[*i])).or(new.len().checked_sub(1));
             if left > 0 { if let Some(e) = at.map(|i| &mut new[i]) { e.rest = left; e.hunks.push(Hunk { lines: vec![format!(" ({left} more files of this commit aren't listed)")], ..Default::default() }); } }
             rest.extend(more.rest);
+            if run.waits() { waiting.push(run); }
         }
         self.runs = waiting.into_iter().chain(runs).collect();
         let had = self.touched.len();

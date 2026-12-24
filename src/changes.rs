@@ -324,11 +324,18 @@ pub struct ShellFile { pub path: String, pub created: bool, pub patch: Value }
 /// A finished shell command. `files` = what Claude Code logged for it (`bashEditDiff`) and the command names; times in ms (0 = unknown).
 /// `background` = it runs on: it comes once more, from [`Shells::ended`], when it is over (`late`).
 #[derive(Clone, Debug)]
-pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repo of a listed project (its real path) where git is off until the user trusts it (`trust`): this waits for that */ asks: Option<PathBuf>, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
+pub struct ShellRun { pub id: String, pub tool: String, pub start: f64, pub end: f64, pub files: Vec<ShellFile>, pub background: bool, cmd: String, cwd: String, out: String, late: bool, /** the repos of listed projects (real paths) it went into where git is off until the user trusts them (`trust`): this waits for that */ asks: Vec<PathBuf>, /** what it did elsewhere is answered: only `asks` is left */ part: bool, /** the last look at this: the repos it was about, git's failures there (`Repos::fails`), and how many looks saw a new one */ fails: Option<(Vec<String>, u32, u32)> }
 
 /// Pairs the shell calls of a transcript with their results, line by line.
 #[derive(Clone, Default)]
 pub struct Shells { open: HashMap<String, (String, String, String, f64)>, seen: HashSet<String>, /** by call id: commands that run on in the background */ running: HashMap<String, ShellRun> }
+
+impl ShellRun {
+    /// It went into a project where git is off until the user trusts it: ask `Repos::more` again after that, also when it had an answer for the rest.
+    pub fn waits(&self) -> bool { !self.asks.is_empty() }
+    /// It has had an answer for the repos git may be asked in.
+    pub fn answered(&self) -> bool { self.part }
+}
 
 impl Shells {
     /// A `tool_use` block of the assistant line `e`.
@@ -361,7 +368,7 @@ impl Shells {
         // (A failed command's result is plain text.)
         let out = ["stdout", "stderr"].iter().filter_map(|k| r[*k].as_str()).chain(r.as_str()).collect::<Vec<_>>().join("\n");
         let background = r["backgroundTaskId"].is_string();
-        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, asks: None, fails: None };
+        let run = ShellRun { id: id.into(), tool, start, end: stamp(e), files, background, cmd, cwd, out, late: false, asks: vec![], part: false, fails: None };
         // (What it waits with needs the paths, not the lines.)
         if background { self.running.insert(id.into(), ShellRun { files: run.files.iter().map(|f| ShellFile { path: f.path.clone(), created: f.created, patch: Value::Null }).collect(), ..run.clone() }); }
         Some(run)
@@ -584,8 +591,8 @@ impl Repos {
         self.asks = no.into_iter().filter_map(|p| Some(crate::trust::repo_of(&std::fs::canonicalize(p).ok()?)?.to_path_buf())).collect();
         self.ours = Some(roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok())).collect());
     }
-    /// Does this command wait for the user's yes to its project's folder? (Known once `more` has seen it.)
-    pub fn holds(&mut self, run: &ShellRun) -> bool { self.sort_projects(); run.asks.as_ref().is_some_and(|r| self.asks.contains(r)) }
+    /// Does this command wait for the user's yes to its project's folder, to all it went into? (Known once `more` has seen it.)
+    pub fn holds(&mut self, run: &ShellRun) -> bool { self.sort_projects(); !run.asks.is_empty() && run.asks.iter().all(|r| self.asks.contains(r)) }
 
     fn is_ours(&mut self, root: &str) -> bool {
         self.sort_projects();
@@ -607,7 +614,7 @@ impl Repos {
     /// The files `run` changed that its log line doesn't have: those of the commits it made, and the tracked files it names that were last
     /// written while it ran. (Written again since: that can't be told any more.) `known` = the changed lines (with their sign) the chat already
     /// shows for a file, None = all of them: a commit holds everything since the one before, so only its hunks that are mostly new count.
-    /// None = git didn't answer, or may not run there yet (`holds`): ask again later. After `GIVE_UP` failures the answer goes without git's part. Of a repo that isn't a listed
+    /// None = git didn't answer, or may not run there yet (`holds`): ask again later. (Also when `run` still `waits` after an answer: it went into one more repo, where git is off.) After `GIVE_UP` failures the answer goes without git's part. Of a repo that isn't a listed
     /// project's (`projects`) there is only what the log line says. `chat` = whose command it is.
     pub fn more(&mut self, chat: &str, run: &mut ShellRun, known: impl Fn(&str) -> Option<HashSet<String>>) -> Option<Found> {
         if self.holds(run) { return None; }
@@ -630,9 +637,11 @@ impl Repos {
             all.retain(|r| seen.insert(crate::util::norm_path(r)));
             (all[0].clone(), all)
         }).unzip();
-        // (One that was also in a repo git may be asked in is answered for that one now.)
-        run.asks = if roots.is_empty() && !self.asks.is_empty() { named.walk.dirs.iter().find_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r))) } else { None };
-        if run.asks.is_some() { return None; }
+        let mut asks: Vec<PathBuf> = if self.asks.is_empty() { vec![] } else { named.walk.dirs.iter().filter_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r))).collect() };
+        asks.sort(); asks.dedup();
+        if roots.is_empty() && !asks.is_empty() { run.asks = asks; return None; }
+        // (Not yet: while it `holds`, a repo git may be asked in wouldn't be asked again after a failure.)
+        run.asks = vec![];
         let fails = |s: &Repos| s.fails.iter().filter(|(k, _)| roots.contains(&k.0)).map(|(_, f)| f.0).sum::<u32>();
         // (A folder can have become part of another repo since the last look: that one's failures are no news.)
         let (seen, looks) = match run.fails.take() { Some((r, seen, looks)) if r == roots => (seen, looks), Some((_, _, looks)) => (fails(self), looks), None => (fails(self), 0) };
@@ -676,7 +685,10 @@ impl Repos {
         let now = fails(self);
         let looks = looks + (now != seen) as u32;
         run.fails = Some((roots, now, looks));
-        (!failed || looks >= GIVE_UP).then_some(out)
+        if failed && looks < GIVE_UP { return None; }
+        // Answered for the repos git may be asked in; the rest of it comes after the user's yes (`ShellRun::waits`), with its tries back.
+        if !asks.is_empty() { run.asks = asks; run.part = true; run.fails = None; }
+        Some(out)
     }
 
     fn tracked(&mut self, root: &str) -> Option<&Tracked> {
@@ -1400,6 +1412,20 @@ mod tests {
         let mut both = crate::code::Parser::default();
         r.run(&mut both, "both", &format!("cd '{}' && git commit -qam 'fix: b'", other.root), 25, 27);
         assert!(both.look("me", &mut repos, LONG) && !both.waits());
+        // One that went into both: what it did in the trusted one shows now, the rest after the click, and nothing twice.
+        let mut mixed = crate::code::Parser::default();
+        r.run(&mut mixed, "mixed", &format!("git commit -qam 'fix: a' && cd '{}' && git commit -qam 'fix: b'", other.root), 25, 27);
+        repos.broken = Some(GitFail::Failed); repos.retry = std::time::Duration::ZERO;
+        assert!(!mixed.look("me", &mut repos, LONG) && mixed.due(&mut repos), "git failed in the trusted one: that is tried again without a click");
+        repos.broken = None;
+        assert!(mixed.look("me", &mut repos, LONG) && !mixed.waits() && !mixed.due(&mut repos));
+        assert_eq!(r.of(&mixed, "mixed").len(), 1);
+        let first = mixed.edits.clone();
+        assert!(!mixed.look("me", &mut repos, LONG) && mixed.edits == first);
+        crate::trust::tests::only(&[Path::new(&other.root), Path::new(&r.root)]);
+        repos.projects([r.root.clone(), other.root.clone()]);
+        assert!(mixed.due(&mut repos) && mixed.look("me", &mut repos, LONG) && !mixed.due(&mut repos));
+        assert_eq!((mixed.edits.len(), mixed.edits.iter().filter(|e| e.path.ends_with("a.rs")).count()), (2, 1), "{:?}", mixed.edits);
         // A folder of a larger repo is trusted: the repo's root is where git is asked.
         std::fs::create_dir(Path::new(&r.root).join("in")).unwrap();
         crate::trust::tests::only(&[&Path::new(&r.root).join("in")]);

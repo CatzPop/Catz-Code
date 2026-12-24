@@ -400,9 +400,7 @@ pub(super) fn commits_fact(commits: &[Commit], own: Option<&[String]>) -> Option
 
 /// What the reviewer is told where git is off (`trust`): no word about commits must not pass for "nothing was committed".
 pub(super) fn git_off_fact(dir: &str) -> Option<String> {
-    let real = fs::canonicalize(dir).ok()?;
-    if crate::trust::check(&real).is_ok() { return None; }
-    crate::trust::repo_of(&real).map(|_| "The dashboard doesn't run git in this folder until the user says that they trust it, so nothing here can show whether the step's work is committed.".into())
+    crate::trust::asks(std::path::Path::new(dir)).then(|| "The dashboard doesn't run git in this folder until the user says that they trust it, so nothing here can show whether the step's work is committed.".into())
 }
 
 /// What the reviewer is told when the step's own files (`own`) are Roblox Studio code: named `studio/...`, with no such folder in `dir`.
@@ -586,6 +584,8 @@ impl Backend {
         }
         let low = { let ask = *self.mem_ask.lock().unwrap(); let mut last = self.low_mem.lock().unwrap(); *last = ask(last.is_some()); *last };
         view.low_mem = low;
+        // The projects whose checks wait for the user's yes to the folder (it looks at the disk, so before the lock).
+        let asks: HashSet<&String> = boards.keys().filter(|p| crate::trust::asks(std::path::Path::new(p))).collect();
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k) || unread.contains(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
@@ -601,6 +601,7 @@ impl Backend {
             m.siblings_busy = sessions.iter().any(|s| s.live && s.level == Level::Busy && same_path(&s.cwd, path));
             m.after_crash = crate::autostart::after_crash();
             m.low_mem = low.is_some();
+            m.untrusted = asks.contains(path);
             m.stop_reset = limits_stop_reset(limits);
             let queue_before = m.saved_queue();
             let look_before = m.saved_look();
@@ -678,9 +679,10 @@ impl Backend {
                 let holds = m.fixing_main(b, &states, now);
                 if !holds.is_empty() && m.gates.iter().any(|(id, g)| g.phase == crate::board::CheckPhase::Queued && b.step(*id).is_some_and(|s| !s.worktree)) { view.fix_holds.insert(path.clone(), holds); }
             } else if let Some((id, command)) = (!b.shared_checks).then(|| m.next_solo(b, &states, now)).flatten() {
-                // Checks that waited for memory (or whose `Checks: shared` line was taken out): one after the other.
+                // Checks that waited for memory or the user's yes to the folder (or whose `Checks: shared` line was taken out): one after the other.
                 gate_work.push(GateWork::Check { project: path.clone(), id, command });
             }
+            if m.untrusted && m.gates.values().any(|g| g.phase == crate::board::CheckPhase::Queued) { view.trust_waits.insert(path.clone()); }
             let usual = crate::gate::usual(&m.pass_secs);
             let steps = m.run_steps();
             if let Some(r) = m.run.as_mut().filter(|_| !steps.is_empty()) {
@@ -1362,7 +1364,7 @@ impl Backend {
             // The failure looked like nothing in the code: the same check once more (the gate is already back to "running").
             A::Recheck => {
                 let command = self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).map(|g| g.command.clone());
-                // `Checks: shared`, or checks wait for memory: it waits its turn like any other check.
+                // `Checks: shared`, or checks are held (`AutoMem::solo_waits`): it waits its turn like any other check.
                 let queued = command.as_ref().is_some_and(|c| !c.trim().is_empty()) && self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| {
                     // (Not on a step that is "to do": nothing waits for one, `drop_reset`.)
                     let waits = board.shared_checks || (step.status != Status::Todo && m.solo_waits());
@@ -1388,11 +1390,13 @@ impl Backend {
             // A worktree step with no check "re-runs" its merge.
             // ...and with a reviewer, a step with no check is read again.
             let Some(command) = board.check_for(id).map(String::from).or_else(|| (step.worktree || judge_on()).then(String::new)) else { b.toast(format!("Step {} has no check", step_name(&board, id)), false); return };
-            // `Checks: shared`, or checks wait for memory: the check waits its turn (a look at the board starts it).
+            // `Checks: shared`, or checks are held (`AutoMem::solo_waits`): the check waits its turn (a look at the board starts it).
             let shared = board.shared_checks && !command.trim().is_empty();
+            let untrusted = crate::trust::asks(std::path::Path::new(&project));
             let now_runs = {
                 let mut mem = b.board_mem.lock().unwrap();
                 let m = mem.entry(project.clone()).or_default();
+                m.untrusted = untrusted; // (there may have been no look at this board yet)
                 if step.status == crate::board::Status::Todo && (shared || !command.trim().is_empty() && m.solo_waits()) {
                     drop(mem);
                     b.toast(format!("Step {} is to do: start it first, its check runs when its chat finishes", step_name(&board, id)), false);
@@ -2327,8 +2331,33 @@ mod tests {
         until("they run when there is memory again", &|| [(&one, 2), (&one, 4), (&two, 2)].iter().all(|(p, id)| paused(p, *id, "nobody to send the fix to")));
         assert!(b.snapshot.read().unwrap().board_auto.low_mem.is_none() && !b.board_mem.lock().unwrap()[&one].solo_waits());
 
+        // A project listed since then, which nobody trusts yet: its checks wait and the board says so, asked for by hand too. They run after the click.
+        let (new, far) = (project("new", "# Board: t\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n"), project("far", "# Board: t\nChecks: shared\nCheck: echo ran> ran.txt\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n"));
+        let mut all = load_projects(); all.extend([&new, &far].map(|p| Project { name: "x".into(), path: p.clone() })); save_projects(&all).unwrap();
+        let ran = |p: &str| std::path::Path::new(p).join("ran.txt").exists();
+        for p in [&new, &far] { b.board_check_rerun(p, 1); }
+        until("the board says why they wait", &|| { b.poke(); let s = b.snapshot.read().unwrap(); [&new, &far].iter().all(|p| s.board_auto.trust_waits.contains(*p) && s.board_auto.checks.get(*p).is_some_and(|c| c[&1].phase == P::Queued)) });
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(4) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
+        assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains(&one));
+        for p in [&new, &far] { b.trust_folder(p, p); }
+        until("they run after the click", &|| [&new, &far].iter().all(|p| ran(p) && ticked(p, 1)));
+        until("nothing waits any more", &|| b.snapshot.read().unwrap().board_auto.trust_waits.is_empty());
+
+        // The trust card of a project listed through a junction: of the repo it leads to, and with its place in it.
+        let lib = project("lib", "# Board: t\n");
+        fs::create_dir(std::path::Path::new(&lib).join("part")).unwrap();
+        let link = home.join("link");
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(std::path::Path::new(&lib).join("part")).output().unwrap().status.success());
+        let link = link.to_string_lossy().into_owned();
+        let st = b.git_status_of(&link).unwrap();
+        assert!(st.ask && st.prefix == "part" && !st.branch.is_empty() && st.files.is_empty(), "{st:?}");
+        crate::trust::grant(&link).unwrap();
+        assert!(!b.git_status_of(&link).unwrap().ask, "after the click");
+
         // A result that comes after its chat worked on (the state thread is stopped, so the made-up chats stay listed).
         let three = project("three", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [x] 2. b\nFiles: b.txt\n\n## [~] 3. c\nFiles: c.txt\n"));
+        crate::trust::grant(&three).unwrap();
         b.quitting.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_secs(6));
         let since = crate::util::parse_iso("2026-01-05T10:00:20.000Z").unwrap();

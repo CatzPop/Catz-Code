@@ -994,6 +994,7 @@ function boardTab(m) {
   if (state.stuck) w.append(el("div", "notice bad", state.stuck));
   if (state.pause) { const p = el("div", "notice", "New starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%" + (state.pause.until ? " (resets " + until(state.pause.until) + ")" : "") + ". ");
     const go = el("button", "btn sm", "Start now anyway"); go.onclick = () => act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); p.append(go); w.append(p); }
+  if (b.trustWaits) w.append(el("div", "notice", "Checks don't run here until you say on the PC that you trust this folder: open its Git pane."));
   if (state.lowMem) w.append(el("div", "notice", "New starts and checks wait for memory: the PC has " + state.lowMem + " left." + (state.pause ? "" : " A step you start yourself goes at once.")));
   // The checks that run now: one per step, or on a `Checks: shared` board one run for several. Its line goes on each of those cards, its Stop button here.
   const mins = x => x < 1 ? "under a minute" : x + " min";
@@ -1067,6 +1068,7 @@ function stepCard(ctx, s, colIx) {
     const att = [ck.model, ck.effort].filter(Boolean).join(" · ") + (ck.fixes ? " · fix round " + ck.fixes : "") + (ck.retries ? " · retried " + ck.retries + "×" : "");
     const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : live ? "running" : ck.phase === "resumed" ? "" : failed || ck.phase === "paused" ? "failed" : ""), "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); d.append(cl);
     const crun = ck.phase === "running" && (b.runs || []).find(r => r.steps.includes(s.id)); if (crun) sub(runTxt(crun));
+    if (ck.phase === "queued" && b.trustWaits) sub("Waits until you say on the PC that you trust this folder", "var(--you)");
     if (ck.phase === "queued" && state.lowMem) sub("Waits for memory: the PC has " + state.lowMem + " left");
     if (ck.phase === "queued" && !s.worktree && b.fixHolds && b.fixHolds.length) sub("Waits until the fix in step" + (b.fixHolds.length > 1 ? "s " : " ") + (b.fixHoldRefs || b.fixHolds).join(", ") + " is in");
     if (ck.why) sub(ck.why);

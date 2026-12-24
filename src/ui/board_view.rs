@@ -343,6 +343,21 @@ impl Ui {
                 }
             });
         }
+        // The user's turn: the Git pane has the one button that says yes.
+        if auto.trust_waits.contains(&p.path) {
+            ui.add_space(6.0);
+            let mut open = false;
+            notice(ui, YOU, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                    ui.label(RichText::new("Checks wait for you").font(semibold(12.5)).color(YOU));
+                    ui.label(RichText::new(TRUST_WAIT).size(12.5).color(TEXT));
+                    open = button(ui, "Open Git", Btn::Normal, true).on_hover_text("A check is a command from this folder's BOARD.md. It runs once you have clicked \"I trust this folder\" in the Git pane.").clicked();
+                });
+            });
+            if open { self.select(Sel::Git(p.path.clone())); }
+        }
         // Low on memory: nobody's turn, so not amber; and no "Start now anyway", which is about the limit.
         if let Some(low) = auto.low_mem {
             ui.add_space(6.0);
@@ -745,6 +760,7 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(&g.command).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
+                    if g.phase == P::Queued && snap.board_auto.trust_waits.contains(&p.path) { ui.label(RichText::new(TRUST_WAIT).size(12.0).color(YOU)); }
                     if let (P::Queued, Some(low)) = (&g.phase, snap.board_auto.low_mem) { ui.label(RichText::new(format!("Waits for memory: Windows has {} left", low.words())).size(12.0).color(DIM)); }
                     if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms(), &sref)).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
                     else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r, &sref)).size(12.0).color(DIM)); }
@@ -788,6 +804,9 @@ fn chat_to_follow(views: &[Sel], last: usize, cur: &str) -> Option<String> {
 
 /// A slim tinted line with a bar on its left edge in `col`: the board's notices (paused, one chat at a time, BOARD.md problem,
 /// clear / delete confirms) and the check box in a step's card.
+/// Why a board's checks don't begin (`BoardAuto::trust_waits`).
+const TRUST_WAIT: &str = "Checks don't run here until you say that you trust this folder, in its Git pane.";
+
 fn notice(ui: &mut egui::Ui, col: Color32, add: impl FnOnce(&mut egui::Ui)) {
     let r = egui::Frame::new().fill(alpha(col, 0.07)).corner_radius(CornerRadius::same(6)).inner_margin(Margin { left: 14, right: 10, top: 5, bottom: 5 }).show(ui, |ui| { ui.set_width(ui.available_width()); add(ui) }).response.rect;
     ui.painter().rect_filled(egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 3.0, r.bottom())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, col);
