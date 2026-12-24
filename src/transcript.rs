@@ -55,7 +55,7 @@ pub const STATE_NOTE: &str = "This chat runs in a dashboard that shows the user 
 <state>decision: the choice the user has to make, at most 8 words</state>
 <state>waiting: what you are waiting on, at most 6 words</state>
 Pick by what has to happen next, not by what you did:
-- reply: you cannot go on, or the task cannot be completed, until the user does or says something: gives a go-ahead, checks or runs something only they can, gives information. If the user has to act, it is reply (or decision) even when other things are pending too. Also reply: you opened or started something for them and need to hear when they are done with it (to stop a server, clean up or go on).
+- reply: you cannot go on, or the task cannot be completed, until the user does or says something: gives a go-ahead, checks or runs something only they can, gives information. If the user has to act, it is reply (or decision) even when other things are pending too.
 - decision: you ask the user to choose between options, or to approve a plan you have not carried out. When you offer options to pick from, it is decision, not reply.
 - waiting: the task is not finished and continues without the user: a background command you will be notified about, another chat, a pull request, a review or CI run by someone else. Name the thing.
 - done: everything else. The work is finished or the question answered. Notes about what was not tested, optional offers and suggestions are still done.
@@ -939,6 +939,7 @@ mod tests {
             assert_eq!(s.feed.iter().filter(|f| f.kind == FeedKind::Claude).map(|f| f.text.as_str()).collect::<Vec<_>>().join("|"), shown, "{tag}");
             assert!(!s.asks_you, "{tag}");
         }
+        assert!(!STATE_NOTE.contains("opened or started something"), "an opened game or page made chats say they need the user when they don't");
         assert!(STATE_NOTE.contains("<state>done</state>") && crate::board::system_note().len() > 100);
     }
 

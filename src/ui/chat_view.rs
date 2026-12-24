@@ -160,6 +160,11 @@ impl Ui {
                     ui.add_space(4.0);
                 }
             }
+            // What the chat needs from you, in its own words (a pending request has its card above instead).
+            if let Some(s) = &s {
+                let ask = crate::home_inspector::chat_ask(s, cx.asks, snap.stopped_early.contains(id), chat.as_ref().is_some_and(|c| !c.pending.is_empty()), busy);
+                if let Some(a) = ask { crate::home_inspector::chat_ask_box(ui, s, &a); }
+            }
             if can_type {
                 // The project's saved prompts as "Next:" chips: a click fills the box.
                 if let Some(t) = crate::home_inspector::next_chips(ui, &project) { self.drafts.insert(id.to_string(), t); self.focus_composer = true; }

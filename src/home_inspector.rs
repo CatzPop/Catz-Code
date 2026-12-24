@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 use crate::backend::{Level, SessionView, Snapshot};
 use crate::console::{Entry, Shell, State};
-use crate::home_layout::{age_label, derive_ask, open_tip, status_of, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
+use crate::home_layout::{age_label, derive_ask, open_tip, status_of, turn_lines, Ask, AskKind, HomeAction, HomeState, Layout, Status, Tab};
 use crate::look::{self, Btn};
 use crate::plan::PartState;
 use crate::ui::{BAD, BUSY, DIM, DIM2, OK, PANEL2, PANEL3, TEXT, YOU};
@@ -459,7 +459,7 @@ pub struct LiveRow { pub chat: String, pub title: String, pub project: String, p
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActRow { pub dot: Option<Color32>, pub title: String, pub sub: String, pub button: PageAct, pub open: Option<PageAct> }
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct HomePage { pub work: Vec<LiveRow>, pub wait: Vec<LiveRow>, pub pick: Vec<ActRow>, pub ready: Vec<ActRow>, pub git: Vec<ActRow> }
+pub struct HomePage { /** chats that need you (`turn_lines`), what for in their own words */ pub need: Vec<ActRow>, pub work: Vec<LiveRow>, pub wait: Vec<LiveRow>, pub pick: Vec<ActRow>, pub ready: Vec<ActRow>, pub git: Vec<ActRow> }
 
 fn chat_title(s: &SessionView) -> String { if s.name.is_empty() { "(untitled chat)".into() } else { s.name.clone() } }
 fn one_line(t: &str) -> String { t.split_whitespace().collect::<Vec<_>>().join(" ") }
@@ -471,8 +471,14 @@ fn age_secs(now_ms: f64, ts_ms: f64) -> String {
 
 /// What the Home page lists. Working and waiting chats are sorted by when they started, not by their last activity: that changes
 /// every second, and a row would move away under the pointer.
-pub fn home_page(snap: &Snapshot, unseen: &HashSet<String>, closed_boards: &HashSet<String>, now_ms: f64) -> HomePage {
+pub fn home_page(snap: &Snapshot, asks: &HashMap<String, Ask>, unseen: &HashSet<String>, closed_boards: &HashSet<String>, now_ms: f64) -> HomePage {
     let mut h = HomePage::default();
+    // The words come before the project: a narrow row cuts the end.
+    h.need = turn_lines(snap, asks).into_iter().map(|t| {
+        let open = PageAct::Open(t.chat);
+        let sub = [t.reason, t.words, t.project_name].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        ActRow { dot: Some(YOU), title: if t.title.is_empty() { "(untitled chat)".into() } else { t.title }, sub, button: open.clone(), open: Some(open) }
+    }).collect();
     let proj = |s: &SessionView| crate::backend::project_key(&snap.projects, &s.cwd).map(|k| project_name(snap, &k)).unwrap_or_else(|| project_name(snap, &s.cwd));
     let mut live: Vec<&SessionView> = snap.sessions.iter().filter(|s| matches!(status_of(s), Status::Work | Status::Wait)).collect();
     live.sort_by(|a, b| b.started_at.total_cmp(&a.started_at).then_with(|| a.session_id.cmp(&b.session_id)));
@@ -541,8 +547,8 @@ fn two_cols(w: f32) -> bool { w >= 700.0 }
 
 /// Draw the Home page over the whole pane (it brings its own padding); returns what was clicked. `pressed`: the acts clicked in the last
 /// seconds, whose buttons are grey if a second click would do it twice. `demo`: the search looks at the snapshot only.
-pub fn page(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, closed_boards: &HashSet<String>, pressed: &HashSet<PageAct>, demo: bool, now_ms: f64) -> Vec<PageAct> {
-    let h = home_page(snap, &st.unseen, closed_boards, now_ms);
+pub fn page(ui: &mut egui::Ui, snap: &Snapshot, asks: &HashMap<String, Ask>, st: &mut HomeState, closed_boards: &HashSet<String>, pressed: &HashSet<PageAct>, demo: bool, now_ms: f64) -> Vec<PageAct> {
+    let h = home_page(snap, asks, &st.unseen, closed_boards, now_ms);
     let mut out = vec![];
     let two = two_cols(ui.available_width());
     egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
@@ -563,7 +569,7 @@ pub fn page(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, closed_board
             };
             let gap = 30.0;
             let left_w = if two { ((w - gap) * 0.56).floor() } else { w };
-            let bottom = col(ui, "left", at.left(), at.top(), left_w, &mut |ui| page_left(ui, snap, st, &h, demo, &mut out));
+            let bottom = col(ui, "left", at.left(), at.top(), left_w, &mut |ui| page_left(ui, snap, st, &h, pressed, demo, &mut out));
             let (x, y, w) = if two { (at.left() + left_w + gap, at.top(), w - left_w - gap) } else { (at.left(), bottom + 14.0, w) };
             col(ui, "right", x, y, w, &mut |ui| {
                 let mut first = true;
@@ -590,8 +596,15 @@ pub fn page(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, closed_board
     out
 }
 
-fn page_left(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, h: &HomePage, demo: bool, out: &mut Vec<PageAct>) {
+fn page_left(ui: &mut egui::Ui, snap: &Snapshot, st: &mut HomeState, h: &HomePage, pressed: &HashSet<PageAct>, demo: bool, out: &mut Vec<PageAct>) {
     let chats = |n: usize| format!("{n} chat{}", if n == 1 { "" } else { "s" });
+    if !h.need.is_empty() {
+        let cap = "Your turn";
+        page_cap(ui, cap, &chats(h.need.len()));
+        for r in &h.need[..shown_rows(ui, cap, h.need.len())] { act_row(ui, cap, r, pressed, out); }
+        show_all(ui, cap, h.need.len());
+        ui.add_space(14.0);
+    }
     page_cap(ui, "Working now", &if h.work.is_empty() { String::new() } else { chats(h.work.len()) });
     if h.work.is_empty() {
         let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
@@ -731,16 +744,34 @@ fn header_project(ui: &mut egui::Ui, snap: &Snapshot, project: &str) { title_lin
 
 fn project_name(snap: &Snapshot, path: &str) -> String { snap.projects.iter().find(|p| p.path == path).map(|p| p.name.clone()).unwrap_or_else(|| path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()) }
 
+/// The box's amber caption.
+fn ask_cap(s: &SessionView, ask: &Ask) -> &'static str { if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else if matches!(s.wait, crate::backend::Wait::Decision(_)) { "NEEDS A DECISION" } else { "ASKS YOU" } }
+
+/// The frame of the ask box with what the chat needs in its own words; `add` = its buttons.
+fn ask_frame(ui: &mut egui::Ui, s: &SessionView, ask: &Ask, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(look::alpha(YOU, 0.08)).stroke(Stroke::new(1.0, look::alpha(YOU, 0.45))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| { ui.label(RichText::new(ask_cap(s, ask)).font(look::bold(10.5)).color(YOU)); ui.label(RichText::new(&ask.text).font(look::semibold(13.5)).color(TEXT)); });
+        if let Some(code) = &ask.code { ui.add_space(3.0); ui.label(RichText::new(crate::util::ask_row(code).0).monospace().size(12.0).color(DIM)); }
+        add(ui);
+    });
+}
+
+/// What the Chat tab says above its reply box; None = nothing. Not while the chat works, not for one that stopped early (its error says so),
+/// and not while a request is `pending`: its own card asks there.
+pub fn chat_ask(s: &SessionView, asks: &HashMap<String, Ask>, stopped: bool, pending: bool, busy: bool) -> Option<Ask> {
+    if status_of(s) != Status::Need || s.level == Level::Failed || stopped || pending || busy { return None; }
+    Some(asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s)))
+}
+/// The ask box on the Chat tab: the words alone, the reply box right under it takes the answer.
+pub fn chat_ask_box(ui: &mut egui::Ui, s: &SessionView, ask: &Ask) { ask_frame(ui, s, ask, |_| {}); ui.add_space(8.0); }
+
 fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: &mut HomeState, out: &mut Vec<HomeAction>) {
     if status_of(s) != Status::Need { return; }
     let ask = asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s));
     let id = s.session_id.clone();
     ui.add_space(8.0);
-    egui::Frame::new().fill(look::alpha(YOU, 0.08)).stroke(Stroke::new(1.0, look::alpha(YOU, 0.45))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let cap = if ask.kind == AskKind::Permission { "NEEDS YOUR OK" } else if matches!(s.wait, crate::backend::Wait::Decision(_)) { "NEEDS A DECISION" } else { "ASKS YOU" };
-        ui.horizontal_wrapped(|ui| { ui.label(RichText::new(cap).font(look::bold(10.5)).color(YOU)); ui.label(RichText::new(&ask.text).font(look::semibold(13.5)).color(TEXT)); });
-        if let Some(code) = &ask.code { ui.add_space(3.0); ui.label(RichText::new(crate::util::ask_row(code).0).monospace().size(12.0).color(DIM)); }
+    ask_frame(ui, s, &ask, |ui| {
         ui.add_space(5.0);
         match ask.kind {
             AskKind::Permission => { ui.horizontal(|ui| {
@@ -765,7 +796,8 @@ fn ask_box(ui: &mut egui::Ui, s: &SessionView, asks: &HashMap<String, Ask>, st: 
                     let btn = egui::Button::new(RichText::new("Answer").font(look::semibold(13.0)).color(Color32::from_rgb(0x1a, 0x12, 0x05))).fill(YOU).min_size(egui::vec2(72.0, 30.0));
                     if ui.add(btn).on_hover_text("Send the answer to the chat").clicked() && !text.trim().is_empty() { let t = std::mem::take(text); answer = Some(t.trim().to_string()); }
                 });
-                if let Some(t) = answer { out.push(HomeAction::Answer { chat: id.clone(), request_id: ask.request_id.clone(), text: t }); }
+                // `Answer` needs a request to answer; a chat whose turn ended on a question has none: there the answer is a message.
+                if let Some(t) = answer { out.push(if ask.request_id.is_some() { HomeAction::Answer { chat: id.clone(), request_id: ask.request_id.clone(), text: t } } else { HomeAction::SendReply { chat: id.clone(), text: t } }); }
             }
         }
     });
@@ -1101,7 +1133,7 @@ mod tests {
     fn set(v: &[&str]) -> HashSet<String> { v.iter().map(|s| s.to_string()).collect() }
     fn sess<'a>(snap: &'a mut Snapshot, name: &str) -> &'a mut SessionView { snap.sessions.iter_mut().find(|s| s.name == name).unwrap() }
     fn id_of(snap: &Snapshot, name: &str) -> String { snap.sessions.iter().find(|s| s.name == name).unwrap().session_id.clone() }
-    fn page_of(snap: &Snapshot, unseen: &[&str]) -> HomePage { home_page(snap, &unseen.iter().map(|n| id_of(snap, n)).collect(), &HashSet::new(), home_demo::NOW) }
+    fn page_of(snap: &Snapshot, unseen: &[&str]) -> HomePage { home_page(snap, &home_demo::demo_asks(), &unseen.iter().map(|n| id_of(snap, n)).collect(), &HashSet::new(), home_demo::NOW) }
 
     #[test]
     fn home_page_lists_every_working_and_waiting_chat() {
@@ -1123,6 +1155,35 @@ mod tests {
     }
 
     #[test]
+    fn what_a_chat_needs_in_its_own_words() {
+        use crate::backend::Wait;
+        let mut snap = demo().0;
+        let none = HashMap::new();
+        let id = id_of(&snap, "Cave noise");
+        let need = |snap: &Snapshot| home_page(snap, &none, &HashSet::new(), &HashSet::new(), home_demo::NOW).need.into_iter().find(|r| r.open == Some(PageAct::Open(id.clone()))).map(|r| r.sub);
+        for (wait, cap, sub) in [(Wait::Reply("restart it from the tray".into()), "ASKS YOU", "your reply · restart it from the tray · Beyond"), (Wait::Decision("A or B".into()), "NEEDS A DECISION", "decision · A or B · Beyond")] {
+            let words = match &wait { Wait::Reply(t) | Wait::Decision(t) => t.clone(), _ => unreachable!() };
+            sess(&mut snap, "Cave noise").wait = wait;
+            let s = sess(&mut snap, "Cave noise").clone();
+            let ask = chat_ask(&s, &none, false, false, false).expect("the Chat tab says it");
+            assert_eq!((ask_cap(&s, &ask), ask.text.as_str()), (cap, words.as_str()));
+            assert_eq!(need(&snap).as_deref(), Some(sub));
+            // its own card asks; it works again; it stopped early
+            for (stopped, pending, busy) in [(false, true, false), (false, false, true), (true, false, false)] { assert!(chat_ask(&s, &none, stopped, pending, busy).is_none()); }
+        }
+        // done: nothing anywhere
+        { let s = sess(&mut snap, "Cave noise"); s.level = Level::Ready; s.wait = Wait::None; }
+        assert!(chat_ask(sess(&mut snap, "Cave noise"), &none, false, false, false).is_none() && need(&snap).is_none());
+        // the real request wins over the activity line; a chat that stopped early is under "Pick up", not here
+        let h = page_of(&snap, &[]);
+        assert_eq!(h.need.iter().map(|r| (r.title.as_str(), r.sub.as_str(), r.button.label())).collect::<Vec<_>>(), [("ffmpeg queue", "OK a command · ffmpeg -hwaccel cuda -i in.mkv -c:v hevc_nvenc out.mkv · Clipper", "Open")]);
+        // a terminal session's prompt whose activity line only says what it did last
+        { let s = sess(&mut snap, "ffmpeg queue"); s.last_activity = Some("Reading src/a.rs".into()); }
+        let ask = chat_ask(sess(&mut snap, "ffmpeg queue"), &none, false, false, false).unwrap();
+        assert_eq!((ask.kind, ask.text.as_str()), (AskKind::Permission, "Wants to run a tool"));
+    }
+
+    #[test]
     fn home_page_picks_up_stopped_chats_first_then_unseen_ones() {
         let mut snap = demo().0;
         let act = |r: &ActRow| (r.title.clone(), r.button.label(), r.sub.clone());
@@ -1138,7 +1199,7 @@ mod tests {
         // The stopped chat is unseen too: one row. A waiting, a working and an unknown chat never get one.
         let mut unseen: HashSet<String> = ["Pause menu", "Alert rules", "Spawn tables", "Biome map", "Erosion pass"].iter().map(|n| id_of(&snap, n)).collect();
         unseen.insert("gone".into());
-        let h = home_page(&snap, &unseen, &HashSet::new(), home_demo::NOW);
+        let h = home_page(&snap, &home_demo::demo_asks(), &unseen, &HashSet::new(), home_demo::NOW);
         assert_eq!(h.pick.iter().map(act).collect::<Vec<_>>(), [row("Alert rules", "Continue", "Homelab · Limit hit"), row("Spawn tables", "Open", "Beyond · finished 1d ago"), row("Pause menu", "Open", "Beyond · finished 1d ago")]);
         assert!(h.pick.iter().all(|r| matches!(&r.open, Some(PageAct::Open(_)))), "a click on the row opens the chat");
         assert_eq!((h.pick[0].dot, h.pick[1].dot), (Some(BAD), Some(OK)));
@@ -1164,7 +1225,7 @@ mod tests {
         put(1, "# Board: Clips\n\n## [x] 1. Old\nx\n\n## [ ] 2. Moderation tools\nx\n");
         put(0, "# Board: Game\n\n# Feature 1: Play\n# Stage 1: A\n## [ ] 8. Score and game over\nx\nFiles: a.rs\n\n## [ ] 3. Enemies\nx\nFiles: b.rs\n\n## [~] 4. Running\nx\nFiles: c.rs\n\n## [ ] 5. Waits\nx\nNeeds: 4\nFiles: d.rs\n");
         put(2, "# Board: Bad\n\n## [ ] 1. A\nx\n\n## [ ] 1. B\nx\n");
-        let ready = |snap: &Snapshot, closed: &[&str]| home_page(snap, &HashSet::new(), &set(closed), home_demo::NOW).ready.into_iter().map(|r| (r.title, r.sub, r.button)).collect::<Vec<_>>();
+        let ready = |snap: &Snapshot, closed: &[&str]| home_page(snap, &HashMap::new(), &HashSet::new(), &set(closed), home_demo::NOW).ready.into_iter().map(|r| (r.title, r.sub, r.button)).collect::<Vec<_>>();
         let (a, b, c) = (("1.8  Score and game over".to_string(), "Beyond".to_string(), PageAct::Start(paths[0].clone(), 1008)), ("1.3  Enemies".to_string(), "Beyond".to_string(), PageAct::Start(paths[0].clone(), 1003)), ("2  Moderation tools".to_string(), "Clipper".to_string(), PageAct::Start(paths[1].clone(), 2)));
         assert!(!snap.boards[&paths[2]].errors.is_empty());
         assert_eq!(ready(&snap, &[]), [a.clone(), b.clone(), c.clone()]);
@@ -1225,7 +1286,7 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<PageAct> {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), events, ..Default::default() };
             let (mut acts, w) = (vec![], self.size.x);
-            let mut fo = self.ctx.clone().run_ui(input, |ui| { assert_eq!(ui.available_width(), w); acts = page(ui, &self.snap, &mut self.st, &HashSet::new(), &self.pressed, true, home_demo::NOW); });
+            let mut fo = self.ctx.clone().run_ui(input, |ui| { assert_eq!(ui.available_width(), w); acts = page(ui, &self.snap, &HashMap::new(), &mut self.st, &HashSet::new(), &self.pressed, true, home_demo::NOW); });
             fo.textures_delta.clear();
             acts
         }
@@ -1273,6 +1334,9 @@ mod tests {
                 let (at, want) = (on_btn(p.live(sec, n)), id(&p, n));
                 assert_eq!(p.click(at), [want]);
             }
+            let cave = id(&p, "Cave noise");
+            let r = p.row("Your turn", &cave);
+            assert_eq!((p.click(on_btn(r)), p.click(on_text(r))), (vec![cave.clone()], vec![cave]));
             // The stopped chat: its button goes on, the rest of the row opens it.
             let open = id(&p, "Alert rules");
             let go = PageAct::Continue(id_of(&p.snap, "Alert rules"));
@@ -1307,7 +1371,7 @@ mod tests {
         let at = on_text(p.live("Working now", "Wall jump"));
         p.frame(vec![egui::Event::PointerMoved(at)]);
         p.frame(vec![PageRig::button(at, true)]);
-        sess(&mut p.snap, "Wall jump").level = Level::You;
+        sess(&mut p.snap, "Wall jump").level = Level::Ready;
         p.frame(vec![]);
         p.frame(vec![]); // `read_response` is one frame behind
         assert!(p.live("Working now", "Resume downloads").contains(at));

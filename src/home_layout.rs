@@ -103,7 +103,14 @@ impl Ask {
     pub fn can_allow(&self) -> bool { self.kind == AskKind::Permission && self.request_id.is_some() && self.code.as_deref().is_some_and(|c| crate::util::ask_row(c).1) }
     /// The ask for a hover: its words, then the request as far as a row shows it.
     pub fn tip(&self) -> String { [self.text.clone(), self.code.as_deref().map(|c| crate::util::ask_row(c).0).unwrap_or_default()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n") }
+    /// What it needs on one line: the request itself (the command, the file), else the question; "" = not known.
+    pub fn words(&self) -> String {
+        let t = match &self.code { Some(c) => crate::util::ask_row(c).0, None if self.text == NO_WORDS => String::new(), None => self.text.clone() };
+        t.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 }
+/// What `derive_ask` says when nothing is known.
+const NO_WORDS: &str = "Waiting for you";
 /// The hover of an Open button.
 pub fn open_tip(request_id: &Option<String>) -> &'static str { if request_id.is_some() { "Open the chat: read the whole request there, then answer" } else { "Open the chat: it waits for your OK in its terminal" } }
 
@@ -117,7 +124,9 @@ pub fn derive_ask(s: &SessionView) -> Ask {
         let (text, code) = if rest.is_empty() { ("Wants to run a tool".to_string(), None) } else { ("Wants to run a command".to_string(), Some(rest)) };
         return Ask { kind: AskKind::Permission, text, code, request_id: None };
     }
-    let text = act.split_once(':').map(|(_, r)| r.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or(if act.is_empty() { "Waiting for you".into() } else { act });
+    // A permission prompt whose activity line only says what the chat did last: that line isn't the ask.
+    if s.wait == Wait::Ok { return Ask { kind: AskKind::Permission, text: "Wants to run a tool".into(), code: None, request_id: None }; }
+    let text = act.split_once(':').map(|(_, r)| r.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or(if act.is_empty() { NO_WORDS.into() } else { act });
     Ask { kind: AskKind::Question, text, code: None, request_id: None }
 }
 
@@ -306,9 +315,10 @@ pub enum TurnKind { Allow, Answer, Reply, /** a permission prompt we can't answe
 impl TurnKind { pub fn label(self) -> &'static str { match self { TurnKind::Allow => "Allow", TurnKind::Answer => "Answer", TurnKind::Reply => "Reply", TurnKind::Open => "Open" } } }
 
 /// Tree mode: one "Your turn" line on top of the sidebar per chat that waits on you (your OK, reply or decision; not one that stopped early).
-/// `reason`: the short words after the name ("decision", "OK a command"); `tip`: the ask itself (the command or the question) for the hover.
+/// `reason`: the short words after the name ("decision", "OK a command"); `words`: what it needs in its own words, on one line (the question, the command;
+/// "" = not known), drawn under the name; `tip`: the ask itself (the command or the question) for the hover.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TurnLine { pub chat: String, pub title: String, pub project_name: String, pub reason: String, pub kind: TurnKind, pub request_id: Option<String>, pub tip: String }
+pub struct TurnLine { pub chat: String, pub title: String, pub project_name: String, pub reason: String, pub words: String, pub kind: TurnKind, pub request_id: Option<String>, pub tip: String }
 impl TurnLine {
     /// What the line's button does.
     pub fn action(&self) -> HomeAction {
@@ -336,8 +346,8 @@ pub fn turn_lines(snap: &Snapshot, asks: &HashMap<String, Ask>) -> Vec<TurnLine>
             (_, Wait::Reply(_)) => "your reply".into(),
             _ => "a question".into(),
         };
-        let tip = ask.tip();
-        v.push((pi, (-(s.started_at as i64), s.session_id.clone()), TurnLine { chat: s.session_id.clone(), title: s.name.clone(), project_name: pname, reason, kind, request_id: ask.request_id.clone(), tip }));
+        let (tip, words) = (ask.tip(), ask.words());
+        v.push((pi, (-(s.started_at as i64), s.session_id.clone()), TurnLine { chat: s.session_id.clone(), title: s.name.clone(), project_name: pname, reason, words, kind, request_id: ask.request_id.clone(), tip }));
     }
     v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     v.into_iter().map(|x| x.2).collect()
@@ -1792,6 +1802,14 @@ mod tests {
         s.sessions.iter_mut().find(|x| x.session_id == cave).unwrap().wait = Wait::Reply(String::new());
         let t = turn_lines(&s, &a).into_iter().find(|t| t.chat == cave).unwrap();
         assert_eq!((t.kind, t.reason.as_str()), (TurnKind::Reply, "your reply"));
+        // the second row: its own words, on one line; none when nothing is known; a chat that is done has no line at all
+        assert_eq!(l.turns.iter().map(|t| t.words.as_str()).collect::<Vec<_>>(), ["Cellular automata or 3D noise for the caves?", "ffmpeg -hwaccel cuda -i in.mkv -c:v hevc_nvenc out.mkv"]);
+        for (wait, act, words) in [(Wait::Reply("restart it\n from the tray".into()), None, "restart it from the tray"), (Wait::Decision("A or B".into()), None, "A or B"), (Wait::Reply(String::new()), None, "")] {
+            { let x = s.sessions.iter_mut().find(|x| x.session_id == cave).unwrap(); x.wait = wait; x.last_activity = act; }
+            assert_eq!(turn_lines(&s, &a).into_iter().find(|t| t.chat == cave).unwrap().words, words);
+        }
+        { let x = s.sessions.iter_mut().find(|x| x.session_id == cave).unwrap(); x.level = Level::Ready; x.wait = Wait::None; }
+        assert!(turn_lines(&s, &a).iter().all(|t| t.chat != cave));
         // nobody waits: no lines
         for x in s.sessions.iter_mut() { if x.level == Level::You { x.level = Level::Busy; } }
         assert!(build(&s, &a, &st, 1600.0, home_demo::NOW).turns.is_empty());

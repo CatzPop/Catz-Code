@@ -261,20 +261,23 @@ fn rline(p: &Painter, right: f32, cy: f32, text: &str, font: FontId, color: Colo
 /// Height of one "Your turn" line and the gap between two of them (times the sidebar's size factor).
 pub const TURN_H: f32 = 26.0;
 pub const TURN_GAP: f32 = 4.0;
+/// Room a line's second row (the chat's own words) adds.
+pub const TURN_WORDS_H: f32 = 16.0;
 
 /// The "Your turn" lines on top of the sidebar (mockup `home-tidy.html` point 4): one amber line per chat that waits on you, "YOUR TURN" on
 /// the first, then dot, name, "· reason" and its one gold button (Allow answers in place; Answer / Reply / Open open the chat, its reply box
-/// focused). Nothing is drawn (no room taken) when `layout.turns` is empty. A line drops its reason when name + reason don't fit, then cuts the name
+/// focused); under the name, what the chat needs in its own words (`TurnLine::words`; no second row when they aren't known). Nothing is drawn (no room taken) when `layout.turns` is empty. A line drops its reason when name + reason don't fit, then cuts the name
 /// with …; the "YOUR TURN" label goes (on every line, so the dots stay in one column) once some line would keep under 70 px for its name.
 /// A click on the name selects the chat (and scrolls the tree to it). Unverified without synthetic input: hover, clicks.
 pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
     let mut out = vec![];
     if layout.turns.is_empty() { return out; }
     let k = layout.k();
-    let n = layout.turns.len() as f32;
+    let h_of = |t: &TurnLine| if t.words.is_empty() { TURN_H } else { TURN_H + TURN_WORDS_H };
+    let lines_h: f32 = layout.turns.iter().map(|t| h_of(t) + TURN_GAP).sum::<f32>() - TURN_GAP;
     // 2 px above, the lines with TURN_GAP between them, 2 px under; the ui's item spacing is taken back at the end so the tree's own 8 px
     // top pad is the gap under the last line (mockup: 12 px at its 1.5x size)
-    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), (2.0 + n * TURN_H + (n - 1.0) * TURN_GAP + 2.0) * k), Sense::hover());
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), (2.0 + lines_h + 2.0) * k), Sense::hover());
     let p = ui.painter_at(all);
     let idb = ui.scope_id().with("home_turn");
     let (fill, edge, ink) = (Color32::from_rgb(0x15, 0x12, 0x0a), Color32::from_rgb(0x3a, 0x2e, 0x12), Color32::from_rgb(0x1a, 0x12, 0x05));
@@ -286,9 +289,11 @@ pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAc
     // room left for the name and the reason on a line, with or without the label
     let room = |t: &TurnLine, label: bool| (x1 - 4.0 * k - btn_w(t) - 8.0 * k) - (x0 + 9.0 * k + if label { lab_w } else { 0.0 } + 14.0 * k);
     let show_lab = layout.turns.iter().all(|t| room(t, true) >= 70.0 * k);
+    let mut top = all.min.y + 2.0 * k;
     for (i, t) in layout.turns.iter().enumerate() {
-        let r = Rect::from_min_max(pos2(x0, all.min.y + (2.0 + i as f32 * (TURN_H + TURN_GAP)) * k), pos2(x1, all.min.y + (2.0 + i as f32 * (TURN_H + TURN_GAP) + TURN_H) * k));
-        let cy = r.center().y;
+        let r = Rect::from_min_max(pos2(x0, top), pos2(x1, top + h_of(t) * k));
+        top = r.max.y + TURN_GAP * k;
+        let cy = r.min.y + TURN_H * k / 2.0; // the first row's middle
         p.rect_filled(r, 8.0 * k, fill);
         p.rect_stroke(r, 8.0 * k, Stroke::new(1.0, edge), StrokeKind::Inside);
         let mut x = r.min.x + 9.0 * k;
@@ -315,10 +320,14 @@ pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAc
         let (nw0, ww) = (p.layout_no_wrap(t.title.clone(), name_font.clone(), *TEXT).size().x, p.layout_no_wrap(why.clone(), why_font.clone(), *DIM).size().x);
         let nw = line(&p, x, cy, &t.title, name_font.clone(), *TEXT, room.max(20.0 * k));
         if nw0 + 6.0 * k + ww <= room { line(&p, x + nw + 6.0 * k, cy, &why, why_font.clone(), alpha(*DIM, 0.85), ww + 2.0); }
-        let nr = Rect::from_min_max(pos2(x - 14.0 * k, r.min.y), pos2(x + nw.max(20.0 * k), r.max.y));
+        // the second row starts at the line's left edge: under a long "YOUR TURN" label the words would lose a third of the width
+        let words_w = r.max.x - 8.0 * k - (r.min.x + 9.0 * k);
+        if !t.words.is_empty() { line(&p, r.min.x + 9.0 * k, r.min.y + (TURN_H + TURN_WORDS_H / 2.0 - 3.0) * k, &t.words, why_font.clone(), *TEXT, words_w); }
+        let nr = Rect::from_min_max(pos2(x - 14.0 * k, r.min.y), pos2(x + nw.max(20.0 * k), r.min.y + TURN_H * k));
         let tip = format!("{} · {}\n{}{}", t.title, t.project_name, t.reason, if t.tip.is_empty() { String::new() } else { format!("\n{}", t.tip) });
-        let nsp = ui.interact(nr, idb.with(("name", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
-        if nsp.clicked() { st.scroll_to = Some(t.chat.clone()); out.push(HomeAction::SelectChat(t.chat.clone())); }
+        let nsp = ui.interact(nr, idb.with(("name", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip);
+        let wsp = (!t.words.is_empty()).then(|| ui.interact(Rect::from_min_max(pos2(r.min.x, r.min.y + TURN_H * k), r.max), idb.with(("words", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip));
+        if nsp.clicked() || wsp.is_some_and(|w| w.clicked()) { st.scroll_to = Some(t.chat.clone()); out.push(HomeAction::SelectChat(t.chat.clone())); }
     }
     ui.add_space(-ui.spacing().item_spacing.y);
     out

@@ -87,7 +87,9 @@ fn entry(i: usize, cmd: &str, state: State, tail: &str) -> Entry {
 /// The full demo: 14 projects (4 with chats running or waiting, 10 quiet), 21 chats, links, topics, plans, console lines.
 pub fn demo_snapshot() -> Snapshot {
     let projects = projects();
-    let sessions: Vec<SessionView> = CHATS.iter().enumerate().map(|(i, r)| session(i, r, &projects)).collect();
+    let mut sessions: Vec<SessionView> = CHATS.iter().enumerate().map(|(i, r)| session(i, r, &projects)).collect();
+    // `CATZ_DEMO_ASK="restart it from the tray"`: "Biome map" (home-2) ended its turn on that ask, with no request pending (the amber box on its Chat tab).
+    if let Ok(what) = std::env::var("CATZ_DEMO_ASK") { let s = &mut sessions[2]; s.level = Level::You; s.wait = Wait::Reply(what); s.label = s.wait.label().unwrap_or_default(); }
     let mut topics = Topics::default();
     let mut chat_topics = HashMap::new();
     for (i, r) in CHATS.iter().enumerate() {

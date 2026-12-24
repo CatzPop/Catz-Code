@@ -115,7 +115,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     let console: serde_json::Map<String, Value> = snap.console.iter().map(|(id, v)| (id.clone(), Value::Array(v.iter().rev().take(1).map(|e| console_json(e, 160, 160)).collect()))).collect();
     // The PC's Home page: the same lists by the same rules.
     let unseen = seen.as_ref().map(|x| x.unseen(&snap.sessions)).unwrap_or_default();
-    let home = crate::ui::phone_view::home(&snap, &crate::home_inspector::home_page(&snap, &unseen, &closed, now_ms()));
+    let home = crate::ui::phone_view::home(&snap, &crate::home_inspector::home_page(&snap, &std::collections::HashMap::new(), &unseen, &closed, now_ms()));
     json!({ "ready": snap.ready, "home": home, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
         "links": links, "topics": topics, "plans": plans, "console": console, "efforts": efforts })
 }

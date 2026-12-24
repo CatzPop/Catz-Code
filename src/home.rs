@@ -325,7 +325,7 @@ pub fn draw(ui: &mut egui::Ui, snap: &Arc<Snapshot>, v: &mut HomeView, b: &Backe
                 v.pressed.retain(|_, t| (now - *t).abs() < PRESS_MS);
                 if let Some(t) = v.pressed.values().copied().reduce(f64::min) { ui.ctx().request_repaint_after(std::time::Duration::from_millis((t + PRESS_MS - now).max(0.0) as u64 + 20)); }
                 let pressed: HashSet<PageAct> = v.pressed.keys().cloned().collect();
-                clicked = hi::page(ui, &snap, &mut v.st, &v.closed_boards, &pressed, demo_home.is_some() || passive, now);
+                clicked = hi::page(ui, &snap, &asks, &mut v.st, &v.closed_boards, &pressed, demo_home.is_some() || passive, now);
             } else { acts.extend(hi::show(ui, &snap, &asks, &mut v.st, &l, now)); }
         });
         for a in clicked {
