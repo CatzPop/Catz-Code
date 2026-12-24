@@ -535,12 +535,18 @@ fn git_out(root: &str, args: &[&str]) -> Result<String, GitFail> {
 /// The repo or worktree a folder is in.
 fn repo_root(dir: &str) -> Option<String> {
     if dir.is_empty() { return None; }
-    std::path::Path::new(dir).ancestors().find(|d| d.join(".git").exists()).map(|d| {
-        let d = d.to_string_lossy().replace('\\', "/");
-        // (`cd /f/x` gives a small drive letter)
-        if d.as_bytes().get(1) == Some(&b':') { d[..1].to_uppercase() + d[1..].trim_end_matches('/') } else { d.trim_end_matches('/').to_string() }
-    })
+    // (`F:` alone is the folder this app is in on that drive.)
+    let top = if dir.len() == 2 && dir.ends_with(':') { format!("{dir}/") } else { dir.to_string() };
+    Path::new(&top).ancestors().find(|d| d.join(".git").exists()).map(root_text)
 }
+/// A folder as [`repo_root`] writes it: `F:/x`, and `F:/` for the top of a drive.
+fn root_text(d: &Path) -> String {
+    let d = d.to_string_lossy().replace('\\', "/");
+    // (`cd /f/x` gives a small drive letter)
+    if d.as_bytes().get(1) == Some(&b':') { let rest = d[2..].trim_end_matches('/'); format!("{}:{}", d[..1].to_uppercase(), if rest.is_empty() { "/" } else { rest }) } else { d.trim_end_matches('/').to_string() }
+}
+/// The full path of a repo's file.
+fn in_root(root: &str, file: &str) -> String { format!("{}/{file}", root.trim_end_matches('/')).replace('/', "\\") }
 
 /// The folders that share the repo of `root` (a [`repo_root`]), by their real paths: its main folder and the registered worktrees, read from
 /// its own files. Only worktrees whose `.git` points back: another repo may have been put where a removed one was.
@@ -608,8 +614,14 @@ impl Repos {
         if run.start <= 0.0 || run.end < run.start { return Some(Found::default()); }
         let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
         self.sort_projects();
-        let mut roots: Vec<String> = vec![];
-        for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
+        // A repo can be reached by two paths (a junction): it is asked once, and its files get the path of the folder the command started in, if that is in it.
+        let mut found: Vec<(PathBuf, Vec<String>)> = vec![];
+        for d in named.walk.dirs.iter().rev() {
+            let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) else { continue };
+            let Ok(real) = std::fs::canonicalize(&r) else { continue };
+            match found.iter_mut().find(|f| f.0 == real) { Some(f) => f.1.insert(0, r), None => { let own = root_text(&crate::trust::plain(&real)); found.push((real, vec![r, own])); } }
+        }
+        let (roots, spelled): (Vec<String>, Vec<Vec<String>>) = found.into_iter().map(|(_, mut all)| { let mut seen = HashSet::new(); all.retain(|r| seen.insert(crate::util::norm_path(r))); (all[0].clone(), all) }).unzip();
         // (One that was also in a repo git may be asked in is answered for that one now.)
         run.asks = if roots.is_empty() && !self.asks.is_empty() { named.walk.dirs.iter().find_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r))) } else { None };
         if run.asks.is_some() { return None; }
@@ -626,7 +638,7 @@ impl Repos {
         if !last { listed = roots.iter().map(|r| self.tracked(r).is_some()).collect(); }
         if logs {
             let read: Vec<bool> = roots.iter().map(|r| self.read_log(run, r).is_some()).collect();
-            for (r, _) in roots.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, r, &makes, &known, &mut out).is_none(); }
+            for (all, _) in spelled.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, all, &makes, &known, &mut out).is_none(); }
             failed |= read.contains(&false);
         }
         if last { listed = roots.iter().map(|r| self.tracked(r).is_some()).collect(); }
@@ -636,18 +648,19 @@ impl Repos {
         let strict = run.late && !named.walk.script;
         let words: HashSet<&str> = named.text.split(|c| !name_char(c)).map(|w| w.trim_end_matches('.')).filter(|w| w.contains('.')).collect();
         let patterns = named.paths.iter().any(|p| p.contains(['*', '?', '{']));
-        for (r, listed) in roots.iter().zip(listed) {
+        for ((r, all), listed) in roots.iter().zip(&spelled).zip(listed) {
             if !listed { failed = true; continue; }
             let tracked = &self.tracked[r].1;
             let by_word = words.iter().filter_map(|w| tracked.by_name.get(*w)).flatten();
             let odd = tracked.odd.iter().filter(|n| named.text.contains(n.as_str())).filter_map(|n| tracked.by_name.get(n)).flatten();
-            let by_pattern = tracked.by_name.values().flatten().filter(|p| patterns && { let f = plain(&format!("{r}/{p}")); named.paths.iter().any(|x| pattern(x, &f)) });
+            let by_pattern = tracked.by_name.values().flatten().filter(|p| patterns && { all.iter().any(|r| { let f = plain(&in_root(r, p)); named.paths.iter().any(|x| pattern(x, &f)) }) });
             for p in by_word.chain(odd).chain(by_pattern) {
-                let full = format!("{r}/{p}").replace('/', "\\");
-                if out.files.iter().chain(&run.files).any(|f| same(&f.path, &full)) || !named.has(&full) { continue; }
-                if strict && !named.writes(&full) { continue; }
+                let full = in_root(r, p);
+                let paths: Vec<String> = all.iter().map(|r| in_root(r, p)).collect();
+                if out.files.iter().chain(&run.files).any(|f| paths.iter().any(|p| same(&f.path, p))) || !paths.iter().any(|p| named.has(p)) { continue; }
+                if strict && !paths.iter().any(|p| named.writes(p)) { continue; }
                 let at = std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| crate::util::mtime_ms(&m));
-                let theirs = |t: f64| self.edits.get(&crate::util::norm_path(&full)).is_some_and(|w| w.iter().any(|(c, from, to)| c != chat && t >= *from && t <= *to));
+                let theirs = |t: f64| paths.iter().filter_map(|p| self.edits.get(&crate::util::norm_path(p))).flatten().any(|(c, from, to)| c != chat && t >= *from && t <= *to);
                 if at.is_some_and(|t| t >= run.start && t <= run.end && !theirs(t)) { out.files.push(ShellFile { path: full, created: false, patch: Value::Null }); }
             }
         }
@@ -696,8 +709,9 @@ impl Repos {
     /// and the output names it. What `git merge`, `pull` and `rebase` bring in counts for nobody: it is others' work, or the chat's own that counted when it
     /// was committed (a rebase only writes it again); a conflict's solution shows as the Edit or command that wrote it. So a commit made in a
     /// worktree that the same command merges and removes is lost, but not the Edits in it: those would count twice, once under each folder. After
-    /// `read_log`. None = git didn't answer; what is known without it is in `out`.
-    fn commits_of(&mut self, run: &ShellRun, root: &str, makes: &[&str], known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
+    /// `read_log`. None = git didn't answer; what is known without it is in `out`. `roots` = the paths of the one repo; the first is what `read_log` had.
+    fn commits_of(&mut self, run: &ShellRun, roots: &[String], makes: &[&str], known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
+        let root = roots[0].as_str();
         let verb = |h: &str, v: &str| h.strip_prefix(v).is_some_and(|r| r.starts_with([':', ' ']));
         // (Those of a merge or rebase say `merge x: Fast-forward`, `pull: ...`, `rebase (pick): ...`.)
         let here = |m: &Made| m.how.lines().any(|h| ["commit", "revert", "cherry-pick", "am"].iter().any(|v| verb(h, v)));
@@ -708,9 +722,12 @@ impl Repos {
         let mine: Vec<Made> = mine.into_iter().cloned().collect();
         let mut answered = true;
         for m in mine {
-            let full = |f: &str| format!("{root}/{f}").replace('/', "\\");
+            // (As the log line has it, when it does: the file shows once.)
+            let full = |f: &str| roots.iter().map(|r| in_root(r, f)).find(|p| run.files.iter().any(|x| same(&x.path, p))).unwrap_or_else(|| in_root(root, f));
+            // None as soon as one of the paths has lines that can't be compared.
+            let known = |f: &str| roots.iter().map(|r| known(&in_root(r, f))).collect::<Option<Vec<_>>>().map(|v| v.into_iter().flatten().collect::<HashSet<String>>());
             out.rest.extend(m.files.iter().skip(COMMIT_FILES).map(|f| full(f)));
-            let new: Vec<(&String, HashSet<String>)> = m.files.iter().take(COMMIT_FILES).filter_map(|f| Some((f, known(&full(f))?))).collect();
+            let new: Vec<(&String, HashSet<String>)> = m.files.iter().take(COMMIT_FILES).filter_map(|f| Some((f, known(f)?))).collect();
             if new.is_empty() { continue; }
             let specs: Vec<String> = new.iter().map(|(f, _)| format!(":(top,literal){f}")).collect();
             let mut args = vec!["show", "--no-color", PATCH[0], PATCH[1], "--no-renames", "--no-show-signature", "--src-prefix=a/", "--dst-prefix=b/", "--format=", &m.sha, "--"];
@@ -1211,6 +1228,42 @@ mod tests {
         std::fs::remove_dir_all(&one).unwrap(); std::fs::create_dir_all(format!("{one}/.git")).unwrap();
         repos.projects([r.root.clone()]);
         assert!(!repos.is_ours(&one) && repos.is_ours(&two));
+    }
+
+    /// One repo, reached by two paths in a command: its files show once, under the path of the folder the command started in.
+    #[cfg(windows)]
+    #[test]
+    fn a_repo_by_two_paths_is_one_repo() {
+        let r = Repo::new("shell-twice", &["a.rs", "b.rs", "c.rs"]);
+        let link = format!("{}-link", r.root);
+        let _ = std::fs::remove_dir(&link);
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J", &link, &r.root]).output().unwrap().status.success());
+        r.put("a.rs", "two\n", 2); r.git(&["commit", "-qam", "fix: a"], 3);
+        r.put("b.rs", "two\n", 5); r.put("c.rs", "two\n", 5); r.git(&["commit", "-qam", "fix: b"], 6);
+        r.put("c.rs", "three\n", 8);
+        let real = r.root.replace('\\', "/");
+        let mut p = crate::code::Parser::default();
+        for (id, cmd, from, to) in [("t1", format!("cd {real} && git commit -qam 'fix: a'"), 1, 4), ("t2", format!("sed -i s/one/two/ {real}/b.rs; cd {real}; git commit -qam 'fix: b'"), 5, 7), ("t3", format!("cd {real} && fix {real}/c.rs"), 8, 9)] {
+            for e in bash(id, &link, &cmd, [&Repo::at(from), &Repo::at(to)], "", Value::Null) { p.feed(&e); }
+        }
+        p.look("me", &mut asks(&link), LONG);
+        let shown = |id: &str| { let mut v: Vec<String> = p.edits.iter().filter(|e| e.tool_id == id).map(|e| e.path.replace(&link, "LINK").replace('/', "\\").replace(&r.root, "REAL")).collect(); v.sort(); v };
+        let got = [shown("t1"), shown("t2"), shown("t3")];
+        std::fs::remove_dir(&link).unwrap();
+        assert_eq!(got[0], ["LINK\\a.rs"]);
+        assert_eq!(got[1].iter().filter(|f| f.ends_with("b.rs")).count(), 1, "{:?}", got[1]);
+        assert_eq!(got[1].iter().filter(|f| f.ends_with("c.rs")).count(), 1, "{:?}", got[1]);
+        assert_eq!(got[2], ["LINK\\c.rs"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_repo_at_the_top_of_a_drive() {
+        // (`F:` alone is the folder the app is in on that drive.)
+        assert_eq!(["f:\\", "f:/", "f:\\x", "F:/x/", "\\\\host\\share\\x"].map(|p| root_text(Path::new(p))), ["F:/", "F:/", "F:/x", "F:/x", "//host/share/x"]);
+        let here = std::env::current_dir().unwrap().to_string_lossy()[..2].to_string();
+        assert_eq!(repo_root(&here), repo_root(&format!("{here}/")), "not the repo these tests run in");
+        assert_eq!((in_root("F:/", "a/b.rs"), in_root("F:/x", "a/b.rs")), ("F:\\a\\b.rs".to_string(), "F:\\x\\a\\b.rs".to_string()));
     }
 
     #[test]
