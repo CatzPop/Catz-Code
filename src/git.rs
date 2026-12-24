@@ -212,22 +212,21 @@ pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<St
     }
     if !l.ours.is_empty() {
         let of = |links: &[String]| { let specs = only(links); ask(&[], &std::iter::once("--").chain(specs.iter().map(String::as_str)).collect::<Vec<_>>()) };
-        for r in at_once_or_each(&l.ours, limit(20), of)?.split_terminator('\0').filter(|r| r.starts_with("1 ")) {
+        for r in at_once_or_each(&l.ours, limit(20), of).split_terminator('\0').filter(|r| r.starts_with("1 ")) {
             let Some(c) = changes(r).pop().filter(|c| !kept.contains(&c.path)) else { continue }; // (one in a conflict, or renamed, is in the list already)
             out += &if r.starts_with("1 .M S..U ") { format!("? {}\0", c.path) } else { format!("{r}\0") };
         }
     }
     Ok(out)
 }
-/// What git says of all these submodules. It fails when it can't read one of them: then one by one, and that one counts as changed. But not once
-/// it took `secs`: then git is slow, not the submodule broken, and asking each would take that long again for every one.
-fn at_once_or_each(links: &[String], secs: u64, of: impl Fn(&[String]) -> Result<String, String>) -> Result<String, String> {
+/// What git says of all these submodules. It fails when it can't read one of them, or is too slow: then one by one, and one it can't read counts as
+/// changed, so that no work is hidden. After `secs` the rest isn't asked any more (each could take a whole timeout) and counts as changed too.
+fn at_once_or_each(links: &[String], secs: u64, of: impl Fn(&[String]) -> Result<String, String>) -> String {
     let from = std::time::Instant::now();
-    let slow = || from.elapsed().as_secs() >= secs;
-    match of(links) { Err(_) if !slow() => {} r => return r }
-    let mut out = String::new();
-    for p in links { match of(std::slice::from_ref(p)) { r if slow() => return Err(r.err().unwrap_or_else(|| "timed out".into())), Ok(r) => out += &r, Err(_) => out += &format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0") } }
-    Ok(out)
+    of(links).unwrap_or_else(|_| links.iter().map(|p| {
+        let r = if from.elapsed().as_secs() < secs { of(std::slice::from_ref(p)).ok() } else { None };
+        r.unwrap_or_else(|| format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0"))
+    }).collect())
 }
 /// The links that `.gitmodules` or the repo's config wants left out of every list (`ignore = all`). Only for what is shown.
 fn ignored(root: &Path) -> Vec<String> {
@@ -1026,14 +1025,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A submodule git can't read counts as changed; when git is only slow, none does, and it isn't asked once more for each.
+    /// A submodule git can't read counts as changed. When git is slow it isn't asked once more for each: none is hidden, and the list still comes.
     #[test]
     fn slow_submodules_arent_asked_one_by_one() {
         let (links, calls) = (["a", "b", "c"].map(String::from), std::cell::Cell::new(0));
         let of = |v: &[String]| { calls.set(calls.get() + 1); if v.iter().any(|p| p == "b") { Err("timed out".to_string()) } else { Ok(format!("ok {}\0", v.join(" "))) } };
-        assert_eq!(at_once_or_each(&links, 600, of).unwrap(), "ok a\x001 .M S.M. 160000 160000 160000 0 0 b\0ok c\0"); assert_eq!(calls.take(), 4);
-        assert_eq!(at_once_or_each(&links, 0, of), Err("timed out".into())); assert_eq!(calls.take(), 1);
-        assert_eq!(at_once_or_each(&links[..1], 0, of).unwrap(), "ok a\0", "slow, but it answered");
+        let changed = |p: &str| format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0");
+        assert_eq!(at_once_or_each(&links, 600, of), format!("ok a\0{}ok c\0", changed("b"))); assert_eq!(calls.take(), 4);
+        assert_eq!(at_once_or_each(&links, 0, of), ["a", "b", "c"].map(changed).concat()); assert_eq!(calls.take(), 1);
+        assert_eq!(at_once_or_each(&links[..1], 0, of), "ok a\0", "slow, but it answered");
     }
 
     /// Somebody's repo in an ignored folder, and another branch with ordinary files there: git would write over the edits in it.
