@@ -25,6 +25,8 @@ pub struct Image {
     pub uid: u64,
 }
 
+impl Image { pub fn small(&self) -> Thumb { Thumb { uid: self.uid, img: std::sync::Arc::new(self.thumb.clone()) } } }
+
 pub const EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 
 pub fn is_image_path(p: &Path) -> bool {
@@ -93,6 +95,37 @@ pub fn content(text: &str, images: &[Image]) -> Value {
     let mut blocks: Vec<Value> = images.iter().map(|i| json!({ "type": "image", "source": { "type": "base64", "media_type": i.media_type, "data": i.b64 } })).collect();
     if !text.trim().is_empty() { blocks.push(json!({ "type": "text", "text": text })); }
     json!(blocks)
+}
+
+/// The small picture of an image that was sent, for the feed (the image itself is let go). Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Thumb { pub uid: u64, pub img: std::sync::Arc<egui::ColorImage> }
+
+/// A message with pictures sent since the app started, by you: when, how the feed words it (`feed_text`), its
+/// pictures, and whether it went into a running turn.
+#[derive(Clone, Debug)]
+pub struct Sent { pub ts: f64, pub text: String, pub thumbs: Vec<Thumb>, pub mid_turn: bool }
+/// Those of one chat, oldest first. Shared by the backend and the chat's process, so they outlive a restart of that process.
+pub type SentPics = std::sync::Arc<std::sync::Mutex<Vec<Sent>>>;
+/// Messages with pictures kept per chat (the oldest go).
+pub const SENT_KEPT: usize = 40;
+
+/// A message with `n` pictures as the feed shows it: in the words the transcript's own line has (`transcript.rs`, "[image attached]").
+pub fn feed_text(text: &str, n: usize) -> String {
+    let (tag, text) = (match n { 0 => return text.trim().to_string(), 1 => "[image attached]".to_string(), n => format!("[{n} images attached]") }, text.trim());
+    if text.is_empty() { tag } else { format!("{tag}\n\n{text}") }
+}
+
+/// (the feed's note that a message has pictures, the words after it). No such note: ("", all of it).
+pub fn split_tag(line: &str) -> (&str, &str) {
+    let tag = line.lines().next().unwrap_or("").trim_end();
+    if tag == "[image attached]" || (tag.starts_with('[') && tag.ends_with(" images attached]")) { (tag, line[tag.len()..].trim_start()) } else { ("", line) }
+}
+
+/// Is the feed's `line` the message sent as `sent` (`feed_text`)? What goes in front of your words (the note on a linked chat) comes after the pictures' note.
+pub fn is_message(line: &str, sent: &str) -> bool {
+    let ((lt, lw), (st, sw)) = (split_tag(line.trim()), split_tag(sent));
+    if st.is_empty() { line.trim().ends_with(sent) } else { lt == st && if sw.is_empty() { lw.is_empty() } else { lw.ends_with(sw) } }
 }
 
 /// A small solid-colour PNG, for the self-test.

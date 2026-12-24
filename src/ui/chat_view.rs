@@ -307,7 +307,7 @@ impl Ui {
                     }
                     if fold.is_some_and(|f| !f.open && f.done.contains(&i)) { ui.skip_ahead_auto_ids(1); nodes.push(None); continue; }
                     let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); let secs = secs_of(m);
-                        (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user, secs.map(f64::to_bits)).hash(&mut h); h.finish() };
+                        (id, i, &m.text, m.done, is_tool && working, maxw as i32 / 4, is_tool, is_user, secs.map(f64::to_bits), feed.pics.get(&i).map_or(0, Vec::len)).hash(&mut h); h.finish() };
                     // Known height and well outside the viewport: reserve the space instead of laying it out (and parsing its Markdown) every frame.
                     let y = ui.cursor().top() - origin;
                     let cached = self.row_cache.get(&key).copied();
@@ -319,7 +319,7 @@ impl Ui {
                     }
                     // Same ids as when shown (no extra scope); unclipped so egui sees its labels, painting nothing, taking no clicks.
                     let out = ui.push_id(i, |ui| { if hide { ui.set_clip_rect(egui::Rect::EVERYTHING); ui.set_opacity(0.0); ui.disable(); } match m.kind {
-                        FeedKind::User => { term_user(ui, &m.text, maxw); None }
+                        FeedKind::User => { term_user(ui, &m.text, feed.pics.get(&i).map_or(&[][..], Vec::as_slice), maxw); None }
                         FeedKind::Claude => { self.claude_text(ui, &m.text, maxw); None }
                         FeedKind::Tool => { let bad = m.tool_id.as_deref().is_some_and(|t| failed.contains(t)); term_tool(ui, &m.text, m.done, bad, working, secs_of(m), if fold.is_some() { TEXT_X + 10.0 } else { 0.0 }, maxw); None }
                     } });
@@ -657,8 +657,18 @@ pub(super) const MSG_GAP: f32 = 32.0;
 const TERM_ACC: Color32 = Color32::from_rgb(0xd9, 0x77, 0x57);
 pub(super) const TEXT_GAP: f32 = 20.0;
 
-/// Terminal look: what the user said, as a `> text` line.
-fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
+/// The texture of a small picture in the feed, kept in egui's memory (`Ui::thumbs` drops what is no longer in a message box).
+fn thumb_tex(ctx: &egui::Context, t: &crate::attach::Thumb) -> egui::TextureHandle {
+    let id = egui::Id::unique(("feed_thumb", t.uid));
+    if let Some(h) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) { return h; }
+    let h = ctx.load_texture(format!("feed_thumb{}", t.uid), (*t.img).clone(), egui::TextureOptions::LINEAR); // (not under `data_mut`: it takes the context's lock too)
+    ctx.data_mut(|d| d.insert_temp(id, h.clone()));
+    h
+}
+
+/// Terminal look: what the user said, as a `> text` line. `pics`: the pictures sent with it, shown in place of the "[image attached]" note.
+fn term_user(ui: &mut egui::Ui, text: &str, pics: &[crate::attach::Thumb], maxw: f32) {
+    let text = if pics.is_empty() { text } else { crate::attach::split_tag(text).1 };
     // A huge prompt laid out in full every frame freezes the feed: show the start, note the rest.
     const SHOW_MAX: usize = 3000;
     let cut;
@@ -679,7 +689,19 @@ fn term_user(ui: &mut egui::Ui, text: &str, maxw: f32) {
             ui.vertical(|ui| {
                 ui.label(RichText::new("YOU").family(egui::FontFamily::Monospace).size(10.5).color(DIM));
                 ui.add_space(5.0);
-                ui.add(egui::Label::new(RichText::new(text).family(egui::FontFamily::Monospace).size(13.5).color(Color32::WHITE)).wrap().selectable(true));
+                if !pics.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+                        for t in pics {
+                            let tex = thumb_tex(ui.ctx(), t);
+                            let (rect, _) = ui.allocate_exact_size(tex.size_vec2(), Sense::hover());
+                            ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                            ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, LINE2), egui::StrokeKind::Outside);
+                        }
+                    });
+                    if !text.is_empty() { ui.add_space(8.0); }
+                }
+                if pics.is_empty() || !text.is_empty() { ui.add(egui::Label::new(RichText::new(text).family(egui::FontFamily::Monospace).size(13.5).color(Color32::WHITE)).wrap().selectable(true)); }
             });
         });
     });

@@ -318,6 +318,8 @@ pub struct ChatView {
 pub struct FeedView {
     pub session_id: String,
     pub feed: Vec<FeedItem>,
+    /// The small pictures of your messages, by index in `feed` (`Backend::pics_in`): those sent since the app started.
+    pub pics: HashMap<usize, Vec<crate::attach::Thumb>>,
     pub chat: Option<ChatView>,
     pub model: Option<String>,
     pub subagents: Vec<Subagent>,
@@ -540,6 +542,8 @@ pub struct Backend {
     pub phone_seen: AtomicU64,
     /// Old id -> new id for chats whose session id changed, so a phone still showing the old id follows along.
     pub phone_remap: Mutex<HashMap<String, String>>,
+    /// Chat id -> its messages with pictures (`pics_of`). Taken after a chat's lock, never before it.
+    pub(crate) pics: Mutex<HashMap<String, crate::attach::SentPics>>,
     state_sig: Mutex<u64>,
     /// The parts of the last `state_sig` (`CATZ_PROF` names the ones that moved).
     state_sig_parts: Mutex<Vec<(&'static str, u64)>>,
@@ -667,6 +671,7 @@ impl Backend {
             visible: AtomicBool::new(true),
             phone_seen: AtomicU64::new(0),
             phone_remap: Mutex::new(HashMap::new()),
+            pics: Default::default(),
             state_sig: Mutex::new(0),
             state_sig_parts: Mutex::new(vec![]),
             chats_seen: AtomicU64::new(0),
@@ -1250,19 +1255,63 @@ mod tests {
         assert_eq!(feed.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["fix the bug", "how's it going?", "Going well, running the tests.", "and the docs", "Noted."]);
     }
 
+    /// A message with pictures is one line in the feed (a mid-turn one too, when the transcript has it as well) and gets its small pictures.
+    #[test]
+    fn a_message_with_pictures_shows_them_once() {
+        use crate::{attach::{from_bytes, test_png, Sent}, chat::{Aside, AsideState}, transcript::{FeedItem, FeedKind}};
+        let it = |kind: FeedKind, text: &str, ts: f64| FeedItem { kind, text: text.into(), ts, tool_id: None, done: false };
+        let png = |c| from_bytes(&test_png([c, 0, 0]), "a.png").unwrap().small();
+        let (p, q, r) = (png(1), png(2), png(3));
+        let sent = |ts, text: &str, t: &crate::attach::Thumb, mid_turn| Sent { ts, text: text.into(), thumbs: vec![t.clone()], mid_turn };
+        let aside = |id, text: &str, ts| Aside { id, text: text.into(), ts, state: AsideState::Done, reply: None };
+        let show = |mut feed: Vec<FeedItem>, asides: &[Aside], sent: &[Sent]| {
+            super::Backend::with_asides(&mut feed, asides);
+            let pics = super::Backend::pics_in(&feed, sent);
+            feed.iter().enumerate().filter(|(_, f)| f.kind == FeedKind::User).map(|(i, f)| (f.text.clone(), pics.get(&i).map(|t| t[0].uid))).collect::<Vec<_>>()
+        };
+        let row = |t: &str, p: &crate::attach::Thumb| (t.to_string(), Some(p.uid));
+        const PIC: &str = "[image attached]";
+        // Twice the same words: an idle send, then one into its turn, which only the app knows of; and a later one after the turn.
+        let feed = vec![it(FeedKind::User, PIC, 100_000.0), it(FeedKind::Tool, "Bash", 120_000.0), it(FeedKind::Claude, "Done.", 150_000.0), it(FeedKind::User, PIC, 190_000.0)];
+        let all = [sent(99_900.0, PIC, &p, false), sent(130_000.0, PIC, &q, true), sent(189_900.0, PIC, &r, false)];
+        assert_eq!(show(feed, &[aside(1, PIC, 130_000.0)], &all), [row(PIC, &p), row(PIC, &q), row(PIC, &r)]);
+        // The turn ended before it took the message in: the transcript has it as the next turn's, and it isn't doubled.
+        let feed = vec![it(FeedKind::User, "go", 100_000.0), it(FeedKind::Claude, "Done.", 150_000.0), it(FeedKind::User, PIC, 150_300.0)];
+        assert_eq!(show(feed, &[aside(1, PIC, 130_000.0)], &all[1..2]), [("go".to_string(), None), row(PIC, &q)]);
+        // With words, and the note on a linked chat in front of them.
+        let words = "[image attached]\n\nlook at this";
+        let feed = vec![it(FeedKind::User, "[image attached]\n\nnote\n\nlook at this", 130_100.0)];
+        assert_eq!(show(feed, &[aside(1, words, 130_000.0)], &[sent(130_000.0, words, &q, true)]), [row("[image attached]\n\nnote\n\nlook at this", &q)]);
+        assert_eq!(crate::attach::split_tag(words), (PIC, "look at this"));
+        assert_eq!(crate::attach::split_tag("[image attached]"), (PIC, ""));
+        assert_eq!(crate::attach::split_tag("[2 images attached] or not"), ("", "[2 images attached] or not"));
+        assert_eq!(crate::attach::feed_text(" a ", 2), "[2 images attached]\n\na");
+    }
+
     /// The side call: a never-saved fork with nothing it could act with; its JSON answer gives the reply and its cost.
     #[test]
     fn side_call_args_and_answer() {
-        use super::chats::{aside_args, parse_aside};
+        use super::chats::{aside_args, aside_input, parse_aside};
         let a = aside_args("sid-1", Some("claude-opus-5-6"));
         let has = |pair: [&str; 2]| a.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
-        assert!(has(["--resume", "sid-1"]) && has(["--tools", ""]) && has(["--model", "claude-opus-5-6"]) && has(["--output-format", "json"]));
-        for f in ["--fork-session", "--no-session-persistence", "--strict-mcp-config", "--append-system-prompt"] { assert!(a.iter().any(|x| x == f), "{f}"); }
+        assert!(has(["--resume", "sid-1"]) && has(["--tools", ""]) && has(["--model", "claude-opus-5-6"]) && has(["--input-format", "stream-json"]) && has(["--output-format", "stream-json"]));
+        for f in ["--verbose", "--fork-session", "--no-session-persistence", "--strict-mcp-config", "--append-system-prompt"] { assert!(a.iter().any(|x| x == f), "{f}"); }
         assert!(!aside_args("s", None).iter().any(|x| x == "--model"), "no model: Claude Code's default");
         assert!(a.iter().all(|x| !x.contains('\n')), "nothing a claude.cmd shim would mangle");
         assert_eq!(parse_aside(r#"{"type":"result","is_error":false,"result":"Going well.\n<state>done</state>","total_cost_usd":0.0002}"#), Some(("Going well.".into(), 0.0002)));
-        assert_eq!(parse_aside(r#"{"is_error":true,"result":"boom"}"#), None);
-        assert_eq!(parse_aside(r#"{"result":"  "}"#), None);
+        let stream = "{\"type\":\"system\"}\n{\"type\":\"assistant\"}\n{\"type\":\"result\",\"result\":\"Noted.\",\"total_cost_usd\":0.5}\n";
+        assert_eq!(parse_aside(stream), Some(("Noted.".into(), 0.5)));
+        assert_eq!(parse_aside(r#"{"type":"result","is_error":true,"result":"boom"}"#), None);
+        assert_eq!(parse_aside(r#"{"type":"result","result":"  "}"#), None);
+        // Its message carries the pictures sent, before the question: one line.
+        let png = crate::attach::from_bytes(&crate::attach::test_png([9, 9, 9]), "a.png").unwrap();
+        let block = crate::attach::content("", std::slice::from_ref(&png))[0].clone();
+        let input = aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec!["[image attached]\n\nlook at this".into()], images: vec![block.clone()] });
+        assert!(input.ends_with('\n') && input.lines().count() == 1);
+        let v: serde_json::Value = serde_json::from_str(&input).unwrap();
+        assert_eq!((v["type"].as_str(), &v["message"]["content"][0]), (Some("user"), &block));
+        assert_eq!(v["message"]["content"][0]["source"]["data"].as_str(), Some(png.b64.as_str()));
+        assert!(v["message"]["content"][1]["text"].as_str().unwrap().ends_with("look at this"));
         assert_eq!(parse_aside("not json"), None);
     }
 

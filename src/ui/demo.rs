@@ -38,8 +38,15 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
             item(FeedKind::Tool, "Bash: cargo test", 70.0, Some("demo-a3"), false),
         ];
         let asides = [crate::chat::Aside { id: 1, text: "how's it going?".into(), ts: t0 + 68_000.0, state: crate::chat::AsideState::Done,
-            reply: Some(("Going well! The pause menu is in; I'm running the tests now.".into(), t0 + 71_000.0)) }];
+            reply: Some(("Going well! The pause menu is in; I'm running the tests now.".into(), t0 + 71_000.0)) },
+            // Two screenshots pasted into the turn, the second time with words.
+            crate::chat::Aside { id: 2, text: "[image attached]".into(), ts: t0 + 80_000.0, state: crate::chat::AsideState::Done, reply: None },
+            crate::chat::Aside { id: 3, text: "[2 images attached]\n\nThe menu sits too low, see here.".into(), ts: t0 + 85_000.0, state: crate::chat::AsideState::Done, reply: None }];
         crate::backend::Backend::with_asides(&mut f.feed, &asides);
+        let pic = |uid: u64, w: usize, h: usize| crate::attach::Thumb { uid: u64::MAX - uid, img: Arc::new(egui::ColorImage::new([w, h], (0..w * h).map(|i| { let (x, y) = (i % w, i / w);
+            if (w / 3..w * 2 / 3).contains(&x) && (h / 2..h * 5 / 6).contains(&y) { Color32::from_rgb(0xd9, 0x77, 0x57) } else { Color32::from_rgb(20, 30 + (y * 60 / h) as u8, 60 + (x * 90 / w) as u8) } }).collect())) };
+        let sent = |s: f64, text: &str, thumbs| crate::attach::Sent { ts: t0 + s * 1000.0, text: text.into(), thumbs, mid_turn: true };
+        f.pics = crate::backend::Backend::pics_in(&f.feed, &[sent(80.0, &asides[1].text, vec![pic(1, 96, 54)]), sent(85.0, &asides[2].text, vec![pic(1, 96, 54), pic(2, 60, 96)])]);
         let c = f.chat.as_mut().unwrap();
         c.busy = true; c.pending.clear(); c.turn_tokens = Some((2210, 51_400));
         c.tool_secs = [("demo-a1", 0.2), ("demo-a2", 0.6)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
@@ -248,7 +255,7 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
         _ => vec![],
     };
     let tool_secs: HashMap<String, f64> = [("demo-t2", 0.4), ("demo-t3", 1.2), ("demo-t5", 2.8), ("demo-t6", 12.3)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
-    FeedView { session_id: id.to_string(), feed: items, model: s.model.clone(), stats, version: u64::MAX,
+    FeedView { session_id: id.to_string(), feed: items, pics: HashMap::new(), model: s.model.clone(), stats, version: u64::MAX,
         chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), tool_secs, turn_tokens: (s.level == Level::Busy).then_some((1840, 48_300)), context: 48_300, window: None, error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
         subagents: vec![] }
 }

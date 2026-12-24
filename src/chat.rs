@@ -162,7 +162,7 @@ pub fn size_limit(cap: u64, window: Option<u64>) -> u64 { window.map_or(cap, |w|
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aside {
     pub id: u64,
-    /// What you wrote (its text; "(image)" for images only) and when.
+    /// What you wrote, as the feed shows it (`attach::feed_text`: pictures are noted in front of it), and when.
     pub text: String,
     pub ts: f64,
     pub state: AsideState,
@@ -180,9 +180,12 @@ pub enum AsideState {
     Done,
 }
 
-/// What one side call asks: the asides it covers (oldest first) and their texts.
+/// What one side call asks: the asides it covers (oldest first), their texts and their pictures (content blocks).
 #[derive(Clone, Debug, PartialEq)]
-pub struct AsideAsk { pub ids: Vec<u64>, pub texts: Vec<String> }
+pub struct AsideAsk { pub ids: Vec<u64>, pub texts: Vec<String>, pub images: Vec<Value> }
+
+/// The image blocks of a message's content (`attach::content`).
+fn image_blocks(content: &Value) -> impl Iterator<Item = &Value> { content.as_array().into_iter().flatten().filter(|b| vstr(b, "type") == Some("image")) }
 
 /// Asides kept per chat (the oldest go).
 const ASIDES_KEPT: usize = 20;
@@ -249,6 +252,10 @@ pub struct Chat {
     /// Messages sent into a running turn, with their quick side replies (newest last).
     pub asides: Vec<Aside>,
     aside_seq: u64,
+    /// The image blocks of asides not asked yet, by aside id (not in `Aside`, which every feed build clones).
+    aside_images: Vec<(u64, Value)>,
+    /// This chat's messages with pictures, for the feed (`Backend::pics_of`).
+    pub pics: crate::attach::SentPics,
 }
 
 pub type ChatRef = Arc<Mutex<Chat>>;
@@ -494,7 +501,7 @@ impl Chat {
         let window = model.as_deref().and_then(documented_window);
         let window_of = model.clone().unwrap_or_default();
         Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
-            error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0 }
+            error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0, aside_images: vec![], pics: Default::default() }
     }
 
     /// Send a message you typed. Mid-turn it goes to Claude at once (not queued): the running turn picks it up at its next tool
@@ -503,9 +510,11 @@ impl Chat {
     pub fn inject(&mut self, content: Value, text: &str) -> Result<bool, String> {
         // A credit chat past the month's cap adds nothing to a turn on the key: it waits in the queue like before.
         if !self.busy || (self.credit && self.cap_hit) { return self.send(content).map(|_| false); }
+        let images: Vec<Value> = image_blocks(&content).cloned().collect();
         if !self.write_message(content) { return Err("Claude for this chat has stopped. Send again to restart it.".into()); }
         self.aside_seq += 1;
-        let text = if text.trim().is_empty() { "(image)".to_string() } else { text.trim().to_string() };
+        let text = crate::attach::feed_text(text, images.len());
+        self.aside_images.extend(images.into_iter().map(|b| (self.aside_seq, b)));
         self.asides.push(Aside { id: self.aside_seq, text, ts: now_ms(), state: AsideState::Waiting, reply: None });
         if self.asides.len() > ASIDES_KEPT { let cut = self.asides.len() - ASIDES_KEPT; self.asides.drain(..cut); }
         Ok(true)
@@ -522,13 +531,14 @@ impl Chat {
     /// The next side call to start, if any: none while one runs or once the turn is over; else every waiting aside in one call.
     pub fn take_aside(&mut self) -> Option<AsideAsk> {
         if !self.busy || !self.alive || self.asides.iter().any(|a| a.state == AsideState::Asking) { return None; }
-        let mut ask = AsideAsk { ids: vec![], texts: vec![] };
+        let mut ask = AsideAsk { ids: vec![], texts: vec![], images: vec![] };
         for a in self.asides.iter_mut().filter(|a| a.state == AsideState::Waiting) { a.state = AsideState::Asking; ask.ids.push(a.id); ask.texts.push(a.text.clone()); }
+        ask.images = std::mem::take(&mut self.aside_images).into_iter().filter(|b| ask.ids.contains(&b.0)).map(|b| b.1).collect();
         (!ask.ids.is_empty()).then_some(ask)
     }
 
     /// The turn is over: asides not answered yet never will be (a side call still running is ignored when it returns).
-    fn drop_asides(&mut self) { for a in self.asides.iter_mut().filter(|a| a.state != AsideState::Done) { a.state = AsideState::Done; } }
+    fn drop_asides(&mut self) { self.aside_images.clear(); for a in self.asides.iter_mut().filter(|a| a.state != AsideState::Done) { a.state = AsideState::Done; } }
 
     /// A side call came back (`reply` None = it failed). Only asides still asking take it (the turn may have ended first):
     /// the newest of them shows the reply, the others it covered are done.
@@ -539,6 +549,14 @@ impl Chat {
             a.state = AsideState::Done;
             if Some(a.id) == newest { a.reply = reply.clone().map(|r| (r, at)); }
         }
+    }
+
+    /// Note the pictures of the message just sent or queued, for the feed. `text` = what you wrote.
+    pub fn note_pics(&self, text: &str, thumbs: Vec<crate::attach::Thumb>, mid_turn: bool) {
+        if thumbs.is_empty() { return; }
+        let mut p = self.pics.lock().unwrap();
+        p.push(crate::attach::Sent { ts: now_ms(), text: crate::attach::feed_text(text, thumbs.len()), thumbs, mid_turn });
+        if p.len() > crate::attach::SENT_KEPT { p.remove(0); }
     }
 
     /// Queue one stdin line for the host. false = this chat has ended.
@@ -650,7 +668,13 @@ impl Chat {
     }
 
     pub fn interrupt(&mut self) {
-        if !self.queue.is_empty() { self.queue.clear(); self.save_queue(); }
+        if !self.queue.is_empty() {
+            // The queued messages never go out: their pictures (the newest ones noted) must not show at a later message.
+            let mut p = self.pics.lock().unwrap();
+            for _ in self.queue.iter().filter(|m| image_blocks(m).next().is_some()) { if let Some(i) = p.iter().rposition(|s| !s.mid_turn) { p.remove(i); } }
+            drop(p);
+            self.queue.clear(); self.save_queue();
+        }
         self.write(&json!({ "type": "control_request", "request_id": new_uuid(), "request": { "subtype": "interrupt" } }));
     }
 
@@ -1585,7 +1609,9 @@ mod tests {
         c.aside_answered(&a.ids, Some("Going well, running the tests.".into()));
         assert_eq!(c.asides[0].reply.as_ref().map(|r| r.0.as_str()), Some("Going well, running the tests."));
         let b = c.take_aside().expect("the waiting ones are asked next");
-        assert_eq!(b.texts, ["also add tests", "(image)"]);
+        assert_eq!(b.texts, ["also add tests", "[image attached]"]);
+        assert_eq!(b.images, [json!({ "type": "image" })], "the side call gets the picture");
+        assert!(a.images.is_empty() && c.aside_images.is_empty(), "kept only until it is asked");
         // the turn ends before it answers: dropped, and a late answer is ignored
         c.on_message(&json!({ "type": "result", "is_error": false }), false);
         assert!(!c.busy && c.asides.iter().all(|x| x.state == AsideState::Done));
@@ -1605,6 +1631,21 @@ mod tests {
         c.credit = false; c.cap_hit = false;
         c.out = None;
         assert!(c.inject(json!("x"), "x").is_err());
+    }
+
+    /// Stop drops the queue: the pictures of what never went out are forgotten, those of what did go out stay.
+    #[test]
+    fn stop_forgets_the_pictures_of_queued_messages() {
+        let (tx, _rx) = channel::<Out>();
+        let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
+        let png = crate::attach::from_bytes(&crate::attach::test_png([1, 2, 3]), "a.png").unwrap();
+        let msg = |t: &str| crate::attach::content(t, std::slice::from_ref(&png));
+        c.send(msg("one")).unwrap(); c.note_pics("one", vec![png.small()], false);
+        c.send(msg("queued")).unwrap(); c.note_pics("queued", vec![png.small()], false);
+        c.inject(msg("now"), "now").unwrap(); c.note_pics("now", vec![png.small()], true);
+        c.send(json!("only words")).unwrap();
+        c.interrupt();
+        assert_eq!(c.pics.lock().unwrap().iter().map(|p| p.text.clone()).collect::<Vec<_>>(), ["[image attached]\n\none", "[image attached]\n\nnow"]);
     }
 
     /// The board's context-cap note goes into a running turn only: never queued, never a new turn, no aside (so no side call either).

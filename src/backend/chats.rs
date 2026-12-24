@@ -199,28 +199,36 @@ pub(super) fn aside_question(texts: &[String]) -> String {
     format!("[Sent while you are still working. The \"interrupted\" tool result above is only an artifact of this side view: that tool call is still running and its result is not in yet, and you are not going to run anything now. Don't mention interruption; just answer briefly.]\n\n{}", texts.join("\n\n"))
 }
 
-/// The side call's `--output-format json` answer: (reply, its cost in USD). None = an error or nothing said.
+/// The side call's stdin: one user message with the pictures sent (the same blocks the working copy got), then the question.
+pub(super) fn aside_input(ask: &crate::chat::AsideAsk) -> String {
+    let mut blocks = ask.images.clone();
+    blocks.push(json!({ "type": "text", "text": aside_question(&ask.texts) }));
+    format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": blocks } }))
+}
+
+/// The side call's `result` line: (reply, its cost in USD). None = an error or nothing said.
 pub(super) fn parse_aside(out: &str) -> Option<(String, f64)> {
-    let v: Value = serde_json::from_str(out.trim()).ok()?;
+    let v = out.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).find(|v| vstr(v, "type") == Some("result"))?;
     if v["is_error"].as_bool() == Some(true) { return None; }
     let r = crate::transcript::hide_state(vstr(&v, "result")?).trim();
     (!r.is_empty()).then(|| (clip(r, 600), v["total_cost_usd"].as_f64().filter(|c| c.is_finite() && *c >= 0.0).unwrap_or(0.0)))
 }
 
 /// The arguments of a side call on session `sid`: a fork that is never saved, with no tools, MCP servers, settings (hooks) or commands.
+/// Stream-json in, because only that carries pictures; the CLI (2.1.354) takes it only with stream-json out, and that with `--print` only with `--verbose`.
 pub(super) fn aside_args(sid: &str, model: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--resume", sid, "--fork-session", "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-        "--disable-slash-commands", "--effort", "low", "--output-format", "json", "--append-system-prompt", ASIDE_PROMPT].map(String::from).into();
+        "--disable-slash-commands", "--effort", "low", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--append-system-prompt", ASIDE_PROMPT].map(String::from).into();
     if let Some(m) = model.filter(|m| !m.is_empty()) { a.extend(["--model".into(), m.into()]); }
     a
 }
 
-/// Run one side call in the chat's folder (where its session lives). The question goes on stdin, which is then closed (an open stdin
+/// Run one side call in the chat's folder (where its session lives). `input` (`aside_input`) goes on stdin, which is then closed (an open stdin
 /// makes `claude -p` wait for it). Blocking: off the UI thread only.
-fn ask_aside(sid: &str, cwd: &str, model: Option<&str>, key: Option<&str>, question: &str) -> Option<(String, f64)> {
+fn ask_aside(sid: &str, cwd: &str, model: Option<&str>, key: Option<&str>, input: String) -> Option<(String, f64)> {
     let mut c = crate::util::claude_cmd_with_key(key);
     c.args(aside_args(sid, model)).current_dir(cwd);
-    let (ok, stdout, _) = run_timeout(c, Some(question.to_string()), 90)?;
+    let (ok, stdout, _) = run_timeout(c, Some(input), 90)?;
     if !ok { return None; }
     parse_aside(&String::from_utf8_lossy(&stdout))
 }
@@ -566,7 +574,7 @@ impl Backend {
         std::thread::spawn(move || {
             // Billed like the chat: a credit chat's side call runs on the key (and counts toward the month), never past the cap.
             let key = if credit { crate::anthropic::chat_key() } else { None };
-            let res = if credit && (key.is_none() || crate::anthropic::cap_reached()) { None } else { ask_aside(&sid, &cwd, model.as_deref(), key.as_deref(), &aside_question(&ask.texts)) };
+            let res = if credit && (key.is_none() || crate::anthropic::cap_reached()) { None } else { ask_aside(&sid, &cwd, model.as_deref(), key.as_deref(), aside_input(&ask)) };
             let reply = res.map(|(text, cost)| { if credit { crate::anthropic::record_chat_cost(cost); } text });
             c.lock().unwrap().aside_answered(&ask.ids, reply);
             me.feed_key.lock().unwrap().clear();
@@ -699,7 +707,11 @@ impl Backend {
         }
         let (on_change, on_remap, on_unsent) = self.chat_hooks();
         self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), deny_mcp: self.deny_mcp_for(cwd), on_remap: Some(on_remap), on_unsent: Some(on_unsent) }, on_change)
+            .inspect(|c| { let mut g = c.lock().unwrap(); g.pics = self.pics_of(&g.session_id); })
     }
+
+    /// The messages with pictures sent to chat `id` since the app started (`Chat::note_pics`); every process of the chat adds to the same list.
+    pub(super) fn pics_of(&self, id: &str) -> crate::attach::SentPics { self.pics.lock().unwrap().entry(id.to_string()).or_default().clone() }
 
     /// User-scope MCP servers a chat started in `cwd` must not load: the project's Off ones and the Auto ones it hasn't used lately (`mcp.rs`).
     pub(super) fn deny_mcp_for(&self, cwd: &str) -> Vec<String> {
@@ -834,7 +846,9 @@ impl Backend {
             let add_dirs: Vec<String> = meta_dirs(&meta).into_iter().filter(|d| !same_path(d, &cwd)).collect();
             let (on_change, on_remap, on_unsent) = self.chat_hooks();
             let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, deny_mcp: vec![], on_remap: Some(on_remap), on_unsent: Some(on_unsent) };
-            self.chats.reattach(&dir, &h, hc, opts, on_change);
+            let c = self.chats.reattach(&dir, &h, hc, opts, on_change);
+            let mut g = c.lock().unwrap();
+            g.pics = self.pics_of(&g.session_id);
         }
     }
 
@@ -842,6 +856,7 @@ impl Backend {
     pub(super) fn on_remap(&self, old: &str, new: &str) {
         { let mut m = self.phone_remap.lock().unwrap(); if m.len() > 500 { m.clear(); } m.insert(old.to_string(), new.to_string()); }
         { let mut q = self.select_queue.lock().unwrap(); for x in q.iter_mut() { if x == old { *x = new.to_string(); } } }
+        { let mut p = self.pics.lock().unwrap(); if let Some(v) = p.remove(old) { p.insert(new.to_string(), v); } }
         let was_selected = { let mut sel = self.selected.lock().unwrap(); let hit = sel.iter().any(|x| x == old); for x in sel.iter_mut() { if x == old { *x = new.to_string(); } } hit };
         if was_selected { self.select_queue.lock().unwrap().push(new.to_string()); }
         self.links.lock().unwrap().rename_chat(old, new);
@@ -980,6 +995,7 @@ impl Backend {
             } else { None };
             let content = crate::attach::content(&format!("{note}{text}"), images);
             let injected = if aside { g.inject(content, text)? } else { g.send(content)?; false };
+            g.note_pics(text, images.iter().map(crate::attach::Image::small).collect(), injected);
             // Queue a new chat for selection under its lock: a remap swaps the id under this lock too,
             // so either we read the new id or on_remap rewrites our queued old one.
             if session_id.is_none() && select { self.select_queue.lock().unwrap().push(g.session_id.clone()); }
@@ -1345,7 +1361,7 @@ mod aside_live {
         assert!(running, "the Bash call started");
         std::thread::sleep(Duration::from_secs(3));
         let t = Instant::now();
-        let got = ask_aside(&sid, &cwd, Some("haiku"), None, &aside_question(&["how's it going?".into()]));
+        let got = ask_aside(&sid, &cwd, Some("haiku"), None, aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec!["how's it going?".into()], images: vec![] }));
         let secs = t.elapsed().as_secs_f64();
         println!("side reply in {secs:.1}s: {got:?}");
         let ended = std::iter::from_fn(|| rx.try_recv().ok()).any(|v| vstr(&v, "type") == Some("result"));
