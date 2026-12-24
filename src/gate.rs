@@ -411,15 +411,15 @@ pub fn next_rung(effort: Option<&str>, model: Option<&str>) -> Option<(String, O
 
 /// The chat's current attempt at a step. A retry starts a new attempt with no fix rounds used.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Attempt { pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32, /** times the reviewer's doubt went back to the chat (`Action::Ask`) */ pub asks: u32, /** times in a row the chat was told to carry on after an API error (`Action::Resume`); a turn that ends normally starts the count again */ pub resumes: u32 }
+pub struct Attempt { /** times its check was started again after a restart cut it short, since the last one that gave a result */ pub restarts: u32, pub effort: Option<String>, pub model: Option<String>, pub fixes: u32, /** checks run again since the last fix because the failure looked like no code's fault */ pub reruns: u32, /** times the reviewer's doubt went back to the chat (`Action::Ask`) */ pub asks: u32, /** times in a row the chat was told to carry on after an API error (`Action::Resume`); a turn that ends normally starts the count again */ pub resumes: u32 }
 
 impl Attempt {
-    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0, asks: 0, resumes: 0 } }
+    pub fn new(effort: Option<&str>, model: Option<&str>) -> Attempt { Attempt { restarts: 0, effort: effort.map(str::to_string), model: model.map(str::to_string), fixes: 0, reruns: 0, asks: 0, resumes: 0 } }
     /// Record what `decide` said once it has been carried out.
     pub fn apply(&mut self, a: &Action) {
         match a {
             Action::Fix { .. } => { self.fixes += 1; self.reruns = 0; }
-            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; self.reruns = 0; self.asks = 0; self.resumes = 0; }
+            Action::Retry { effort, model } => { self.effort = Some(effort.clone()); self.model = model.clone(); self.fixes = 0; self.reruns = 0; self.asks = 0; self.resumes = 0; self.restarts = 0; }
             Action::Recheck => self.reruns += 1,
             Action::Ask { .. } => self.asks += 1,
             Action::Resume => self.resumes += 1,
@@ -745,14 +745,14 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         // A failing check is the chat's to fix first: the reviewer isn't what decides.
         assert!(matches!(with(Some(&bad), &Verdict::Done), Action::Fix { .. }));
         // A review costs no fix round and doesn't climb the ladder.
-        let top = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
+        let top = Attempt { restarts: 0, effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
         assert_eq!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::Finished, Some(&ok), &top, None, false) }), Action::Done);
         assert!(matches!(decide(&Input { verdict: Some(&Verdict::Done), ..input(End::StoppedEarly, None, &a, None, false) }), Action::Retry { .. }));
     }
 
     #[test]
     fn a_doubt_goes_back_to_the_chat_once_before_the_step_waits_for_the_user() {
-        let mut a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
+        let mut a = Attempt { restarts: 0, effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
         let (ok, bad, doubt) = (res(Outcome::Exited(0), &[]), failed(&["src/a.rs"]), Verdict::Doubt("never says the tiers were done".into()));
         let with = |a: &Attempt, r: Option<&CheckResult>| decide(&Input { verdict: Some(&doubt), ..input(End::Finished, r, a, None, false) });
         // The first doubt is the chat's to answer, at any effort and with every fix round used: it costs neither.
@@ -848,7 +848,7 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
 
     #[test]
     fn exhausted_fixes_at_the_top_pause() {
-        let a = Attempt { effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
+        let a = Attempt { restarts: 0, effort: Some("xhigh".into()), model: Some("opus".into()), fixes: MAX_FIX_ROUNDS, reruns: 0, asks: 0, resumes: 0 };
         let bad = failed(&[]);
         let act = decide(&input(End::Finished, Some(&bad), &a, None, false));
         let Action::Pause { reason } = act else { panic!("{act:?}") };

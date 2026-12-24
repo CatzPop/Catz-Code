@@ -287,6 +287,8 @@ pub const PASS_KEPT: usize = 5;
 pub const RESTARTED: &str = "the dashboard restarted while this was waiting";
 /// A step that is [x] goes on after a restart (`AutoMem::restarted_again`) when its check was cut short less than this long ago.
 pub const RESTART_DONE_MS: f64 = 24.0 * 3600e3;
+/// How often a check that a restart cut short starts again by itself before it has given a result; then it waits for the user.
+pub const RESTART_TRIES: u32 = 2;
 /// Why the steps of a run the user stopped are paused.
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
 /// A shared run that never gave a result (`AutoMem::reclaim_lost_run`).
@@ -548,7 +550,7 @@ impl AutoMem {
         // Its turn got to the end: an API error after this is the first in a row again.
         if end == crate::gate::End::Finished { g.attempt.resumes = 0; }
         let act = crate::gate::decide(&crate::gate::Input { end, result: result.as_ref(), attempt: &g.attempt, files: ctx.files, siblings_busy, command: ctx.command, verdict, triage });
-        if result.is_some() { g.result = result; }
+        if result.is_some() { g.result = result; g.attempt.restarts = 0; }
         g.attempt.apply(&act);
         g.command = ctx.command.to_string();
         g.at = now;
@@ -625,7 +627,7 @@ impl AutoMem {
         if self.fix_under_way(None, chats, now) { return false; }
         let mut any = false;
         for (id, g) in self.gates.iter_mut() {
-            if matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && has_check(*id) { g.phase = CheckPhase::Queued; g.at = now; any = true; }
+            if matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && has_check(*id) && g.attempt.restarts < RESTART_TRIES { g.attempt.restarts += 1; g.phase = CheckPhase::Queued; g.at = now; any = true; }
         }
         any
     }
@@ -686,7 +688,7 @@ impl AutoMem {
     }
     /// A shared run failed and the failure isn't step `id`'s to deal with: it waits for the steps that got it, then is checked again.
     pub fn gate_wait(&mut self, id: u32, result: crate::gate::CheckResult, now: f64) {
-        if let Some(g) = self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { g.phase = CheckPhase::Waiting; g.result = Some(result); g.at = now; }
+        if let Some(g) = self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { g.phase = CheckPhase::Waiting; g.result = Some(result); g.attempt.restarts = 0; g.at = now; }
     }
     /// A check of step `id` alone starts now: what stops it. One that still runs for the step is out of date and is stopped.
     pub fn solo_begin(&mut self, id: u32, limit_secs: u32, now: f64) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -755,15 +757,21 @@ impl AutoMem {
     /// fix rounds they had left. Not one set back to "to do", nor a [x] one that was cut short over `RESTART_DONE_MS` ago (a fix prompt would
     /// go to a chat long done with). On a `Checks: shared` board the steps with a command are `requeue_restarted`'s. Call it before
     /// `gate_look`, which has the chats it saw working itself.
-    pub fn restarted_again(&self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, judge: bool, now: f64) -> Vec<GateAct> {
+    /// - A step whose last check failed waits on while another chat works in the project: it may have been waiting for just that one (`Waiting`).
+    /// - A command goes again `RESTART_TRIES` times at most: one that brings the app down with it would else do so for ever.
+    pub fn restarted_again(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, judge: bool, now: f64) -> Vec<GateAct> {
         if !b.errors.is_empty() { return vec![]; }
-        b.steps.iter().filter(|s| s.status != Status::Todo && chats.get(&s.id) == Some(&ChatState::Finished) && !self.worked.contains(&s.id))
-            .filter(|s| self.gates.get(&s.id).is_some_and(|g| matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && (s.status != Status::Done || now - g.at < RESTART_DONE_MS)))
-            .filter_map(|s| match b.check_for(s.id) {
-                Some(_) if b.shared_checks => None,
-                Some(c) => Some(GateAct::Check { id: s.id, command: c.to_string() }),
-                None => (s.worktree || judge).then(|| GateAct::Check { id: s.id, command: String::new() }),
-            }).collect()
+        let mut acts = vec![];
+        for s in b.steps.iter().filter(|s| s.status != Status::Todo && chats.get(&s.id) == Some(&ChatState::Finished) && !self.worked.contains(&s.id)) {
+            let Some(g) = self.gates.get_mut(&s.id).filter(|g| matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && (s.status != Status::Done || now - g.at < RESTART_DONE_MS)) else { continue };
+            match b.check_for(s.id) {
+                Some(_) if b.shared_checks || g.attempt.restarts >= RESTART_TRIES => {}
+                Some(_) if self.siblings_busy && g.result.as_ref().is_some_and(|r| !r.passed()) => g.phase = CheckPhase::Waiting,
+                Some(c) => { g.attempt.restarts += 1; acts.push(GateAct::Check { id: s.id, command: c.to_string() }); }
+                None => if s.worktree || judge { acts.push(GateAct::Check { id: s.id, command: String::new() }); },
+            }
+        }
+        acts
     }
     /// The gate decided to pause step `id` (`gate_decide` set it so) and that is now carried out. False = a check that began in between, or
     /// its chat at work again, has the step: the old pause isn't written over it.
@@ -1799,8 +1807,27 @@ mod shared_tests {
         // `Checks: shared`: a step with a command goes back in the queue instead, one that only had its review goes on here.
         assert!(look("Checks: shared\nCheck: cargo test\n", "~", "", RESTARTED, C::Finished, true, 1.0).is_empty());
         assert_eq!(look("Checks: shared\n", "~", "", RESTARTED, C::Finished, true, 1.0), run(""));
-        // Its chat was seen working: `gate_look` checks it when it is through.
         let b = parse("# Board: t\nCheck: cargo test\n\n## [~] 1. one\nFiles: a.rs\n");
+        let fin = std::collections::HashMap::from([(1, C::Finished)]);
+        // Cut short again and again with no result: it stops. A result, and it may go again.
+        let mut m = AutoMem::default();
+        let cut = |m: &mut AutoMem| { m.gate_begin(1, &ctx("cargo test"), 1.0); m.gate_pause(1, RESTARTED, 1.0); m.restarted_again(&b, &fin, false, 1.0).len() };
+        assert_eq!([cut(&mut m), cut(&mut m), cut(&mut m), cut(&mut m)], [1, 1, 0, 0]);
+        m.gate_decide(1, crate::gate::End::Finished, Some(bad()), &ctx("cargo test"), 2.0);
+        assert_eq!(cut(&mut m), 1);
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx("cargo test"), 1.0);
+        assert_eq!([0; 3].map(|_| { m.gate_pause(1, RESTARTED, 1.0); m.requeue_restarted(|_| true, &fin, 1.0) }), [true, true, false]);
+        // It had failed and waited for another chat, which still works: it waits on, and is checked when that one is through.
+        let mut m = AutoMem::default();
+        m.gate_begin(1, &ctx("cargo test"), 1.0);
+        m.gate_wait(1, bad(), 1.0);
+        m.gate_pause(1, RESTARTED, 1.0);
+        m.siblings_busy = true;
+        assert!(m.restarted_again(&b, &fin, false, 1.0).is_empty() && phase(&m, 1) == CheckPhase::Waiting && gate_look(&mut m, &b, &fin, true, 1.0).is_empty());
+        m.siblings_busy = false;
+        assert_eq!(gate_look(&mut m, &b, &fin, true, 1.0), run("cargo test"));
+        // Its chat was seen working: `gate_look` checks it when it is through.
         let mut m = AutoMem::default();
         m.gate_begin(1, &ctx("cargo test"), 0.0);
         m.gate_pause(1, RESTARTED, 0.0);

@@ -1355,7 +1355,7 @@ impl Backend {
                 let m = mem.entry(project.clone()).or_default();
                 let ctx = crate::board::GateCtx { effort: step.effort.as_deref(), model: None, files: step.files.as_deref(), command: &command };
                 if shared { m.gate_queue(id, &ctx, now_ms()); } else { m.gate_begin(id, &ctx, now_ms()); }
-                if let Some(g) = m.gates.get_mut(&id) { g.attempt.fixes = 0; g.attempt.reruns = 0; }
+                if let Some(g) = m.gates.get_mut(&id) { g.attempt.fixes = 0; g.attempt.reruns = 0; g.attempt.restarts = 0; }
             }
             b.board_checks_save();
             b.poke();
