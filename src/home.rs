@@ -28,12 +28,9 @@ pub fn wheel_scale(scale: f32, zoom: f32) -> f32 { if zoom == 1.0 || !zoom.is_fi
 /// Tree mode: Ctrl + mouse wheel over it changes its text size (`scale`, saved in ui-prefs by the app; the same factor as ••• › Text size and Settings). Not covered by a selftest (needs the wheel).
 fn tree_body(ui: &mut egui::Ui, l: &hl::Layout, st: &mut HomeState, scale: &mut f32, acts: &mut Vec<HomeAction>, side: bool) {
     if side && ui.rect_contains_pointer(ui.max_rect()) { *scale = wheel_scale(*scale, ui.input(|i| i.zoom_delta())); }
-    let (top, avail) = (ui.cursor().top(), ui.available_height());
     if side { acts.extend(crate::home_tree::your_turn(ui, l, st)); }
-    let bottom = ui.cursor().top();
     let sa = if side { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
     sa.id_salt("home-tree").auto_shrink([false, false]).max_height(ui.available_height().max(40.0)).show(ui, |ui| { acts.extend(crate::home_tree::show(ui, l, st)); });
-    if side && !l.turns.is_empty() { crate::home_tree::turn_grip(ui, l, top, bottom, avail); }
 }
 
 /// What the app draws inside the home view: its part of the top bar, the whole dock (sidebar + every docked pane, `ui/dock.rs`),

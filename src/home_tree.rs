@@ -268,11 +268,17 @@ pub const TURN_WORDS_H: f32 = 16.0;
 /// The least the lines take when the user drags them short (one line), and the least the tree under them keeps when they are dragged long.
 const TURN_MIN: f32 = TURN_H + TURN_GAP;
 const TREE_MIN: f32 = 90.0;
+/// Height of the drag bar's own strip between the lines and the tree.
+const GRIP_H: f32 = 8.0;
 /// Key of the dragged height in `look::BoxHeights` (ui-prefs `boxHeights`), kept in the lines' own size: another text size shows as many lines.
 const TURN_KEY: &str = "turns";
 
 /// The room the lines may take in a column `avail` tall: what the user dragged out (`user`), else half of it.
 fn turn_limit(avail: f32, user: Option<f32>) -> f32 { user.map_or(avail * 0.5, |h| h.clamp(TURN_MIN, (avail - TREE_MIN).max(TURN_MIN))) }
+
+/// What a drag of the bar to `h` keeps, with lines that are `full` tall in all (their words too): never more than there is to show. A drag past
+/// lines that fit in half of the column anyway is None = automatic: it changes nothing now, and must not squeeze the tree when more chats wait.
+fn turn_drag(h: f32, avail: f32, full: f32) -> Option<f32> { if h >= full && full <= avail * 0.5 { None } else { Some(turn_limit(avail, Some(h.min(full)))) } }
 
 /// Which lines get their second row: from the top, while all the lines together stay under `limit` (`turn_limit`, in the lines' own
 /// size). With many chats waiting the rest keep their words in the hover, or the lines would push the tree out of sight.
@@ -301,23 +307,26 @@ fn turn_cap(heights: &[f32], limit: f32, user: bool) -> f32 {
 pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
     if layout.turns.is_empty() { return vec![]; }
     let k = layout.k();
-    let avail = ui.available_height() / k;
+    let (top, avail) = (ui.cursor().top(), ui.available_height() / k);
     let user = crate::look::box_height(ui.ctx(), TURN_KEY);
     let limit = turn_limit(avail, user);
     let heights = turn_heights(&layout.turns, limit);
     let cap = turn_cap(&heights, limit, user.is_some()) * k + 1.0; // 1 px spare: lines that all fit get no scroll bar from rounding
     let out = ScrollArea::vertical().id_salt("home-turns").auto_shrink([false, true]).max_height(cap).min_scrolled_height(cap).show(ui, |ui| turn_rows(ui, layout, st, &heights)).inner;
-    // the ui's item spacing is taken back, so the tree's own 8 px top pad is the gap under the last line (mockup: 12 px at its 1.5x size)
+    // the ui's item spacing is taken back: under the lines come the bar's strip and the tree's own 8 px top pad
     ui.add_space(-ui.spacing().item_spacing.y);
+    let bottom = ui.cursor().top();
+    ui.add_space(GRIP_H * k);
+    turn_grip(ui, layout, top, bottom, avail);
     out
 }
 
 /// The bar between the "Your turn" lines (`top..bottom` on screen) and the tree: drag it to see more or fewer lines, double-click = automatic
-/// again. `avail`: the height of the whole column. Call it after the tree is drawn, so the bar and not the tree gets the pointer.
-pub fn turn_grip(ui: &mut Ui, layout: &Layout, top: f32, bottom: f32, avail: f32) {
+/// again. `avail`: the height of the whole column, in the lines' own size. Its strip (`GRIP_H`) is its own, so it covers no row of the tree.
+fn turn_grip(ui: &mut Ui, layout: &Layout, top: f32, bottom: f32, avail: f32) {
     let (k, col) = (layout.k(), ui.max_rect());
-    let y = bottom + 5.0 * k; // the middle of the gap between the last line and the first project
-    let strip = Rect::from_min_max(pos2(col.left() + SIDE_X * k, y - 5.0), pos2(col.right() - SIDE_X * k, y + 5.0));
+    let y = bottom + GRIP_H * k / 2.0;
+    let strip = Rect::from_min_max(pos2(col.left() + SIDE_X * k, bottom), pos2(col.right() - SIDE_X * k, bottom + GRIP_H * k));
     let r = ui.interact(strip, ui.scope_id().with("home_turn_grip"), Sense::click_and_drag()).on_hover_text_at_pointer("Drag to show more or fewer chats that need you · double-click to reset");
     let hot = r.hovered() || r.dragged();
     if hot { ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical); }
@@ -326,7 +335,10 @@ pub fn turn_grip(ui: &mut Ui, layout: &Layout, top: f32, bottom: f32, avail: f32
     ui.painter().line_segment([pos2(strip.center().x - half, y), pos2(strip.center().x + half, y)], Stroke::new(2.0, if hot { Color32::from_rgba_unmultiplied(120, 170, 255, 140) } else { alpha(*DIM, 0.8) }));
     let mut all = crate::look::box_heights(ui.ctx());
     if r.double_clicked() { all.remove(TURN_KEY); }
-    else if let Some(p) = r.interact_pointer_pos().filter(|_| r.dragged()) { all.insert(TURN_KEY.into(), turn_limit(avail / k, Some((p.y - 5.0 * k - top) / k))); }
+    else if let Some(p) = r.interact_pointer_pos().filter(|_| r.dragged()) {
+        let full = layout.turns.iter().map(|t| TURN_H + TURN_GAP + if t.words.is_empty() { 0.0 } else { TURN_WORDS_H }).sum();
+        match turn_drag((p.y - top) / k - GRIP_H / 2.0, avail, full) { Some(h) => { all.insert(TURN_KEY.into(), h); } None => { all.remove(TURN_KEY); } }
+    }
     else { return; }
     crate::look::set_box_heights(ui.ctx(), all); // saved by the app when the pointer is up
 }
@@ -908,6 +920,10 @@ mod tests {
         assert_eq!(turn_limit(900.0, Some(1.0)), TURN_MIN);
         assert_eq!(turn_limit(900.0, Some(5000.0)), 900.0 - TREE_MIN);
         assert_eq!(turn_limit(50.0, Some(300.0)), TURN_MIN);
+        // pulled past two lines that fit: automatic, not a height that fills the column once many wait; past many lines: all of them
+        assert_eq!(turn_drag(800.0, 900.0, 92.0), None);
+        assert_eq!(turn_drag(50.0, 900.0, 92.0), Some(50.0));
+        assert_eq!(turn_drag(800.0, 900.0, 600.0), Some(600.0));
         // no empty room under a few lines
         assert_eq!(turn_cap(&[TURN_H; 2], turn_limit(900.0, Some(500.0)), true), 2.0 * TURN_MIN);
     }
