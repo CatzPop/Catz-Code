@@ -19,7 +19,7 @@ pub struct Status {
     pub files: Vec<String>,
     /// Files with merge conflicts (also in `files`).
     pub conflicts: u32,
-    /// How many of `files` are untracked (they don't stop a branch switch).
+    /// How many of `files` are untracked: the last ones, git lists them after the rest (they don't stop a branch switch).
     pub untracked: u32,
     /// When the remote was last fetched (ms since the epoch, from FETCH_HEAD; 0 = never / unknown).
     pub fetched: u64,
@@ -28,6 +28,8 @@ pub struct Status {
 }
 impl Status {
     pub fn changed(&self) -> usize { self.files.len() }
+    /// Is `files[i]` untracked (a file or folder git doesn't know yet)?
+    pub fn is_new(&self, i: usize) -> bool { i + self.untracked as usize >= self.files.len() }
     pub fn diverged(&self) -> bool { self.ahead > 0 && self.behind > 0 }
     #[cfg(test)] pub fn clean(&self) -> bool { self.files.is_empty() && self.ahead == 0 && self.behind == 0 }
     /// Is this project-relative path (lower case, `/`) among the changed files?
@@ -116,10 +118,12 @@ pub fn fetch(dir: &str, silent: bool) -> Result<(), String> {
     run(c, 90).map(|_| ())
 }
 
-/// Commit every change in the repo (new files too) with this message. Ok = the new commit's short line.
-pub fn commit_all(dir: &str, msg: &str) -> Result<String, String> {
-    let mut a = git(dir, false); a.args(["add", "-A"]);
+/// Commit every change to the files git tracks (also renames, and a merge being finished) plus `new`, the untracked paths picked (from
+/// `Status.files`). Any other untracked file stays out, also one made a moment ago. Ok = the new commit's short line.
+pub fn commit_tracked(dir: &str, msg: &str, new: &[String]) -> Result<String, String> {
+    let mut a = git(dir, false); a.args(["add", "-u"]);
     run(a, 60)?;
+    if !new.is_empty() { let mut a = git(dir, false); a.args(["add", "--"]).args(new.iter().map(|p| spec(p))); run(a, 60)?; }
     let mut c = git(dir, false); c.args(["commit", "-m", msg]);
     run(c, 120)?;
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
@@ -444,6 +448,31 @@ mod tests {
         let s = Status { files: vec!["app/src/a.rs".into(), "app/new/".into(), "other/b.rs".into()], prefix: "app/".into(), ..Default::default() };
         assert!(s.dirty("src/a.rs") && s.dirty("new/x/y.rs"));
         assert!(!s.dirty("src/b.rs") && !s.dirty("b.rs"));
+    }
+
+    /// Every change, new files too.
+    fn commit_all(dir: &str, msg: &str) -> Result<String, String> { let mut a = git(dir, false); a.args(["add", "-A"]); run(a, 60)?; commit_tracked(dir, msg, &[]) }
+
+    #[test]
+    fn new_files_are_last_and_stay_out_unless_picked() {
+        let base = std::env::temp_dir().join(format!("catz-git-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pics")).unwrap();
+        let dir = base.to_string_lossy().into_owned();
+        let g = |args: &[&str]| { let mut c = git(&dir, true); c.args(args); run(c, 60).unwrap() };
+        let put = |f: &str, t: &str| std::fs::write(base.join(f), t).unwrap();
+        g(&["init", "-q"]); g(&["config", "user.email", "t@example.com"]); g(&["config", "user.name", "T"]); g(&["config", "commit.gpgsign", "false"]);
+        for f in ["m.txt", "old.txt", "z.txt"] { put(f, &format!("{f}\nsome lines\nthat stay\n")); }
+        commit_all(&dir, "first").unwrap();
+        g(&["mv", "old.txt", "renamed.txt"]);
+        put("z.txt", "changed\n"); put("a.txt", "new\n"); put("Picked.txt", "new\n"); put("pics/1.png", "x");
+        let st = status(&dir, &locate(&dir).unwrap()).unwrap();
+        let new: Vec<&str> = st.files.iter().enumerate().filter(|(i, _)| st.is_new(*i)).map(|(_, f)| f.as_str()).collect();
+        assert_eq!((new, st.files.len()), (vec!["picked.txt", "a.txt", "pics/"], 5));
+        commit_tracked(&dir, "second", &["picked.txt".into()]).unwrap();
+        assert_eq!(g(&["ls-tree", "-r", "--name-only", "HEAD"]).lines().collect::<Vec<_>>(), ["Picked.txt", "m.txt", "renamed.txt", "z.txt"], "the rename is whole, a.txt and pics/ stay out");
+        assert_eq!(status(&dir, &locate(&dir).unwrap()).unwrap().files, ["a.txt", "pics/"]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Committing a ticked subset: only the ticked paths go (modified, untracked, deleted, mixed case, in a sub-folder project); the rest stays as it was.

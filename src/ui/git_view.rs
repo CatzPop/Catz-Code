@@ -17,8 +17,8 @@ use egui::Rect;
 
 #[derive(Default)]
 pub struct GitUi {
-    /// Files the user unticked (`tkey`); every other changed file is ticked.
-    unticked: HashSet<String>,
+    /// Files the user ticked or unticked (`tkey`). Without a choice a changed file is ticked and a new (untracked) one isn't.
+    ticks: HashMap<String, bool>,
     /// The file whose diff shows (beside the list, or dropped open under it): (project, path as in `Status.files`). None = all closed.
     pick: Option<(String, String)>,
     /// What the side diff shows while nothing is picked. Kept, so it doesn't jump when the chats change order.
@@ -48,6 +48,18 @@ pub struct GitUi {
     rows: Option<(Arc<String>, bool, Arc<Vec<DRow>>)>,
 }
 fn tkey(project: &str, path: &str) -> String { format!("{project}\0{path}") }
+impl GitUi {
+    /// Is `st.files[i]` ticked?
+    fn on(&self, project: &str, st: &Status, i: usize) -> bool { self.ticks.get(&tkey(project, &st.files[i])).copied().unwrap_or(!st.is_new(i)) }
+    fn tick(&mut self, project: &str, path: &str, on: bool) { self.ticks.insert(tkey(project, path), on); }
+}
+/// "2 new files and 1 new folder aren't ticked" (None = every new one is, or there is none). `on` = the ticked indexes of `st.files`, in order.
+fn new_left_out(st: &Status, on: &[usize]) -> Option<String> {
+    let (dirs, files): (Vec<usize>, Vec<usize>) = (0..st.files.len()).filter(|i| st.is_new(*i) && on.binary_search(i).is_err()).partition(|&i| st.files[i].ends_with('/'));
+    let n = dirs.len() + files.len();
+    let parts: Vec<String> = [(files.len(), "new file"), (dirs.len(), "new folder")].iter().filter(|p| p.0 > 0).map(|p| plural(p.0, p.1)).collect();
+    (n > 0).then(|| format!("{} {} ticked", parts.join(" and "), if n == 1 { "isn't" } else { "aren't" }))
+}
 fn needs_something(s: &Status) -> bool { s.changed() > 0 || s.ahead > 0 || s.behind > 0 || s.gone }
 /// Where the branch stands against GitHub in a few words; true = something is in the way (drawn red).
 fn sync_say(st: &Status) -> (String, bool) {
@@ -90,9 +102,13 @@ pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, p
     }
 }
 
-/// The commit a "Commit" click asks for: every change of the repo when all are picked (also renames), else exactly the picked paths.
-pub(super) fn commit_op(msg: &str, paths: Vec<String>, total: usize) -> GitOp {
-    if paths.len() == total { GitOp::Commit(msg.trim().to_string()) } else { GitOp::CommitPaths(msg.trim().to_string(), paths) }
+/// The commit a "Commit" click asks for (`on` = the ticked indexes of `st.files`): when every tracked file is ticked, all their changes
+/// (also renames) and the ticked new files; else exactly the ticked paths.
+fn commit_op(msg: &str, st: &Status, on: &[usize]) -> GitOp {
+    let paths = |new_only: bool| on.iter().filter(|&&i| !new_only || st.is_new(i)).map(|&i| st.files[i].clone()).collect::<Vec<_>>();
+    let tracked = st.files.len().saturating_sub(st.untracked as usize);
+    let all = tracked > 0 && on.iter().filter(|&&i| !st.is_new(i)).count() == tracked;
+    if all { GitOp::Commit(msg.trim().to_string(), paths(true)) } else { GitOp::CommitPaths(msg.trim().to_string(), paths(false)) }
 }
 /// Summary + description as one commit message.
 fn full_msg(summary: &str, desc: &str) -> String { if desc.trim().is_empty() { summary.trim().to_string() } else { format!("{}\n\n{}", summary.trim(), desc.trim()) } }
@@ -302,7 +318,7 @@ impl Ui {
     pub(super) fn git_commit_files(&mut self, project: &str, st: &Status, paths: &[String]) {
         let on = files_to_tick(st, project, paths);
         if on.is_empty() { return; }
-        for (i, f) in st.files.iter().enumerate() { let k = tkey(project, f); if on.contains(&i) { self.git.unticked.remove(&k); } else { self.git.unticked.insert(k); } }
+        for (i, f) in st.files.iter().enumerate() { self.git.tick(project, f, on.contains(&i)); }
         self.git.history = false;
         self.select(Sel::Git(project.to_string()));
     }
@@ -346,18 +362,18 @@ impl Ui {
 
         // Keep the tick set to files that are still changed, and the pick on one of them.
         let pfx = format!("{project}\0");
-        self.git.unticked.retain(|k| match k.strip_prefix(&pfx) { Some(f) => st.files.iter().any(|x| x == f), None => true });
+        self.git.ticks.retain(|k, _| match k.strip_prefix(&pfx) { Some(f) => st.files.iter().any(|x| x == f), None => true });
         if !self.git.pick.as_ref().is_some_and(|(p, f)| *p == project && st.files.contains(f)) { self.git.pick = None; }
         if self.git.commit.as_ref().is_some_and(|(p, sha)| *p != project || log.as_ref().is_some_and(|l| !l.iter().any(|c| c.sha == *sha))) { self.git.commit = None; }
-        let ticked = |f: &String| !self.git.unticked.contains(&tkey(&project, f));
-        let ticked_all: Vec<String> = st.files.iter().filter(|f| ticked(f)).cloned().collect();
+        let ticked: Vec<usize> = (0..st.files.len()).filter(|&i| self.git.on(&project, &st, i)).collect();
+        let new_out = new_left_out(&st, &ticked);
 
         // The chats behind the ticked files: they fill summary and description while the boxes still hold what the pane put there.
         let mut from: Vec<(String, Option<String>, usize)> = vec![];
         let mut still: Vec<(String, usize)> = vec![];
         for g in &groups {
             let Some(ci) = g.chat else { continue };
-            let k = g.files.iter().filter(|&&i| ticked(&st.files[i])).count();
+            let k = g.files.iter().filter(|&&i| self.git.on(&project, &st, i)).count();
             if k == 0 { continue; }
             from.push((chat_name(ci), chats[ci].0.recap.clone(), k));
             if working(ci) { still.push((chat_name(ci), k)); }
@@ -557,7 +573,7 @@ impl Ui {
         }).flatten();
         let mut changes = |me: &mut Ui, ui: &mut egui::Ui| {
             // The commit box, always on screen.
-            let n = ticked_all.len();
+            let n = ticked.len();
             let push_too = st.upstream && st.behind == 0;
             egui::Panel::bottom(salt.with("commit")).show_separator_line(true).frame(egui::Frame::new().inner_margin(Margin::symmetric(12, 10))).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -567,6 +583,9 @@ impl Ui {
                     let t = match still.as_slice() { [(c, _)] => format!("{c} is still working; its files may change."), many => format!("{} chats are still working; their files may change.", many.len()) };
                     let who = still.iter().map(|(c, k)| format!("{c} ({})", plural(*k, "file"))).collect::<Vec<_>>().join(", ");
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(format!("{who}\nThey may change these files again after you commit. Untick them or wait until they finish"));
+                }
+                if let Some(t) = &new_out {
+                    ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text("Files git doesn't know yet are only committed when you tick them. A new folder counts as one: ticking it takes everything in it");
                 }
                 // The summary, with "Draft" inside the box: a summary written from the ticked files' diff (one small call on the API key); only offered when the helpers are on.
                 let frame = egui::Frame::new().fill(*PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(8);
@@ -580,7 +599,7 @@ impl Ui {
                             if drafting { ui.ctx().request_repaint_after(Duration::from_millis(300)); }
                             if ui.add_enabled_ui(idle && n > 0 && !drafting, |ui| button(ui, if drafting { "Drafting…" } else { "Draft" }, Btn::Ghost, true).on_hover_text("Write the summary from the ticked files' changes (one small call on your API key). You can edit it before committing").on_disabled_hover_text(if n == 0 { "Tick at least one file" } else { "One moment" })).inner.clicked() {
                                 me.git.draft_from = Some(me.git.msg.clone());
-                                me.b.git_draft(&project, ticked_all.clone());
+                                me.b.git_draft(&project, ticked.iter().map(|&i| st.files[i].clone()).collect());
                             }
                         }
                         // A fixed id: Draft coming or going must not take the focus out of the box.
@@ -602,33 +621,33 @@ impl Ui {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let size = Vec2::new(if push_too { ((w - 8.0) / 2.0).floor() } else { w }, 34.0);
                     if ui.add_enabled_ui(ok, |ui| sized_button(ui, &format!("Commit {}", plural(n, "file")), !push_too, size).on_hover_text(format!("Commit the ticked files to {}; the rest stays as it is", st.branch)).on_disabled_hover_text(why)).inner.clicked() {
-                        op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), ticked_all.clone(), st.files.len()));
+                        op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), &st, &ticked));
                     }
                     if push_too && ui.add_enabled_ui(ok, |ui| sized_button(ui, "Commit and push", true, size).on_hover_text(format!("Commit the ticked files to {}, then send it to GitHub (never forced)", st.branch)).on_disabled_hover_text(why)).inner.clicked() {
-                        op = Some(GitOp::CommitPush(Box::new(commit_op(&full_msg(&me.git.msg, &me.git.desc), ticked_all.clone(), st.files.len()))));
+                        op = Some(GitOp::CommitPush(Box::new(commit_op(&full_msg(&me.git.msg, &me.git.desc), &st, &ticked))));
                     }
                 });
-                if enter && ok { op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), ticked_all.clone(), st.files.len())); }
+                if enter && ok { op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), &st, &ticked)); }
             });
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| { egui::ScrollArea::vertical().id_salt(salt.with("check")).auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 12 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    let n = ticked_all.len();
+                    let n = ticked.len();
                     let w = ui.available_width();
                     let mut all = n == st.files.len();
                     ui.horizontal(|ui| { let all_label = if all { "All ticked" } else { "Tick all" }; if ui.checkbox(&mut all, RichText::new(all_label).size(12.0).color(DIM)).on_hover_text("Tick or untick every file").changed() {
-                        for f in &st.files { let k = tkey(&project, f); if all { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
+                        for f in &st.files { me.git.tick(&project, f, all); }
                     } });
                     ui.add_space(4.0);
                             for g in &groups {
                                 let busy_chat = g.chat.is_some_and(working);
                                 // The chat's row: its tick ticks all its files.
                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
-                                let gt = g.files.iter().filter(|&&i| !me.git.unticked.contains(&tkey(&project, &st.files[i]))).count();
+                                let gt = g.files.iter().filter(|&&i| me.git.on(&project, &st, i)).count();
                                 let mut gon = gt == g.files.len();
                                 let cb = Rect::from_min_size(r.min, Vec2::new(22.0, r.height()));
                                 if ui.put(cb, egui::Checkbox::without_text(&mut gon)).on_hover_text("Tick or untick this chat's files").changed() {
-                                    for &i in &g.files { let k = tkey(&project, &st.files[i]); if gon { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
+                                    for &i in &g.files { me.git.tick(&project, &st.files[i], gon); }
                                 }
                                 let p = ui.painter();
                                 let x = cb.right() + 4.0;
@@ -645,20 +664,19 @@ impl Ui {
                                     let o = ui.interact(only_r, salt.with(("only", g.chat)), Sense::click());
                                     ui.painter().text(egui::pos2(r.right() - 4.0, r.center().y), egui::Align2::RIGHT_CENTER, "only these", egui::FontId::proportional(11.5), if o.hovered() { *ACCENT2 } else { *DIM });
                                     if o.on_hover_text("Tick only this chat's files (the summary follows)").clicked() {
-                                        for (i, f) in st.files.iter().enumerate() { let k = tkey(&project, f); if g.files.contains(&i) { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k); } }
+                                        for (i, f) in st.files.iter().enumerate() { me.git.tick(&project, f, g.files.contains(&i)); }
                                     }
                                 }
                                 for &i in &g.files {
                                     let f = &st.files[i];
                                     let fi = info.get(f).cloned().unwrap_or(FileInfo { mark: '?', ..Default::default() });
                                     let open = if split { side.as_ref() == Some(f) } else { me.git.pick.as_ref().is_some_and(|(p, x)| *p == project && x == f) };
-                                    let k = tkey(&project, f);
                                     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, FILE_H), Sense::click());
                                     let row = Rect::from_min_max(egui::pos2(r.left() + 22.0, r.top()), r.max);
                                     if open { ui.painter().rect_filled(row, 5.0, PANEL2); } else if resp.hovered() { ui.painter().rect_filled(row, 5.0, PANEL); }
-                                    let mut on = !me.git.unticked.contains(&k);
+                                    let mut on = me.git.on(&project, &st, i);
                                     let cb = Rect::from_min_size(egui::pos2(row.left() + 4.0, r.top()), Vec2::new(22.0, FILE_H));
-                                    if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() { if on { me.git.unticked.remove(&k); } else { me.git.unticked.insert(k.clone()); } }
+                                    if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() { me.git.tick(&project, f, on); }
                                     mark_icon(ui.painter(), egui::pos2(cb.right() + 9.0, r.center().y), fi.mark);
                                     let x = cb.right() + 22.0;
                                     // Right: +n −n in two columns ("new" for a file git doesn't know yet), then the ▸ when the diff opens under the row.
@@ -703,7 +721,7 @@ impl Ui {
     fn git_apply(&mut self, project: &str, st: &Status, demo: bool, op: Option<GitOp>, go: Option<String>) {
         if let Some(p) = go { self.select(Sel::Git(p)); }
         if let Some(op) = op {
-            if matches!(op, GitOp::Commit(_) | GitOp::CommitPaths(..) | GitOp::CommitPush(_)) { if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
+            if matches!(op, GitOp::Commit(..) | GitOp::CommitPaths(..) | GitOp::CommitPush(_)) { if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
             if !demo { self.b.git_run(project, op); }
         }
     }
@@ -965,6 +983,25 @@ mod tests {
         assert_eq!(block(None, false, "c:/p/src/b.rs"), Some("This"), "no repo");
         let sub = Status { files: v(&["src/a.rs", "app/src/a.rs"]), prefix: "app/".into(), ..Default::default() };
         assert_eq!(files_to_tick(&sub, "C:\\P\\app", &v(&["c:/p/app/src/a.rs"])), [1], "a project in a folder of the repo");
+    }
+
+    #[test]
+    fn new_files_start_unticked_and_the_line_counts_them() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let st = Status { files: v(&["a.rs", "b.rs", "new.rs", "shots/"]), untracked: 2, ..Default::default() };
+        let mut g = GitUi::default();
+        let on = |g: &GitUi| (0..4).filter(|&i| g.on("C:/p", &st, i)).collect::<Vec<_>>();
+        assert_eq!(on(&g), [0, 1]);
+        assert_eq!(new_left_out(&st, &on(&g)).as_deref(), Some("1 new file and 1 new folder aren't ticked"));
+        assert_eq!(commit_op(" m ", &st, &on(&g)), GitOp::Commit("m".into(), vec![]), "every tracked change, nothing new");
+        g.tick("C:/p", "new.rs", true);
+        assert_eq!(new_left_out(&st, &on(&g)).as_deref(), Some("1 new folder isn't ticked"));
+        assert_eq!(commit_op("m", &st, &on(&g)), GitOp::Commit("m".into(), v(&["new.rs"])));
+        g.tick("C:/p", "a.rs", false);
+        assert_eq!(commit_op("m", &st, &on(&g)), GitOp::CommitPaths("m".into(), v(&["b.rs", "new.rs"])));
+        assert_eq!(new_left_out(&st, &[2, 3]), None);
+        let only_new = Status { files: v(&["x", "y"]), untracked: 2, ..Default::default() };
+        assert_eq!(commit_op("m", &only_new, &[0]), GitOp::CommitPaths("m".into(), v(&["x"])), "no tracked change was shown, so none goes in");
     }
 
     #[test]
