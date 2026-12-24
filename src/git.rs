@@ -528,7 +528,21 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
         Ok(())
     };
     let index = lock.copy("commit")?;
-    if !others.is_empty() { step(&index, &RESET, Some(specs(&others)), 60)?; }
+    if !others.is_empty() {
+        step(&index, &RESET, Some(specs(&others)), 60)?;
+        // A file and a folder of one name: putting back the unticked one took the ticked one out. That one is put in again, as it is staged.
+        if !staged.is_empty() {
+            const LIST: [&str; 3] = ["ls-files", "--stage", "-z"];
+            let kept = step(&index, &LIST, None, 60)?;
+            let kept: std::collections::HashSet<&str> = kept.split('\0').filter_map(|r| r.split_once('\t')).map(|r| r.1).collect();
+            let lost: std::collections::HashSet<&str> = staged.iter().copied().filter(|f| !kept.contains(f)).collect();
+            if !lost.is_empty() {
+                let mut a = git(&top, true); a.args(LIST);
+                let back: String = run(a, 60)?.split_terminator('\0').filter(|r| r.split_once('\t').is_some_and(|r| lost.contains(r.1))).map(|r| format!("{r}\0")).collect();
+                step(&index, &["update-index", "-z", "--index-info"], Some(back), 60)?;
+            }
+        }
+    }
     stage(&index)?;
     // The real index for after the commit: these paths as they are committed, what else is staged stays. Ready before it, for `free_index`.
     let after = lock.copy("after")?;
@@ -1021,6 +1035,18 @@ mod tests {
             undo_last(&dir, false).unwrap();
             commit_paths(&dir, "without", &v(&["b.txt"]), &v(&["a.txt", "c.txt"])).unwrap();
             assert_eq!((last(&dir), g(&dir, &["show", ":c.txt"]), g(&dir, &["show", "HEAD:c.txt"]).lines().count()), (v(&["b.txt"]), "newer\n".to_string(), 3), "{flag}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// A folder in the place of a file (or the reverse), staged and ticked, the old one not: git can't have both, and the ticked one goes.
+    #[test]
+    fn a_ticked_file_in_an_unticked_ones_place_goes() {
+        for (old, new) in [("a", "a/b"), ("a/b", "a")] {
+            let (base, dir) = repo_of(&format!("place{}", old.len()), &[old, "z.txt"]);
+            g(&dir, &["rm", "-q", old]); put(&base, new, "another\n"); put(&base, "z.txt", "edited\n"); g(&dir, &["add", "-A"]);
+            commit_paths(&dir, "place", &v(&[new, "z.txt"]), &v(&[old])).unwrap();
+            assert_eq!((g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]).lines().collect::<Vec<_>>(), st(&dir).files), (vec![new, "z.txt"], vec![]), "{old} -> {new}");
             let _ = std::fs::remove_dir_all(&base);
         }
     }
