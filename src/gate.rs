@@ -138,14 +138,14 @@ fn called(cmd: &str) -> Vec<String> {
     let lead = |w: &str| ["if", "for", "do", "else", "call", "start", "cmd", "cmd.exe"].iter().any(|k| w.eq_ignore_ascii_case(k));
     let (mut out, mut seg, mut quoted, mut depth, mut prev) = (vec![], vec![String::new()], false, 0, ' ');
     // (A word that starts with `>` is where the output goes.)
-    let mut end = |seg: &mut Vec<String>| { let w: Vec<String> = std::mem::replace(seg, vec![String::new()]).into_iter().filter(|w| !w.is_empty() && !w.starts_with('>')).collect(); if w.first().is_some_and(|f| lead(f)) { for x in w.iter().filter(|x| x.contains(char::is_whitespace)) { out.extend(called(x)); } out.extend(w); } else { out.extend(w.into_iter().next()); } };
+    let mut end = |seg: &mut Vec<String>| { let w: Vec<String> = std::mem::replace(seg, vec![String::new()]).into_iter().filter(|w| !w.is_empty() && !w.starts_with('>')).collect(); if w.first().is_some_and(|f| lead(f)) { for x in w.iter().filter(|x| x.contains(|c: char| c.is_whitespace() || "&|(<>".contains(c))) { out.extend(called(x)); } out.extend(w); } else { out.extend(w.into_iter().next()); } };
     for c in cmd.chars() {
         let at = seg.len() - 1; // the word being read
         let blank = at == 0 && seg[0].is_empty();
         match c {
             '"' => quoted = !quoted,
             _ if quoted => seg[at].push(c),
-            '^' => {}
+            '^' => continue,
             '@' if blank => {}
             '&' if matches!(prev, '<' | '>') => seg[at].push(c), // `2>&1`
             '&' | '|' => end(&mut seg),
@@ -1027,7 +1027,7 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         for (c, p) in [("%TOOL% --test", "frob"), ("%DIR%\\x\\frob --test", "C:\\Demo\\x\\frob"), ("\"%TOOL%\" --test", "\"frob\""), ("%TOOL%>out.txt", "frob"), ("%ARGS% x", "frob"), ("%QUOTED% --test", "\"frob\""), ("frob%EXT% --test", "frob.cmd"), ("%NOPE% x", "%NOPE%"),
             ("./frob x", "."), ("bin/frob.sh", "bin"), ("frob,x", "frob"), ("@frob x", "frob"), ("fr^ob x", "frob"), ("2>nul frob x", "frob"), ("> nul frob x", "frob"), ("npm test 2>&1 | frob", "frob"), ("npm test&&frob", "frob"), ("(cd x && frob)", "frob"),
             ("call frob x", "frob"), ("cmd /c frob x", "frob"), ("if exist a.txt (npm test) else frob x", "frob"), ("if exist a.txt (frob x)", "frob"), ("\"my frob\" x", "\"my frob\""), ("call \"my frob\" x", "\"my frob\""),
-            ("cmd /c \"frob x\"", "frob"), ("cmd /c \"cd web && frob test\"", "frob"), ("2>&1 frob x", "frob"), ("for /f %i in ('frob x') do echo %i", "frob"), ("`frob` --test", "`frob`"), ("echo \">\"& frob x", "frob")] { assert!(names(c, p, env), "{c}"); }
+            ("cmd /c \"frob x\"", "frob"), ("cmd /c \"cd web && frob test\"", "frob"), ("2>&1 frob x", "frob"), ("for /f %i in ('frob x') do echo %i", "frob"), ("`frob` --test", "`frob`"), ("echo \">\"& frob x", "frob"), ("cmd /c \"cd&&frob\"", "frob"), ("cmd /c \"(frob)\"", "frob"), ("cmd /c 2^>^&1 frob x", "frob")] { assert!(names(c, p, env), "{c}"); }
         // Called by a script of the check, not by the check: the code's fault, also when the check has the word as an argument.
         for (c, p) in [("npm test", "\"\""), ("npm run lint", "lint"), ("npm run lint", "\"lint\""), ("cmd /c \"cd web && npm run lint\"", "lint"), ("npm run check -- %ARGS%", "frob"), ("npm run a(b) frob", "frob"), ("npm test >frob", "frob"), ("frobnicate x", "frob"), ("set PATH=%PATH%;tools&& npm test", "code"), ("", "frob")] { assert!(!names(c, p, env), "{c}"); }
         // A test that only prints the words, or fails by itself, did run.
