@@ -103,19 +103,21 @@ impl Metro {
 
 /// `build_parts` with the pills as wide as a pane of `avail` points allows: the whole map when its pills keep a readable width, else the
 /// columns up to part 2 (now and next) with the edge of what follows, else (many columns) the narrowest pill and the map scrolls.
-/// Finished steps the user unfolded (part 0) come on top: they don't make the pills narrower.
+/// Finished steps the user unfolded or clicked (part 0) come on top: they don't change the other pills' width.
 pub fn build_fit(steps: &[(u32, Vec<u32>)], part: &dyn Fn(u32) -> u8, avail: f32) -> Metro {
     let (gap, margin, peek) = (44.0f32, 4.0f32, 26.0f32);
     let (min, good, max) = (250.0f32, 330.0f32, 440.0f32);
     let base = Geom { pill_h: 30.0, ..Default::default() };
     let geom = |w: f32| Geom { pill_w: w, col_w: w + gap, x0: margin + w / 2.0, ..base };
     let m = build_parts(steps, part, &geom(min));
-    let folded = m.cols.first().is_some_and(|c| c.1 < min);
+    // The folded station's own narrow column; a clicked finished step without needs shares it and makes it a whole pill wide.
+    let narrow = m.cols.iter().filter(|c| c.1 < min).count();
     let count = |to: u8| m.parts.iter().filter(|p| p.0 >= 1 && p.0 <= to).map(|p| p.2 + 1 - p.1).sum::<usize>();
     let (all, near) = (count(3), count(2));
-    let room = avail - 2.0 * margin - if folded { base.fold_w + gap } else { 0.0 };
+    let folded = steps.iter().any(|s| s.0 == FOLD);
+    let room = avail - 2.0 * margin - if narrow > 0 || (folded && all > 0) { base.fold_w + gap } else { 0.0 };
     let fit = |n: usize, rest: f32| (room - rest - (n as f32 - 1.0) * gap) / n as f32;
-    let w = if all == 0 { fit(m.cols.len().max(1), 0.0) }
+    let w = if all == 0 { fit((m.cols.len() - narrow).max(1), 0.0) }
         else if near == 0 || near == all || fit(all, 0.0) >= good { fit(all, 0.0) }
         else { fit(near, gap + peek) };
     build_parts(steps, part, &geom(w.clamp(min, max).floor()))
@@ -606,6 +608,32 @@ mod tests {
         let chain: Vec<(u32, Vec<u32>)> = (1..=20).map(|i| (i, if i == 1 { vec![] } else { vec![i - 1] })).collect();
         let m = build_fit(&chain, &|_| 1, 900.0);
         assert!(m.nodes[0].hit.width() == 250.0 && m.size.x > 900.0);
+    }
+
+    /// The folded station's own narrow column is not a pill column: what is left of the pane is all for the finished step beside it.
+    #[test]
+    fn a_kept_finished_step_gets_the_pane_beside_the_folded_station() {
+        let w = |avail: f32| { let m = build_fit(&[(FOLD, vec![]), (2, vec![FOLD])], &|_| 0, avail); (m.node(2).unwrap().hit.width(), m.size.x) };
+        assert_eq!(w(900.0).0, 440.0);
+        assert_eq!(w(700.0).0, 440.0);
+        assert!(w(500.0).0 > 330.0 && w(500.0).1 <= 500.0, "{:?}", w(500.0));
+        // One without needs stands in the station's column, which is then a whole pill wide.
+        let m = build_fit(&[(FOLD, vec![]), (1, vec![])], &|_| 0, 440.0);
+        assert_eq!((m.cols.len(), m.cols[0].1), (1, 432.0));
+    }
+
+    /// Clicking a finished step without needs keeps it in the folded station's column; the other pills keep their width.
+    #[test]
+    fn a_kept_finished_step_does_not_widen_the_other_pills() {
+        let part = |id: u32| match id { FOLD | 1 => 0, 4 => 1, 9 => 2, _ => 3 };
+        let rest = [(4, vec![FOLD]), (9, vec![4]), (11, vec![9])];
+        let w = |kept: bool, avail: f32| {
+            let mut steps: Vec<(u32, Vec<u32>)> = vec![(FOLD, vec![])];
+            if kept { steps.push((1, vec![])); }
+            steps.extend(rest.iter().cloned());
+            build_fit(&steps, &part, avail).node(4).unwrap().hit.width()
+        };
+        for avail in [800.0, 900.0, 1100.0, 1400.0, 1700.0] { assert_eq!(w(true, avail), w(false, avail), "{avail}"); }
     }
 
     #[test]

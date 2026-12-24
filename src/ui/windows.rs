@@ -1,8 +1,13 @@
 // Toasts and the add-project / rename-project / settings / logs windows.
 use super::*;
 
-/// How far the toasts' stack sits above the window's bottom edge: clear of a chat pane's reply box and its Send bar.
+/// How far the toasts' stack sits above the window's bottom edge: clear of a chat pane's reply box and its Send bar (`toast_bottom`: of one dragged taller too).
 const TOAST_BOTTOM: f32 = 140.0;
+/// The toasts' distance to the window's right edge, and the widest a toast's content gets.
+const TOAST_RIGHT: f32 = 18.0;
+const TOAST_W: f32 = 440.0;
+/// A toast's left and right margin and its border.
+const TOAST_EDGE: f32 = 27.0;
 
 /// The Settings window's content: four theme swatches wide, and tall enough for the whole General tab.
 pub(super) const SET_W: f32 = 568.0;
@@ -63,6 +68,100 @@ pub(super) fn set_seg(ui: &mut egui::Ui, names: [&str; 2], tips: [&str; 2], on: 
     out
 }
 
+/// The toasts in the bottom-right corner, `bottom` above the window's edge, stacked: oldest on top, newest nearest the corner
+/// (mockups/home-tidy.html). (the toast whose Reopen was clicked, where the stack is).
+fn toast_stack(ctx: &egui::Context, toasts: &[Toast], bottom: f32) -> (Option<usize>, egui::Rect) {
+    let mut reopen = None;
+    let r = egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-TOAST_RIGHT, -bottom)).order(egui::Order::Foreground).show(ctx, |ui| {
+        // Each as wide as its text and button (a long text wraps, left of the button), and the area no wider than the widest: it takes the clicks.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let widths: Vec<(f32, f32)> = toasts.iter().map(|t| {
+            let text_w = ui.painter().layout(t.text.clone(), font.clone(), *TEXT, if t.reopen.is_some() { 320.0 } else { TOAST_W - 30.0 }).size().x.ceil() + 1.0;
+            (29.0 + text_w + if t.reopen.is_some() { 9.0 + button_width(ui, "Reopen", false) } else { 0.0 }, text_w)
+        }).collect();
+        ui.set_max_width(widths.iter().map(|w| w.0).fold(0.0, f32::max) + TOAST_EDGE);
+        ui.with_layout(Layout::top_down(Align::Max), |ui| {
+            for (i, t) in toasts.iter().enumerate() {
+                if i > 0 { ui.add_space(8.0); }
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(30, 34, 45, 245)).stroke(Stroke::new(1.0, if t.error { alpha(BAD, 0.5) } else { LINE2 }))
+                    .corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 10, right: 15, top: 8, bottom: 8 })
+                    .shadow(Shadow { offset: [0, 14], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 200) }).show(ui, |ui| {
+                    ui.set_max_width(TOAST_W);
+                    let (w, text_w) = widths[i];
+                    // Not `horizontal`: under the right-aligned stack it would run right to left. Sized, so it never takes the whole height.
+                    ui.allocate_ui_with_layout(Vec2::new(w, if t.reopen.is_some() { 36.0 } else { 20.0 }), Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 9.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                        let (bg, fg, ch) = if t.error { (BAD, Color32::from_rgb(0x2a, 0, 0), "!") } else { (white(0.1), *TEXT, "i") };
+                        ui.painter().circle_filled(r.center(), 10.0, bg);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, bold(11.0), fg);
+                        ui.scope(|ui| { ui.set_max_width(text_w); ui.add(egui::Label::new(RichText::new(&t.text).color(TEXT)).wrap()); });
+                        if t.reopen.is_some() && button(ui, "Reopen", Btn::Normal, false).on_hover_text("Start this chat again where it was").clicked() { reopen = Some(i); }
+                    });
+                });
+            }
+        });
+    });
+    (reopen, r.response.rect)
+}
+
+/// How far above the window's bottom edge (`screen`) the toasts sit. `boxes` = the message boxes on screen.
+fn toast_bottom(screen: egui::Rect, boxes: &[egui::Rect]) -> f32 {
+    let left = screen.right() - TOAST_RIGHT - TOAST_W - TOAST_EDGE;
+    let in_the_way = boxes.iter().filter(|b| b.right() > left && screen.bottom() - b.bottom() < TOAST_BOTTOM);
+    // At least one toast stays in the window above a box that fills it.
+    in_the_way.map(|b| screen.bottom() - b.top() + 12.0).fold(TOAST_BOTTOM, f32::max).min((screen.height() - 90.0).max(TOAST_BOTTOM))
+}
+
+#[cfg(test)]
+mod toast_tests {
+    use super::*;
+    fn toast(text: &str, re: bool) -> Toast { Toast { text: text.into(), error: false, at: Instant::now(), reopen: re.then(|| crate::backend::Reopen { id: "a".into(), name: "a".into(), was: None, cut: false }) } }
+    /// Where the stack is in a 1200 x 800 window (second frame: the first one only measures).
+    fn rect(toasts: &[Toast]) -> egui::Rect {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); }
+        ctx.set_fonts(fonts);
+        let mut out = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0))), ..Default::default() };
+            let mut fo = ctx.run_ui(input, |ui| out = toast_stack(ui.ctx(), toasts, TOAST_BOTTOM).1);
+            fo.textures_delta.clear();
+        }
+        out
+    }
+
+    /// A short toast is a small box in the corner, a long one wraps at 440 px, and the Reopen button makes it only as wide as it needs.
+    #[test]
+    fn a_toast_is_as_wide_as_its_text() {
+        let short = rect(&[toast("Check stopped", false)]);
+        assert!(short.width() > 80.0 && short.width() < 200.0, "{short:?}");
+        assert!((short.right() - 1182.0).abs() < 1.5 && (short.bottom() - 660.0).abs() < 1.5, "{short:?}");
+        let words = "a long message that does not fit on one line ".repeat(5);
+        let long = rect(&[toast(&words, false)]);
+        assert!(long.width() > 400.0 && long.width() < 475.0 && long.height() > short.height() + 20.0, "{long:?}");
+        let (re, re_long) = (rect(&[toast("Closed \"Map\"", true)]), rect(&[toast(&words, true)]));
+        assert!(re.width() > short.width() && re.width() < 280.0 && re.right() < 1183.5, "{re:?}");
+        assert!(re_long.width() < 475.0 && re_long.right() < 1183.5, "{re_long:?}");
+        // Two of them: each its own width, the stack as wide as the wider one.
+        assert!((rect(&[toast("Check stopped", false), toast(&words, false)]).width() - long.width()).abs() < 1.5);
+    }
+
+    /// A message box dragged tall at the window's bottom right pushes the toasts up; one elsewhere, or a low one, doesn't.
+    #[test]
+    fn toasts_stay_off_a_tall_message_box() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let b = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+        assert_eq!(toast_bottom(screen, &[]), TOAST_BOTTOM);
+        assert_eq!(toast_bottom(screen, &[b(300.0, 690.0, 1180.0, 786.0)]), TOAST_BOTTOM);
+        assert!(toast_bottom(screen, &[b(300.0, 340.0, 1180.0, 786.0)]) > 460.0);
+        assert_eq!(toast_bottom(screen, &[b(300.0, 340.0, 700.0, 786.0)]), TOAST_BOTTOM, "a chat on the left");
+        assert_eq!(toast_bottom(screen, &[b(300.0, 100.0, 1180.0, 390.0)]), TOAST_BOTTOM, "the upper of two panes");
+    }
+}
+
 /// At most 3 toasts at a time, newest kept; one with a Reopen button goes only when all of them have one.
 fn trim_toasts(v: &mut Vec<Toast>) { while v.len() > 3 { let i = v.iter().position(|t| t.reopen.is_none()).unwrap_or(0); v.remove(i); } }
 
@@ -85,31 +184,8 @@ impl Ui {
         // Toasts don't move: the next frame they need is the one that drops the oldest.
         let left = self.shown_toasts.iter().map(|t| t.stays().saturating_sub(t.at.elapsed())).min().unwrap_or_default();
         ui.ctx().request_repaint_after(left + Duration::from_millis(20));
-        let mut reopen = None;
-        // Bottom-right corner, above where a chat's reply box sits (mockups/home-tidy.html), stacked: oldest on top, newest nearest the corner.
-        egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -TOAST_BOTTOM)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-            ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                for (i, t) in self.shown_toasts.iter().enumerate() {
-                    if i > 0 { ui.add_space(8.0); }
-                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(30, 34, 45, 245)).stroke(Stroke::new(1.0, if t.error { alpha(BAD, 0.5) } else { LINE2 }))
-                        .corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 10, right: 15, top: 8, bottom: 8 })
-                        .shadow(Shadow { offset: [0, 14], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 200) }).show(ui, |ui| {
-                        ui.set_max_width(440.0);
-                        // Not `horizontal`: under the right-aligned stack it would run right to left. Sized, so it never takes the whole height.
-                        ui.allocate_ui_with_layout(Vec2::new(440.0, if t.reopen.is_some() { 36.0 } else { 20.0 }), Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 9.0;
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                            let (bg, fg, ch) = if t.error { (BAD, Color32::from_rgb(0x2a, 0, 0), "!") } else { (white(0.1), *TEXT, "i") };
-                            ui.painter().circle_filled(r.center(), 10.0, bg);
-                            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, bold(11.0), fg);
-                            // a long one wraps inside the 440 px toast, left of its button
-                            ui.scope(|ui| { if t.reopen.is_some() { ui.set_max_width(320.0); } ui.add(egui::Label::new(RichText::new(&t.text).color(TEXT)).wrap()); });
-                            if t.reopen.is_some() && button(ui, "Reopen", Btn::Normal, false).on_hover_text("Start this chat again where it was").clicked() { reopen = Some(i); }
-                        });
-                    });
-                }
-            });
-        });
+        let bottom = toast_bottom(ui.ctx().content_rect(), &crate::look::open_boxes(ui.ctx()));
+        let (reopen, _) = toast_stack(ui.ctx(), &self.shown_toasts, bottom);
         if let Some(r) = reopen.and_then(|i| self.shown_toasts.remove(i).reopen) { self.b.chat_reopen(&r); }
     }
 
@@ -322,12 +398,12 @@ impl Ui {
             }
         });
         ui.add_space(4.0);
-        set_row(ui, "Text size", "The sidebar's text and rows. Also in the ••• menu, and Ctrl + mouse wheel over the sidebar.", |ui| {
-            use crate::home_layout::{Dims, SCALE_MAX, SCALE_MIN};
-            let sc = self.side_scale_now;
-            if ui.add_enabled_ui(sc < SCALE_MAX - 1e-3, |ui| button(ui, "+", Btn::Normal, false)).inner.on_hover_text("Bigger").clicked() { self.set_side_scale = Some(text_size_step(sc, 1)); }
+        let (sc, mode) = (self.side_scale_now, self.home_mode);
+        set_row(ui, "Text size", if mode == crate::home_layout::Mode::Tree { "The sidebar's text and rows. Also in the ••• menu, and Ctrl + mouse wheel over the sidebar." } else { TEXT_SIZE_OFF }, |ui| {
+            use crate::home_layout::Dims;
+            if ui.add_enabled_ui(text_size_can(sc, 1, mode), |ui| button(ui, "+", Btn::Normal, false)).inner.on_hover_text("Bigger").clicked() { self.set_side_scale = Some(text_size_step(sc, 1)); }
             ui.label(RichText::new(format!("{}%", (Dims::clamp_scale(sc) * 100.0).round() as i32)).size(13.5));
-            if ui.add_enabled_ui(sc > SCALE_MIN + 1e-3, |ui| button(ui, "−", Btn::Normal, false)).inner.on_hover_text("Smaller").clicked() { self.set_side_scale = Some(text_size_step(sc, -1)); }
+            if ui.add_enabled_ui(text_size_can(sc, -1, mode), |ui| button(ui, "−", Btn::Normal, false)).inner.on_hover_text("Smaller").clicked() { self.set_side_scale = Some(text_size_step(sc, -1)); }
         });
 
         set_section(ui, "Chats");

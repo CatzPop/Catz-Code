@@ -480,16 +480,24 @@ fn text_size_step(scale: f32, dir: i32) -> f32 {
     crate::home_layout::Dims::clamp_scale(pct + 0.05 * dir.signum() as f32)
 }
 
-/// ••• › "Text size − 135% +": a menu row whose − and + buttons step the sidebar's size factor by 5 %. The new factor when one was clicked.
-fn text_size_row(ui: &mut egui::Ui, scale: f32) -> Option<f32> {
+const TEXT_SIZE_OFF: &str = "Only the tree has a text size (••• › Group by › Tree)";
+/// Can Text size's − (`dir` -1) or + (1) do anything? Not at the end of the range, and not grouped by status (`Dims`: fixed size there).
+fn text_size_can(scale: f32, dir: i32, mode: crate::home_layout::Mode) -> bool {
     use crate::home_layout::{SCALE_MAX, SCALE_MIN};
-    let row = menu_row(ui, MenuIcon::Text, "Text size", MenuEnd::None).on_hover_text("Size of the sidebar's text and rows. Also: Ctrl + mouse wheel over the sidebar");
+    if mode != crate::home_layout::Mode::Tree { return false; }
+    if dir < 0 { scale > SCALE_MIN + 1e-3 } else { scale < SCALE_MAX - 1e-3 }
+}
+
+/// ••• › "Text size − 135% +": a menu row whose − and + buttons step the sidebar's size factor by 5 %. The new factor when one was clicked.
+fn text_size_row(ui: &mut egui::Ui, scale: f32, mode: crate::home_layout::Mode) -> Option<f32> {
+    let on = mode == crate::home_layout::Mode::Tree;
+    let row = menu_row(ui, MenuIcon::Text, "Text size", MenuEnd::None).on_hover_text(if on { "Size of the sidebar's text and rows. Also: Ctrl + mouse wheel over the sidebar" } else { TEXT_SIZE_OFF });
     let pct = format!("{}%", (crate::home_layout::Dims::clamp_scale(scale) * 100.0).round() as i32);
     let (plus, minus) = (egui::Rect::from_center_size(egui::pos2(row.rect.right() - 19.0, row.rect.center().y), Vec2::splat(28.0)), egui::Rect::from_center_size(egui::pos2(row.rect.right() - 95.0, row.rect.center().y), Vec2::splat(28.0)));
-    ui.painter().text(egui::pos2((plus.left() + minus.right()) / 2.0, row.rect.center().y), egui::Align2::CENTER_CENTER, pct, egui::FontId::proportional(12.5), *TEXT);
+    ui.painter().text(egui::pos2((plus.left() + minus.right()) / 2.0, row.rect.center().y), egui::Align2::CENTER_CENTER, pct, egui::FontId::proportional(12.5), if on { *TEXT } else { alpha(*DIM, 0.35) });
     let mut out = None;
     // Registered after the row, so they get the click (`ui.md`).
-    for (r, dir, ch, ok) in [(minus, -1, "−", scale > SCALE_MIN + 1e-3), (plus, 1, "+", scale < SCALE_MAX - 1e-3)] {
+    for (r, dir, ch, ok) in [(minus, -1, "−", text_size_can(scale, -1, mode)), (plus, 1, "+", text_size_can(scale, 1, mode))] {
         let resp = ui.interact(r, ui.scope_id().with(("text_size", dir)), if ok { Sense::click() } else { Sense::hover() });
         let hot = ok && resp.hovered();
         if hot { ui.painter().rect_filled(r, 7.0, white(0.1)); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -697,7 +705,8 @@ impl Ui {
             // Remember the dragged panel width (double-click = automatic again); written once the drag ends.
             if home.user_w != self.prefs.home_w && !ui.input(|i| i.pointer.any_down()) { self.prefs.home_w = home.user_w; self.prefs.save(); }
             if demo.is_none() && home.state().quiet_folded != self.prefs.quiet_folded { self.prefs.quiet_folded = home.state().quiet_folded; self.prefs.save(); } // "No chats" caption clicked
-            // The sidebar's size (slider in its footer or in the Settings window) and dragged width: saved once nothing is being dragged.
+            // The sidebar's size (••• menu, Settings window, Ctrl + wheel) and dragged width: saved once nothing is being dragged. A wheel turn saves
+            // on every frame it moves: cheap, the writer thread keeps only the latest (`write_later`).
             if let Some(sc) = self.set_side_scale.take() { home.scale = crate::home_layout::Dims::clamp_scale(sc); }
             self.side_scale_now = home.scale;
             if (home.scale != self.prefs.side_scale || home.side_w != self.prefs.side_w) && !ui.input(|i| i.pointer.any_down()) { self.prefs.side_scale = home.scale; self.prefs.side_w = home.side_w; self.prefs.save(); }
@@ -879,7 +888,7 @@ impl Ui {
                 if ui.selectable_label(self.prefs.project.is_none(), "All projects").clicked() { self.prefs.project = None; self.prefs.save(); ui.close(); }
                 for p in &snap.projects { if ui.selectable_label(self.prefs.project.as_deref() == Some(p.path.as_str()), &p.name).clicked() { self.prefs.project = Some(p.path.clone()); self.prefs.save(); ui.close(); } }
             });
-            if let Some(sc) = text_size_row(ui, self.side_scale_now) { self.set_side_scale = Some(sc); }
+            if let Some(sc) = text_size_row(ui, self.side_scale_now, self.home_mode) { self.set_side_scale = Some(sc); }
             ui.add_space(3.0); ui.separator(); ui.add_space(1.0);
             menu_caption(ui, "APP");
             if menu_row(ui, MenuIcon::Gear, "Settings…", MenuEnd::None).on_hover_text("Sound, text size, start with Windows, phone, API key").clicked() { self.open_settings(0); ui.close(); }
@@ -1186,6 +1195,10 @@ mod tests {
         assert!((super::text_size_step(1.33, -1) - 1.30).abs() < 1e-4);
         assert_eq!(super::text_size_step(SCALE_MAX, 1), SCALE_MAX);
         assert_eq!(super::text_size_step(SCALE_MIN, -1), SCALE_MIN);
+        // Grouped by status the chats have one fixed size: nothing to step.
+        let can = |sc: f32| { use crate::home_layout::Mode::*; [(-1, Tree), (1, Tree), (-1, Status), (1, Status)].map(|(d, m)| super::text_size_can(sc, d, m)) };
+        assert_eq!(can(1.35), [true, true, false, false]);
+        assert_eq!((can(SCALE_MIN), can(SCALE_MAX)), ([false, true, false, false], [true, false, false, false]));
         let w = crate::home::wheel_scale;
         assert_eq!(w(1.2, 1.0), 1.2);
         assert_eq!(w(1.2, f32::NAN), 1.2);

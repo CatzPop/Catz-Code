@@ -329,6 +329,12 @@ pub fn popout_button(ui: &mut egui::Ui, docked_out: bool) -> Response {
 /// Tiny inline button (e.g. ↻ inside a header meter), the old compact size.
 pub fn tiny_button(ui: &mut egui::Ui, text: &str) -> Response { button_pad(ui, text, Btn::Normal, true, Vec2::new(7.0, 1.0)) }
 
+/// How wide a `button` of kind Normal is.
+pub fn button_width(ui: &egui::Ui, text: &str, small: bool) -> f32 {
+    let (size, pad) = if small { (12.5, 10.0) } else { (14.0, 14.0) };
+    ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(size), *TEXT).size().x + pad * 2.0
+}
+
 fn button_pad(ui: &mut egui::Ui, text: &str, kind: Btn, small: bool, pad: Vec2) -> Response {
     let font = if matches!(kind, Btn::Primary | Btn::You) { semibold(if small { 12.5 } else { 14.0 }) } else { FontId::proportional(if small { 12.5 } else { 14.0 }) };
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, *TEXT);
@@ -946,9 +952,20 @@ pub fn set_box_heights(ctx: &egui::Context, h: BoxHeights) { ctx.data_mut(|d| d.
 /// The height the user gave box `key` (None = its default rows).
 pub fn box_height(ctx: &egui::Context, key: &str) -> Option<f32> { box_heights(ctx).get(key).copied() }
 
+fn open_boxes_id(ctx: &egui::Context) -> egui::Id { egui::Id::new("look_open_boxes").with(ctx.viewport_id()) }
+/// The text boxes with a `size_grip` drawn so far in this frame of this window (the toasts stay off them).
+pub fn open_boxes(ctx: &egui::Context) -> Vec<Rect> {
+    let now = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<(u64, Vec<Rect>)>(open_boxes_id(ctx))).filter(|b| b.0 == now).map(|b| b.1).unwrap_or_default()
+}
+
 /// Drag strip on the top (`top`) or bottom edge of `edge`: dragging resizes text box `key`, which is `cur` tall now (min..max).
 /// A strip on top grows the box when dragged up (boxes docked at the bottom). Double-click = back to the default height.
 pub fn size_grip(ui: &mut egui::Ui, key: &str, edge: Rect, cur: f32, top: bool, min: f32, max: f32) {
+    let mut open = open_boxes(ui.ctx());
+    open.push(edge);
+    let (id, now) = (open_boxes_id(ui.ctx()), ui.ctx().cumulative_frame_nr());
+    ui.ctx().data_mut(|d| d.insert_temp(id, (now, open)));
     let y = if top { edge.top() } else { edge.bottom() };
     let strip = Rect::from_min_max(Pos2::new(edge.left() + 12.0, y - 4.0), Pos2::new(edge.right() - 12.0, y + 4.0));
     // Under the pane's scope: two open chats both draw a "chat" grip.

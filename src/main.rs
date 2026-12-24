@@ -726,7 +726,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst));
-        if !backend::write_later_flush(std::time::Duration::from_secs(1)) { eprintln!("quit: a settings file was still being written after 1 s"); }
+        if !backend::write_later_flush(backend::SETTINGS_WAIT) { eprintln!("quit: a settings file was still being written after {:?}", backend::SETTINGS_WAIT); }
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) { autoscroll(ctx, raw); drag_script(raw); seq_clock(raw); }

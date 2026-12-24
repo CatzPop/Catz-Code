@@ -361,6 +361,9 @@ impl WriteQueue {
     fn flush(&self, max: Duration) -> bool { !self.moved.wait_timeout_while(self.waiting.lock().unwrap(), max, |w| w.1 || !w.0.is_empty()).unwrap().1.timed_out() }
 }
 static LATER: std::sync::LazyLock<Arc<WriteQueue>> = std::sync::LazyLock::new(|| { let q = Arc::new(WriteQueue::default()); let w = q.clone(); named("file-writer", move || w.run(write_json)); q });
+/// How long quitting waits for the settings files: long, what isn't written then is lost. With the other waits of `shutdown` still under
+/// the 20 s a restarted copy gives this process to end.
+pub const SETTINGS_WAIT: Duration = Duration::from_secs(8);
 /// `write_json` on its own thread, for the UI thread (a flushed write takes 1-6 ms, more on a busy disk). `write_later_flush` before the app ends.
 pub fn write_later(path: PathBuf, v: Value) { LATER.put(path, v); }
 pub fn write_later_flush(max: Duration) -> bool { LATER.flush(max) }
@@ -935,6 +938,19 @@ mod tests {
         assert!(write_later_flush(max));
         assert_eq!(read_json(&f), Some(json!({ "n": 49 })));
         let _ = fs::remove_file(&f);
+    }
+
+    /// Settings changed just before Quit get to the disk although it is so busy that one write takes over a second.
+    #[test]
+    fn quitting_waits_for_a_slow_settings_write() {
+        use super::*;
+        let q = Arc::new(WriteQueue::default());
+        let (tx, done) = channel::<PathBuf>();
+        { let q = q.clone(); std::thread::spawn(move || q.run(|p, _| { std::thread::sleep(Duration::from_millis(700)); let _ = tx.send(p.to_path_buf()); })); }
+        q.put("window".into(), json!(1));
+        q.put("ui-prefs".into(), json!(1));
+        assert!(q.flush(SETTINGS_WAIT));
+        assert_eq!(done.try_iter().count(), 2);
     }
 
     /// Quitting waits for a send behind a slow job, but not past the limit, and not for a worker that is gone.

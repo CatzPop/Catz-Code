@@ -27,8 +27,9 @@ answer Claude from your phone.
 - **Chat tabs:** **Chat**, **Code** (every file the chat wrote or edited, with a diff; the code streams in live
   while Claude types) and **Console** (its shell commands and their output, drawn as a terminal).
 - **Dock:** split, tab and resize panes by dragging, or pop a pane out into its own window.
-- **Terminals:** real terminals (ConPTY) that survive restarts. Chats get a `terminal` MCP server, so the commands
-  they run show up in a terminal you can watch and type into.
+- **Terminals:** real terminals (ConPTY) that survive restarts. Tick "Run commands in a visible terminal" when you
+  start a chat (off by default) and it gets a `terminal` MCP server: its commands run in a terminal you can watch
+  and type into.
 - **Git pane:** changes and history, commit a subset of files (message drafted from the diff if you set an API
   key), push and pull, switch or create branches, and merge in a side worktree with a preview of conflicts.
 - **Linked chats:** let two chats talk to each other, with a message budget so they can't loop forever.
@@ -95,9 +96,14 @@ peers on your tailnet are accepted too, and the pair page shows a second QR code
 
 ## Your data
 App state lives in `~/.claude/dashboard/native/`, and the status-line data in `~/.claude/dashboard/status/`.
-Catz Code sends nothing anywhere itself; everything goes through your own `claude` CLI. The one exception is the
-optional API key: if you add one, the helpers above call the Anthropic API with it directly. The key is stored only
-in `~/.claude/dashboard/native/api-key.json` and never shown in full, logged or sent to the phone.
+Your chats go through your own `claude` CLI. Catz Code has no server, account or telemetry of its own. What it sends
+itself:
+- **Git:** a `git fetch` about every 5 minutes for each project whose branch has a remote, with your own git sign-in.
+  It pushes and pulls only when you ask for it.
+- **Phone alerts**, if you turn them on: a short message to the ntfy address you typed in.
+- **The API key helpers**, if you add a key: they call the Anthropic API with it directly. The key is stored only in
+  `~/.claude/dashboard/native/api-key.json` and never shown in full, logged or sent to the phone.
+- **The phone page**, while the phone server is on: to the devices that open it with your link (see above).
 
 ## Development
 - `cargo check`, `cargo test`
