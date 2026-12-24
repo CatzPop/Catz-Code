@@ -287,7 +287,7 @@ fn turn_cap(heights: &[f32], avail: f32) -> f32 {
 /// focused); under the name, what the chat needs in its own words (`TurnLine::words`; which lines have that row: `turn_heights`). Nothing is drawn (no room taken) when `layout.turns` is empty. A line drops its reason when name + reason don't fit, then cuts the name
 /// with …; the "YOUR TURN" label goes (on every line, so the dots stay in one column) once some line would keep under 70 px for its name.
 /// A click on the name selects the chat (and scrolls the tree to it). With many chats waiting the lines scroll on their own in the top half of
-/// the column (`turn_cap`), so the tree always keeps the other half. Unverified without synthetic input: hover, clicks, the wheel.
+/// the column (`turn_cap`), so the tree always keeps the other half. Unverified without synthetic input: hover, clicks, the wheel, Tab.
 pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
     if layout.turns.is_empty() { return vec![]; }
     let k = layout.k();
@@ -343,7 +343,8 @@ fn turn_rows(ui: &mut Ui, layout: &Layout, st: &mut HomeState, heights: &[f32]) 
         let bsp = if t.kind == TurnKind::Allow { if bsp.hovered() || bsp.has_focus() { bsp.show_tooltip_text(btip); } bsp } else { bsp.on_hover_text(btip) };
         p.rect_filled(br, 6.0 * k, if bsp.hovered() { YOU } else { alpha(YOU, 0.88) });
         p.text(br.center(), Align2::CENTER_CENTER, t.kind.label(), btn_font.clone(), ink);
-        if bsp.clicked() { out.push(t.action()); }
+        // the keyboard reaches lines that are scrolled out of sight: never act on one (Allow!) the user can't see
+        if bsp.clicked() && ui.clip_rect().contains(br.center()) { out.push(t.action()); }
         // name, then "· reason" when both fit (else the name alone, cut with … when it must be)
         let room = br.min.x - 8.0 * k - x;
         let why = format!("· {}", t.reason);
@@ -357,6 +358,8 @@ fn turn_rows(ui: &mut Ui, layout: &Layout, st: &mut HomeState, heights: &[f32]) 
         let tip = format!("{} · {}\n{}{}", t.title, t.project_name, t.reason, if t.tip.is_empty() { String::new() } else { format!("\n{}", t.tip) });
         let nsp = ui.interact(nr, idb.with(("name", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip);
         let wsp = words.then(|| ui.interact(Rect::from_min_max(pos2(r.min.x, r.min.y + TURN_H * k), r.max), idb.with(("words", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip));
+        // Tab moved to this line: bring it into sight
+        if bsp.gained_focus() || nsp.gained_focus() || wsp.as_ref().is_some_and(|w| w.gained_focus()) { ui.scroll_to_rect(r, None); }
         if nsp.clicked() || wsp.is_some_and(|w| w.clicked()) { st.scroll_to = Some(t.chat.clone()); out.push(HomeAction::SelectChat(t.chat.clone())); }
     }
     out
