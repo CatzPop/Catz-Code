@@ -365,6 +365,7 @@ impl Ui {
     pub(super) fn git_project(&self, snap: &Snapshot, p: &str) -> String {
         if !p.is_empty() && snap.git.contains_key(p) { return p.to_string(); }
         let first = |f: &dyn Fn(&Status) -> bool| snap.projects.iter().find(|x| snap.git.get(&x.path).is_some_and(f)).map(|x| x.path.clone());
+        if self.demo.as_deref() == Some("git-ask") { return first(&|s| s.ask).unwrap_or_default(); }
         first(&needs_something).or_else(|| first(&|_| true)).unwrap_or_else(|| p.to_string())
     }
 

@@ -389,6 +389,13 @@ pub(super) fn commits_fact(commits: &[Commit], own: Option<&[String]>) -> Option
         if commits.len() > COMMITS { format!("; and {} more commits", commits.len() - COMMITS) } else { String::new() }))
 }
 
+/// What the reviewer is told where git is off (`trust`): no word about commits must not pass for "nothing was committed".
+pub(super) fn git_off_fact(dir: &str) -> Option<String> {
+    let real = fs::canonicalize(dir).ok()?;
+    if crate::trust::check(&real).is_ok() { return None; }
+    crate::trust::repo_of(&real).map(|_| "The dashboard doesn't run git in this folder until the user says that they trust it, so nothing here can show whether the step's work is committed.".into())
+}
+
 /// What the reviewer is told when the step's own files (`own`) are Roblox Studio code: named `studio/...`, with no such folder in `dir`.
 pub(super) fn studio_fact(own: &[String], dir: &std::path::Path) -> Option<String> {
     let v: Vec<&str> = own.iter().map(String::as_str).filter(|f| *f == "studio" || f.starts_with("studio/")).collect();
@@ -1187,6 +1194,7 @@ impl Backend {
         if let Some(f) = &step.files { facts.push(format!("The step's own files: {}", if f.is_empty() { "none (it edits no files)".to_string() } else { f.join(", ") })); }
         facts.extend(step.files.as_ref().and_then(|f| studio_fact(f, std::path::Path::new(&run))));
         facts.extend(git.as_ref().and_then(|g| commits_fact(&g.commits, step.files.as_deref())));
+        facts.extend(git_off_fact(&run));
         // (The snapshot's count still has the dropped paths in it.)
         let uncommitted = sid.as_ref().and_then(|s| snap.uncommitted.get(s)).map(|n| match (judged, &changes) { (Some((g, _)), Some(ch)) => g.uncommitted(&ch.touched), _ => *n });
         if let Some(n) = uncommitted.filter(|n| *n > 0) { facts.push(format!("{n} of the files it changed are not committed yet.")); }
@@ -2122,6 +2130,9 @@ mod tests {
         crate::trust::tests::only(&[]);
         assert!(new(&[("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "git is off here, so nothing says what the commit holds");
         assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]));
+        assert!(git_off_fact(&dir).is_some());
+        crate::trust::tests::only(&[&d]); assert_eq!(git_off_fact(&dir), None);
+        crate::trust::tests::only(&[]); fs::rename(d.join(".git"), d.join("was-git")).unwrap(); assert_eq!(git_off_fact(&dir), None, "no repo: nothing to say");
         let _ = fs::remove_dir_all(&d);
     }
 
