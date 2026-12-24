@@ -1454,7 +1454,7 @@ mod tests {
         assert_eq!(told_end(on("PR #50"), Some(W::None), 0.0), (L::Ready, on("PR #50")));
         assert_eq!(told_end(W::Reply("x".into()), Some(W::None), 0.0), (L::You, W::Reply("x".into())));
         for (reply, want) in [("It's on hold until you pick one, and so are the PC-load changes.", true), ("That would be posted publicly, so it’s your call.", true), ("**Which one?**\n\nBoth work.", true),
-            ("When you close the window, tell me and I'll stop the server.", true), ("Fixed and committed; all 312 tests pass.", false), ("A restart from the tray picks it up. Nothing is left on this step.", false)] {
+            ("When you close the window, tell me and I'll stop the server.", true), ("The game is open. I'll stop the server when you're done.", false), ("The page is open on the left monitor; when you’re done with it, just close it.", false), ("Fixed and committed; all 312 tests pass.", false), ("A restart from the tray picks it up. Nothing is left on this step.", false)] {
             assert_eq!(sounds_like_ask(reply), want, "{reply}");
         }
         assert!(!sounds_like_ask(&format!("Should I? {}", "It is done. ".repeat(60))), "only the end counts");
@@ -1469,7 +1469,7 @@ mod tests {
         for (user, reply, needs_you) in [
             ("Is the backend slow?", "Boot is 2 s faster now. The antivirus scan is the rest: the board has the options: exclusions, reporting it to Microsoft, or signing the builds. It's on hold until you pick one, and so are the PC-load changes in step 5.7.", true),
             ("Can hot reload work with Play?", "I could add a comment to #2346 that states the goal plainly, says hot reload is blocked too, and asks whether there's an update. That would be posted publicly under your account, so it's your call.", true),
-            ("Open the game for me", "The game is open and the server is running in the background. When you close the window, tell me and I'll stop the server.", true),
+            ("Open the game for me", "The game is open and the server is running in the background. When you close the window, tell me and I'll stop the server.", false),
             ("Fix the thrusters", "The thrusters are fixed and the scene is open in Blender. If the thrusters look right to you, I'm done with them. If not, tell me what to change, such as bigger nozzles or smaller flames.", false),
             ("Make me a render of the ship", "The render is saved in `art/ship.png`. If you want it in the game, tell me and I'll start on that. It would need a lighter version first.", false),
             ("How big is the file?", "154 MB. It also contains your other two models. If you'd rather not share those, tell me and I'll make a version without them.", false),
