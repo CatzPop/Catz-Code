@@ -361,7 +361,7 @@ enum NoAnswer { TakenBack, Begun }
 /// Have the action worker do `work` and wait (blocking, never from a job itself) up to `max` for its result. Work it hasn't begun by then is taken
 /// back. `late` gets a result that comes after the wait was given up.
 fn ask_worker<T, R: Send + 'static>(jobs: &Mutex<Sender<JobFor<T>>>, max: Duration, work: impl FnOnce(&T) -> R + Send + 'static, late: impl FnOnce(&T, R) + Send + 'static) -> Result<R, NoAnswer> {
-    let (tx, rx) = channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(0); // no room: a result is either received here or, once `rx` is gone, handed to `late`
     let taken = Arc::new(AtomicBool::new(false)); // by the job or by the one who gave up, whoever is first
     let mine = taken.clone();
     let _ = jobs.lock().unwrap().send(Box::new(move |t| { if mine.swap(true, Ordering::SeqCst) { return; } if let Err(e) = tx.send(work(t)) { late(t, e.0) } }));
