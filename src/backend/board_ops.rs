@@ -400,7 +400,8 @@ pub(super) fn studio_fact(own: &[String], dir: &std::path::Path) -> Option<Strin
 /// a commit of older edits too). Reading and answering is nothing; what subagents and MCP tools change isn't seen. May run git.
 pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut crate::changes::Repos) -> bool {
     let (mut lines, mut calls): (Vec<Value>, HashMap<String, usize>) = (vec![], HashMap::new());
-    let mut named: Vec<String> = vec![];
+    let (mut named, mut tried): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    let mut commits = false;
     let mut p = crate::code::Parser::default();
     for l in log.lines().filter(|l| ["\"tool_use\"", "\"tool_result\"", "<task-notification"].iter().any(|k| l.contains(k))) {
         let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
@@ -412,20 +413,30 @@ pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut
         if !e["timestamp"].as_str().and_then(crate::util::parse_iso).is_some_and(|t| t > since) { continue; }
         for c in e["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
             let Some(call) = c["tool_use_id"].as_str().and_then(|id| calls.get(id)).map(|i| &lines[*i]) else { continue };
-            // (A command that failed can have changed files before that: `rm a.rs && cargo test`.)
-            if c["is_error"] != true || call["message"]["content"].as_array().into_iter().flatten().any(|c| c["name"].as_str().is_some_and(crate::changes::is_shell)) { crate::changes::add_touched(&mut named, call, dir); }
+            let shell = || call["message"]["content"].as_array().into_iter().flatten().filter(|c| c["name"].as_str().is_some_and(crate::changes::is_shell));
+            // (A command that failed can have changed files before that, `rm a.rs && cargo test`, or was never run: the disk tells.)
+            if c["is_error"] != true { crate::changes::add_touched(&mut named, call, dir); } else if shell().next().is_some() { crate::changes::add_touched(&mut tried, call, dir); }
+            commits |= shell().filter_map(|c| c["input"]["command"].as_str()).any(|c| ["commit", "cherry-pick", "revert"].iter().any(|v| c.contains(v)));
             p.feed(call);
         }
         p.feed(&e);
     }
     // (Named from `dir`; what lies elsewhere has a full path. The board is every chat's to write, and no check is about it.)
-    let here = |v: &[String]| v.iter().any(|f| f != "board.md" && !f.starts_with('/') && !f.contains(':') && !f.starts_with(".."));
+    let inside = |f: &String| f != "board.md" && !f.starts_with('/') && !f.contains(':') && !f.starts_with("..");
+    let here = |v: &[String]| v.iter().any(inside);
     if here(&named) { return true; }
+    tried.retain(inside);
+    let (there, gone): (Vec<String>, Vec<String>) = tried.into_iter().partition(|f| std::path::Path::new(dir).join(f).exists());
+    if there.iter().any(|f| fs::metadata(std::path::Path::new(dir).join(f)).is_ok_and(|m| m.is_file() && crate::util::mtime_ms(&m) > since)) { return true; }
+    if !gone.is_empty() {
+        let specs: Vec<String> = gone.iter().map(|f| format!(":(icase){f}")).collect();
+        if git_read(dir, &["ls-files", "--deleted", "--"].into_iter().chain(specs.iter().map(String::as_str)).collect::<Vec<_>>()).is_some_and(|o| !o.trim().is_empty()) { return true; }
+    }
     p.look(chat, repos, Duration::from_secs(5));
     let mut shell = vec![];
     crate::changes::add_shell_paths(&mut shell, &p.touched, dir);
-    // (git gave no answer on some command: checking once more is cheaper than ticking off work nobody checked.)
-    here(&shell) || p.waits()
+    // (git gave no answer, and there may be a commit: checking once more is cheaper than ticking off work nobody checked.)
+    here(&shell) || (commits && p.waits())
 }
 
 /// When a chat started (ms): `started_at` is set anew each time its process starts again, so the first time in its transcript counts when that is earlier.
@@ -1022,10 +1033,11 @@ impl Backend {
             // (Started afresh during that look: the result is nobody's.)
             let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id) && m.checked_from(id) == from) else { return };
             if outdated {
+                let follow = m.follow_up(id);
                 m.gate_outdated(id, !failed, now_ms());
                 drop(mem);
-                // (Its chat may have ticked it off: nothing after it starts on unchecked work.)
-                self.board_reopen(project, &[id]);
+                // (Its chat may have ticked it off: nothing after it starts on unchecked work. A follow-up in a step that was through leaves it done.)
+                if !follow { self.board_reopen(project, &[id]); }
                 self.board_checks_save();
                 self.board_auto_save();
                 self.toast(format!("Board step {}: its chat changed something while the check ran; it is checked again when the chat is done", sref(id)), false);
@@ -2078,14 +2090,16 @@ mod tests {
         fs::create_dir_all(d.join("src")).unwrap();
         let git = |args: &[&str], at: &str| assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).env("GIT_COMMITTER_DATE", at).current_dir(&d).output().unwrap().status.success(), "{args:?}");
         git(&["init", "-q"], "");
-        for (f, at) in [("a.rs", "05"), ("b.rs", "35")] {
+        for (f, at) in [("a.rs", "05"), ("gone.rs", "06"), ("b.rs", "35")] {
             fs::write(d.join("src").join(f), f).unwrap();
             git(&["add", "."], "");
             git(&["commit", "-q", "-m", &format!("feat: {f}")], &format!("2026-01-05T10:00:{at}Z"));
         }
         let dir = d.to_string_lossy().into_owned();
-        // The check began at second 20.
+        // The check began at second 20; `gone.rs` was deleted, `a.rs` last written before that.
         let since = crate::util::parse_iso("2026-01-05T10:00:20.000Z").unwrap();
+        fs::remove_file(d.join("src/gone.rs")).unwrap();
+        fs::File::options().write(true).open(d.join("src/a.rs")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_millis(since as u64 - 15_000)).unwrap();
         let new = |calls: &[(&str, Value, u32, u32)]| {
             let mut repos = crate::changes::Repos::default();
             repos.projects([dir.clone()]);
@@ -2099,7 +2113,8 @@ mod tests {
         assert!(!new(&[("Write", json!({ "file_path": "D:\\Made up\\note.md" }), 30, 31)]), "elsewhere");
         assert!(new(&[("Edit", file("src\\a.rs"), 30, 31)]));
         assert!(new(&[("Bash", sh("rm src/old.rs"), 30, 31)]));
-        assert!(new(&[("!Bash", sh("rm src/old.rs && cargo test"), 30, 31)]), "it failed after the change");
+        assert!(new(&[("!Bash", sh("rm src/gone.rs && cargo test"), 30, 31)]), "it failed after the change");
+        assert!(!new(&[("!Bash", sh("rm src/a.rs"), 30, 31), ("!Bash", sh("rm src/never.rs"), 32, 33)]), "refused, or nothing to delete");
         assert!(!new(&[("Edit", file("BOARD.md"), 30, 31)]), "the board");
         assert!(new(&[("Edit", file("src\\b.rs"), 4, 5), ("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "a commit of an older edit");
         assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]), "another chat's commit meanwhile");
@@ -2193,6 +2208,7 @@ mod tests {
         *b.snapshot.write().unwrap() = Arc::new(snap);
         { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(three.clone()).or_default(); for id in [1, 2, 3] { m.gate_begin(id, &GateCtx { effort: None, model: None, files: None, command: "x" }, since); } }
         let result = |code: i32| crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(code), tail: "a.txt:1: broke".into(), files: vec!["a.txt".into()] };
+        // (Step 2 was ticked off by its own chat.)
         for (id, code) in [(1, 1), (2, 0), (3, 0)] { b.board_gate_result_n(&three, id, "x", result(code), None, None, None); }
         for id in [1, 2] { let g = gate(&three, id).unwrap(); assert!(g.phase == P::Fixing && g.result.is_none() && (g.attempt.fixes, g.attempt.asks) == (0, 0) && !ticked(&three, id), "{id}: {g:?}"); }
         assert!(b.board_mem.lock().unwrap()[&three].saved_look().worked == [1, 2]);
