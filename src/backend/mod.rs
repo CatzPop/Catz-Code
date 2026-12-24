@@ -1460,7 +1460,7 @@ mod tests {
         assert!(!sounds_like_ask(&format!("Should I? {}", "It is done. ".repeat(60))), "only the end counts");
     }
 
-    /// Spends tokens (nine small Sonnet calls on the saved key, about a cent or two; ask first): `cargo test second_look_live -- --ignored --nocapture`.
+    /// Spends tokens (ten small Sonnet calls on the saved key, about a cent or two; ask first): `cargo test second_look_live -- --ignored --nocapture`.
     /// Endings of real chats (2026-12-19/22), shortened, with what the user should see.
     #[test]
     #[ignore]
@@ -1470,6 +1470,7 @@ mod tests {
             ("Is the backend slow?", "Boot is 2 s faster now. The antivirus scan is the rest: the board has the options: exclusions, reporting it to Microsoft, or signing the builds. It's on hold until you pick one, and so are the PC-load changes in step 5.7.", true),
             ("Can hot reload work with Play?", "I could add a comment to #2346 that states the goal plainly, says hot reload is blocked too, and asks whether there's an update. That would be posted publicly under your account, so it's your call.", true),
             ("Open the game for me", "The game is open and the server is running in the background. When you close the window, tell me and I'll stop the server.", false),
+            ("Import my orders", "I opened the shop's login page. Sign in and tell me when you're done, then I'll run the import.", true),
             ("Fix the thrusters", "The thrusters are fixed and the scene is open in Blender. If the thrusters look right to you, I'm done with them. If not, tell me what to change, such as bigger nozzles or smaller flames.", false),
             ("Make me a render of the ship", "The render is saved in `art/ship.png`. If you want it in the game, tell me and I'll start on that. It would need a lighter version first.", false),
             ("How big is the file?", "154 MB. It also contains your other two models. If you'd rather not share those, tell me and I'll make a version without them.", false),
