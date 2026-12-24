@@ -301,7 +301,8 @@ fn git_read(dir: &str, args: &[&str]) -> Option<String> {
     let mut c = std::process::Command::new("git");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     let no_fetch = crate::git::NO_LAZY_FETCH;
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env(no_fetch.0, no_fetch.1).args(crate::git::SAFE).args(["--no-optional-locks", "-c", "core.quotePath=false"]).args(args);
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env(no_fetch.0, no_fetch.1).args(crate::git::SAFE).args(["--no-optional-locks", "-c", "core.quotePath=false"]);
+    crate::git::with_args(&mut c, std::path::Path::new(dir), args);
     match run_timeout(c, None, crate::git::limit(30)) { Some((true, out, _)) => Some(String::from_utf8_lossy(&out).into_owned()), _ => None }
 }
 /// The state of `dir`, every untracked file by its own name (a new folder's ignored files, and paths that never existed, must not pass for

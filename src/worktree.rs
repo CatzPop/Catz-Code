@@ -37,9 +37,10 @@ fn limit(args: &[&str]) -> u64 {
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> { git_within(dir, args, limit(args)) }
 fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, String), String> {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(SAFE).args(["-c", "core.quotepath=off"]).args(args)
+    c.arg("-C").arg(dir).args(SAFE).args(["-c", "core.quotepath=off"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
         .env("GIT_OPTIONAL_LOCKS", "0"); // a `status` that is stopped must not leave an index.lock behind
+    crate::git::with_args(&mut c, dir, args);
     if args.first() == Some(&"merge") { crate::git::hush_modules(&mut c, dir); }
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }

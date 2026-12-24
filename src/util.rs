@@ -407,7 +407,7 @@ pub fn git_branch_ttl(dir: &str, ttl: std::time::Duration) -> Option<String> {
 
 /// The git dir that the text of the `.git` file in `d` names (`gitdir: <path>`: a worktree, a submodule). None = none, or it lies on a network
 /// path or device that `d` itself isn't on: Windows signs in with the user's account to any host whose path is opened, and the file may be somebody else's.
-fn git_file_dir(d: &Path, text: &str) -> Option<PathBuf> {
+pub(crate) fn git_file_dir(d: &Path, text: &str) -> Option<PathBuf> {
     use std::path::{Component, Prefix};
     let to = d.join(text.trim().strip_prefix("gitdir:")?.trim()); // (`join` takes a full path as it is)
     // The share a path is on, lower case; "" = a drive of this PC.
@@ -420,7 +420,8 @@ fn git_file_dir(d: &Path, text: &str) -> Option<PathBuf> {
         },
         _ => if p.to_string_lossy().starts_with(['/', '\\']) { None } else { Some(String::new()) },
     };
-    share(&to).filter(|s| s.is_empty() || share(d).as_ref() == Some(s)).map(|_| to)
+    // (`d` can be on a network drive with a letter: its real path names the share.)
+    share(&to).filter(|s| s.is_empty() || share(d).as_ref() == Some(s) || fs::canonicalize(d).is_ok_and(|d| share(&d).as_ref() == Some(s))).map(|_| to)
 }
 
 /// Current git branch of the repo that holds `dir`, read straight from .git/HEAD (no git process).

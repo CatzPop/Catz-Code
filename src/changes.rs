@@ -491,7 +491,7 @@ fn worktrees(root: &str) -> Vec<PathBuf> {
     let read = |p: PathBuf| std::fs::read_to_string(p).ok().map(|t| t.trim().to_string());
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     // (`join` takes a full path as it is.)
-    let pointed = |dir: &Path| Some(dir.join(read(dir.join(".git"))?.strip_prefix("gitdir:")?.trim()));
+    let pointed = |dir: &Path| crate::util::git_file_dir(dir, &read(dir.join(".git"))?);
     let git = pointed(Path::new(root)).unwrap_or_else(|| Path::new(root).join(".git"));
     let common = read(git.join("commondir")).map_or(git.clone(), |c| git.join(c));
     let main = real(&common).filter(|c| c.file_name().is_some_and(|n| n == ".git")).and_then(|c| Some(c.parent()?.to_path_buf()));
@@ -725,7 +725,9 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     let specs: Vec<String> = paths.iter().map(|p| format!(":(icase,literal){p}")).collect();
     let run = |args: &[&str]| -> Result<String, String> {
         let mut c = Command::new("git");
-        c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE).args(args).arg("--").args(&specs);
+        c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE);
+        crate::git::with_args(&mut c, Path::new(root), args);
+        c.arg("--").args(&specs);
         #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
         match crate::util::run_timeout(c, None, DIFF_SECS) {
             Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
