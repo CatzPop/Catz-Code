@@ -679,14 +679,18 @@ impl Backend {
         prof.done("console", &format!("chats={} read={}KB changed={n_changed} poke={changed}", kept.len(), n_read >> 10));
     }
 
-    /// Refresh `code_out`: the code edits of live and recent (24 h) chats, from their transcripts. Own thread: reads files (only
-    /// what each transcript gained since the last pass).
+    /// Refresh `code_out`: the code edits of live and recent (24 h) chats, from their transcripts, and what their shell commands changed
+    /// (`Parser::look`). Own thread: reads files (only what each transcript gained since the last pass) and runs git.
     pub(super) fn code_tick(&self) {
         let snap = self.snapshot.read().unwrap().clone();
         let now = now_ms();
         let mut ids: Vec<(&String, f64)> = snap.sessions.iter().filter(|s| s.live || s.last_ts.max(s.started_at) > now - 24.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at))).collect();
         ids.sort_by(|a, b| b.1.total_cmp(&a.1));
-        ids.truncate(24);
+        ids.truncate(40); // as `changes_tick`, which takes the shell's files from here
+        static REPOS: std::sync::LazyLock<Mutex<crate::changes::Repos>> = std::sync::LazyLock::new(Default::default);
+        let mut repos = REPOS.lock().unwrap();
+        // After a start git can take long on a cold disk: what the log has shows at once, the rest comes with the next passes.
+        let (from, budget) = (Instant::now(), Duration::from_secs(1));
         let mut parsed = std::mem::take(&mut *self.code_parsed.lock().unwrap());
         let mut out: HashMap<String, Arc<Vec<crate::code::Edit>>> = HashMap::new();
         let mut kept: HashSet<String> = HashSet::new();
@@ -697,6 +701,7 @@ impl Backend {
             let st = parsed.entry(id.clone()).or_default();
             let mut changed = false;
             st.update(&path, "", 8 * 1024 * 1024, |p: &mut crate::code::Parser, text| { changed |= p.feed_jsonl(text); });
+            changed |= st.p.look(&mut repos, budget.saturating_sub(from.elapsed()));
             if changed { st.p.trim(); }
             if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); }
         }
@@ -737,7 +742,7 @@ impl Backend {
         true
     }
 
-    /// Refresh `changes_out`: the files each live or recent (24 h) chat touched, from its transcript. Own thread: reads files.
+    /// Refresh `changes_out`: the files each live or recent (24 h) chat touched, from its transcript and `code_out`. Own thread: reads files.
     pub(super) fn changes_tick(&self) {
         let snap = self.snapshot.read().unwrap().clone();
         let now = now_ms();
@@ -746,6 +751,7 @@ impl Backend {
         chats.truncate(40);
         let mut parsed = std::mem::take(&mut *self.changes_parsed.lock().unwrap());
         let mut out: HashMap<String, ChatChanges> = HashMap::new();
+        let code = self.code_out.lock().unwrap().1.clone();
         let mut kept: HashSet<String> = HashSet::new();
         for s in chats {
             if self.quitting.load(Ordering::Relaxed) { return; }
@@ -757,6 +763,8 @@ impl Backend {
             let st = parsed.entry(s.session_id.clone()).or_default();
             // Paths are named from the root: another root reads the transcript again.
             st.update(&path, &root, 8 * 1024 * 1024, |touched: &mut Vec<String>, text| { crate::changes::add_touched_jsonl(touched, text, &root); });
+            // (Kept in `p`: the edit list drops its oldest.)
+            if let Some(edits) = code.get(&s.session_id) { crate::changes::add_shell_edits(&mut st.p, edits, &root); }
             if st.p.is_empty() { continue; }
             let files = s.board_step.filter(|_| !s.board_gone).and_then(|id| snap.boards.iter().find(|(p, _)| same_path(p, &project)).and_then(|(_, b)| b.steps.iter().find(|st| st.id == id)).and_then(|st| st.files.clone()));
             out.insert(s.session_id.clone(), chat_changes(st.p.clone(), files.as_deref()));

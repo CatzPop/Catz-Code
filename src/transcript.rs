@@ -107,7 +107,7 @@ pub fn tool_cat(text: &str) -> ToolCat {
 /// Running totals for a whole transcript, fed only the bytes appended since last time.
 /// `full` = the totals when the whole file was last read; `reading` = `st` is past them but not at the end yet.
 #[derive(Default)]
-struct StatsAcc { offset: u64, seen: HashSet<String>, read: HashSet<String>, changed: HashSet<String>, st: Stats, full: Stats, reading: bool, used: Option<std::time::Instant> }
+struct StatsAcc { offset: u64, seen: HashSet<String>, shells: crate::changes::Shells, read: HashSet<String>, changed: HashSet<String>, st: Stats, full: Stats, reading: bool, used: Option<std::time::Instant> }
 
 /// The background commands and monitors a chat started that haven't reported back yet, followed through the whole transcript and fed only
 /// the bytes appended since last time. (Counted from the summary's 256 KB tail, a job was forgotten as soon as one screenshot came
@@ -229,6 +229,8 @@ impl StatsAcc {
                 let arr = m["content"].as_array();
                 let mut counted = false;
                 for c in arr.into_iter().flatten() {
+                    // The files a shell command changed count too, as far as its own log line has them.
+                    for f in self.shells.result(e, c).into_iter().flat_map(|r| r.files) { self.changed.insert(f.path.to_lowercase().replace('\\', "/")); self.st.files_changed = self.changed.len(); }
                     if vstr(c, "type") == Some("text") && !is_noise(vstr(c, "text").unwrap_or("")) { self.add(FeedKind::User, "", ts, None); counted = true; }
                 }
                 // An image-only message is still a message from you.
@@ -241,6 +243,7 @@ impl StatsAcc {
                         Some("tool_use") => {
                             let id = vstr(c, "id").unwrap_or("");
                             if !id.is_empty() && !self.seen.insert(id.to_string()) { continue; }
+                            self.shells.call(e, c);
                             let d = describe_tool(vstr(c, "name").unwrap_or("?"), &c["input"]);
                             // Which file it touched (Roblox Studio tools call it target_file).
                             let file = ["file_path", "notebook_path", "target_file", "path"].iter().find_map(|k| vstr(&c["input"], k)).filter(|f| !f.is_empty());
