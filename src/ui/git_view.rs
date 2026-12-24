@@ -953,9 +953,9 @@ impl Ui {
             if !st.prefix.is_empty() { ui.label(RichText::new(format!("Its git repository is the larger one that holds {}", st.prefix)).size(12.5).color(DIM)); }
             if !st.branch.is_empty() { ui.label(RichText::new(format!("Branch {}", st.branch)).size(12.5).color(DIM)); }
             ui.add_space(8.0);
-            ui.label(RichText::new("The settings in a project's .git folder can start programs on this PC, so the dashboard doesn't run git here yet: no changes, diffs or branches, and no worktrees for board steps.").size(13.0).color(DIM));
+            ui.label(RichText::new("The settings in a project's .git folder can start programs on this PC, so the dashboard doesn't run git here yet: no changes, diffs or branches, and no worktrees for board steps. The checks of its board wait too: each is a command written in its BOARD.md, and runs by itself once you say yes.").size(13.0).color(DIM));
             ui.add_space(4.0);
-            ui.label(RichText::new("Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else with a .git folder in it, look at .git/config first.").size(13.0).color(DIM));
+            ui.label(RichText::new("Yes, if you made it. If it came from somebody else, look first at the Check: lines in its BOARD.md (a clone brings them along), and when it came with a .git folder, as in a zip, at .git/config.").size(13.0).color(DIM));
             ui.add_space(12.0);
             if button(ui, "I trust this folder", Btn::Primary, true).clicked() { self.b.trust_folder(project, project); }
         }); });

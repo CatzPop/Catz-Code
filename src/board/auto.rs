@@ -840,16 +840,16 @@ impl AutoMem {
     }
     /// The steps whose check, review or wait a restart cut short (`RESTARTED`) and whose chat has finished: they go on by themselves, with the
     /// fix rounds they had left. Not one set back to "to do", nor a [x] one that was cut short over `RESTART_DONE_MS` ago (a fix prompt would
-    /// go to a chat long done with). On a `Checks: shared` board the steps with a command are `requeue_restarted`'s. Call it before
+    /// go to a chat long done with), but for a check that still waits for the user's yes to the folder, however long that takes. On a `Checks: shared` board the steps with a command are `requeue_restarted`'s. Call it before
     /// `gate_look`, which has the chats it saw working itself.
     /// - A step whose last check failed waits on while another chat works in the project: it may have been waiting for just that one (`Waiting`).
     /// - After a crash a command goes again `RESTART_TRIES` times at most: one that brings the app down with it would else do so for ever.
     ///   (One that has to wait first, `solo_waits`, uses up its try when it begins.)
     pub fn restarted_again(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, judge: bool, now: f64) -> Vec<GateAct> {
         if !b.errors.is_empty() { return vec![]; }
-        let (mut acts, waits) = (vec![], self.solo_waits());
+        let (mut acts, waits, untrusted) = (vec![], self.solo_waits(), self.untrusted);
         for s in b.steps.iter().filter(|s| s.status != Status::Todo && chats.get(&s.id) == Some(&ChatState::Finished) && !self.worked.contains(&s.id)) {
-            let Some(g) = self.gates.get_mut(&s.id).filter(|g| matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && (s.status != Status::Done || now - g.at < RESTART_DONE_MS)) else { continue };
+            let Some(g) = self.gates.get_mut(&s.id).filter(|g| matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED) && (s.status != Status::Done || now - g.at < RESTART_DONE_MS || untrusted && b.check_for(s.id).is_some())) else { continue };
             match b.check_for(s.id) {
                 Some(_) if b.shared_checks || g.attempt.restarts >= RESTART_TRIES => {}
                 Some(_) if self.siblings_busy && g.result.as_ref().is_some_and(|r| !r.passed()) => g.phase = CheckPhase::Waiting,
@@ -2033,6 +2033,15 @@ mod shared_tests {
         assert!(!auto_step(&mut m2, &b, &t, true, None, false, 200e3).is_empty(), "starts go on");
         m.untrusted = false;
         assert_eq!(m.next_solo(&b, &none, 3.0), Some((1, "cargo test".into())));
+        // A restart days later, on a step its chat ticked off: the check still waits for the yes. (Trusted: that long ago is over.)
+        let done = parse(&format!("# Board: t\n{one}").replace("[~]", "[x]"));
+        let fin = std::collections::HashMap::from([(1, ChatState::Finished)]);
+        m.gate_pause(1, RESTARTED, 0.0);
+        let late = RESTART_DONE_MS * 3.0;
+        assert!(m.clone().restarted_again(&done, &fin, true, late).is_empty());
+        m.untrusted = true;
+        let again = m.restarted_again(&done, &fin, true, late);
+        assert!(again == [GateAct::Check { id: 1, command: "cargo test".into() }] && !m.solo_ask(1, &ctx("cargo test"), late) && phase(&m, 1) == CheckPhase::Queued);
         let b = parse(&format!("# Board: t\nChecks: shared\n{one}"));
         let mut m = AutoMem { untrusted: true, ..Default::default() };
         m.gate_queue(1, &ctx("cargo test"), 1.0);

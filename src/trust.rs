@@ -64,7 +64,7 @@ fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
 /// May git run in `dir`? Yes in a trusted folder and in the folders in it, but not in a repo of its own in there, unless that is a worktree git made for
 /// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
 pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
-/// Does `dir` wait for the user's yes? Where there is no repo nobody asks (the Git pane has nothing to show), so nothing waits there.
+/// Does `dir` wait for the user's yes? Where there is no repo nobody asks (the Git pane has nothing to show), so nothing waits there: a board's checks run in a folder without git, as ever.
 pub(crate) fn asks(dir: &Path) -> bool { check(dir).is_err() && std::fs::canonicalize(dir).is_ok_and(|d| repo_of(&d).is_some()) }
 /// Did the user say yes to this very folder, with the Git pane's button for a repo inside a trusted one (`git::links`)?
 pub(crate) fn granted(dir: &Path) -> bool { list().is_some_and(|l| std::fs::canonicalize(dir).is_ok_and(|d| l.contains(&d))) }
