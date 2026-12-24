@@ -384,7 +384,7 @@ pub(crate) fn demo_git_info(files: &[String]) -> HashMap<String, crate::git::Fil
             "readme.md" => ('D', 0, 31),
             _ => ('M', (i as u32 * 17) % 90 + 3, (i as u32 * 7) % 21),
         };
-        (f.clone(), crate::git::FileInfo { mark, add, del })
+        (f.clone(), crate::git::FileInfo { mark, add, del, files: if f == "docs/" { 12 } else { 0 } })
     }).collect()
 }
 

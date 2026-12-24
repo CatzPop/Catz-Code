@@ -7,7 +7,7 @@ use crate::git;
 
 /// What the Git pane's buttons ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change to tracked files and the untracked paths `new`; `out` = the untracked ones left unticked */ Commit { msg: String, new: Vec<String>, out: Vec<String> }, /** commit only these paths (`git::Status.files` form) */ CommitPaths(String, Vec<String>), /** undo the last commit, keep its changes (never a pushed one) */ Undo,
+pub enum GitOp { Fetch, Push, Pull, Merge, /** commit every change to tracked files and the new paths `new`; `out` = the untracked ones left unticked */ Commit { msg: String, new: Vec<String>, out: Vec<String> }, /** commit only these paths (`git::Status.files` form); `out` = the ones left unticked */ CommitPaths { msg: String, paths: Vec<String>, out: Vec<String> }, /** undo the last commit, keep its changes (never a pushed one) */ Undo,
     /** switch to this branch (`git::Branch.name`; `remote` = only on the remote, becomes a local one) */ Switch(String, bool), /** start a new branch here and switch to it */ NewBranch(String),
     /** merge branch `from` into `into` (in a side copy unless `into` is the current branch), push `into` after when `push` */ MergeInto { from: String, into: String, push: bool },
     /** this commit (`Commit` / `CommitPaths`), then push when it worked */ CommitPush(Box<GitOp>) }
@@ -84,7 +84,8 @@ impl Backend {
 
     fn git_status_of(&self, project: &str) -> Option<git::Status> {
         let repo = self.git_repo(project)?;
-        let s = git::status(project, &repo);
+        let mut s = git::status(project, &repo);
+        if let Some(s) = &mut s { if s.files.iter().any(|f| f.ends_with('/')) { git::split_folders(project, s, &chat_files(&self.snapshot.read().unwrap().clone(), project)); } }
         if s.is_none() { self.git_repos.lock().unwrap().remove(project); }
         s
     }
@@ -295,7 +296,7 @@ impl Backend {
     /// Run one of the Git pane's actions on a project's repo, off the UI thread; the result comes back as a toast. One at a time per project.
     pub fn git_run(&self, project: &str, op: GitOp) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
-        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit { .. } | GitOp::CommitPaths(..) | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
+        let label = match &op { GitOp::Fetch => "Fetching…", GitOp::Push => "Pushing…", GitOp::Pull => "Pulling…", GitOp::Merge => "Merging…", GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_) => "Committing…", GitOp::Undo => "Undoing…", GitOp::Switch(..) => "Switching…", GitOp::NewBranch(_) => "Making the branch…", GitOp::MergeInto { .. } => "Merging…" };
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), label); }
         self.wake();
         let (me, p) = (self.arc(), project.to_string());
@@ -316,13 +317,26 @@ fn git_exec(me: &Backend, p: &str, op: &GitOp) -> Result<String, String> {
         GitOp::Pull => git::pull(p).map(|_| "Pulled".into()),
         GitOp::Merge => git::merge(p).map(|_| "Merged".into()),
         GitOp::Commit { msg, new, out } => git::commit_tracked(p, msg, new, out).map(|l| format!("Committed {l}")),
-        GitOp::CommitPaths(msg, paths) => git::commit_paths(p, msg, paths).map(|l| format!("Committed {l}")),
+        GitOp::CommitPaths { msg, paths, out } => git::commit_paths(p, msg, paths, out).map(|l| format!("Committed {l}")),
         GitOp::CommitPush(c) => { let done = git_exec(me, p, c)?; git::push(p).map(|_| format!("{done} and pushed it")).map_err(|e| format!("{done}, but the push failed: {}", e.lines().next().unwrap_or(""))) }
         GitOp::Switch(name, remote) => git::switch(p, name, *remote).map(|_| format!("Switched to {}", if *remote { name.split_once('/').map_or(name.as_str(), |x| x.1) } else { name })),
         GitOp::NewBranch(name) => git::new_branch(p, name).map(|_| format!("Made branch {} and switched to it", name.trim())),
         GitOp::MergeInto { from, into, push } => { let cur = me.git_out.lock().unwrap().1.get(p).map(|s| s.branch.clone()).unwrap_or_default(); git::merge_branch(p, from, into, &cur, *push) }
         GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(p).is_none_or(|s| s.upstream); git::undo_last(p, up).map(|s| format!("Undid \"{s}\"; its changes are back in the list")) }
     }
+}
+
+/// Every path the chats that work in `project`'s folder touched or edited (relative to it, any case; others are left out).
+fn chat_files(snap: &Snapshot, project: &str) -> Vec<String> {
+    let mut out = vec![];
+    for s in &snap.sessions {
+        if project_key(&snap.projects, &s.cwd).as_deref() != Some(project) || chat_worktree(project, &s.cwd, s.board_step).is_some() { continue; }
+        if let Some(c) = snap.changes.get(&s.session_id) { out.extend(c.touched.iter().cloned()); }
+        for e in snap.code.get(&s.session_id).into_iter().flat_map(|v| v.iter()) { out.push(crate::code::short_path(&e.path, project)); }
+    }
+    out.retain(|p| !p.starts_with('/') && !p.contains(':'));
+    out.sort(); out.dedup();
+    out
 }
 
 /// How many of the files each chat touched are still uncommitted in its project's repo (chats with none are left out).

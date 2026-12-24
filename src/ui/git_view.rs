@@ -17,7 +17,7 @@ use egui::Rect;
 
 #[derive(Default)]
 pub struct GitUi {
-    /// Files the user ticked or unticked (`tkey`). Without a choice a changed file is ticked and a new (untracked) one isn't.
+    /// Files the user ticked or unticked (`tkey`). Without a choice a changed file is ticked and a new one (untracked, or only staged) isn't.
     ticks: HashMap<String, bool>,
     /// The file whose diff shows (beside the list, or dropped open under it): (project, path as in `Status.files`). None = all closed.
     pick: Option<(String, String)>,
@@ -84,11 +84,22 @@ fn sync_step(st: &Status) -> Option<(String, GitOp, &'static str)> {
 }
 fn plural(n: usize, one: &str) -> String { format!("{n} {one}{}", if n == 1 { "" } else { "s" }) }
 
+/// How many files these entries of `st.files` are: a new folder counts what is in it (once that is read).
+fn file_count(st: &Status, info: &HashMap<String, FileInfo>, on: &[usize]) -> usize { on.iter().map(|&i| info.get(&st.files[i]).map_or(1, |f| f.files.max(1) as usize)).sum() }
+
+/// The changed files by the chat that touched them (`changes::group_files`). A new folder is a chat's only when the chat touched the folder
+/// itself: the files a chat wrote in it have entries of their own (`git::split_folders`), the folder's entry is what else is in there.
+fn groups_of(st: &Status, touched: &[&[String]]) -> Vec<crate::changes::Group> {
+    if !st.files.iter().any(|f| f.ends_with('/')) { return crate::changes::group_files(&st.files, &st.prefix, touched); }
+    let names: Vec<String> = st.files.iter().map(|f| f.trim_end_matches('/').to_string()).collect();
+    crate::changes::group_files(&names, &st.prefix, touched)
+}
+
 /// Which of the repo's changed files (indexes into `st.files`) are `paths`: full paths, or relative to `project`, in any case and with
-/// either slash. A path outside the project matches nothing.
+/// either slash. A path outside the project matches nothing, nor does one that has no entry of its own (yet) in a new folder.
 pub(super) fn files_to_tick(st: &Status, project: &str, paths: &[String]) -> Vec<usize> {
     let rel: Vec<String> = paths.iter().map(|p| crate::code::short_path(p, project).to_lowercase()).collect();
-    crate::changes::group_files(&st.files, &st.prefix, &[&rel]).into_iter().find(|g| g.chat == Some(0)).map(|g| g.files).unwrap_or_default()
+    groups_of(st, &[&rel]).into_iter().find(|g| g.chat == Some(0)).map(|g| g.files).unwrap_or_default()
 }
 
 /// Why the files a chat changed can't be committed from its feed (None = they can). `st` = the git status of the chat's project `project`,
@@ -97,19 +108,20 @@ pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, p
     match st {
         _ if worktree => Some("This chat works in its own git worktree, which the Git pane doesn't show"),
         None => Some("This chat's folder is not in a git repository"),
+        Some(st) if files_to_tick(st, project, paths).is_empty() && paths.iter().any(|p| st.dirty(&crate::code::short_path(p, project).to_lowercase())) => Some("These files are in a new folder and git hasn't listed them. Try again in a moment, or tick the folder in the Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() => Some("Nothing to commit: none of these files has changes any more"),
         Some(_) => None,
     }
 }
 
-/// The commit a "Commit" click asks for (`on` = the ticked indexes of `st.files`): when every tracked file is ticked, all their changes
-/// (also renames) and the ticked new files; else exactly the ticked paths.
+/// The commit a "Commit" click asks for (`on` = the ticked indexes of `st.files`): when everything git tracks is ticked, staged new files too,
+/// all those changes (also renames, a merge) and the ticked untracked files; else exactly the ticked paths.
 fn commit_op(msg: &str, st: &Status, on: &[usize]) -> GitOp {
     let msg = msg.trim().to_string();
-    if on.iter().filter(|&&i| !st.is_new(i)).count() < st.tracked() { return GitOp::CommitPaths(msg, on.iter().map(|&i| st.files[i].clone()).collect()); }
-    let (new, out): (Vec<usize>, Vec<usize>) = (st.tracked()..st.files.len()).partition(|i| on.binary_search(i).is_ok());
-    let names = |v: Vec<usize>| v.into_iter().map(|i| st.files[i].clone()).collect();
-    GitOp::Commit { msg, new: names(new), out: names(out) }
+    let part = |from: usize| -> (Vec<String>, Vec<String>) { let (a, b): (Vec<usize>, Vec<usize>) = (from..st.files.len()).partition(|i| on.binary_search(i).is_ok()); let names = |v: Vec<usize>| v.into_iter().map(|i| st.files[i].clone()).collect(); (names(a), names(b)) };
+    if on.iter().filter(|&&i| i < st.tracked()).count() < st.tracked() { let (paths, out) = part(0); return GitOp::CommitPaths { msg, paths, out }; }
+    let (new, out) = part(st.known());
+    GitOp::Commit { msg, new, out }
 }
 /// Summary + description as one commit message.
 fn full_msg(summary: &str, desc: &str) -> String { if desc.trim().is_empty() { summary.trim().to_string() } else { format!("{}\n\n{}", summary.trim(), desc.trim()) } }
@@ -357,7 +369,7 @@ impl Ui {
             .filter_map(|s| snap.changes.get(&s.session_id).map(|c| (s, c.touched.as_slice()))).collect();
         chats.sort_by(|a, b| b.0.last_ts.partial_cmp(&a.0.last_ts).unwrap_or(std::cmp::Ordering::Equal));
         let touched: Vec<&[String]> = chats.iter().map(|c| c.1).collect();
-        let groups = crate::changes::group_files(&st.files, &st.prefix, &touched);
+        let groups = groups_of(&st, &touched);
         let chat_name = |ci: usize| { let s = chats[ci].0; if s.name.trim().is_empty() { "Untitled chat".to_string() } else { s.name.clone() } };
         let working = |ci: usize| chats[ci].0.level == Level::Busy;
 
@@ -374,8 +386,9 @@ impl Ui {
         let mut still: Vec<(String, usize)> = vec![];
         for g in &groups {
             let Some(ci) = g.chat else { continue };
-            let k = g.files.iter().filter(|&&i| self.git.on(&project, &st, i)).count();
-            if k == 0 { continue; }
+            let on: Vec<usize> = g.files.iter().copied().filter(|&i| self.git.on(&project, &st, i)).collect();
+            if on.is_empty() { continue; }
+            let k = file_count(&st, info, &on);
             from.push((chat_name(ci), chats[ci].0.recap.clone(), k));
             if working(ci) { still.push((chat_name(ci), k)); }
         }
@@ -586,7 +599,7 @@ impl Ui {
                     ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text(format!("{who}\nThey may change these files again after you commit. Untick them or wait until they finish"));
                 }
                 if let Some(t) = &new_out {
-                    ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text("Files git doesn't know yet are only committed when you tick them. A new folder counts as one: ticking it takes everything in it");
+                    ui.add(egui::Label::new(RichText::new(t).size(12.0).color(DIM)).truncate().selectable(false)).on_hover_text("New files are only committed when you tick them, also when git add already ran on them. Ticking a new folder takes everything in it");
                 }
                 // The summary, with "Draft" inside the box: a summary written from the ticked files' diff (one small call on the API key); only offered when the helpers are on.
                 let frame = egui::Frame::new().fill(*PANEL).stroke(Stroke::new(1.0, LINE2)).corner_radius(8);
@@ -621,7 +634,7 @@ impl Ui {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let size = Vec2::new(if push_too { ((w - 8.0) / 2.0).floor() } else { w }, 34.0);
-                    if ui.add_enabled_ui(ok, |ui| sized_button(ui, &format!("Commit {}", plural(n, "file")), !push_too, size).on_hover_text(format!("Commit the ticked files to {}; the rest stays as it is", st.branch)).on_disabled_hover_text(why)).inner.clicked() {
+                    if ui.add_enabled_ui(ok, |ui| sized_button(ui, &format!("Commit {}", plural(file_count(&st, info, &ticked), "file")), !push_too, size).on_hover_text(format!("Commit the ticked files to {}; the rest stays as it is", st.branch)).on_disabled_hover_text(why)).inner.clicked() {
                         op = Some(commit_op(&full_msg(&me.git.msg, &me.git.desc), &st, &ticked));
                     }
                     if push_too && ui.add_enabled_ui(ok, |ui| sized_button(ui, "Commit and push", true, size).on_hover_text(format!("Commit the ticked files to {}, then send it to GitHub (never forced)", st.branch)).on_disabled_hover_text(why)).inner.clicked() {
@@ -652,7 +665,7 @@ impl Ui {
                                 }
                                 let p = ui.painter();
                                 let x = cb.right() + 4.0;
-                                let cnt = p.layout_no_wrap(plural(g.files.len(), "file") + if busy_chat { ", still working" } else { "" }, egui::FontId::proportional(12.0), *DIM);
+                                let cnt = p.layout_no_wrap(plural(file_count(&st, info, &g.files), "file") + if busy_chat { ", still working" } else { "" }, egui::FontId::proportional(12.0), *DIM);
                                 let title = g.chat.map_or("Not from a chat".to_string(), chat_name);
                                 // The name gives way first: "4 files, still working" and "only these" keep their room.
                                 let tg = fit(ui, &title, semibold(13.0), *TEXT, (r.right() - x - cnt.size().x - 8.0 - 78.0).max(60.0));
@@ -687,7 +700,7 @@ impl Ui {
                                         let mono = egui::FontId::monospace(11.5);
                                         let d = ui.painter().text(egui::pos2(xr, r.center().y), egui::Align2::RIGHT_CENTER, format!("−{}", fi.del), mono.clone(), BAD);
                                         left = ui.painter().text(egui::pos2((d.left() - 8.0).min(xr - 36.0), r.center().y), egui::Align2::RIGHT_CENTER, format!("+{}", fi.add), mono, OK).left();
-                                    } else if fi.mark == '?' && info.contains_key(f) { left = ui.painter().text(egui::pos2(xr, r.center().y), egui::Align2::RIGHT_CENTER, "new", egui::FontId::proportional(12.0), *DIM).left(); }
+                                    } else if fi.mark == '?' && info.contains_key(f) { left = ui.painter().text(egui::pos2(xr, r.center().y), egui::Align2::RIGHT_CENTER, if fi.files > 0 { format!("new, {}", plural(fi.files as usize, "file")) } else { "new".to_string() }, egui::FontId::proportional(12.0), *DIM).left(); }
                                     let shown = f.strip_prefix(st.prefix.as_str()).unwrap_or(f);
                                     let gal = path_job(shown, 13.0, if open { *TEXT } else { alpha(*TEXT, 0.9) }, left - 10.0 - x, ui);
                                     ui.painter().galley(egui::pos2(x, r.center().y - gal.size().y / 2.0), gal, *TEXT);
@@ -722,7 +735,7 @@ impl Ui {
     fn git_apply(&mut self, project: &str, st: &Status, demo: bool, op: Option<GitOp>, go: Option<String>) {
         if let Some(p) = go { self.select(Sel::Git(p)); }
         if let Some(op) = op {
-            if matches!(op, GitOp::Commit { .. } | GitOp::CommitPaths(..) | GitOp::CommitPush(_)) { if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
+            if matches!(op, GitOp::Commit { .. } | GitOp::CommitPaths { .. } | GitOp::CommitPush(_)) { if demo { self.git.msg.clear(); self.git.desc.clear(); } else { self.git.committing = Some((st.files.clone(), false)); } }
             if !demo { self.b.git_run(project, op); }
         }
     }
@@ -973,7 +986,8 @@ mod tests {
     fn files_to_tick_finds_the_turns_files() {
         let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let st = Status { files: v(&["readme.md", "src/a.rs", "src/b.rs", "docs/"]), ..Default::default() };
-        assert_eq!(files_to_tick(&st, "C:\\P", &v(&["c:/p/src/b.rs", "C:\\P\\Docs\\new.md", "c:/p/gone.rs"])), [2, 3], "an untracked folder holds its files");
+        assert_eq!(files_to_tick(&st, "C:\\P", &v(&["c:/p/src/b.rs", "C:\\P\\Docs\\new.md", "c:/p/gone.rs"])), [2], "one file in a new folder doesn't tick the folder");
+        assert_eq!(files_to_tick(&st, "C:\\P", &v(&["C:\\P\\Docs"])), [3], "the folder itself");
         assert_eq!(files_to_tick(&st, "C:\\P", &v(&["src\\A.rs"])), [1], "a relative path");
         assert!(files_to_tick(&st, "C:\\P", &v(&["c:/other/src/a.rs", "c:/p2/readme.md"])).is_empty(), "outside the project");
         assert!(files_to_tick(&st, "C:\\P", &[]).is_empty());
@@ -981,6 +995,7 @@ mod tests {
         assert_eq!(block(Some(&st), false, "c:/p/src/b.rs"), None);
         assert_eq!(block(Some(&st), true, "c:/p/src/b.rs"), Some("This"), "a worktree chat's files are elsewhere");
         assert_eq!(block(Some(&st), false, "c:/p/gone.rs"), Some("Nothing"));
+        assert_eq!(block(Some(&st), false, "c:/p/docs/new.md"), Some("These"), "in a new folder, without an entry of its own yet");
         assert_eq!(block(None, false, "c:/p/src/b.rs"), Some("This"), "no repo");
         let sub = Status { files: v(&["src/a.rs", "app/src/a.rs"]), prefix: "app/".into(), ..Default::default() };
         assert_eq!(files_to_tick(&sub, "C:\\P\\app", &v(&["c:/p/app/src/a.rs"])), [1], "a project in a folder of the repo");
@@ -999,10 +1014,42 @@ mod tests {
         assert_eq!(new_left_out(&st, &on(&g)).as_deref(), Some("1 new folder isn't ticked"));
         assert_eq!(commit_op("m", &st, &on(&g)), GitOp::Commit { msg: "m".into(), new: v(&["new.rs"]), out: v(&["shots/"]) });
         g.tick("C:/p", "a.rs", false);
-        assert_eq!(commit_op("m", &st, &on(&g)), GitOp::CommitPaths("m".into(), v(&["b.rs", "new.rs"])));
+        assert_eq!(commit_op("m", &st, &on(&g)), GitOp::CommitPaths { msg: "m".into(), paths: v(&["b.rs", "new.rs"]), out: v(&["a.rs", "shots/"]) });
         assert_eq!(new_left_out(&st, &[2, 3]), None);
         let only_new = Status { files: v(&["x", "y"]), untracked: 2, ..Default::default() };
         assert_eq!(commit_op("m", &only_new, &[0]), GitOp::Commit { msg: "m".into(), new: v(&["x"]), out: v(&["y"]) });
+    }
+
+    /// On a real repo: a file a chat only staged starts unticked, is counted in the line, and a plain Commit leaves it out.
+    #[test]
+    fn a_staged_new_file_starts_unticked() {
+        let base = std::env::temp_dir().join(format!("catz-gitview-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("shots")).unwrap();
+        let dir = base.to_string_lossy().into_owned();
+        let git = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(a).output().unwrap().status.success(), "{a:?}");
+        let put = |f: &str, t: &str| std::fs::write(base.join(f), t).unwrap();
+        for a in [&["init", "-q"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"], &["config", "commit.gpgsign", "false"]] { git(a); }
+        put("a.rs", "1\n"); git(&["add", "-A"]); git(&["commit", "-q", "-m", "first"]);
+        put("a.rs", "2\n"); put("pic.png", "x"); put("shots/mine.png", "x"); put("shots/other.png", "x"); git(&["add", "pic.png"]);
+        let repo = crate::git::locate(&dir).unwrap();
+        let read = || { let mut st = crate::git::status(&dir, &repo).unwrap(); crate::git::split_folders(&dir, &mut st, &["shots/mine.png".to_string()]); st };
+        let st = read();
+        let g = GitUi::default();
+        let on: Vec<usize> = (0..st.files.len()).filter(|&i| g.on(&dir, &st, i)).collect();
+        assert_eq!((st.files.clone(), &on[..]), (vec!["a.rs".to_string(), "pic.png".into(), "shots/mine.png".into(), "shots/".into()], &[0][..]));
+        assert_eq!(new_left_out(&st, &on).as_deref(), Some("2 new files and 1 new folder aren't ticked"));
+        let info = crate::git::details(&dir, &st.files);
+        assert_eq!((file_count(&st, &info, &on), file_count(&st, &info, &[1, 2, 3])), (1, 3));
+        // The chat's files alone, by its tick ("only these") and from its feed.
+        assert_eq!(groups_of(&st, &[&["shots/mine.png".to_string()]])[0], crate::changes::Group { chat: Some(0), files: vec![2] });
+        assert_eq!(files_to_tick(&st, &dir, &[format!("{dir}\\Shots\\Mine.png")]), [2]);
+        let GitOp::CommitPaths { msg, paths, out } = commit_op("second", &st, &on) else { panic!("the staged file would go along") };
+        crate::git::commit_paths(&dir, &msg, &paths, &out).unwrap();
+        assert_eq!((read().files, read().added), (st.files[1..].to_vec(), 1));
+        // Ticked too, it is an ordinary commit.
+        assert_eq!(commit_op("m", &st, &[0, 1]), GitOp::Commit { msg: "m".into(), new: vec!["pic.png".into()], out: vec!["shots/mine.png".into(), "shots/".into()] });
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

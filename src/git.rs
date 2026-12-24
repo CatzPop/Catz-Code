@@ -19,8 +19,11 @@ pub struct Status {
     pub files: Vec<String>,
     /// Files with merge conflicts (also in `files`).
     pub conflicts: u32,
-    /// How many of `files` are untracked: the last ones, git lists them after the rest (they don't stop a branch switch).
+    /// How many of `files` are untracked: the last ones (they don't stop a branch switch).
     pub untracked: u32,
+    /// How many of `files` are new but staged (`git add` ran on them): the ones before the untracked. 0 while a merge is being finished:
+    /// there the staged new files are the merge's own.
+    pub added: u32,
     /// When the remote was last fetched (ms since the epoch, from FETCH_HEAD; 0 = never / unknown).
     pub fetched: u64,
     /// The project folder inside the repo ("" = the repo root; else lower case, ending in `/`).
@@ -28,9 +31,11 @@ pub struct Status {
 }
 impl Status {
     pub fn changed(&self) -> usize { self.files.len() }
-    /// Is `files[i]` untracked (a file or folder git doesn't know yet)?
-    pub fn is_new(&self, i: usize) -> bool { i + self.untracked as usize >= self.files.len() }
-    /// How many changed files git tracks: the ones that stand in the way of a merge or a branch switch.
+    /// Is `files[i]` a new file or folder (untracked, or staged but in no commit yet)?
+    pub fn is_new(&self, i: usize) -> bool { i >= self.known() }
+    /// How many of `files` aren't new: the first ones.
+    pub fn known(&self) -> usize { self.tracked().saturating_sub(self.added as usize) }
+    /// How many changed files git tracks, staged new ones too: the ones that stand in the way of a merge or a branch switch.
     pub fn tracked(&self) -> usize { self.files.len().saturating_sub(self.untracked as usize) }
     pub fn diverged(&self) -> bool { self.ahead > 0 && self.behind > 0 }
     #[cfg(test)] pub fn clean(&self) -> bool { self.files.is_empty() && self.ahead == 0 && self.behind == 0 }
@@ -41,17 +46,46 @@ impl Status {
     }
 }
 
-/// Where a folder's repo keeps its data: the shared git dir (FETCH_HEAD lives there, also for worktrees) and the folder's path inside the repo.
+/// Where a folder's repo keeps its data: the shared git dir (FETCH_HEAD lives there, also for worktrees), this checkout's own (MERGE_HEAD), and
+/// the folder's path inside the repo.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Repo { pub common: PathBuf, pub prefix: String }
+pub struct Repo { pub common: PathBuf, pub own: PathBuf, pub prefix: String }
+impl Repo {
+    /// A merge (or a cherry-pick, a revert) stopped here and its commit is still to be made: what it staged belongs to it.
+    fn finishing(&self) -> bool { ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|f| self.own.join(f).exists()) }
+}
+
+/// A path as `Status.files` has it.
+fn low(p: &str) -> String { p.replace('\\', "/").to_lowercase() }
+
+/// One changed path in `git status --porcelain=v2 -z`, by its name on disk. `x` / `y` = staged / not staged (`?` untracked, `u` a conflict).
+struct Change { x: char, y: char, path: String, /** a rename's old path */ from: Option<String> }
+impl Change {
+    fn is(&self, c: char) -> bool { self.x == c || self.y == c }
+    /// New and staged: no commit has it yet.
+    fn added(&self) -> bool { self.is('A') || self.is('C') }
+}
+fn changes(out: &str) -> Vec<Change> {
+    let mut v = vec![];
+    let mut it = out.split('\0');
+    while let Some(rec) = it.next() {
+        if let Some(p) = rec.strip_prefix("? ") { v.push(Change { x: '?', y: '?', path: p.into(), from: None }); continue; }
+        // (`1 XY …` a change, `2 XY …` a rename or copy with the old path as the next record, `u XY …` a conflict)
+        let at = match rec.get(..2) { Some("1 ") => 8, Some("2 ") => 9, Some("u ") => 10, _ => continue };
+        let from = if at == 9 { it.next().map(String::from) } else { None };
+        let mut f = rec.splitn(at + 1, ' ');
+        let mut xy = f.nth(1).unwrap_or("").chars();
+        let (x, y) = if at == 10 { ('u', 'u') } else { (xy.next().unwrap_or('.'), xy.next().unwrap_or('.')) };
+        if let Some(p) = f.nth(at - 2) { v.push(Change { x, y, path: p.into(), from }); }
+    }
+    v
+}
 
 /// Parse `git status --porcelain=v2 --branch -z`.
 pub fn parse(out: &str) -> Status {
     let mut s = Status::default();
     let (mut counted, mut unborn) = (false, false);
-    let mut it = out.split('\0');
-    let norm = |p: &str| p.replace('\\', "/").to_lowercase();
-    while let Some(rec) = it.next() {
+    for rec in out.split('\0').take_while(|r| r.starts_with("# ")) {
         if let Some(h) = rec.strip_prefix("# branch.head ") { s.branch = if h == "(detached)" { "detached".into() } else { h.into() }; }
         else if rec.starts_with("# branch.upstream ") { s.upstream = true; }
         else if rec == "# branch.oid (initial)" { unborn = true; }
@@ -59,11 +93,14 @@ pub fn parse(out: &str) -> Status {
             counted = true;
             for p in ab.split(' ') { if let Some(n) = p.strip_prefix('+') { s.ahead = n.parse().unwrap_or(0); } else if let Some(n) = p.strip_prefix('-') { s.behind = n.parse().unwrap_or(0); } }
         }
-        else if let Some(p) = rec.strip_prefix("? ") { s.files.push(norm(p)); s.untracked += 1; }
-        else if rec.starts_with("1 ") { if let Some(p) = rec.splitn(9, ' ').nth(8) { s.files.push(norm(p)); } }
-        else if rec.starts_with("2 ") { if let Some(p) = rec.splitn(10, ' ').nth(9) { s.files.push(norm(p)); } it.next(); } // a rename: the old path is the next record
-        else if rec.starts_with("u ") { s.conflicts += 1; if let Some(p) = rec.splitn(11, ' ').nth(10) { s.files.push(norm(p)); } }
     }
+    let (mut added, mut untracked) = (vec![], vec![]);
+    for c in changes(out) {
+        if c.is('u') { s.conflicts += 1; }
+        if c.is('?') { &mut untracked } else if c.added() { &mut added } else { &mut s.files }.push(low(&c.path));
+    }
+    s.added = added.len() as u32; s.untracked = untracked.len() as u32;
+    s.files.append(&mut added); s.files.append(&mut untracked);
     s.gone = s.upstream && !counted && !unborn;
     s
 }
@@ -134,11 +171,12 @@ fn c_take(c: &mut Command) -> Command { std::mem::replace(c, Command::new("git")
 /// The repo `dir` is in. None = not a git repo (or no git).
 pub fn locate(dir: &str) -> Option<Repo> {
     let mut c = git(dir, true);
-    c.args(["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-prefix"]);
+    c.args(["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-prefix"]);
     let out = run(c, 10).ok()?;
     let mut l = out.lines();
     let common = PathBuf::from(l.next()?.trim());
-    Some(Repo { common, prefix: l.next().unwrap_or("").trim().replace('\\', "/").to_lowercase() })
+    let own = PathBuf::from(l.next()?.trim());
+    Some(Repo { common, own, prefix: l.next().unwrap_or("").trim().replace('\\', "/").to_lowercase() })
 }
 
 fn fetched_ms(common: &Path) -> u64 {
@@ -152,7 +190,34 @@ pub fn status(dir: &str, repo: &Repo) -> Option<Status> {
     let mut s = parse(&run(c, 20).ok()?);
     s.fetched = fetched_ms(&repo.common);
     s.prefix = repo.prefix.clone();
+    if repo.finishing() { s.added = 0; }
     Some(s)
+}
+
+/// Every untracked file of the repo by its name on disk (repo-root-relative; a repo in the repo is one entry ending in `/`).
+fn untracked_files(dir: &str) -> Result<Vec<String>, String> {
+    let mut l = git(dir, true); l.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"]);
+    Ok(run(l, 60)?.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
+}
+
+/// An untracked folder is one entry in `Status.files`: give the files in it that chats wrote (`touched`: project-relative) entries of their own,
+/// so they can be ticked without the rest. The folder's entry stays, for the other files, if there are any. Asks git only when there is such a file.
+pub fn split_folders(dir: &str, st: &mut Status, touched: &[String]) {
+    let first = st.tracked();
+    let in_folder = |f: &str| st.files[first..].iter().any(|d| d.ends_with('/') && f.len() > d.len() && f.starts_with(d.as_str()));
+    let own: std::collections::HashSet<String> = touched.iter().map(|t| format!("{}{}", st.prefix, low(t))).filter(|f| in_folder(f)).collect();
+    if own.is_empty() { return; }
+    let Ok(all) = untracked_files(dir) else { return };
+    let all: Vec<String> = all.iter().map(|f| low(f)).collect();
+    let mut out = vec![];
+    for d in st.files.split_off(first) {
+        if !d.ends_with('/') { out.push(d); continue; }
+        let (mine, rest): (Vec<&String>, Vec<&String>) = all.iter().filter(|f| f.starts_with(d.as_str())).partition(|f| own.contains(*f));
+        out.extend(mine.iter().map(|f| f.to_string()));
+        if mine.is_empty() || !rest.is_empty() { out.push(d); }
+    }
+    st.untracked = out.len() as u32;
+    st.files.append(&mut out);
 }
 
 /// Update what is known about the remote (never touches the working tree or the local branch). `silent`: it may not ask for anything.
@@ -164,23 +229,33 @@ pub fn fetch(dir: &str, silent: bool) -> Result<(), String> {
     run(c, 90).map(|_| ())
 }
 
-/// Commit every change to the files git tracks (also renames, and a merge being finished) plus `new`, the untracked paths picked (from
-/// `Status.files`). Any other untracked file stays out, also one made a moment ago. `out` = the untracked paths left unticked: one that
-/// was staged since stops the commit, as it would go along. Ok = the new commit's short line.
+/// How closely `entries` (from `Status.files`) name this path, as git prints it: the length of the entry that is it, or of the nearest folder
+/// that holds it. None = not at all. A file can have an entry of its own beside its folder's (`split_folders`), and then that one counts.
+fn named(f: &str, entries: &[String]) -> Option<usize> { let f = low(f); entries.iter().filter(|p| **p == f || (p.ends_with('/') && f.starts_with(p.as_str()))).map(|p| p.len()).max() }
+/// Is this path ticked, with `picked` the ticked entries and `out` the others?
+fn ticked(f: &str, picked: &[String], out: &[String]) -> bool { named(f, picked) > named(f, out) }
+/// Pathspecs for names on disk, one per NUL: for `--pathspec-from-file`, over stdin (any number of files; git's icase knows only ASCII).
+fn specs(names: &[&str]) -> String { names.iter().map(|f| format!(":(top,literal){f}\0")).collect() }
+
+/// Commit every change to the files git tracks (also renames, and a merge being finished) plus `new`, the new paths picked (from
+/// `Status.files`). Any other new file stays out, also one made a moment ago. `out` = the untracked paths left unticked. A new file that isn't
+/// picked but was staged since stops the commit, as it would go along. Ok = the new commit's short line.
 pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> Result<String, String> {
-    // Is this path (as git prints it) one of `picked`, or in a folder of it?
-    let within = |f: &str, picked: &[String]| { let f = f.to_lowercase(); picked.iter().any(|p| *p == f || (p.ends_with('/') && f.starts_with(p.as_str()))) };
+    let meanwhile = |f: &str| Err(format!("{f} isn't ticked but was staged meanwhile; look at the list again"));
+    let now = locate(dir).and_then(|r| status(dir, &r)).ok_or("git couldn't read the folder's state")?;
+    if let Some(f) = now.files[now.known()..now.tracked()].iter().find(|f| !ticked(f, new, out)) { return meanwhile(f); }
+    // (`out` once more without rename detection: staged beside a deleted file, a new one can pass for its new name.)
     if !out.is_empty() {
         let mut d = git(dir, true); with_args(&mut d, Path::new(dir), &["--no-optional-locks", "diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", "-z", NESTED]);
-        if let Some(f) = run(d, 60)?.split('\0').find(|f| !f.is_empty() && within(f, out)) { return Err(format!("{f} isn't ticked but was staged meanwhile; look at the list again")); }
+        if let Some(f) = run(d, 60)?.split('\0').find(|f| !f.is_empty() && named(f, out) > named(f, new)) { return meanwhile(f); }
     }
     let mut a = git(dir, false); a.args(["add", "-u"]);
     run(a, 60)?;
     if !new.is_empty() {
-        // By the names on disk (git's icase knows only ASCII), over stdin (any number of files); one that is gone by now is skipped.
-        let mut l = git(dir, true); l.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"]);
-        let found: String = run(l, 60)?.split('\0').filter(|f| !f.is_empty() && within(f, new)).map(|f| format!(":(top,literal){f}\0")).collect();
-        if !found.is_empty() { let mut a = git(dir, false); a.args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(found), 60)?; }
+        // (One that is gone by now is skipped.)
+        let all = untracked_files(dir)?;
+        let found: Vec<&str> = all.iter().map(String::as_str).filter(|f| ticked(f, new, out)).collect();
+        if !found.is_empty() { let mut a = git(dir, false); a.args(["add", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(specs(&found)), 60)?; }
     }
     let mut c = git(dir, false); c.args(["commit", "-m", msg]);
     run(c, 120)?;
@@ -188,31 +263,54 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
 
+/// Every changed path as it is right now, each untracked file by its own name.
+fn changes_now(dir: &str) -> Result<Vec<Change>, String> {
+    let mut c = git(dir, true);
+    with_args(&mut c, Path::new(dir), &["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all", NESTED]);
+    Ok(changes(&run(c, 60)?))
+}
+
 /// Pathspec for a path from `Status.files` (repo-root-relative, lower case, `dir/` = a whole untracked folder): from the repo's top,
 /// ignoring case (the stored paths are lower case), no wildcards.
-pub fn spec(p: &str) -> String { format!(":(top,icase,literal){p}") }
+fn spec(p: &str) -> String { format!(":(top,icase,literal){p}") }
+/// The same for one path, also when its name has letters git's icase doesn't know (`Ü`): then by the name on disk.
+fn spec_in(dir: &str, p: &str) -> String {
+    let n = p.trim_end_matches('/').split('/').count();
+    let real = |c: &Change| (low(&c.path) == p || (p.ends_with('/') && low(&c.path).starts_with(p))).then(|| c.path.split('/').take(n).collect::<Vec<_>>().join("/"));
+    if p.is_ascii() { return spec(p); }
+    changes_now(dir).ok().and_then(|v| v.iter().find_map(real)).map_or_else(|| spec(p), |f| format!(":(top,literal){f}"))
+}
 
-/// Commit exactly these paths (from `Status.files`) with this message; every other change, staged or not, stays as it was.
-/// New files are added first. Ok = the new commit's short line.
-pub fn commit_paths(dir: &str, msg: &str, paths: &[String]) -> Result<String, String> {
+/// Commit exactly these paths (from `Status.files`) with this message; every other change, staged or not, stays as it was. `out` = the paths
+/// left unticked (one can lie in a folder that is ticked). New files are added first, a renamed file goes with its old name. Ok = the new
+/// commit's short line.
+pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> Result<String, String> {
     if paths.is_empty() { return Err("No files picked".into()); }
-    let specs: Vec<String> = paths.iter().map(|p| spec(p)).collect();
-    let mut a = git(dir, false); a.args(["add", "-A", "--"]).args(&specs);
-    run(a, 60)?;
-    let mut c = git(dir, false); c.args(["commit", "-m", msg, "--only", "--"]).args(&specs);
-    run(c, 120)?;
+    let all = changes_now(dir)?;
+    // What git still has to stage (it knows no path whose deletion is staged already), and what goes into the commit.
+    let (mut add, mut names): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+    for c in all.iter().filter(|c| ticked(&c.path, paths, out)) {
+        let path = c.path.trim_end_matches('/'); // (a repo in the repo)
+        if c.y != '.' { add.push(path); }
+        if !(c.x == 'A' && c.y == 'D') { names.push(path); } // (staged, then deleted: nothing is left to commit)
+        if let Some(old) = c.from.as_deref().filter(|_| c.is('R')) { names.push(old); if c.y == 'R' { add.push(old); } }
+    }
+    if names.is_empty() { return Err("None of the ticked files has changes any more".into()); }
+    if !add.is_empty() { let mut a = git(dir, false); a.args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]); run_in(a, Some(specs(&add)), 60)?; }
+    let mut c = git(dir, false); c.args(["commit", "-m", msg, "--only", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+    run_in(c, Some(specs(&names)), 120)?;
     let mut l = git(dir, false); l.args(["log", "-1", "--format=%h %s"]);
     Ok(run(l, 10).unwrap_or_default().trim().to_string())
 }
 
 /// What git says about one changed file: `mark` M / A / D (against HEAD) or `?` (untracked), and its added / removed line counts.
+/// `files` = how many files an untracked folder holds, without those with an entry of their own (0 = not a folder, or not known).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FileInfo { pub mark: char, pub add: u32, pub del: u32 }
+pub struct FileInfo { pub mark: char, pub add: u32, pub del: u32, pub files: u32 }
 
 /// `FileInfo` of each of `files` (a path from `Status.files`; keys are the same strings). A file git doesn't list against HEAD is `?`.
 pub fn details(dir: &str, files: &[String]) -> std::collections::HashMap<String, FileInfo> {
     let mut by: std::collections::HashMap<String, FileInfo> = std::collections::HashMap::new();
-    let low = |p: &str| p.replace('\\', "/").to_lowercase();
     let mut c = git(dir, true);
     with_args(&mut c, Path::new(dir), &["--no-optional-locks", "diff", "HEAD", "--name-status", "-z", "--no-renames", NESTED]);
     if let Ok(o) = run(c, 30) {
@@ -228,7 +326,14 @@ pub fn details(dir: &str, files: &[String]) -> std::collections::HashMap<String,
             if let Some(e) = by.get_mut(&low(p)) { e.add = a.parse().unwrap_or(0); e.del = d.parse().unwrap_or(0); }
         }
     }
-    files.iter().map(|f| (f.clone(), by.get(f).cloned().unwrap_or(FileInfo { mark: '?', ..Default::default() }))).collect()
+    let mut held: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    if files.iter().any(|f| f.ends_with('/')) {
+        let own: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
+        for f in untracked_files(dir).unwrap_or_default().iter().map(|f| low(f)).filter(|f| !own.contains(f.as_str())) {
+            for d in files.iter().filter(|d| d.ends_with('/') && f.starts_with(d.as_str())) { *held.entry(d).or_default() += 1; }
+        }
+    }
+    files.iter().map(|f| (f.clone(), by.get(f).cloned().unwrap_or(FileInfo { mark: '?', files: held.get(f.as_str()).copied().unwrap_or(0), ..Default::default() }))).collect()
 }
 
 const DIFF_LINES: usize = 600;
@@ -242,12 +347,13 @@ fn capped_at(text: &str, max: usize) -> String {
 /// The diff of one changed file (a path from `Status.files`) against HEAD; an untracked file is shown as all added, a folder as a list.
 /// Reads only (`--no-optional-locks`). Long diffs are cut at `DIFF_LINES` lines.
 pub fn file_diff(dir: &str, path: &str) -> String {
+    let spec = spec_in(dir, path);
     let mut c = git(dir, true);
     with_args(&mut c, Path::new(dir), &["--no-optional-locks", "diff", "HEAD", "--no-color", NESTED]);
-    c.args(PATCH).arg("--").arg(spec(path));
+    c.args(PATCH).arg("--").arg(&spec);
     match run(c, 30) { Ok(t) if !t.trim().is_empty() => return capped(&t), Err(e) if !e.is_empty() && !e.contains("unknown revision") && !e.contains("bad revision") => return format!("git: {e}"), _ => {} }
     let mut c = git(dir, true);
-    c.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--"]).arg(spec(path));
+    c.args(["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--"]).arg(&spec);
     let Ok(o) = run(c, 30) else { return "No changes.".into() };
     let found: Vec<&str> = o.split('\0').filter(|s| !s.is_empty()).collect();
     match found.as_slice() {
@@ -601,11 +707,11 @@ mod tests {
             let repo = locate(&d).unwrap();
             assert_eq!(status(&d, &repo).unwrap().files, ["a.rs"]); nothing("status");
             assert_eq!(tracked_changes(&d), Some(1)); nothing("tracked_changes");
-            assert_eq!(details(&d, &["a.rs".into()])["a.rs"], FileInfo { mark: 'M', add: 1, del: 1 }); nothing("details");
+            assert_eq!(details(&d, &["a.rs".into()])["a.rs"], FileInfo { mark: 'M', add: 1, del: 1, files: 0 }); nothing("details");
             assert!(file_diff(&d, "a.rs").contains(&format!("+{listed}"))); nothing("file_diff");
             assert_eq!(file_diff(&d, "got"), "No changes."); nothing("file_diff of the nested repo");
-            commit_paths(&d, "mine", &["a.rs".into()]).unwrap(); nothing("commit_paths");
-            assert!(commit_paths(&d, "again", &["a.rs".into()]).is_err()); nothing("a commit of nothing");
+            commit_paths(&d, "mine", &["a.rs".into()], &[]).unwrap(); nothing("commit_paths");
+            assert!(commit_paths(&d, "again", &["a.rs".into()], &[]).is_err()); nothing("a commit of nothing");
             assert!(show(&d, "HEAD").contains(&format!("+{listed}")) && log(&d, 5, false).len() > 2 && !branches(&d).is_empty()); nothing("history");
             let side = format!("side-{listed}");
             new_branch(&d, &side).unwrap(); nothing("new_branch");
@@ -704,7 +810,7 @@ mod tests {
     }
 
     /// Every change, new files too.
-    fn commit_all(dir: &str, msg: &str) -> Result<String, String> { let mut a = git(dir, false); a.args(["add", "-A"]); run(a, 60)?; commit_tracked(dir, msg, &[], &[]) }
+    fn commit_all(dir: &str, msg: &str) -> Result<String, String> { let mut a = git(dir, false); a.args(["add", "-A"]); run(a, 60)?; let new = status(dir, &locate(dir).unwrap()).unwrap().files; commit_tracked(dir, msg, &new, &[]) }
 
     #[test]
     fn new_files_are_last_and_stay_out_unless_picked() {
@@ -765,7 +871,7 @@ mod tests {
         assert!(file_diff(&app, "app/docs/").contains("a.md"));
         // commit: the edited file (lower case path for a mixed-case file), the deletion and the untracked file
         let picked: Vec<String> = ["app/src/edit.rs", "app/gone.txt", "app/new.rs"].iter().map(|s| s.to_string()).collect();
-        assert!(commit_paths(&app, "subset", &picked).unwrap().ends_with("subset"));
+        assert!(commit_paths(&app, "subset", &picked, &[]).unwrap().ends_with("subset"));
         let s = status(&app, &repo).unwrap();
         let mut left = s.files.clone(); left.sort();
         assert_eq!(left, ["app/docs/", "app/src/other.rs", "staged.txt"], "{left:?}");
@@ -773,7 +879,120 @@ mod tests {
         let mut in_commit: Vec<&str> = shown.lines().collect(); in_commit.sort();
         assert_eq!(in_commit, ["App/New.rs", "App/Src/Edit.rs", "App/gone.txt"]);
         assert!(g(&["diff", "--cached", "--name-only"]).contains("staged.txt"), "someone else's staged file stays staged");
-        assert!(commit_paths(&app, "x", &[]).is_err());
+        assert!(commit_paths(&app, "x", &[], &[]).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A new repo in the temp folder with one commit of `files`; git in it, a file writer, and its status.
+    fn repo_of(tag: &str, files: &[&str]) -> (PathBuf, String) {
+        let base = std::env::temp_dir().join(format!("catz-git-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.to_string_lossy().into_owned();
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "t@example.com"], &["config", "user.name", "T"], &["config", "commit.gpgsign", "false"]] { g(&dir, a); }
+        for f in files { put(&base, f, &format!("{f}\nsome lines\nthat stay\n")); }
+        g(&dir, &["add", "-A"]); g(&dir, &["commit", "-q", "-m", "first"]);
+        (base, dir)
+    }
+    fn g(dir: &str, args: &[&str]) -> String { let mut c = git(dir, true); c.args(args); run(c, 60).unwrap_or_else(|e| panic!("git {args:?}: {e}")) }
+    fn put(base: &Path, f: &str, t: &str) { let p = base.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
+    fn st(dir: &str) -> Status { status(dir, &locate(dir).unwrap()).unwrap() }
+    /// The files of the last commit, sorted.
+    fn last(dir: &str) -> Vec<String> { let mut v: Vec<String> = g(dir, &["show", "-z", "--no-renames", "--name-only", "--format=", "HEAD"]).split('\0').filter(|f| !f.is_empty()).map(String::from).collect(); v.sort(); v }
+    fn v(x: &[&str]) -> Vec<String> { x.iter().map(|s| s.to_string()).collect() }
+
+    /// A chat wrote two files in a new folder that holds others: those two can be ticked alone, and the folder without them.
+    #[test]
+    fn a_chats_files_in_a_new_folder_stand_alone() {
+        let (base, dir) = repo_of("folder", &["App/m.txt", "z.txt"]);
+        for i in 0..90 { put(&base, &format!("App/Shots/{i}.png"), "x"); }
+        put(&base, "App/Shots/Übersicht.png", "x"); put(&base, "App/Shots/deep/Mine.png", "x"); put(&base, "App/one/only.txt", "x"); put(&base, "App/z.txt", "x");
+        let app = format!("{dir}/App");
+        let mut s = st(&app);
+        assert_eq!((s.files.clone(), s.untracked), (v(&["app/shots/", "app/one/", "app/z.txt"]), 3));
+        let whole = s.clone();
+        split_folders(&app, &mut s, &v(&["m.txt", "Shots/gone.png", "z.txt"]));
+        assert_eq!(s, whole, "nothing of a chat in there");
+        split_folders(&app, &mut s, &v(&["shots/deep/mine.png", "shots/Übersicht.png", "one/only.txt"]));
+        assert_eq!((s.files.clone(), s.untracked), (v(&["app/shots/deep/mine.png", "app/shots/übersicht.png", "app/shots/", "app/one/only.txt", "app/z.txt"]), 5), "a folder with nothing else in it is gone");
+        let d = details(&app, &s.files);
+        assert_eq!((d["app/shots/"].files, d["app/shots/"].mark, d["app/one/only.txt"].files), (90, '?', 0));
+        commit_tracked(&app, "chat's", &v(&["app/shots/deep/mine.png"]), &v(&["app/shots/übersicht.png", "app/shots/", "app/one/only.txt", "app/z.txt"])).unwrap();
+        assert_eq!(last(&dir), ["App/Shots/deep/Mine.png"]);
+        // The folder ticked, its file with an entry of its own not: both ways to commit leave that one out.
+        put(&base, "z.txt", "edited\n");
+        commit_paths(&app, "folder", &v(&["app/shots/"]), &v(&["app/shots/übersicht.png", "app/one/only.txt", "app/z.txt", "z.txt"])).unwrap();
+        assert_eq!(last(&dir).len(), 90);
+        put(&base, "App/new/a.txt", "x"); put(&base, "App/new/b.txt", "x");
+        commit_tracked(&app, "folder", &v(&["app/new/"]), &v(&["app/new/b.txt", "app/shots/übersicht.png", "app/one/", "app/z.txt"])).unwrap();
+        assert_eq!(last(&dir), ["App/new/a.txt", "z.txt"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `git add` on a new file doesn't make it one git knows: it counts as new, and stays staged when it isn't picked.
+    #[test]
+    fn a_staged_new_file_is_still_new() {
+        let (base, dir) = repo_of("staged", &["m.txt", "old.txt", "bin.txt"]);
+        put(&base, "m.txt", "edited\n"); put(&base, "Staged.txt", "1\n"); put(&base, "intent.txt", "2\n"); put(&base, "free.txt", "3\n");
+        g(&dir, &["add", "Staged.txt"]); g(&dir, &["add", "-N", "intent.txt"]); g(&dir, &["mv", "old.txt", "renamed.txt"]); g(&dir, &["rm", "-q", "bin.txt"]);
+        put(&base, "Staged.txt", "1\nmore\n");
+        let s = st(&dir);
+        assert_eq!((s.files.clone(), s.added, s.untracked), (v(&["bin.txt", "m.txt", "renamed.txt", "staged.txt", "intent.txt", "free.txt"]).to_vec(), 2, 1).clone(), "new ones last");
+        assert_eq!((s.known(), s.tracked(), s.is_new(2), s.is_new(3), s.is_new(5)), (3, 5, false, true, true));
+        assert!(commit_tracked(&dir, "x", &[], &v(&["free.txt"])).unwrap_err().contains("isn't ticked but was staged"), "staged since the list was read");
+        // What the pane asks for with nothing new ticked: the edit, the whole rename, the deletion that is staged already.
+        commit_paths(&dir, "known", &s.files[..3], &s.files[3..]).unwrap();
+        assert_eq!(last(&dir), ["bin.txt", "m.txt", "old.txt", "renamed.txt"]);
+        let s = st(&dir);
+        assert_eq!((s.files.clone(), s.added), (v(&["staged.txt", "intent.txt", "free.txt"]), 2), "still staged, not committed");
+        commit_paths(&dir, "one", &v(&["staged.txt"]), &v(&["intent.txt", "free.txt"])).unwrap();
+        assert_eq!((last(&dir), g(&dir, &["show", "HEAD:Staged.txt"])), (v(&["Staged.txt"]), "1\nmore\n".to_string()), "as it is on disk");
+        commit_tracked(&dir, "rest", &v(&["intent.txt"]), &v(&["free.txt"])).unwrap();
+        assert_eq!((last(&dir), g(&dir, &["show", "HEAD:intent.txt"])), (v(&["intent.txt"]), "2\n".to_string()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// While a merge is being finished the staged new files are the merge's: they count as known and go along, also in a side checkout.
+    #[test]
+    fn a_merges_new_files_arent_new() {
+        let (base, dir) = repo_of("merging", &["a.txt"]);
+        g(&dir, &["switch", "-q", "-c", "feat"]); put(&base, "theirs.txt", "t\n"); put(&base, "a.txt", "feat\n"); g(&dir, &["add", "-A"]); g(&dir, &["commit", "-q", "-m", "feat"]);
+        g(&dir, &["switch", "-q", "main"]); put(&base, "a.txt", "main\n"); g(&dir, &["commit", "-q", "-am", "main"]);
+        g(&dir, &["branch", "side"]); g(&dir, &["worktree", "add", "-q", "wt", "side"]);
+        for d in [dir.clone(), format!("{dir}/wt")] {
+            let mut m = git(&d, true); m.args(["merge", "feat"]);
+            assert!(run(m, 60).is_err(), "a conflict");
+            put(Path::new(&d), "a.txt", "both\n"); put(Path::new(&d), "loose.txt", "x\n"); g(&d, &["add", "a.txt"]);
+            let s = st(&d);
+            assert_eq!((s.added, s.is_new(s.files.iter().position(|f| f == "theirs.txt").unwrap())), (0, false), "{s:?}");
+            let out = s.files[s.known()..].to_vec();
+            assert!(out.contains(&"loose.txt".to_string()));
+            commit_tracked(&d, "merged", &[], &out).unwrap();
+            assert_eq!(g(&d, &["ls-tree", "-r", "--name-only", "HEAD"]).lines().collect::<Vec<_>>(), ["a.txt", "theirs.txt"]);
+            assert_eq!(log(&d, 1, false)[0].parents, 2);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A tracked file is unticked: names are taken as they are on disk, and any number of them fits.
+    #[test]
+    fn commit_paths_takes_any_name_and_any_number() {
+        let (base, dir) = repo_of("names", &["Übersicht.md", "Ärger/Öl.txt", "left.txt", "we[i]rd.txt", "weird.txt"]);
+        for f in ["Übersicht.md", "left.txt", "we[i]rd.txt", "weird.txt"] { put(&base, f, "edited\n"); }
+        std::fs::remove_file(base.join("Ärger/Öl.txt")).unwrap();
+        let long = "a-rather-long-folder-name-so-that-the-command-line-is-full-soon";
+        for i in 0..700 { put(&base, &format!("{long}/file-number-{i}.txt"), "x"); }
+        put(&base, "Neu/Ä.txt", "x");
+        g(&dir, &["add", long]); // each one an entry of its own
+        let (out, picked): (Vec<String>, Vec<String>) = st(&dir).files.into_iter().partition(|f| f == "left.txt" || f == "weird.txt");
+        assert_eq!((out.len(), picked.len()), (2, 704));
+        assert!(file_diff(&dir, "übersicht.md").contains("+edited") && file_diff(&dir, "neu/").contains("1 files"), "shown by the same names");
+        commit_paths(&dir, "many", &picked, &out).unwrap();
+        let l = last(&dir);
+        assert_eq!(l.len(), 704);
+        for f in ["Übersicht.md", "Ärger/Öl.txt", "we[i]rd.txt", "Neu/Ä.txt"] { assert!(l.iter().any(|x| x == f), "{f}"); }
+        assert_eq!(st(&dir).files, ["left.txt", "weird.txt"]);
+        assert!(commit_paths(&dir, "x", &v(&["gone.txt"]), &[]).unwrap_err().contains("ticked"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
