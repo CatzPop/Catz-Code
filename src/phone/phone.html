@@ -172,7 +172,7 @@ button.chip { cursor:pointer; }
 .msg.user { margin:20px 0 10px; }
 .msg.user .bub { max-width:100%; flex:1; background:var(--panel2); border:1px solid var(--line2); border-radius:8px; padding:8px 12px; white-space:pre-wrap; font-family:var(--mono); font-size:13.5px; color:#fff; }
 .msg.user .bub::before { content:"YOU"; display:block; font-size:10.5px; color:var(--dim); margin-bottom:2px; }
-.msg .pics { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 2px; } .msg .pics + .w { margin-top:8px; } .msg .pics img { display:block; max-width:96px; max-height:96px; border:1px solid var(--line2); border-radius:3px; }
+.msg .pics { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 2px; } .msg .pics + .w { margin-top:8px; } .msg .pics img { display:block; box-sizing:content-box; border:1px solid var(--line2); border-radius:3px; }
 .msg.user.sending .bub { opacity:.55; }
 .msg.claude .bub { background:transparent; padding:0; max-width:100%; flex:1; min-width:0; }
 .msg.claude::before { content:"●"; font-family:var(--mono); color:var(--accent); margin-right:8px; line-height:1.4; }
@@ -1426,7 +1426,7 @@ function renderFeed(f) {
       const row = el("div", "msg " + it.k), bub = el("div", "bub");
       const ps = (it.pics || []).map(n => feedPics[n]).filter(Boolean);
       if (it.k === "claude") bub.append(markdown(it.t));
-      else if (ps.length) { const pb = el("div", "pics"); ps.forEach(u => { const im = el("img"); im.src = u; im.alt = "Attached picture"; pb.append(im); }); bub.append(pb); if (it.w) bub.append(el("div", "w", it.w)); }
+      else if (ps.length) { const pb = el("div", "pics"); ps.forEach(u => { const im = el("img"); im.src = u.src; im.width = u.w; im.height = u.h; im.alt = "Attached picture"; pb.append(im); }); bub.append(pb); if (it.w) bub.append(el("div", "w", it.w)); }
       else bub.textContent = it.t;
       row.append(bub); wrap.append(row);
     }
@@ -1680,6 +1680,12 @@ function tick() {
   ticking = true; tickAgain = false;
   runTick().catch(() => 2500).then(ms => { ticking = false; clearTimeout(timer); timer = setTimeout(tick, tickAgain ? 0 : ms); });
 }
+// The small pictures with their sizes: drawn without them a feed grows after it was scrolled to its end.
+async function loadPics(pics) {
+  const out = {};
+  await Promise.all(Object.entries(pics).map(([n, src]) => new Promise(ok => { const im = new Image(); im.onload = () => { out[n] = { src, w: im.naturalWidth, h: im.naturalHeight }; ok(); }; im.onerror = ok; im.src = src; })));
+  return out;
+}
 async function runTick() {
   const r = route(), gen = routeGen, stale = () => gen !== routeGen;
   try {
@@ -1691,7 +1697,8 @@ async function runTick() {
       try { f = await api("/api/feed?id=" + encodeURIComponent(id) + (feedKey || picsKey ? "&since=" + encodeURIComponent(feedKey + "_" + picsKey) : "")); }
       catch (e) { if (stale()) return 0; if (String(e.message) === "404" && Date.now() < graceUntil) { setConn(true); if (!head || !feedKey) showStarting(id); return 800; } throw e; }
       if (stale()) return 0;
-      setConn(true); if (f.pics) { feedPics = f.pics; picsKey = f.picsKey; }
+      setConn(true);
+      if (f.pics) { const got = await loadPics(f.pics); if (stale()) return 0; feedPics = got; picsKey = f.picsKey; }
       if (f.head && f.head.id && f.head.id !== id) { history.replaceState(null, "", "#" + encodeURIComponent(f.head.id)); feedId = f.head.id; dockFor = f.head.id; drafts[f.head.id] = drafts[id] || ""; }
       if (chatView !== "chat") {
         const v = chatView;
