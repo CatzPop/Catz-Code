@@ -313,6 +313,11 @@ pub(super) fn demo_chat_terms(project: &str) -> Vec<terminal_view::TermItem> {
 
 /// `--demo git`: the home demo's data with one big repo (Beyond: 21 changed files from three chats and nobody, a commit to push),
 /// for `--shot --view git`. Never touches git. `gone` (`--demo git-gone`): nothing changed, and the branch was deleted on the remote.
+/// `--demo git-ask`: the first project isn't trusted yet.
+pub(super) fn demo_git_ask(snap: &mut Snapshot) {
+    let Some(path) = snap.projects.first().map(|p| p.path.clone()) else { return };
+    if let Some(g) = Arc::make_mut(&mut snap.git).get_mut(&path) { *g = crate::git::Status { ask: true, branch: "main".into(), ..Default::default() }; }
+}
 pub(super) fn demo_git(snap: &mut Snapshot, gone: bool) {
     let Some((mut d, _)) = crate::home_demo::demo_by_name("home") else { return };
     d.limits = snap.limits.clone(); d.history = snap.history.clone(); d.usage = snap.usage.clone();

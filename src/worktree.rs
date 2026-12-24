@@ -36,6 +36,7 @@ fn limit(args: &[&str]) -> u64 {
 /// read whole (a cut one must not pass for "nothing uncommitted" or "no such branch").
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> { git_within(dir, args, limit(args)) }
 fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, String), String> {
+    crate::trust::check(dir)?;
     let mut c = Command::new("git");
     c.arg("-C").arg(dir).args(crate::git::safe(dir)).args(["-c", "core.quotepath=off"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)

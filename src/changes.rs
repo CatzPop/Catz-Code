@@ -525,6 +525,7 @@ impl Default for Repos {
 enum GitFail { Failed, TimedOut }
 
 fn git_out(root: &str, args: &[&str]) -> Result<String, GitFail> {
+    if crate::trust::check(Path::new(root)).is_err() { return Err(GitFail::Failed); }
     let mut c = Command::new("git");
     c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE).args(["-c", "core.quotePath=false"]).args(args);
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
@@ -560,7 +561,7 @@ fn worktrees(root: &str) -> Vec<PathBuf> {
 }
 
 impl Repos {
-    /// The folders of the listed projects. git is asked only in their repos and the worktrees of these: a repo's config names programs git
+    /// The folders of the listed projects. git is asked only in the repos of those the user trusts and the worktrees of these: a repo's config names programs git
     /// starts, and a chat's command also goes into folders that came from somebody else. Call it before each round of `more`.
     pub fn projects(&mut self, paths: impl IntoIterator<Item = String>) { self.projects = paths.into_iter().collect(); self.ours = None; }
 
@@ -573,7 +574,7 @@ impl Repos {
     fn is_ours(&mut self, root: &str) -> bool {
         let projects = &self.projects;
         self.ours.get_or_insert_with(|| {
-            let roots: HashSet<String> = projects.iter().filter_map(|p| repo_root(p)).collect();
+            let roots: HashSet<String> = projects.iter().filter(|p| crate::trust::check(Path::new(p)).is_ok()).filter_map(|p| repo_root(p)).collect();
             roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok())).collect()
         });
         // (Real paths: a project can be listed through a junction, and git writes the real path of a worktree.)
@@ -814,6 +815,7 @@ const DIFF_SECS: u64 = 20;
 /// comes back as text, not a panic.
 pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     if paths.is_empty() { return String::new(); }
+    if let Err(why) = crate::trust::check(Path::new(root)) { return why; }
     // The paths are lower case (`touched`), and git matches a path by exact case unless told otherwise.
     let specs: Vec<String> = paths.iter().map(|p| format!(":(icase,literal){p}")).collect();
     let run = |args: &[&str], specs: &[String]| -> Result<String, String> {

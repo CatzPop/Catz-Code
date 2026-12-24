@@ -85,6 +85,9 @@ impl Backend {
     }
 
     fn git_status_of(&self, project: &str) -> Option<git::Status> {
+        // Not trusted yet: no git, only the question (where there is a repo at all).
+        let dir = std::path::Path::new(project);
+        if crate::trust::check(dir).is_err() { return crate::trust::repo_of(dir).map(|r| git::Status { ask: true, branch: crate::util::git_branch(project).unwrap_or_default(), prefix: dir.strip_prefix(r).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default(), ..Default::default() }); }
         let repo = self.git_repo(project)?;
         if !PASSIVE.load(Ordering::Relaxed) { git::free_index(&repo.own); }
         let mut s = git::status(project, &repo);
@@ -118,6 +121,13 @@ impl Backend {
         let s = self.git_status_of(project);
         let p = project.to_string();
         self.git_publish(move |m| { match s { Some(s) => { m.insert(p, s); } None => { m.remove(&p); } } });
+    }
+
+    /// The Git pane's "I trust this folder": git runs in this project from now on. Only that click may call this (`trust`).
+    pub fn trust_folder(&self, project: &str) {
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        let (me, p) = (self.arc(), project.to_string());
+        std::thread::spawn(move || match crate::trust::grant(&p) { Ok(()) => { me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
     }
 
     /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.

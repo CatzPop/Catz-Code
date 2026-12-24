@@ -513,6 +513,7 @@ pub static REATTACH: AtomicBool = AtomicBool::new(false);
 
 impl Backend {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        crate::trust::start(!PASSIVE.load(Ordering::Relaxed)); // (before anything reads the project list)
         let _ = *state::START; // the clock of the `startup:` lines
         let passive = PASSIVE.load(Ordering::Relaxed);
         if !passive { import_web_titles(&data_dir().join("titles-web-import.json"), &titles_file()); }

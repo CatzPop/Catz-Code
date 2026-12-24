@@ -104,7 +104,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
     // The git line of the home tree: counts only (file lists stay on the PC).
     let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path, "used": snap.project_used.get(&p.path),
-        "git": snap.git.iter().find(|(k, _)| norm_path(k) == norm_path(&p.path)).map(|(_, g)| json!({ "branch": g.branch, "upstream": g.upstream, "gone": g.gone, "ahead": g.ahead, "behind": g.behind, "changed": g.files.len(), "conflicts": g.conflicts })) })).collect();
+        "git": snap.git.iter().find(|(k, g)| !g.ask && norm_path(k) == norm_path(&p.path)).map(|(_, g)| json!({ "branch": g.branch, "upstream": g.upstream, "gone": g.gone, "ahead": g.ahead, "behind": g.behind, "changed": g.files.len(), "conflicts": g.conflicts })) })).collect();
     let modes: Vec<Value> = MODES.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let models: Vec<Value> = crate::models::list().into_iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();
     let efforts: Vec<Value> = EFFORTS.iter().map(|(v, l)| json!({ "v": v, "l": l })).collect();

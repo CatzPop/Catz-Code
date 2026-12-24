@@ -135,6 +135,7 @@ pub const GIT_PULL: Color32 = MAYBE;
 type GitWord = (Option<Mark>, String, Color32);
 /// A project row's git words, left to right: "6 files" in grey (`short` = "6"), commits to push (blue), to pull (purple), both red when the branch has diverged, or a check when in sync. A branch that isn't on the remote has the push arrow without a number (git can't count its commits); one that tracks no remote is never in sync: a grey dash when nothing else shows (the place to click).
 pub fn git_words(g: &GitLine, short: bool) -> Vec<GitWord> {
+    if g.ask { return vec![(None, "trust?".into(), *DIM)]; }
     let diverged = g.ahead > 0 && g.behind > 0;
     let mut v = vec![];
     if g.changed > 0 { v.push((None, files_word(g.changed, short), *DIM)); }
@@ -422,7 +423,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
         let mut pills_right = row_end;
         if let Some(w) = &words[git_short as usize] {
             let gr = Rect::from_min_max(pos2(row_end - git_w[git_short as usize] + 5.0 * k, cy - 7.5 * k), pos2(row_end, cy + 7.5 * k)).expand(2.0 * k);
-            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if pb.git.as_ref().is_some_and(|g| !g.upstream) { "Git: no remote to push to or pull from, so the commits may be only on this PC. Click to open the Git pane" } else if pb.git.as_ref().is_some_and(|g| g.gone) { "Git: the branch is not on the remote, so its commits may be only on this PC. Click to open the Git pane" } else { "Git: files changed, commits to push, commits to pull. Click to open the Git pane" });
+            let grsp = ui.interact(gr, idb.with(("git", &pb.path)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(if pb.git.as_ref().is_some_and(|g| g.ask) { "Git is off here until you say that you trust this folder. Click to open the Git pane" } else if pb.git.as_ref().is_some_and(|g| !g.upstream) { "Git: no remote to push to or pull from, so the commits may be only on this PC. Click to open the Git pane" } else if pb.git.as_ref().is_some_and(|g| g.gone) { "Git: the branch is not on the remote, so its commits may be only on this PC. Click to open the Git pane" } else { "Git: files changed, commits to push, commits to pull. Click to open the Git pane" });
             let open = st.git_open.as_deref() == Some(pb.path.as_str());
             if grsp.hovered() || open { p.rect_filled(gr, 6.0 * k, white(if open { 0.12 } else { 0.08 })); }
             paint_git(&p, row_end, cy, w, k);
@@ -895,7 +896,7 @@ mod tests {
 
     #[test]
     fn git_words_are_grey_and_shrink() {
-        let g = |changed, ahead, behind| GitLine { branch: "main".into(), changed, ahead, behind, upstream: true, gone: false };
+        let g = |changed, ahead, behind| GitLine { branch: "main".into(), changed, ahead, behind, upstream: true, gone: false, ask: false };
         let t = |g: &GitLine, short| git_words(g, short).into_iter().map(|w| (w.1, w.2)).collect::<Vec<_>>();
         assert_eq!(t(&g(6, 0, 3), false), [("6 files".to_string(), *DIM), ("3".to_string(), GIT_PULL)]);
         assert_eq!(t(&g(1, 2, 0), false), [("1 file".to_string(), *DIM), ("2".to_string(), GIT_PUSH)]);
@@ -905,7 +906,7 @@ mod tests {
 
     #[test]
     fn git_words_of_a_branch_not_on_the_remote() {
-        let g = |changed| GitLine { branch: "feat".into(), changed, ahead: 0, behind: 0, upstream: true, gone: true };
+        let g = |changed| GitLine { branch: "feat".into(), changed, ahead: 0, behind: 0, upstream: true, gone: true, ask: false };
         let up = (Some(Mark::Up), String::new(), GIT_PUSH);
         assert_eq!(git_words(&g(0), false), std::slice::from_ref(&up), "to push, not in sync");
         assert_eq!(git_words(&g(6), false), [(None, "6 files".to_string(), *DIM), up]);
@@ -915,8 +916,13 @@ mod tests {
     }
 
     #[test]
+    fn git_words_of_a_folder_that_isnt_trusted() {
+        let w = git_words(&GitLine { branch: "main".into(), changed: 0, ahead: 0, behind: 0, upstream: false, gone: false, ask: true }, true);
+        assert_eq!(w.iter().map(|w| w.1.as_str()).collect::<Vec<_>>(), ["trust?"]);
+    }
+    #[test]
     fn git_words_of_a_branch_with_no_remote() {
-        let g = |changed| GitLine { branch: "local".into(), changed, ahead: 0, behind: 0, upstream: false, gone: false };
+        let g = |changed| GitLine { branch: "local".into(), changed, ahead: 0, behind: 0, upstream: false, gone: false, ask: false };
         for short in [false, true] {
             let w = git_words(&g(0), short);
             assert!(w.len() == 1 && w.iter().all(|w| w.0.is_some() && w.0 != Some(Mark::Check)), "something to click, but not the in-sync check: {w:?}");

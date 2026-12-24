@@ -298,6 +298,7 @@ pub(super) struct GitFacts { dir: std::path::PathBuf, status: crate::git::Status
 
 /// One short git call that only reads. None = it failed.
 fn git_read(dir: &str, args: &[&str]) -> Option<String> {
+    crate::trust::check(std::path::Path::new(dir)).ok()?;
     let mut c = std::process::Command::new("git");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     let no_fetch = crate::git::NO_LAZY_FETCH;

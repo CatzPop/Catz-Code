@@ -30,6 +30,8 @@ pub struct Status {
     pub prefix: String,
     /// Repos inside this one that git isn't let into (`Links.closed`): edits in them aren't in `files`.
     pub closed: Vec<String>,
+    /// The user hasn't said yet that they trust this folder (`trust`): no git ran here. Only `branch` is known, from the file.
+    pub ask: bool,
 }
 impl Status {
     pub fn changed(&self) -> usize { self.files.len() }
@@ -154,11 +156,13 @@ pub(crate) struct Links {
     pub any: bool,
 }
 /// `Links` of the repo `dir` is in. By where each git dir lies, not by what `.gitmodules` says: that comes with the repo.
-pub(crate) fn links(dir: &Path) -> Result<Links, String> {
+pub(crate) fn links(dir: &Path) -> Result<Links, String> { crate::trust::check(dir)?; links_in(dir) }
+/// (Also for the user's own submodules in there, which have a `.git` of their own.)
+fn links_in(dir: &Path) -> Result<Links, String> {
     let Some(root) = dir.ancestors().find(|d| d.join(".git").exists()) else { return Ok(Links::default()) };
     // (Git passes over a `.git` folder that isn't a whole repo and takes the repo further out: then it says which.)
     let whole = |g: &Path| std::fs::read_to_string(g.join("HEAD")).is_ok_and(|h| h.starts_with("ref: refs/") || (h.trim().len() >= 40 && h.trim().bytes().all(|b| b.is_ascii_hexdigit()))) && (g.join("commondir").is_file() || (g.join("objects").is_dir() && g.join("refs").is_dir()));
-    let root = if own_dir(root).is_some_and(|g| whole(&g)) { root.to_path_buf() } else { let mut c = git(&dir.to_string_lossy(), true); c.args(["rev-parse", "--show-toplevel"]); PathBuf::from(run(c, 10)?.trim()) };
+    let root = if own_dir(root).is_some_and(|g| whole(&g)) { root.to_path_buf() } else { let mut c = git_led(dir); c.args(["rev-parse", "--show-toplevel"]); PathBuf::from(run(c, 10)?.trim()) };
     let (mut l, own) = (Links { root: root.clone(), ..Default::default() }, own_dir(&root));
     // Nearly always there is none, and the index shows that without a git: no entry has the mode. (`link`: a part of it lies in another file.)
     if let Some(own) = &own {
@@ -168,7 +172,7 @@ pub(crate) fn links(dir: &Path) -> Result<Links, String> {
             _ => {}
         }
     }
-    let mut c = git(&root.to_string_lossy(), true); c.args(["ls-files", "--stage", "-z"]);
+    let mut c = git_led(&root); c.args(["ls-files", "--stage", "-z"]);
     let modules = own.and_then(|o| std::fs::canonicalize(o.join("modules")).ok());
     for p in run(c, 60)?.split('\0').filter(|r| r.starts_with("160000 ")).filter_map(|r| r.split_once('\t')).map(|r| r.1) {
         l.any = true;
@@ -177,7 +181,7 @@ pub(crate) fn links(dir: &Path) -> Result<Links, String> {
         let odd = p.contains('\u{FFFD}');
         if !odd && std::fs::symlink_metadata(sub.join(".git")).is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)) { continue; } // not there, as git leaves it in a new checkout
         if odd || !modules.as_ref().is_some_and(|m| own_dir(&sub).and_then(|g| std::fs::canonicalize(g).ok()).is_some_and(|g| g != *m && g.starts_with(m))) { l.closed.push(p.into()); continue; }
-        match links(&sub).as_ref().map(|s| s.closed.as_slice()) { Ok([]) => l.ours.push(p.into()), Ok([x, ..]) => l.closed.push(format!("{p} (it holds {p}/{x})")), Err(_) => l.closed.push(format!("{p} (git can't read it)")) }
+        match links_in(&sub).as_ref().map(|s| s.closed.as_slice()) { Ok([]) => l.ours.push(p.into()), Ok([x, ..]) => l.closed.push(format!("{p} (it holds {p}/{x})")), Err(_) => l.closed.push(format!("{p} (git can't read it)")) }
     }
     l.closed.dedup(); // (a conflict lists it up to three times)
     l.ours.dedup();
@@ -189,7 +193,9 @@ pub(crate) fn own_dir(d: &Path) -> Option<PathBuf> {
     if g.is_dir() { return Some(g); }
     let t = std::fs::read_to_string(g).ok()?;
     let to = t.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ")?;
-    (to.trim() == to).then(|| crate::util::git_file_dir(d, &t)).flatten()
+    // (`C:x`: a place that depends on where a program was started.)
+    let from_there = |p: &PathBuf| p.has_root() || !matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+    (to.trim() == to).then(|| crate::util::git_file_dir(d, &t)).flatten().filter(from_there)
 }
 /// For a merge or a switch: git may look for changes in every repo inside this one on its way, and no flag stops it. Or it puts other files over the
 /// edits in there, which `look` doesn't see. So not where one is somebody's own.
@@ -246,7 +252,7 @@ fn at_once_or_each(links: &[String], secs: u64, of: impl Fn(&[String]) -> Result
 fn ignored(root: &Path) -> Vec<String> {
     let (mut path, mut all) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     for from in [&["--file", ".gitmodules"][..], &[]] {
-        let mut c = git(&root.to_string_lossy(), true);
+        let mut c = git_led(root);
         c.arg("config").args(from).args(["-z", "--get-regexp", r"^submodule\..*\.(path|ignore)$"]);
         for (k, v) in run_or_none(c).split('\0').filter_map(|r| r.split_once('\n')) {
             if let Some(n) = k.strip_suffix(".ignore") { all.insert(n.to_string(), v == "all"); } else if let Some(n) = k.strip_suffix(".path") { path.insert(n.to_string(), v.to_string()); }
@@ -254,9 +260,18 @@ fn ignored(root: &Path) -> Vec<String> {
     }
     path.into_iter().filter(|(n, _)| all.get(n) == Some(&true)).map(|(_, p)| p).collect()
 }
-fn run_or_none(c: Command) -> String { run(c, 10).unwrap_or_default() }
+fn run_or_none(c: Git) -> String { run(c, 10).unwrap_or_default() }
 
-fn git(dir: &str, silent: bool) -> Command {
+/// A git command, and why it may not run (`trust::check`): the runs below then give that as its error.
+struct Git { c: Command, off: Option<String> }
+impl std::ops::Deref for Git { type Target = Command; fn deref(&self) -> &Command { &self.c } }
+impl std::ops::DerefMut for Git { fn deref_mut(&mut self) -> &mut Command { &mut self.c } }
+fn git(dir: &str, silent: bool) -> Git { Git { off: crate::trust::check(Path::new(dir)).err(), c: git_free(dir, silent) } }
+/// `git` without the question whether the user trusts `dir`: only for a place that a git which was asked about led to.
+fn git_led(dir: &Path) -> Git { Git { off: None, c: git_free(&dir.to_string_lossy(), true) } }
+/// The same, not `silent`.
+fn git_led_loud(dir: &Path) -> Git { Git { off: None, c: git_free(&dir.to_string_lossy(), false) } }
+fn git_free(dir: &str, silent: bool) -> Command {
     #[cfg(not(test))] let mut c = Command::new("git");
     #[cfg(test)] let mut c = Command::new(tests::PROGRAM.with_borrow(|p| p.clone().unwrap_or("git".into())));
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
@@ -276,11 +291,13 @@ pub(crate) fn limit(secs: u64) -> u64 { if cfg!(test) { 600 } else { secs } }
 const NO_LIMIT: u64 = crate::util::NO_LIMIT;
 
 /// Run git; Ok(stdout) or Err(what git said, one short text).
-fn run(c: Command, secs: u64) -> Result<String, String> { run_in(c, None, secs) }
-fn run_in(mut c: Command, stdin: Option<String>, secs: u64) -> Result<String, String> {
+fn run(c: Git, secs: u64) -> Result<String, String> { run_in(c, None, secs) }
+fn run_in(c: Git, stdin: Option<String>, secs: u64) -> Result<String, String> {
+    if let Some(why) = c.off { return Err(why); }
+    let c = c.c;
     #[cfg(test)] let short = tests::HOOK_SECS.get().filter(|_| c.get_args().any(|a| a == "commit" || a == "merge"));
     #[cfg(not(test))] let short = None;
-    match crate::util::run_timeout(c_take(&mut c), stdin, if secs == NO_LIMIT { secs } else { short.unwrap_or(limit(secs)) }) {
+    match crate::util::run_timeout(c, stdin, if secs == NO_LIMIT { secs } else { short.unwrap_or(limit(secs)) }) {
         Some((true, out, _)) => Ok(String::from_utf8_lossy(&out).into_owned()),
         // (See `NO_LIMIT`: it may still finish.)
         Some((false, _, err)) if err == b"timed out" => Err("git took too long, and may still be working on it. Look again in a moment".into()),
@@ -288,7 +305,6 @@ fn run_in(mut c: Command, stdin: Option<String>, secs: u64) -> Result<String, St
         None => Err("git didn't answer (not installed, or it timed out)".into()),
     }
 }
-fn c_take(c: &mut Command) -> Command { std::mem::replace(c, Command::new("git")) }
 
 /// The repo `dir` is in. None = not a git repo (or no git).
 pub fn locate(dir: &str) -> Option<Repo> {
@@ -379,7 +395,7 @@ pub fn commit_tracked(dir: &str, msg: &str, new: &[String], out: &[String]) -> R
     else {
         // `add -u` would look in every repo inside this one: the changed files by name.
         let names: String = changes_now(dir)?.iter().filter(|c| !matches!(c.y, '.' | '?')).flat_map(|c| [Some(&c.path), c.from.as_ref().filter(|_| c.y == 'R')]).flatten().map(|p| format!("{p}\0")).collect();
-        let mut a = git(&l.root.to_string_lossy(), false); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
+        let mut a = git_led_loud(&l.root); a.args(["update-index", "-z", "--add", "--remove", "--replace", "--stdin"]);
         run_in(a, Some(names), 60)?;
     }
     // (One that is gone by now is skipped.)
@@ -454,11 +470,11 @@ impl IndexLock {
     }
 }
 impl Drop for IndexLock { fn drop(&mut self) { let _ = std::fs::remove_file(&self.lock); } }
-/// The commit a checkout is on, by its git dir ("" = none yet).
+/// The commit a checkout is on, by its git dir (from `locate`; "" = none yet).
 fn head_of(own: &Path) -> Result<String, String> {
-    let mut c = git(&own.to_string_lossy(), true); c.args(["--git-dir", ".", "for-each-ref", "--count=1"]);
+    let mut c = git_led(own); c.args(["--git-dir", ".", "for-each-ref", "--count=1"]);
     run(c, 30)?; // (git answers here at all: then no `HEAD` below means there is no commit)
-    let mut c = git(&own.to_string_lossy(), true); c.args(["--git-dir", ".", "rev-parse", "-q", "--verify", "HEAD"]);
+    let mut c = git_led(own); c.args(["--git-dir", ".", "rev-parse", "-q", "--verify", "HEAD"]);
     match run(c, 30) { Ok(h) => Ok(h.trim().to_string()), Err(e) if e.is_empty() => Ok(String::new()), Err(e) => Err(e) }
 }
 /// Remove an `index.lock` that a closed app left in this checkout's git dir, and its copies of the index. Another git's lock stays. When its
@@ -519,7 +535,7 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
         gone.extend(old);
     }
     if gone.is_empty() && there.is_empty() && staged.is_empty() { return Err("None of the ticked files has changes any more".into()); }
-    let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = git(&top, false); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
+    let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = git_led_loud(Path::new(&top)); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
     let list = |names: &[&str]| Some(names.iter().map(|n| format!("{n}\0")).collect::<String>());
     const RESET: [&str; 4] = ["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"];
     let stage = |index: &OwnIndex| -> Result<(), String> {
@@ -537,7 +553,7 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
             let kept: std::collections::HashSet<&str> = kept.split('\0').filter_map(|r| r.split_once('\t')).map(|r| r.1).collect();
             let lost: std::collections::HashSet<&str> = staged.iter().copied().filter(|f| !kept.contains(f)).collect();
             if !lost.is_empty() {
-                let mut a = git(&top, true); a.args(LIST);
+                let mut a = git_led(Path::new(&top)); a.args(LIST);
                 let back: String = run(a, 60)?.split_terminator('\0').filter(|r| r.split_once('\t').is_some_and(|r| lost.contains(r.1))).map(|r| format!("{r}\0")).collect();
                 step(&index, &["update-index", "-z", "--index-info"], Some(back), 60)?;
             }
@@ -780,7 +796,8 @@ pub fn merge_preview(dir: &str, from: &str, into: &str, n: usize) -> Result<Merg
     let subjects = run(l, 20).map(|o| o.lines().map(String::from).collect()).unwrap_or_default();
     let conflicts = if count == 0 { Some(vec![]) } else {
         let mut m = git(dir, true); m.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", into, from]);
-        match crate::util::run_timeout(c_take(&mut m), None, limit(60)) {
+        if let Some(why) = m.off { return Err(why); }
+        match crate::util::run_timeout(m.c, None, limit(60)) {
             Some((true, _, _)) => Some(vec![]),
             // Exit 1 with nothing on stderr = conflicts: the tree's id, then the conflicted files. Anything else = can't tell.
             Some((false, out, err)) if err.iter().all(u8::is_ascii_whitespace) => {

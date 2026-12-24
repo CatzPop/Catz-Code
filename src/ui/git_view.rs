@@ -391,6 +391,7 @@ impl Ui {
             return;
         };
         if !demo { ui.ctx().request_repaint_after(Duration::from_secs(3)); self.b.git_watch(&project); }
+        if st.ask { self.pane_head(ui, "Git", |_, _| {}); return self.git_trust(ui, &project, &st); }
         let now = now_ms();
         let busy = if demo { (self.demo.as_deref() == Some("git-busy")).then(|| crate::backend::busy_say("Committing…", Duration::from_secs(60))) } else { self.b.git_busy(&project) };
         let idle = busy.is_none();
@@ -917,6 +918,27 @@ impl Ui {
             }
             ui.add_space(12.0);
         });
+    }
+
+    /// Git hasn't run in this project: why, and the one click that lets it (`trust`). The only place that asks.
+    fn git_trust(&mut self, ui: &mut egui::Ui, project: &str, st: &Status) {
+        let w = (ui.available_width() - 24.0).min(560.0);
+        let pad = ((ui.available_width() - w) / 2.0).max(12.0);
+        ui.add_space(28.0);
+        ui.horizontal(|ui| { ui.add_space(pad); ui.vertical(|ui| {
+            ui.set_width(w);
+            ui.label(RichText::new("Do you trust this folder?").font(semibold(20.0)).color(TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new(project).size(13.0).color(TEXT));
+            if !st.prefix.is_empty() { ui.label(RichText::new(format!("Its git repository is the larger one that holds {}", st.prefix)).size(12.5).color(DIM)); }
+            if !st.branch.is_empty() { ui.label(RichText::new(format!("Branch {}", st.branch)).size(12.5).color(DIM)); }
+            ui.add_space(8.0);
+            ui.label(RichText::new("The settings in a project's .git folder can start programs on this PC, so the dashboard doesn't run git here yet: no changes, diffs or branches, and no worktrees for board steps.").size(13.0).color(DIM));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Yes, if you made it or cloned it with git yourself. If it came as a zip or from somebody else with a .git folder in it, look at .git/config first.").size(13.0).color(DIM));
+            ui.add_space(12.0);
+            if button(ui, "I trust this folder", Btn::Primary, true).clicked() { self.b.trust_folder(project); }
+        }); });
     }
 
     /// Nothing to commit: like GitHub Desktop's "No local changes", the next useful steps as cards.

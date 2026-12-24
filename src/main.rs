@@ -46,6 +46,7 @@ mod term;
 mod termmcp;
 mod topics;
 mod transcript;
+mod trust;
 mod theme;
 mod ui;
 mod update;

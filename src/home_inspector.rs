@@ -528,6 +528,7 @@ pub fn home_page(snap: &Snapshot, asks: &HashMap<String, Ask>, unseen: &HashSet<
 
 /// Work that is only on this PC: "17 files not committed, 2 commits to push", "branch x has no remote", "branch x is not on the remote"; None = nothing.
 fn git_say(g: &crate::git::Status) -> Option<String> {
+    if g.ask { return None; } // (nothing is known)
     let n = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let mut v = vec![];
     if g.changed() > 0 { v.push(format!("{} not committed", n(g.changed(), "file"))); }
