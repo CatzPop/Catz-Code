@@ -654,16 +654,19 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
 fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
     let mut k = git(dir, true); k.args(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"]);
     if run_or_none(k).is_empty() { return Ok(()); }
-    // Two branches that were merged into each other have several bases. Git merges those first, one after the other, each merge with bases of its own.
+    let failed = |e: String| format!("Couldn't get the files this merge needs from the remote, so nothing was changed. {}", e.lines().find(|l| l.starts_with("fatal")).unwrap_or(&e));
+    // Two branches that were merged into each other have several bases. Git merges those first, from the last one it lists to the first, each merge with bases of its own.
     let (mut todo, mut seen) = (vec![vec![from.to_string(), "HEAD".into()]], std::collections::HashSet::new());
     while let Some(sides) = todo.pop() {
         let mut b = git(dir, true); b.args(["merge-base", "--all"]).args(&sides);
-        let bases: Vec<String> = run(b, 30).unwrap_or_default().lines().map(String::from).collect(); // (none: git refuses such a merge itself)
+        // (None: it fails without a word, and git refuses such a merge itself.)
+        let out = match run(b, 180) { Err(e) if !e.is_empty() => return Err(failed(e)), r => r.unwrap_or_default() };
+        let bases: Vec<String> = out.lines().rev().map(String::from).collect();
         for (base, side) in bases.iter().flat_map(|b| sides.iter().map(move |s| (b, s))) {
             if !seen.insert((base.clone(), side.clone())) { continue; }
             if seen.len() > 60 { return Ok(()); } // (a history like that: what is missing then stops the merge)
             let mut c = git(dir, false); c.args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([base, side, "--"]);
-            run(c, 180).map_err(|e| format!("Couldn't get the files this merge needs from the remote, so nothing was changed. {}", e.lines().find(|l| l.starts_with("fatal")).unwrap_or(&e)))?;
+            run(c, 180).map_err(failed)?;
         }
         todo.extend((1..bases.len()).map(|i| bases[..=i].iter().rev().cloned().collect()));
     }
