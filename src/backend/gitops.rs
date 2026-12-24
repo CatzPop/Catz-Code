@@ -86,6 +86,7 @@ impl Backend {
 
     fn git_status_of(&self, project: &str) -> Option<git::Status> {
         let repo = self.git_repo(project)?;
+        if !PASSIVE.load(Ordering::Relaxed) { git::free_index(&repo.own); }
         let mut s = git::status(project, &repo);
         if let Some(s) = &mut s { if s.files.iter().any(|f| f.ends_with('/')) { git::split_folders(project, s, &chat_files(&self.snapshot.read().unwrap().clone(), project)); } }
         if s.is_none() { self.git_repos.lock().unwrap().remove(project); }

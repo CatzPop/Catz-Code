@@ -53,8 +53,8 @@ pub struct Repo { pub common: PathBuf, pub own: PathBuf, pub prefix: String }
 impl Repo {
     /// A merge (or a cherry-pick, a revert, a rebase) stopped here and its commit is still to be made: what it staged belongs to it.
     /// (Not `merge --squash`: its `SQUASH_MSG` stays behind when the merge is thrown away.)
-    /// (Nor a rebase that stopped to let its commit be edited: that one is made.)
-    fn finishing(&self) -> bool { ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|f| self.has(f)) || (self.has("REBASE_HEAD") && !self.has("rebase-merge/amend")) }
+    /// (Nor a rebase that stopped to let its commit be edited: that one is made. In a conflict of a `squash` or `fixup` it isn't.)
+    fn finishing(&self) -> bool { ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|f| self.has(f)) || (self.has("REBASE_HEAD") && (!self.has("rebase-merge/amend") || self.has("rebase-merge/message-squash") || self.has("rebase-merge/message-fixup"))) }
     fn has(&self, f: &str) -> bool { self.own.join(f).exists() }
 }
 
@@ -283,14 +283,23 @@ fn spec_in(dir: &str, p: &str) -> String {
     changes_now(dir).ok().and_then(|v| v.iter().find_map(real)).map_or_else(|| spec(p), |f| format!(":(top,literal){f}"))
 }
 
-/// The repo's index, locked as git does it (`index.lock`): until this is dropped no other git stages or commits in this checkout.
-struct IndexLock { own: PathBuf, lock: PathBuf, held: bool }
+/// The repo's index, locked as git does it (`index.lock`): until this is dropped no other git stages or commits in this checkout. Our process
+/// id is in the file, so a lock left by an app that was closed in the middle is known for what it is (`free_index`).
+struct IndexLock { own: PathBuf, lock: PathBuf }
+const LOCK_MARK: &str = "catz-code ";
 impl IndexLock {
     fn take(own: &Path) -> Result<IndexLock, String> {
+        use std::io::{ErrorKind::{AlreadyExists, PermissionDenied}, Write};
+        free_index(own);
         let lock = own.join("index.lock");
-        for i in 0..20 {
-            if i > 0 { std::thread::sleep(std::time::Duration::from_millis(250)); }
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) { Ok(_) => return Ok(IndexLock { own: own.into(), lock, held: true }), Err(_) if lock.exists() => {} Err(e) => return Err(format!("can't lock git's index: {e}")) }
+        for i in 0.. {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(mut f) => { let l = IndexLock { own: own.into(), lock }; f.write_all(format!("{LOCK_MARK}{}", std::process::id()).as_bytes()).map_err(|e| format!("can't lock git's index: {e}"))?; return Ok(l); }
+                // (Denied: Windows, while the file is being deleted.)
+                Err(e) if matches!(e.kind(), AlreadyExists | PermissionDenied) && i < 20 => std::thread::sleep(std::time::Duration::from_millis(250)),
+                Err(e) if e.kind() == AlreadyExists => break,
+                Err(e) => return Err(format!("can't lock git's index: {e}")),
+            }
         }
         Err("another git command is still working in this folder (index.lock); try again when it is done".into())
     }
@@ -301,15 +310,23 @@ impl IndexLock {
         if from.exists() { std::fs::copy(&from, &p).map_err(|e| format!("can't copy git's index: {e}"))?; } // (none before the first `git add`)
         Ok(OwnIndex(p))
     }
-    /// Make this copy the index and let go of it.
-    fn put(mut self, new: &OwnIndex) -> Result<(), String> {
-        std::fs::copy(&new.0, &self.lock).map_err(|e| e.to_string())?;
+    /// Make this copy the index. (Another git may be reading it: then again.)
+    fn put(&self, new: &OwnIndex) -> Result<(), String> {
         let to = self.own.join("index");
-        for i in 0.. { match std::fs::rename(&self.lock, &to) { Err(_) if i < 20 => std::thread::sleep(std::time::Duration::from_millis(100)), r => { self.held = r.is_err(); return r.map_err(|e| e.to_string()) } } } // (someone is reading it)
+        for i in 0.. { match std::fs::rename(&new.0, &to) { Err(_) if i < 20 => std::thread::sleep(std::time::Duration::from_millis(100)), r => return r.map_err(|e| e.to_string()) } }
         Ok(())
     }
 }
-impl Drop for IndexLock { fn drop(&mut self) { if self.held { let _ = std::fs::remove_file(&self.lock); } } } // (once it is the index, a new lock is somebody else's)
+impl Drop for IndexLock { fn drop(&mut self) { let _ = std::fs::remove_file(&self.lock); } }
+/// Remove an `index.lock` that a closed app left in this checkout's git dir, and its copies of the index. Another git's lock stays.
+pub fn free_index(own: &Path) {
+    let lock = own.join("index.lock");
+    if !std::fs::metadata(&lock).is_ok_and(|m| m.len() < 32) { return; } // (nearly always: there is none)
+    let Some(pid) = std::fs::read_to_string(&lock).ok().and_then(|t| t.strip_prefix(LOCK_MARK)?.parse::<u32>().ok()) else { return };
+    if crate::util::pid_alive(pid) { return; }
+    for n in ["commit", "after"] { let _ = std::fs::remove_file(own.join(format!("catz-index-{n}-{pid}"))); let _ = std::fs::remove_file(own.join(format!("catz-index-{n}-{pid}.lock"))); }
+    let _ = std::fs::remove_file(&lock);
+}
 struct OwnIndex(PathBuf);
 impl Drop for OwnIndex { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); let _ = std::fs::remove_file(self.0.with_extension("lock")); } }
 
@@ -1083,7 +1100,16 @@ mod tests {
         assert_eq!(st(&dir).files, ["b.txt"]);
         put(&base, ".git/index.lock", "");
         assert!(commit_paths(&dir, "x", &v(&["b.txt"]), &[]).unwrap_err().contains("another git command"));
+        free_index(&base.join(".git"));
         assert!(base.join(".git/index.lock").exists(), "not ours to remove");
+        put(&base, ".git/index.lock", &format!("{LOCK_MARK}{}", std::process::id())); free_index(&base.join(".git"));
+        assert!(base.join(".git/index.lock").exists(), "a commit that is still being made");
+        // An app that was closed in the middle: its process is gone.
+        let mut gone = std::process::Command::new("git").arg("--version").stdout(std::process::Stdio::null()).spawn().unwrap(); gone.wait().unwrap();
+        let pid = gone.id(); drop(gone);
+        put(&base, ".git/index.lock", &format!("{LOCK_MARK}{pid}")); put(&base, &format!(".git/catz-index-commit-{pid}"), "x");
+        commit_paths(&dir, "b", &v(&["b.txt"]), &[]).unwrap();
+        assert!(!base.join(format!(".git/catz-index-commit-{pid}")).exists() && !base.join(".git/index.lock").exists() && st(&dir).files.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1114,6 +1140,11 @@ mod tests {
         g(&dir, &["-c", "sequence.editor=sed -i s/^pick/edit/", "rebase", "-q", "-i", "HEAD~1"]);
         put(&base, "n.txt", "x"); g(&dir, &["add", "n.txt"]);
         assert_eq!((repo_has(&dir, "REBASE_HEAD"), st(&dir).added), (true, 1), "stopped to edit a commit that is made: a new file is new");
+        g(&dir, &["rebase", "--abort"]);
+        // A fixup that stops on a conflict: x and y change the same line, z (with a new file) is folded into x without y.
+        for (t, f) in [("x", "x.txt"), ("y", "y.txt"), ("z", "z.txt")] { put(&base, "a.txt", &format!("{t}\n")); put(&base, f, t); g(&dir, &["add", "-A"]); g(&dir, &["commit", "-q", "-m", t]); }
+        fails(&["-c", "sequence.editor=sed -i -e 2d -e 3s/^pick/fixup/", "rebase", "-q", "-i", "HEAD~3"]);
+        assert_eq!((repo_has(&dir, "rebase-merge/amend"), st(&dir).conflicts, st(&dir).added), (true, 1, 0), "{:?}", st(&dir));
         let _ = std::fs::remove_dir_all(&base);
     }
 
