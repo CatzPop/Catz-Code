@@ -112,8 +112,11 @@ fn trust_buttons(ui: &mut egui::Ui, project: &str, st: &Status) -> Option<String
 fn commit_first(s: &Status) -> bool { s.tracked() > 0 && s.closed.is_empty() }
 /// Why the branch can't be switched now: a repo inside the project that git is kept out of, chats working in it, tracked files not committed.
 fn switch_lock(st: &Status, busy_chats: usize) -> Option<String> {
-    if !st.closed.is_empty() { return Some(format!("{} inside this project, and git could start programs named in the settings there. Switch by hand in a terminal.", crate::git::closed_are(&st.closed))); }
     let chats = if busy_chats == 1 { "A chat is".to_string() } else { format!("{busy_chats} chats are") };
+    if !st.closed.is_empty() {
+        let wait = if busy_chats > 0 { format!("{chats} working in this project. Wait until {} finished. Also, ", if busy_chats == 1 { "it has" } else { "they have" }) } else { String::new() };
+        return Some(format!("{wait}{} inside this project, and git could start programs named in the settings there. Switch by hand in a terminal.", crate::git::closed_are(&st.closed)));
+    }
     let files = if st.tracked() == 1 { "1 file isn't".to_string() } else { format!("{} files aren't", st.tracked()) };
     match (busy_chats, st.tracked()) {
         (0, 0) => None,
@@ -1215,7 +1218,8 @@ mod tests {
         assert_eq!(say(&["a"], &[], 0).unwrap(), "1 file isn't committed. Commit first, then switch.");
         assert_eq!(say(&["a", "b"], &[], 2).unwrap(), "2 chats are working in this project and 2 files aren't committed. Switch once they finish, and commit first.");
         assert_eq!(say(&[], &[], 1).unwrap(), "A chat is working in this project. Switch once it has finished.");
-        let e = say(&["lib"], &["lib (git can't read it)"], 1).unwrap(); assert!(e.contains("lib (git can't read it)") && e.contains("by hand") && !e.contains("ommit"), "{e}");
+        let e = say(&["lib"], &["lib (git can't read it)"], 1).unwrap(); assert!(e.contains("lib (git can't read it)") && e.contains("by hand") && !e.contains("ommit") && e.starts_with("A chat is working in this project. Wait until it has finished."), "{e}");
+        assert!(say(&[], &["got"], 0).unwrap().starts_with("got is a git repository of its own"));
     }
 
     #[test]

@@ -1442,7 +1442,10 @@ mod tests {
         let e = switch(&d, "other", false).unwrap_err(); assert!(e.contains("lib (git can't read it)") && e.contains("by hand"), "{e}");
         let e = crate::worktree::merge_as(&dir, 1, "1").unwrap_err(); assert!(e.contains("doesn't exist"), "{e}");
         by_hand(&dir, &["branch", "board/1"]);
-        let e = crate::worktree::merge_as(&dir, 1, "1").unwrap_err(); assert!(e.contains("lib (git can't read it)") && e.contains("by hand"), "{e}");
+        let e = crate::worktree::merge_as(&dir, 1, "1").unwrap_err(); assert!(e.contains("the main tree") && e.contains("git can't read lib") && e.contains("by hand"), "{e}");
+        // Edits a commit does take come first.
+        std::fs::write(dir.join("a.rs"), "edited\n").unwrap();
+        let e = crate::worktree::merge_as(&dir, 1, "1").unwrap_err(); assert!(e.contains("the main tree has uncommitted changes (a.rs, lib)"), "{e}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
