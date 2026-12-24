@@ -565,7 +565,7 @@ Files: `ui.rs` if needed
             let (run, begun) = tick(&mut m, b, &two(ChatState::Finished), now + 1e3 + GATE_SETTLE_MS);
             (m, run, begun)
         }
-        fn got(r: Option<Run>) -> Run { r.unwrap_or(Run { seq: 0, steps: vec![], command: String::new(), started: 0.0, limit_secs: 0, cancel: Default::default(), over: false, warned: false, late: None }) }
+        fn got(r: Option<Run>) -> Run { r.unwrap_or(Run { seq: 0, steps: vec![], command: String::new(), started: 0.0, limit_secs: 0, cancel: Default::default(), over: false, warned: false, late: Default::default() }) }
         let st = |l: &[(u32, ChatState)]| l.iter().copied().collect::<Chats>();
         let ph = |m: &AutoMem, id: u32| m.gates.get(&id).map(|g| g.phase.clone());
         let run_ids = |r: &Run| r.steps.iter().map(|x| x.0).collect::<Vec<u32>>();

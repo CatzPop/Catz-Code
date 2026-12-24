@@ -1034,7 +1034,7 @@ impl Backend {
         if !flush_jobs(&self.jobs, JOBS_WAIT) {
             let left = self.outbox.rest();
             eprintln!("quit: the action worker was still busy after {JOBS_WAIT:?}; {} messages waited behind it, the next start puts them back in their boxes", left.len());
-            if !PASSIVE.load(Ordering::Relaxed) { for (key, text, images) in &left { chats::keep_unsent(&crate::chathost::hosts_dir(), key, text, images); } }
+            if !PASSIVE.load(Ordering::Relaxed) { chats::keep_unsent(&crate::chathost::hosts_dir(), &left); }
         }
         chat_meta_flush();
         // Before `stop_all`: a chat that ends has no outbox to ask any more.

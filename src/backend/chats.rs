@@ -37,11 +37,16 @@ fn unsent_note(name: &str, u: &Unsent, lost: usize) -> String {
     if lost > 0 { s.push_str(&format!(" {} could not be put back.", n(lost, "image", "images"))); }
     s
 }
-/// Quitting: keep a message that was not sent for the next start, which puts it back in message box `key` (`dead_queues`, `hand_back`).
-/// Saved like the queue of a host that is gone, under an id of its own.
-pub(super) fn keep_unsent(dir: &std::path::Path, key: &str, text: &str, images: &[crate::attach::Image]) {
+/// Quitting: keep messages that were not sent for the next start, which puts them back in their message boxes (`dead_queues`, `hand_back`).
+/// Saved like the queue of a host that is gone, under an id of its own: one per box, for the files are read in no order.
+pub(super) fn keep_unsent(dir: &std::path::Path, left: &[Outgoing]) {
     let _ = fs::create_dir_all(dir);
-    crate::chat::write_queue(dir, &new_uuid(), &Unsent { session_id: key.into(), queue: vec![crate::attach::content(text, images)], sending: vec![] });
+    let mut boxes: Vec<(&str, Vec<Value>)> = vec![];
+    for (key, text, images) in left {
+        let m = crate::attach::content(text, images);
+        match boxes.iter_mut().find(|b| b.0 == key) { Some(b) => b.1.push(m), None => boxes.push((key, vec![m])) }
+    }
+    for (key, queue) in boxes { crate::chat::write_queue(dir, &new_uuid(), &Unsent { session_id: key.into(), queue, sending: vec![] }); }
 }
 // ---------- AI titles ----------
 pub(super) const TITLE_STEPS: [usize; 4] = [1, 3, 8, 20];
@@ -899,7 +904,7 @@ impl Backend {
                 b.user_spoke(&id); b.wake() // a new chat's id is already in select_queue
             }
             // The window won't pick up a failed send any more.
-            Err(_) if b.quitting.load(Ordering::Relaxed) && !PASSIVE.load(Ordering::Relaxed) => keep_unsent(&crate::chathost::hosts_dir(), &key, &orig, &images),
+            Err(_) if b.quitting.load(Ordering::Relaxed) && !PASSIVE.load(Ordering::Relaxed) => keep_unsent(&crate::chathost::hosts_dir(), &[(key, orig, images)]),
             Err(e) => {
                 b.failed_sends.lock().unwrap().push((key, orig, images));
                 b.toast(e, true);
@@ -1284,12 +1289,12 @@ mod unsent_tests {
     fn a_message_kept_while_quitting_is_found_at_the_next_start() {
         let dir = std::env::temp_dir().join(format!("catz-keep-unsent-{}", new_uuid()));
         let png = crate::attach::from_bytes(&crate::attach::test_png([1, 2, 3]), "a.png").unwrap();
-        keep_unsent(&dir, "new", "build me a game", &[png]);
-        keep_unsent(&dir, "s1", "and this", &[]);
+        let m = |key: &str, text: &str, images| (key.to_string(), text.to_string(), images);
+        keep_unsent(&dir, &[m("s1", "do this", vec![]), m("new", "build me a game", vec![png]), m("s1", "no, do that instead", vec![])]);
         let mut dead = crate::chat::dead_queues(&dir);
         dead.sort_by(|a, b| a.1.session_id.cmp(&b.1.session_id));
         let got: Vec<_> = dead.iter().map(|(_, u)| { let (text, images, lost) = unsent_draft(u); (u.session_id.as_str(), text, images.len(), lost) }).collect();
-        assert_eq!(got, [("new", "build me a game".to_string(), 1, 0), ("s1", "and this".to_string(), 0, 0)]);
+        assert_eq!(got, [("new", "build me a game".to_string(), 1, 0), ("s1", "do this\n\nno, do that instead".to_string(), 0, 0)]);
         let _ = fs::remove_dir_all(&dir);
     }
 

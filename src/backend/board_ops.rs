@@ -831,7 +831,8 @@ impl Backend {
                 let cancel = self.board_mem.lock().unwrap().entry(project.clone()).or_default().solo_begin(id, crate::gate::CHECK_TIMEOUT.as_secs() as u32, now_ms());
                 std::thread::spawn(move || {
                     // Stopped by the user: the step waits for them. Out of date: nothing, the step has another check or none by now.
-                    let stopped = |b: Arc<Backend>| { let (project, cancel) = (project.clone(), cancel.clone()); b.job(move |b| b.board_solo_stopped(&project, id, &cancel)) };
+                    let told = |b: &Backend| if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.solo_told(id, &cancel); };
+                    let stopped = |b: Arc<Backend>| { told(&b); let (project, cancel) = (project.clone(), cancel.clone()); b.job(move |b| b.board_solo_stopped(&project, id, &cancel)) };
                     // No check on a worktree step: nothing to run, it passes (the merge is what follows).
                     let (mut clean, mut note) = (None, None);
                     let mut r = if command.trim().is_empty() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
@@ -868,6 +869,7 @@ impl Backend {
                     let Some(b) = me.upgrade().filter(|b| !b.quitting.load(Ordering::Relaxed)) else { return };
                     // (Stopped while the failure was being looked into, or out of date.)
                     if cancel.load(Ordering::Relaxed) { stopped(b); return; }
+                    told(&b);
                     let (project, cancel) = (project.clone(), cancel.clone());
                     b.job(move |b| {
                         if !b.board_mem.lock().unwrap().get_mut(&project).is_some_and(|m| m.solo_end(id, &cancel)) { return; }
@@ -915,7 +917,8 @@ impl Backend {
                     impl Drop for Slot { fn drop(&mut self) { if self.armed { self.b.board_run_free(&self.project, self.seq, None); } } }
                     let mut slot = Slot { b: b.clone(), project: project.clone(), seq, armed: true };
                     if b.quitting.load(Ordering::Relaxed) { return; }
-                    let Some(r) = r else { slot.armed = false; b.job(move |b| b.board_run_stopped(&project, seq, &ids)); return };
+                    let told = || if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.run_told(seq); };
+                    let Some(r) = r else { slot.armed = false; told(); b.job(move |b| b.board_run_stopped(&project, seq, &ids)); return };
                     // Per step: the reviewer's word (passed), or whose failure it is and what kind (failed). `waits` = not this step's to deal with.
                     let mut per: Vec<RunPart> = vec![];
                     if r.passed() {
@@ -943,6 +946,7 @@ impl Backend {
                     let note = (ids.len() > 1 && !r.passed()).then(|| format!("This check ran once for board steps {} together (their checks share one run), so the failure may come from another of those steps or from how they combine. Fix what is yours; if it is not in your step's work, say so plainly and change nothing.",
                         { let bd = b.board_of_any(&project, &ids); ids.iter().map(|i| bd.as_ref().map_or_else(|| sref(*i), |bd| bd.step_ref(*i))).collect::<Vec<_>>().join(", ") }));
                     slot.armed = false;
+                    told();
                     b.job(move |b| b.board_run_result(&project, seq, &run.command, r, per, note));
                 });
             }
