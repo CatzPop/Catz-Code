@@ -20,7 +20,8 @@ fn paths(json: &[u8], of: impl Fn(&serde_json::Value) -> Option<Vec<PathBuf>>) -
 /// The first start of a version that asks: the projects listed until then count as trusted. (Not those a new install takes over from Claude Code: there is
 /// no `projects.json` yet. One whose folder isn't there now, on a drive that is off say, asks later.) None = the list can't be read.
 fn first(projects: &Path, tries: u32) -> Option<Vec<PathBuf>> {
-    let real = |v: &serde_json::Value| Some(v["projects"].as_array()?.iter().filter_map(|p| std::fs::canonicalize(p["path"].as_str()?).ok()).collect());
+    // (One without `projects` lists nothing, as `projects_from` has it.)
+    let real = |v: &serde_json::Value| Some(v.as_object()?.get("projects").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|p| std::fs::canonicalize(p["path"].as_str()?).ok()).collect());
     crate::util::load_saved_as(projects, tries, true, |b| paths(b, real)).ok().map(Option::unwrap_or_default)
 }
 fn write(file: &Path, list: &[PathBuf]) -> Result<(), String> {
@@ -162,6 +163,7 @@ pub(crate) mod tests {
         std::fs::write(&projects, "{ damaged").unwrap(); std::fs::remove_file(&file).unwrap();
         assert_eq!(read(true), (None, false), "no telling what was listed: no other project is saved now");
         assert!(!file.exists());
+        std::fs::write(&projects, "{}").unwrap(); assert_eq!(read(false), (Some(vec![]), true), "a list of nothing");
         let _ = std::fs::remove_dir_all(&d);
     }
 
