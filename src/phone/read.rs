@@ -101,6 +101,8 @@ pub(super) fn state_json(b: &Backend) -> Value {
             "held": snap.board_auto.held.get(key).cloned().unwrap_or_default(), "queueAt": crate::board::queue_time(snap.board_auto.pause),
             "areaTokens": snap.tokens.by_area.get(key).map(|m| m.iter().map(|(a, w)| (a.clone(), tokens_json(w))).collect::<serde_json::Map<String, Value>>()).unwrap_or_default() }));
     }
+    // Windows is low on memory: how much is left, in words.
+    let low_mem = snap.board_auto.low_mem.map(|l| l.words());
     let pause = snap.board_auto.pause.map(|p| json!({ "pct": p.pct, "weekly": p.weekly, "until": p.until }));
     // The git line of the home tree: counts only (file lists stay on the PC).
     let projects: Vec<Value> = snap.projects.iter().map(|p| json!({ "name": p.name, "path": p.path, "used": snap.project_used.get(&p.path),
@@ -116,7 +118,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
     // The PC's Home page: the same lists by the same rules.
     let unseen = seen.as_ref().map(|x| x.unseen(&snap.sessions)).unwrap_or_default();
     let home = crate::ui::phone_view::home(&snap, &crate::home_inspector::home_page(&snap, &std::collections::HashMap::new(), &unseen, &closed, now_ms()));
-    json!({ "ready": snap.ready, "home": home, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "now": now_ms(),
+    json!({ "ready": snap.ready, "home": home, "sessions": sessions, "projects": projects, "modes": modes, "models": models, "usage": usage, "boards": boards, "pause": pause, "lowMem": low_mem, "now": now_ms(),
         "links": links, "topics": topics, "plans": plans, "console": console, "efforts": efforts })
 }
 

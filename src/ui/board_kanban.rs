@@ -2,7 +2,7 @@
 // mockups/board-kanban.html.
 use super::*;
 use super::board_nav::wrapped;
-use super::board_view::{end_button, mins, row_words, state_say, step_tip, unverified, BoardAct, Parts, Sect, StepAct};
+use super::board_view::{end_button, held_words, mins, row_words, state_say, step_tip, unverified, BoardAct, Parts, Sect, StepAct};
 use crate::board::{Board, Status, TaskState};
 
 pub(super) const COLS: [&str; 4] = ["Done", "Working", "Next up", "Future"];
@@ -159,7 +159,6 @@ impl Ui {
         ui.painter().text(pos2(rect.right() - 14.0, y), egui::Align2::RIGHT_CENTER, steps.len().to_string(), semibold(14.0), *DIM);
         let list = egui::Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 38.0), pos2(rect.right() - 4.0, rect.bottom() - 4.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list).id_salt(("board_col", &p.path, c)));
-        let limit_held: &[u32] = snap.board_auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let (today, now, writable) = (crate::board::local_today(), now_ms(), b.errors.is_empty());
         egui::ScrollArea::vertical().id_salt("cards").auto_shrink([false, false]).max_height(list.height()).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
@@ -190,7 +189,7 @@ impl Ui {
                 let mut job = egui::text::LayoutJob::default();
                 let mut line = |t: &str, col: Color32| if !t.is_empty() { let nl = if job.is_empty() { "" } else { "\n" }; job.append(&format!("{nl}{t}"), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: col, ..Default::default() }); };
                 line(&say, say_col);
-                if !quiet { line(&row_words(b, st.id, ts, with_plan, limit_held.contains(&st.id), parts, today), *DIM); }
+                if !quiet { line(&row_words(b, st.id, ts, with_plan, held_words(&snap.board_auto, &p.path, st.id), parts, today), *DIM); }
                 job.wrap = egui::text::TextWrapping { max_width: text_w.max(10.0), max_rows: 3, break_anywhere: false, overflow_character: Some('…') };
                 let sg = (!job.is_empty()).then(|| ui.painter().layout_job(job));
                 let text_h = tg.size().y + sg.as_ref().map_or(0.0, |g| g.size().y + 2.0);

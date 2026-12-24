@@ -114,6 +114,8 @@ impl LowMem {
         if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return None; }
         Self::of(m.ullAvailPageFile, m.ullTotalPageFile, was)
     }
+    /// "less than 3 GB": whole GB, as in the snapshot's hash (`backend/state.rs`), or the shown number would lag behind.
+    pub fn words(&self) -> String { format!("less than {} GB", (self.free >> 30) + 1) }
 }
 
 /// A step that starts as soon as nothing is paused.
@@ -1021,6 +1023,7 @@ mod shared_tests {
     fn little_memory_goes_by_the_commit_limit() {
         let gb = |n: f64| (n * (1u64 << 30) as f64) as u64;
         let low = |free: f64, limit: f64, was: bool| LowMem::of(gb(free), gb(limit), was).is_some();
+        assert_eq!([0.4, 2.0, 2.9].map(|f| LowMem { free: gb(f), limit: gb(64.0) }.words()), ["less than 1 GB", "less than 3 GB", "less than 3 GB"]);
         assert!(low(2.9, 100.0, false) && !low(3.1, 100.0, false));
         assert!(low(3.9, 100.0, true) && !low(4.1, 100.0, true), "it stays low until there is clearly more");
         assert!(!low(1.5, 18.0, false) && low(1.0, 18.0, false), "a small PC isn't always low");

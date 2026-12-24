@@ -64,7 +64,7 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
 
 /// `--demo board`: sample boards for `--shot --view board` (never touches real files). The first project gets a staged
 /// board with every problem state; `board-plain` = one without stages (folds), `board-bad` = a file that doesn't parse,
-/// `board-none` = no boards at all.
+/// `board-none` = no boards at all, `board-memory` = the first one while Windows is low on memory instead of the limit pause.
 pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     use crate::board::{parse, Task, TaskState as T};
     snap.boards.clear();
@@ -72,6 +72,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     snap.board_unverified.clear();
     if which == "board-none" { return; }
     let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
+    let (full, memory) = (matches!(which, "board" | "board-memory"), which == "board-memory");
     let raw = match which {
         "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",
         "board-bad" => "# Board: Space shooter\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [ ] 2. Player ship\nWASD movement, screen bounds.\n\n## [ ] 2. Shooting\nSpace fires bullets.\n\n## [?] 3. Enemies\nWaves.\n",
@@ -85,13 +86,14 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     let mut tasks = b.tasks(|_| None);
     if which == "board-long" { tasks.insert(23, Task { state: T::Running, session: Some("demo-23".into()) }); }
     // The demo sessions keep their old names (demo-4 = step 1.2): `--demo many` fills in sessions demo-0..20.
-    if which == "board" { for (sess, id, state) in [(4, 1002, T::Running), (5, 1003, T::Paused), (6, 1004, T::NeedsYou), (7, 1005, T::Failed), (8, 1006, T::Check), (12, 1010, T::Check), (13, 1011, T::Check)] { tasks.insert(id, Task { state, session: Some(format!("demo-{sess}")) }); } }
+    if full { for (sess, id, state) in [(4, 1002, T::Running), (5, 1003, T::Paused), (6, 1004, T::NeedsYou), (7, 1005, T::Failed), (8, 1006, T::Check), (12, 1010, T::Check), (13, 1011, T::Check)] { tasks.insert(id, Task { state, session: Some(format!("demo-{sess}")) }); } }
     snap.board_tasks.insert(p.clone(), tasks);
     snap.board_auto = Default::default();
-    if which == "board" {
+    if full {
         let until = now_ms() + 47.0 * 60e3;
         snap.board_auto.on.insert(p.clone());
-        snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) });
+        if memory { snap.board_auto.low_mem = Some(crate::board::LowMem { free: 5 << 29, limit: 64 << 30 }); }
+        else { snap.board_auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: Some(until) }); }
         snap.board_auto.held.insert(p.clone(), vec![1007]);
         snap.board_auto.resume_at.insert(p.clone(), [(1003, until)].into());
         // Step 1.1 is ticked off with a part nobody verified.
@@ -101,7 +103,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
         if let Some(i) = b.stage_of(1006) { snap.board_auto.wraps.insert(p.clone(), HashMap::from([(crate::board::stage_key(&b, i), "Shooting, collisions and power-ups are in; score counts up.\nNot tried by hand: power-up pickup while the shield is up.\nThe next stage needs the wave timer finished before the boss fight.".to_string())])); }
     }
     snap.board_auto.checks.clear();
-    if which == "board" {
+    if full {
         use crate::{board::{CheckPhase as P, StepCheck}, gate::{Attempt, CheckResult, Outcome}};
         let mk = |phase, effort: &str, fixes, retries, result: Option<CheckResult>| StepCheck { phase, attempt: Attempt { restarts: 0, effort: Some(effort.into()), model: None, fixes, reruns: 0, asks: 0, resumes: 0 }, retries, command: "cargo test".into(), result, at: now_ms() };
         let fail = CheckResult { outcome: Outcome::Exited(101), tail: "running 12 tests\ntest enemy::wave_speed ... FAILED\n\nfailures:\n    enemy::wave_speed\n\nthread 'enemy::wave_speed' panicked at src/enemy.rs:48:9:\nassertion `left == right` failed\n  left: 1.0\n right: 1.6".into(), files: vec!["src/enemy.rs".into()] };

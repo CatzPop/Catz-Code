@@ -3,7 +3,7 @@
 use super::*;
 use super::board_kanban::{card_col, card_say, columns, pending};
 use super::board_nav::{end_of, feature_tabs, plan_name, End};
-use super::board_view::{parts_of, row_words, section};
+use super::board_view::{held_words, parts_of, row_words, section};
 use crate::board::{Board, TaskState};
 use crate::history::Part;
 use crate::home_inspector::{ActRow, HomePage, LiveRow, PageAct};
@@ -36,7 +36,7 @@ pub fn board(snap: &Snapshot, p: &Project, b: &Board) -> Value {
             let chat = tasks.and_then(|t| t.get(&id)).and_then(|t| t.session.as_ref());
             let (say, say_col) = card_say(snap, p, id, which, ts, chat);
             cards.insert(id.to_string(), json!({ "sect": format!("{which:?}").to_lowercase(), "say": say, "tone": tone(say_col), "edge": tone(card_col(ts, c, pending(snap, p, ts, id))),
-                "words": row_words(b, id, ts, false, held.contains(&id), &parts, today) }));
+                "words": row_words(b, id, ts, false, held_words(&snap.board_auto, &p.path, id), &parts, today) }));
         }
     }
     let plans: Vec<Value> = feature_tabs(b, None).iter().map(|f| json!({ "num": f.num, "name": plan_name(f), "end": end_json(end_of(snap, &p.path, b, &|id| b.feature_of(id).is_some_and(|x| x.num == f.num))) })).collect();

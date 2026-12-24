@@ -129,7 +129,7 @@ impl Ui {
         // A check run under way shows its minutes: they move without a new snapshot.
         let now = now_ms();
         if auto.runs_in(&p.path).next().is_some() { ui.ctx().request_repaint_after(Duration::from_secs(5)); }
-        // Starts that wait for the limit pause to end.
+        // Starts that wait for the limit pause to end, or for memory.
         let held: &[u32] = auto.held.get(&p.path).map_or(&[], |v| v.as_slice());
         let at_or_in = |ts: f64| { let w = crate::util::clock_or_in(ts); if w.starts_with("in ") { w } else { format!("at {w}") } };
         // A finished chat whose check or review is still under way: waits on the dashboard, not the user.
@@ -160,7 +160,10 @@ impl Ui {
                     Some(crate::board::CheckPhase::Running) => match auto.run_of(&p.path, id) { Some(r) => format!("Its chat ended · check running · {}", mins((now - r.started) / 1000.0)), None => "Its chat ended · check running".into() },
                     _ => "Its chat ended without marking the step done".into() }, if pending(id) { *DIM } else { YOU }),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
-                T::Ready | T::Waiting if held.contains(&id) => (match crate::board::queue_time(auto.pause) { Some(t) => format!("Queued · starts {} (limit reset)", at_or_in(t)), None => "Queued · starts by itself when the pause ends".into() }, *DIM),
+                T::Ready | T::Waiting if held.contains(&id) => (match (crate::board::queue_time(auto.pause), auto.low_mem.is_some()) {
+                    (Some(t), low) => format!("Queued · starts {} (limit reset){}", at_or_in(t), if low { ", if there is memory" } else { "" }),
+                    (None, true) if auto.pause.is_none() => "Queued · starts by itself when there is memory again".into(),
+                    (None, low) => format!("Queued · starts by itself when the pause ends{}", if low { " and there is memory" } else { "" }) }, *DIM),
                 T::Running if sid.is_none() => ("Marked in progress by hand: no board chat to open".into(), *DIM),
                 T::Waiting => (wait_note(b, id), *DIM2),
                 // Ticked off, but the reviewer named a part nobody verified.
@@ -180,7 +183,12 @@ impl Ui {
                 T::Waiting => vec![("Start anyway", Btn::Normal, Act::Start, "Start it now, before what it waits on is done")],
             };
             if sid.is_none() { acts.retain(|a| !matches!(a.2, Act::Open)); }
-            if held.contains(&id) && matches!(ts, T::Ready | T::Waiting) { acts.insert(0, ("Start now anyway", Btn::Normal, Act::Anyway, "Ignore the limit pause and start the queued steps now")); }
+            // Held for memory: "Start now anyway" is about the limit only. The step's own "Start" is the way out, but not while the limit
+            // holds it too (it would only be queued again): then the button on the limit's notice comes first.
+            if held.contains(&id) && matches!(ts, T::Ready | T::Waiting) {
+                if auto.low_mem.is_none() { acts.insert(0, ("Start now anyway", Btn::Normal, Act::Anyway, "Ignore the limit pause and start the queued steps now")); }
+                else if auto.pause.is_some() { acts.retain(|a| !matches!(a.2, Act::Start)); }
+            }
             let (note, note_col) = match b.step(id).filter(|s| s.worktree) {
                 Some(st) => { let (m, files) = worktree_merge(st, auto.checks.get(&p.path).and_then(|c| c.get(&id)));
                     let mut w = format!("Worktree board/{id} · {m}"); if !files.is_empty() { w += &format!(" in {}", files.join(", ")); }
@@ -231,13 +239,13 @@ impl Ui {
                     let stuck: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
                     let mut paused: Vec<u32> = auto.checks.get(&p.path).map(|m| m.iter().filter(|(_, c)| matches!(c.phase, crate::board::CheckPhase::Paused(_))).map(|(id, _)| *id).collect()).unwrap_or_default();
                     paused.sort();
-                    if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
-                    if auto.pause.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started now (the board starts them by itself within a minute, but not one whose start didn't take, whose old chat stopped, or that sits in a stage with a failed or to-check step) and runs paused checks again.").clicked() {
+                    if crate::look::switch(ui, true, "Runs by itself").on_hover_text("On: a step starts by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full or Windows is low on memory.\nClick to stop after the steps that are running now.").clicked() { self.b.board_auto_set(&p.path, false, mode.clone(), model.clone()); }
+                    if auto.pause.is_none() && auto.low_mem.is_none() && (!stuck.is_empty() || !paused.is_empty()) && button(ui, "Resume", Btn::Primary, true).on_hover_text("Starts every ready step that hasn't started now (the board starts them by itself within a minute, but not one whose start didn't take, whose old chat stopped, or that sits in a stage with a failed or to-check step) and runs paused checks again.").clicked() {
                         if !stuck.is_empty() { self.b.board_start_many(&p.path, stuck, mode.clone(), model.clone()); }
                         for id in paused { self.b.board_check_rerun(&p.path, id); }
                     }
                 } else if writable && lead < n {
-                    if button(ui, "Run board", Btn::Primary, true).on_hover_text("Starts every ready step now, each in its own chat, then each next step by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full.\nIts chats use the model and permission mode picked on the new-chat screen.").clicked() {
+                    if button(ui, "Run board", Btn::Primary, true).on_hover_text("Starts every ready step now, each in its own chat, then each next step by itself as soon as everything it needs is done.\nIt never goes past a failed or to-check step, and waits while a usage limit is nearly full or Windows is low on memory.\nIts chats use the model and permission mode picked on the new-chat screen.").clicked() {
                         self.b.board_auto_set(&p.path, true, mode.clone(), model.clone());
                         let ids: Vec<u32> = b.steps.iter().map(|s| s.id).filter(|id| state(*id) == T::Ready && !held.contains(id)).collect();
                         if !ids.is_empty() { self.b.board_start_many(&p.path, ids, mode.clone(), model.clone()); }
@@ -308,14 +316,16 @@ impl Ui {
                 let mut job = egui::text::LayoutJob::default();
                 job.append(&head, 0.0, egui::TextFormat { font_id: semibold(12.5), color: YOU, ..Default::default() });
                 let mut rest = format!("   {} limit at {}%.", if pz.weekly { "Weekly" } else { "5-hour" }, pz.pct.round() as i64);
-                if !held.is_empty() { rest += &format!(" {} task{} start{} then.", held.len(), if held.len() == 1 { "" } else { "s" }, if held.len() == 1 { "s" } else { "" }); } else { rest += " Nothing new starts; running chats keep going."; }
+                if !held.is_empty() && auto.low_mem.is_none() { rest += &format!(" {} then.", tasks_start(held.len())); } else { rest += " Nothing new starts; running chats keep going."; }
                 job.append(&rest, 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: *TEXT, ..Default::default() });
                 let text = |ui: &mut egui::Ui| {
                     let l = egui::Label::new(job);
                     ui.add(if narrow { l.wrap() } else { l.truncate() }).on_hover_text(format!("The {} limit is at {}%. Nothing new starts; running chats keep going.", if pz.weekly { "weekly" } else { "5-hour" }, pz.pct.round() as i64));
                 };
-                let anyway = |ui: &mut egui::Ui| if button(ui, "Start now anyway", Btn::Normal, true).on_hover_text("Stop waiting for this limit: waiting starts go now, and new ones start right away until it resets").clicked() { self.b.board_start_anyway(); };
-                let drop = |ui: &mut egui::Ui| if !held.is_empty() && button(ui, "Don't start them", Btn::Ghost, true).on_hover_text("Forget the starts that are waiting on this board").clicked() { self.b.board_unhold(&p.path); };
+                let tip = if auto.low_mem.is_some() { "Stop waiting for this limit until it resets. Waiting starts then still wait for memory; one you start yourself goes at once" } else { "Stop waiting for this limit: waiting starts go now, and new ones start right away until it resets" };
+                let anyway = |ui: &mut egui::Ui| if button(ui, "Start now anyway", Btn::Normal, true).on_hover_text(tip).clicked() { self.b.board_start_anyway(); };
+                // (Low on memory too: that notice has it.)
+                let drop = |ui: &mut egui::Ui| if !held.is_empty() && auto.low_mem.is_none() && button(ui, "Don't start them", Btn::Ghost, true).on_hover_text("Forget the starts that are waiting on this board").clicked() { self.b.board_unhold(&p.path); };
                 // One line with the buttons at its right end; in a narrow pane they go under the whole sentence.
                 if narrow {
                     text(ui);
@@ -326,6 +336,22 @@ impl Ui {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| { drop(ui); anyway(ui); ui.with_layout(Layout::left_to_right(Align::Center), text); });
                     });
                 }
+            });
+        }
+        // Low on memory: nobody's turn, so not amber; and no "Start now anyway", which is about the limit.
+        if let Some(low) = auto.low_mem {
+            ui.add_space(6.0);
+            notice(ui, BUSY, |ui| {
+                ui.set_width(ui.available_width());
+                let mut job = egui::text::LayoutJob::default();
+                job.append("Waiting for memory", 0.0, egui::TextFormat { font_id: semibold(12.5), color: BUSY, ..Default::default() });
+                let rest = if held.is_empty() { "No new starts or checks until there is more.".to_string() } else { format!("{} once there is more.", tasks_start(held.len())) };
+                job.append(&format!("   Windows has {} left. {rest}", low.words()), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: *TEXT, ..Default::default() });
+                let tip = format!("Windows has {} of memory left (RAM and page file). Until there is more, nothing starts by itself and no new check begins; running chats keep going.{}\nClosing programs you don't need helps.", low.words(), if auto.pause.is_none() { "\nA step you start yourself goes at once." } else { "" });
+                let text = |ui: &mut egui::Ui| { let l = egui::Label::new(job); ui.add(if narrow { l.wrap() } else { l.truncate() }).on_hover_text(tip); };
+                let drop = |ui: &mut egui::Ui| if !held.is_empty() && button(ui, "Don't start them", Btn::Ghost, true).on_hover_text("Forget the starts that are waiting on this board").clicked() { self.b.board_unhold(&p.path); };
+                if narrow { text(ui); drop(ui); }
+                else { ui.horizontal(|ui| { ui.spacing_mut().item_spacing.x = 8.0; ui.with_layout(Layout::right_to_left(Align::Center), |ui| { drop(ui); ui.with_layout(Layout::left_to_right(Align::Center), text); }); }); }
             });
         }
         ui.add_space(8.0);
@@ -714,6 +740,7 @@ impl Ui {
                         if !g.command.is_empty() { ui.label(RichText::new(&g.command).size(12.0).color(DIM2).monospace()); }
                     });
                     if let P::Paused(why) = &g.phase { ui.label(RichText::new(why).size(12.0).color(col)); }
+                    if let (P::Queued, Some(low)) = (&g.phase, snap.board_auto.low_mem) { ui.label(RichText::new(format!("Waits for memory: Windows has {} left", low.words())).size(12.0).color(DIM)); }
                     if let Some(r) = mine { ui.label(RichText::new(run_line(r, st.id, now_ms(), &sref)).size(12.0).color(if r.overdue { YOU } else { *DIM })); }
                     else if let (P::Queued, Some(r)) = (&g.phase, run) { ui.label(RichText::new(wait_line(r, &sref)).size(12.0).color(DIM)); }
                     // No run under way and it still waits: a step is fixing a failed check, and the next run starts when that fix is in.
@@ -914,12 +941,25 @@ pub(super) fn state_say(ts: crate::board::TaskState, pending: bool, stuck: bool)
     }
 }
 
-/// The rest of that line: the plan's name (`with_plan`: every plan is shown) and what the step waits for, by name.
-pub(super) fn row_words(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, with_plan: bool, held: bool, parts: &Parts, today: u32) -> String {
+/// "1 task starts", "3 tasks start".
+fn tasks_start(n: usize) -> String { if n == 1 { "1 task starts".into() } else { format!("{n} tasks start") } }
+
+/// When step `id` starts, if it is one of the starts that wait for the limit or for memory (`BoardAuto::held`): the `held` of `row_words`.
+pub(super) fn held_words(auto: &crate::backend::BoardAuto, path: &str, id: u32) -> Option<&'static str> {
+    auto.held.get(path).filter(|h| h.contains(&id))?;
+    Some(match (auto.low_mem.is_some(), auto.pause.is_some()) {
+        (true, false) => "Starts when there is memory again",
+        (true, true) => "Starts when the usage limit resets and there is memory",
+        _ => "Starts when the usage limit resets",
+    })
+}
+
+/// The rest of that line: the plan's name (`with_plan`: every plan is shown) and what the step waits for, by name (`held`: `held_words`).
+pub(super) fn row_words(b: &crate::board::Board, id: u32, ts: crate::board::TaskState, with_plan: bool, held: Option<&str>, parts: &Parts, today: u32) -> String {
     use crate::board::TaskState as T;
     let mut out: Vec<String> = vec![];
     if with_plan { out.extend(b.feature_of(id).map(plan_name)); }
-    if held && matches!(ts, T::Ready | T::Waiting) { out.push("Starts when the usage limit resets".into()); }
+    if let Some(h) = held.filter(|_| matches!(ts, T::Ready | T::Waiting)) { out.push(h.into()); }
     else if ts == T::Waiting && !b.needs_ok(id, today) {
         if let Some(d) = b.held_until(id, today) { out.push(format!("Starts {}", crate::board::date_text(d, today))); }
         else { out.extend(after_words(b, id, parts)); }
@@ -984,9 +1024,14 @@ mod tests {
         let (b, st) = board("# Feature 1: Ships\n# Stage 1: A\n## [~] 1. Hull\nFiles: none\nArea: X\n## [ ] 2. Legs\nNeeds: 1\nFiles: none\nArea: X\n## [ ] 3. Cabin\nNeeds: 1\nFiles: none\nArea: X\n## [ ] 4. Fly it\nNeeds: 1, 2\nFiles: none\nArea: X\n## [ ] 5. Ship it\nNeeds: 1, 2, 3\nFiles: none\nArea: X\n## [ ] 6. Later\nNot-before: 2027-06-01\nFiles: none\nArea: X\n## [ ] 7. Ask\nNot-before: 2099-01-01\nFiles: none\nArea: X\n", 20261221);
         let p = super::parts_of(&b, &|id| st[&id], 20261221);
         let w = |id: u32, plan, held| super::row_words(&b, id, st[&id], plan, held, &p, 20261221);
-        assert_eq!([w(1002, false, false), w(1004, false, false), w(1005, false, false)], ["After: Hull", "After: Legs", "After: Legs and 1 more"]);
-        assert_eq!([w(1001, true, false), w(1002, true, false), w(1007, true, false), w(1007, false, false)], ["Ships", "Ships  ·  After: Hull", "Ships", ""]);
-        assert_eq!([w(1002, false, true), w(1006, false, false)], ["Starts when the usage limit resets", "Starts Jun 1 2027"]);
+        assert_eq!([w(1002, false, None), w(1004, false, None), w(1005, false, None)], ["After: Hull", "After: Legs", "After: Legs and 1 more"]);
+        assert_eq!([w(1001, true, None), w(1002, true, None), w(1007, true, None), w(1007, false, None)], ["Ships", "Ships  ·  After: Hull", "Ships", ""]);
+        let mut auto = crate::backend::BoardAuto { held: [("p".to_string(), vec![1002])].into(), ..Default::default() };
+        assert_eq!([w(1002, false, super::held_words(&auto, "p", 1002)), w(1006, false, super::held_words(&auto, "p", 1006))], ["Starts when the usage limit resets", "Starts Jun 1 2027"]);
+        auto.low_mem = Some(crate::board::LowMem { free: 1 << 30, limit: 64 << 30 });
+        assert_eq!(super::held_words(&auto, "p", 1002), Some("Starts when there is memory again"));
+        auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: None });
+        assert_eq!(super::held_words(&auto, "p", 1002), Some("Starts when the usage limit resets and there is memory"));
     }
 
     #[test]

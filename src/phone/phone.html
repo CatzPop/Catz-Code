@@ -618,6 +618,7 @@ function chatsTab(top, body, r) {
   if (nClosed) { const c = el("button", "fchip end" + (prefs.closed ? " on" : ""), "Closed"); c.append(el("i", null, String(nClosed))); c.title = "Show closed chats too"; c.onclick = () => { prefs.closed = !prefs.closed; savePrefs(); renderTab(true); }; chips.append(c); }
   const mb = top.querySelector(".minibox"); mb.replaceChildren();
   if (state.pause) mb.append(el("div", "notice", "Board starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%."));
+  if (state.lowMem) mb.append(el("div", "notice", "Board starts and checks wait for memory: the PC has " + state.lowMem + " left."));
   const cur = r.v === "chat" ? r.id : null, m = body;
   const match = (s) => shown(s) && inF(s, filter) && (!query || (s.name + " " + s.project + " " + (s.topic || "") + " " + (s.activity || "")).toLowerCase().includes(query));
   const order = (a, b) => RANK[statusOf(a)] - RANK[statusOf(b)] || (b.start || 0) - (a.start || 0) || (a.id < b.id ? -1 : 1);
@@ -991,6 +992,7 @@ function boardTab(m) {
   if (b.bad) w.append(el("div", "notice bad", "BOARD.md has a problem, so nothing can start until it is fixed: " + b.bad));
   if (state.pause) { const p = el("div", "notice", "New starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%" + (state.pause.until ? " (resets " + until(state.pause.until) + ")" : "") + ". ");
     const go = el("button", "btn sm", "Start now anyway"); go.onclick = () => act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); p.append(go); w.append(p); }
+  if (state.lowMem) w.append(el("div", "notice", "New starts and checks wait for memory: the PC has " + state.lowMem + " left." + (state.pause ? "" : " A step you start yourself goes at once.")));
   // The checks that run now: one per step, or on a `Checks: shared` board one run for several. Its line goes on each of those cards, its Stop button here.
   const mins = x => x < 1 ? "under a minute" : x + " min";
   const stepsTxt = (r) => "step" + (r.steps.length > 1 ? "s " : " ") + (r.stepRefs || r.steps).join(", ");
@@ -1031,13 +1033,14 @@ function stepCard(ctx, s, colIx) {
   const stuck = s.state === "check" && !s.session, resolve = (btn) => { if (confirm("Start a new chat that checks what is really finished in step " + ref + " and completes the rest?")) op("resolve", "Resolve chat started")(btn); };
   // The one button on the card, as on the PC; the others show when the card is open.
   let main = null;
-  if (held && (s.state === "ready" || s.state === "waiting")) main = ["Start now anyway", "", (btn) => { btn.disabled = true; act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); }];
+  // Held for memory: that button is about the limit only. "Start" is the way out, unless the limit holds the step too (it would only be queued again).
+  if (held && !state.lowMem && (s.state === "ready" || s.state === "waiting")) main = ["Start now anyway", "", (btn) => { btn.disabled = true; act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); }];
   else if (s.pending) main = null;
   else if (s.state === "needsyou" && s.session) main = ["Answer", "you", openChat];
   else if (s.state === "failed" || s.state === "paused") main = [s.state === "failed" ? "Retry" : "Continue", "you", op("retry", "Carrying on with step " + ref)];
   else if (stuck) main = b.bad ? null : ["Resolve", "you", resolve];
   else if (s.state === "check") main = ["Review", "you", openChat];
-  else if (s.state === "ready" && !b.bad) main = ["Start", "", start];
+  else if (s.state === "ready" && !b.bad && !(held && state.pause)) main = ["Start", "", start];
   const mk = ([l, cls, fn]) => { const x = el("button", "btn sm" + (cls ? " " + cls : ""), l); x.onclick = (e) => { e.stopPropagation(); fn(x); }; return x; };
   const top = el("div", "ktop"), tx = el("div", "ktx"); tx.append(el("div", "kt", s.title));
   const sess = s.session ? state.sessions.find(x => x.id === s.session) : null;
@@ -1053,7 +1056,7 @@ function stepCard(ctx, s, colIx) {
   if (s.unverified) sub("Unverified: " + s.unverified, "var(--you)");
   if (s.needsOk) sub("Nothing starts it until you do: read it, then start it on the PC."); else if (s.startsOn && s.status === "todo") sub("Starts " + s.startsOn);
   if ((s.needs || []).length && s.status === "todo") sub("Waits on " + (s.waits ? s.waits.split(", ").map(x => /^\d/.test(x) ? "#" + x : x).join(", ") : (s.needRefs || s.needs).map(x => "#" + x).join(", ")));
-  if (held) sub("Queued · starts " + (b.queueAt ? until(b.queueAt) + " (limit reset)" : "when the pause ends"));
+  if (held) sub("Queued · starts " + (b.queueAt ? until(b.queueAt) + " (limit reset)" + (state.lowMem ? ", if there is memory" : "") : state.lowMem ? (state.pause ? "when the pause ends and there is memory" : "when there is memory again") : "when the pause ends"));
   if (s.worktree) { const wt = s.worktree; sub("Worktree " + wt.branch + " · " + wt.merge + (wt.files.length ? " in " + wt.files.slice(0, 4).join(", ") : ""), wt.merge === "merge conflict" || wt.merge === "merge failed" ? "var(--bad)" : null); }
   const ck = s.check;
   if (ck) {
@@ -1061,6 +1064,7 @@ function stepCard(ctx, s, colIx) {
     const att = [ck.model, ck.effort].filter(Boolean).join(" · ") + (ck.fixes ? " · fix round " + ck.fixes : "") + (ck.retries ? " · retried " + ck.retries + "×" : "");
     const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : live ? "running" : ck.phase === "resumed" ? "" : failed || ck.phase === "paused" ? "failed" : ""), "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); d.append(cl);
     const crun = ck.phase === "running" && (b.runs || []).find(r => r.steps.includes(s.id)); if (crun) sub(runTxt(crun));
+    if (ck.phase === "queued" && state.lowMem) sub("Waits for memory: the PC has " + state.lowMem + " left");
     if (ck.phase === "queued" && !s.worktree && b.fixHolds && b.fixHolds.length) sub("Waits until the fix in step" + (b.fixHolds.length > 1 ? "s " : " ") + (b.fixHoldRefs || b.fixHolds).join(", ") + " is in");
     if (ck.why) sub(ck.why);
     if (failed) sub(res.outcome === "timeout" ? "The check timed out." : res.outcome === "notstarted" ? "The check couldn't start." : "Exit code " + res.code + (res.files.length ? " · " + res.files.slice(0, 4).join(", ") : ""));
