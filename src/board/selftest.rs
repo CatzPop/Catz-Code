@@ -551,7 +551,7 @@ Files: `ui.rs` if needed
                 else if m.solo_ask(id, &ctx, now) { begun.push(id); }
             }
             m.drop_reset(b);
-            if !b.shared_checks { begun.extend(m.next_solo(b, now).map(|x| x.0)); return (None, begun); }
+            if !b.shared_checks { begun.extend(m.next_solo(b, chats, now).map(|x| x.0)); return (None, begun); }
             m.requeue_restarted(|id| b.check_for(id).is_some() && b.step(id).is_some_and(|s| s.status != Status::Todo), chats, now);
             let limit = crate::gate::limit(b.check_timeout, crate::gate::usual(&m.pass_secs)).as_secs() as u32;
             (m.next_run_when_clear(b, chats, limit, now), begun)

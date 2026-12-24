@@ -664,7 +664,7 @@ impl Backend {
                 // Why the queue stands still, when it does: the steps that are fixing a failed check in the project folder.
                 let holds = m.fixing_main(b, &states, now);
                 if !holds.is_empty() && m.gates.iter().any(|(id, g)| g.phase == crate::board::CheckPhase::Queued && b.step(*id).is_some_and(|s| !s.worktree)) { view.fix_holds.insert(path.clone(), holds); }
-            } else if let Some((id, command)) = (!b.shared_checks).then(|| m.next_solo(b, now)).flatten() {
+            } else if let Some((id, command)) = (!b.shared_checks).then(|| m.next_solo(b, &states, now)).flatten() {
                 // Checks that waited for memory (or whose `Checks: shared` line was taken out): one after the other.
                 gate_work.push(GateWork::Check { project: path.clone(), id, command });
             }
@@ -1335,7 +1335,8 @@ impl Backend {
                 let command = self.board_mem.lock().unwrap().get(project).and_then(|m| m.gates.get(&id)).map(|g| g.command.clone());
                 // `Checks: shared`, or checks wait for memory: it waits its turn like any other check.
                 let queued = command.as_ref().is_some_and(|c| !c.trim().is_empty()) && self.board_mem.lock().unwrap().get_mut(project).is_some_and(|m| {
-                    let waits = board.shared_checks || m.solo_waits();
+                    // (Not on a step that is "to do": nothing waits for one, `drop_reset`.)
+                    let waits = board.shared_checks || (step.status != Status::Todo && m.solo_waits());
                     if waits { m.gate_requeue(id, now_ms()); }
                     waits
                 });
@@ -1506,7 +1507,23 @@ impl Backend {
     /// Start a chat for each of these steps at once (a whole stage: "Start stage"). Steps that aren't "to do" any more are skipped.
     /// While the limit pause is on or memory is low they wait for that to end instead (`board_hold`).
     pub fn board_start_many(&self, project: &str, ids: Vec<u32>, mode: Option<String>, model: Option<String>) {
-        if PASSIVE.load(Ordering::Relaxed) || self.board_hold(project, &ids, &mode, &model, true) { return; }
+        if PASSIVE.load(Ordering::Relaxed) { return; }
+        // One whose files a started step holds, or one before it in the list, doesn't go in the queue either: it is skipped as in `board_start_job`,
+        // which no longer looks at the started ones when the queue goes.
+        let ids = if self.low_mem.lock().unwrap().is_none() { ids } else {
+            let snap = self.snapshot.read().unwrap().clone();
+            let (board, tasks) = (snap.boards.get(project), snap.board_tasks.get(project));
+            let mut go: Vec<u32> = vec![];
+            for id in ids {
+                let active = |y: u32| go.contains(&y) || tasks.and_then(|t| t.get(&y)).is_some_and(|t| matches!(t.state, crate::board::TaskState::Running | crate::board::TaskState::NeedsYou)) || board.and_then(|b| b.step(y)).is_some_and(|s| s.status == crate::board::Status::Working);
+                match board.and_then(|b| b.holders_with(id, &active, &|_| false).into_iter().next().map(|h| (b, h))) {
+                    Some((b, (y, f))) => self.toast(format!("Step {} waits on {}: {f}", b.step_ref(id), b.step_ref(y)), false),
+                    None => go.push(id),
+                }
+            }
+            go
+        };
+        if self.board_hold(project, &ids, &mode, &model, true) { return; }
         self.board_start_job(project, ids.into_iter().map(|id| (id, mode.clone(), model.clone())).collect(), true);
     }
 
@@ -2196,7 +2213,7 @@ mod tests {
             fs::write(d.join("BOARD.md"), board).unwrap();
             d.to_string_lossy().into_owned()
         };
-        let one = project("one", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n\n## [~] 3. c\nCheck: ping -n 600 127.0.0.1 > nul\nFiles: c.txt\n\n## [~] 4. d\nCheck: echo no& exit 1\nFiles: d.txt\n\n## [ ] 5. e\nFiles: e.txt\n"));
+        let one = project("one", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n\n## [~] 3. c\nCheck: ping -n 600 127.0.0.1 > nul\nFiles: c.txt\n\n## [~] 4. d\nCheck: echo no& exit 1\nFiles: d.txt\n\n## [ ] 5. e\nFiles: e.txt\n\n## [ ] 6. f\nFiles: e.txt\n\n## [ ] 7. g\nFiles: d.txt\n"));
         let two = project("two", &format!("# Board: t\nChecks: shared\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: bad.txt\n"));
         fs::write(projects_file(), projects_to_json(&[Project { name: "one".into(), path: one.clone() }, Project { name: "two".into(), path: two.clone() }]).to_string()).unwrap();
         let b = Backend::new(Arc::new(|| {}));
@@ -2239,7 +2256,7 @@ mod tests {
         until("the boards see it", &|| b.snapshot.read().unwrap().board_auto.low_mem.is_some());
         b.board_gate_apply(&one, 4, crate::gate::Action::Retry { effort: "high".into(), model: None });
         { let mem = b.board_mem.lock().unwrap(); assert!(mem[&one].retry_waits(4) && matches!(&mem[&one].gates[&4].phase, P::Paused(w) if w.contains("nobody"))); }
-        b.board_start_many(&one, vec![5], None, None);
+        b.board_start_many(&one, vec![5, 6, 7], None, None); // (6 shares its file with 5, 7 with a started step)
         assert!(!b.board_hold(&one, &[5], &None, &None, false), "one started by hand goes");
         for id in [2, 4] { b.board_check_rerun(&one, id); }
         b.board_check_rerun(&two, 2);
@@ -2250,6 +2267,10 @@ mod tests {
         while t.elapsed() < Duration::from_secs(6) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(queued() && b.board_mem.lock().unwrap()[&one].held.iter().map(|h| h.id).eq([5]) && b.snapshot.read().unwrap().board_auto.held.get(&one).is_some_and(|h| h == &[5]));
         b.board_unhold(&one);
+        // The second run of a check on a step that is "to do" isn't put in a queue it would be dropped from.
+        b.board_mem.lock().unwrap().get_mut(&one).unwrap().gate_begin(5, &GateCtx { effort: None, model: None, files: None, command: "echo fine" }, now_ms());
+        b.board_gate_apply(&one, 5, crate::gate::Action::Recheck);
+        until("it runs", &|| ticked(&one, 5));
         *b.mem_ask.lock().unwrap() = |_| None;
         b.poke();
         until("they run when there is memory again", &|| [(&one, 2), (&one, 4), (&two, 2)].iter().all(|(p, id)| paused(p, *id, "nobody to send the fix to")));

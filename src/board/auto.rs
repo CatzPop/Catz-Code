@@ -200,7 +200,7 @@ pub struct AutoMem {
     ahead: std::collections::HashMap<u32, f64>,
     /// Checks that run on their own (a board without `Checks: shared`), by step: the latest one started (memory only). Only its result
     /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost, on purpose: it ends at its
-    /// own, it holds up no other step's check, and it may wait for the clean copy as long as other checks build there. (Its thread can't die
+    /// own, it holds up no other step's check (but those that wait for memory, `next_solo`), and it may wait for the clean copy as long as other checks build there. (Its thread can't die
     /// and leave it "running" either: in a release build a panic ends the whole app, and after the restart its check runs again, `restarted_again`.)
     solo: std::collections::HashMap<u32, Solo>,
     /// What the chat is told along with the last failed check's output, by step (memory only): the same again for "Fix it" or a retry.
@@ -609,9 +609,10 @@ impl AutoMem {
     }
     /// A board without `Checks: shared`: the waiting check that begins now, with the command the board has for it now: the one that has
     /// waited longest, one at a time, and none while memory is low. (Also what is left in the queue when that line is taken out.)
-    pub fn next_solo(&mut self, b: &Board, now: f64) -> Option<(u32, String)> {
+    /// Not for a step whose chat is at work again (it had time for that while the check waited): its turn comes when the chat is through.
+    pub fn next_solo(&mut self, b: &Board, chats: &std::collections::HashMap<u32, ChatState>, now: f64) -> Option<(u32, String)> {
         if self.low_mem || !b.errors.is_empty() || self.gates.values().any(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()) { return None; }
-        let (id, _, command) = self.gates.iter().filter(|(_, g)| g.phase == CheckPhase::Queued).filter_map(|(id, g)| Some((*id, g.at, b.check_for(*id)?.to_string())))
+        let (id, _, command) = self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && !matches!(chats.get(id), Some(ChatState::Busy | ChatState::NeedsYou))).filter_map(|(id, g)| Some((*id, g.at, b.check_for(*id)?.to_string())))
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))?;
         let g = self.gates.get_mut(&id)?;
         g.phase = CheckPhase::Running; g.command = command.clone(); g.at = now;
@@ -1904,27 +1905,32 @@ mod shared_tests {
         let head = "# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [~] 1. one\nFiles: a.rs\n\n## [~] 2. two\nFiles: b.rs\n\n## [~] 3. three\nCheck: npm test\nFiles: c.rs\n";
         let b = parse(head);
         let mut m = AutoMem { low_mem: true, ..Default::default() };
+        let none = std::collections::HashMap::new();
         for (id, at) in [(2, 1.0), (1, 2.0), (3, 3.0)] { assert!(!m.solo_ask(id, &ctx(b.check_for(id).unwrap()), at)); }
         assert!(m.solo_ask(9, &ctx(""), 3.0), "a review or a merge takes no memory");
-        assert!(m.next_solo(&b, 4.0).is_none() && [1, 2, 3].iter().all(|id| phase(&m, *id) == CheckPhase::Queued));
+        assert!(m.next_solo(&b, &none, 4.0).is_none() && [1, 2, 3].iter().all(|id| phase(&m, *id) == CheckPhase::Queued));
         // Memory is back: the one that waited longest, with the command the board has by now. The review that runs holds nothing up.
         m.low_mem = false;
         let b = parse(&head.replace("Check: cargo test", "Check: cargo check"));
-        assert_eq!(m.next_solo(&b, 5.0), Some((2, "cargo check".into())));
+        for c in [ChatState::Busy, ChatState::NeedsYou] {
+            let chats = std::collections::HashMap::from([(2, c), (1, ChatState::Finished)]);
+            assert_eq!(m.clone().next_solo(&b, &chats, 5.0).unwrap().0, 1, "the chat of step 2 is at work again");
+        }
+        assert_eq!(m.next_solo(&b, &none, 5.0), Some((2, "cargo check".into())));
         assert_eq!((phase(&m, 2), m.gates[&2].command.as_str(), m.checked_from(2)), (CheckPhase::Running, "cargo check", Some(5.0)));
-        assert!(m.next_solo(&b, 6.0).is_none(), "one at a time");
+        assert!(m.next_solo(&b, &none, 6.0).is_none(), "one at a time");
         // One that is asked for meanwhile gets in line; low again: nothing more starts.
         m.gates.remove(&9);
         assert!(!m.solo_ask(9, &ctx("cargo test"), 7.0));
         m.gates.remove(&9);
         m.gate_decide(2, crate::gate::End::Finished, Some(bad()), &ctx("cargo check"), 8.0);
         m.low_mem = true;
-        assert!(m.next_solo(&b, 9.0).is_none());
+        assert!(m.next_solo(&b, &none, 9.0).is_none());
         m.low_mem = false;
-        assert!(m.next_solo(&parse("# Board: t\n## [~] 1. a\n## [~] 1. b\n"), 9.0).is_none(), "a board that can't be trusted decides nothing");
-        assert_eq!(m.next_solo(&b, 9.0).unwrap().0, 1);
+        assert!(m.next_solo(&parse("# Board: t\n## [~] 1. a\n## [~] 1. b\n"), &none, 9.0).is_none(), "a board that can't be trusted decides nothing");
+        assert_eq!(m.next_solo(&b, &none, 9.0).unwrap().0, 1);
         m.gate_pause(1, STOPPED, 10.0);
-        assert_eq!(m.next_solo(&b, 11.0), Some((3, "npm test".into())));
+        assert_eq!(m.next_solo(&b, &none, 11.0), Some((3, "npm test".into())));
         // None waits any more: as ever, each starts at once.
         assert!(!m.solo_waits() && m.solo_ask(1, &ctx("cargo check"), 12.0) && m.solo_ask(2, &ctx("cargo check"), 12.0));
         // `Checks: shared`: no run while memory is low, then one as ever.
@@ -1946,7 +1952,7 @@ mod shared_tests {
                 m.low_mem = low;
                 for a in m.restarted_again(&b, &fin, false, 1.0) { assert!(!shared); if m.solo_ask(a.id(), &ctx("cargo test"), 1.0) { return true; } }
                 m.drop_reset(&b);
-                if shared { m.requeue_restarted(|_| true, &fin, 1.0); m.next_run(&b, 600, 1.0).is_some() } else { m.next_solo(&b, 1.0).is_some() }
+                if shared { m.requeue_restarted(|_| true, &fin, 1.0); m.next_run(&b, 600, 1.0).is_some() } else { m.next_solo(&b, &fin, 1.0).is_some() }
             };
             let mut m = AutoMem { after_crash: true, ..Default::default() };
             m.gate_begin(1, &ctx("cargo test"), 1.0);
