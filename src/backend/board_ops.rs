@@ -330,6 +330,10 @@ pub(super) fn gate_board(project: &str, id: u32) -> Result<Option<crate::board::
 pub(super) fn step_board(project: &str, id: u32, copy: Option<&crate::board::Board>) -> Result<Option<crate::board::Board>, String> {
     gate_board(project, id).or_else(|e| copy.filter(|b| b.step(id).is_some()).map(|b| Some(b.clone())).ok_or(e))
 }
+/// When a chat's closing reply said "done" (ms), if that is how its last turn ended.
+pub(super) fn said_done_at(x: &crate::transcript::Summary) -> Option<f64> {
+    (!x.cut_off && x.told_at > 0.0 && matches!(x.told.as_deref().and_then(parse_turn_state), Some(Wait::None))).then_some(x.told_at)
+}
 /// The board to start steps from: the start marks its step in the file, so only a file that can be read and written will do.
 pub(super) fn start_board(project: &str) -> Result<crate::board::Board, String> {
     let b = crate::board::parse_in(&fs::read_to_string(crate::board::path_for(project)).map_err(|e| format!("Couldn't read the board: {e}"))?, project);
@@ -395,6 +399,14 @@ impl Backend {
             let sum = self.transcripts.lock().unwrap().summarize_ttl(sid, 8, 900, Duration::from_secs(20));
             (sid.as_str(), crate::gate::End::of_failed(sum.as_ref().and_then(|x| x.api_error.as_ref())))
         }).collect();
+        // Paused checks whose chat has finished: when it said "done", if it did (also before the lock, but for a short look at the gates).
+        let paused: Vec<(String, u32)> = self.board_mem.lock().unwrap().iter().flat_map(|(p, m)| m.gates.iter().filter(|(_, g)| matches!(g.phase, crate::board::CheckPhase::Paused(_))).map(move |(id, _)| (p.clone(), *id))).collect();
+        let mut done_at: HashMap<String, HashMap<u32, f64>> = HashMap::new();
+        for (path, id) in paused {
+            let Some((sid, crate::board::ChatState::Finished)) = chats.get(&path).and_then(|c| c.get(&id)) else { continue };
+            let sum = self.transcripts.lock().unwrap().summarize_ttl(sid, 8, 900, Duration::from_secs(20));
+            if let Some(at) = sum.as_ref().and_then(|x| said_done_at(x)) { done_at.entry(path).or_default().insert(id, at); }
+        }
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k) || unread.contains(k));
         let (mut gates_changed, mut queue_changed) = (false, false);
@@ -425,7 +437,9 @@ impl Backend {
             // Chats that just finished: their check runs, or (stopped early) the step is retried one level up; after an API error the same chat goes on.
             let states: HashMap<u32, crate::board::ChatState> = chats.get(path).map(|c| c.iter().map(|(id, x)| (*id, x.1)).collect()).unwrap_or_default();
             let (before, owed_before) = (m.gates.clone(), m.saved_owed());
-            for g in crate::board::gate_look_j(m, b, &states, on.contains_key(path), judge, now) {
+            let mut looks = done_at.get(path).map(|d| m.paused_again(b, &states, d, judge, now)).unwrap_or_default();
+            looks.extend(crate::board::gate_look_j(m, b, &states, on.contains_key(path), judge, now));
+            for g in looks {
                 let id = match &g { crate::board::GateAct::Check { id, .. } => *id, crate::board::GateAct::Stopped(id) => *id };
                 let Some(step) = b.step(id) else { continue };
                 // The step's chat says what the first attempt ran with.

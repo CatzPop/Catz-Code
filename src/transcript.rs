@@ -39,6 +39,9 @@ pub struct Summary {
     pub reply_end: Option<String>,
     /// What the chat itself said its turn ended on: the inside of the closing reply's `<state>` line ("done", "reply: go-ahead to push").
     pub told: Option<String>,
+    /// When it said so (0 without a state line). Not `last_ts`: Claude Code writes lines of its own after a turn has ended.
+    #[serde(default)]
+    pub told_at: f64,
     /// The closing reply of the turn before the last prompt (start and end of it when long): when the last turn only answered a
     /// question typed into the chat, this is the report the reviewer should still see. None when that turn ended on a tool call.
     pub reply_before: Option<String>,
@@ -118,7 +121,7 @@ pub const JOB_STALE_MS: f64 = 2.0 * 3600e3;
 impl BgJobs {
     /// Whether a line can say anything about a job: cheap words, so screenshots and the rest are never parsed.
     fn wants(&self, l: &str) -> bool {
-        ["run_in_background", "\"Monitor\"", "<task-notification", "\"TaskStop\"", "\"KillShell\""].iter().any(|k| l.contains(k)) || self.open.keys().any(|id| l.contains(id.as_str()))
+        ["run_in_background", "\"Monitor\"", "<task-notification", "\"TaskStop\"", "\"KillShell\"", MOVED].iter().any(|k| l.contains(k)) || self.open.keys().any(|id| l.contains(id.as_str()))
     }
 
     fn feed_line(&mut self, e: &Value) {
@@ -143,6 +146,11 @@ impl BgJobs {
                     // A denied/failed background call never started, so no notification will close it.
                     if c["is_error"].as_bool() == Some(true) { self.open.remove(id); }
                     else if self.open.contains_key(id) { if let Some(task) = bg_task_id(&c["content"]) { self.task.insert(task, id.into()); } }
+                    // A command Claude Code moved to the background by itself runs on from here (the chat didn't ask for it, so its call says nothing).
+                    else if let Some(task) = moved_task_id(e, &c["content"]) { if self.seen.insert(id.into()) {
+                        self.open.insert(id.into(), vstr(e, "timestamp").and_then(parse_iso).unwrap_or(0.0));
+                        self.task.insert(task, id.into());
+                    } }
                 },
                 ("assistant", Some("tool_use")) => {
                     let (id, name) = (vstr(c, "id").unwrap_or(""), vstr(c, "name").unwrap_or(""));
@@ -692,6 +700,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     let mut s = Summary { file: file.to_path_buf(), mtime, ..Default::default() };
     let mut last_ts = None;
     let mut last_text: Option<&str> = None;
+    let mut text_ts = 0.0; // when `last_text` was written
     let mut before: Option<&str> = None; // the closing reply of the turn before the last prompt
     for e in &entries {
         let ts = vstr(e, "timestamp").and_then(parse_iso);
@@ -765,7 +774,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 if ct == "text" {
                     let t = vstr(c, "text").unwrap_or("");
                     if !t.trim().is_empty() {
-                        last_text = Some(t);
+                        (last_text, text_ts) = (Some(t), ts);
                         let t = split_state(t).0; // its state line is for the dashboard, not the reader
                         if !t.trim().is_empty() { feed.push(FeedItem { kind: FeedKind::Claude, text: if full { cut(t, text_limit) } else { clip(t, text_limit) }, ts, tool_id: None, done: false }); }
                     }
@@ -789,6 +798,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
     };
     let (last_text, told) = match last_text.map(split_state) { Some((t, told)) => (Some(t).filter(|t| !t.trim().is_empty()), told), None => (None, None) };
     s.told = told.filter(|_| s.api_error.is_none()).map(str::to_string);
+    s.told_at = if s.told.is_some() { text_ts } else { 0.0 };
     s.asks_you = tool_uses.iter().any(|(id, _)| ask_tools.contains(id) && !results.contains(id))
         || last_text.is_some_and(|t| t.trim_end().trim_end_matches(['*', '_', ')', '"', '`']).ends_with('?')); // the whole reply: the feed's copy is cut short
     s.reply_end = last_text.filter(|_| s.api_error.is_none()).map(|t| reply_ends(t.trim(), 400, 1600));
@@ -813,9 +823,31 @@ pub fn hide_state(t: &str) -> &str {
 
 /// The task id in a background start message: "Command running in background with ID: b1. ..." / "Monitor started (task b1, ...".
 fn bg_task_id(content: &Value) -> Option<String> {
-    let text = match content { Value::String(t) => t.clone(), Value::Array(a) => a.iter().filter_map(|c| vstr(c, "text")).collect::<Vec<_>>().join(" "), _ => return None };
-    let rest = text.split_once("Command running in background with ID:").or(text.split_once("Monitor started (task")).map(|(_, r)| r.trim_start())?;
-    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    let text = result_text(content)?;
+    task_id_at(text.split_once("Command running in background with ID:").or(text.split_once("Monitor started (task"))?.1)
+}
+
+/// What Claude Code says when it moves a running command to the background by itself, in a line that starts with "Command ": "Command did
+/// not complete within its 120s timeout and was moved to the background (ID: b1). ...", "Command was moved to the background (ID: b1) after
+/// running for 600s, ..." or "... so that a message that arrived while it was running can reach you; ...". The command's output so far can stand before it.
+const MOVED: &str = "was moved to the background (ID: ";
+
+/// The task id when a tool result (`content`, in the transcript line `e`) says its command was moved to the background. Not when a command
+/// only printed such a line (a log): Claude Code notes the task of a real one beside the result.
+fn moved_task_id(e: &Value, content: &Value) -> Option<String> {
+    let own = &e["toolUseResult"];
+    if own.is_object() && !own["backgroundTaskId"].is_string() { return None; }
+    result_text(content)?.lines().rev().filter(|l| l.starts_with("Command ")).find_map(|l| task_id_at(l.split_once(MOVED)?.1))
+}
+
+/// The text of a tool result.
+fn result_text(content: &Value) -> Option<String> {
+    match content { Value::String(t) => Some(t.clone()), Value::Array(a) => Some(a.iter().filter_map(|c| vstr(c, "text")).collect::<Vec<_>>().join("\n")), _ => None }
+}
+
+/// The task id `rest` starts with.
+fn task_id_at(rest: &str) -> Option<String> {
+    let id: String = rest.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
     (!id.is_empty()).then_some(id)
 }
 
@@ -874,6 +906,55 @@ mod tests {
         let n = jobs(&p);
         let _ = fs::remove_file(&p);
         assert_eq!(n, 0, "old");
+    }
+
+    /// A command Claude Code moved to the background by itself counts from there on, in each of its wordings, until its end is told.
+    #[test]
+    fn a_command_moved_to_the_background_is_a_job() {
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_m","name":"Bash","input":{"command":"cargo test"}}]}}"#.to_string();
+        let result = |text: &str, own: Value| serde_json::json!({ "type": "user", "toolUseResult": own, "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_m", "is_error": false, "content": text }] } }).to_string();
+        let own = || serde_json::json!({ "stdout": "", "backgroundTaskId": "bm1" });
+        let timeout = "Command did not complete within its 120s timeout and was moved to the background (ID: bm1). Output is being written to: C:\\t\\bm1.output.";
+        let moved = result(timeout, own());
+        let end = serde_json::json!({ "type": "queue-operation", "operation": "enqueue", "content": "<task-notification>\n<task-id>bm1</task-id>\n<tool-use-id>toolu_m</tool-use-id>\n<status>completed</status>\n</task-notification>" }).to_string();
+        let stop = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_s","name":"TaskStop","input":{"task_id":"bm1"}}]}}"#.to_string();
+        let blocks = serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_m", "content": [{ "type": "text", "text": "Compiling" }, { "type": "text", "text": timeout }] }] } }).to_string();
+        let cases = [
+            ("timeout", vec![moved.clone()], 1),
+            ("maximum", vec![result("Command was moved to the background (ID: bm1) after running for 600s, the maximum for a foreground command.", own())], 1),
+            ("message", vec![result("Command was moved to the background (ID: bm1) so that a message that arrived while it was running can reach you; it was not interrupted.", own())], 1),
+            ("after-output", vec![result(&format!("running 9 tests\n\n{timeout}\nSession cwd remains C:\\t"), own())], 1),
+            ("no-own-field", vec![result(timeout, Value::Null)], 1),
+            ("blocks", vec![blocks], 1),
+            ("ended", vec![moved.clone(), end.clone()], 0),
+            ("stopped", vec![moved.clone(), stop], 0),
+            ("written-twice", vec![moved.clone(), end, moved], 0),
+            // A log that is only printed or quoted is no job.
+            ("printed", vec![result(timeout, serde_json::json!({ "stdout": timeout }))], 0),
+            ("quoted", vec![result(&format!("12: {timeout}"), Value::Null)], 0),
+            ("plain", vec![result("test result: ok", own())], 0),
+        ];
+        for (tag, lines, open) in cases {
+            let p = std::env::temp_dir().join(format!("catz-transcript-moved-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, format!("{call}\n{}\n", lines.join("\n"))).unwrap();
+            let n = jobs(&p);
+            let _ = fs::remove_file(&p);
+            assert_eq!(n, open, "{tag}");
+        }
+    }
+
+    /// `told_at` is the time of the closing reply, not of a line Claude Code writes after it.
+    #[test]
+    fn told_at_is_when_the_chat_said_it() {
+        let say = |t: &str| format!(r#"{{"type":"assistant","timestamp":"2026-12-02T06:00:00.000Z","message":{{"id":"m1","content":[{{"type":"text","text":"{t}"}}]}}}}"#);
+        let after = r#"{"type":"system","subtype":"turn_duration","timestamp":"2026-12-02T06:05:00.000Z"}"#;
+        for (tag, text, want) in [("done", r"Built.\n\n<state>done</state>", "2026-12-02T06:00:00.000Z"), ("none", "Built.", "")] {
+            let p = std::env::temp_dir().join(format!("catz-transcript-toldat-{}-{tag}.jsonl", std::process::id()));
+            fs::write(&p, format!("{}\n{after}\n", say(text))).unwrap();
+            let s = summarize_file(&p, 8, 900, 0.0);
+            let _ = fs::remove_file(&p);
+            assert_eq!((s.told_at, Some(s.last_ts)), (parse_iso(want).unwrap_or(0.0), parse_iso("2026-12-02T06:05:00.000Z")), "{tag}");
+        }
     }
 
     /// A job counts however much was written after its start: its start behind the summary's tail, more than one piece, a line longer than
