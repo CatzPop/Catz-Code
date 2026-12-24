@@ -210,7 +210,9 @@ pub(super) fn pending_json(p: &crate::chat::Pending) -> Value {
 
 pub(super) fn chat_name(b: &Backend, id: &str) -> Option<String> { b.chats.get(id).and_then(|c| c.lock().unwrap().name.clone()) }
 
+/// `since`: the feed's key the page has, then `_` and the key of the pictures it has (`pics_key`); either may be empty.
 pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
+    let (since, has_pics) = since.split_once('_').unwrap_or((since, ""));
     let id = resolve(b, id)?;
     let snap = b.snapshot.read().unwrap().clone();
     let sv = snap.sessions.iter().find(|s| s.session_id == id);
@@ -258,15 +260,60 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
     let asides = chat.as_ref().map_or(&[][..], |c| c.asides.as_slice());
     // As in the PC's chat view: a turn that asks for permission is still under way.
     let under_way = crate::ui::chat_view::turn_running(chat.as_ref().map(|c| c.busy), sv.map(|s| (s.live, s.level))) || !pend.is_empty() || sv.is_some_and(|s| s.wait == crate::backend::Wait::Ok);
+    let sent: Vec<crate::attach::Sent> = b.pics.lock().unwrap().get(&id).cloned().map(|s| s.lock().unwrap().clone()).unwrap_or_default();
     // Everything the page shows is in the key, so a replaced prompt or a level change is never skipped as "same".
     let key = feed_key(&(format!("{mtime}.{n}.{}.{level:?}", aside_sig(asides))
         + &format!(".{}.{}.{}.{pend_ids}.{}.{}.{}", head["queued"], head["busy"], head["error"].as_str().map_or(0, |e| e.len()), head["mode"].as_str().unwrap_or("-"), head["savedModel"].as_str().unwrap_or("-"), head["ctx"].as_f64().map_or(0, |c| c as u64))
         + &format!(".{}.{}.{}.{}", head["effort"].as_str().unwrap_or("-"), head["topic"].as_str().unwrap_or("-"), head["changes"]["touched"].as_array().map_or(0, |a| a.len()), head["changes"]["outOfScope"].as_array().map_or(0, |a| a.len()))
-        + &format!(".{}", crate::ui::phone_view::feed_sig(&snap, &id, under_way))));
+        + &format!(".{}", crate::ui::phone_view::feed_sig(&snap, &id, under_way))
+        + &format!(".{}", sent_sig(&sent))));
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
     let feed = feed_with(sum.as_ref().map_or(&[][..], |s| s.feed.as_slice()), asides);
     let extra = crate::ui::phone_view::feed(&snap, &id, &feed, &b.phone_stats(&id), under_way, chat.as_ref().map_or(&Default::default(), |c| &c.tool_secs));
-    Some(json!({ "head": head, "key": key, "items": feed_items(&feed), "extra": extra, "pend": pend }))
+    let pics = Backend::pics_in(&feed, &still_shown(&feed, &sent));
+    let mut v = json!({ "head": head, "key": key, "items": feed_items(&feed, &pics), "extra": extra, "pend": pend });
+    // The pictures themselves only when the page has other ones: a feed is asked for again at every step of a turn.
+    let pk = pics_key(&pics);
+    if pk != has_pics { v["pics"] = pics_json(&pics); v["picsKey"] = json!(pk); }
+    Some(v)
+}
+
+type Pics = HashMap<usize, Vec<crate::attach::Thumb>>;
+
+/// The messages sent with pictures, for the feed key: one's pictures can come in after its line is shown.
+fn sent_sig(sent: &[crate::attach::Sent]) -> String { sent.iter().flat_map(|s| &s.thumbs).map(|t| t.uid.to_string()).collect::<Vec<_>>().join(",") }
+
+/// The messages sent with pictures that still have a line in this feed. The phone's is short, and `pics_in` would give the pictures of one
+/// whose line is cut off to a later message with the same words ("[image attached]"): so the newest take the last such lines, and one left without is out.
+fn still_shown(feed: &[crate::transcript::FeedItem], sent: &[crate::attach::Sent]) -> Vec<crate::attach::Sent> {
+    let mut taken = std::collections::HashSet::new();
+    let mut out: Vec<_> = sent.iter().rev().filter(|s| {
+        let at = (0..feed.len()).rev().find(|i| { let f = &feed[*i]; f.kind == FeedKind::User && f.done == s.mid_turn && f.ts >= s.ts - 2000.0 && !taken.contains(i) && crate::attach::is_message(&f.text, &s.text) });
+        at.is_some_and(|i| taken.insert(i))
+    }).cloned().collect();
+    out.reverse();
+    out
+}
+
+/// Which pictures a feed shows; "" = none. Their numbers start again with the app, so its start is in it.
+fn pics_key(pics: &Pics) -> String {
+    static START: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| now_ms() as u64);
+    if pics.is_empty() { return String::new(); }
+    let mut ids: Vec<u64> = pics.values().flatten().map(|t| t.uid).collect();
+    ids.sort_unstable();
+    feed_key(&format!("{}.{ids:?}", *START))
+}
+
+/// The pictures by their number, as `data:` addresses.
+fn pics_json(pics: &Pics) -> Value {
+    use base64::Engine;
+    let png = |c: &eframe::egui::ColorImage| {
+        let px: Vec<u8> = c.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+        let mut out = Vec::new();
+        image::RgbaImage::from_raw(c.size[0] as u32, c.size[1] as u32, px)?.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+        Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&out)))
+    };
+    Value::Object(pics.values().flatten().filter_map(|t| Some((t.uid.to_string(), json!(png(&t.img)?)))).collect())
 }
 
 /// What of a chat's asides the feed shows (each one, and whether and how long its reply is), for the feed key.
@@ -281,11 +328,16 @@ fn feed_with(feed: &[crate::transcript::FeedItem], asides: &[crate::chat::Aside]
     Backend::with_asides(&mut feed, asides);
     feed
 }
-fn feed_items(feed: &[crate::transcript::FeedItem]) -> Vec<Value> {
-    feed.iter().map(|f| json!({
-        "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
-        "t": f.text, "ts": f.ts, "done": f.done,
-    })).collect()
+/// `pics`: a message's small pictures by its index (`Backend::pics_in`). It gets their numbers (`pics`) and its words without the note on them (`w`).
+fn feed_items(feed: &[crate::transcript::FeedItem], pics: &Pics) -> Vec<Value> {
+    feed.iter().enumerate().map(|(i, f)| {
+        let mut v = json!({
+            "k": match f.kind { FeedKind::User => "user", FeedKind::Claude => "claude", FeedKind::Tool => "tool" },
+            "t": f.text, "ts": f.ts, "done": f.done,
+        });
+        if let Some(p) = pics.get(&i) { v["pics"] = p.iter().map(|t| t.uid).collect(); v["w"] = json!(crate::attach::split_tag(&f.text).1); }
+        v
+    }).collect()
 }
 
 #[cfg(test)]
@@ -328,16 +380,50 @@ mod tests {
         let feed = vec![it(FeedKind::User, "run the tests", 1000.0), it(FeedKind::Tool, "Bash: cargo test", 2000.0), it(FeedKind::Tool, "Read: x.rs", 9000.0)];
         let mut a = Aside { id: 1, text: "how's it going?".into(), ts: 3000.0, state: AsideState::Asking, reply: None };
         let asking = aside_sig(std::slice::from_ref(&a));
-        let items = feed_items(&feed_with(&feed, std::slice::from_ref(&a)));
+        let items = feed_items(&feed_with(&feed, std::slice::from_ref(&a)), &Pics::new());
         let ks: Vec<&str> = items.iter().map(|v| v["k"].as_str().unwrap_or("")).collect();
         assert_eq!(ks, ["user", "tool", "user", "tool"], "the message shows at once, in time order");
         assert_eq!(items[2]["t"], "how's it going?");
         a.state = AsideState::Done; a.reply = Some(("Going well, running the tests.".into(), 4000.0));
         assert_ne!(aside_sig(std::slice::from_ref(&a)), asking, "a reply coming in changes the feed key");
-        let items = feed_items(&feed_with(&feed, std::slice::from_ref(&a)));
+        let items = feed_items(&feed_with(&feed, std::slice::from_ref(&a)), &Pics::new());
         let ks: Vec<&str> = items.iter().map(|v| v["k"].as_str().unwrap_or("")).collect();
         assert_eq!(ks, ["user", "tool", "user", "claude", "tool"], "the reply is Claude's line right under the message");
         assert_eq!(items[3]["t"], "Going well, running the tests.");
         assert_eq!(aside_sig(&[]), "", "no asides: the key part is empty");
+    }
+    #[test]
+    fn a_message_carries_its_small_pictures() {
+        use crate::attach::{feed_text, from_bytes, test_png, Sent};
+        use base64::Engine;
+        let it = |kind, text: &str, ts| FeedItem { kind, text: text.into(), ts, tool_id: None, done: false };
+        let sent = |ts, text: &str, c: u8| Sent { ts, text: feed_text(text, 1), thumbs: vec![from_bytes(&test_png([c, 0, 0]), "a.png").unwrap().small()], mid_turn: false };
+        let show = |feed: &[FeedItem], sent: &[Sent]| Backend::pics_in(feed, &still_shown(feed, sent));
+        let all = [sent(100_000.0, "look at this", 1), sent(200_000.0, "", 2), sent(300_000.0, "", 3)];
+        let feed = [it(FeedKind::User, "[image attached]\n\nlook at this", 100_100.0), it(FeedKind::Claude, "A cat.", 150_000.0), it(FeedKind::User, "[image attached]", 200_100.0), it(FeedKind::User, "[image attached]", 300_100.0)];
+        let pics = show(&feed, &all);
+        let items = feed_items(&feed, &pics);
+        let uid = |i: usize| all[i].thumbs[0].uid;
+        assert_eq!((&items[0]["pics"], &items[0]["w"]), (&json!([uid(0)]), &json!("look at this")));
+        assert_eq!((&items[2]["pics"], &items[2]["w"], &items[3]["pics"]), (&json!([uid(1)]), &json!(""), &json!([uid(2)])));
+        assert!(items[1].get("pics").is_none());
+        // The picture itself, as the page draws it.
+        let v = pics_json(&pics);
+        assert_eq!(v.as_object().map(|o| o.len()), Some(3));
+        let url = v[uid(1).to_string()].as_str().unwrap().strip_prefix("data:image/png;base64,").unwrap();
+        let img = image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(url).unwrap()).unwrap().to_rgba8();
+        assert_eq!((img.width().max(img.height()) <= 96, img.get_pixel(5, 5).0), (true, [2, 0, 0, 255]));
+        // The first two lines are cut off: the last message keeps its own picture, not the older one's.
+        assert_eq!(show(&feed[3..], &all).get(&0).map(|t| t[0].uid), Some(uid(2)));
+        // The newest isn't in the transcript yet: the one before it keeps its own.
+        let cut = show(&feed[..3], &all);
+        assert_eq!((cut.len(), cut[&2][0].uid), (2, uid(1)));
+        // The keys: a picture more changes both, a step more leaves the pictures' one, and `since` takes the two together.
+        assert_ne!(sent_sig(&all[..2]), sent_sig(&all));
+        assert_ne!(pics_key(&cut), pics_key(&pics));
+        assert_eq!(pics_key(&show(&feed, &all)), pics_key(&pics));
+        assert_eq!(pics_key(&Pics::new()), "");
+        let since = format!("{}_{}", feed_key("a"), pics_key(&pics));
+        assert!(query_ok(&since) && since.split_once('_') == Some((feed_key("a").as_str(), pics_key(&pics).as_str())));
     }
 }
