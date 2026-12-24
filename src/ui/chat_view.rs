@@ -146,7 +146,7 @@ impl Ui {
                 if c.queued > 0 { ui.label(RichText::new(format!("{} message{} queued", c.queued, if c.queued > 1 { "s" } else { "" })).size(11.5).color(DIM)); }
                 // A long normal chat (not a board step's, which ends on its own): every message re-reads the whole context, so say so once it's big.
                 let step_chat = s.as_ref().is_some_and(|s| s.board_step.is_some()) && self.demo.as_deref() != Some("long");
-                if can_type && !busy && !step_chat && c.context > CONTEXT_HINT {
+                if can_type && !busy && !step_chat && c.context > crate::chat::size_limit(CONTEXT_HINT, c.window) {
                     // One row: the button right, the text left of it (wraps in a narrow pane; the row grows with it).
                     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -1014,7 +1014,7 @@ pub(super) fn user_bubble(ui: &mut egui::Ui, text: &str, when: &str, maxw: f32) 
     ui.allocate_ui_with_layout(Vec2::new(col, 14.0), Layout::right_to_left(Align::Center), |ui| { ui.add_space(4.0); ui.label(RichText::new(when).size(11.0).color(DIM2)); });
 }
 
-/// Context (tokens the latest call read) above which a normal chat shows the quiet "new chat or Compact" line under its feed.
+/// Context (tokens the latest call read) above which a normal chat shows the quiet "new chat or Compact" line under its feed (less on a model with a small window: `chat::size_limit`).
 const CONTEXT_HINT: u64 = 250_000;
 
 /// "840", "1.8k", "48k", "1.2M": a live counter that still moves at small sizes.

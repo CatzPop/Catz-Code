@@ -19,7 +19,7 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
                 { "label": "Sound on finish", "description": "Short beep when a session is done" },
                 { "label": "Tray badge" },
                 { "label": "Desktop toast", "description": "A Windows notification with the session name and what it needs from you" } ] } ] }) };
-    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), tool_secs: HashMap::new(), turn_tokens: None, context: 0, error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
+    f.chat = Some(ChatView { alive: true, busy: false, draft: String::new(), tool_secs: HashMap::new(), turn_tokens: None, context: 0, window: None, error: None, permission_mode: "manual".into(), queued: 0, model: None, credit: false,
         pending: match which { "perm" => vec![perm], "ask" => vec![ask], _ => vec![perm, ask] } });
     if which == "code" { // `--demo code`: the Code tab with made-up edits; run times on the finished steps
         let c = f.chat.as_mut().unwrap();
@@ -245,7 +245,7 @@ pub(super) fn public_feed(snap: &Snapshot, id: &str) -> FeedView {
     };
     let tool_secs: HashMap<String, f64> = [("demo-t2", 0.4), ("demo-t3", 1.2), ("demo-t5", 2.8), ("demo-t6", 12.3)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
     FeedView { session_id: id.to_string(), feed: items, model: s.model.clone(), stats, version: u64::MAX,
-        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), tool_secs, turn_tokens: (s.level == Level::Busy).then_some((1840, 48_300)), context: 48_300, error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
+        chat: Some(ChatView { alive: s.live, busy: s.level == Level::Busy, draft: String::new(), tool_secs, turn_tokens: (s.level == Level::Busy).then_some((1840, 48_300)), context: 48_300, window: None, error: None, permission_mode: "manual".into(), queued: 0, model: s.model.clone(), credit: s.credit, pending }),
         subagents: vec![] }
 }
 

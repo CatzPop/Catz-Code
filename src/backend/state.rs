@@ -472,7 +472,7 @@ pub(super) struct ConsoleTail { pub parser: crate::console::Parser, pub dead: Op
 pub(super) fn chat_view_sig(c: &ChatView) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (c.alive, c.busy, &c.draft, &c.error, &c.permission_mode, c.queued, &c.model, c.credit, c.turn_tokens, c.context).hash(&mut h);
+    (c.alive, c.busy, &c.draft, &c.error, &c.permission_mode, c.queued, &c.model, c.credit, c.turn_tokens, c.context, c.window).hash(&mut h);
     let mut ts: Vec<(&String, u64)> = c.tool_secs.iter().map(|(k, v)| (k, v.to_bits())).collect(); ts.sort(); ts.hash(&mut h);
     format!("{:?}", c.pending).hash(&mut h);
     h.finish()
@@ -1421,7 +1421,7 @@ impl Backend {
         let cv = chat.as_ref().map(|c| { let g = c.lock().unwrap(); ChatView {
             alive: g.alive, busy: g.busy, draft: crate::transcript::hide_state(&g.draft).to_string(),
             tool_secs: g.tool_times.iter().filter(|t| t.2 > 0.0).map(|t| (t.0.clone(), (t.2 - t.1) / 1000.0)).collect(),
-            turn_tokens: Some(g.turn_tokens).filter(|t| t.open && g.busy).map(|t| (t.output(), t.context)), context: g.turn_tokens.context, pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
+            turn_tokens: Some(g.turn_tokens).filter(|t| t.open && g.busy).map(|t| (t.output(), t.context)), context: g.turn_tokens.context, window: g.window, pending: g.pending.clone(), error: g.error.clone(), permission_mode: g.permission_mode.clone(), queued: g.queue.len(), model: g.model.clone(), credit: g.credit } });
         let asides = chat.as_ref().map(|c| c.lock().unwrap().asides.clone()).unwrap_or_default();
         let chat_model = chat.as_ref().and_then(|c| c.lock().unwrap().model.clone());
         let model = cv.as_ref().filter(|c| c.alive).and(chat_model.clone())

@@ -139,6 +139,21 @@ impl TurnTokens {
     }
 }
 
+/// The context window of a model by its name, for a chat whose CLI hasn't reported one yet (it does so only when a turn ends, and a board
+/// step is often one long turn). Only the 200k ones of the docs (2026-12-24): the older 4.x models without `[1m]`. None = 1M, or not known.
+fn documented_window(model: &str) -> Option<u64> {
+    let m = model.to_lowercase();
+    if m.ends_with("[1m]") { return None; }
+    let old = ["haiku-4", "sonnet-4", "opus-4"].iter().any(|f| m.contains(f)) && !["opus-4-7", "opus-4-8"].iter().any(|f| m.contains(f));
+    old.then_some(200_000)
+}
+
+/// A model name without its `[1m]`.
+fn bare_model(m: &str) -> &str { m.strip_suffix("[1m]").unwrap_or(m) }
+
+/// The context size a chat should stay under: `cap`, or 75% of its model's window when that is less (Claude compacts by itself near the window's end).
+pub fn size_limit(cap: u64, window: Option<u64>) -> u64 { window.map_or(cap, |w| cap.min(w / 4 * 3)) }
+
 /// A message sent into a running turn (`Chat::inject`): the turn picks it up at its next tool boundary, and a forked side call
 /// (`backend/chats.rs` `start_aside`) answers it at once in 1-3 sentences. Kept in memory only (the fork leaves no session file).
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +197,10 @@ pub struct Chat {
     pub tool_times: Vec<(String, f64, f64)>,
     /// Tokens of the turn under way (kept after it ends until the next one starts).
     pub turn_tokens: TurnTokens,
+    /// The main model's context window: what the CLI reported at a turn's end, before that `documented_window`. None = not known.
+    pub window: Option<u64>,
+    /// The model `window` is about, with its `[1m]` (`model` loses that at the first message).
+    window_of: String,
     pub pending: Vec<Pending>,
     /// Messages waiting for the turn to end, saved in `hosts/<host_id>.queue` (`save_queue` after every change), so a restart keeps them.
     pub queue: VecDeque<Value>,
@@ -467,7 +486,9 @@ impl Chat {
     #[allow(clippy::too_many_arguments)]
     fn new(session_id: String, cwd: String, name: Option<String>, permission_mode: String, model: Option<String>, add_dirs: Vec<String>, started_at: f64,
         out: Option<Sender<Out>>, host_id: String, host_pid: u32) -> Chat {
-        Chat { session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
+        let window = model.as_deref().and_then(documented_window);
+        let window_of = model.clone().unwrap_or_default();
+        Chat { window, window_of, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
             error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0 }
     }
 
@@ -658,6 +679,19 @@ impl Chat {
         left
     }
 
+    /// The chat runs `model` now: another one than `window` is about means another window.
+    fn window_model(&mut self, model: &str) {
+        if self.window_of != model { self.window = documented_window(model); self.window_of = model.into(); }
+    }
+
+    /// A `result` line's `modelUsage` lists every model of the session (subagents, the advisor): take the main model's window.
+    fn window_reported(&mut self, usage: &Value) {
+        let Some(o) = usage.as_object() else { return };
+        let of = &self.window_of;
+        let u = o.get(of).or_else(|| o.iter().find(|(k, _)| bare_model(k) == bare_model(of)).map(|x| x.1));
+        if let Some(w) = u.and_then(|u| u["contextWindow"].as_u64()).filter(|w| *w > 0) { self.window = Some(w); }
+    }
+
     /// One stdout line from Claude. `replay` = an old line from the host's log, read again after a dashboard restart:
     /// it rebuilds the state (busy, pending prompts, model) but has no side effects (no limit readings, no queued sends).
     fn on_message(&mut self, m: &Value, replay: bool) -> Option<String> {
@@ -665,7 +699,7 @@ impl Chat {
         match vstr(m, "type").unwrap_or("") {
             "system" => {
                 if vstr(m, "subtype") == Some("init") {
-                    if let Some(md) = vstr(m, "model") { self.model = Some(md.into()); }
+                    if let Some(md) = vstr(m, "model") { self.model = Some(md.into()); self.window_model(md); }
                     if let Some(sid) = vstr(m, "session_id") { if sid != self.session_id { new_id = Some(sid.to_string()); } }
                 }
                 // `/compact` done (CLI 2.1.350: `{"subtype":"compact_boundary","compact_metadata":{"pre_tokens":…,"post_tokens":…}}`): the next call reads only the summary.
@@ -676,7 +710,7 @@ impl Chat {
                 let e = &m["event"];
                 match vstr(e, "type") {
                     // Claude also starts turns on its own (background agents/tasks reporting back), not only when you send.
-                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); } }
+                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); if bare_model(&self.window_of) != md { self.window_model(md); } } }
                     Some("message_delta") => { if let Some(o) = e["usage"]["output_tokens"].as_u64() { self.turn_tokens.msg_final = Some(o); } }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("text_delta") => { let t = vstr(&e["delta"], "text").unwrap_or(""); self.turn_tokens.msg_chars += t.chars().count() as u64; self.draft.push_str(t); }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("thinking_delta") => { self.turn_tokens.msg_chars += vstr(&e["delta"], "thinking").map_or(0, |t| t.chars().count() as u64); }
@@ -734,7 +768,7 @@ impl Chat {
                 let rid = vstr(r, "request_id").unwrap_or("");
                 if let Some(i) = self.model_reqs.iter().position(|x| x == rid) {
                     self.model_reqs.remove(i);
-                    if vstr(r, "subtype") == Some("success") { if let Some(md) = vstr(&r["response"], "model") { self.model = Some(md.into()); } }
+                    if vstr(r, "subtype") == Some("success") { if let Some(md) = vstr(&r["response"], "model") { self.model = Some(md.into()); self.window_model(md); } }
                     else { self.error = Some(format!("Couldn't switch model: {}", vstr(r, "error").unwrap_or("unknown error"))); }
                 }
             }
@@ -742,6 +776,7 @@ impl Chat {
             "result" => {
                 self.busy = false;
                 self.turn_tokens.open = false;
+                self.window_reported(&m["modelUsage"]);
                 self.draft.clear();
                 self.live_tool = None;
                 // The turn is over, so nothing it asked can still be waiting.
@@ -1622,6 +1657,34 @@ mod tests {
         r.on_message(&ev(json!({ "type": "content_block_stop" })), true);
         assert!(r.tool_times.is_empty());
         assert!(r.live_tool.as_ref().is_some_and(|t| t.view().is_none()), "Read has nothing to watch");
+    }
+
+    #[test]
+    fn window_is_documented_until_the_cli_reports_it() {
+        let init = |m: &str| json!({ "type": "system", "subtype": "init", "model": m });
+        let start = |m: &str| json!({ "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "message_start", "message": { "model": m } } });
+        let result = |u: Value| json!({ "type": "result", "is_error": false, "modelUsage": u });
+        let mut c = blank();
+        c.on_message(&init("claude-haiku-4-5-20251001"), false);
+        assert_eq!(c.window, Some(200_000), "known in the first turn");
+        c.on_message(&result(json!({ "claude-opus-5-6": { "contextWindow": 1_000_000 }, "claude-haiku-4-5-20251001": { "contextWindow": 180_000 } })), false);
+        assert_eq!(c.window, Some(180_000), "the main model's, not the subagent's");
+        c.on_message(&init("claude-haiku-4-5-20251001"), false);
+        c.on_message(&start("claude-haiku-4-5-20251001"), false);
+        assert_eq!(c.window, Some(180_000), "the same model keeps what was reported");
+        c.on_message(&result(json!({})), false);
+        c.on_message(&json!({ "type": "result", "is_error": false }), false);
+        assert_eq!(c.window, Some(180_000), "a result without it changes nothing");
+        c.on_message(&start("claude-opus-5-6"), false);
+        assert_eq!(c.window, None, "switched to a 1M model");
+        // The stream names the model without its [1m]: still the long window.
+        c.on_message(&init("claude-opus-4-6[1m]"), false);
+        c.on_message(&start("claude-opus-4-6"), false);
+        assert_eq!(c.window, None);
+        c.on_message(&result(json!({ "claude-opus-4-6": { "contextWindow": 200_000 }, "claude-opus-4-6[1m]": { "contextWindow": 1_000_000 } })), false);
+        assert_eq!(c.window, Some(1_000_000), "the exact name first");
+        for (m, w) in [("claude-opus-4-6", Some(200_000)), ("claude-sonnet-4-6", Some(200_000)), ("claude-opus-4-7", None), ("claude-opus-4-8", None), ("claude-haiku-5-5", None), ("claude-sonnet-5", None), ("my-proxy-model", None)] { assert_eq!(documented_window(m), w, "{m}"); }
+        assert_eq!((size_limit(250_000, None), size_limit(250_000, Some(1_000_000)), size_limit(250_000, Some(200_000)), size_limit(100_000, Some(200_000))), (250_000, 250_000, 150_000, 100_000));
     }
 
     #[test]

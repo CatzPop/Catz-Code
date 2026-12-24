@@ -216,7 +216,7 @@ pub(super) fn done_clause_j(board: &crate::board::Board, id: u32, judge: bool) -
 /// The context (tokens) a step chat of board `b` should stay under: its notes' `Context-cap:` line, else `board::DEFAULT_CONTEXT_CAP`; None = `off`.
 pub(super) fn step_cap(b: &crate::board::Board) -> Option<u64> { match b.context_cap { Some(0) => None, Some(n) => Some(n), None => Some(crate::board::DEFAULT_CONTEXT_CAP) } }
 
-/// The two notes about its size a step chat can get, each with the board's cap.
+/// The two notes about its size a step chat can get, each with the limit it is held to (`cap_due`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum CapNote { /** past 75% of the cap, high and xhigh steps only: commit and review while there is room (`early_note`) */ Early(u64), /** past the cap: wrap up (`cap_note`) */ Wrap(u64) }
 impl CapNote {
@@ -225,11 +225,11 @@ impl CapNote {
 }
 
 /// The note step `id`'s chat gets now: its turn is running (`live`: a note sent between turns would start a new one), the context its
-/// latest call read is past the board's cap (or 75% of it), it didn't get that note before (`told` = the early one, the wrap-up) and the
+/// latest call read is past the board's cap, or 75% of its model's `window` when that is less (or 75% of that limit), it didn't get that note before (`told` = the early one, the wrap-up) and the
 /// step isn't done (an old step's chat you talk to again is left alone). After the wrap-up there is no early note any more.
-pub(super) fn cap_due(b: &crate::board::Board, id: u32, context: u64, live: bool, told: (bool, bool)) -> Option<CapNote> {
+pub(super) fn cap_due(b: &crate::board::Board, id: u32, context: u64, window: Option<u64>, live: bool, told: (bool, bool)) -> Option<CapNote> {
     if told.1 || !live { return None; }
-    let cap = step_cap(b)?;
+    let cap = crate::chat::size_limit(step_cap(b)?, window);
     let step = b.step(id).filter(|s| s.status != crate::board::Status::Done)?;
     if context > cap { return Some(CapNote::Wrap(cap)); }
     (!told.0 && context > cap / 4 * 3 && matches!(step.effort.as_deref(), Some("high" | "xhigh"))).then_some(CapNote::Early(cap))
@@ -245,7 +245,7 @@ pub(super) fn early_note(b: &crate::board::Board, id: u32, context: u64, cap: u6
 /// The note a step chat past its board's cap gets in its running turn: wrap up, and hand what is left to a new step by `board::UNFINISHED`.
 /// The turn reads it at its next tool boundary, which may be after the work is all done: then it adds no step.
 pub(super) fn cap_note(b: &crate::board::Board, id: u32, context: u64, cap: u64) -> String {
-    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k this board allows one step, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. A code review this step's effort calls for that hasn't run is work left: name it in the new step with the commit hashes. A real problem you found and aren't fixing gets its own step, as your rules say; this note doesn't change that. List every symptom that is still open, side notes too. If nothing is left, the review included, finish as the step's text says and add no new step. {}",
+    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k allowed for this step's chat, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. A code review this step's effort calls for that hasn't run is work left: name it in the new step with the commit hashes. A real problem you found and aren't fixing gets its own step, as your rules say; this note doesn't change that. List every symptom that is still open, side notes too. If nothing is left, the review included, finish as the step's text says and add no new step. {}",
         step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000, crate::board::UNFINISHED)
 }
 
@@ -677,7 +677,7 @@ impl Backend {
             let Some(steps) = chats.get(path) else { continue };
             for (id, (sid, _)) in steps {
                 let Some(c) = self.chats.get(sid) else { continue };
-                let look = |g: &crate::chat::Chat, told: (bool, bool)| cap_due(b, *id, g.turn_tokens.context, g.alive && g.busy && g.turn_tokens.open, told);
+                let look = |g: &crate::chat::Chat, told: (bool, bool)| cap_due(b, *id, g.turn_tokens.context, g.window, g.alive && g.busy && g.turn_tokens.open, told);
                 // The chat-meta read only for a chat that is past a limit, and with no chat lock held.
                 if look(&c.lock().unwrap(), (false, false)).is_none() { continue; }
                 let told = cap_told(sid);
@@ -2104,16 +2104,22 @@ mod tests {
         assert_eq!((step_cap(&dflt), step_cap(&big), step_cap(&off)), (Some(crate::board::DEFAULT_CONTEXT_CAP), Some(200_000), None));
         // Past the cap in a running turn, not told yet: fires, with the cap.
         let new = (false, false);
-        assert_eq!(cap_due(&dflt, 7002, 250_001, true, new), Some(CapNote::Wrap(250_000)));
-        assert_eq!(cap_due(&dflt, 7002, 250_000, true, new), None, "at the cap is not past it");
-        assert_eq!(cap_due(&big, 7002, 180_000, true, new), None, "the board's own cap");
-        assert_eq!(cap_due(&big, 7002, 200_001, true, new), Some(CapNote::Wrap(200_000)));
-        assert_eq!(cap_due(&off, 7002, 900_000, true, new), None, "Context-cap: off");
+        assert_eq!(cap_due(&dflt, 7002, 250_001, None, true, new), Some(CapNote::Wrap(250_000)));
+        assert_eq!(cap_due(&dflt, 7002, 250_000, None, true, new), None, "at the cap is not past it");
+        assert_eq!(cap_due(&big, 7002, 180_000, None, true, new), None, "the board's own cap");
+        assert_eq!(cap_due(&big, 7002, 200_001, None, true, new), Some(CapNote::Wrap(200_000)));
+        assert_eq!(cap_due(&off, 7002, 900_000, None, true, new), None, "Context-cap: off");
+        // A model with a small window: 75% of the window when that is under the cap.
+        let small = Some(200_000);
+        assert_eq!(cap_due(&dflt, 7002, 150_001, small, true, new), Some(CapNote::Wrap(150_000)));
+        assert_eq!(cap_due(&dflt, 7002, 150_000, small, true, new), None, "at 75% of the window is not past it");
+        assert_eq!(cap_due(&dflt, 7002, 240_000, Some(1_000_000), true, new), None, "a big window leaves the cap alone");
+        assert_eq!(cap_due(&off, 7002, 190_000, small, true, new), None, "off stays off");
         // Once per chat; only in a running turn (between turns a note would start a new one); never for a step that is done or gone.
-        assert_eq!(cap_due(&dflt, 7002, 260_000, true, (false, true)), None, "told before");
-        assert_eq!(cap_due(&dflt, 7002, 260_000, false, new), None, "no turn running");
-        assert_eq!(cap_due(&dflt, 7001, 260_000, true, new), None, "a done step's chat you talk to again");
-        assert_eq!(cap_due(&dflt, 7009, 260_000, true, new), None, "not on the board");
+        assert_eq!(cap_due(&dflt, 7002, 260_000, None, true, (false, true)), None, "told before");
+        assert_eq!(cap_due(&dflt, 7002, 260_000, None, false, new), None, "no turn running");
+        assert_eq!(cap_due(&dflt, 7001, 260_000, None, true, new), None, "a done step's chat you talk to again");
+        assert_eq!(cap_due(&dflt, 7009, 260_000, None, true, new), None, "not on the board");
         // The note: the size, the cap, the step as written, the wrap-up and the board's rule for handing on, and no new step when all is done.
         let n = cap_note(&dflt, 7002, 250_001, 250_000);
         assert!(n.contains("board step 7.2 (Quick replies 2/2)") && n.contains("251k tokens") && n.contains("past the 250k") && !n.contains("7002"), "{n}");
@@ -2126,14 +2132,14 @@ mod tests {
         let b = crate::board::parse("# Board: t\nContext-cap: 200k\n\n# Feature 7: Quick replies\n# Stage 1: A\n## [~] 1. One\nEffort: high\nArea: X\n## [~] 2. Two\nEffort: xhigh\nArea: X\n## [~] 3. Three\nEffort: medium\nArea: X\n## [~] 4. Four\nArea: X\n## [x] 5. Five\nEffort: high\nArea: X\n");
         assert!(b.errors.is_empty(), "{:?}", b.errors);
         let new = (false, false);
-        for id in [7001, 7002] { assert_eq!(cap_due(&b, id, 150_001, true, new), Some(CapNote::Early(200_000))); }
-        for id in [7003, 7004, 7005] { assert_eq!(cap_due(&b, id, 150_001, true, new), None, "{id}: medium, no effort line, done"); }
-        assert_eq!(cap_due(&b, 7001, 150_000, true, new), None, "at 75% is not past it");
-        assert_eq!(cap_due(&b, 7001, 150_001, false, new), None, "no turn running");
-        assert_eq!(cap_due(&b, 7001, 180_000, true, (true, false)), None, "once");
-        assert_eq!(cap_due(&b, 7001, 200_001, true, (true, false)), Some(CapNote::Wrap(200_000)), "the wrap-up still comes");
-        assert_eq!(cap_due(&b, 7001, 200_001, true, new), Some(CapNote::Wrap(200_000)), "straight past both: only the wrap-up");
-        assert_eq!(cap_due(&b, 7001, 160_000, true, (false, true)), None, "smaller again after a compact: nothing after the wrap-up");
+        for id in [7001, 7002] { assert_eq!(cap_due(&b, id, 150_001, None, true, new), Some(CapNote::Early(200_000))); }
+        for id in [7003, 7004, 7005] { assert_eq!(cap_due(&b, id, 150_001, None, true, new), None, "{id}: medium, no effort line, done"); }
+        assert_eq!(cap_due(&b, 7001, 150_000, None, true, new), None, "at 75% is not past it");
+        assert_eq!(cap_due(&b, 7001, 150_001, None, false, new), None, "no turn running");
+        assert_eq!(cap_due(&b, 7001, 180_000, None, true, (true, false)), None, "once");
+        assert_eq!(cap_due(&b, 7001, 200_001, None, true, (true, false)), Some(CapNote::Wrap(200_000)), "the wrap-up still comes");
+        assert_eq!(cap_due(&b, 7001, 200_001, None, true, new), Some(CapNote::Wrap(200_000)), "straight past both: only the wrap-up");
+        assert_eq!(cap_due(&b, 7001, 160_000, None, true, (false, true)), None, "smaller again after a compact: nothing after the wrap-up");
         let n = early_note(&b, 7001, 150_001, 200_000);
         assert!(n.contains("board step 7.1 (Quick replies 1/5)") && n.contains("151k tokens") && n.contains("past 200k") && n.contains("Stop adding") && n.contains("run the code review"), "{n}");
     }
