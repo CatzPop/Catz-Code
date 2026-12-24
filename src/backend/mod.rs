@@ -262,6 +262,8 @@ pub struct BoardAuto {
     pub low_mem: Option<crate::board::LowMem>,
     /// Steps that start by themselves when the pause ends, or when there is memory again: project path -> step ids.
     pub held: HashMap<String, Vec<u32>>,
+    /// Of those, the ones queued for a limit's reset that is still to come, and when (ms): also with no `pause` showing (a restart, stale meters).
+    pub held_at: HashMap<String, HashMap<u32, f64>>,
     /// Limit-stopped steps that continue by themselves, and about when (ms): project path -> step id.
     pub resume_at: HashMap<String, HashMap<u32, f64>>,
     /// Each step's check: where it stands, the attempt (effort / model / fix rounds) and the last result. Project path -> step id.
@@ -277,6 +279,10 @@ pub struct BoardAuto {
 }
 
 impl BoardAuto {
+    /// The usage limit holds this queued step: a pause that shows, or the reset it was queued for.
+    pub fn limit_holds(&self, path: &str, id: u32) -> bool { self.pause.is_some() || self.held_at.get(path).is_some_and(|m| m.contains_key(&id)) }
+    /// When that ends (ms), if it is known.
+    pub fn starts_at(&self, path: &str, id: u32) -> Option<f64> { match self.pause { Some(_) => crate::board::queue_time(self.pause), None => self.held_at.get(path)?.get(&id).copied() } }
     /// Every check run under way in `project`: the shared one first.
     pub fn runs_in<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a CheckRun> { self.runs.get(project).into_iter().chain(self.solos.get(project).into_iter().flatten()) }
     /// The check run that stands for step `id`.

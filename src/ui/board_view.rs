@@ -160,7 +160,7 @@ impl Ui {
                     Some(crate::board::CheckPhase::Running) => match auto.run_of(&p.path, id) { Some(r) => format!("Its chat ended · check running · {}", mins((now - r.started) / 1000.0)), None => "Its chat ended · check running".into() },
                     _ => "Its chat ended without marking the step done".into() }, if pending(id) { *DIM } else { YOU }),
                 T::Paused => (match auto.resume_at.get(&p.path).and_then(|m| m.get(&id)) { Some(t) => format!("Hit the usage limit · continues by itself {}", at_or_in(*t)), None => sess.map(|s| s.label.clone()).unwrap_or_else(|| "Its chat hit the usage limit".into()) }, YOU),
-                T::Ready | T::Waiting if held.contains(&id) => (match (crate::board::queue_time(auto.pause), auto.low_mem.is_some()) {
+                T::Ready | T::Waiting if held.contains(&id) => (match (auto.starts_at(&p.path, id), auto.low_mem.is_some()) {
                     (Some(t), low) => format!("Queued · starts {} (limit reset){}", at_or_in(t), if low { ", if there is memory" } else { "" }),
                     (None, true) if auto.pause.is_none() => "Queued · starts by itself when there is memory again".into(),
                     (None, low) => format!("Queued · starts by itself when the pause ends{}", if low { " and there is memory" } else { "" }) }, *DIM),
@@ -345,7 +345,7 @@ impl Ui {
                 ui.set_width(ui.available_width());
                 let mut job = egui::text::LayoutJob::default();
                 job.append("Waiting for memory", 0.0, egui::TextFormat { font_id: semibold(12.5), color: BUSY, ..Default::default() });
-                let rest = if held.is_empty() { "No new starts or checks until there is more.".to_string() } else { format!("{} once there is more.", tasks_start(held.len())) };
+                let rest = if held.is_empty() { "No new starts or checks until there is more.".to_string() } else { format!("{} once {}there is more.", tasks_start(held.len()), if held.iter().any(|id| auto.limit_holds(&p.path, *id)) { "the usage limit resets and " } else { "" }) };
                 job.append(&format!("   Windows has {} left. {rest}", low.words()), 0.0, egui::TextFormat { font_id: egui::FontId::proportional(12.5), color: *TEXT, ..Default::default() });
                 let tip = format!("Windows has {} of memory left (RAM and page file). Until there is more, nothing starts by itself and no new check begins; running chats keep going.{}\nClosing programs you don't need helps.", low.words(), if auto.pause.is_none() { "\nA step you start yourself goes at once." } else { "" });
                 let text = |ui: &mut egui::Ui| { let l = egui::Label::new(job); ui.add(if narrow { l.wrap() } else { l.truncate() }).on_hover_text(tip); };
@@ -947,7 +947,7 @@ fn tasks_start(n: usize) -> String { if n == 1 { "1 task starts".into() } else {
 /// When step `id` starts, if it is one of the starts that wait for the limit or for memory (`BoardAuto::held`): the `held` of `row_words`.
 pub(super) fn held_words(auto: &crate::backend::BoardAuto, path: &str, id: u32) -> Option<&'static str> {
     auto.held.get(path).filter(|h| h.contains(&id))?;
-    Some(match (auto.low_mem.is_some(), auto.pause.is_some()) {
+    Some(match (auto.low_mem.is_some(), auto.limit_holds(path, id)) {
         (true, false) => "Starts when there is memory again",
         (true, true) => "Starts when the usage limit resets and there is memory",
         _ => "Starts when the usage limit resets",
@@ -1030,8 +1030,12 @@ mod tests {
         assert_eq!([w(1002, false, super::held_words(&auto, "p", 1002)), w(1006, false, super::held_words(&auto, "p", 1006))], ["Starts when the usage limit resets", "Starts Jun 1 2027"]);
         auto.low_mem = Some(crate::board::LowMem { free: 1 << 30, limit: 64 << 30 });
         assert_eq!(super::held_words(&auto, "p", 1002), Some("Starts when there is memory again"));
-        auto.pause = Some(crate::board::Pause { pct: 92.0, weekly: false, until: None });
-        assert_eq!(super::held_words(&auto, "p", 1002), Some("Starts when the usage limit resets and there is memory"));
+        // The limit holds it too: a pause that shows, or (after a restart, before the meters are read) the reset it was queued for.
+        for (pause, at) in [(Some(crate::board::Pause { pct: 92.0, weekly: false, until: None }), None), (None, Some(5.0))] {
+            auto.pause = pause;
+            auto.held_at = at.map(|t| ("p".to_string(), [(1002, t)].into())).into_iter().collect();
+            assert_eq!((super::held_words(&auto, "p", 1002), auto.starts_at("p", 1002)), (Some("Starts when the usage limit resets and there is memory"), at));
+        }
     }
 
     #[test]

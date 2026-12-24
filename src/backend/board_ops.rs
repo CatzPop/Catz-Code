@@ -684,6 +684,9 @@ impl Backend {
             for i in m.newly_done(b) { wrap_asks.push((path.clone(), i)); }
             if !m.gates.is_empty() { view.checks.insert(path.clone(), m.gates.clone()); }
             if !m.held.is_empty() { view.held.insert(path.clone(), m.held.iter().map(|h| h.id).collect()); }
+            // ("Start now anyway" was pressed: those resets hold nothing any more.)
+            let at: HashMap<u32, f64> = m.held.iter().filter(|_| !over).filter_map(|h| h.at.filter(|t| *t > now).map(|t| (h.id, t))).collect();
+            if !at.is_empty() { view.held_at.insert(path.clone(), at); }
             let r = m.resume_at();
             if !r.is_empty() { view.resume_at.insert(path.clone(), r); }
         }

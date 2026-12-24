@@ -98,7 +98,7 @@ pub(super) fn state_json(b: &Backend) -> Value {
                     "waits": bd.waits_list(s.id, |y| bd.is_working(y)).iter().map(|(y, f)| match f { Some(f) => format!("{}: {f}", bd.step_ref(*y)), None => bd.step_ref(*y) }).collect::<Vec<_>>().join(", ") }) }).collect::<Vec<_>>() })).collect();
         boards.push(json!({ "project": p.name, "path": p.path, "intro": cut(&bd.intro, 400), "done": bd.done(), "total": bd.steps.len(), "stages": stages, "bad": bd.errors.first(),
             "view": crate::ui::phone_view::board(&snap, p, bd), "closed": closed.contains(&p.path), "auto": snap.board_auto.on.contains(key), "shared": bd.shared_checks, "fixHolds": snap.board_auto.fix_holds.get(key), "fixHoldRefs": snap.board_auto.fix_holds.get(key).map(|h| h.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>()), "runs": snap.board_auto.runs_in(key).map(|r| json!({ "steps": r.steps, "stepRefs": r.steps.iter().map(|y| bd.step_ref(*y)).collect::<Vec<_>>(), "started": r.started, "usual": r.usual, "limit": r.limit, "overdue": r.overdue })).collect::<Vec<_>>(), "current": bd.current_stage(), "serial": bd.serial_open().is_some(),
-            "held": snap.board_auto.held.get(key).cloned().unwrap_or_default(), "queueAt": crate::board::queue_time(snap.board_auto.pause),
+            "held": snap.board_auto.held.get(key).cloned().unwrap_or_default(), "queueAt": snap.board_auto.held.get(key).and_then(|h| h.iter().filter_map(|id| snap.board_auto.starts_at(key, *id)).max_by(f64::total_cmp)),
             "areaTokens": snap.tokens.by_area.get(key).map(|m| m.iter().map(|(a, w)| (a.clone(), tokens_json(w))).collect::<serde_json::Map<String, Value>>()).unwrap_or_default() }));
     }
     // Windows is low on memory: how much is left, in words.
