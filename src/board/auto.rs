@@ -169,6 +169,8 @@ pub struct AutoMem {
     /// When the last check of a step began, or its reviewer started reading (ms, memory only): a "done" its chat said after that is one
     /// nobody has seen (`paused_again`).
     began: std::collections::HashMap<u32, f64>,
+    /// When the last check of a step began (ms, memory only), also while its reviewer reads: what its chat changed after that, the check didn't see.
+    checked: std::collections::HashMap<u32, f64>,
     /// Checks that run on their own (a board without `Checks: shared`), by step: the latest one started (memory only). Only its result
     /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost, on purpose: it ends at its
     /// own, it holds up no other step's check, and it may wait for the clean copy as long as other checks build there. (Its thread can't die
@@ -484,7 +486,22 @@ impl AutoMem {
         self.ran.remove(&id);
         let g = self.gate_entry(id, ctx, now);
         g.phase = CheckPhase::Running; g.command = ctx.command.to_string(); g.at = now;
-        self.began.insert(id, now);
+        self.check_began(id, now);
+    }
+    /// The check of step `id` begins now: its result speaks for what is there now.
+    pub fn check_began(&mut self, id: u32, now: f64) { self.began.insert(id, now); self.checked.insert(id, now); }
+    /// When the check of step `id` that runs now (or ran last) began (ms). None = not known.
+    pub fn checked_from(&self, id: u32) -> Option<f64> { self.checked.get(&id).copied() }
+    /// Step `id`'s chat changed something since its check began, so the result says nothing about the step as it is now: no fix round, ask or
+    /// tick comes of it, and the check runs again after the chat's next finish, also when that is over already (`gate_look` drops a finish
+    /// it sees while the check still runs). Until then it stands as a step whose chat is at a fix.
+    pub fn gate_outdated(&mut self, id: u32, now: f64) {
+        let Some(g) = self.gates.get_mut(&id) else { return };
+        g.phase = CheckPhase::Fixing;
+        g.attempt.resumes = 0; // (the turn that was checked got to its end)
+        g.at = now;
+        self.ran.remove(&id);
+        self.worked.insert(id);
     }
     /// The check finished (`result`), or the chat stopped early (`End::StoppedEarly`, no result): what to do next. Records it.
     pub fn gate_decide(&mut self, id: u32, end: crate::gate::End, result: Option<crate::gate::CheckResult>, ctx: &GateCtx, now: f64) -> crate::gate::Action { self.gate_decide_v(id, end, result, None, None, ctx, now) }
@@ -516,7 +533,7 @@ impl AutoMem {
             Action::Resume => CheckPhase::Retrying,
             Action::Pause { reason } => CheckPhase::Paused(reason.clone()),
         };
-        if act == Action::Recheck { self.began.insert(id, now); }
+        if act == Action::Recheck { self.check_began(id, now); }
         act
     }
     /// `Checks: shared`: step `id`'s check is wanted; it waits its turn (`next_run`). A step that passed before starts over; one whose
@@ -602,7 +619,7 @@ impl AutoMem {
         let alone = |id: u32| b.step(id).is_some_and(|s| s.worktree);
         let steps: Vec<(u32, f64)> = if alone(head) { vec![queued[0]] } else { queued.into_iter().filter(|(id, _)| !alone(*id) && self.gates[id].command == command).collect() };
         self.run_seq += 1;
-        for (id, _) in &steps { if let Some(g) = self.gates.get_mut(id) { g.phase = CheckPhase::Running; g.at = now; } self.ran.insert(*id, self.run_seq); self.began.insert(*id, now); }
+        for (id, _) in &steps { if let Some(g) = self.gates.get_mut(id) { g.phase = CheckPhase::Running; g.at = now; } self.ran.insert(*id, self.run_seq); self.check_began(*id, now); }
         let run = Run { seq: self.run_seq, steps, command, started: now, limit_secs, cancel: Default::default(), over: false, warned: false };
         self.run = Some(run.clone());
         Some(run)
@@ -673,7 +690,7 @@ impl AutoMem {
     pub fn set_note(&mut self, id: u32, note: Option<&str>) { self.notes.insert(id, note.unwrap_or("").to_string()); }
     pub fn note(&self, id: u32) -> Option<&str> { self.notes.get(&id).map(String::as_str) }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
-    pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); }
+    pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); self.checked.remove(&id); }
     /// Stop the automation on step `id` for the user (a failure the gate itself can't judge: the fix couldn't be sent, the retry couldn't start).
     pub fn gate_pause(&mut self, id: u32, why: &str, now: f64) { if let Some(g) = self.gates.get_mut(&id) { g.phase = CheckPhase::Paused(why.to_string()); g.at = now; } }
     /// The steps whose check is paused although their chat has said "done" since (`done_at`: when it said so, ms, per step): checked again,
@@ -848,7 +865,8 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
     for s in &b.steps {
         match chats.get(&s.id) {
             Some(C::Busy | C::NeedsYou) => {
-                if mem.worked.insert(s.id) { if s.status == Status::Done { mem.follow.insert(s.id); } else { mem.follow.remove(&s.id); } }
+                // (While the gate still has the step in hand its [x] isn't proven: a turn then is no follow-up, the reviewer has yet to read the step.)
+                if mem.worked.insert(s.id) { if s.status != Status::Done { mem.follow.remove(&s.id); } else if !mem.gates.get(&s.id).is_some_and(|g| g.phase.pending()) { mem.follow.insert(s.id); } }
                 mem.fin.remove(&s.id);
                 // The user is working on a step that was paused for them: it gets its fix rounds again.
                 if let Some(g) = mem.gates.get_mut(&s.id).filter(|g| matches!(g.phase, CheckPhase::Paused(_))) { g.phase = CheckPhase::Fixing; g.attempt.fixes = 0; g.attempt.resumes = 0; g.at = now; }
@@ -1405,6 +1423,63 @@ mod shared_tests {
         assert!(!m.run.as_ref().unwrap().over);
         m.run_over(r.seq);
         assert!(m.run.as_ref().unwrap().over && m.next_run(&b, 600, 4.0).is_none());
+    }
+
+    /// The chat worked on while its check ran and that result was dropped: checked again after its next finish, with nothing counted.
+    #[test]
+    fn an_outdated_check_runs_again_after_the_chats_next_finish() {
+        use crate::gate::{Action, End, Verdict};
+        use ChatState as C;
+        let b = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [~] 1. one\nFiles: a.rs\n");
+        let done = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [x] 1. one\nFiles: a.rs\n");
+        let one = |c| std::collections::HashMap::from([(1, c)]);
+        let run = || vec![GateAct::Check { id: 1, command: "cargo test".into() }];
+        // Its first turn ends and the check begins; `b` = the board while the chat is at the next turn.
+        let checking = |b: &Board| {
+            let mut m = AutoMem::default();
+            for (c, t) in [(C::Busy, 0.0), (C::Finished, 1e3)] { assert!(gate_look(&mut m, b, &one(c), true, t).is_empty()); }
+            assert_eq!(gate_look(&mut m, b, &one(C::Finished), true, 1e3 + GATE_SETTLE_MS), run());
+            m.gate_begin(1, &ctx("cargo test"), 20e3);
+            m
+        };
+        // It finished again before the result came, which the look dropped.
+        let mut m = checking(&b);
+        gate_look(&mut m, &b, &one(C::Busy), true, 30e3);
+        for t in [40e3, 40e3 + GATE_SETTLE_MS] { assert!(gate_look(&mut m, &b, &one(C::Finished), true, t).is_empty()); }
+        assert!(m.gate_reviewing(1, 55e3) && m.checked_from(1) == Some(20e3), "the reviewer's turn doesn't move the check's begin");
+        m.gate_outdated(1, 60e3);
+        assert_eq!((phase(&m, 1), m.gates[&1].attempt.fixes, m.gates[&1].attempt.asks, m.gates[&1].result.is_none()), (CheckPhase::Fixing, 0, 0, true));
+        assert!(m.saved_look().worked == [1], "a restart knows it too");
+        assert!(gate_look(&mut m, &b, &one(C::Finished), true, 61e3).is_empty());
+        assert_eq!(gate_look(&mut m, &b, &one(C::Finished), true, 61e3 + GATE_SETTLE_MS), run());
+        // It is still at work when the result comes.
+        let mut m = checking(&b);
+        gate_look(&mut m, &b, &one(C::Busy), true, 30e3);
+        m.gate_outdated(1, 60e3);
+        for (c, t) in [(C::Busy, 90e3), (C::Finished, 100e3)] { assert!(gate_look(&mut m, &b, &one(c), true, t).is_empty()); }
+        assert_eq!(gate_look(&mut m, &b, &one(C::Finished), true, 100e3 + GATE_SETTLE_MS), run());
+        // Only a question: the result counts, and the finish after it asks for nothing more.
+        let mut m = checking(&b);
+        gate_look(&mut m, &b, &one(C::Busy), true, 30e3);
+        let ok = Some(CheckResult { outcome: Outcome::Exited(0), tail: String::new(), files: vec![] });
+        assert_eq!(m.gate_decide_v(1, End::Finished, ok, Some(&Verdict::Done), None, &ctx("cargo test"), 60e3), Action::Done);
+        for t in [70e3, 70e3 + GATE_SETTLE_MS] { assert!(gate_look(&mut m, &done, &one(C::Finished), true, t).is_empty()); }
+        // Its chat had ticked it off: what it does before the check is through is no follow-up, so the reviewer still reads it.
+        let mut m = checking(&b);
+        gate_look(&mut m, &done, &one(C::Busy), true, 30e3);
+        m.gate_outdated(1, 60e3);
+        for t in [70e3, 70e3 + GATE_SETTLE_MS] { gate_look(&mut m, &done, &one(C::Finished), true, t); }
+        assert!(!m.follow_up(1));
+        // In a shared run only that step's part goes.
+        let b = parse(BOARD);
+        let mut m = AutoMem::default();
+        for id in [1, 2] { m.gate_queue(id, &ctx("cargo test"), id as f64); }
+        let r = m.next_run(&b, 600, 10.0).unwrap();
+        assert_eq!(m.checked_from(1), Some(10.0));
+        m.gate_outdated(1, 20.0);
+        assert!(!m.run_covers(r.seq, 1) && m.run_covers(r.seq, 2) && phase(&m, 2) == CheckPhase::Running);
+        m.gate_reset(1);
+        assert_eq!(m.checked_from(1), None);
     }
 
     #[test]

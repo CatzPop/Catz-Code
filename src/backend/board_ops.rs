@@ -395,6 +395,37 @@ pub(super) fn studio_fact(own: &[String], dir: &std::path::Path) -> Option<Strin
     Some(format!("Of the step's own files, these are Roblox Studio code: {}. They live in the Studio place, not on disk and not in git, so no fact here can show whether they changed.", v.join(", ")))
 }
 
+/// Did a chat change a file in `dir`, or commit there, after `since` (ms)? By the calls in its transcript (`log`) that ended after that: what its
+/// file tools wrote, what its shell commands name (`rm`, `sed -i`), and what the log, the disk and git show of them (`code::Parser::look`:
+/// a commit of older edits too). Reading and answering is nothing; what subagents and MCP tools change isn't seen. May run git.
+pub(super) fn new_work(log: &str, since: f64, dir: &str, chat: &str, repos: &mut crate::changes::Repos) -> bool {
+    let (mut lines, mut calls): (Vec<Value>, HashMap<String, usize>) = (vec![], HashMap::new());
+    let mut named: Vec<String> = vec![];
+    let mut p = crate::code::Parser::default();
+    for l in log.lines().filter(|l| ["\"tool_use\"", "\"tool_result\"", "<task-notification"].iter().any(|k| l.contains(k))) {
+        let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
+        if e["type"] == "assistant" {
+            for c in e["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use") { if let Some(id) = c["id"].as_str() { calls.insert(id.into(), lines.len()); } }
+            lines.push(e);
+            continue;
+        }
+        if !e["timestamp"].as_str().and_then(crate::util::parse_iso).is_some_and(|t| t > since) { continue; }
+        for c in e["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_result") {
+            let Some(call) = c["tool_use_id"].as_str().and_then(|id| calls.get(id)).map(|i| &lines[*i]) else { continue };
+            if c["is_error"] != true { crate::changes::add_touched(&mut named, call, dir); }
+            p.feed(call);
+        }
+        p.feed(&e);
+    }
+    // (Named from `dir`; what lies elsewhere has a full path.)
+    let here = |v: &[String]| v.iter().any(|f| !f.starts_with('/') && !f.contains(':') && !f.starts_with(".."));
+    if here(&named) { return true; }
+    p.look(chat, repos, Duration::from_secs(5));
+    let mut shell = vec![];
+    crate::changes::add_shell_paths(&mut shell, &p.touched, dir);
+    here(&shell)
+}
+
 /// When a chat started (ms): `started_at` is set anew each time its process starts again, so the first time in its transcript counts when that is earlier.
 pub(super) fn chat_start(started_at: f64, first: Option<f64>) -> Option<f64> {
     [Some(started_at), first].into_iter().flatten().filter(|t| *t > 0.0).min_by(f64::total_cmp)
@@ -607,7 +638,7 @@ impl Backend {
                 // The board's `Checks: shared` line was taken out while checks waited their turn: they run the old way.
                 let mut left: Vec<u32> = m.gates.iter().filter(|(_, g)| g.phase == crate::board::CheckPhase::Queued).map(|(id, _)| *id).collect();
                 left.sort();
-                for id in left { if let Some(g) = m.gates.get_mut(&id) { g.phase = crate::board::CheckPhase::Running; g.at = now; gate_work.push(GateWork::Check { project: path.clone(), id, command: g.command.clone() }); } }
+                for id in left { if let Some(g) = m.gates.get_mut(&id) { g.phase = crate::board::CheckPhase::Running; g.at = now; gate_work.push(GateWork::Check { project: path.clone(), id, command: g.command.clone() }); m.check_began(id, now); } }
             }
             let usual = crate::gate::usual(&m.pass_secs);
             if let Some(r) = m.run.as_mut().filter(|r| !r.over) {
@@ -981,9 +1012,23 @@ impl Backend {
     pub(super) fn board_gate_result_n(&self, project: &str, id: u32, command: &str, result: crate::gate::CheckResult, verdict: Option<crate::gate::Verdict>, triage: Option<crate::gate::Triage>, note: Option<&str>) {
         let files = self.snapshot.read().unwrap().boards.get(project).and_then(|b| b.step(id)).and_then(|s| s.files.clone());
         let failed = !result.passed();
+        // Its chat worked on while the check ran: the result is about older work. (Looked up without the lock: it reads files.)
+        let from = self.board_mem.lock().unwrap().get(project).and_then(|m| m.checked_from(id));
+        let outdated = from.is_some_and(|t| self.board_new_work(project, id, t));
         let action = {
             let mut mem = self.board_mem.lock().unwrap();
-            let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id)) else { return };
+            // (Started afresh during that look: the result is nobody's.)
+            let Some(m) = mem.get_mut(project).filter(|m| m.gates.contains_key(&id) && m.checked_from(id) == from) else { return };
+            if outdated {
+                m.gate_outdated(id, now_ms());
+                drop(mem);
+                self.board_checks_save();
+                self.board_auto_save();
+                self.toast(format!("Board step {}: its chat changed something while the check ran; it is checked again when the chat is done", sref(id)), false);
+                self.poke();
+                self.wake();
+                return;
+            }
             m.set_note(id, note.filter(|_| failed));
             m.gate_decide_v(id, crate::gate::End::Finished, Some(result), verdict.as_ref(), triage.as_ref(), &crate::board::GateCtx { effort: None, model: None, files: files.as_deref(), command }, now_ms())
         };
@@ -994,6 +1039,20 @@ impl Backend {
         let action = match (action, note) { (crate::gate::Action::Fix { prompt }, Some(n)) => crate::gate::Action::Fix { prompt: format!("{prompt}\n\n{n}") }, (a, _) => a };
         self.board_gate_apply(project, id, action);
         if reopen { self.board_reopen(project, &[id]); }
+    }
+
+    /// Did step `id`'s chat change a file where its check runs, or commit there, since `since` (`new_work`)? Reads its transcript: the job worker only.
+    fn board_new_work(&self, project: &str, id: u32, since: f64) -> bool {
+        let snap = self.snapshot.read().unwrap().clone();
+        let Some(sid) = snap.board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone()) else { return false };
+        let Some(path) = self.transcripts.lock().unwrap().find(&sid) else { return false };
+        if fs::metadata(&path).is_ok_and(|m| crate::util::mtime_ms(&m) <= since) { return false; }
+        let Some(log) = crate::console::read_file_tail(&path, 8 << 20) else { return false };
+        let mut repos = crate::changes::Repos::default();
+        repos.projects([project.to_string()]);
+        // (A file another chat's Edit wrote meanwhile isn't this one's.)
+        repos.edits(snap.code.iter().flat_map(|(c, v)| v.iter().filter(|e| crate::code::is_edit_tool(&e.tool) && e.state == crate::code::State::Done).filter_map(move |e| Some((c.as_str(), e.path.as_str(), e.ts_start?, e.ts_end?)))));
+        new_work(&log, since, &step_run_dir(project, &self.board_of(project, id), id), &sid, &mut repos)
     }
 
     /// `step_board` with the snapshot's copy.
@@ -1994,6 +2053,53 @@ mod tests {
         assert!(view(run_parts(&[4, 5], &[4, 5], &HashMap::from([(4, t.clone()), (5, t.clone())]))).iter().all(|p| p.1 == Some(t.clone()) && !p.2));
     }
 
+    /// A transcript: each call (tool, input) with the second it was made and the one its result came in (0 = none yet); `!` before the tool = it failed.
+    #[cfg(windows)]
+    fn calls_log(cwd: &str, calls: &[(&str, Value, u32, u32)]) -> String {
+        let at = |s: u32| format!("2026-01-05T10:00:{s:02}.000Z");
+        let mut out = String::new();
+        for (i, (tool, input, from, to)) in calls.iter().enumerate() {
+            let id = format!("t{i}");
+            out += &format!("{}\n", json!({ "type": "assistant", "cwd": cwd, "timestamp": at(*from), "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": tool.trim_start_matches('!'), "input": input }] } }));
+            if *to > 0 { out += &format!("{}\n", json!({ "type": "user", "cwd": cwd, "timestamp": at(*to), "toolUseResult": { "stdout": "" }, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": "", "is_error": tool.starts_with('!') }] } })); }
+        }
+        out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_change_or_a_commit_after_the_checks_begin_is_new_work() {
+        let d = std::env::temp_dir().join(format!("catz-new-work-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src")).unwrap();
+        let git = |args: &[&str], at: &str| assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).env("GIT_COMMITTER_DATE", at).current_dir(&d).output().unwrap().status.success(), "{args:?}");
+        git(&["init", "-q"], "");
+        for (f, at) in [("a.rs", "05"), ("b.rs", "35")] {
+            fs::write(d.join("src").join(f), f).unwrap();
+            git(&["add", "."], "");
+            git(&["commit", "-q", "-m", &format!("feat: {f}")], &format!("2026-01-05T10:00:{at}Z"));
+        }
+        let dir = d.to_string_lossy().into_owned();
+        // The check began at second 20.
+        let since = crate::util::parse_iso("2026-01-05T10:00:20.000Z").unwrap();
+        let new = |calls: &[(&str, Value, u32, u32)]| {
+            let mut repos = crate::changes::Repos::default();
+            repos.projects([dir.clone()]);
+            new_work(&calls_log(&dir, calls), since, &dir, "c", &mut repos)
+        };
+        let file = |f: &str| json!({ "file_path": format!("{dir}\\{f}"), "old_string": "a", "new_string": "b" });
+        let sh = |c: &str| json!({ "command": c });
+        assert!(!new(&[("Edit", file("src\\a.rs"), 4, 5), ("Bash", sh("git commit -q -m 'feat: a.rs'"), 4, 6)]), "all of it before the check");
+        assert!(!new(&[("Read", file("src\\a.rs"), 30, 31), ("Bash", sh("git log -3; cat src/a.rs"), 32, 33)]), "a question");
+        assert!(!new(&[("!Edit", file("src\\a.rs"), 30, 31), ("Edit", file("src\\a.rs"), 32, 0)]), "refused, or not done yet");
+        assert!(!new(&[("Write", json!({ "file_path": "D:\\Made up\\note.md" }), 30, 31)]), "elsewhere");
+        assert!(new(&[("Edit", file("src\\a.rs"), 30, 31)]));
+        assert!(new(&[("Bash", sh("rm src/old.rs"), 30, 31)]));
+        assert!(new(&[("Edit", file("src\\b.rs"), 4, 5), ("Bash", sh("git add -A && git commit -q -m 'feat: b.rs'"), 34, 36)]), "a commit of an older edit");
+        assert!(!new(&[("Bash", sh("git log -1 --format=%s"), 34, 36)]), "another chat's commit meanwhile");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Checks as they really run (`board_gate_run`: threads, clean copy, "Stop check"), in a process of its own whose home is a temporary
     /// folder: nothing of the user's is read or written, and there is no key and no claude to call.
     #[cfg(windows)]
@@ -2062,6 +2168,29 @@ mod tests {
         until("the shared run is split", &|| ticked(&two, 1) && paused(&two, 2, "nobody to send the fix to"));
         assert!(gate(&two, 1).unwrap().result.unwrap().tail.starts_with(CLEAN_MARK) && !gate(&two, 2).unwrap().result.unwrap().passed() && !ticked(&two, 2));
         until("the slot is free", &|| b.board_mem.lock().unwrap()[&two].run.is_none());
+
+        // A result that comes after its chat worked on (the state thread is stopped, so the made-up chats stay listed).
+        let three = project("three", &format!("# Board: t\n{check}\n\n# Stage 1: a\n## [~] 1. a\nFiles: a.txt\n\n## [~] 2. b\nFiles: b.txt\n\n## [~] 3. c\nFiles: c.txt\n"));
+        b.quitting.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(6));
+        let since = crate::util::parse_iso("2026-01-05T10:00:20.000Z").unwrap();
+        let logs = crate::util::projects_dir().join("three");
+        fs::create_dir_all(&logs).unwrap();
+        let mut snap = (**b.snapshot.read().unwrap()).clone();
+        let mut tasks = HashMap::new();
+        for id in [1, 2, 3] {
+            let call = if id == 3 { ("Read", json!({ "file_path": format!("{three}\\a.txt") }), 30, 31) } else { ("Write", json!({ "file_path": format!("{three}\\a.txt"), "content": "x" }), 30, 31) };
+            fs::write(logs.join(format!("chat-{id}.jsonl")), calls_log(&three, &[call])).unwrap();
+            tasks.insert(id, crate::board::Task { state: crate::board::TaskState::Check, session: Some(format!("chat-{id}")) });
+        }
+        snap.board_tasks = HashMap::from([(three.clone(), tasks)]);
+        *b.snapshot.write().unwrap() = Arc::new(snap);
+        { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(three.clone()).or_default(); for id in [1, 2, 3] { m.gate_begin(id, &GateCtx { effort: None, model: None, files: None, command: "x" }, since); } }
+        let result = |code: i32| crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(code), tail: "a.txt:1: broke".into(), files: vec!["a.txt".into()] };
+        for (id, code) in [(1, 1), (2, 0), (3, 0)] { b.board_gate_result_n(&three, id, "x", result(code), None, None, None); }
+        for id in [1, 2] { let g = gate(&three, id).unwrap(); assert!(g.phase == P::Fixing && g.result.is_none() && (g.attempt.fixes, g.attempt.asks) == (0, 0) && !ticked(&three, id), "{id}: {g:?}"); }
+        assert!(b.board_mem.lock().unwrap()[&three].saved_look().worked == [1, 2]);
+        assert!(gate(&three, 3).unwrap().phase == P::Passed && ticked(&three, 3), "a mere question leaves the pass alone");
         println!("whole way: ok");
     }
 
