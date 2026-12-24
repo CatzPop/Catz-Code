@@ -614,14 +614,22 @@ impl Repos {
         if run.start <= 0.0 || run.end < run.start { return Some(Found::default()); }
         let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
         self.sort_projects();
-        // A repo can be reached by two paths (a junction): it is asked once, and its files get the path of the folder the command started in, if that is in it.
+        // A repo can be reached by two paths (a junction): it is asked once, and its files get the path the project is
+        // listed by (of these the one of the folder the command started in), so that they count as the project's.
         let mut found: Vec<(PathBuf, Vec<String>)> = vec![];
         for d in named.walk.dirs.iter().rev() {
             let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) else { continue };
             let Ok(real) = std::fs::canonicalize(&r) else { continue };
-            match found.iter_mut().find(|f| f.0 == real) { Some(f) => f.1.insert(0, r), None => { let own = root_text(&crate::trust::plain(&real)); found.push((real, vec![r, own])); } }
+            match found.iter_mut().find(|f| f.0 == real) { Some(f) => f.1.insert(0, r), None => found.push((real, vec![r])) }
         }
-        let (roots, spelled): (Vec<String>, Vec<Vec<String>>) = found.into_iter().map(|(_, mut all)| { let mut seen = HashSet::new(); all.retain(|r| seen.insert(crate::util::norm_path(r))); (all[0].clone(), all) }).unzip();
+        let (roots, spelled): (Vec<String>, Vec<Vec<String>>) = found.into_iter().map(|(real, mut all)| {
+            let within = |a: &str, b: &str| Path::new(&crate::util::norm_path(a)).starts_with(crate::util::norm_path(b));
+            if let Some(i) = all.iter().position(|r| self.projects.iter().any(|p| within(r, p) || within(p, r))) { let r = all.remove(i); all.insert(0, r); }
+            all.push(root_text(&crate::trust::plain(&real)));
+            let mut seen = HashSet::new();
+            all.retain(|r| seen.insert(crate::util::norm_path(r)));
+            (all[0].clone(), all)
+        }).unzip();
         // (One that was also in a repo git may be asked in is answered for that one now.)
         run.asks = if roots.is_empty() && !self.asks.is_empty() { named.walk.dirs.iter().find_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r))) } else { None };
         if run.asks.is_some() { return None; }
@@ -655,8 +663,9 @@ impl Repos {
             let odd = tracked.odd.iter().filter(|n| named.text.contains(n.as_str())).filter_map(|n| tracked.by_name.get(n)).flatten();
             let by_pattern = tracked.by_name.values().flatten().filter(|p| patterns && { all.iter().any(|r| { let f = plain(&in_root(r, p)); named.paths.iter().any(|x| pattern(x, &f)) }) });
             for p in by_word.chain(odd).chain(by_pattern) {
-                let full = in_root(r, p);
                 let paths: Vec<String> = all.iter().map(|r| in_root(r, p)).collect();
+                // (As the chat's own Edit has it, when there is one: `Parser::look` compares the two.)
+                let full = paths.iter().find(|p| self.edits.get(&crate::util::norm_path(p)).is_some_and(|w| w.iter().any(|e| e.0 == chat))).cloned().unwrap_or_else(|| in_root(r, p));
                 if out.files.iter().chain(&run.files).any(|f| paths.iter().any(|p| same(&f.path, p))) || !paths.iter().any(|p| named.has(p)) { continue; }
                 if strict && !paths.iter().any(|p| named.writes(p)) { continue; }
                 let at = std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| crate::util::mtime_ms(&m));
@@ -1249,7 +1258,22 @@ mod tests {
         p.look("me", &mut asks(&link), LONG);
         let shown = |id: &str| { let mut v: Vec<String> = p.edits.iter().filter(|e| e.tool_id == id).map(|e| e.path.replace(&link, "LINK").replace('/', "\\").replace(&r.root, "REAL")).collect(); v.sort(); v };
         let got = [shown("t1"), shown("t2"), shown("t3")];
+        // Listed by the other path: that one is the project's.
+        let mut q = crate::code::Parser::default();
+        for e in bash("t4", &link, &format!("cd {real} && git commit -qam 'fix: a'"), [&Repo::at(1), &Repo::at(4)], "", Value::Null) { q.feed(&e); }
+        q.look("me", &mut asks(&r.root), LONG);
+        let listed: Vec<String> = q.edits.iter().map(|e| e.path.clone()).collect();
+        // The chat's own Edit by the other path, while the command ran: not the command's.
+        let mut o = crate::code::Parser::default();
+        let c = format!("{}\\c.rs", r.root);
+        for e in bash("t5", &link, &format!("fix {real}/c.rs"), [&Repo::at(7), &Repo::at(9)], "", Value::Null).into_iter().chain(edit("e1", &c, [&Repo::at(7), &Repo::at(8)], false)) { o.feed(&e); }
+        let mut repos = asks(&link);
+        repos.edits(o.written().map(|(f, a, b)| ("me", f, a, b)).collect::<Vec<_>>());
+        o.look("me", &mut repos, LONG);
+        let own: Vec<String> = o.edits.iter().map(|e| e.path.clone()).collect();
         std::fs::remove_dir(&link).unwrap();
+        assert_eq!(own, [c]);
+        assert_eq!(listed, [format!("{}\\a.rs", r.root)]);
         assert_eq!(got[0], ["LINK\\a.rs"]);
         assert_eq!(got[1].iter().filter(|f| f.ends_with("b.rs")).count(), 1, "{:?}", got[1]);
         assert_eq!(got[1].iter().filter(|f| f.ends_with("c.rs")).count(), 1, "{:?}", got[1]);
