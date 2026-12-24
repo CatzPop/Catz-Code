@@ -88,6 +88,8 @@ fn release_instance() {
 }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+/// One of the names above; a test copy (`util::test_copy`) has its own, so it never talks to the running app.
+fn shared_name(s: &str) -> Vec<u16> { if util::test_copy().is_some() { wide(&format!("{s}.Test")) } else { wide(s) } }
 
 /// Lets a UI-thread-only value into the menu event handler, which must be Send + Sync.
 /// Sound because muda on Windows calls that handler synchronously from the tray menu's
@@ -102,11 +104,13 @@ fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::{CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE};
     unsafe {
-        let m = CreateMutexW(std::ptr::null(), 0, wide(INSTANCE_MUTEX).as_ptr());
+        let m = CreateMutexW(std::ptr::null(), 0, shared_name(INSTANCE_MUTEX).as_ptr());
         if !m.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            // Started by the crash watcher, but the app is back already: don't bring its window up.
+            if std::env::args().any(|a| a == autostart::AFTER_CRASH) { return false; }
             // `--quit` asks the running copy to quit (same as the tray's Quit); anything else shows it.
             let which = if std::env::args().any(|a| a == "--quit") { QUIT_EVENT } else { SHOW_EVENT };
-            let e = OpenEventW(EVENT_MODIFY_STATE, 0, wide(which).as_ptr());
+            let e = OpenEventW(EVENT_MODIFY_STATE, 0, shared_name(which).as_ptr());
             if !e.is_null() { SetEvent(e); }
             return false;
         }
@@ -726,6 +730,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !RESTART.load(Ordering::SeqCst) { autostart::watch_quit(); }
         self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst));
         if !backend::write_later_flush(backend::SETTINGS_WAIT) { eprintln!("quit: a settings file was still being written after {:?}", backend::SETTINGS_WAIT); }
     }
@@ -943,6 +948,7 @@ fn leave_kill_job(args: &[String]) -> Option<bool> {
 
 fn main() -> eframe::Result {
     update::probe(&std::env::args().collect::<Vec<_>>()); // only with --update-probe (the update selftest's fake builds)
+    if let Some(code) = autostart::watch_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --watch: waits for the app to end, starts it again after a crash; no window, tray or mutex
     if let Some(code) = areas_import_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --areas-import: no window, tray or mutex
     if let Some(code) = send_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --send: a chat messages its linked peer; no window, tray or mutex
     if let Some(code) = chathost::run_from_args(&std::env::args().collect::<Vec<_>>()) { std::process::exit(code); } // --chat-host: no window, tray or mutex
@@ -1023,6 +1029,9 @@ fn main() -> eframe::Result {
     // The one real dashboard: take back the chats whose hosts kept running while it was gone.
     if shot_path.is_none() { backend::REATTACH.store(true, Ordering::SeqCst); }
     if shot_path.is_none() { log_stderr_to_file(); }
+    let test_copy = util::test_copy().is_some();
+    if test_copy { backend::PASSIVE.store(true, Ordering::SeqCst); } // before the backend starts: it must not touch the real chats and boards
+    if shot_path.is_none() { autostart::watch_start(&args); }
     if stuck_in_job { eprintln!("--- started inside a chat's or terminal's job that can't be left: ending that chat or terminal ends this app"); }
     let (rgba, w, h) = cat_icon(64, None);
     // --shot only: --size WxH renders at another window size (e.g. 1920x1080) to check the layout there.
@@ -1036,7 +1045,7 @@ fn main() -> eframe::Result {
     }
     let saved = if shot_path.is_some() { None } else { load_window_state() };
     let size = saved.map(|s| s.0).unwrap_or(size);
-    let mut vb = if shot_path.is_some() { egui::ViewportBuilder::default().with_active(false).with_taskbar(false).with_position([-32000.0, -32000.0]) } else { egui::ViewportBuilder::default() };
+    let mut vb = if shot_path.is_some() || test_copy { egui::ViewportBuilder::default().with_active(false).with_taskbar(false).with_position([-32000.0, -32000.0]) } else { egui::ViewportBuilder::default() };
     if let Some((_, pos, max)) = saved { if let Some(p) = pos { vb = vb.with_position(p); } if max { vb = vb.with_maximized(true); } }
     let opts = eframe::NativeOptions {
         viewport: vb.with_inner_size(size).with_min_inner_size([760.0, 480.0])
@@ -1051,7 +1060,7 @@ fn main() -> eframe::Result {
         if let Some(gl) = &cc.gl { gl_driver_workaround(gl); }
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) { Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(), _ => 0 };
         set_taskbar_icon(hwnd);
-        if shot_path.is_some() { never_foreground(hwnd); }
+        if shot_path.is_some() || test_copy { never_foreground(hwnd); }
         let repaint = { let ctx = ctx.clone(); Arc::new(move || { POKES.fetch_add(1, Ordering::Relaxed); ctx.request_repaint() }) as Arc<dyn Fn() + Send + Sync> };
         let b = Backend::new(repaint);
         let quit = Arc::new(AtomicBool::new(false));
@@ -1080,13 +1089,13 @@ fn main() -> eframe::Result {
             return Ok(Box::new(App { ui: ui_state, b, quit: Arc::new(AtomicBool::new(true)), tray: None, tray_state: (usize::MAX, 0), hwnd, shown: false, start_hidden: false, just_hid: false, shot: Some(shot), popups, phone_check: None, startup_check: None, restart_item: None, update_shown: false, frame_log: None, frame_t0: std::time::Instant::now() }));
         }
         let do_quit = { let (ctx, quit, b) = (ctx.clone(), quit.clone(), b.clone());
-            Arc::new(move || { quit.store(true, Ordering::SeqCst); b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
+            Arc::new(move || { if !RESTART.load(Ordering::SeqCst) { autostart::watch_quit(); } quit.store(true, Ordering::SeqCst); b.shutdown(STOP_CHATS.load(Ordering::SeqCst)); ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }) };
         // A second launch signals one of these events: bring the window back, or quit.
         { let (ctx, do_quit) = (ctx.clone(), do_quit.clone());
           std::thread::spawn(move || unsafe {
             use windows_sys::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
-            let show = CreateEventW(std::ptr::null(), 0, 0, wide(SHOW_EVENT).as_ptr());
-            let quit = CreateEventW(std::ptr::null(), 0, 0, wide(QUIT_EVENT).as_ptr());
+            let show = CreateEventW(std::ptr::null(), 0, 0, shared_name(SHOW_EVENT).as_ptr());
+            let quit = CreateEventW(std::ptr::null(), 0, 0, shared_name(QUIT_EVENT).as_ptr());
             if show.is_null() || quit.is_null() { return; }
             let hs = [show, quit];
             loop {
@@ -1096,7 +1105,7 @@ fn main() -> eframe::Result {
 
         // Phone view: lives as long as this process, so it stops when you Quit (not when the window hides to the tray).
         // It can be switched off (tray checkbox or the sidebar's Phone menu); that choice is remembered.
-        if phone::enabled_pref() { if let Err(e) = phone::start(b.clone(), std::net::Ipv4Addr::UNSPECIFIED, phone::PORT) { b.toast(e, true); } }
+        if !test_copy && phone::enabled_pref() { if let Err(e) = phone::start(b.clone(), std::net::Ipv4Addr::UNSPECIFIED, phone::PORT) { b.toast(e, true); } }
         let menu = Menu::new();
         let show = MenuItem::new("Open Catz Code", true, None);
         let phone_item = MenuItem::new("Phone view (QR code)...", true, None);

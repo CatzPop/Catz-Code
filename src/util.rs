@@ -15,10 +15,13 @@ pub fn projects_dir() -> PathBuf { claude_dir().join("projects") }
 pub fn status_dir() -> PathBuf { claude_dir().join("dashboard").join("status") }
 /// Where this app keeps its own state (separate from the Node dashboard's files).
 pub fn data_dir() -> PathBuf {
-    let d = claude_dir().join("dashboard").join("native");
+    let d = test_copy().unwrap_or_else(|| claude_dir().join("dashboard").join("native"));
     let _ = fs::create_dir_all(&d);
     d
 }
+/// `CATZ_TEST_COPY=<folder>`: this is a second copy to try starting, crashing and quitting on, beside the running app. It has its own data
+/// folder and single-instance names, is `PASSIVE`, serves no phone and keeps its window off the screen.
+pub fn test_copy() -> Option<PathBuf> { std::env::var_os("CATZ_TEST_COPY").filter(|v| !v.is_empty()).map(PathBuf::from) }
 /// The Node dashboard's folder, used once to import projects / chat names.
 
 /// Full path of the claude executable (GUI apps can have a thinner PATH than a terminal).

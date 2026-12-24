@@ -1,5 +1,10 @@
-// "Start with Windows": a value under HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+// "Start with Windows": a value under HKCU\Software\Microsoft\Windows\CurrentVersion\Run. And the watcher that starts the app again after a crash.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetExitCodeProcess, OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -95,6 +100,87 @@ pub fn repair_legacy(installed: &std::path::Path) {
     if let Some(v) = read_value().and_then(|v| legacy_fix(&v, installed)) { let _ = write_raw(Some(&v)); }
 }
 
+// ---------- back after a crash ----------
+// The app starts a second, windowless process of the same exe (`--watch <pid>`) that waits for it to end. Ended by itself (any exit code but 0,
+// and no Quit before it): the app is started again into the tray. The watcher ends with the app it watches; the new copy starts its own.
+
+/// The app was started by the watcher; the value is how many crashes in a row that makes.
+pub const AFTER_CRASH: &str = "--after-crash";
+/// The app is started again this often after crashes in a row, then no more.
+const CRASH_TRIES: u32 = 3;
+/// A run this long was a good one: a crash after it is the first in a row again.
+const GOOD_RUN: Duration = Duration::from_secs(600);
+/// From the crash to the new start: an update that takes back a build that crashed on start (`update::swap`) goes first.
+const CRASH_WAIT: Duration = Duration::from_secs(10);
+/// How much longer the start waits while Windows has little memory left (the likely cause; into a full PC it would only crash again).
+const CRASH_MEMORY_WAIT: Duration = Duration::from_secs(30);
+
+/// How many crashes in a row a new start stands for; None = don't start the app again. `before` = the crashes in a row before this run.
+fn crash_next(code: u32, quit: bool, ran: Duration, before: u32) -> Option<u32> {
+    if quit || code == 0 { return None; }
+    let n = if ran >= GOOD_RUN { 1 } else { before.saturating_add(1) };
+    (n <= CRASH_TRIES).then_some(n)
+}
+
+fn arg_num(args: &[String], flag: &str) -> Option<u32> { args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) }
+/// Set by the app when the user quits it: a crash on the way out is no reason to start it again.
+fn quit_event(pid: u32) -> Vec<u16> { wide(&format!("Local\\CatzCodeQuit.{pid}")) }
+static QUIT: AtomicUsize = AtomicUsize::new(0);
+
+/// Have this process watched. `args` = its own command line.
+pub fn watch_start(args: &[String]) {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let pid = std::process::id();
+    // (Kept open for the life of the process; the watcher has its own handle by the time this one is gone.)
+    QUIT.store(unsafe { CreateEventW(std::ptr::null(), 1, 0, quit_event(pid).as_ptr()) } as usize, Ordering::SeqCst);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let r = Command::new(exe).args(["--watch", &pid.to_string(), AFTER_CRASH, &arg_num(args, AFTER_CRASH).unwrap_or(0).to_string()])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(DETACHED_PROCESS).spawn();
+    if let Err(e) = r { eprintln!("crash watcher: could not start it: {e}"); }
+}
+
+/// The user quits the app: the watcher lets it go, however it ends.
+pub fn watch_quit() { let e = QUIT.load(Ordering::SeqCst); if e != 0 { unsafe { SetEvent(e as _); } } }
+
+/// `--watch <pid>`: see above. None = not this flag.
+pub fn watch_from_args(args: &[String]) -> Option<i32> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    let pid = arg_num(args, "--watch")?;
+    let t0 = Instant::now();
+    let (code, quit) = unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return Some(1); }
+        let quit = OpenEventW(PROCESS_SYNCHRONIZE, 0, quit_event(pid).as_ptr());
+        let mut code = 0u32;
+        if WaitForSingleObject(h, INFINITE) != 0 || GetExitCodeProcess(h, &mut code) == 0 { return Some(1); }
+        (code, !quit.is_null() && WaitForSingleObject(quit, 0) == 0)
+    };
+    let log = |what: &str| {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::util::data_dir().join("crash.log")) { let _ = writeln!(f, "--- pid {pid} ended with code {code:#x} at unix {secs}: {what}"); }
+    };
+    let Some(n) = crash_next(code, quit, t0.elapsed(), arg_num(args, AFTER_CRASH).unwrap_or(0)) else {
+        if code != 0 { log(if quit { "it was quitting, so it stays closed" } else { "it keeps crashing, so it is not started again" }); }
+        return Some(0);
+    };
+    log(&format!("starting it again ({n} of {CRASH_TRIES})"));
+    std::thread::sleep(CRASH_WAIT);
+    let t1 = Instant::now();
+    while crate::board::LowMem::now(false).is_some() && t1.elapsed() < CRASH_MEMORY_WAIT { std::thread::sleep(Duration::from_secs(1)); }
+    let Ok(exe) = std::env::current_exe() else { return Some(1) };
+    // (With no memory left even the start can fail.)
+    for _ in 0..150 {
+        if unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 { return Some(0); }
+        match std::process::Command::new(&exe).args(["--background", AFTER_CRASH, &n.to_string()]).creation_flags(crate::util::CREATE_NO_WINDOW).spawn() { Ok(_) => return Some(0), Err(_) => std::thread::sleep(Duration::from_secs(2)) }
+    }
+    log("it could not be started");
+    Some(1)
+}
+
 /// `--autostart-selftest`: enable, verify, disable, verify, then put back whatever was there before.
 pub fn selftest() -> bool {
     let original = read_value();
@@ -124,8 +210,22 @@ pub fn selftest() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::legacy_fix;
+    use super::{crash_next, legacy_fix, CRASH_TRIES, GOOD_RUN};
+    use std::time::Duration;
     use std::path::Path;
+
+    #[test]
+    fn a_crash_starts_the_app_again_but_a_quit_or_a_loop_does_not() {
+        let short = Duration::from_secs(5);
+        assert_eq!(crash_next(0, false, short, 0), None, "it ended as it should (Quit, a restart, an update)");
+        assert_eq!(crash_next(0xc000_0409, true, short, 0), None, "it crashed while quitting");
+        assert_eq!(crash_next(0xc000_0409, false, GOOD_RUN, 0), Some(1));
+        // Crashes in a row: a few starts, then it stays closed.
+        let (mut n, mut starts) = (0, 0);
+        while let Some(next) = crash_next(1, false, short, n) { n = next; starts += 1; assert!(starts < 99); }
+        assert_eq!(starts, CRASH_TRIES);
+        assert_eq!(crash_next(1, false, GOOD_RUN, CRASH_TRIES), Some(1), "it ran well for a while in between");
+    }
 
     #[test]
     fn repoints_the_pre_rename_exe() {

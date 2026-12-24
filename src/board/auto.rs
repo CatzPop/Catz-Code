@@ -97,6 +97,25 @@ pub fn stop_reset(five_hour: Option<(f64, Option<f64>)>, weekly: Option<(f64, Op
         .or(five_hour.filter(|l| l.0 >= PAUSE_PCT)).and_then(|l| l.1)
 }
 
+/// Windows can hand out little more memory: `free` of `limit` bytes. The commit limit (RAM + page file), not free RAM: at its end every
+/// allocation fails, and programs that can't take that die, this app too (2026-12-24).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LowMem { pub free: u64, pub limit: u64 }
+impl LowMem {
+    /// `was` = it was low at the last look: it stays so until a third more than the line is free, so it doesn't flip at every look.
+    pub fn of(free: u64, limit: u64, was: bool) -> Option<LowMem> {
+        let line = (3u64 << 30).min(limit / 100 * 6);
+        (free < if was { line / 3 * 4 } else { line }).then_some(LowMem { free, limit })
+    }
+    /// What Windows says now. None = enough, or it can't tell.
+    pub fn now(was: bool) -> Option<LowMem> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { return None; }
+        Self::of(m.ullAvailPageFile, m.ullTotalPageFile, was)
+    }
+}
+
 /// A step that starts as soon as nothing is paused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
@@ -924,6 +943,15 @@ mod shared_tests {
     fn ctx(command: &str) -> GateCtx<'_> { GateCtx { effort: None, model: None, files: None, command } }
     fn phase(m: &AutoMem, id: u32) -> CheckPhase { m.gates[&id].phase.clone() }
     fn bad() -> CheckResult { CheckResult { outcome: Outcome::Exited(1), tail: "boom".into(), files: vec![] } }
+
+    #[test]
+    fn little_memory_goes_by_the_commit_limit() {
+        let gb = |n: f64| (n * (1u64 << 30) as f64) as u64;
+        let low = |free: f64, limit: f64, was: bool| LowMem::of(gb(free), gb(limit), was).is_some();
+        assert!(low(2.9, 100.0, false) && !low(3.1, 100.0, false));
+        assert!(low(3.9, 100.0, true) && !low(4.1, 100.0, true), "it stays low until there is clearly more");
+        assert!(!low(1.5, 18.0, false) && low(1.0, 18.0, false), "a small PC isn't always low");
+    }
 
     #[test]
     fn only_the_latest_check_of_a_step_counts_and_a_stop_is_for_that_step_only() {
