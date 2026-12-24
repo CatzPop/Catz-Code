@@ -119,6 +119,9 @@ const NO_LINES: &str = " (changed by a shell command; its lines weren't logged)"
 /// Is this only the word that a file changed (and not also of further files)?
 fn no_lines(e: &Edit) -> bool { e.rest == 0 && e.hunks.len() == 1 && e.hunks[0].lines == [NO_LINES] }
 
+/// How many lines the edits show, for a key that says whether something changed: a commit's lines can take the place of an edit without any.
+pub fn lines(edits: &[Edit]) -> usize { edits.iter().filter(|e| !no_lines(e)).flat_map(|e| &e.hunks).map(|h| h.lines.len()).sum() }
+
 /// The edit of one file by the shell command `run`.
 fn shell_edit(run: &ShellRun, f: ShellFile) -> Edit {
     let (hunks, cut) = from_patch(&f.patch).unwrap_or_else(|| (vec![Hunk { lines: vec![NO_LINES.into()], ..Default::default() }], 0));

@@ -185,7 +185,7 @@ pub(super) fn code_json(b: &Backend, id: &str, file: Option<&str>) -> Option<Val
         json!({ "tool": e.tool, "created": e.created, "state": match e.state { crate::code::State::Running => "running", crate::code::State::Done => "done", crate::code::State::Failed => "failed" },
             "error": cut(&e.error, 300), "added": a, "removed": r, "secs": e.secs(), "ts": e.ts_start, "cut": e.cut, "hunks": hunks })
     }).collect()).unwrap_or_default();
-    Some(json!({ "id": id, "files": list, "file": pick.map(|f| f.path.clone()), "edits": shown, "key": format!("{}.{}.{}", edits.len(), edits.iter().filter(|e| e.state == crate::code::State::Running).count(),edits.last().map_or(0, |e| e.hunks.iter().map(|h| h.lines.len()).sum::<usize>())) }))
+    Some(json!({ "id": id, "files": list, "file": pick.map(|f| f.path.clone()), "edits": shown, "key": format!("{}.{}.{}", edits.len(), edits.iter().filter(|e| e.state == crate::code::State::Running).count(),crate::code::lines(edits)) }))
 }
 
 pub(super) fn console_json(e: &crate::console::Entry, cmd: usize, tail: usize) -> Value {

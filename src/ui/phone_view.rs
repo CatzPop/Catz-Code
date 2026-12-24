@@ -74,8 +74,7 @@ pub fn usage(snap: &Snapshot) -> Value {
 /// edits and failed steps. Part of the feed's key.
 pub fn feed_sig(snap: &Snapshot, id: &str, under_way: bool) -> String {
     let edits = snap.code.get(id).map_or(&[][..], |e| &e[..]);
-    // (The lines too: a commit's take the place of a file that was only named.)
-    format!("{under_way}.{}.{}.{}.{}", edits.len(), edits.iter().flat_map(|e| &e.hunks).map(|h| h.lines.len()).sum::<usize>(), edits.iter().filter(|e| e.state == crate::code::State::Done).count(), failed_steps(snap, id).len())
+    format!("{under_way}.{}.{}.{}.{}", edits.len(), crate::code::lines(edits), edits.iter().filter(|e| e.state == crate::code::State::Done).count(), failed_steps(snap, id).len())
 }
 
 /// The folded runs of tool steps, the "files changed" lines and the failed steps of a feed, by index into `feed` (the list the page gets).

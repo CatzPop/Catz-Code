@@ -179,14 +179,19 @@ struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<St
 fn runs_script(words: &[Word]) -> bool {
     let mut it = words.iter().map(|w| w.as_deref().unwrap_or("").replace('\\', "/").to_lowercase());
     let mut wrapped = false;
-    it.find_map(|w| {
+    let runs = it.find_map(|w| {
         let name = w.rsplit('/').next().unwrap_or("").trim_end_matches(".exe");
         if matches!(name, "nice" | "nohup" | "timeout" | "time" | "env" | "exec") { wrapped = true; return None; }
         if wrapped && (w.starts_with('-') || w.starts_with(|c: char| c.is_ascii_digit()) || w.contains('=')) { return None; }
         let ext = name.rsplit_once('.').map_or("", |x| x.1);
         Some(name.starts_with("python") || matches!(name, "py" | "uv" | "node" | "deno" | "bun" | "tsx" | "npx" | "perl" | "ruby" | "php" | "bash" | "sh" | "pwsh" | "powershell")
             || matches!(ext, "py" | "sh" | "js" | "mjs" | "ts" | "ps1" | "rb" | "pl" | "bat" | "cmd"))
-    }).unwrap_or(false)
+    }).unwrap_or(false);
+    // A test or a linter only reads the files it is given (`python -m pytest a.py`, `npx eslint a.js`, `node test.js`).
+    let what = words.iter().flatten().map(|w| w.replace('\\', "/").to_lowercase()).map(|w| w.rsplit('/').next().unwrap_or("").to_string()).filter(|w| !w.contains(' '));
+    let reads = |w: &String| w.contains("test") || matches!(w.as_str(), "mypy" | "pylint" | "flake8" | "eslint" | "tsc");
+    // (The first two words of interest: the program and its script or module.)
+    runs && !what.filter(|w| !w.starts_with('-') && !w.starts_with(|c: char| c.is_ascii_digit()) && !w.contains('=') && !matches!(w.as_str(), "nice" | "nohup" | "timeout" | "time" | "env" | "exec")).take(2).any(|w| reads(&w))
 }
 
 /// A path seen from a folder that can't be known, for `Walk::loose`. No pattern: it would be every folder's files.
@@ -206,11 +211,13 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
     let chars: Vec<char> = cmd.chars().collect();
     let mut from = 0;
     for (tok, end) in lex(&chars, &mut 0, ps, false) {
+        // (A redirect comes before the command it is part of.)
+        if let Tok::Into(w) = tok { if let Some(w) = w { match resolve(cwd.as_deref(), &w) { Some(p) => into.push(p), None => loose.extend(loose_name(&w)) } } continue; }
         let text = &chars[from.min(chars.len())..end.min(chars.len())]; // (a heredoc's body comes with what follows it)
         from = end;
         if cwd.is_none() { lost.extend(text); }
         let words = match tok {
-            Tok::Into(w) => { if let Some(w) = w { match resolve(cwd.as_deref(), &w) { Some(p) => into.push(p), None => loose.extend(loose_name(&w)) } } continue; }
+            Tok::Into(_) => continue,
             Tok::Cmd(w) => w,
             Tok::Open => { subshells.push(cwd.clone()); continue; }
             Tok::Close => { if let Some(c) = subshells.pop() { if !ps { cwd = c; } } continue; }
@@ -508,9 +515,9 @@ struct Tracked { /** file name (lower case) -> the paths with that name */ by_na
 fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command ("" = any: one ran into its time limit) -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** file ([`crate::util::norm_path`]) -> chat, start and end of each Edit or Write that wrote it */ edits: HashMap<String, Vec<(String, f64, f64)>>, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, /** what every git command gives: it failed, or it timed out */ #[cfg(test)] broken: Option<GitFail> }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command ("" = any: one ran into its time limit) -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** file ([`crate::util::norm_path`]) -> chat, start and end of each Edit or Write that wrote it */ edits: HashMap<String, Vec<(String, f64, f64)>>, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, /** what every git command gives: it failed, or it timed out */ #[cfg(test)] broken: Option<GitFail>, /** only this command of it, "" = all */ #[cfg(test)] breaks: &'static str }
 impl Default for Repos {
-    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), edits: HashMap::new(), projects: vec![], ours: None, #[cfg(test)] broken: None } }
+    fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), edits: HashMap::new(), projects: vec![], ours: None, #[cfg(test)] broken: None, #[cfg(test)] breaks: "" } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -577,7 +584,7 @@ impl Repos {
         // After a time limit nothing is asked there: the next command would hold the thread as long again.
         let key = |cmd: &str| (root.to_string(), cmd.to_string());
         if ["", args[0]].iter().any(|c| self.fails.get(&key(c)).is_some_and(|f| f.1.elapsed() < self.retry)) { return None; }
-        #[cfg(test)] let out = self.broken.map_or_else(|| git_out(root, args), Err);
+        #[cfg(test)] let out = self.broken.filter(|_| ["", args[0]].contains(&self.breaks)).map_or_else(|| git_out(root, args), Err);
         #[cfg(not(test))] let out = git_out(root, args);
         if let Err(why) = out { let f = self.fails.entry(key(if why == GitFail::TimedOut { "" } else { args[0] })).or_insert((0, std::time::Instant::now())); *f = (f.0 + 1, std::time::Instant::now()); }
         out.ok()
@@ -599,14 +606,22 @@ impl Repos {
         let mut out = Found::default();
         let mut failed = false;
         let makes: Vec<&str> = named.walk.git.iter().map(String::as_str).filter(|v| matches!(*v, "revert" | "cherry-pick" | "am")).collect();
-        if run.cmd.contains("commit") || !makes.is_empty() { for r in &roots { failed |= self.commits_of(run, r, &makes, &known, &mut out).is_none(); } }
-        // A background command can take an hour in which others write the files it only names (`test src/a.rs`), and a merge writes what others made:
-        // then a file counts when the command writes it by itself, or runs a script, which may.
-        let strict = (run.late || named.walk.git.iter().any(|g| matches!(g.as_str(), "merge" | "pull" | "rebase"))) && !named.walk.script;
+        // (The file lists first: a log that runs into the time limit stops everything else there.)
+        let listed: Vec<bool> = roots.iter().map(|r| self.tracked(r).is_some()).collect();
+        if run.cmd.contains("commit") || !makes.is_empty() {
+            let read: Vec<bool> = roots.iter().map(|r| self.read_log(run, r).is_some()).collect();
+            let commits = named.walk.git.iter().any(|g| g == "commit");
+            for (r, _) in roots.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, r, &makes, commits, &known, &mut out).is_none(); }
+            failed |= read.contains(&false);
+        }
+        // A background command can take an hour in which others write the files it only names (`test src/a.rs`): then a file counts when the command
+        // writes it by itself, or runs a script, which may. (Another chat's shell can have written it too: that can't be told.)
+        // `git merge x; test src/a.rs` counts a file the merge wrote: what else in it could have written it (`Set-Content`, `cargo fmt`) can't be known.
+        let strict = run.late && !named.walk.script;
         let words: HashSet<&str> = named.text.split(|c| !name_char(c)).map(|w| w.trim_end_matches('.')).filter(|w| w.contains('.')).collect();
         let patterns = named.paths.iter().any(|p| p.contains(['*', '?', '{']));
-        for r in &roots {
-            if self.tracked(r).is_none() { failed = true; continue; }
+        for (r, listed) in roots.iter().zip(listed) {
+            if !listed { failed = true; continue; }
             let tracked = &self.tracked[r].1;
             let by_word = words.iter().filter_map(|w| tracked.by_name.get(*w)).flatten();
             let odd = tracked.odd.iter().filter(|n| named.text.contains(n.as_str())).filter_map(|n| tracked.by_name.get(n)).flatten();
@@ -636,33 +651,39 @@ impl Repos {
         Some(&self.tracked[root].1)
     }
 
+    /// Has the log of `root` in `made`, up to the end of `run`. None = git didn't answer.
+    fn read_log(&mut self, run: &ShellRun, root: &str) -> Option<()> {
+        if self.made.get(root).is_some_and(|m| m.0 > run.end + 1000.0) { return Some(()); }
+        let at = crate::util::now_ms();
+        // The reflog is this worktree's own, and still has what was amended or rebased since.
+        let log = self.git(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x1e%h%x1f%ct%x1f%gs%x1f%s"])?;
+        let mut made: Vec<Made> = vec![];
+        let mut place: HashMap<String, usize> = HashMap::new();
+        for rec in log.split('\x1e') {
+            let mut l = rec.lines();
+            let h: Vec<&str> = l.next().unwrap_or("").splitn(4, '\x1f').collect();
+            let [sha, when, how, subject] = h[..] else { continue };
+            let Ok(when) = when.parse::<f64>() else { continue };
+            // (A checkout or reset to a commit is an entry of it too.)
+            if let Some(&i) = place.get(sha) { made[i].how.push('\n'); made[i].how.push_str(how); continue; }
+            place.insert(sha.into(), made.len());
+            made.push(Made { sha: sha.into(), at: when * 1000.0, how: how.into(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
+        }
+        self.made.insert(root.into(), (at, made));
+        Some(())
+    }
+
     /// Adds the commits `run` made in `root`: made while it ran, with the message in the command, or by its `git revert`, `cherry-pick` or `am`
     /// (`makes`: they write their own). A message that isn't there (`-F file`, `--amend`) counts when it was the only commit made here meanwhile
     /// and the output names it. What `git merge`, `pull` and `rebase` bring in counts for nobody: it is others' work, or the chat's own that counted when it
-    /// was committed (a rebase only writes it again); a conflict's solution shows as the Edit or command that wrote it. None = git didn't answer; what is known without it is in `out`.
-    fn commits_of(&mut self, run: &ShellRun, root: &str, makes: &[&str], known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
-        if self.made.get(root).is_none_or(|m| m.0 <= run.end + 1000.0) {
-            let at = crate::util::now_ms();
-            // The reflog is this worktree's own, and still has what was amended or rebased since.
-            let log = self.git(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x1e%h%x1f%ct%x1f%gs%x1f%s"])?;
-            let mut made: Vec<Made> = vec![];
-            let mut place: HashMap<String, usize> = HashMap::new();
-            for rec in log.split('\x1e') {
-                let mut l = rec.lines();
-                let h: Vec<&str> = l.next().unwrap_or("").splitn(4, '\x1f').collect();
-                let [sha, when, how, subject] = h[..] else { continue };
-                let Ok(when) = when.parse::<f64>() else { continue };
-                // (A checkout or reset to a commit is an entry of it too.)
-                if let Some(&i) = place.get(sha) { made[i].how.push('\n'); made[i].how.push_str(how); continue; }
-                place.insert(sha.into(), made.len());
-                made.push(Made { sha: sha.into(), at: when * 1000.0, how: how.into(), subject: subject.into(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() });
-            }
-            self.made.insert(root.into(), (at, made));
-        }
+    /// was committed (a rebase only writes it again); a conflict's solution shows as the Edit or command that wrote it. But a commit this very command
+    /// made (`commits` = it runs `git commit`) in a worktree it then merged and removed is only in the log it was merged into. After `read_log`. None = git didn't answer; what is known without it is in `out`.
+    fn commits_of(&mut self, run: &ShellRun, root: &str, makes: &[&str], commits: bool, known: &impl Fn(&str) -> Option<HashSet<String>>, out: &mut Found) -> Option<()> {
         let verb = |h: &str, v: &str| h.strip_prefix(v).is_some_and(|r| r.starts_with([':', ' ']));
         // (Those of a merge or rebase say `merge x: Fast-forward`, `pull: ...`, `rebase (pick): ...`.)
         let here = |m: &Made| m.how.lines().any(|h| ["commit", "revert", "cherry-pick", "am"].iter().any(|v| verb(h, v)));
-        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| here(m) && m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end).collect();
+        let moved = |m: &Made| commits && m.how.lines().any(|h| verb(h, "merge") && h.ends_with("Fast-forward")) && says(&run.cmd, &m.subject) && !self.made.values().any(|(_, l)| l.iter().any(|x| x.sha == m.sha && here(x)));
+        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| (here(m) || moved(m)) && m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end).collect();
         let by_itself = |m: &Made| m.how.lines().any(|h| makes.iter().any(|v| verb(h, v)));
         let mut mine: Vec<&Made> = meanwhile.iter().copied().filter(|m| by_itself(m) || says(&run.cmd, &m.subject)).collect();
         if mine.is_empty() && meanwhile.len() == 1 && run.out.contains(&meanwhile[0].sha) { mine = meanwhile; }
@@ -953,10 +974,10 @@ mod tests {
         let p = "F:\\My Game\\src\\Back\\mod.rs";
         let names = |cmd: &str, path: &str| Named::new(cmd, "F:\\My Game", false).has(path);
         for t in ["sed -i s/a/b/ src/back/mod.rs", "f = 'F:\\\\My Game\\\\src\\\\back\\\\mod.rs'", "\"/f/My Game/src/Back/mod.rs\"", "cd src/ui; x ../back/mod.rs", "cd src/back && x mod.rs.", "x $D/mod.rs", "x \"${D}/mod.rs\"", "x \"$(pwd)/mod.rs\"", "cd src/back/sub; x ../mod.rs", "x ./src/back/mod.rs",
-            "cd src/ui; cd ../back; x mod.rs", "for f in ('mod.rs', 'b.rs'): fix('src/back/' + f)", "sed -i s/a/b/ src/*/mod.rs", "sed -i s/a/b/ src/back/*.rs", "cd src && rm {back,ui}/mod.rs", "cd $R/src/back && x mod.rs"] { assert!(names(t, p), "{t}"); }
+            "cd src/ui; cd ../back; x mod.rs", "for f in ('mod.rs', 'b.rs'): fix('src/back/' + f)", "sed -i s/a/b/ src/*/mod.rs", "sed -i s/a/b/ src/back/*.rs", "cd src && rm {back,ui}/mod.rs", "cd $R/src/back && x mod.rs", "git -C \"$R\" checkout mod.rs 2>/dev/null"] { assert!(names(t, p), "{t}"); }
         for t in ["x src/ui/mod.rs", "x my-mod.rs", "x mod.rs.bak", "x mod.rsx", "x other/back/mod.rs", "x feedback/mod.rs", "cargo build",
             "x mod.rs", "cd src/ui; x mod.rs", "x ../mod.rs", "x src/back.rs mod.rs", "grep x src/back/*.rs", "sed -i s/a/b/ src/*.rs",
-            "cd src/ui && fix mod.rs && cd - && cargo test", "x mod.rs; cd $R && cargo test", "(cd $R; ls); x mod.rs", "git -C $R log; x mod.rs"] { assert!(!names(t, p), "{t}"); }
+            "cd src/ui && fix mod.rs && cd - && cargo test", "x mod.rs; cd $R && cargo test", "(cd $R; ls); x mod.rs", "git -C $R log; x mod.rs", "git -C $R checkout other.rs 2>/dev/null; x mod.rs"] { assert!(!names(t, p), "{t}"); }
         assert!(!names("cargo build", "F:\\My Game\\build") && names("x out/build", "F:\\My Game\\out\\build"));
         assert!(names("open('build', 'w')", "F:\\My Game\\build") && names("echo x >> build", "F:\\My Game\\build") && names("fix Makefile", "F:\\My Game\\Makefile"));
         for t in ["x 'docs/my notes+[1].md'", "x docs/my\\ notes+\\[1\\].md", "x 'docs\\my notes+[1].md'"] { assert!(names(t, "F:\\My Game\\docs\\My Notes+[1].md"), "{t}"); }
@@ -965,8 +986,8 @@ mod tests {
     #[test]
     fn a_command_runs_a_script_or_writes() {
         let w = |c: &str| command_walk(c, "F:/G", false);
-        for c in ["python fix.py a.rs", "cd src && nice -n 19 python3 fix.py", "timeout 60 ./fix.sh a.rs", "C:/Py/python.exe x", "env A=1 node x.js", "nohup bash go"] { assert!(w(c).script, "{c}"); }
-        for c in ["cargo test a.rs", "grep python a.rs", "sed -i s/a/b/ fix.py", "nice -n 19 cargo test x.py", "git add fix.py"] { assert!(!w(c).script, "{c}"); }
+        for c in ["python fix.py a.rs", "cd src && nice -n 19 python3 fix.py", "timeout 60 ./fix.sh a.rs", "C:/Py/python.exe x", "env A=1 node x.js", "nohup bash go", "python fix.py test_a.py"] { assert!(w(c).script, "{c}"); }
+        for c in ["cargo test a.rs", "grep python a.rs", "sed -i s/a/b/ fix.py", "nice -n 19 cargo test x.py", "git add fix.py", "nice -n 19 python -m pytest a.py", "node test.js a.js", "tools/run_tests.sh a.rs"] { assert!(!w(c).script, "{c}"); }
         let writes = |c: &str| Named::new(c, "F:\\G", false).writes("F:\\G\\src\\a.rs");
         for c in ["gen > src/a.rs", "cd src; gen 2>&1 >>a.rs", "rm src/a.rs", "cd $R && sed -i s/a/b/ ./src/a.rs", "cd $R/src; mv x a.rs", "cd $R && gen > src/a.rs"] { assert!(writes(c), "{c}"); }
         for c in ["cat < src/a.rs", "test src/a.rs", "cd $R && sed -i s/a/b/ other/a.rs", "cd $R && sed -i s/a/b/ *.rs", "gen > a.rs", "cd $R && rm da.rs"] { assert!(!writes(c), "{c}"); }
@@ -1221,10 +1242,22 @@ mod tests {
         r.git(&["merge", "-q", "side"], 7);
         let sha = git_out(&r.root, &["rev-parse", "--short", "HEAD"]).unwrap();
         let line = |id: &str, cmd: &str, from: u32, to: u32| bash(id, &r.root, cmd, [&Repo::at(from), &Repo::at(to)], sha.trim(), Value::Null);
-        r.put("a.rs", "side\n", 7); // (the merge wrote it)
-        for e in line("ff", "git merge side # the commit 'fix: side'; test a.rs", 5, 8) { p.feed(&e); }
+        for e in line("ff", "git merge side # the commit 'fix: side'", 5, 8) { p.feed(&e); }
         p.look("me", &mut asks(&r.root), LONG);
         assert!(r.of(&p, "ff").is_empty(), "{:?}", r.of(&p, "ff"));
+        // Committed in a worktree, merged and the worktree removed, all by one command.
+        r.git(&["worktree", "add", "-q", "-b", "gone", "gone"], 8);
+        let gone = Repo { dir: r.dir.join("gone"), root: format!("{}\\gone", r.root) };
+        gone.put("b.rs", "gone\n", 9); gone.git(&["commit", "-qam", "fix: gone"], 9);
+        r.git(&["merge", "-q", "--ff-only", "gone"], 9);
+        let cmd = "cd gone && git commit -qam 'fix: gone' && cd .. && git merge --ff-only gone";
+        r.run(&mut p, "both-there", cmd, 8, 10);
+        p.look("me", &mut asks(&r.root), LONG);
+        assert_eq!(r.of(&p, "both-there"), ["gone/b.rs"], "once, where it was made");
+        r.git(&["worktree", "remove", "--force", "gone"], 9);
+        r.run(&mut p, "removed", &format!("{cmd} && git worktree remove gone"), 8, 10);
+        p.look("me", &mut asks(&r.root), LONG);
+        assert_eq!(r.of(&p, "removed"), ["b.rs"]);
         // A merge commit of its own, and a rebase that writes a commit again.
         r.git(&["checkout", "-q", "-b", "two"], 10); r.put("b.rs", "two\n", 10); r.git(&["commit", "-qam", "feat: two"], 10);
         r.git(&["checkout", "-q", "main"], 11); r.put("c.rs", "main\n", 11); r.git(&["commit", "-qam", "feat: main"], 11);
@@ -1320,6 +1353,14 @@ mod tests {
         let mut repos = Repos { broken: Some(GitFail::TimedOut), ..asks(&r.root) };
         assert!(run(&mut repos, &mut shell(&r.root)).is_none());
         assert_eq!(repos.fails.iter().map(|(k, f)| (k.1.as_str(), f.0)).collect::<Vec<_>>(), [("", 1)]);
+        // Only the log takes that long: the files on disk are found all the same, at the end.
+        let mut repos = Repos { broken: Some(GitFail::TimedOut), breaks: "log", retry: std::time::Duration::ZERO, ..asks(&r.root) };
+        let mut slow = shell(&format!("{}\\in", r.root));
+        repos.retry = LONG;
+        assert!(run(&mut repos, &mut slow).is_none());
+        repos.retry = std::time::Duration::ZERO;
+        assert!(run(&mut repos, &mut slow).is_none());
+        assert_eq!(run(&mut repos, &mut slow).unwrap().files.len(), 1);
     }
 
     #[test]
