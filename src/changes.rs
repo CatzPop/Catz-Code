@@ -2,6 +2,7 @@
 //! Pure parsing except `diff`, which runs git (backend threads only, never the UI thread).
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use crate::git::{NO_LAZY_FETCH, PATCH, SAFE};
 
@@ -462,7 +463,7 @@ struct Tracked { /** file name (lower case) -> the paths with that name */ by_na
 fn name_char(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '-' | '.') }
 
 /// What disk and git say about shell commands, with what was read of each repo. Runs git and waits: backend threads only.
-pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (`norm_path`), worked out when first needed */ ours: Option<HashSet<String>>, #[cfg(test)] broken: bool }
+pub struct Repos { tracked: HashMap<String, (std::time::Instant, Tracked)>, /** root -> when it was read, the commits */ made: HashMap<String, (f64, Vec<Made>)>, /** root and git command -> how often it failed there, and when last */ fails: HashMap<(String, String), (u32, std::time::Instant)>, retry: std::time::Duration, /** the listed projects' folders */ projects: Vec<String>, /** the repos git may be asked in (real paths), worked out when first needed */ ours: Option<HashSet<PathBuf>>, #[cfg(test)] broken: bool }
 impl Default for Repos {
     fn default() -> Repos { Repos { tracked: HashMap::new(), made: HashMap::new(), fails: HashMap::new(), retry: std::time::Duration::from_secs(RETRY_SECS), projects: vec![], ours: None, #[cfg(test)] broken: false } }
 }
@@ -484,20 +485,22 @@ fn repo_root(dir: &str) -> Option<String> {
     })
 }
 
-/// The folder a `.git` file (a linked worktree's, a submodule's) points to.
-fn pointed(root: &str) -> Option<String> { resolve(Some(root), std::fs::read_to_string(format!("{root}/.git")).ok()?.strip_prefix("gitdir:")?.trim()) }
-
-/// The worktrees registered in the repo of `root` (a [`repo_root`]), read from its own files. Only those whose `.git` points back: another
-/// repo may have been put where a removed one was.
-fn worktrees(root: &str) -> Vec<String> {
-    let read = |p: String| std::fs::read_to_string(p).ok();
-    let git = pointed(root).unwrap_or_else(|| format!("{root}/.git"));
-    let common = read(format!("{git}/commondir")).and_then(|c| resolve(Some(&git), c.trim())).unwrap_or(git);
-    std::fs::read_dir(format!("{common}/worktrees")).into_iter().flatten().flatten().filter_map(|e| {
+/// The folders that share the repo of `root` (a [`repo_root`]), by their real paths: its main folder and the registered worktrees, read from
+/// its own files. Only worktrees whose `.git` points back: another repo may have been put where a removed one was.
+fn worktrees(root: &str) -> Vec<PathBuf> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).ok().map(|t| t.trim().to_string());
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    // (`join` takes a full path as it is.)
+    let pointed = |dir: &Path| Some(dir.join(read(dir.join(".git"))?.strip_prefix("gitdir:")?.trim()));
+    let git = pointed(Path::new(root)).unwrap_or_else(|| Path::new(root).join(".git"));
+    let common = read(git.join("commondir")).map_or(git.clone(), |c| git.join(c));
+    let main = real(&common).filter(|c| c.file_name().is_some_and(|n| n == ".git")).and_then(|c| Some(c.parent()?.to_path_buf()));
+    std::fs::read_dir(common.join("worktrees")).into_iter().flatten().flatten().filter_map(|e| {
         let own = e.path();
-        let dir = resolve(own.to_str(), read(format!("{}/gitdir", own.to_str()?))?.trim())?.strip_suffix("/.git")?.to_string();
-        (std::fs::canonicalize(pointed(&dir)?).ok()? == std::fs::canonicalize(&own).ok()?).then_some(dir)
-    }).collect()
+        let file = own.join(read(own.join("gitdir"))?);
+        let dir = file.parent()?;
+        if real(&pointed(dir)?)? == real(&own)? { real(dir) } else { None }
+    }).chain(main).collect()
 }
 
 impl Repos {
@@ -509,8 +512,10 @@ impl Repos {
         let projects = &self.projects;
         self.ours.get_or_insert_with(|| {
             let roots: HashSet<String> = projects.iter().filter_map(|p| repo_root(p)).collect();
-            roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().cloned()).map(|r| crate::util::norm_path(&r)).collect()
-        }).contains(&crate::util::norm_path(root))
+            roots.iter().flat_map(|r| worktrees(r)).chain(roots.iter().filter_map(|r| std::fs::canonicalize(r).ok())).collect()
+        });
+        // (Real paths: a project can be listed through a junction, and git writes the real path of a worktree.)
+        std::fs::canonicalize(root).is_ok_and(|r| self.ours.as_ref().is_some_and(|o| o.contains(&r)))
     }
 
     /// git's answer. None = it failed or took too long, just now or less than `retry` ago (then it isn't asked).
@@ -1046,8 +1051,17 @@ mod tests {
         r.git(&["worktree", "add", "-q", "-b", "one", &one], 1); r.git(&["-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "two", &two], 1);
         let mut repos = asks(&format!("{}\\sub", r.root));
         assert!([&r.root, &one, &two].into_iter().all(|d| repos.is_ours(&repo_root(d).unwrap())), "of a project that is a folder in the repo");
-        assert!(asks(&one).is_ours(&two) && !Repos::default().is_ours(&r.root));
+        assert!(asks(&one).is_ours(&two) && asks(&one).is_ours(&r.root) && !Repos::default().is_ours(&r.root));
         assert!(!repos.is_ours(&format!("{}/sub", r.root)));
+        #[cfg(windows)] {
+            let link = format!("{}-link", r.root);
+            let _ = std::fs::remove_dir(&link);
+            assert!(Command::new("cmd").args(["/c", "mklink", "/J", &link, &r.root]).output().unwrap().status.success());
+            let mut by_link = asks(&link);
+            let ours = [link.clone(), format!("{link}/.worktrees/one"), two.clone()].iter().all(|d| by_link.is_ours(d));
+            std::fs::remove_dir(&link).unwrap();
+            assert!(ours, "listed through a junction");
+        }
         // Another repo where a worktree was.
         std::fs::remove_dir_all(&one).unwrap(); std::fs::create_dir_all(format!("{one}/.git")).unwrap();
         repos.projects([r.root.clone()]);

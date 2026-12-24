@@ -70,7 +70,7 @@ pub fn parse(out: &str) -> Status {
 
 /// For every git command: a repo's own `.git/config` names programs, and somebody else's (from an archive) must not get to start them. No
 /// `core.fsmonitor`, no `gpg.program` for signatures nobody asked to see. A command that prints a patch also gets `PATCH`, one that only reads
-/// `NO_LAZY_FETCH`. What git can't be told to leave out: the `filter.<name>.clean` of a file it has to compare (git lfs works that way).
+/// `NO_LAZY_FETCH`. Not covered: `filter.<name>.clean` of a file git has to compare, `merge.<name>.driver`, the remote's `core.sshCommand` in a fetch.
 pub(crate) const SAFE: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
 /// Text as it is in the repo, not through a `diff.external` or `diff.<name>.textconv` program.
 pub(crate) const PATCH: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
