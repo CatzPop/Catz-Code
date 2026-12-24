@@ -345,9 +345,9 @@ fn names(text: &str, path: &str) -> bool {
     })
 }
 
-/// A commit as the reflog has it (times in ms, whole seconds).
+/// A commit as the reflog has it (`at` in ms, whole seconds). The committer's time: an amended commit keeps its author's, and both are in there.
 #[derive(Clone, Debug)]
-struct Made { sha: String, times: [f64; 2], subject: String, files: Vec<String> }
+struct Made { sha: String, at: f64, subject: String, files: Vec<String> }
 
 /// How long a repo's list of tracked files is good for, and the most files one commit adds to a chat.
 const TRACKED_SECS: u64 = 60;
@@ -414,18 +414,18 @@ impl Repos {
         if self.made.get(root).is_none_or(|m| m.0 <= run.end + 1000.0) {
             let at = crate::util::now_ms();
             // The reflog is this worktree's own, and still has what was amended or rebased since.
-            let log = git_out(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x1e%h%x1f%at%x1f%ct%x1f%s"]).unwrap_or_default();
+            let log = git_out(root, &["log", "-g", "-n", "1000", "--no-renames", "--no-color", "--no-show-signature", "--name-only", "--format=%x1e%h%x1f%ct%x1f%s"]).unwrap_or_default();
             let made = log.split('\x1e').filter_map(|rec| {
                 let mut l = rec.lines();
-                let mut h = l.next()?.splitn(4, '\x1f');
+                let mut h = l.next()?.splitn(3, '\x1f');
                 let sha = h.next()?.to_string();
-                let times = [h.next()?.parse::<f64>().ok()? * 1000.0, h.next()?.parse::<f64>().ok()? * 1000.0];
-                Some(Made { sha, times, subject: h.next()?.to_string(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() })
+                let made_at = h.next()?.parse::<f64>().ok()? * 1000.0;
+                Some(Made { sha, at: made_at, subject: h.next()?.to_string(), files: l.filter(|l| !l.is_empty()).map(String::from).collect() })
             }).collect();
             self.made.insert(root.into(), (at, made));
         }
         let mut seen = HashSet::new();
-        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| m.times.iter().any(|t| *t >= (run.start / 1000.0).floor() * 1000.0 && *t <= run.end) && seen.insert(&m.sha)).collect();
+        let meanwhile: Vec<&Made> = self.made[root].1.iter().filter(|m| m.at >= (run.start / 1000.0).floor() * 1000.0 && m.at <= run.end && seen.insert(&m.sha)).collect();
         let bare = |s: &str| s.replace(['\\', '`'], "");
         let cmd = bare(&run.cmd);
         let mut mine: Vec<&Made> = meanwhile.iter().copied().filter(|m| !m.subject.is_empty() && cmd.contains(&bare(&m.subject))).collect();

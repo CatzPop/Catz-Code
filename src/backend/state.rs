@@ -689,8 +689,6 @@ impl Backend {
         ids.truncate(40); // as `changes_tick`, which takes the shell's files from here
         static REPOS: std::sync::LazyLock<Mutex<crate::changes::Repos>> = std::sync::LazyLock::new(Default::default);
         let mut repos = REPOS.lock().unwrap();
-        // After a start git can take long on a cold disk: what the log has shows at once, the rest comes with the next passes.
-        let (from, budget) = (Instant::now(), Duration::from_secs(1));
         let mut parsed = std::mem::take(&mut *self.code_parsed.lock().unwrap());
         let mut out: HashMap<String, Arc<Vec<crate::code::Edit>>> = HashMap::new();
         let mut kept: HashSet<String> = HashSet::new();
@@ -701,16 +699,28 @@ impl Backend {
             let st = parsed.entry(id.clone()).or_default();
             let mut changed = false;
             st.update(&path, "", 8 * 1024 * 1024, |p: &mut crate::code::Parser, text| { changed |= p.feed_jsonl(text); });
-            changed |= st.p.look(&mut repos, budget.saturating_sub(from.elapsed()));
             if changed { st.p.trim(); }
             if !st.p.edits.is_empty() { out.insert(id.clone(), st.p.edits.clone()); }
         }
         parsed.retain(|k, _| kept.contains(k));
+        // After a start git can take long on a cold disk: what the log has shows at once, the rest comes with this and the next passes.
+        self.code_publish(out.clone());
+        let (from, budget) = (Instant::now(), Duration::from_secs(1));
+        let mut more = false;
+        for (id, st) in &mut parsed {
+            if self.quitting.load(Ordering::Relaxed) { return; }
+            if st.p.look(&mut repos, budget.saturating_sub(from.elapsed())) { st.p.trim(); out.insert(id.clone(), st.p.edits.clone()); more = true; }
+        }
         *self.code_parsed.lock().unwrap() = parsed;
+        if more { self.code_publish(out); }
+    }
+
+    fn code_publish(&self, out: HashMap<String, Arc<Vec<crate::code::Edit>>>) {
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            let mut v: Vec<_> = out.iter().map(|(k, e)| (k, e.len(), e.last().map(|l| (&l.tool_id, l.state as u8, l.hunks.len(), l.ts_end.map(|t| t as u64))))).collect();
+            // (Every edit: a commit's files come in between older ones.)
+            let mut v: Vec<_> = out.iter().map(|(k, e)| (k, e.iter().map(|l| (&l.tool_id, &l.path, l.state as u8, l.hunks.len(), l.ts_end.map(|t| t as u64))).collect::<Vec<_>>())).collect();
             v.sort(); v.hash(&mut h); h.finish()
         };
         let changed = { let mut g = self.code_out.lock().unwrap(); let ch = g.0 != sig; if ch { *g = (sig, Arc::new(out)); } ch };
