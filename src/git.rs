@@ -155,6 +155,13 @@ pub(crate) struct Links {
     /// There is a link at all, also one that isn't checked out: its git dir can still be in `.git/modules/`.
     pub any: bool,
 }
+impl Links {
+    /// Where `dir` is in the repo (`/`, "" = its root). Both as written, or `dir` leads there through a junction.
+    pub(crate) fn at(&self, dir: &Path) -> String {
+        let real = std::fs::canonicalize(dir).map(|d| crate::trust::plain(&d)).unwrap_or_default();
+        dir.strip_prefix(&self.root).or_else(|_| real.strip_prefix(&self.root)).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default()
+    }
+}
 /// `Links` of the repo `dir` is in. By where each git dir lies, not by what `.gitmodules` says: that comes with the repo.
 pub(crate) fn links(dir: &Path) -> Result<Links, String> { crate::trust::check(dir)?; links_in(dir) }
 /// (Also for the user's own submodules in there, which have a `.git` of their own.)
@@ -223,7 +230,7 @@ pub(crate) fn but(links: &[String]) -> Vec<String> { links.iter().map(|p| format
 pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<String, String>) -> Result<String, String> {
     let mut l = links(dir)?;
     let (args, scope) = args.split_at(args.iter().position(|a| *a == "--").unwrap_or(args.len()));
-    if !scope.is_empty() { let real = std::fs::canonicalize(dir).map(|d| crate::trust::plain(&d)).unwrap_or_default(); let at = dir.strip_prefix(&l.root).or_else(|_| real.strip_prefix(&l.root)).map(|p| format!("{}/", low(&p.to_string_lossy()))).unwrap_or_default(); l.ours.retain(|p| at.len() < 2 || low(p).starts_with(&at)); }
+    if !scope.is_empty() { let at = format!("{}/", low(&l.at(dir))); l.ours.retain(|p| at.len() < 2 || low(p).starts_with(&at)); }
     let ask = |calm: &[&str], end: &[&str]| run(&[calm, &["--no-optional-locks", "status", "--porcelain=v2", "-z"], args, end].concat());
     let all = ask(&CALM, &[&[NESTED], scope].concat())?;
     let hidden = std::cell::LazyCell::new(|| ignored(&l.root));
@@ -1773,7 +1780,9 @@ mod tests {
     fn a_trusted_folder_of_a_larger_repo_works() {
         let (base, dir, _) = small_repo("part");
         put(&dir, "app/a.txt", "one\n"); put(&dir, "app/b.txt", "one\n"); by_hand(&dir, &["add", "."]); by_hand(&dir, &["commit", "-qm", "app"]);
+        let lib = add_submodule(&dir, "app/lib");
         let ran = nested_trap(&dir, "app/got"); list_nested(&dir, "app/got"); took(&ran);
+        by_hand(&lib, &["commit", "-q", "--allow-empty", "-m", "more"]);
         let app = dir.join("app");
         crate::trust::tests::only(&[&app]);
         put(&dir, "app/a.txt", "two\n"); put(&dir, "app/b.txt", "two\n");
@@ -1784,13 +1793,14 @@ mod tests {
         for p in [&app, &link] {
             let d = p.to_string_lossy().into_owned();
             let s = st(&d);
-            assert_eq!((s.files, s.prefix.as_str(), s.closed), (v(&["app/a.txt", "app/b.txt"]), "app/", v(&["app/got"])), "{d}");
+            assert_eq!((s.files, s.prefix.as_str(), s.closed), (v(&["app/a.txt", "app/b.txt", "app/lib"]), "app/", v(&["app/got"])), "{d}");
             assert_eq!(links(p).unwrap().root.file_name().unwrap(), "one", "{d}");
+            let moved = crate::changes::diff(&d, "HEAD", &v(&["lib"])); assert!(moved.contains("+Subproject commit"), "{d}: {moved}");
             assert!(switch(&d, "main", false).is_err());
         }
         let d = app.to_string_lossy().into_owned();
-        commit_paths(&d, "a", &v(&["app/a.txt"]), &v(&["app/b.txt"])).unwrap();
-        assert_eq!((last(&d), st(&d).files), (v(&["app/a.txt"]), v(&["app/b.txt"])));
+        commit_paths(&d, "a", &v(&["app/a.txt"]), &v(&["app/b.txt", "app/lib"])).unwrap();
+        assert_eq!((last(&d), st(&d).files), (v(&["app/a.txt"]), v(&["app/b.txt", "app/lib"])));
         commit_tracked(&d, "b", &[], &[]).unwrap();
         assert!(links(&theirs).is_err() && locate(&theirs.to_string_lossy()).is_none() && locate(&dir.join("app/got").to_string_lossy()).is_none());
         assert_eq!(took(&ran), "");

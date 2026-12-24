@@ -29,14 +29,16 @@ fn write(file: &Path, list: &[PathBuf]) -> Result<(), String> {
 }
 
 /// Before anything reads the project list, and before each change to it (`save_projects`): what is listed at the first start is what `first` means, so that
-/// has to be known, and in the file, before another project is. Err = it couldn't be written: a later start would take a new project for an old one.
+/// has to be known, and in the file, before another project is. Err = it isn't: a later look would take a new project for an old one.
 pub(crate) fn settle() -> Result<(), String> {
     settle_in(&mut LIST.lock().unwrap_or_else(|e| e.into_inner()), &file(), &crate::util::data_dir().join("projects.json"), crate::util::LOAD_TRIES, !crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed))
 }
 /// `save` = not in a second copy of the app.
 fn settle_in(l: &mut List, file: &Path, projects: &Path, tries: u32, save: bool) -> Result<(), String> {
     if l.dirs.is_none() { (l.dirs, l.saved) = match saved(file, tries) { Ok(Some(dirs)) => (dirs, true), Ok(None) => (first(projects, tries), false), Err(_) => (None, true) }; }
-    if let Some(dirs) = l.dirs.as_ref().filter(|_| save && !l.saved) { write(file, dirs)?; l.saved = true; }
+    if l.saved || !save { return Ok(()); }
+    write(file, l.dirs.as_ref().ok_or("the project list can't be read now; try again in a moment")?)?;
+    l.saved = true;
     Ok(())
 }
 
@@ -158,7 +160,7 @@ pub(crate) mod tests {
         assert_eq!(read(true).0, Some(vec![d.join("later")]));
         assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".bad-")));
         std::fs::write(&projects, "{ damaged").unwrap(); std::fs::remove_file(&file).unwrap();
-        assert_eq!(read(true), (None, true), "no telling what was listed");
+        assert_eq!(read(true), (None, false), "no telling what was listed: no other project is saved now");
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -608,10 +608,11 @@ impl Repos {
         if run.start <= 0.0 || run.end < run.start { return Some(Found::default()); }
         let named = Named::new(&run.cmd, &run.cwd, run.tool == "PowerShell");
         self.sort_projects();
-        run.asks = named.walk.dirs.iter().filter(|_| !self.asks.is_empty()).find_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r)));
-        if run.asks.is_some() { return None; }
         let mut roots: Vec<String> = vec![];
         for d in named.walk.dirs.iter().rev() { if let Some(r) = repo_root(d).filter(|r| self.is_ours(r)) { if !roots.iter().any(|x| same(x, &r)) { roots.push(r); } } }
+        // (One that was also in a repo git may be asked in is answered for that one now.)
+        run.asks = if roots.is_empty() && !self.asks.is_empty() { named.walk.dirs.iter().find_map(|d| std::fs::canonicalize(repo_root(d)?).ok().filter(|r| self.asks.contains(r))) } else { None };
+        if run.asks.is_some() { return None; }
         let fails = |s: &Repos| s.fails.iter().filter(|(k, _)| roots.contains(&k.0)).map(|(_, f)| f.0).sum::<u32>();
         // (A folder can have become part of another repo since the last look: that one's failures are no news.)
         let (seen, looks) = match run.fails.take() { Some((r, seen, looks)) if r == roots => (seen, looks), Some((_, _, looks)) => (fails(self), looks), None => (fails(self), 0) };
@@ -841,7 +842,7 @@ pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     };
     // Git stays out of the repos inside this one; then the user's own submodules among the paths.
     let l = match crate::git::links(Path::new(root)) { Ok(l) => l, Err(e) => return format!("git failed: {e}") };
-    let at = Path::new(root).strip_prefix(&l.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let at = l.at(Path::new(root));
     let asked = |link: &String| { let link = link.to_lowercase(); paths.iter().any(|p| { let p = format!("{at}/{p}").to_lowercase(); let p = p.trim_matches('/'); link == p || link.starts_with(&format!("{p}/")) }) };
     let ours: Vec<String> = l.ours.iter().filter(|p| asked(p)).cloned().collect();
     let mut text = match run(&[CALM[0], CALM[1], "diff", "--no-color", NESTED, PATCH[0], PATCH[1], base], &[&specs[..], &crate::git::but(&l.ours)].concat()) { Ok(t) => t, Err(e) => return e };
@@ -1308,6 +1309,14 @@ mod tests {
         r.run(&mut p, "it", "git commit -qam 'fix: a'", 25, 27);
         for _ in 0..GIVE_UP + 2 { assert!(!p.look("me", &mut repos, LONG)); }
         assert!(p.waits() && !p.due(&mut repos), "nothing to ask git for meanwhile");
+        // Also in a project the user trusts: what was done there shows without waiting.
+        let other = Repo::new("shell-trust-2", &["b.rs"]);
+        other.put("b.rs", "new\n", 26); other.git(&["commit", "-qam", "fix: b"], 26);
+        crate::trust::tests::only(&[Path::new(&other.root)]);
+        repos.projects([r.root.clone(), other.root.clone()]);
+        let mut both = crate::code::Parser::default();
+        r.run(&mut both, "both", &format!("cd '{}' && git commit -qam 'fix: b'", other.root), 25, 27);
+        assert!(both.look("me", &mut repos, LONG) && !both.waits());
         // A folder of a larger repo is trusted: the repo's root is where git is asked.
         std::fs::create_dir(Path::new(&r.root).join("in")).unwrap();
         crate::trust::tests::only(&[&Path::new(&r.root).join("in")]);
