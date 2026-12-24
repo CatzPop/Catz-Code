@@ -79,6 +79,7 @@ fn write_raw(data: Option<&str>) -> Result<(), String> {
 
 /// Turn "Start with Windows" on (write the Run value) or off (delete it).
 pub fn set_enabled(on: bool) -> Result<(), String> {
+    if crate::util::test_copy().is_some() { return Err("a test copy leaves this setting alone".into()); }
     if on { write_raw(Some(&command()?)) } else { write_raw(None) }
 }
 
@@ -164,7 +165,7 @@ pub fn watch_from_args(args: &[String]) -> Option<i32> {
     let log = |pid: u32, what: &str| {
         use std::io::Write;
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::util::data_dir().join("crash.log")) { let _ = writeln!(f, "--- pid {pid} {what} (unix {secs})"); }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::util::data_dir().join("crash.log")) { let _ = f.write_all(format!("--- pid {pid} {what} (unix {secs})\n").as_bytes()); } // (in one go: two watchers may write at once)
     };
     let taken = |pid: u32| unsafe { let e = OpenEventW(PROCESS_SYNCHRONIZE, 0, watched_event(pid).as_ptr()); if !e.is_null() { windows_sys::Win32::Foundation::CloseHandle(e); } !e.is_null() };
     let given = args.iter().position(|a| a == "--watch").and_then(|i| args.get(i + 2)).and_then(|v| v.parse::<usize>().ok()).map(|h| h as HANDLE);
@@ -188,6 +189,7 @@ pub fn watch_from_args(args: &[String]) -> Option<i32> {
             match unsafe { WaitForSingleObject(app, if child.is_some() { 500 } else { INFINITE }) } { 0 => break, WAIT_TIMEOUT => {} _ => return Some(1) }
         }
         if unsafe { GetExitCodeProcess(app, &mut code) } == 0 { return Some(1); }
+        if child.is_some() && taken(pid) { return Some(0); } // its own watcher was only just up when it died: that one sees to it
         let quit = !quit.is_null() && unsafe { WaitForSingleObject(quit, 0) } == 0;
         let Some(n) = crash_next(code, quit, t0.elapsed(), before) else {
             if code != 0 { log(pid, &format!("ended with code {code:#x}: {}", if quit { "it was quitting, so it stays closed" } else { "it keeps crashing, so it is not started again" })); }
@@ -195,7 +197,7 @@ pub fn watch_from_args(args: &[String]) -> Option<i32> {
         };
         log(pid, &format!("ended with code {code:#x}: starting it again ({n} of {CRASH_TRIES})"));
         std::thread::sleep(CRASH_WAIT);
-        if child.is_some() && taken(pid) { return Some(0); } // its own watcher was only just up when it died
+        if child.is_some() && taken(pid) { return Some(0); } // (the same, up a moment later)
         let t1 = Instant::now();
         while crate::board::LowMem::now(false).is_some() && t1.elapsed() < CRASH_MEMORY_WAIT { std::thread::sleep(Duration::from_secs(1)); }
         let Ok(exe) = std::env::current_exe() else { return Some(1) };
