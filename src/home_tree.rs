@@ -7,7 +7,7 @@
 use crate::home_layout::*;
 use crate::look::{alpha, semibold, white};
 use crate::ui::{BAD, BUSY, DIM, DONE, MAYBE, OK, TEXT, YOU};
-use eframe::egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Galley, Key, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
+use eframe::egui::{pos2, vec2, Align2, Color32, CursorIcon, FontId, Galley, Key, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui};
 use eframe::egui::text::LayoutJob;
 use std::sync::Arc;
 
@@ -272,19 +272,40 @@ fn turn_heights(turns: &[TurnLine], avail: f32) -> Vec<f32> {
     turns.iter().map(|t| if !t.words.is_empty() && all + TURN_WORDS_H <= avail * 0.5 { all += TURN_WORDS_H; TURN_H + TURN_WORDS_H } else { TURN_H }).collect()
 }
 
+/// The tallest the lines together may be (in their own size): all of them while they stay under half of the column (`avail`), else as many as
+/// fit in that half with the last one cut in its middle, so it shows that there is more to scroll to. Never under one line and a half.
+fn turn_cap(heights: &[f32], avail: f32) -> f32 {
+    let (full, pitch) = (heights.iter().map(|h| h + TURN_GAP).sum::<f32>(), TURN_H + TURN_GAP);
+    if full <= avail * 0.5 { return full; }
+    // 2 px above the first line; past half of the column no line has its second row (`turn_heights`)
+    let whole = ((avail * 0.5 - 2.0 - TURN_H / 2.0) / pitch).floor().max(1.0);
+    full.min(2.0 + whole * pitch + TURN_H / 2.0)
+}
+
 /// The "Your turn" lines on top of the sidebar (mockup `home-tidy.html` point 4): one amber line per chat that waits on you, "YOUR TURN" on
 /// the first, then dot, name, "· reason" and its one gold button (Allow answers in place; Answer / Reply / Open open the chat, its reply box
 /// focused); under the name, what the chat needs in its own words (`TurnLine::words`; which lines have that row: `turn_heights`). Nothing is drawn (no room taken) when `layout.turns` is empty. A line drops its reason when name + reason don't fit, then cuts the name
 /// with …; the "YOUR TURN" label goes (on every line, so the dots stay in one column) once some line would keep under 70 px for its name.
-/// A click on the name selects the chat (and scrolls the tree to it). Unverified without synthetic input: hover, clicks.
+/// A click on the name selects the chat (and scrolls the tree to it). With many chats waiting the lines scroll on their own in the top half of
+/// the column (`turn_cap`), so the tree always keeps the other half. Unverified without synthetic input: hover, clicks, the wheel.
 pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
-    let mut out = vec![];
-    if layout.turns.is_empty() { return out; }
+    if layout.turns.is_empty() { return vec![]; }
     let k = layout.k();
-    let heights = turn_heights(&layout.turns, ui.available_height() / k);
+    let avail = ui.available_height() / k;
+    let heights = turn_heights(&layout.turns, avail);
+    let cap = turn_cap(&heights, avail) * k + 1.0; // 1 px spare: lines that all fit get no scroll bar from rounding
+    let out = ScrollArea::vertical().id_salt("home-turns").auto_shrink([false, true]).max_height(cap).min_scrolled_height(cap).show(ui, |ui| turn_rows(ui, layout, st, &heights)).inner;
+    // the ui's item spacing is taken back, so the tree's own 8 px top pad is the gap under the last line (mockup: 12 px at its 1.5x size)
+    ui.add_space(-ui.spacing().item_spacing.y);
+    out
+}
+
+/// Paint the lines of `your_turn`, all of them, at these heights.
+fn turn_rows(ui: &mut Ui, layout: &Layout, st: &mut HomeState, heights: &[f32]) -> Vec<HomeAction> {
+    let mut out = vec![];
+    let k = layout.k();
     let lines_h: f32 = heights.iter().map(|h| h + TURN_GAP).sum::<f32>() - TURN_GAP;
-    // 2 px above, the lines with TURN_GAP between them, 2 px under; the ui's item spacing is taken back at the end so the tree's own 8 px
-    // top pad is the gap under the last line (mockup: 12 px at its 1.5x size)
+    // 2 px above, the lines with TURN_GAP between them, 2 px under
     let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), (2.0 + lines_h + 2.0) * k), Sense::hover());
     let p = ui.painter_at(all);
     let idb = ui.scope_id().with("home_turn");
@@ -338,7 +359,6 @@ pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAc
         let wsp = words.then(|| ui.interact(Rect::from_min_max(pos2(r.min.x, r.min.y + TURN_H * k), r.max), idb.with(("words", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip));
         if nsp.clicked() || wsp.is_some_and(|w| w.clicked()) { st.scroll_to = Some(t.chat.clone()); out.push(HomeAction::SelectChat(t.chat.clone())); }
     }
-    ui.add_space(-ui.spacing().item_spacing.y);
     out
 }
 
@@ -830,6 +850,20 @@ mod tests {
         assert_eq!((h[0], h[13]), (two, one));
         assert!(h.iter().map(|h| h + TURN_GAP).sum::<f32>() <= 450.0);
         assert!(turn_heights(&vec![t("a"); 14], 300.0).iter().all(|h| *h == one));
+    }
+
+    #[test]
+    fn many_your_turn_lines_scroll_in_half_the_column() {
+        let pitch = TURN_H + TURN_GAP;
+        // few chats: every line shows, nothing scrolls
+        assert_eq!(turn_cap(&[TURN_H; 3], 900.0), 3.0 * pitch);
+        // nineteen chats: at most half the column, and the last line in sight is cut in its middle
+        let cap = turn_cap(&[TURN_H; 19], 900.0);
+        assert!(cap <= 450.0 && cap > 450.0 - pitch, "{cap}");
+        assert_eq!((cap - 2.0) % pitch, TURN_H / 2.0);
+        // a very low column still shows a line and a half; one line is never cut
+        assert_eq!(turn_cap(&[TURN_H; 19], 40.0), 2.0 + pitch + TURN_H / 2.0);
+        assert_eq!(turn_cap(&[TURN_H], 40.0), pitch);
     }
 
     #[test]
