@@ -187,8 +187,12 @@ fn runs_script(words: &[Word]) -> bool {
         Some(name.starts_with("python") || matches!(name, "py" | "uv" | "node" | "deno" | "bun" | "tsx" | "npx" | "perl" | "ruby" | "php" | "bash" | "sh" | "pwsh" | "powershell")
             || matches!(ext, "py" | "sh" | "js" | "mjs" | "ts" | "ps1" | "rb" | "pl" | "bat" | "cmd"))
     }).unwrap_or(false);
-    // (A test run only reads the files it is given. Only the runners' own names: what else a script does with them can't be known.)
-    runs && !words.iter().flatten().any(|w| matches!(w.as_str(), "pytest" | "unittest" | "jest" | "vitest"))
+    // A test run or a checker only reads the files it is given, unless it updates snapshots. Told by the program and its script or module alone (the
+    // first two words that are no option): what else a script does with its files can't be known.
+    let first: Vec<String> = words.iter().map(|w| w.as_deref().unwrap_or("").replace('\\', "/").to_lowercase()).map(|w| w.rsplit('/').next().unwrap_or("").trim_end_matches(".exe").to_string())
+        .filter(|w| !w.starts_with('-') && !w.starts_with(|c: char| c.is_ascii_digit()) && !w.contains('=') && !matches!(w.as_str(), "nice" | "nohup" | "timeout" | "time" | "env" | "exec")).take(2).collect();
+    let reads = first.iter().any(|w| matches!(w.trim_end_matches(".js").trim_end_matches(".py"), "pytest" | "unittest" | "jest" | "vitest" | "mypy" | "pylint" | "flake8"));
+    runs && !(reads && !words.iter().flatten().any(|w| w == "-u" || w.starts_with("--update")))
 }
 
 /// A path seen from a folder that can't be known, for `Walk::loose`. No pattern: it would be every folder's files.
@@ -603,15 +607,17 @@ impl Repos {
         let mut out = Found::default();
         let mut failed = false;
         let makes: Vec<&str> = named.walk.git.iter().map(String::as_str).filter(|v| matches!(*v, "revert" | "cherry-pick" | "am")).collect();
-        // (The file lists first, every other look the logs: what runs into the time limit stops everything else there, and what was read is kept.)
+        // What runs into the time limit stops everything else there. So the file lists come first (they are kept), but at the last look the commits.
         let logs = run.cmd.contains("commit") || !makes.is_empty();
-        if logs && looks % 2 == 1 { for r in &roots { self.read_log(run, r); } }
-        let listed: Vec<bool> = roots.iter().map(|r| self.tracked(r).is_some()).collect();
+        let last = looks + 1 >= GIVE_UP;
+        let mut listed: Vec<bool> = vec![];
+        if !last { listed = roots.iter().map(|r| self.tracked(r).is_some()).collect(); }
         if logs {
             let read: Vec<bool> = roots.iter().map(|r| self.read_log(run, r).is_some()).collect();
             for (r, _) in roots.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, r, &makes, &known, &mut out).is_none(); }
             failed |= read.contains(&false);
         }
+        if last { listed = roots.iter().map(|r| self.tracked(r).is_some()).collect(); }
         // A background command can take an hour in which others write the files it only names (`test src/a.rs`): then a file counts when the command
         // writes it by itself, or runs a script, which may. (Another chat's shell can have written it too: that can't be told.)
         // `git merge x; test src/a.rs` counts a file the merge wrote: what else in it could have written it (`Set-Content`, `cargo fmt`) can't be known.
@@ -642,7 +648,9 @@ impl Repos {
     fn tracked(&mut self, root: &str) -> Option<&Tracked> {
         if self.tracked.get(root).is_none_or(|t| t.0.elapsed().as_secs() >= TRACKED_SECS) {
             let mut t = Tracked::default();
-            for p in self.git(root, &["ls-files", "-z"])?.split('\0').filter(|p| !p.is_empty()) { t.by_name.entry(p.rsplit('/').next().unwrap_or(p).to_lowercase()).or_default().push(p.to_string()); }
+            // (No answer: an older list will do.)
+            let Some(list) = self.git(root, &["ls-files", "-z"]) else { return self.tracked.get(root).map(|t| &t.1) };
+            for p in list.split('\0').filter(|p| !p.is_empty()) { t.by_name.entry(p.rsplit('/').next().unwrap_or(p).to_lowercase()).or_default().push(p.to_string()); }
             t.odd = t.by_name.keys().filter(|n| !n.contains('.') || !n.chars().all(name_char)).cloned().collect();
             self.tracked.insert(root.into(), (std::time::Instant::now(), t));
         }
@@ -984,8 +992,8 @@ mod tests {
     #[test]
     fn a_command_runs_a_script_or_writes() {
         let w = |c: &str| command_walk(c, "F:/G", false);
-        for c in ["python fix.py a.rs", "cd src && nice -n 19 python3 fix.py", "timeout 60 ./fix.sh a.rs", "C:/Py/python.exe x", "env A=1 node x.js", "nohup bash go", "python fix.py test_a.py", "python update_tests.py a.py", "npx eslint --fix a.js"] { assert!(w(c).script, "{c}"); }
-        for c in ["cargo test a.rs", "grep python a.rs", "sed -i s/a/b/ fix.py", "nice -n 19 cargo test x.py", "git add fix.py", "nice -n 19 python -m pytest a.py", "npx vitest a.js"] { assert!(!w(c).script, "{c}"); }
+        for c in ["python fix.py a.rs", "cd src && nice -n 19 python3 fix.py", "timeout 60 ./fix.sh a.rs", "C:/Py/python.exe x", "env A=1 node x.js", "nohup bash go", "python fix.py test_a.py", "python update_tests.py a.py", "npx eslint --fix a.js", "python fix.py --runner pytest a.py", "npx jest -u a.js", "python \"$D/fix.py\" pytest"] { assert!(w(c).script, "{c}"); }
+        for c in ["cargo test a.rs", "grep python a.rs", "sed -i s/a/b/ fix.py", "nice -n 19 cargo test x.py", "git add fix.py", "nice -n 19 python -m pytest a.py", "npx vitest a.js", "node node_modules/jest/bin/jest.js a.js", "python .venv/Scripts/pytest.exe a.py", "python -m mypy a.py"] { assert!(!w(c).script, "{c}"); }
         let writes = |c: &str| Named::new(c, "F:\\G", false).writes("F:\\G\\src\\a.rs");
         for c in ["gen > src/a.rs", "cd src; gen 2>&1 >>a.rs", "rm src/a.rs", "cd $R && sed -i s/a/b/ ./src/a.rs", "cd $R/src; mv x a.rs", "cd $R && gen > src/a.rs"] { assert!(writes(c), "{c}"); }
         for c in ["cat < src/a.rs", "test src/a.rs", "cd $R && sed -i s/a/b/ other/a.rs", "cd $R && sed -i s/a/b/ *.rs", "gen > a.rs", "cd $R && rm da.rs"] { assert!(!writes(c), "{c}"); }
@@ -1361,7 +1369,8 @@ mod tests {
         let mut slow = shell(&r.root);
         slow.cmd = "git commit -qam m".into();
         for _ in 0..GIVE_UP - 1 { assert!(run(&mut repos, &mut slow).is_none()); for f in repos.fails.values_mut() { f.1 -= std::time::Duration::from_secs(60); } }
-        assert_eq!(run(&mut repos, &mut slow).unwrap().files.len(), 1);
+        let found = run(&mut repos, &mut slow).unwrap().files;
+        assert!(found.len() == 1 && found[0].patch.is_array(), "with its lines: {found:?}");
     }
 
     #[test]
