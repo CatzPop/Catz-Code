@@ -1,6 +1,13 @@
 use super::*;
 use crate::chat::{OnUnsent, Unsent};
 
+/// What the toasts of a closed and a reopened chat say.
+pub fn closed_text(name: &str) -> String { if name.trim().is_empty() { "Closed a chat with no name yet".into() } else { format!("Closed \"{}\"", clip(name, 60)) } }
+fn reopened_text(name: &str, cut: bool) -> String {
+    let what = if name.trim().is_empty() { "Reopened the chat".to_string() } else { format!("Reopened \"{}\"", clip(name, 60)) };
+    if cut { format!("{what}. Closing it stopped what it was doing: tell it to carry on") } else { what }
+}
+
 pub(super) fn is_mid_turn(c: &ChatRef) -> bool { let g = c.lock().unwrap(); g.busy || !g.pending.is_empty() || !g.queue.is_empty() }
 
 /// Unsent messages (contents as `attach::content` makes them) as one draft: the texts, oldest first, the images, and how many images can't be read.
@@ -1088,28 +1095,67 @@ impl Backend {
 
     pub fn chat_close(&self, id: &str) {
         if self.demo_chat(id) { return; }
-        self.chat_close_quiet(id);
-        self.toast("Closed. Type to it again any time to pick it back up.", false);
+        let cut = self.chat_working(id);
+        let name = self.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone());
+        let was = self.chat_close_quiet(id);
+        let name = name.filter(|n| !n.trim().is_empty()).or_else(|| was.as_ref().and_then(|c| c.lock().unwrap().name.clone())).unwrap_or_default();
+        // Not one of ours (it ended meanwhile): nothing was stopped, so nothing to start again.
+        let reopen = was.map(|c| Reopen { id: id.into(), name: name.clone(), was: Some(c), cut });
+        self.toasts.lock().unwrap().push(Toast { text: closed_text(&name), error: false, at: Instant::now(), reopen });
+        self.wake();
         self.poke();
     }
 
-    /// Ends the chat's process if it is ours and lists it as closed; the snapshot still shows it as it was.
-    fn chat_stop(&self, id: &str) {
+    /// Closing this chat now would cut something off: a turn, a prompt that waits for an answer, queued messages or running subagents.
+    pub fn chat_working(&self, id: &str) -> bool {
+        self.chats.get(id).is_some_and(|c| is_mid_turn(&c))
+            || self.snapshot.read().unwrap().sessions.iter().any(|s| s.session_id == id && s.live && (s.level == Level::Busy || s.agents_running > 0))
+    }
+
+    /// The closed toast's "Reopen": the chat's Claude starts again on the same session (no message is sent) and the chat opens.
+    pub fn chat_reopen(&self, r: &Reopen) {
+        if self.demo_chat(&r.id) { return; }
+        let r = r.clone();
+        self.job(move |b| {
+            if b.quitting.load(Ordering::Relaxed) { return; }
+            let running = || b.chats.get(&r.id).is_some_and(|c| c.lock().unwrap().alive);
+            let Some(was) = &r.was else { return };
+            // Never two claudes on one session: the closed one has to be gone first.
+            if !running() && !crate::chat::Chats::wait_ended(was, Duration::from_secs(10)) { return b.toast(format!("\"{}\" is still closing. Type to it in a moment to pick it back up.", clip(&r.name, 40)), true); }
+            // Typed to meanwhile: it runs already, only show it.
+            if !running() {
+                if b.is_live_elsewhere(&r.id) { return b.toast("That session is still open in another window", true); }
+                let (cwd, name, mode) = { let g = was.lock().unwrap(); (g.cwd.clone(), g.name.clone(), g.permission_mode.clone()) };
+                if !is_dir(&cwd) { return b.toast("Folder not found for this session", true); }
+                if let Err(e) = b.start_chat(&r.id, true, &cwd, name, Some(mode), None, None) { return b.toast(e, true); }
+                b.toast(reopened_text(&r.name, r.cut), false);
+            }
+            b.select_queue.lock().unwrap().push(r.id.clone());
+            b.feed_key.lock().unwrap().clear();
+            b.poke();
+            b.wake();
+        });
+    }
+
+    /// Ends the chat's process if it is ours (returned: it may take a moment to be gone) and lists it as closed; the snapshot still shows it as it was.
+    fn chat_stop(&self, id: &str) -> Option<ChatRef> {
         let removed = self.chats.map.lock().unwrap().remove(id); // map guard dropped here, before we lock the chat
         let mut entry = None;
-        if let Some(c) = removed { let mut g = c.lock().unwrap(); entry = Some(json!({ "sessionId": id, "cwd": g.cwd, "name": g.name, "startedAt": g.started_at })); g.kill(); }
+        if let Some(c) = &removed { let mut g = c.lock().unwrap(); entry = Some(json!({ "sessionId": id, "cwd": g.cwd, "name": g.name, "startedAt": g.started_at })); g.kill(); }
         // Put it straight into the cached closed list instead of forcing a full transcript rescan per close:
         // closing many chats in a row used to rescan every project folder each time and the rows flickered.
         if let Some(e) = entry { self.closed.lock().unwrap().add(e); }
+        removed
     }
 
-    pub(super) fn chat_close_quiet(&self, id: &str) {
-        self.chat_stop(id);
+    fn chat_close_quiet(&self, id: &str) -> Option<ChatRef> {
+        let was = self.chat_stop(id);
         // Show it closed right away; the full state rebuild (slow) confirms it a moment later.
         { let mut w = self.snapshot.write().unwrap(); let mut snap = (**w).clone();
           if let Some(s) = snap.sessions.iter_mut().find(|s| s.session_id == id) { s.live = false; s.is_our_chat = false; s.level = Level::Done; s.label = "Closed".into(); s.agents_running = 0; }
           *w = Arc::new(snap); }
         self.wake();
+        was
     }
 
     pub fn set_chat_mode(&self, id: &str, mode: &str) {
@@ -1204,6 +1250,14 @@ impl Backend {
 #[cfg(test)]
 mod unsent_tests {
     use super::*;
+
+    #[test]
+    fn a_closed_chat_is_named_and_a_cut_turn_is_told() {
+        assert_eq!(closed_text("Cave noise"), "Closed \"Cave noise\"");
+        assert_eq!(closed_text(" "), "Closed a chat with no name yet");
+        assert_eq!(reopened_text("Cave noise", false), "Reopened \"Cave noise\"");
+        assert!(reopened_text("Cave noise", true).ends_with("tell it to carry on"));
+    }
 
     /// A new chat's first message, sent while quitting, comes back whole at the next start, for the box it was typed in.
     #[test]

@@ -620,7 +620,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let tw = right - 34.0 - (r.min.x + 34.0) - chg_w - cr_w - if one && (cb.del.is_some() || cb.close.is_some()) { DEL_W + 6.0 } else { 0.0 };
             line(&p, r.min.x + 34.0, ty, &cb.title, semibold(12.0), *TEXT, tw.max(20.0));
             let sub = card_sub(cb, status_mode);
-            let sub = if cb.failed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else if cb.wait.is_empty() { sub } else if sub.is_empty() || cb.wait.contains(" · ") { cb.wait.clone() } else { format!("{} · {sub}", cb.wait) };
+            let sub = if cb.failed && !cb.closed { if sub.is_empty() { "stopped early (out of tokens?)".to_string() } else { format!("stopped early · {sub}") } } else if cb.wait.is_empty() { sub } else if sub.is_empty() || cb.wait.contains(" · ") { cb.wait.clone() } else { format!("{} · {sub}", cb.wait) };
             let sub_right = right - if cb.del.is_some() || cb.close.is_some() { DEL_W + 6.0 } else { 0.0 };
             if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(*DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
         }
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(v, ["2 need you", "4 done", "1 planned"]);
         pb.needs = 0; pb.finished = 0; pb.planned = 0;
         assert_eq!(summary_pieces(&pb), vec![("quiet".to_string(), Status::Done)]);
-        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), spend: Some("$1.50".into()), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false, agents: 0, wait_short: String::new(), row_model: None };
+        let c = ChatBox { id: "a".into(), project: "p".into(), project_name: "Proj".into(), area: "x".into(), title: "t".into(), part: "ui".into(), status: Status::Work, wait: String::new(), waiting: false, failed: false, del: None, close: None, cwd: String::new(), remote: None, rect: Rect::ZERO, dot: Pos2::ZERO, age: "now".into(), spend: Some("$1.50".into()), model: Some("opus".into()), selected: false, linked: false, changed: 0, credit: false, unseen: false, agents: 0, wait_short: String::new(), closed: false, row_model: None };
         assert_eq!(card_sub(&c, false), "ui · opus · $1.50");
         assert_eq!(card_sub(&c, true), "Proj · ui · opus · $1.50");
     }

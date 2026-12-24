@@ -128,6 +128,9 @@ pub fn derive_ask(s: &SessionView) -> Ask {
     Ask { kind: AskKind::Question, text, code: None, request_id: None }
 }
 
+/// No process runs it: what "Hide closed chats" hides.
+pub fn is_closed(s: &SessionView) -> bool { !s.live && !s.is_our_chat }
+
 pub fn status_of(s: &SessionView) -> Status {
     // A chat that waits on something else (a background task, a pull request, another chat) is neither working nor done.
     match (s.live, s.level) { (true, Level::You) | (true, Level::Failed) => Status::Need, (true, Level::Busy | Level::Ready) if matches!(s.wait, Wait::On(_)) => Status::Wait, (true, Level::Busy) => Status::Work, _ => Status::Done }
@@ -250,6 +253,8 @@ pub struct ChatBox {
     pub agents: usize,
     /// The sidebar row's short status words ("decision", "your OK", "your reply", "waits on PR #12"); "" = nothing. `wait` keeps the long line.
     pub wait_short: String,
+    /// A closed chat the search found: its row says "closed".
+    pub closed: bool,
     /// Tree mode: the model, pretty, shown before the spend on the row (None = unknown).
     pub row_model: Option<String>,
 }
@@ -262,8 +267,9 @@ pub fn short_wait(w: &Wait) -> String {
     }
 }
 
-/// The status words on the right of a sidebar chat row: `wait_short`; a chat that needs you with nothing more = "needs you"; one that stopped early says so ("" = nothing).
+/// The status words on the right of a sidebar chat row: `wait_short`; a closed one the search found = "closed"; a chat that needs you with nothing more = "needs you"; one that stopped early says so ("" = nothing).
 pub fn row_wait_text(c: &ChatBox) -> String {
+    if c.closed { return "closed".into(); }
     if c.failed { return "stopped early".into(); }
     if c.status == Status::Need && c.wait_short.is_empty() { return "needs you".into(); }
     c.wait_short.clone()
@@ -506,7 +512,7 @@ impl HomeState {
     pub fn keeps(&self, s: &SessionView) -> bool {
         let q = self.search.trim().to_lowercase();
         if !q.is_empty() && !format!("{} {} {}", s.name, s.cwd, s.last_activity.as_deref().unwrap_or("")).to_lowercase().contains(&q) { return false; }
-        if self.hide_done && !s.live && !s.is_our_chat { return false; }
+        if self.hide_done && q.is_empty() && is_closed(s) { return false; } // a search finds closed chats too (its rows say "closed")
         match self.filter { ChatFilter::All => true, ChatFilter::Need => status_of(s) == Status::Need, ChatFilter::Work => status_of(s) == Status::Work }
     }
 }
@@ -821,8 +827,9 @@ fn chat_box(c: &Ctx, it: &Item, project: &str, pname: &str, rect: Rect) -> ChatB
     let s = it.s;
     let failed = s.level == Level::Failed || c.snap.stopped_early.contains(&s.session_id);
     let waiting = matches!(s.wait, Wait::On(_));
+    let closed = is_closed(s) && !c.st.search.trim().is_empty();
     ChatBox {
-        wait: if s.live && !failed { s.wait.line() } else { String::new() }, waiting,
+        closed, wait: if closed { "closed".into() } else if s.live && !failed { s.wait.line() } else { String::new() }, waiting,
         id: s.session_id.clone(), project: project.into(), project_name: pname.into(), area: it.area.clone(), title: s.name.clone(), part: it.part.clone(),
         status: it.status, failed, rect, dot: pos2(rect.min.x, rect.center().y), del: del_rect(s, it.status, failed, rect, c.st, c.k), close: close_rect(s, it.status, failed, rect, c.st, c.k), cwd: s.cwd.clone(), remote: s.remote_url.clone(),
         age: age_label(c.now_ms, s.last_ts, it.status == Status::Work && !waiting), spend: crate::util::chat_spend(s.cost_usd, s.tokens_total), model: s.model.clone(),
@@ -1294,6 +1301,14 @@ mod tests {
         let mut s2 = s.clone(); for x in &mut s2.sessions { x.is_our_chat = false; } // dashboard chats stay (as in the classic list)
         let l = build(&s2, &HashMap::new(), &HomeState { hide_done: true, ..Default::default() }, 1400.0, 0.0);
         assert!(!l.chats.is_empty() && l.chats.len() < all.chats.len() && l.chats.iter().all(|c| s2.sessions.iter().any(|x| x.session_id == c.id && x.live)));
+        // a search finds the closed ones too, marked
+        let gone = s2.sessions.iter().find(|x| !x.live).unwrap();
+        let find = |hide_done, search: &str| build(&s2, &HashMap::new(), &HomeState { hide_done, search: search.into(), ..Default::default() }, 1400.0, 0.0);
+        let row = find(true, &gone.name).chats.into_iter().find(|c| c.id == gone.session_id).expect("the search lists a closed chat");
+        assert_eq!((row_wait_text(&row).as_str(), row.wait.as_str()), ("closed", "closed"));
+        assert!(find(true, " ").chats.iter().all(|c| c.id != gone.session_id) && find(false, "").chats.iter().all(|c| !c.closed));
+        let open = s2.sessions.iter().find(|x| x.live).unwrap();
+        assert!(!find(true, &open.name).chats.iter().find(|c| c.id == open.session_id).unwrap().closed);
         // project filter: one project, its chats all there
         let beyond = s.projects.iter().find(|p| p.name == "Beyond").unwrap().path.clone();
         let l = b(&HomeState { project: Some(beyond.clone()), ..Default::default() });

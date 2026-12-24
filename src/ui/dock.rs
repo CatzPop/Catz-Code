@@ -206,6 +206,7 @@ impl Ui {
                         ui.push_id(("dock_slot", i), |ui| self.pane(ui, &snap, i, (false, false), cx));
                         self.pane_float = false;
                     });
+                    self.confirm_close_window(ctx);
                     if ctx.input(|inp| inp.viewport().close_requested()) { redock = true; }
                 });
                 if redock { self.pane_act = Some((Pane::Slot(i), crate::home::Ctl { pop: true, ..Default::default() })); }

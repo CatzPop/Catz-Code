@@ -151,6 +151,12 @@ pub fn demo_asks() -> HashMap<String, Ask> {
 pub fn demo_by_name(name: &str) -> Option<(Snapshot, HashMap<String, Ask>)> {
     match name {
         "home" => Some((demo_snapshot(), demo_asks())),
+        "home-closed" => {
+            let mut s = demo_snapshot();
+            for x in s.sessions.iter_mut().filter(|x| !x.live) { x.is_our_chat = false; }
+            if let Some(x) = s.sessions.iter_mut().find(|x| x.name == "Spawn tables") { (x.live, x.is_our_chat) = (false, false); x.level = crate::backend::Level::Done; }
+            Some((s, demo_asks()))
+        }
         "home-empty" => Some((Snapshot { ready: true, ..Default::default() }, HashMap::new())),
         "home-long" => {
             let mut s = demo_snapshot();

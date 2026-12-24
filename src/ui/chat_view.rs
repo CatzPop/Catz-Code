@@ -58,7 +58,7 @@ impl Ui {
                 if menu_row(ui, "Open folder", !s.cwd.is_empty()) { self.b.open_folder(&s.cwd); }
                 if menu_row(ui, "Copy id", true) { ui.ctx().copy_text(s.session_id.clone()); self.b.toast("Session id copied", false); }
                 if let Some(cur) = s.branch.as_deref().filter(|_| s.is_our_chat || !s.live) { self.git_rows(ui, id, &s.cwd, cur); }
-                if alive && menu_row(ui, "Stop chat (type to it again to pick it back up)", true) { self.b.chat_close(id); }
+                if alive && menu_row(ui, "Stop chat (type to it again to pick it back up)", true) { self.close_chat(ui.ctx(), id); }
             });
             // A click on a tab shows it here, in place of the feed ("Chat" brings the feed back); a copy of that tab pulled out
             // earlier comes back with it. A tab's label held down is the start of a possible drag (`dock::Drag`): dropped somewhere,

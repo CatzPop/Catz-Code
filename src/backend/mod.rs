@@ -22,6 +22,7 @@ mod store;
 mod terms;
 pub use state::*;
 pub use store::*;
+pub use chats::closed_text;
 pub use gitops::GitOp;
 
 /// Backend wakes of the window so far, per call site (file name, line): `main.rs`'s frames log prints the ones of each period.
@@ -310,8 +311,15 @@ pub struct PhoneChat { pub alive: bool, pub busy: bool, pub pending: Vec<Pending
     /// Like `ChatView::tool_secs`.
     pub tool_secs: HashMap<String, f64> }
 
-#[derive(Clone, Debug)]
-pub struct Toast { pub text: String, pub error: bool, pub at: Instant }
+#[derive(Clone)]
+pub struct Toast { pub text: String, pub error: bool, pub at: Instant, /** the chat it says was closed: a "Reopen" button */ pub reopen: Option<Reopen> }
+impl Toast {
+    /// How long it stays: one with a button long enough to read the name and reach it.
+    pub fn stays(&self) -> Duration { Duration::from_secs(if self.reopen.is_some() { 12 } else if self.error { 7 } else { 4 }) }
+}
+/// A chat that was just closed. `was` = its ended process (folder, name, mode; None only in the demo), `cut` = it was closed in the middle of a turn.
+#[derive(Clone)]
+pub struct Reopen { pub id: String, pub name: String, pub was: Option<ChatRef>, pub cut: bool }
 
 /// Something the user may want to hear about (a session finished or needs them).
 #[derive(Clone, Debug)]
@@ -868,7 +876,7 @@ impl Backend {
     }
 
     pub fn toast(&self, text: impl Into<String>, error: bool) {
-        self.toasts.lock().unwrap().push(Toast { text: text.into(), error, at: Instant::now() });
+        self.toasts.lock().unwrap().push(Toast { text: text.into(), error, at: Instant::now(), reopen: None });
         self.wake();
     }
 

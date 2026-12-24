@@ -67,12 +67,13 @@ impl Ui {
     // ---------- toasts & modals ----------
     pub(super) fn toasts(&mut self, ui: &mut egui::Ui) {
         self.shown_toasts.extend(self.b.toasts.lock().unwrap().drain(..));
-        self.shown_toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 7 } else { 4 }));
+        self.shown_toasts.retain(|t| t.at.elapsed() < t.stays());
         if self.shown_toasts.len() > 3 { let n = self.shown_toasts.len() - 3; self.shown_toasts.drain(..n); } // at most 3 at a time, newest kept
         if self.shown_toasts.is_empty() { return; }
         // Toasts don't move: the next frame they need is the one that drops the oldest.
-        let left = self.shown_toasts.iter().map(|t| Duration::from_secs(if t.error { 7 } else { 4 }).saturating_sub(t.at.elapsed())).min().unwrap_or_default();
+        let left = self.shown_toasts.iter().map(|t| t.stays().saturating_sub(t.at.elapsed())).min().unwrap_or_default();
         ui.ctx().request_repaint_after(left + Duration::from_millis(20));
+        let mut reopen = None;
         // Bottom-right corner, above where a chat's reply box sits (mockups/home-tidy.html), stacked: oldest on top, newest nearest the corner.
         egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -TOAST_BOTTOM)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
             ui.with_layout(Layout::top_down(Align::Max), |ui| {
@@ -83,18 +84,57 @@ impl Ui {
                         .shadow(Shadow { offset: [0, 14], blur: 40, spread: 0, color: Color32::from_rgba_unmultiplied(0, 0, 0, 200) }).show(ui, |ui| {
                         ui.set_max_width(440.0);
                         // Not `horizontal`: under the right-aligned stack it would run right to left. Sized, so it never takes the whole height.
-                        ui.allocate_ui_with_layout(Vec2::new(440.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(Vec2::new(440.0, if t.reopen.is_some() { 36.0 } else { 20.0 }), Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 9.0;
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                             let (bg, fg, ch) = if t.error { (BAD, Color32::from_rgb(0x2a, 0, 0), "!") } else { (white(0.1), *TEXT, "i") };
                             ui.painter().circle_filled(r.center(), 10.0, bg);
                             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, ch, bold(11.0), fg);
-                            ui.add(egui::Label::new(RichText::new(&t.text).color(TEXT)).wrap()); // a long one wraps inside the 440 px toast
+                            // a long one wraps inside the 440 px toast, left of its button
+                            ui.scope(|ui| { if t.reopen.is_some() { ui.set_max_width(320.0); } ui.add(egui::Label::new(RichText::new(&t.text).color(TEXT)).wrap()); });
+                            if t.reopen.is_some() && button(ui, "Reopen", Btn::Normal, false).on_hover_text("Start this chat again where it was").clicked() { reopen = Some(i); }
                         });
                     });
                 }
             });
         });
+        if let Some(r) = reopen.and_then(|i| self.shown_toasts.remove(i).reopen) { self.b.chat_reopen(&r); }
+    }
+
+    /// Close a chat: at once when it is idle (the toast can bring it back), after a question when that would cut its work off.
+    pub(super) fn close_chat(&mut self, ctx: &egui::Context, id: &str) {
+        if self.b.chat_working(id) { self.confirm_close = Some((id.to_string(), ctx.viewport_id())); } else { self.b.chat_close(id); }
+    }
+
+    /// "Close <name>?" for a working chat, in the window it was asked in (called in each; the main one stands in for a popped-out one that is gone).
+    pub(super) fn confirm_close_window(&mut self, ctx: &egui::Context) {
+        let Some((id, at)) = self.confirm_close.clone() else { return };
+        let here = ctx.viewport_id();
+        let gone = || !self.panes.floats().iter().any(|i| egui::ViewportId::from_hash_of(("catz_float", *i)) == at);
+        if here != at && !(here == egui::ViewportId::ROOT && gone()) { return; }
+        let name = self.b.snapshot.read().unwrap().sessions.iter().find(|s| s.session_id == id).map(|s| s.name.clone()).filter(|n| !n.trim().is_empty());
+        let title = name.map_or("Close this chat?".to_string(), |n| format!("Close \"{}\"?", crate::util::clip(&n, 40)));
+        let (mut open, mut yes, mut no) = (true, false, false);
+        egui::Window::new(RichText::new(title).font(semibold(15.0))).id(egui::Id::new("confirm_close")).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.label("It is still working. Closing stops it in the middle of its turn.");
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| { // sized, or it takes the window's whole height
+                if button(ui, "Close chat", Btn::Danger, false).clicked() { yes = true; }
+                if button(ui, "Keep it open", Btn::Normal, false).clicked() { no = true; }
+            });
+        });
+        if yes { self.b.chat_close(&id); }
+        if !open || yes || no { self.confirm_close = None; }
+    }
+
+    /// `--demo home-closed`: a search that finds closed chats while they are hidden, the closed toast and the question.
+    pub fn demo_closed(&mut self) {
+        self.prefs.hide_done = true;
+        self.search = "e".into();
+        self.confirm_close = Some(("home-demo".into(), egui::ViewportId::ROOT));
+        for name in ["Cave noise", "A chat with a long name that needs more than one line in the toast"] {
+            self.b.toasts.lock().unwrap().push(Toast { text: crate::backend::closed_text(name), error: false, at: std::time::Instant::now(), reopen: Some(crate::backend::Reopen { id: "home-demo".into(), name: name.into(), was: None, cut: false }) });
+        }
     }
 
     pub(super) fn add_project_window(&mut self, ui: &mut egui::Ui) {

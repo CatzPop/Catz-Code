@@ -254,6 +254,8 @@ pub struct Ui {
     project_mcp: Option<(String, Option<HashMap<String, bool>>)>,
     /// "Pause all" clicked: waiting on the confirm window.
     confirm_pause_all: bool,
+    /// A working chat's close was clicked: its id and the window that asks (a popped-out pane asks in its own).
+    confirm_close: Option<(String, egui::ViewportId)>,
     /// The Settings window: the tab it shows (0 General, 1 Phone, 2 API key); None = closed.
     settings: Option<usize>,
     shown_toasts: Vec<Toast>,
@@ -514,7 +516,7 @@ impl Ui {
         let (pick_tx, pick_rx) = std::sync::mpsc::channel();
         Ui { b, docked_prev: 0, home_page: false, md: CommonMarkCache::default(), panes: panes::Panes::default(), cur_pane: 0, pane_moves: (false, false), pane_rect: egui::Rect::NOTHING, pane_float: false, pane_solo: false, pane_act: None, search: String::new(), filter: Filter::All, prefs, drafts: HashMap::new(), push_branch: HashMap::new(),
             attach: HashMap::new(), thumbs: HashMap::new(), att_tx, att_rx, att_busy: Default::default(), att_paths: HashMap::new(), pick_tx, pick_rx, new_dirs: vec![], dir_tx, dir_rx,
-            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
+            answers: HashMap::new(), qsel: HashMap::new(), add_project: None, rename_project: None, project_mcp: None, confirm_pause_all: false, confirm_close: None, settings: None, shown_toasts: vec![], focus_composer: false, focus_search: false,
             logs: None, agents_open: false, steps_open: HashSet::new(), turn_files: HashMap::new(), attention: (0, 0), answered: HashSet::new(), req_owner: HashMap::new(),
             new_effort: String::new(), new_area: String::new(), new_pending: None, starting: false, sel_mark: HashMap::new(), sel_restored: false, side_scale_now: prefs_scale, set_side_scale: None, home_mode: prefs_mode, set_home_mode: None, condensed: false, set_condensed: None, text_focus_prev: false, popup_prev: false, demo: None,
             board_pick: HashMap::new(), board_chat: String::new(), board_del: None, board_clear: None, notify: crate::notify::load(), api_key_tail: crate::anthropic::key_tail(), api_key_input: String::new(), api_spend: None, api_cap_input: String::new(), api_chat_credit: crate::anthropic::chats_default_credit(), api_credit_input: String::new(), board_unfold: HashSet::new(), board_plan_proj: String::new(), board_plan_proj_last: String::new(), usage_range: 1, usage_all: false, usage_rows: None, row_cache: HashMap::new(), home, git: Default::default(), pane_open: None, drag: None, chat_tab: HashMap::new(), panes_dirty: None, seen: if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { crate::seen::Seen::demo() } else { crate::seen::Seen::load() } }
@@ -713,6 +715,7 @@ impl Ui {
             self.rename_project_window(ui);
             self.project_mcp_window(ui, &snap);
             self.confirm_pause_all_window(ui);
+            self.confirm_close_window(ui.ctx());
             self.settings_window(ui, &snap);
             self.logs_window(ui);
             let ctx = ui.ctx();
@@ -735,7 +738,7 @@ impl Ui {
     fn clear_picked(&mut self) -> bool { let st = self.home.state(); let had = st.sel_chat.is_some() || st.sel_project.is_some() || st.sel_area.is_some(); (st.sel_chat, st.sel_project, st.sel_area) = (None, None, None); had }
 
     /// What the home view (or a popped-out pane) asked the app to do.
-    fn on_exit(&mut self, snap: &Snapshot, exit: Option<crate::home::Exit>, _ctx: &egui::Context) {
+    fn on_exit(&mut self, snap: &Snapshot, exit: Option<crate::home::Exit>, ctx: &egui::Context) {
         match exit {
             Some(crate::home::Exit::Home) => { self.clear_picked(); self.home_page = !self.panes.docked().is_empty(); }
             Some(crate::home::Exit::TearTab(chat, tab)) => self.grab(dock::Held::Tab(chat, tab)),
@@ -747,6 +750,7 @@ impl Ui {
                 self.select(Sel::New(p));
             }
             Some(crate::home::Exit::OpenChat(id)) => self.select(Sel::Session(id)),
+            Some(crate::home::Exit::CloseChat(id)) => self.close_chat(ctx, &id),
             Some(crate::home::Exit::OpenBeside(id)) => self.open_beside(&id),
             Some(crate::home::Exit::RenameProject(p, n)) => self.rename_project = Some((p, n)),
             Some(crate::home::Exit::ProjectMcp(p)) => self.project_mcp = Some((p, None)),
@@ -945,7 +949,7 @@ impl Ui {
         let term = terminal_view::focused(&ctx); // typing in a terminal: Esc, Ctrl+N and the single keys belong to the shell
         let esc = esc_pressed && !typing && !popup && !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let ctrl_n = !term && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::N));
-        if esc { if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.project_mcp.is_some() { self.project_mcp = None; } else if self.settings.is_some() { self.settings = None; } else if self.home_page || self.panes.docked().is_empty() { if !self.clear_picked() { self.home_page = false; } } /* no pane on screen: back to the Home page, from there to the panes it covers */ else { self.select(Sel::None); } }
+        if esc { if self.confirm_close.is_some() { self.confirm_close = None; } else if self.confirm_pause_all { self.confirm_pause_all = false; } else if self.logs.is_some() { self.logs = None; } else if self.add_project.is_some() { self.add_project = None; } else if self.rename_project.is_some() { self.rename_project = None; } else if self.project_mcp.is_some() { self.project_mcp = None; } else if self.settings.is_some() { self.settings = None; } else if self.home_page || self.panes.docked().is_empty() { if !self.clear_picked() { self.home_page = false; } } /* no pane on screen: back to the Home page, from there to the panes it covers */ else { self.select(Sel::None); } }
         if ctrl_n { let p = self.default_project(snap); self.select(Sel::New(p)); }
         // Single-key shortcuts only when you're not typing, so "/" and "j" still type in the composer.
         if ui.ctx().text_edit_focused() || term { return; }

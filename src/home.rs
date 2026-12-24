@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub enum Exit { NewChat(Option<String>), OpenChat(String), RenameProject(String, String), /** the project's MCP servers window */ ProjectMcp(String), /** open (or close) the Git pane of this project */ OpenGit(String),
     /// "Catz Code" in the bar: the Home page; the open panes stay as they are, hidden until one is asked for (or Esc).
     Home,
+    /// A chat's ✕ or "Stop chat": close it (the app asks first when it is working).
+    CloseChat(String),
     /// A chat row's "open beside" button: the chat goes to a pane of its own.
     OpenBeside(String),
     /// A tab's label in the inspector is held down: the start of a possible drag (`ui::dock::Drag`); dropped, that tab of that chat becomes a pane.
@@ -206,7 +208,6 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         SendReply { chat, text } => { let cwd = snap.sessions.iter().find(|s| s.session_id == chat).map(|s| s.cwd.clone()); b.chat_send(Some(&chat), &text, vec![], cwd.as_deref(), None, None, vec![], &chat); }
         DeleteChat(id) => b.chat_delete(&id),
         DeleteChats(ids) => b.chat_delete_many(&ids),
-        CloseChat(id) => b.chat_close(&id),
         OpenFolder(path) => b.open_folder(&path),
         OpenUrl(u) => b.open_url(&u),
         RemoveProject(path) => b.remove_project(&path),
@@ -224,7 +225,7 @@ fn run(b: &Backend, snap: &Snapshot, a: HomeAction) {
         PlanNextPart { project, area } => b.plan_next_part(&project, &area),
         ShowDiff { chat, out_of_scope } => b.request_diff(&chat, out_of_scope),
         // state-only ones were applied by the caller; NewChat is handled as an `Exit`
-        SelectChat(_) | OpenChat(_) | OpenBeside(_) | TearTab { .. } | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleProject(_) | FoldArea { .. } | ToggleFold(_) | ToggleQuiet | EditArea { .. } | NewChat { .. } | RenameProject { .. } | ProjectMcp(_) | SelectTerm(_) | OpenGit(_) => {}
+        SelectChat(_) | OpenChat(_) | OpenBeside(_) | CloseChat(_) | TearTab { .. } | SelectProject(_) | SelectArea { .. } | OpenPlan { .. } | SetTab(_) | SetMode(_) | SetCondensed(_) | ToggleArea(_) | ToggleProject(_) | FoldArea { .. } | ToggleFold(_) | ToggleQuiet | EditArea { .. } | NewChat { .. } | RenameProject { .. } | ProjectMcp(_) | SelectTerm(_) | OpenGit(_) => {}
         NewTerm { project } => b.term_open(&project),
         CloseTerm(id) => b.term_close(&id),
     }
@@ -396,6 +397,7 @@ fn finish(v: &mut HomeView, b: &Backend, snap: &Snapshot, acts: Vec<HomeAction>,
         // With a pane open the inspector (and its Chat tab) is hidden: picking another chat opens it in the chat pane.
         if let (HomeAction::SelectChat(id), true) = (&a, panes_open) { exit = exit.or(Some(Exit::OpenChat(id.clone()))); }
         if let HomeAction::OpenBeside(id) = &a { exit = exit.or(Some(Exit::OpenBeside(id.clone()))); continue; }
+        if let HomeAction::CloseChat(id) = &a { if live { exit = Some(Exit::CloseChat(id.clone())); } continue; } // before a click that also picked the row
         if let HomeAction::TearTab { chat, tab } = &a { exit = exit.or(Some(Exit::TearTab(chat.clone(), *tab))); continue; }
         if let HomeAction::OpenGit(p) = &a { exit = exit.or(Some(Exit::OpenGit(p.clone()))); continue; }
         if let HomeAction::RenameProject { path, name } = &a { exit = exit.or(Some(Exit::RenameProject(path.clone(), name.clone()))); continue; }
