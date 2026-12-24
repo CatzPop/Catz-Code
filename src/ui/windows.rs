@@ -102,6 +102,10 @@ fn toast_stack(ctx: &egui::Context, toasts: &[Toast], bottom: f32) -> (Option<us
             }
         });
     });
+    // The area was placed by its size of the frame before.
+    let (id, size) = (egui::Id::new("toasts_size"), r.response.rect.size());
+    let old = ctx.data_mut(|d| { let old = d.get_temp::<Vec2>(id); d.insert_temp(id, size); old });
+    if old.is_none_or(|o| (o - size).length() > 0.5) { ctx.request_repaint(); }
     (reopen, r.response.rect)
 }
 
@@ -117,20 +121,36 @@ fn toast_bottom(screen: egui::Rect, boxes: &[egui::Rect]) -> f32 {
 mod toast_tests {
     use super::*;
     fn toast(text: &str, re: bool) -> Toast { Toast { text: text.into(), error: false, at: Instant::now(), reopen: re.then(|| crate::backend::Reopen { id: "a".into(), name: "a".into(), was: None, cut: false }) } }
-    /// Where the stack is in a 1200 x 800 window (second frame: the first one only measures).
-    fn rect(toasts: &[Toast]) -> egui::Rect {
+    /// Where the stack is in a 1200 x 800 window.
+    fn rect(toasts: &[Toast]) -> egui::Rect { let ctx = context(); (0..3).map(|_| frame(&ctx, toasts).0).last().unwrap() }
+    fn context() -> egui::Context {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let list = fonts.families[&egui::FontFamily::Proportional].clone();
         for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); }
         ctx.set_fonts(fonts);
+        ctx
+    }
+    /// One frame: where the stack is, and whether it asks for the next frame at once.
+    fn frame(ctx: &egui::Context, toasts: &[Toast]) -> (egui::Rect, bool) {
         let mut out = egui::Rect::NOTHING;
-        for _ in 0..3 {
-            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0))), ..Default::default() };
-            let mut fo = ctx.run_ui(input, |ui| out = toast_stack(ui.ctx(), toasts, TOAST_BOTTOM).1);
-            fo.textures_delta.clear();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0))), ..Default::default() };
+        let mut fo = ctx.run_ui(input, |ui| out = toast_stack(ui.ctx(), toasts, TOAST_BOTTOM).1);
+        fo.textures_delta.clear();
+        (out, fo.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero())
+    }
+
+    /// The area is placed by its size of the frame before: when a toast comes or goes, the next frame (which puts it right) comes at once,
+    /// also in an idle app. A stack that didn't change asks for nothing.
+    #[test]
+    fn a_stack_that_changed_size_is_put_right_at_once() {
+        let ctx = context();
+        let (short, long) = ([toast("Check stopped", false)], [toast("Check stopped", false), toast(&"a long message that wraps ".repeat(9), false)]);
+        for toasts in [&short[..], &long[..], &short[..]] {
+            let mut n = 0;
+            let at = loop { let (r, again) = frame(&ctx, toasts); if !again { break r; } n += 1; assert!(n < 100, "never comes to rest"); };
+            assert!((at.right() - 1182.0).abs() < 1.5 && (at.bottom() - 660.0).abs() < 1.5, "{at:?}");
         }
-        out
     }
 
     /// A short toast is a small box in the corner, a long one wraps at 440 px, and the Reopen button makes it only as wide as it needs.

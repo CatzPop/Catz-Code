@@ -963,7 +963,8 @@ pub fn open_boxes(ctx: &egui::Context) -> Vec<Rect> {
 /// A strip on top grows the box when dragged up (boxes docked at the bottom). Double-click = back to the default height.
 pub fn size_grip(ui: &mut egui::Ui, key: &str, edge: Rect, cur: f32, top: bool, min: f32, max: f32) {
     let mut open = open_boxes(ui.ctx());
-    open.push(edge);
+    let seen = edge.intersect(ui.clip_rect()); // it may be scrolled out of its pane
+    if seen.is_positive() { open.push(seen); }
     let (id, now) = (open_boxes_id(ui.ctx()), ui.ctx().cumulative_frame_nr());
     ui.ctx().data_mut(|d| d.insert_temp(id, (now, open)));
     let y = if top { edge.top() } else { edge.bottom() };
@@ -988,6 +989,22 @@ pub fn size_grip(ui: &mut egui::Ui, key: &str, edge: Rect, cur: f32, top: bool, 
 
 #[cfg(test)]
 mod tests {
+    /// Only the part of a text box you can see counts: not one scrolled out of its pane, and only in the frame it is drawn in.
+    #[test]
+    fn open_boxes_are_the_visible_ones() {
+        use eframe::egui::{self, Pos2, Rect};
+        let ctx = egui::Context::default();
+        let r = |y0: f32, y1: f32| Rect::from_min_max(Pos2::new(100.0, y0), Pos2::new(500.0, y1));
+        let mut seen = vec![];
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_clip_rect(r(0.0, 400.0));
+            for (i, edge) in [r(300.0, 380.0), r(350.0, 700.0), r(450.0, 700.0)].into_iter().enumerate() { ui.push_id(i, |ui| super::size_grip(ui, "chat", edge, 40.0, true, 36.0, 400.0)); }
+            seen = super::open_boxes(ui.ctx());
+        }).textures_delta.clear();
+        assert_eq!(seen, [r(300.0, 380.0), r(350.0, 400.0)]);
+        ctx.run_ui(egui::RawInput::default(), |ui| seen = super::open_boxes(ui.ctx())).textures_delta.clear();
+        assert!(seen.is_empty());
+    }
     #[test]
     fn chart_axis_labels_are_exact() {
         // "2k" next to a line that stands for 1,600 (or 1,500) would be a wrong axis: every label reads back as its line's value.
