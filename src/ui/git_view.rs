@@ -447,7 +447,7 @@ impl Ui {
         let busy_chats = snap.sessions.iter().filter(|s| s.level == Level::Busy && project_key(&snap.projects, &s.cwd).as_deref() == Some(project.as_str()) && chat_worktree(&project, &s.cwd, s.board_step).is_none()).count();
         let tracked = st.tracked();
         let lock: Option<String> = match (busy_chats, tracked) {
-            (0, 0) => st.closed.first().map(|_| format!("{} is a git repository of its own inside this project, and git would start programs it names. Switch by hand in a terminal.", st.closed.join(", "))),
+            (0, 0) => st.closed.first().map(|_| format!("{} inside this project, and git could start programs named in the settings there. Switch by hand in a terminal.", crate::git::closed_are(&st.closed))),
             (c, 0) => Some(format!("{} working in this project. Switch once {} finished.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if c == 1 { "it has" } else { "they have" })),
             (0, k) => Some(format!("{} committed. Commit first, then switch.", if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),
             (c, k) => Some(format!("{} working in this project and {} committed. Switch once they finish, and commit first.", if c == 1 { "A chat is".to_string() } else { format!("{c} chats are") }, if k == 1 { "1 file isn't".to_string() } else { format!("{k} files aren't") })),

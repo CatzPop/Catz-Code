@@ -181,8 +181,10 @@ fn own_dir(d: &Path) -> Option<PathBuf> {
 /// For a merge or a switch: git may look for changes in every repo inside this one on its way, and no flag stops it. Or it puts other files over the
 /// edits in there, which `look` doesn't see. So not where one is somebody's own.
 pub(crate) fn stay_out(dir: &Path, what: &str) -> Result<(), String> {
-    match links(dir)?.closed.as_slice() { [] => Ok(()), v => Err(format!("{} is a git repository of its own inside this one. A {what} could start programs its settings name, or overwrite edits in it, so do the {what} by hand in a terminal", v.join(", "))) }
+    match links(dir)?.closed.as_slice() { [] => Ok(()), v => Err(format!("{} inside this one. A {what} could start programs named in the settings there, or overwrite edits, so do the {what} by hand in a terminal", closed_are(v))) }
 }
+/// "x is a git repository of its own", for `Links.closed`.
+pub(crate) fn closed_are(v: &[String]) -> String { format!("{} {}", v.join(", "), if v.len() == 1 { "is a git repository of its own" } else { "are git repositories of their own" }) }
 /// Pathspecs that keep a git command to these links, or leave them out.
 pub(crate) fn only(links: &[String]) -> Vec<String> { links.iter().map(|p| format!(":(top,literal){p}")).collect() }
 pub(crate) fn but(links: &[String]) -> Vec<String> { links.iter().map(|p| format!(":(top,exclude,literal){p}")).collect() }
@@ -210,12 +212,21 @@ pub(crate) fn look(dir: &Path, args: &[&str], run: impl Fn(&[&str]) -> Result<St
     }
     if !l.ours.is_empty() {
         let of = |links: &[String]| { let specs = only(links); ask(&[], &std::iter::once("--").chain(specs.iter().map(String::as_str)).collect::<Vec<_>>()) };
-        let theirs = of(&l.ours).unwrap_or_else(|_| l.ours.iter().map(|p| of(std::slice::from_ref(p)).unwrap_or_else(|_| format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0"))).collect());
-        for r in theirs.split_terminator('\0').filter(|r| r.starts_with("1 ")) {
+        for r in at_once_or_each(&l.ours, limit(20), of)?.split_terminator('\0').filter(|r| r.starts_with("1 ")) {
             let Some(c) = changes(r).pop().filter(|c| !kept.contains(&c.path)) else { continue }; // (one in a conflict, or renamed, is in the list already)
             out += &if r.starts_with("1 .M S..U ") { format!("? {}\0", c.path) } else { format!("{r}\0") };
         }
     }
+    Ok(out)
+}
+/// What git says of all these submodules. It fails when it can't read one of them: then one by one, and that one counts as changed. But not once
+/// it took `secs`: then git is slow, not the submodule broken, and asking each would take that long again for every one.
+fn at_once_or_each(links: &[String], secs: u64, of: impl Fn(&[String]) -> Result<String, String>) -> Result<String, String> {
+    let from = std::time::Instant::now();
+    let slow = || from.elapsed().as_secs() >= secs;
+    match of(links) { Err(_) if !slow() => {} r => return r }
+    let mut out = String::new();
+    for p in links { match of(std::slice::from_ref(p)) { r if slow() => return Err(r.err().unwrap_or_else(|| "timed out".into())), Ok(r) => out += &r, Err(_) => out += &format!("1 .M S.M. 160000 160000 160000 0 0 {p}\0") } }
     Ok(out)
 }
 /// The links that `.gitmodules` or the repo's config wants left out of every list (`ignore = all`). Only for what is shown.
@@ -1015,6 +1026,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A submodule git can't read counts as changed; when git is only slow, none does, and it isn't asked once more for each.
+    #[test]
+    fn slow_submodules_arent_asked_one_by_one() {
+        let (links, calls) = (["a", "b", "c"].map(String::from), std::cell::Cell::new(0));
+        let of = |v: &[String]| { calls.set(calls.get() + 1); if v.iter().any(|p| p == "b") { Err("timed out".to_string()) } else { Ok(format!("ok {}\0", v.join(" "))) } };
+        assert_eq!(at_once_or_each(&links, 600, of).unwrap(), "ok a\x001 .M S.M. 160000 160000 160000 0 0 b\0ok c\0"); assert_eq!(calls.take(), 4);
+        assert_eq!(at_once_or_each(&links, 0, of), Err("timed out".into())); assert_eq!(calls.take(), 1);
+        assert_eq!(at_once_or_each(&links[..1], 0, of).unwrap(), "ok a\0", "slow, but it answered");
+    }
+
     /// Somebody's repo in an ignored folder, and another branch with ordinary files there: git would write over the edits in it.
     #[test]
     fn a_nested_repos_edits_arent_overwritten() {
@@ -1024,7 +1045,8 @@ mod tests {
         by_hand(&dir, &["add", "."]); by_hand(&dir, &["commit", "-qm", "files"]); by_hand(&dir, &["switch", "-q", "main"]);
         nested_trap(&dir, "got");
         std::fs::write(dir.join(".gitignore"), "got/\n").unwrap(); by_hand(&dir, &["add", ".gitignore"]); by_hand(&dir, &["commit", "-qm", "ignored"]);
-        for r in [switch(&d, "files", false), merge_branch(&d, "files", "main", "main", false).map(|_| ())] { assert!(r.unwrap_err().contains("got"), "it says which folder"); }
+        for r in [switch(&d, "files", false), merge_branch(&d, "files", "main", "main", false).map(|_| ())] { assert!(r.unwrap_err().starts_with("got is a git repository of its own inside"), "it says which folder"); }
+        assert_eq!(closed_are(&["a".into(), "b".into()]), "a, b are git repositories of their own");
         assert_eq!(std::fs::read_to_string(dir.join("got/b.rs")).unwrap(), "two\n");
         let _ = std::fs::remove_dir_all(&base);
     }
