@@ -383,9 +383,27 @@ impl<T> std::ops::DerefMut for BoardGuard<'_, T> { fn deref_mut(&mut self) -> &m
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stuck { /** the state thread: no board is looked at */ Look, /** the job worker: no chat starts, no check's result counts */ Job }
 
-fn stuck_words(what: Stuck, mins: u32) -> String {
-    let why = match what { Stuck::Look => "the dashboard's look at them hasn't come back, so what you see here is old and no step starts", Stuck::Job => "one job (a chat's start, a merge or a check's result) isn't finished, and the next ones wait for it" };
-    format!("The boards have stood still for {mins} min: {why}. Running chats go on. If it stays like this, restart the dashboard from the tray.")
+/// `merging` = the job is a finished step's merge, `git` = the Git pane commits, merges or pulls. Git ends with the app, so a restart would leave
+/// either half-done: a slow hook of the repo takes minutes and is no hang.
+fn stuck_words(what: Stuck, mins: u32, merging: bool, git: bool) -> String {
+    let why = match what {
+        Stuck::Look => "the dashboard's look at them hasn't come back, so what you see here is old and no step starts",
+        Stuck::Job if merging => "git is still merging a finished step's branch (a git hook may be running), and all else waits for it, also messages you send",
+        Stuck::Job => "one job (a chat's start or a check's result) isn't finished, and the next ones wait for it, also messages you send",
+    };
+    let then = if merging || git { "Don't restart the dashboard while git is at work: that would cut it off halfway." } else { "If it stays like this, restart the dashboard from the tray." };
+    format!("The boards have stood still for {mins} min: {why}. Running chats go on. {then}")
+}
+
+/// A message on its way: its box (draft key), text, images.
+type Outgoing = (String, String, Vec<crate::attach::Image>);
+/// The messages that wait for the job worker. Each is taken once: by its job, or by quitting, which keeps it for the next start.
+#[derive(Default)]
+struct Outbox { next: AtomicU64, list: Mutex<Vec<(u64, Outgoing)>> }
+impl Outbox {
+    fn put(&self, m: Outgoing) -> u64 { let n = self.next.fetch_add(1, Ordering::Relaxed); self.list.lock().unwrap().push((n, m)); n }
+    fn take(&self, n: u64) -> Option<Outgoing> { let mut l = self.list.lock().unwrap(); let i = l.iter().position(|x| x.0 == n)?; Some(l.remove(i).1) }
+    fn rest(&self) -> Vec<Outgoing> { std::mem::take(&mut *self.list.lock().unwrap()).into_iter().map(|x| x.1).collect() }
 }
 
 /// Counts how many looks in a row, one every `WATCH_SECS`, found the same beat of the state thread and the same job running. (Looks, not the
@@ -520,6 +538,9 @@ pub struct Backend {
     job_beat: AtomicU64,
     /// The boards stand still: what hangs, for how many minutes. Not in the snapshot: the thread that makes it may be the one that hangs.
     stuck: Mutex<Option<(Stuck, u32)>>,
+    /// The job worker merges a finished step's branch right now.
+    merging: AtomicBool,
+    outbox: Outbox,
     /// "Start now anyway": the limit pause is ignored until this time (ms).
     board_override: AtomicU64,
     /// Little memory left, at the last look at the boards (`board_auto_tick`). One answer for all of them.
@@ -635,7 +656,7 @@ impl Backend {
             boards: Mutex::new(Default::default()),
             board_auto: Mutex::new(board_auto_from(&auto)),
             board_mem: BoardLock::new(board_mem_from(&checks, &auto)),
-            look_beat: AtomicU64::new(0), job_beat: AtomicU64::new(0), stuck: Mutex::new(None),
+            look_beat: AtomicU64::new(0), job_beat: AtomicU64::new(0), stuck: Mutex::new(None), merging: AtomicBool::new(false), outbox: Default::default(),
             board_override: AtomicU64::new(0),
             low_mem: Mutex::new(None),
             mem_ask: Mutex::new(if cfg!(test) { |_| None } else { crate::board::LowMem::now }),
@@ -678,7 +699,7 @@ impl Backend {
                 if now == was { continue; }
                 if let Some((what, mins)) = now.filter(|n| was.is_none_or(|w| w.0 != n.0)) {
                     eprintln!("the boards stand still: {what:?} hangs for {mins} min, at unix {}", (now_ms() / 1000.0) as u64);
-                    b.toast(stuck_words(what, mins), true);
+                    b.toast(format!("The boards have stood still for {mins} min; the board says why"), true);
                 }
                 b.wake();
             }
@@ -862,7 +883,12 @@ impl Backend {
     }
 
     /// The boards have stood still for some minutes: why, in words, for the board and the phone.
-    pub fn stuck_note(&self) -> Option<String> { self.stuck.lock().unwrap().map(|(what, mins)| stuck_words(what, mins)) }
+    pub fn stuck_note(&self) -> Option<String> {
+        let (what, mins) = (*self.stuck.lock().unwrap())?;
+        Some(stuck_words(what, mins, self.merging.load(Ordering::Relaxed), self.git_busy.lock().unwrap().values().any(|g| ["Committing…", "Merging…", "Pulling…"].contains(&g.0))))
+    }
+    /// `--demo board-stuck` / `board-stuck-git`, and `CATZ_DEMO_STUCK` for the phone page: the note with nothing wrong.
+    pub fn demo_stuck(&self, git: bool) { self.merging.store(git, Ordering::Relaxed); *self.stuck.lock().unwrap() = Some((if git { Stuck::Job } else { Stuck::Look }, 4)); }
 
     /// Window shown, or the phone page asked for something in the last minute.
     pub fn fast_poll(&self) -> bool {
@@ -1005,7 +1031,11 @@ impl Backend {
         self.quitting.store(true, Ordering::Relaxed);
         let index = crate::search::quit(); // the search thread saves its index while the rest here goes on
         // First: a message you sent just before may still wait behind another job, and what it saves is flushed below.
-        if !flush_jobs(&self.jobs, JOBS_WAIT) { eprintln!("quit: the action worker was still busy after {JOBS_WAIT:?}; a message waiting behind it is not sent"); }
+        if !flush_jobs(&self.jobs, JOBS_WAIT) {
+            let left = self.outbox.rest();
+            eprintln!("quit: the action worker was still busy after {JOBS_WAIT:?}; {} messages waited behind it, the next start puts them back in their boxes", left.len());
+            if !PASSIVE.load(Ordering::Relaxed) { for (key, text, images) in &left { chats::keep_unsent(&crate::chathost::hosts_dir(), key, text, images); } }
+        }
         chat_meta_flush();
         // Before `stop_all`: a chat that ends has no outbox to ask any more.
         if !self.chats.flush(Duration::from_secs(1)) { eprintln!("quit: a chat's queue was still being saved after 1 s"); }
@@ -1042,7 +1072,23 @@ mod tests {
         let job: Vec<_> = (0..20).map(|i| w.see(200 + i, 5)).collect();
         assert!(job[17].is_none() && job[18] == Some((Stuck::Job, 3)), "{job:?}");
         assert_eq!(w.see(300, 7), None, "the next job runs");
-        for what in [Stuck::Look, Stuck::Job] { let t = super::stuck_words(what, 3); assert!(t.starts_with("The boards have stood still for 3 min") && t.contains("restart"), "{t}"); }
+        for what in [Stuck::Look, Stuck::Job] { for (merging, git) in [(false, false), (true, false), (false, true)] {
+            let t = super::stuck_words(what, 3, merging, git);
+            assert!(t.starts_with("The boards have stood still for 3 min") && t.contains("restart the dashboard from the tray") != (merging || git) && t.contains("Don't restart") == (merging || git), "{t}");
+            assert_eq!(t.contains("a git hook may be running"), merging && what == Stuck::Job, "{t}");
+        } }
+    }
+
+    /// A message that waits for a hung job is either sent or kept at quit, never both and never neither.
+    #[test]
+    fn a_waiting_message_is_taken_once() {
+        let o = super::Outbox::default();
+        let m = |t: &str| ("s1".to_string(), t.to_string(), vec![]);
+        let ids = ["one", "two", "three"].map(|t| o.put(m(t)));
+        assert_eq!(o.take(ids[1]).unwrap().1, "two");
+        assert!(o.take(ids[1]).is_none());
+        assert_eq!(o.rest().iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["one", "three"], "in the order they were written");
+        assert!(o.take(ids[0]).is_none() && o.rest().is_empty(), "its job comes too late");
     }
 
     /// Waiting files are written in order, each once with its latest value, and `flush` also waits for the one being written.

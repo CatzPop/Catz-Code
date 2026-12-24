@@ -75,6 +75,8 @@ fn run_in(mut c: Command, project: &str, cmd: &str, timeout: Duration, cancel: &
     let mut child = match c.spawn() { Ok(c) => c, Err(e) => return fail(format!("could not start the check: {e}")) };
     #[cfg(windows)]
     crate::util::adopt_child(&child);
+    #[cfg(windows)]
+    let family = crate::util::Family::of(&child);
     let Some(out) = child.stdout.take() else { let _ = child.kill(); return fail("no output pipe".into()); };
     let (mut tail, mut files) = (VecDeque::<String>::new(), Vec::<String>::new());
     let mut warning = false;
@@ -88,16 +90,25 @@ fn run_in(mut c: Command, project: &str, cmd: &str, timeout: Duration, cancel: &
         tail.push_back(line);
     };
     let deadline = Instant::now() + timeout;
-    let mut stopped = false;
+    let (mut stopped, mut gone) = (false, true);
+    // (First the tree: a process begun before the family was made is only in there.)
+    let kill = |c: &mut std::process::Child| {
+        let dead = kill_tree(c);
+        #[cfg(windows)]
+        { gone = family.as_ref().map_or(dead, |f| f.end(crate::util::GONE_WAIT) && dead); }
+        #[cfg(not(windows))]
+        { gone = dead; }
+    };
     let mut part: Vec<u8> = vec![]; // a line whose end hasn't come yet
     let (status, whole) = crate::util::drain_child(&mut child, vec![Box::new(out)],
-        || { stopped = cancel.load(std::sync::atomic::Ordering::Relaxed); stopped || Instant::now() >= deadline }, kill_tree,
+        || { stopped = cancel.load(std::sync::atomic::Ordering::Relaxed); stopped || Instant::now() >= deadline }, kill,
         |_, bytes| for piece in bytes.split_inclusive(|b| *b == b'\n') {
             part.extend_from_slice(piece);
             if piece.ends_with(b"\n") { take(&part); part.clear(); }
         });
     if !part.is_empty() { take(&part); }
     if !whole { take(b"[the rest of the output couldn't be read]"); }
+    if !gone { eprintln!("a stopped check left processes running: {cmd}"); take(LEFT_RUNNING.as_bytes()); }
     let tail = tail.into_iter().collect::<Vec<_>>().join("\n");
     if stopped { return None; }
     let outcome = match status { Some(st) => { let code = st.code().unwrap_or(-1); cant_run(cmd, code, &tail).map_or(Outcome::Exited(code), Outcome::NotStarted) } None => Outcome::TimedOut };
@@ -193,21 +204,25 @@ fn shell(cmd: &str) -> Command {
 #[cfg(not(windows))]
 fn shell(cmd: &str) -> Command { let mut c = Command::new("sh"); c.arg("-c").arg(format!("({cmd}) 2>&1")); c }
 
+/// The last line of a stopped check's output when some of its processes wouldn't end.
+const LEFT_RUNNING: &str = "[the check was stopped, but some of its processes are still running]";
+
 /// How long `taskkill` gets for a check's process tree: many seconds on a busy PC.
 #[cfg(windows)]
 const TREE_WAIT: Duration = Duration::from_secs(60);
+/// Whether the shell itself is gone.
 #[cfg(windows)]
-fn kill_tree(child: &mut std::process::Child) {
+fn kill_tree(child: &mut std::process::Child) -> bool {
     use std::os::windows::process::CommandExt;
     // `child.kill()` would leave cargo & co. running under cmd.exe.
     // (Every wait here has an end: the check's time limit is over, and nothing may hold its thread any longer.)
     if let Ok(mut t) = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(crate::util::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         && !crate::util::wait_at_most(&mut t, TREE_WAIT) { let _ = t.kill(); }
     let _ = child.kill();
-    crate::util::wait_at_most(child, crate::util::GONE_WAIT);
+    crate::util::wait_at_most(child, crate::util::GONE_WAIT)
 }
 #[cfg(not(windows))]
-fn kill_tree(child: &mut std::process::Child) { let _ = child.kill(); let _ = child.wait(); }
+fn kill_tree(child: &mut std::process::Child) -> bool { let _ = child.kill(); child.wait().is_ok() }
 
 /// cmd.exe doesn't expand `~`: replace a word starting with `~/` or `~\` (or a lone `~`) by the home folder, with `\` (quoted when it has spaces).
 pub fn expand_tilde(cmd: &str, home: &str) -> String {
@@ -1156,6 +1171,20 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         let r = run(&d, "echo begun& cmd /c start /b ping -n 600 127.0.0.1& ping -n 600 127.0.0.1 > nul", Duration::from_secs(3));
         assert!(r.outcome == Outcome::TimedOut && r.tail.starts_with("begun"), "{r:?}");
         assert!(t.elapsed() < STOPPED_BY, "{:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What the check started goes with it, also what `taskkill /T` can't find: left alone it would build on beside the next run.
+    #[cfg(windows)]
+    #[test]
+    fn the_limit_ends_what_the_check_left_behind() {
+        let d = tmp();
+        let r = run(&d, "cmd /c start /b ping -n 600 127.0.0.1 > left.txt& ping -n 600 127.0.0.1 > nul", Duration::from_secs(3));
+        assert!(r.outcome == Outcome::TimedOut && !r.tail.contains(LEFT_RUNNING), "{r:?}");
+        // (Its output file can't be removed while it runs.)
+        let left = std::path::Path::new(&d).join("left.txt");
+        assert!(std::fs::metadata(&left).unwrap().len() > 0, "it had begun");
+        std::fs::remove_file(&left).expect("it is gone with the check");
         let _ = std::fs::remove_dir_all(&d);
     }
 

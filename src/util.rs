@@ -509,6 +509,44 @@ pub fn adopt_child(child: &std::process::Child) {
     if job != 0 { unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _); } }
 }
 
+/// A child and all it starts, also what lost its parent by then (`taskkill /T` can't find that). Doesn't end them by itself: `end` does.
+#[cfg(windows)]
+pub struct Family(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl Family {
+    /// Right after the start (and after `adopt_child`: this job goes inside that one): what it has started before that isn't in it.
+    pub fn of(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        unsafe {
+            let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if j.is_null() { return None; }
+            let f = Family(j);
+            (AssignProcessToJobObject(j, child.as_raw_handle() as _) != 0).then_some(f)
+        }
+    }
+    /// How many of them run. None = Windows doesn't say.
+    fn alive(&self) -> Option<u32> {
+        use windows_sys::Win32::System::JobObjects::*;
+        unsafe {
+            let mut i: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            (QueryInformationJobObject(self.0, JobObjectBasicAccountingInformation, &mut i as *mut _ as *mut _, std::mem::size_of_val(&i) as u32, std::ptr::null_mut()) != 0).then_some(i.ActiveProcesses)
+        }
+    }
+    /// End them all and wait until they are gone, `most` at the longest. Whether they are.
+    pub fn end(&self, most: std::time::Duration) -> bool {
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1); }
+        let until = std::time::Instant::now() + most;
+        loop {
+            match self.alive() { Some(0) => return true, None => return false, _ => {} }
+            if std::time::Instant::now() >= until { return false; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Family { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
+
 pub fn new_uuid() -> String { uuid::Uuid::new_v4().to_string() }
 
 #[link(name = "kernel32")]
@@ -769,19 +807,26 @@ pub(crate) mod tests_pipe {
     #[test]
     fn a_wait_ends_at_its_limit() {
         let mut c = cmd("ping -n 600 127.0.0.1 > nul").spawn().unwrap();
+        let all = Family::of(&c).unwrap();
         let t = Instant::now();
         assert!(!wait_at_most(&mut c, Duration::from_millis(300)) && t.elapsed() >= Duration::from_millis(300));
         c.kill().unwrap();
         assert!(wait_at_most(&mut c, Duration::from_secs(120)));
+        assert!(all.end(Duration::from_secs(120)), "its ping, which would keep the output of `cargo test | ...` open for ten minutes");
     }
 
     /// What a command leaves running with its pipes open neither holds up the answer nor spoils it.
     #[test]
     fn a_process_left_behind_does_not_hold_the_answer_up() {
+        // (It goes on for ten minutes, or until the file is gone: it holds the output of the test run open too.)
+        let f = std::env::temp_dir().join(format!("catz-left-{}.txt", new_uuid()));
+        fs::write(&f, "").unwrap();
         let t = Instant::now();
-        let (ok, out, _) = run_timeout(cmd("echo the answer& start /b ping -n 600 127.0.0.1"), None, 900).unwrap();
+        let (ok, out, _) = run_timeout(cmd(&format!("echo the answer& start /b cmd /c for /l %i in (1,1,600) do @if exist {} ping -n 2 127.0.0.1", f.display())), None, 900).unwrap();
+        let took = t.elapsed();
+        let _ = fs::remove_file(&f);
         assert!(ok && out.starts_with(b"the answer\r\n"), "{ok} {:?}", String::from_utf8_lossy(&out));
-        assert!(t.elapsed() < Duration::from_secs(300), "{:?}", t.elapsed());
+        assert!(took < Duration::from_secs(300), "{took:?}");
     }
 }
 

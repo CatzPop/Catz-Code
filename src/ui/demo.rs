@@ -64,7 +64,8 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
 
 /// `--demo board`: sample boards for `--shot --view board` (never touches real files). The first project gets a staged
 /// board with every problem state; `board-plain` = one without stages (folds), `board-bad` = a file that doesn't parse,
-/// `board-none` = no boards at all, `board-memory` = the first one while Windows is low on memory instead of the limit pause.
+/// `board-none` = no boards at all, `board-memory` = the first one while Windows is low on memory instead of the limit pause,
+/// `board-stuck` / `board-stuck-git` = the first one with the note that nothing moves (`Backend::demo_stuck`).
 pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     use crate::board::{parse, Task, TaskState as T};
     snap.boards.clear();
@@ -72,7 +73,7 @@ pub(super) fn demo_board(snap: &mut Snapshot, which: &str) {
     snap.board_unverified.clear();
     if which == "board-none" { return; }
     let Some(p) = snap.projects.first().map(|p| p.path.clone()) else { return };
-    let (full, memory) = (matches!(which, "board" | "board-memory"), which == "board-memory");
+    let (full, memory) = (matches!(which, "board" | "board-memory" | "board-stuck" | "board-stuck-git"), which == "board-memory");
     let raw = match which {
         "board-plain" => "# Board: Website relaunch\nMove the site to the new design.\n\n## [x] 1. Audit the old pages\nList every page and what links to it.\n\n## [x] 2. New layout and navigation\nHeader, footer, mobile menu.\n\n## [x] 3. Port the blog\nMarkdown posts with the old URLs kept.\n\n## [~] 4. Contact form that sends mail and survives a spam wave\nServer-side checks and a rate limit.\n\n## [ ] 5. Image pipeline\nResize on build, lazy-load.\n\n## [ ] 6. Redirects from the old URLs\nEvery old link keeps working.\n\n## [ ] 7. Launch checklist\nDNS, analytics, a rollback plan.\n",
         "board-bad" => "# Board: Space shooter\n\n## [x] 1. Project setup\nCreate the crate, a window and a game loop.\n\n## [ ] 2. Player ship\nWASD movement, screen bounds.\n\n## [ ] 2. Shooting\nSpace fires bullets.\n\n## [?] 3. Enemies\nWaves.\n",

@@ -309,6 +309,8 @@ pub fn selftest(b: Arc<Backend>) -> bool {
     println!("tailscale link would be: {}", tailscale_url(PORT, "<key>").unwrap_or_else(|| "(tailscale off)".into()));
     // PHONE_HOLD=<secs>: keep serving on 127.0.0.1 afterwards so the page can be looked at in a browser.
     if let Some(secs) = std::env::var("PHONE_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
+        // CATZ_DEMO_STUCK=1|git: with the note that the boards stand still.
+        if let Ok(v) = std::env::var("CATZ_DEMO_STUCK") { b2.demo_stuck(v == "git"); }
         println!("serving http://127.0.0.1:{port}/?t={t} for {secs}s");
         std::thread::sleep(Duration::from_secs(secs.min(600)));
     }

@@ -45,7 +45,7 @@ const CLEAN_KEPT: Duration = Duration::from_secs(3 * 86400);
 
 /// Run a check that failed in `project` once more on a clean copy of the last commit, when `loose` holds a step that can be judged there
 /// (blocks for as long as a whole build takes: the check's thread only).
-pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResult, loose: &LooseBy, limit: Duration, cancel: &std::sync::atomic::AtomicBool) -> Clean {
+pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResult, loose: &LooseBy, limit: Duration, cancel: &std::sync::atomic::AtomicBool, turn: &dyn Fn(bool)) -> Clean {
     let mut others: Vec<&str> = loose.values().filter(|l| l.clean_tells()).flat_map(|l| &l.others).map(String::as_str).collect();
     if others.is_empty() || !crate::gate::clean_worth(r, command, project) { return Clean::No; }
     others.sort(); others.dedup();
@@ -53,7 +53,10 @@ pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResu
     let lock = crate::worktree::clean_lock(root);
     /// The last clean run of each project: when it ended, its command and commit, the result.
     static LAST: Mutex<Option<HashMap<String, (std::time::Instant, String, String, crate::gate::CheckResult)>>> = Mutex::new(None);
+    /// Until when the check that has each project's clean copy may take: past that its thread hangs, and so does whoever waits for it.
+    static HELD: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
     let asked = std::time::Instant::now();
+    let mut said = asked;
     // (Another check may hold it for as long as a whole build: "Stop check" works meanwhile.)
     let _held = loop {
         match lock.try_lock() {
@@ -62,7 +65,13 @@ pub(super) fn clean_run(project: &str, command: &str, r: &crate::gate::CheckResu
             Err(std::sync::TryLockError::WouldBlock) if cancel.load(Ordering::Relaxed) => return Clean::Stopped,
             Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(200)),
         }
+        if said.elapsed() >= Duration::from_secs(5) {
+            said = std::time::Instant::now();
+            if HELD.lock().unwrap().as_ref().and_then(|h| h.get(project)).is_none_or(|t| said < *t) { turn(false); }
+        }
     };
+    HELD.lock().unwrap().get_or_insert_default().insert(project.to_string(), std::time::Instant::now() + limit + Duration::from_secs(crate::board::LOST_GRACE_SECS));
+    turn(true);
     let Ok((dir, sha)) = crate::worktree::clean_copy(root) else { return Clean::No };
     // Several steps failed at once and waited here for each other: the same command on the same commit stands for all of them.
     let same = LAST.lock().unwrap().get_or_insert_default().get(project).filter(|l| l.0 >= asked && l.1 == command && l.2 == sha).map(|l| l.3.clone());
@@ -582,7 +591,7 @@ impl Backend {
         let (mut gates_changed, mut queue_changed) = (false, false);
         // Shared runs that are well past their usual time (told once): (project, minutes so far, usual seconds).
         let mut slow: Vec<(String, u64, u32)> = vec![];
-        // Shared runs that never reported back (`reclaim_lost_run`): (project, their steps, those steps as written).
+        // Checks that never reported back (`reclaim_lost_run`, `reclaim_lost_solos`): (project, their steps, those steps as written).
         let mut lost: Vec<(String, Vec<u32>, String)> = vec![];
         // Stages that just finished: (project, stage index), for their wrap-up notes.
         let mut wrap_asks: Vec<(String, usize)> = vec![];
@@ -653,6 +662,10 @@ impl Backend {
                     if b.step(id).is_some_and(|s| s.worktree) || judge { m.gate_begin(id, &crate::board::GateCtx { effort: None, model: None, files: None, command: "" }, now); gate_work.push(GateWork::Check { project: path.clone(), id, command: String::new() }); }
                     else { m.gate_reset(id); }
                 }
+            }
+            if b.errors.is_empty() {
+                let gone = m.reclaim_lost_solos(now);
+                if !gone.is_empty() { let names = gone.iter().map(|i| b.step_ref(*i)).collect::<Vec<_>>().join(", "); lost.push((path.clone(), gone, names)); }
             }
             if b.shared_checks && b.errors.is_empty() {
                 // Checks a restart cut short go back in the queue; then the next run, when none is under way.
@@ -835,7 +848,9 @@ impl Backend {
                                 let Some(loose) = me.upgrade().map(|b| b.board_loose(&project, &[id], &dir)) else { return };
                                 let more = limit.max(crate::gate::CLEAN_TIMEOUT);
                                 if loose.values().any(|l| l.clean_tells()) { clock(more); }
-                                clean = Some(clean_run(&project, &command, &r, &loose, more, &cancel));
+                                // (Its time counts from when the copy is its own; while it waits for that, it isn't lost.)
+                                let turn = |own: bool| if own { clock(more) } else if let Some(b) = me.upgrade() { if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.solo_waiting(id, &cancel); } };
+                                clean = Some(clean_run(&project, &command, &r, &loose, more, &cancel, &turn));
                                 if matches!(clean, Some(Clean::Stopped)) { if let Some(b) = me.upgrade() { stopped(b); } return; }
                                 note = loose.get(&id).and_then(|l| l.note(clean.as_ref().and_then(Clean::failed)));
                             } else { crate::worktree::drop_old_clean(std::path::Path::new(&project), CLEAN_KEPT); }
@@ -884,7 +899,7 @@ impl Backend {
                         // (The run goes on, so its clock starts again: `reclaim_lost_run` would take it for lost, and its time is no guide to the usual one.)
                         let Some(l) = me.upgrade().map(|b| { let l = b.board_loose(&project, &ids, &dir); if l.values().any(|l| l.clean_tells()) { if let Some(x) = b.board_mem.lock().unwrap().get_mut(&project).and_then(|m| m.run.as_mut()).filter(|x| x.seq == run.seq) { x.started = now_ms(); x.limit_secs = more.as_secs() as u32; x.warned = true; } } l }) else { return };
                         loose = l;
-                        clean = clean_run(&project, &run.command, f, &loose, more, &run.cancel);
+                        clean = clean_run(&project, &run.command, f, &loose, more, &run.cancel, &|_| ());
                     } else if r.is_some() { crate::worktree::drop_old_clean(std::path::Path::new(&project), CLEAN_KEPT); }
                     if matches!(clean, Clean::Stopped) { r = None; }
                     let (cleared, rest) = clean_split(&run.steps, &loose, &clean);
@@ -1276,7 +1291,10 @@ impl Backend {
                 // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
                 let blocked = if step.worktree && !merged {
                     // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
-                    match crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done) {
+                    self.merging.store(true, Ordering::Relaxed);
+                    let merge = crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done);
+                    self.merging.store(false, Ordering::Relaxed);
+                    match merge {
                         Ok(crate::worktree::Merged::Conflict(files)) => Some(format!("merging {} into the main tree conflicts in {}; resolve it (in {} or in the main tree), then use \"Re-run check\"",
                             crate::worktree::branch_name(id), files.join(", "), crate::worktree::dir(std::path::Path::new(project), id).display())),
                         Err(e) => Some(format!("merging {} failed: {e}; fix that, then use \"Re-run check\"", crate::worktree::branch_name(id))),
@@ -1945,7 +1963,7 @@ mod tests {
             let r = crate::gate::run(p, check, Duration::from_secs(120));
             assert!(!r.passed(), "{r:?}");
             let loose = LooseBy::from([(1, crate::gate::Loose::of(&uncommitted_in(p), &[], Some(&strs(files))))]);
-            clean_run(p, check, &r, &loose, Duration::from_secs(120), &AtomicBool::new(false))
+            clean_run(p, check, &r, &loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ())
         };
         fs::write(d.join("src/theirs.txt"), "half\n").unwrap();
         assert_eq!(uncommitted_in(p), ["src/theirs.txt"]);
@@ -1957,7 +1975,7 @@ mod tests {
         let c = go(&["src/mine.txt"]);
         assert!(c.failed().is_some_and(|(s, r)| s.len() == 7 && r.code() == Some(1)));
         assert_eq!(fs::read_to_string(d.join("src/theirs.txt")).unwrap(), "half\n", "the other chat's file is untouched");
-        let stop = clean_run(p, "ping -n 600 127.0.0.1 > nul", &crate::gate::run(p, "exit 1", Duration::from_secs(60)), &LooseBy::from([(1, crate::gate::Loose::of(&strs(&["x"]), &[], Some(&[])))]), Duration::from_secs(120), &AtomicBool::new(true));
+        let stop = clean_run(p, "ping -n 600 127.0.0.1 > nul", &crate::gate::run(p, "exit 1", Duration::from_secs(60)), &LooseBy::from([(1, crate::gate::Loose::of(&strs(&["x"]), &[], Some(&[])))]), Duration::from_secs(120), &AtomicBool::new(true), &|_| ());
         assert!(matches!(stop, Clean::Stopped));
         let _ = fs::remove_dir_all(&d);
     }
@@ -1980,7 +1998,7 @@ mod tests {
         let ctx = |f: Option<&'static [String]>| crate::board::GateCtx { effort: None, model: None, files: f, command: check };
         for id in [1, 2] { m.gate_queue(id, &ctx(None), id as f64); }
         let run = m.next_run(&b, 600, 1e3).unwrap();
-        let go = |loose: &LooseBy| { let r = crate::gate::run(p, check, Duration::from_secs(120)); assert!(!r.passed(), "{r:?}"); let c = clean_run(p, check, &r, loose, Duration::from_secs(120), &AtomicBool::new(false)); (r, c) };
+        let go = |loose: &LooseBy| { let r = crate::gate::run(p, check, Duration::from_secs(120)); assert!(!r.passed(), "{r:?}"); let c = clean_run(p, check, &r, loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ()); (r, c) };
         let loose = loose_now();
         let (r, clean) = go(&loose);
         let (cleared, rest) = clean_split(&run.steps, &loose, &clean);
@@ -2020,7 +2038,7 @@ mod tests {
         assert_eq!(r.code(), Some(1), "{r:?}");
         let loose = LooseBy::from([(1, crate::gate::Loose::of(&uncommitted_in(p), &[], Some(&[])))]);
         assert!(loose[&1].clean_tells());
-        assert!(matches!(clean_run(p, ".\\check.cmd", &r, &loose, Duration::from_secs(120), &AtomicBool::new(false)), Clean::No));
+        assert!(matches!(clean_run(p, ".\\check.cmd", &r, &loose, Duration::from_secs(120), &AtomicBool::new(false), &|_| ()), Clean::No));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -2272,6 +2290,11 @@ mod tests {
         // (Once more, as after any time limit; that run is stopped here.)
         until("it is tried again", &|| b.board_check_stop(&hung, &[1]));
         until("and stops", &|| paused(&hung, 1, crate::board::STOPPED));
+
+        // A step's own check whose thread hangs: given up, its step waits for the user.
+        { let mut mem = b.board_mem.lock().unwrap(); let m = mem.get_mut(&one).unwrap(); m.gate_begin(3, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); m.solo_begin(3, 600, now_ms()); m.solo_lose(3); }
+        b.poke();
+        until("the lost check is given up", &|| paused(&one, 3, crate::board::LOST));
 
         // Little memory left: a retry, several starts and the checks wait, a review doesn't. Then the checks run.
         use crate::board::LowMem;

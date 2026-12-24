@@ -1071,6 +1071,7 @@ fn main() -> eframe::Result {
             // --demo [perm|ask] (only with --shot): fake pending cards, subagents and toasts, drawn by the UI only.
             ui_state.demo = args.iter().position(|a| a == "--demo").map(|i| args.get(i + 1).filter(|v| !v.starts_with("--")).cloned().unwrap_or_else(|| "all".into()));
             if ui_state.demo.as_deref() == Some("home-closed") { ui_state.demo_closed(); }
+            if let Some(d @ ("board-stuck" | "board-stuck-git")) = ui_state.demo.as_deref() { b.demo_stuck(d == "board-stuck-git"); }
             // --side-scale <percent> / --side-w <px> (only with --shot): the sidebar's size for the picture (100..180 / 200 and up), whatever ui-prefs say.
             let num = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
             ui_state.set_side(num("--side-scale").map(|p| p / 100.0), num("--side-w"));

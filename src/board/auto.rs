@@ -201,9 +201,8 @@ pub struct AutoMem {
     /// Steps whose dropped result (`gate_outdated`) was a pass, with their gate's `at` then (memory only): nothing is known to be broken, so no other check waits for them.
     ahead: std::collections::HashMap<u32, f64>,
     /// Checks that run on their own (a board without `Checks: shared`), by step: the latest one started (memory only). Only its result
-    /// counts, and one that was replaced or whose gate went is stopped. No time limit takes such a check for lost, on purpose: it ends at its
-    /// own, it holds up no other step's check (but those that wait for memory, `next_solo`), and it may wait for the clean copy as long as other checks build there. (Its thread can't die
-    /// and leave it "running" either: in a release build a panic ends the whole app, and after the restart its check runs again, `restarted_again`.)
+    /// counts, and one that was replaced or whose gate went is stopped. One whose thread hangs is given up (`reclaim_lost_solos`). (That thread
+    /// can't die and leave it "running": in a release build a panic ends the whole app, and after the restart its check runs again, `restarted_again`.)
     solo: std::collections::HashMap<u32, Solo>,
     /// What the chat is told along with the last failed check's output, by step (memory only): the same again for "Fix it" or a retry.
     notes: std::collections::HashMap<u32, String>,
@@ -221,7 +220,7 @@ pub struct AutoMem {
 
 /// A check that runs for one step alone.
 #[derive(Clone, Debug)]
-pub struct Solo { /** ms */ pub started: f64, /** seconds */ pub limit_secs: u32, /** set to stop it */ pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, /** its command passed: nothing left to stop */ pub passed: bool }
+pub struct Solo { /** ms */ pub started: f64, /** seconds */ pub limit_secs: u32, /** set to stop it */ pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, /** its command passed: nothing left to stop */ pub passed: bool, /** as `Run::late` */ late: Option<f64> }
 
 /// The [~] of a started step that is tried again until it is in the file.
 #[derive(Clone, Copy, Debug)]
@@ -284,6 +283,15 @@ pub struct Run {
     pub over: bool,
     /// The user was told it runs longer than usual.
     pub warned: bool,
+    /// The first look that found it past its limit (ms).
+    pub late: Option<f64>,
+}
+
+/// A check is past its limit for longer than its thread needs to stop it and decide (`LOST_GRACE_SECS`). That time counts from the first look that
+/// finds it late (`late`), not from the limit: the PC may have slept through it, and then its thread has only just seen it too.
+fn overstays(late: &mut Option<f64>, started: f64, limit_secs: u32, now: f64) -> bool {
+    if now - started <= limit_secs as f64 * 1000.0 { *late = None; return false; }
+    now - *late.get_or_insert(now) > LOST_GRACE_SECS as f64 * 1000.0
 }
 
 /// How long after a fix prompt went out (or a retry was started) its chat is given to show up as working.
@@ -300,9 +308,9 @@ pub const RESTART_DONE_MS: f64 = 24.0 * 3600e3;
 pub const RESTART_TRIES: u32 = 2;
 /// Why the steps of a run the user stopped are paused.
 pub const STOPPED: &str = "you stopped its check; use \"Re-run check\" to run it again";
-/// A shared run that never gave a result (`AutoMem::reclaim_lost_run`).
+/// A check that never gave a result (`AutoMem::reclaim_lost_run`, `reclaim_lost_solos`).
 pub const LOST: &str = "its check never reported back; use \"Re-run check\" to run it again";
-/// How long past its time limit a shared run may hold the slot before it counts as lost (seconds).
+/// How long past its time limit a check may take before it counts as lost (seconds).
 pub const LOST_GRACE_SECS: u64 = 600;
 
 impl AutoMem {
@@ -696,7 +704,7 @@ impl AutoMem {
         let steps: Vec<(u32, f64)> = if alone(head) { vec![queued[0]] } else { queued.into_iter().filter(|(id, _)| !alone(*id) && self.gates[id].command == command).collect() };
         self.run_seq += 1;
         for (id, _) in &steps { if let Some(g) = self.gates.get_mut(id) { g.phase = CheckPhase::Running; g.at = now; } self.ran.insert(*id, self.run_seq); self.check_began(*id, now); }
-        let run = Run { seq: self.run_seq, steps, command, started: now, limit_secs, cancel: Default::default(), over: false, warned: false };
+        let run = Run { seq: self.run_seq, steps, command, started: now, limit_secs, cancel: Default::default(), over: false, warned: false, late: None };
         self.run = Some(run.clone());
         Some(run)
     }
@@ -724,7 +732,8 @@ impl AutoMem {
     /// `Checks: shared`: a run still holding the slot `LOST_GRACE_SECS` past its time limit has lost its thread (the command is stopped at
     /// the limit and deciding takes a minute or two): its steps wait for the user ("Re-run check") and the slot is free. Their ids.
     pub fn reclaim_lost_run(&mut self, now: f64) -> Vec<u32> {
-        let Some(r) = self.run.as_ref().filter(|r| now - r.started > (r.limit_secs as u64 + LOST_GRACE_SECS) as f64 * 1000.0) else { return vec![] };
+        if !self.run.as_mut().is_some_and(|r| overstays(&mut r.late, r.started, r.limit_secs, now)) { return vec![]; }
+        let Some(r) = self.run.as_ref() else { return vec![] };
         r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let seq = r.seq;
         let ids: Vec<u32> = r.steps.iter().map(|s| s.0).filter(|id| self.run_covers(seq, *id)).collect();
@@ -732,6 +741,21 @@ impl AutoMem {
         self.run_end(seq, None);
         ids
     }
+    /// The same for the checks that run for one step each: such a step would show as running for good, and with little memory the checks
+    /// behind it would wait as long (`next_solo`). One that waits for the clean copy says so meanwhile (`solo_waiting`).
+    pub fn reclaim_lost_solos(&mut self, now: f64) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.solo.iter_mut().filter_map(|(id, s)| overstays(&mut s.late, s.started, s.limit_secs, now).then_some(*id)).collect();
+        ids.sort();
+        for id in &ids { self.solo_drop(*id); }
+        ids.retain(|id| self.gates.get(id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing)));
+        for id in &ids { self.gate_pause(*id, LOST, now); }
+        ids
+    }
+    /// Its thread is alive: it waits for another check that uses the clean copy.
+    pub fn solo_waiting(&mut self, id: u32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) { if self.solo_is(id, cancel) && let Some(s) = self.solo.get_mut(&id) { s.late = None; } }
+    /// Test: the check of step `id` alone is long over its time and its thread has said nothing since.
+    #[cfg(test)]
+    pub fn solo_lose(&mut self, id: u32) { if let Some(s) = self.solo.get_mut(&id) { s.started = 1.0; s.late = Some(1.0); } }
     /// A shared run failed and the failure isn't step `id`'s to deal with: it waits for the steps that got it, then is checked again.
     pub fn gate_wait(&mut self, id: u32, result: crate::gate::CheckResult, now: f64) {
         if let Some(g) = self.gates.get_mut(&id).filter(|g| g.phase == CheckPhase::Running) { g.phase = CheckPhase::Waiting; g.result = Some(result); g.attempt.restarts = 0; g.at = now; }
@@ -740,7 +764,7 @@ impl AutoMem {
     pub fn solo_begin(&mut self, id: u32, limit_secs: u32, now: f64) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.solo_drop(id);
         let cancel = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
-        self.solo.insert(id, Solo { started: now, limit_secs, cancel: cancel.clone(), passed: false });
+        self.solo.insert(id, Solo { started: now, limit_secs, cancel: cancel.clone(), passed: false, late: None });
         cancel
     }
     fn solo_drop(&mut self, id: u32) { if let Some(s) = self.solo.remove(&id) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
@@ -1391,13 +1415,37 @@ mod shared_tests {
         m.gate_queue(2, &ctx("cargo test"), 20.0);
         let r = m.next_run(&b, 1500, 100.0).unwrap();
         let limit_ms = (1500 + LOST_GRACE_SECS) as f64 * 1000.0;
-        assert!(m.reclaim_lost_run(100.0 + limit_ms - 1.0).is_empty() && m.run.is_some(), "not before its limit and the grace");
+        assert!([100.0 + 1500.0 * 1000.0, 101.0 + 1500.0 * 1000.0, 100.0 + limit_ms].iter().all(|t| m.reclaim_lost_run(*t).is_empty()) && m.run.is_some(), "not before its limit and the grace");
         m.gate_queue(3, &ctx("cargo test"), 30.0);
-        assert_eq!(m.reclaim_lost_run(100.0 + limit_ms + 1.0), vec![1, 2]);
+        assert!(m.clone().run.is_some_and(|mut r| { r.late = None; !overstays(&mut r.late, r.started, r.limit_secs, 9e9) }), "the PC slept: its thread sees the limit only now too");
+        assert_eq!(m.reclaim_lost_run(102.0 + limit_ms), vec![1, 2]);
         assert!(m.run.is_none() && r.cancel.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!([1, 2, 3].map(|id| phase(&m, id)), [CheckPhase::Paused(LOST.into()), CheckPhase::Paused(LOST.into()), CheckPhase::Queued]);
         assert_eq!(m.next_run(&b, 1500, 200.0e6).unwrap().steps, vec![(3, 30.0)], "the next one runs");
         assert!(m.reclaim_lost_run(201.0e6).is_empty());
+    }
+
+    /// A step's own check whose thread hangs: with little memory it held up every check behind it, and its step showed as running for good.
+    #[test]
+    fn a_steps_own_check_that_never_reports_back_is_given_up_too() {
+        let b = parse("# Board: t\nCheck: cargo test\n\n# Stage 1: a\n## [~] 1. one\nFiles: a.rs\n\n## [~] 2. two\nFiles: b.rs\n\n## [~] 3. three\nFiles: c.rs\n");
+        let (none, grace) = (std::collections::HashMap::new(), LOST_GRACE_SECS as f64 * 1000.0);
+        let mut m = AutoMem { low_mem: true, ..Default::default() };
+        for id in [1, 2] { assert!(!m.solo_ask(id, &ctx("cargo test"), id as f64)); }
+        m.low_mem = false;
+        assert_eq!(m.next_solo(&b, &none, 1e3).unwrap().0, 1);
+        let own = m.solo_begin(1, 600, 1e3);
+        // Its limit is over at 601 s. The PC slept until 9000 s: nobody looked meanwhile, so its thread gets its time from the first look on.
+        assert!(m.reclaim_lost_solos(600e3).is_empty() && m.reclaim_lost_solos(9000e3).is_empty() && m.reclaim_lost_solos(9000e3 + grace).is_empty());
+        // It goes on with its second run: the clock starts again, and so does this.
+        m.solo_limit(1, &own, 600, 9000e3 + grace);
+        assert!(m.reclaim_lost_solos(9001e3 + grace).is_empty() && m.reclaim_lost_solos(9700e3 + grace).is_empty() && m.reclaim_lost_solos(9700e3 + 2.0 * grace).is_empty());
+        assert!(m.next_solo(&b, &none, 9700e3 + 2.0 * grace).is_none(), "it still holds up the other one");
+        assert_eq!(m.reclaim_lost_solos(9701e3 + 2.0 * grace), vec![1]);
+        assert!(phase(&m, 1) == CheckPhase::Paused(LOST.into()) && own.load(std::sync::atomic::Ordering::Relaxed) && m.solo_running().is_empty());
+        assert!(!m.solo_passed(1, &own) && !m.solo_end(1, &own), "it comes back after all: its result is nobody's");
+        assert_eq!(m.next_solo(&b, &none, 9702e3 + 2.0 * grace).unwrap().0, 2, "the next one runs");
+        assert!(m.reclaim_lost_solos(9703e3 + 2.0 * grace).is_empty());
     }
 
     #[test]

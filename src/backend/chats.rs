@@ -39,7 +39,7 @@ fn unsent_note(name: &str, u: &Unsent, lost: usize) -> String {
 }
 /// Quitting: keep a message that was not sent for the next start, which puts it back in message box `key` (`dead_queues`, `hand_back`).
 /// Saved like the queue of a host that is gone, under an id of its own.
-fn keep_unsent(dir: &std::path::Path, key: &str, text: &str, images: &[crate::attach::Image]) {
+pub(super) fn keep_unsent(dir: &std::path::Path, key: &str, text: &str, images: &[crate::attach::Image]) {
     let _ = fs::create_dir_all(dir);
     crate::chat::write_queue(dir, &new_uuid(), &Unsent { session_id: key.into(), queue: vec![crate::attach::content(text, images)], sending: vec![] });
 }
@@ -885,8 +885,10 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     fn chat_send_job(&self, session_id: Option<&str>, text: &str, images: Vec<crate::attach::Image>, cwd: Option<&str>, mode: Option<String>, model: Option<String>, add_dirs: Vec<String>, effort: Option<String>, area: String, terminal: bool, draft_key: &str, aside: bool) {
         if session_id.is_some_and(|i| self.demo_chat(i)) || cwd.is_some_and(|c| c.starts_with(r"C:\demo\")) { return; }
-        let (sid, orig, cwd, key) = (session_id.map(String::from), text.to_string(), cwd.map(String::from), draft_key.to_string());
+        let (sid, cwd) = (session_id.map(String::from), cwd.map(String::from));
+        let n = self.outbox.put((draft_key.to_string(), text.to_string(), images));
         self.job(move |b| {
+          let Some((key, orig, images)) = b.outbox.take(n) else { return }; // (kept for the next start: the app is quitting)
           // Quitting: no Claude is started any more (it can take longer than the app waits, and "stop chats" would end it at once).
           let ready = || sid.as_deref().and_then(|i| Some((i, b.chats.get(i)?))).is_some_and(|(i, c)| { let alive = c.lock().unwrap().alive; alive && !b.restart_first(i, &c) });
           let r = if b.quitting.load(Ordering::Relaxed) && !ready() { Err("Catz Code is quitting".to_string()) }
