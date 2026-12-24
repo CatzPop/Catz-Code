@@ -983,6 +983,10 @@ Check: x
         // The whole project is every file; a sibling folder whose name starts the same is outside.
         let b = parse_in("## [ ] 1. a\nFiles: C:/demo/app/\n## [ ] 2. b\nFiles: C:/demo/app2/x.rs\n", "C:/demo/app/");
         assert_eq!((b.steps[0].files.clone(), b.steps[1].files.clone()), (None, Some(vec!["c:/demo/app2/x.rs".to_string()])));
+        // So is a folder the project lies in, and a pattern that reaches into it.
+        for (f, all) in [("C:/demo/", true), ("C:/", true), ("C:/demo/*", true), ("C:/demo/app*/src/a.rs", true), ("C:/demo/other/*", false), ("D:/*", false), ("C:/demo/app/*.rs", false)] {
+            assert_eq!(parse_in(&format!("## [ ] 1. a\nFiles: {f}\n"), "C:/demo/app").steps[0].files.is_none(), all, "{f}");
+        }
     }
 
     #[test]

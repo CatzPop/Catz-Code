@@ -234,15 +234,16 @@ pub(crate) fn files_line(line: &str) -> Option<Option<Vec<String>>> {
 }
 
 /// `parse` for the board of `project`: a `Files:` path written in full (`X:/...`) that lies in the project becomes relative like the others,
-/// so it meets them. The project folder itself is every file: the list counts as unknown.
+/// so it meets them. The project folder itself, or one it lies in (`C:/`, `C:/demo/*`), is every file: the list counts as unknown.
 pub fn parse_in(raw: &str, project: &str) -> Board {
     let mut b = parse(raw);
     let root = project.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
     if root.is_empty() { return b; }
     for s in &mut b.steps {
         let Some(files) = &mut s.files else { continue };
-        if files.contains(&root) { s.files = None; continue; }
         for f in files.iter_mut() { if let Some(r) = f.strip_prefix(root.as_str()).and_then(|r| r.strip_prefix('/')) { *f = r.to_string(); } }
+        let inside = format!("{root}/");
+        if files.iter().any(|f| f.as_bytes().get(1) == Some(&b':') && (overlap_at(f, &root) || (f.contains('*') && glob(f.as_bytes(), inside.as_bytes(), true)))) { s.files = None; }
     }
     b
 }

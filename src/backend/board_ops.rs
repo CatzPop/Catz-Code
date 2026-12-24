@@ -74,14 +74,16 @@ fn carry_on_text(board: &crate::board::Board, step: &crate::board::Step) -> Stri
 }
 
 /// The message a "Resolve" chat of a step starts with. Who ticks the step off is said as for any step chat (`done_clause`): the gate
-/// looks at a step's newest chat, so a chat that ticks itself off would let the next steps start before its check.
-fn resolve_text(board: &crate::board::Board, step: &crate::board::Step, project: &str) -> String {
+/// looks at a step's newest chat, so a chat that ticks itself off would let the next steps start before its check. `in_wt` = it runs in
+/// the step's worktree; a `Worktree: yes` step without one has nothing the gate could merge, so there the chat ticks it off.
+fn resolve_text(board: &crate::board::Board, step: &crate::board::Step, project: &str, in_wt: bool) -> String {
     let rel = crate::board::REL_PATH;
-    let main = if step.worktree { format!("\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { String::new() };
+    let finish = if step.worktree && !in_wt { format!("When the step is truly done, change its heading in {rel} to {}.", heading_text(board, step.id, 'x')) } else { done_clause(board, step.id) };
+    let main = if in_wt { format!("\n\nThe main project folder is {project}; its board file ({rel}) is there, not here.") } else { String::new() };
     format!("Resolve board step {}: {}\n\n{}\n\n---\nThis step of the project board ({rel}) is stuck or half done, and another chat may still be working on it. \
         Your job is to get it resolved: look at the repo (git status, git log, the files this step names) and check what is really finished. \
         If another chat is editing the same files right now, don't undo its work: finish only what is missing. Complete what is left and verify it. {} {}{main}",
-        step_name(board, step.id), step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, done_clause(board, step.id), crate::board::UNFINISHED)
+        step_name(board, step.id), step.title, if step.body.is_empty() { "(No details were written for this step.)" } else { &step.body }, finish, crate::board::UNFINISHED)
 }
 
 /// The message a "Plan" chat starts with. `exists` = the project has a board already.
@@ -1120,12 +1122,17 @@ impl Backend {
             let board = match b.board_of(&project, id) { Ok(Some(bd)) => bd, Ok(None) => { b.toast(format!("Step {} isn't on the board any more", sref(id)), true); return } Err(e) => { b.toast(e, true); return } };
             if LAST.get_or_init(Default::default).lock().unwrap().get(&key).is_some_and(recent) { b.toast(format!("A resolve chat for step {} was just started", step_name(&board, id)), false); return; }
             let Some(step) = board.step(id) else { return };
-            let text = resolve_text(&board, step, &project);
-            // A `Worktree: yes` step's work is in its worktree, and that is what gets merged.
-            let dir = match step_dir(&project, step) { Ok(d) => d, Err(e) => { b.toast(format!("Step {} can't be resolved in its worktree: {e}", step_name(&board, id)), true); return } };
+            // A `Worktree: yes` step's work is in its worktree, and that is what gets merged. None is made here: with it gone, what there is lies in the project folder.
+            let wt = crate::worktree::dir(std::path::Path::new(&project), id);
+            let in_wt = step.worktree && wt.is_dir();
+            let dir = if in_wt { wt.to_string_lossy().into_owned() } else { project.clone() };
+            let text = resolve_text(&board, step, &project, in_wt);
             match b.chat_send_now(None, &text, &[], Some(&dir), mode, model, vec![], b.step_agent(&project, step), select) {
                 Ok(sid) => {
                     { let mut last = LAST.get_or_init(Default::default).lock().unwrap(); last.retain(|_, t| recent(t)); last.insert(key, Instant::now()); }
+                    // Its check and review begin afresh, as for any new chat on a step: what the old chat was asked and tried isn't held against this one.
+                    if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.gate_reset(id); }
+                    b.board_checks_save();
                     chat_meta_set(&sid, json!({ "boardStep": id, "boardGone": false }));
                     let remapped = b.phone_remap.lock().unwrap().get(&sid).cloned();
                     if let Some(n) = remapped.as_ref() { chat_meta_set(n, json!({ "boardStep": id, "boardGone": false })); }
@@ -1673,10 +1680,12 @@ mod tests {
     fn resolve_and_plan_texts_agree_with_the_board_rules() {
         let b = crate::board::parse("# Board: t\nCheck: cargo test\n\n# Feature 7: Quick replies\n# Stage 1: A\n## [~] 1. One\nDo it.\nArea: X\n## [~] 2. Two\nWorktree: yes\nArea: X\n");
         assert!(b.errors.is_empty(), "{:?}", b.errors);
-        let t = resolve_text(&b, b.step(7001).unwrap(), "C:/demo");
+        let t = resolve_text(&b, b.step(7001).unwrap(), "C:/demo", false);
         assert!(t.starts_with("Resolve board step 7.1 (Quick replies 1/2): One\n\nDo it.") && t.contains("the dashboard runs `cargo test` itself") && t.contains("don't change its heading") && !t.contains("C:/demo"), "{t}");
-        let t = resolve_text(&b, b.step(7002).unwrap(), "C:/demo");
+        let t = resolve_text(&b, b.step(7002).unwrap(), "C:/demo", true);
         assert!(t.contains("This folder is a git worktree") && t.ends_with("The main project folder is C:/demo; its board file (BOARD.md) is there, not here."), "{t}");
+        let t = resolve_text(&b, b.step(7002).unwrap(), "C:/demo", false);
+        assert!(!t.contains("This folder is a git worktree") && t.contains("change its heading in BOARD.md to `## [x] 2.`"), "its worktree is gone: {t}");
         let p = plan_text("Quick replies", true);
         assert!(p.contains("add the plan as a new `# Feature` after them, its steps numbered from 1") && !p.contains("highest step number"), "{p}");
         assert!(plan_text("Quick replies", false).ends_with("Create BOARD.md."));
