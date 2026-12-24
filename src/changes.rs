@@ -664,8 +664,8 @@ impl Repos {
             let by_pattern = tracked.by_name.values().flatten().filter(|p| patterns && { all.iter().any(|r| { let f = plain(&in_root(r, p)); named.paths.iter().any(|x| pattern(x, &f)) }) });
             for p in by_word.chain(odd).chain(by_pattern) {
                 let paths: Vec<String> = all.iter().map(|r| in_root(r, p)).collect();
-                // (As the chat's own Edit has it, when there is one: `Parser::look` compares the two.)
-                let full = paths.iter().find(|p| self.edits.get(&crate::util::norm_path(p)).is_some_and(|w| w.iter().any(|e| e.0 == chat))).cloned().unwrap_or_else(|| in_root(r, p));
+                // (As the chat's own Edit made meanwhile has it, when there is one: `Parser::look` compares the two.)
+                let full = paths.iter().find(|p| self.edits.get(&crate::util::norm_path(p)).is_some_and(|w| w.iter().any(|e| e.0 == chat && e.1 >= run.start && e.1 <= run.end))).cloned().unwrap_or_else(|| in_root(r, p));
                 if out.files.iter().chain(&run.files).any(|f| paths.iter().any(|p| same(&f.path, p))) || !paths.iter().any(|p| named.has(p)) { continue; }
                 if strict && !paths.iter().any(|p| named.writes(p)) { continue; }
                 let at = std::fs::metadata(&full).ok().filter(|m| m.is_file()).map(|m| crate::util::mtime_ms(&m));
@@ -1271,8 +1271,14 @@ mod tests {
         repos.edits(o.written().map(|(f, a, b)| ("me", f, a, b)).collect::<Vec<_>>());
         o.look("me", &mut repos, LONG);
         let own: Vec<String> = o.edits.iter().map(|e| e.path.clone()).collect();
+        // An Edit from before the command says nothing about its files.
+        for e in bash("t6", &link, &format!("cd {real} && fix {real}/c.rs"), [&Repo::at(8), &Repo::at(9)], "", Value::Null) { o.feed(&e); }
+        repos.edits([("me", c.as_str(), crate::util::parse_iso(&Repo::at(1)).unwrap(), crate::util::parse_iso(&Repo::at(2)).unwrap())]);
+        o.look("me", &mut repos, LONG);
+        let later: Vec<String> = o.edits.iter().filter(|e| e.tool_id == "t6").map(|e| e.path.clone()).collect();
         std::fs::remove_dir(&link).unwrap();
         assert_eq!(own, [c]);
+        assert_eq!(later, [format!("{link}\\c.rs")]);
         assert_eq!(listed, [format!("{}\\a.rs", r.root)]);
         assert_eq!(got[0], ["LINK\\a.rs"]);
         assert_eq!(got[1].iter().filter(|f| f.ends_with("b.rs")).count(), 1, "{:?}", got[1]);
