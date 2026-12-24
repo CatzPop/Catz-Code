@@ -102,7 +102,8 @@ pub fn repair_legacy(installed: &std::path::Path) {
 
 // ---------- back after a crash ----------
 // The app starts a second, windowless process of the same exe (`--watch <pid>`) that waits for it to end. Ended by itself (any exit code but 0,
-// and no Quit before it): the app is started again into the tray. The watcher ends with the app it watches; the new copy starts its own.
+// and no Quit before it; also one ended by Task Manager, on purpose: a killed app must come back): the app is started again into the tray.
+// The new copy starts its own watcher, and the old one ends once that is up.
 
 /// The app was started by the watcher; the value is how many crashes in a row that makes.
 pub const AFTER_CRASH: &str = "--after-crash";
@@ -127,58 +128,87 @@ fn arg_num(args: &[String], flag: &str) -> Option<u32> { args.iter().position(|a
 fn quit_event(pid: u32) -> Vec<u16> { wide(&format!("Local\\CatzCodeQuit.{pid}")) }
 static QUIT: AtomicUsize = AtomicUsize::new(0);
 
+/// Held by a watcher for as long as it lives: the app with this pid is looked after.
+fn watched_event(pid: u32) -> Vec<u16> { wide(&format!("Local\\CatzCodeWatched.{pid}")) }
+
 /// Have this process watched. `args` = its own command line.
 pub fn watch_start(args: &[String]) {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let pid = std::process::id();
     // (Kept open for the life of the process; the watcher has its own handle by the time this one is gone.)
     QUIT.store(unsafe { CreateEventW(std::ptr::null(), 1, 0, quit_event(pid).as_ptr()) } as usize, Ordering::SeqCst);
     let Ok(exe) = std::env::current_exe() else { return };
-    let r = Command::new(exe).args(["--watch", &pid.to_string(), AFTER_CRASH, &arg_num(args, AFTER_CRASH).unwrap_or(0).to_string()])
+    // The watcher inherits a handle to this process: opening it by its pid would come too late for a crash in the first moments.
+    let mut me: HANDLE = std::ptr::null_mut();
+    unsafe { let own = GetCurrentProcess(); DuplicateHandle(own, own, own, &mut me, PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 1, 0); }
+    let r = Command::new(exe).args(["--watch", &pid.to_string(), &(me as usize).to_string(), AFTER_CRASH, &arg_num(args, AFTER_CRASH).unwrap_or(0).to_string()])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(DETACHED_PROCESS).spawn();
+    if !me.is_null() { unsafe { CloseHandle(me); } }
     if let Err(e) = r { eprintln!("crash watcher: could not start it: {e}"); }
 }
 
 /// The user quits the app: the watcher lets it go, however it ends.
 pub fn watch_quit() { let e = QUIT.load(Ordering::SeqCst); if e != 0 { unsafe { SetEvent(e as _); } } }
 
-/// `--watch <pid>`: see above. None = not this flag.
+/// `--watch <pid> <inherited handle>`: see above. None = not this flag.
 pub fn watch_from_args(args: &[String]) -> Option<i32> {
-    use std::os::windows::process::CommandExt;
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_TIMEOUT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
-    let pid = arg_num(args, "--watch")?;
-    let t0 = Instant::now();
-    let (code, quit) = unsafe {
-        let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() { return Some(1); }
-        let quit = OpenEventW(PROCESS_SYNCHRONIZE, 0, quit_event(pid).as_ptr());
-        let mut code = 0u32;
-        if WaitForSingleObject(h, INFINITE) != 0 || GetExitCodeProcess(h, &mut code) == 0 { return Some(1); }
-        (code, !quit.is_null() && WaitForSingleObject(quit, 0) == 0)
-    };
-    let log = |what: &str| {
+    let mut pid = arg_num(args, "--watch")?;
+    let mut before = arg_num(args, AFTER_CRASH).unwrap_or(0);
+    let log = |pid: u32, what: &str| {
         use std::io::Write;
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::util::data_dir().join("crash.log")) { let _ = writeln!(f, "--- pid {pid} ended with code {code:#x} at unix {secs}: {what}"); }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::util::data_dir().join("crash.log")) { let _ = writeln!(f, "--- pid {pid} {what} (unix {secs})"); }
     };
-    let Some(n) = crash_next(code, quit, t0.elapsed(), arg_num(args, AFTER_CRASH).unwrap_or(0)) else {
-        if code != 0 { log(if quit { "it was quitting, so it stays closed" } else { "it keeps crashing, so it is not started again" }); }
-        return Some(0);
+    let taken = |pid: u32| unsafe { let e = OpenEventW(PROCESS_SYNCHRONIZE, 0, watched_event(pid).as_ptr()); if !e.is_null() { windows_sys::Win32::Foundation::CloseHandle(e); } !e.is_null() };
+    let given = args.iter().position(|a| a == "--watch").and_then(|i| args.get(i + 2)).and_then(|v| v.parse::<usize>().ok()).map(|h| h as HANDLE);
+    let mut app = unsafe {
+        CreateEventW(std::ptr::null(), 1, 0, watched_event(pid).as_ptr()); // (kept open: gone with this process)
+        let mut code = 0u32;
+        let h = given.filter(|h| !h.is_null() && GetExitCodeProcess(*h, &mut code) != 0).unwrap_or_else(|| OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid));
+        if h.is_null() { log(pid, "can't be watched: a crash of it won't start it again"); return Some(1); }
+        SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0); // not for the copy started below
+        h
     };
-    log(&format!("starting it again ({n} of {CRASH_TRIES})"));
-    std::thread::sleep(CRASH_WAIT);
-    let t1 = Instant::now();
-    while crate::board::LowMem::now(false).is_some() && t1.elapsed() < CRASH_MEMORY_WAIT { std::thread::sleep(Duration::from_secs(1)); }
-    let Ok(exe) = std::env::current_exe() else { return Some(1) };
-    // (With no memory left even the start can fail.)
-    for _ in 0..150 {
-        if unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 { return Some(0); }
-        match std::process::Command::new(&exe).args(["--background", AFTER_CRASH, &n.to_string()]).creation_flags(crate::util::CREATE_NO_WINDOW).spawn() { Ok(_) => return Some(0), Err(_) => std::thread::sleep(Duration::from_secs(2)) }
+    // The copy this watcher started itself: watched here until it has a watcher of its own (one that dies before that is a crash like any other).
+    let mut child: Option<std::process::Child> = None;
+    loop {
+        let t0 = Instant::now();
+        let mut quit: HANDLE = std::ptr::null_mut();
+        let mut code = 0u32;
+        loop {
+            if quit.is_null() { quit = unsafe { OpenEventW(PROCESS_SYNCHRONIZE, 0, quit_event(pid).as_ptr()) }; }
+            if child.is_some() && taken(pid) { return Some(0); }
+            match unsafe { WaitForSingleObject(app, if child.is_some() { 500 } else { INFINITE }) } { 0 => break, WAIT_TIMEOUT => {} _ => return Some(1) }
+        }
+        if unsafe { GetExitCodeProcess(app, &mut code) } == 0 { return Some(1); }
+        let quit = !quit.is_null() && unsafe { WaitForSingleObject(quit, 0) } == 0;
+        let Some(n) = crash_next(code, quit, t0.elapsed(), before) else {
+            if code != 0 { log(pid, &format!("ended with code {code:#x}: {}", if quit { "it was quitting, so it stays closed" } else { "it keeps crashing, so it is not started again" })); }
+            return Some(0);
+        };
+        log(pid, &format!("ended with code {code:#x}: starting it again ({n} of {CRASH_TRIES})"));
+        std::thread::sleep(CRASH_WAIT);
+        if child.is_some() && taken(pid) { return Some(0); } // its own watcher was only just up when it died
+        let t1 = Instant::now();
+        while crate::board::LowMem::now(false).is_some() && t1.elapsed() < CRASH_MEMORY_WAIT { std::thread::sleep(Duration::from_secs(1)); }
+        let Ok(exe) = std::env::current_exe() else { return Some(1) };
+        // (With no memory left even the start can fail.)
+        let mut started = None;
+        for _ in 0..150 {
+            if unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 { return Some(0); }
+            match std::process::Command::new(&exe).args(["--background", AFTER_CRASH, &n.to_string()]).creation_flags(crate::util::CREATE_NO_WINDOW).spawn() { Ok(c) => { started = Some(c); break } Err(_) => std::thread::sleep(Duration::from_secs(2)) }
+        }
+        let Some(c) = started else { log(pid, "could not be started again"); return Some(1) };
+        (pid, before, app) = (c.id(), n, c.as_raw_handle() as HANDLE);
+        child = Some(c);
     }
-    log("it could not be started");
-    Some(1)
 }
 
 /// `--autostart-selftest`: enable, verify, disable, verify, then put back whatever was there before.

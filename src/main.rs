@@ -730,7 +730,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if !RESTART.load(Ordering::SeqCst) { autostart::watch_quit(); }
+        // (Also called when the event loop ends on an error, as a lost graphics driver: that is a crash, nobody quit.)
+        if self.quit.load(Ordering::SeqCst) && !RESTART.load(Ordering::SeqCst) { autostart::watch_quit(); }
         self.b.shutdown(STOP_CHATS.load(Ordering::SeqCst));
         if !backend::write_later_flush(backend::SETTINGS_WAIT) { eprintln!("quit: a settings file was still being written after {:?}", backend::SETTINGS_WAIT); }
     }
@@ -1024,12 +1025,12 @@ fn main() -> eframe::Result {
     // `--quit` with nothing running: there is nothing to quit, so don't start one.
     if std::env::args().any(|a| a == "--quit") { return Ok(()); }
     // Installed exe + a newer release build: swap it in and hand over to it (see update.rs).
-    if shot_path.is_none() && update::swap_on_launch(release_instance) { return Ok(()); }
-    if shot_path.is_none() { if let Some(exe) = update::installed() { autostart::repair_legacy(&exe); } }
+    let test_copy = util::test_copy().is_some(); // (never swaps the installed exe or touches the Run key)
+    if shot_path.is_none() && !test_copy && update::swap_on_launch(release_instance) { return Ok(()); }
+    if shot_path.is_none() && !test_copy { if let Some(exe) = update::installed() { autostart::repair_legacy(&exe); } }
     // The one real dashboard: take back the chats whose hosts kept running while it was gone.
     if shot_path.is_none() { backend::REATTACH.store(true, Ordering::SeqCst); }
     if shot_path.is_none() { log_stderr_to_file(); }
-    let test_copy = util::test_copy().is_some();
     if test_copy { backend::PASSIVE.store(true, Ordering::SeqCst); } // before the backend starts: it must not touch the real chats and boards
     if shot_path.is_none() { autostart::watch_start(&args); }
     if stuck_in_job { eprintln!("--- started inside a chat's or terminal's job that can't be left: ending that chat or terminal ends this app"); }
