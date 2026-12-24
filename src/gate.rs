@@ -128,16 +128,17 @@ pub fn not_found(tail: &str) -> bool {
 fn names(cmd: &str, p: &str, get: impl Fn(&str) -> Option<String>) -> bool {
     let p = p.trim_matches('"');
     // (cmd.exe ends the name at these too: `./x` is `.` to it.)
-    !p.is_empty() && called(&expand_vars(cmd, get)).iter().any(|w| w.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with(['/', ',', ';', '='])))
+    !p.is_empty() && called(&expand_vars(cmd, get)).iter().any(|w| w.trim_matches(['\'', '`']).strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with(['/', ',', ';', '='])))
 }
 
 /// The words of a cmd.exe command (variables filled in) that stand where a program is called, without quotes: the first one of each command
-/// in it. Of `if ...`, `call ...` and the like every word: where the program stands there isn't worked out.
+/// in it. Of `if ...`, `call ...` and the like every word, also those inside quotes (`cmd /c "a && b"`): where the program stands there
+/// isn't worked out. (Nor what a variable holds that the command sets itself: `set T=x&& call %T%`.)
 fn called(cmd: &str) -> Vec<String> {
     let lead = |w: &str| ["if", "for", "do", "else", "call", "start", "cmd", "cmd.exe"].iter().any(|k| w.eq_ignore_ascii_case(k));
     let (mut out, mut seg, mut quoted, mut depth) = (vec![], vec![String::new()], false, 0);
     // (A word that starts with `>` is where the output goes.)
-    let mut end = |seg: &mut Vec<String>| { let w: Vec<String> = std::mem::replace(seg, vec![String::new()]).into_iter().filter(|w| !w.is_empty() && !w.starts_with('>')).collect(); let n = if w.first().is_some_and(|f| lead(f)) { w.len() } else { 1 }; out.extend(w.into_iter().take(n)); };
+    let mut end = |seg: &mut Vec<String>| { let w: Vec<String> = std::mem::replace(seg, vec![String::new()]).into_iter().filter(|w| !w.is_empty() && !w.starts_with('>')).collect(); if w.first().is_some_and(|f| lead(f)) { out.extend(w.iter().flat_map(|w| w.split(|c: char| c.is_whitespace() || "&|()'`".contains(c))).filter(|w| !w.is_empty()).map(String::from)); out.extend(w); } else { out.extend(w.into_iter().next()); } };
     for c in cmd.chars() {
         let at = seg.len() - 1; // the word being read
         let blank = at == 0 && seg[0].is_empty();
@@ -146,6 +147,7 @@ fn called(cmd: &str) -> Vec<String> {
             _ if quoted => seg[at].push(c),
             '^' => {}
             '@' if blank => {}
+            '&' if seg[at] == ">" => seg[at].push(c), // `2>&1`
             '&' | '|' => end(&mut seg),
             '(' if blank || lead(&seg[0]) => { depth += 1; end(&mut seg); }
             ')' if depth > 0 => { depth -= 1; end(&mut seg); }
@@ -1023,7 +1025,8 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         // (What cmd.exe itself prints for each, tried on Windows 11.)
         for (c, p) in [("%TOOL% --test", "frob"), ("%DIR%\\x\\frob --test", "C:\\Demo\\x\\frob"), ("\"%TOOL%\" --test", "\"frob\""), ("%TOOL%>out.txt", "frob"), ("%ARGS% x", "frob"), ("%QUOTED% --test", "\"frob\""), ("frob%EXT% --test", "frob.cmd"), ("%NOPE% x", "%NOPE%"),
             ("./frob x", "."), ("bin/frob.sh", "bin"), ("frob,x", "frob"), ("@frob x", "frob"), ("fr^ob x", "frob"), ("2>nul frob x", "frob"), ("> nul frob x", "frob"), ("npm test 2>&1 | frob", "frob"), ("npm test&&frob", "frob"), ("(cd x && frob)", "frob"),
-            ("call frob x", "frob"), ("cmd /c frob x", "frob"), ("if exist a.txt (npm test) else frob x", "frob"), ("if exist a.txt (frob x)", "frob"), ("\"my frob\" x", "\"my frob\"")] { assert!(names(c, p, env), "{c}"); }
+            ("call frob x", "frob"), ("cmd /c frob x", "frob"), ("if exist a.txt (npm test) else frob x", "frob"), ("if exist a.txt (frob x)", "frob"), ("\"my frob\" x", "\"my frob\""), ("call \"my frob\" x", "\"my frob\""),
+            ("cmd /c \"frob x\"", "frob"), ("cmd /c \"cd web && frob test\"", "frob"), ("2>&1 frob x", "frob"), ("for /f %i in ('frob x') do echo %i", "frob")] { assert!(names(c, p, env), "{c}"); }
         // Called by a script of the check, not by the check: the code's fault, also when the check has the word as an argument.
         for (c, p) in [("npm test", "\"\""), ("npm run lint", "lint"), ("npm run lint", "\"lint\""), ("npm run check -- %ARGS%", "frob"), ("npm run a(b) frob", "frob"), ("npm test >frob", "frob"), ("frobnicate x", "frob"), ("set PATH=%PATH%;tools&& npm test", "code"), ("", "frob")] { assert!(!names(c, p, env), "{c}"); }
         // A test that only prints the words, or fails by itself, did run.
