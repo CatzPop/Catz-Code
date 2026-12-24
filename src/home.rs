@@ -178,7 +178,12 @@ pub(crate) fn real_asks(b: &Backend, snap: &Snapshot) -> HashMap<String, Ask> {
 /// Put a chat's real pending request in its ask. `code` names the target (path, host…): `util::ask_text`.
 fn fill_ask(ask: &mut Ask, p: &crate::chat::Pending) {
     ask.request_id = Some(p.request_id.clone());
-    if p.tool == "AskUserQuestion" { ask.kind = AskKind::Question; return; }
+    if p.tool == "AskUserQuestion" {
+        ask.kind = AskKind::Question;
+        let qs: Vec<&str> = p.input["questions"].as_array().into_iter().flatten().filter_map(|q| q["question"].as_str()).filter(|q| !q.trim().is_empty()).collect();
+        if !qs.is_empty() { ask.text = qs.join(" / "); }
+        return;
+    }
     ask.kind = AskKind::Permission;
     ask.text = match p.tool.as_str() {
         "Bash" | "PowerShell" => "Wants to run a command".into(),
@@ -471,6 +476,8 @@ mod tests {
         assert!(!ask("Bash", json!({ "command": "a\nb\nc\nrm x" })).can_allow());
         let q = ask("AskUserQuestion", json!({}));
         assert!(q.kind == AskKind::Question && !q.can_allow());
+        let q = ask("AskUserQuestion", json!({ "questions": [{ "question": "SQLite or Postgres?" }, { "question": "Keep the old file?" }] }));
+        assert_eq!(q.words(), "SQLite or Postgres? / Keep the old file?");
     }
 
     #[test]

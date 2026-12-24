@@ -758,10 +758,10 @@ fn ask_frame(ui: &mut egui::Ui, s: &SessionView, ask: &Ask, add: impl FnOnce(&mu
 }
 
 /// What the Chat tab says above its reply box; None = nothing. Not while the chat works, not for one that stopped early (its error says so),
-/// and not while a request is `pending`: its own card asks there.
+/// not when the words aren't known, and not while a request is `pending` (or about to show: the feed loads a moment after the chat is opened): its own card asks there.
 pub fn chat_ask(s: &SessionView, asks: &HashMap<String, Ask>, stopped: bool, pending: bool, busy: bool) -> Option<Ask> {
     if status_of(s) != Status::Need || s.level == Level::Failed || stopped || pending || busy { return None; }
-    Some(asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s)))
+    Some(asks.get(&s.session_id).cloned().unwrap_or_else(|| derive_ask(s))).filter(|a| a.request_id.is_none() && (a.kind == AskKind::Permission || !a.words().is_empty()))
 }
 /// The ask box on the Chat tab: the words alone, the reply box right under it takes the answer.
 pub fn chat_ask_box(ui: &mut egui::Ui, s: &SessionView, ask: &Ask) { ask_frame(ui, s, ask, |_| {}); ui.add_space(8.0); }
@@ -1171,6 +1171,11 @@ mod tests {
             // its own card asks; it works again; it stopped early
             for (stopped, pending, busy) in [(false, true, false), (false, false, true), (true, false, false)] { assert!(chat_ask(&s, &none, stopped, pending, busy).is_none()); }
         }
+        // a request whose card isn't there yet; nothing known
+        { let s = sess(&mut snap, "Cave noise").clone(); assert!(chat_ask(&s, &home_demo::demo_asks(), false, false, false).is_none()); }
+        { let s = sess(&mut snap, "Cave noise"); s.wait = Wait::Reply(String::new()); s.last_activity = Some("Fixed two things: a and b.".into()); }
+        assert!(chat_ask(sess(&mut snap, "Cave noise"), &none, false, false, false).is_none());
+        assert_eq!(need(&snap).as_deref(), Some("your reply · Beyond"));
         // done: nothing anywhere
         { let s = sess(&mut snap, "Cave noise"); s.level = Level::Ready; s.wait = Wait::None; }
         assert!(chat_ask(sess(&mut snap, "Cave noise"), &none, false, false, false).is_none() && need(&snap).is_none());

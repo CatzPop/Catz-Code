@@ -118,15 +118,13 @@ pub fn open_tip(request_id: &Option<String>) -> &'static str { if request_id.is_
 pub fn derive_ask(s: &SessionView) -> Ask {
     if let Wait::Reply(t) | Wait::Decision(t) = &s.wait { if !t.is_empty() { return Ask { kind: AskKind::Question, text: t.clone(), code: None, request_id: None }; } }
     let act = s.last_activity.clone().unwrap_or_default();
-    let low = act.to_lowercase();
-    if let Some(i) = low.find("permission") {
-        let rest = act.get(i + "permission".len()..).unwrap_or("").trim_start_matches([':', ' ']).to_string();
-        let (text, code) = if rest.is_empty() { ("Wants to run a tool".to_string(), None) } else { ("Wants to run a command".to_string(), Some(rest)) };
-        return Ask { kind: AskKind::Permission, text, code, request_id: None };
-    }
-    // A permission prompt whose activity line only says what the chat did last: that line isn't the ask.
-    if s.wait == Wait::Ok { return Ask { kind: AskKind::Permission, text: "Wants to run a tool".into(), code: None, request_id: None }; }
-    let text = act.split_once(':').map(|(_, r)| r.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or(if act.is_empty() { NO_WORDS.into() } else { act });
+    let perm = |code: Option<&str>| { let code = code.map(|c| c.trim_start_matches([':', ' ']).to_string()).filter(|c| !c.is_empty()); Ask { kind: AskKind::Permission, text: if code.is_some() { "Wants to run a command" } else { "Wants to run a tool" }.into(), code, request_id: None } };
+    if let Some(rest) = act.strip_prefix("Needs permission") { return perm(Some(rest)); }
+    // A terminal session's prompt: the call that has no result yet is the one it asks about; any other line only says what it did last.
+    if s.wait == Wait::Ok { return perm(act.strip_prefix("Running ")); }
+    // Else the line is the start of the reply: only a question when it is one whole question, never a piece of a report.
+    let text = match act.strip_prefix("Asked you a question:") { Some(q) => q.trim().to_string(), None if act.trim_end().ends_with('?') => act, None => String::new() };
+    let text = if text.is_empty() { NO_WORDS.into() } else { text };
     Ask { kind: AskKind::Question, text, code: None, request_id: None }
 }
 
@@ -1519,6 +1517,18 @@ mod tests {
         assert_eq!((a.kind, a.text.as_str()), (AskKind::Question, "JSON or binary saves?"));
         sv.last_activity = None;
         assert_eq!(derive_ask(&sv).text, "Waiting for you");
+        // the start of a report is not the question at its end, whatever words are in it; a reply that is one question is
+        for (wait, act, words) in [(Wait::Reply(String::new()), "Fixed two things: the parser and the cache.", ""), (Wait::Reply(String::new()), "The folder permissions are wrong, so the upload fails.", ""), (Wait::Decision(String::new()), "Tests pass: shall I push?", "Tests pass: shall I push?")] {
+            (sv.wait, sv.last_activity) = (wait, Some(act.into()));
+            let a = derive_ask(&sv);
+            assert_eq!((a.kind, a.words().as_str()), (AskKind::Question, words), "{act}");
+        }
+        // a terminal session's permission prompt names the call it asks about
+        for (act, code) in [("Running Bash: git push origin main", Some("Bash: git push origin main")), ("Last: Read src/a.rs", None)] {
+            (sv.wait, sv.last_activity) = (Wait::Ok, Some(act.into()));
+            let a = derive_ask(&sv);
+            assert_eq!((a.kind, a.code.as_deref()), (AskKind::Permission, code));
+        }
         // with no asks given, the layout still builds and has the same buttons
         let (s, a) = demo();
         let with = build(&s, &a, &HomeState::default(), 1600.0, home_demo::NOW);

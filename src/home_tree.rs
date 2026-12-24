@@ -264,17 +264,24 @@ pub const TURN_GAP: f32 = 4.0;
 /// Room a line's second row (the chat's own words) adds.
 pub const TURN_WORDS_H: f32 = 16.0;
 
+/// Which lines get their second row: from the top, while all the lines together stay under half of the column (`avail`, in the lines' own
+/// size). With many chats waiting the rest keep their words in the hover, or the lines would push the tree out of sight.
+fn turn_heights(turns: &[TurnLine], avail: f32) -> Vec<f32> {
+    let mut all = turns.len() as f32 * (TURN_H + TURN_GAP);
+    turns.iter().map(|t| if !t.words.is_empty() && all + TURN_WORDS_H <= avail * 0.5 { all += TURN_WORDS_H; TURN_H + TURN_WORDS_H } else { TURN_H }).collect()
+}
+
 /// The "Your turn" lines on top of the sidebar (mockup `home-tidy.html` point 4): one amber line per chat that waits on you, "YOUR TURN" on
 /// the first, then dot, name, "· reason" and its one gold button (Allow answers in place; Answer / Reply / Open open the chat, its reply box
-/// focused); under the name, what the chat needs in its own words (`TurnLine::words`; no second row when they aren't known). Nothing is drawn (no room taken) when `layout.turns` is empty. A line drops its reason when name + reason don't fit, then cuts the name
+/// focused); under the name, what the chat needs in its own words (`TurnLine::words`; which lines have that row: `turn_heights`). Nothing is drawn (no room taken) when `layout.turns` is empty. A line drops its reason when name + reason don't fit, then cuts the name
 /// with …; the "YOUR TURN" label goes (on every line, so the dots stay in one column) once some line would keep under 70 px for its name.
 /// A click on the name selects the chat (and scrolls the tree to it). Unverified without synthetic input: hover, clicks.
 pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction> {
     let mut out = vec![];
     if layout.turns.is_empty() { return out; }
     let k = layout.k();
-    let h_of = |t: &TurnLine| if t.words.is_empty() { TURN_H } else { TURN_H + TURN_WORDS_H };
-    let lines_h: f32 = layout.turns.iter().map(|t| h_of(t) + TURN_GAP).sum::<f32>() - TURN_GAP;
+    let heights = turn_heights(&layout.turns, ui.available_height() / k);
+    let lines_h: f32 = heights.iter().map(|h| h + TURN_GAP).sum::<f32>() - TURN_GAP;
     // 2 px above, the lines with TURN_GAP between them, 2 px under; the ui's item spacing is taken back at the end so the tree's own 8 px
     // top pad is the gap under the last line (mockup: 12 px at its 1.5x size)
     let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), (2.0 + lines_h + 2.0) * k), Sense::hover());
@@ -291,7 +298,8 @@ pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAc
     let show_lab = layout.turns.iter().all(|t| room(t, true) >= 70.0 * k);
     let mut top = all.min.y + 2.0 * k;
     for (i, t) in layout.turns.iter().enumerate() {
-        let r = Rect::from_min_max(pos2(x0, top), pos2(x1, top + h_of(t) * k));
+        let r = Rect::from_min_max(pos2(x0, top), pos2(x1, top + heights[i] * k));
+        let words = heights[i] > TURN_H;
         top = r.max.y + TURN_GAP * k;
         let cy = r.min.y + TURN_H * k / 2.0; // the first row's middle
         p.rect_filled(r, 8.0 * k, fill);
@@ -322,11 +330,11 @@ pub fn your_turn(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAc
         if nw0 + 6.0 * k + ww <= room { line(&p, x + nw + 6.0 * k, cy, &why, why_font.clone(), alpha(*DIM, 0.85), ww + 2.0); }
         // the second row starts at the line's left edge: under a long "YOUR TURN" label the words would lose a third of the width
         let words_w = r.max.x - 8.0 * k - (r.min.x + 9.0 * k);
-        if !t.words.is_empty() { line(&p, r.min.x + 9.0 * k, r.min.y + (TURN_H + TURN_WORDS_H / 2.0 - 3.0) * k, &t.words, why_font.clone(), *TEXT, words_w); }
+        if words { line(&p, r.min.x + 9.0 * k, r.min.y + (TURN_H + TURN_WORDS_H / 2.0 - 3.0) * k, &t.words, why_font.clone(), *TEXT, words_w); }
         let nr = Rect::from_min_max(pos2(x - 14.0 * k, r.min.y), pos2(x + nw.max(20.0 * k), r.min.y + TURN_H * k));
         let tip = format!("{} · {}\n{}{}", t.title, t.project_name, t.reason, if t.tip.is_empty() { String::new() } else { format!("\n{}", t.tip) });
         let nsp = ui.interact(nr, idb.with(("name", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip);
-        let wsp = (!t.words.is_empty()).then(|| ui.interact(Rect::from_min_max(pos2(r.min.x, r.min.y + TURN_H * k), r.max), idb.with(("words", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip));
+        let wsp = words.then(|| ui.interact(Rect::from_min_max(pos2(r.min.x, r.min.y + TURN_H * k), r.max), idb.with(("words", &t.chat)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&tip));
         if nsp.clicked() || wsp.is_some_and(|w| w.clicked()) { st.scroll_to = Some(t.chat.clone()); out.push(HomeAction::SelectChat(t.chat.clone())); }
     }
     ui.add_space(-ui.spacing().item_spacing.y);
@@ -810,6 +818,18 @@ mod tests {
     use eframe::egui;
 
     fn f() -> Fibre { Fibre { from: pos2(0.0, 0.0), c1: pos2(50.0, 0.0), c2: pos2(50.0, 100.0), to: pos2(100.0, 100.0), kind: FibreKind::Work } }
+
+    #[test]
+    fn your_turn_words_never_push_the_tree_out() {
+        let t = |words: &str| TurnLine { chat: "c".into(), title: "t".into(), project_name: "p".into(), reason: "your reply".into(), words: words.into(), kind: TurnKind::Reply, request_id: None, tip: String::new() };
+        let (one, two) = (TURN_H, TURN_H + TURN_WORDS_H);
+        assert_eq!(turn_heights(&[t("a"), t(""), t("b")], 700.0), [two, one, two]);
+        // fourteen chats: no line has a second row past half the column
+        let h = turn_heights(&vec![t("a"); 14], 900.0);
+        assert_eq!((h[0], h[13]), (two, one));
+        assert!(h.iter().map(|h| h + TURN_GAP).sum::<f32>() <= 450.0);
+        assert!(turn_heights(&vec![t("a"); 14], 300.0).iter().all(|h| *h == one));
+    }
 
     #[test]
     fn flatten_hits_ends_and_stays_in_bounds() {
