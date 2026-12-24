@@ -125,8 +125,12 @@ pub fn parse(out: &str) -> Status {
 /// can have those from an archive); only a `.git` is. Git stops there with an error, so such a project shows as one without git.
 pub(crate) const SAFE: [&str; 8] = ["-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "diff.submodule=short"];
 /// `SAFE` for a command that can run the user's hooks. Those get the settings too, and one that works in a bare repo of theirs would fail. So
-/// `safe.bareRepository` is only in it where there is a `HEAD` on the way up from `dir`, without which git takes no folder for a repo.
-pub(crate) fn safe(dir: &Path) -> &'static [&'static str] { if dir.ancestors().any(|d| std::fs::symlink_metadata(d.join("HEAD")).is_ok()) { &SAFE } else { &SAFE[2..] } }
+/// `safe.bareRepository` is only in it where there is a `HEAD` on the way up from `dir`, without which git takes no folder for a repo. (Git goes up
+/// from where a link leads.)
+pub(crate) fn safe(dir: &Path) -> &'static [&'static str] {
+    let head = |p: &Path| p.ancestors().any(|d| std::fs::symlink_metadata(d.join("HEAD")).is_ok());
+    if std::fs::canonicalize(dir).map_or(true, |real| head(&real)) || head(dir) { &SAFE } else { &SAFE[2..] }
+}
 /// For each `status` and `diff` that isn't kept to `Links.ours`: of a repo inside the repo only its commit counts, not the edits in it.
 pub(crate) const NESTED: &str = "--ignore-submodules=dirty";
 /// The same as a setting, for what takes no such flag. An `ignore = none` in `.gitmodules` undoes it, so it is only a second lock (`stay_out`).
@@ -636,8 +640,8 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
     let l = stay_out(Path::new(dir), "merge")?;
     let mut c = git(dir, false); c.args(["merge", "--no-edit", from]);
     if l.any {
-        let mut f = git(dir, true); f.args(["merge-base", "--is-ancestor", "HEAD", from]);
-        if run(f, 30).is_err() { get_files_for_merge(dir, from)?; c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1); }
+        let holds = |newer: &str, older: &str| { let mut f = git(dir, true); f.args(["merge-base", "--is-ancestor", older, newer]); run(f, 30).is_ok() };
+        if !holds(from, "HEAD") && !holds("HEAD", from) { get_files_for_merge(dir, from)?; c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1); }
     }
     let Err(e) = run(c, 120) else { return Ok(()) };
     let mut a = git(dir, false); a.args(["merge", "--abort"]);
@@ -650,9 +654,18 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
 fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
     let mut k = git(dir, true); k.args(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"]);
     if run_or_none(k).is_empty() { return Ok(()); }
-    for range in [format!("HEAD...{from}"), format!("{from}...HEAD")] {
-        let mut c = git(dir, false); c.args(["diff", "--shortstat", "--no-renames", "--ignore-submodules=all"]).args(PATCH).args([&range, "--"]);
-        run(c, 180).map_err(|e| format!("Couldn't get the files this merge needs from the remote, so nothing was changed. {}", e.lines().find(|l| l.starts_with("fatal")).unwrap_or(&e)))?;
+    // Two branches that were merged into each other have several bases. Git merges those first, one after the other, each merge with bases of its own.
+    let (mut todo, mut seen) = (vec![vec![from.to_string(), "HEAD".into()]], std::collections::HashSet::new());
+    while let Some(sides) = todo.pop() {
+        let mut b = git(dir, true); b.args(["merge-base", "--all"]).args(&sides);
+        let bases: Vec<String> = run(b, 30).unwrap_or_default().lines().map(String::from).collect(); // (none: git refuses such a merge itself)
+        for (base, side) in bases.iter().flat_map(|b| sides.iter().map(move |s| (b, s))) {
+            if !seen.insert((base.clone(), side.clone())) { continue; }
+            if seen.len() > 60 { return Ok(()); } // (a history like that: what is missing then stops the merge)
+            let mut c = git(dir, false); c.args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([base, side, "--"]);
+            run(c, 180).map_err(|e| format!("Couldn't get the files this merge needs from the remote, so nothing was changed. {}", e.lines().find(|l| l.starts_with("fatal")).unwrap_or(&e)))?;
+        }
+        todo.extend((1..bases.len()).map(|i| bases[..=i].iter().rev().cloned().collect()));
     }
     Ok(())
 }
@@ -1689,8 +1702,40 @@ mod tests {
         let repo = locate(&d).unwrap();
         assert!(locate(&s).is_none() && status(&s, &repo).is_none() && branches(&s).is_empty() && log(&s, 5, false).is_empty() && new_branch(&s, "x").is_err() && push(&s).is_err() && fetch(&s, false).is_err());
         let deep = sub.join("deep"); std::fs::create_dir_all(&deep).unwrap(); assert!(new_branch(&deep.to_string_lossy(), "x").is_err(), "from a folder in it too");
+        // The project's path is a link to it: git goes up from where that leads.
+        let link = base.join("link");
+        #[cfg(windows)] { use std::os::windows::process::CommandExt; assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&deep).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap().status.success()); }
+        #[cfg(unix)] std::os::unix::fs::symlink(&deep, &link).unwrap();
+        let l = link.to_string_lossy().into_owned();
+        assert!(push(&l).unwrap_err().contains("bareRepository") && new_branch(&l, "x").is_err(), "through a link");
         assert_eq!(took(&ran), "");
         assert_eq!(st(&d).branch, "main", "the repo itself goes as before");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// More of a partial clone with a submodule: a branch that is in already needs no remote; two branches merged into each other before (more than one
+    /// merge base, and those have a base too); a project in a folder of the repo, with `diff.relative`.
+    #[test]
+    fn a_partial_clone_gets_every_file_a_merge_needs() {
+        let (base, dir, d) = small_repo("partial-more");
+        add_submodule(&dir, "lib");
+        by_hand(&dir, &["config", "uploadpack.allowFilter", "true"]);
+        let text = |edits: &[usize]| (0..40).map(|i| format!("line {i}{}\n", if edits.contains(&i) { " edited" } else { "" })).collect::<String>();
+        let save = |edits: &[usize], msg: &str| { std::fs::write(dir.join("c.txt"), text(edits)).unwrap(); by_hand(&dir, &["add", "c.txt"]); by_hand(&dir, &["commit", "-qm", msg]); };
+        std::fs::create_dir_all(dir.join("sub")).unwrap(); std::fs::write(dir.join("sub/s.txt"), "s\n").unwrap(); by_hand(&dir, &["add", "sub"]);
+        save(&[], "start"); by_hand(&dir, &["branch", "old"]); by_hand(&dir, &["switch", "-qc", "y"]); save(&[30], "y1"); by_hand(&dir, &["tag", "y1"]);
+        by_hand(&dir, &["switch", "-q", "main"]); save(&[1], "x1"); by_hand(&dir, &["tag", "x1"]);
+        by_hand(&dir, &["merge", "-q", "--no-edit", "y1"]); by_hand(&dir, &["switch", "-q", "y"]); by_hand(&dir, &["merge", "-q", "--no-edit", "x1"]);
+        save(&[1, 30, 20], "y2"); by_hand(&dir, &["switch", "-q", "main"]); save(&[1, 30, 10], "x2");
+        by_hand(&base, &["clone", "-q", "--filter=blob:none", &format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, d.replace('\\', "/")), "two"]);
+        let two = base.join("two"); let t = two.to_string_lossy().into_owned();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false"), ("diff.relative", "true")] { by_hand(&two, &["config", k, v]); }
+        std::fs::rename(&dir, base.join("away")).unwrap();
+        let r = merge_branch(&t, "origin/old", "main", "main", false);
+        std::fs::rename(base.join("away"), &dir).unwrap();
+        r.unwrap();
+        merge_branch(&two.join("sub").to_string_lossy(), "origin/y", "main", "main", false).unwrap();
+        assert_eq!(std::fs::read_to_string(two.join("c.txt")).unwrap(), text(&[1, 10, 20, 30]));
         let _ = std::fs::remove_dir_all(&base);
     }
 
