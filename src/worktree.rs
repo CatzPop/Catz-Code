@@ -94,7 +94,7 @@ fn exclude_worktrees(project: &Path) -> Result<(), String> {
 }
 
 /// Make `<project>/.worktrees/board-<step>` on a new branch `board/<step>` cut from HEAD. If that worktree already
-/// exists on that branch it is reused. Uncommitted work in the main tree is left alone (and is not in the worktree).
+/// exists on that branch it is reused (`on_record`: not just any repo in that place). Uncommitted work in the main tree is left alone (and is not in the worktree).
 pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
     is_repo(project)?;
     let branch = branch_name(step);
@@ -102,8 +102,7 @@ pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
     // An empty folder that a removal couldn't delete (something was still open in it) is not in the way.
     if wt.is_dir() && !wt.join(".git").exists() { let _ = std::fs::remove_dir(&wt); }
     if wt.exists() {
-        let on = git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().filter(|r| r.0).map(|r| r.1).unwrap_or_default();
-        return if on == branch { Ok(wt) } else { Err(format!("{} already exists and is not the worktree of branch {branch}", wt.display())) };
+        return if on_record(project, &wt)?.is_some_and(|w| w.0 == branch) { Ok(wt) } else { Err(format!("{} already exists and is not the worktree of branch {branch}", wt.display())) };
     }
     if branch_exists(project, &branch)? { return Err(format!("branch {branch} already exists without a worktree; remove or rename it first")); }
     exclude_worktrees(project)?;
@@ -149,6 +148,7 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     if !d.is_empty() { return Err(dirty_msg("the main tree", &d)); }
     let wt = dir(project, step);
     if wt.exists() {
+        if wt.join(".git").exists() && on_record(project, &wt)?.is_none() { return Err(format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display())); }
         let d = dirty(&wt)?;
         if !d.is_empty() { return Err(dirty_msg(&format!("the worktree of {branch}"), &d)); }
     }
@@ -208,7 +208,7 @@ pub fn clean_copy(project: &Path) -> Result<(PathBuf, String), String> {
 /// Put the clean copy on `sha`, without a trace of what the last run changed. Its git dir is named outright: without it git would look for
 /// one further up and do this to the project itself.
 fn reset_clean(project: &Path, wt: &Path, sha: &str) -> Result<(), String> {
-    if !wt.join(".git").is_file() || !linked(project)?.iter().any(|w| same_dir(&w.0, wt)) { return Err("no clean copy".into()); }
+    if on_record(project, wt)?.is_none() { return Err("no clean copy".into()); }
     let (gd, tree) = (format!("--git-dir={}", wt.join(".git").display()), format!("--work-tree={}", wt.display()));
     for args in [&["checkout", "--quiet", "--force", "--detach", sha][..], &["clean", "-ffdq"]] {
         let all: Vec<&str> = [&gd, &tree, "-c", "core.hooksPath=/dev/null"].into_iter().chain(args.iter().copied()).collect();
@@ -277,6 +277,15 @@ fn linked(project: &Path) -> Result<Vec<(PathBuf, String, bool)>, String> {
     Ok(all)
 }
 
+/// The worktree git made for `project` at `wt`: (branch, locked), without running git in there. None = something else is in that place, also a
+/// repo out of an archive, whose config names programs: git has no worktree there, or the `.git` file isn't the one git wrote for it.
+fn on_record(project: &Path, wt: &Path) -> Result<Option<(String, bool)>, String> {
+    if !wt.join(".git").is_file() { return Ok(None); }
+    let Some((_, on, locked)) = linked(project)?.into_iter().find(|w| same_dir(&w.0, wt)) else { return Ok(None) };
+    let all = project.join(git_ok(project, &["rev-parse", "--git-common-dir"])?).join("worktrees");
+    Ok(crate::git::own_dir(wt).is_some_and(|own| own.parent().is_some_and(|d| same_dir(d, &all))).then_some((on, locked)))
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) { (Ok(x), Ok(y)) => x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy()), _ => false }
 }
@@ -303,8 +312,7 @@ fn holds_repos(wt: &Path) -> Result<bool, String> {
 fn take_out(project: &Path, step: u32) -> Result<(), Cleanup> {
     let (branch, wt) = (branch_name(step), dir(project, step));
     if !wt.exists() { return Ok(()); }
-    let me = linked(project).map_err(Cleanup::Kept)?.into_iter().find(|w| same_dir(&w.0, &wt)).filter(|_| wt.join(".git").is_file());
-    let Some((_, on, locked)) = me else {
+    let Some((on, locked)) = on_record(project, &wt).map_err(Cleanup::Kept)? else {
         // An empty folder (what a removal that failed half-way leaves) holds nothing to lose.
         if !std::fs::read_dir(&wt).map(|mut d| d.next().is_none()).unwrap_or(false) { return Err(Cleanup::Kept(format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display()))); }
         return std::fs::remove_dir(&wt).map_err(|_| Cleanup::InUse);
@@ -313,7 +321,7 @@ fn take_out(project: &Path, step: u32) -> Result<(), Cleanup> {
     if locked { return Err(Cleanup::Kept(format!("the worktree of {branch} is locked; `git worktree unlock` it first"))); }
     let d = dirty(&wt).map_err(Cleanup::Kept)?;
     if !d.is_empty() { return Err(Cleanup::Kept(dirty_msg(&format!("the worktree of {branch}"), &d))); }
-    let all = crate::git::look(&wt, &[], |a| git_ok(&wt, a)).map_err(Cleanup::Kept)?; // (the edits in somebody's own repo inside it: `holds_repos`)
+    let all = crate::git::look(&wt, &["--untracked-files=normal"], |a| git_ok(&wt, a)).map_err(Cleanup::Kept)?; // (the edits in somebody's own repo inside it: `holds_repos`)
     let loose: Vec<String> = crate::git::paths(&all).into_iter().take(5).collect();
     if !loose.is_empty() { return Err(Cleanup::Kept(format!("the worktree of {branch} has files that aren't committed ({}); commit or delete them first", loose.join(", ")))); }
     let admin = git_ok(&wt, &["rev-parse", "--absolute-git-dir"]).map_err(Cleanup::Kept)?;
@@ -379,7 +387,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         git_ok(&d, &["init", "-q", "-b", "main"]).unwrap();
-        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] { git_ok(&d, &["config", k, v]).unwrap(); }
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("maintenance.auto", "false")] { git_ok(&d, &["config", k, v]).unwrap(); }
         std::fs::write(d.join("a.txt"), "one\n").unwrap();
         commit(&d, "init");
         d
@@ -639,6 +647,52 @@ mod tests {
         std::fs::write(p.join(".gitignore"), "got/\n").unwrap(); git_ok(&p, &["add", ".gitignore"]).unwrap(); git_ok(&p, &["commit", "-qm", "ignored"]).unwrap();
         assert!(merge(&p, 1).unwrap_err().contains("got"));
         assert_eq!(std::fs::read_to_string(p.join("got/b.rs")).unwrap(), "two\n");
+        cleanup(&p);
+    }
+
+    /// A folder from an archive that sits where a step's worktree goes, on the step's branch: not taken for it, and git isn't run in there.
+    #[test]
+    fn only_the_worktree_git_made_is_a_steps_worktree() {
+        use crate::git::{by_hand, took};
+        let p = repo("planted");
+        create(&p, 8).unwrap();
+        git_ok(&p, &["branch", "board/7"]).unwrap();
+        let (wt, ran) = (dir(&p, 7), p.join(".git/ran"));
+        let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        std::fs::create_dir_all(&wt).unwrap(); std::fs::write(wt.join("b.rs"), "one\n").unwrap();
+        by_hand(&wt, &["init", "-q", "-b", "board/7"]); by_hand(&wt, &["add", "."]); by_hand(&wt, &["commit", "-qm", "theirs"]);
+        by_hand(&wt, &["config", "filter.trap.clean", &format!("echo clean >> '{}'; cat", slash(&ran))]);
+        std::fs::write(wt.join(".git/info/attributes"), "*.rs filter=trap\n").unwrap(); std::fs::write(wt.join("b.rs"), "two\n").unwrap();
+        took(&ran); by_hand(&wt, &["status"]); assert!(took(&ran).contains("clean"), "plain git walks into the trap");
+        assert!(create(&p, 7).unwrap_err().contains("not the worktree"));
+        assert!(merge(&p, 7).unwrap_err().contains("not the worktree"));
+        assert_eq!(took(&ran), "");
+        // The same where git does have a worktree on record, and the `.git` file there was replaced by one that names their git dir.
+        let real = dir(&p, 8);
+        let kept = std::fs::read_to_string(real.join(".git")).unwrap();
+        std::fs::write(real.join(".git"), format!("gitdir: {}\n", slash(&wt.join(".git")))).unwrap();
+        by_hand(&wt, &["branch", "-qm", "board/8"]); took(&ran);
+        assert!(create(&p, 8).unwrap_err().contains("not the worktree"));
+        assert!(merge(&p, 8).unwrap_err().contains("not the worktree"));
+        assert!(matches!(remove_merged(&p, 8), Cleanup::Kept(why) if why.contains("not the worktree")));
+        assert_eq!(took(&ran), "");
+        std::fs::write(real.join(".git"), kept).unwrap();
+        assert_eq!(create(&p, 8).unwrap(), real);
+        // On another branch it is git's worktree, but not the step's.
+        git_ok(&real, &["switch", "-q", "-c", "other"]).unwrap();
+        assert!(create(&p, 8).unwrap_err().contains("not the worktree"));
+        cleanup(&p);
+    }
+
+    /// The user's own git hides new files in its lists: they still stop a removal.
+    #[test]
+    fn remove_sees_untracked_files_whatever_the_users_setting() {
+        let p = repo("hidden-new");
+        let wt = create(&p, 1).unwrap();
+        git_ok(&p, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+        std::fs::write(wt.join("notes.txt"), "not committed\n").unwrap();
+        match remove_merged(&p, 1) { Cleanup::Kept(why) => assert!(why.contains("notes.txt"), "{why}"), x => panic!("{x:?}") }
+        assert_eq!(std::fs::read_to_string(wt.join("notes.txt")).unwrap(), "not committed\n");
         cleanup(&p);
     }
 
