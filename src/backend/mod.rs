@@ -236,7 +236,7 @@ pub fn chat_changes(touched: Vec<String>, files: Option<&[String]>) -> ChatChang
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkView { pub a: String, pub b: String, pub budget: u32, pub max_budget: u32, pub queued: usize }
 
-/// A shared check run under way (`Checks: shared`), as the board's cards show it.
+/// A check run under way (a shared one, or a step's own), as the board's cards show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckRun {
     /// The steps this one run stands for.
@@ -266,10 +266,19 @@ pub struct BoardAuto {
     pub checks: HashMap<String, HashMap<u32, crate::board::StepCheck>>,
     /// The shared check run under way on a board with `Checks: shared`: project path -> run.
     pub runs: HashMap<String, CheckRun>,
+    /// The checks that run for one step each (no `Checks: shared`), the longest running first: project path -> runs.
+    pub solos: HashMap<String, Vec<CheckRun>>,
     /// `Checks: shared`: checks wait in the queue because these steps are fixing a failed check in the project folder: project path -> step ids.
     pub fix_holds: HashMap<String, Vec<u32>>,
     /// Wrap-up notes of finished stages (written on the API key, never into BOARD.md): project path -> `board::stage_key` -> note.
     pub wraps: HashMap<String, HashMap<String, String>>,
+}
+
+impl BoardAuto {
+    /// Every check run under way in `project`: the shared one first.
+    pub fn runs_in<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a CheckRun> { self.runs.get(project).into_iter().chain(self.solos.get(project).into_iter().flatten()) }
+    /// The check run that stands for step `id`.
+    pub fn run_of(&self, project: &str, id: u32) -> Option<&CheckRun> { self.runs_in(project).find(|r| r.steps.contains(&id)) }
 }
 
 #[derive(Clone, Debug)]

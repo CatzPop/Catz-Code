@@ -660,8 +660,9 @@ impl Backend {
                 if overdue && !r.warned { r.warned = true; slow.push((path.clone(), secs / 60, usual.unwrap_or(0))); }
                 view.runs.insert(path.clone(), CheckRun { steps: r.steps.iter().map(|s| s.0).collect(), started: r.started, usual, limit: r.limit_secs, overdue });
             }
-            // Without a shared run: the check that has run longest shows, and can be stopped.
-            else if let Some((id, s)) = m.solo_first() { view.runs.insert(path.clone(), CheckRun { steps: vec![id], started: s.started, usual: None, limit: s.limit_secs, overdue: false }); }
+            // The checks that run for one step each: every one shows, and can be stopped.
+            let solos: Vec<CheckRun> = m.solo_running().into_iter().map(|(id, s)| CheckRun { steps: vec![id], started: s.started, usual: None, limit: s.limit_secs, overdue: false }).collect();
+            if !solos.is_empty() { view.solos.insert(path.clone(), solos); }
             gates_changed |= m.gates != before || m.saved_owed() != owed_before;
             queue_changed |= m.saved_look() != look_before;
             for i in m.newly_done(b) { wrap_asks.push((path.clone(), i)); }
@@ -974,15 +975,11 @@ impl Backend {
         crate::gate::blame(r, &covered)
     }
 
-    /// "Stop check": stop the shared run of `project` that is under way, or on a board without one the check that shows as running (its
-    /// steps then wait for "Re-run check").
-    pub fn board_check_stop(&self, project: &str) {
-        if PASSIVE.load(Ordering::Relaxed) { return; }
-        // (Without a shared run: the step the board shows, not one whose check became the longest since.)
-        let shown = self.snapshot.read().unwrap().board_auto.runs.get(project).map(|r| r.steps.clone()).unwrap_or_default();
-        if let Some(m) = self.board_mem.lock().unwrap().get(project) {
-            match m.run.as_ref().filter(|r| !r.over) { Some(r) => r.cancel.store(true, Ordering::Relaxed), None => for id in shown { m.solo_stop(id); } }
-        }
+    /// "Stop check" on step `id`: stop the check that runs for it, its own or the shared run (whose steps then all wait for "Re-run check").
+    /// False = that check is over already: nothing was stopped (`AutoMem::check_stop`).
+    pub fn board_check_stop(&self, project: &str, id: u32) -> bool {
+        if PASSIVE.load(Ordering::Relaxed) { return false; }
+        self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.check_stop(id))
     }
 
     /// How these steps, whose check failed in `dir`, stand to the uncommitted files there. Empty for a worktree: only the step's own chat works in it.
@@ -2169,12 +2166,14 @@ mod tests {
         until("both boards are read", &|| { let s = b.snapshot.read().unwrap(); s.boards.contains_key(&one) && s.boards.contains_key(&two) });
 
         // Without `Checks: shared`: the long one shows and can be stopped; the others, begun after it, go on.
-        let shown = || b.snapshot.read().unwrap().board_auto.runs.get(&one).map(|r| r.steps.clone());
+        let shown = || b.snapshot.read().unwrap().board_auto.solos.get(&one).map(|v| v.iter().flat_map(|r| r.steps.clone()).collect::<Vec<_>>());
         b.board_check_rerun(&one, 3);
         until("the long check shows", &|| shown() == Some(vec![3]));
         for id in [1, 4] { b.board_check_rerun(&one, id); }
-        b.board_check_stop(&one);
+        assert!(!b.board_check_stop(&one, 2), "nothing runs for it, so nothing stops");
+        assert!(b.board_check_stop(&one, 3));
         until("it stops", &|| paused(&one, 3, crate::board::STOPPED));
+        assert!(!b.board_check_stop(&one, 3), "over already");
         // Failed among step 2's uncommitted files and passed without them: done.
         until("the pass on the clean copy ticks the step off", &|| ticked(&one, 1));
         let g = gate(&one, 1).unwrap();
@@ -2182,7 +2181,7 @@ mod tests {
         // Failed there as well: the fix prompt would say so (it has no chat to go to here).
         until("a failure goes to the step's chat", &|| paused(&one, 4, "nobody to send the fix to"));
         assert!(note(&one, 4).contains("not known to be yours: bad.txt") && note(&one, 4).contains("on a clean copy of the last commit"), "{}", note(&one, 4));
-        assert!(!ticked(&one, 3) && !ticked(&one, 4) && b.board_mem.lock().unwrap()[&one].solo_first().is_none());
+        assert!(!ticked(&one, 3) && !ticked(&one, 4) && b.board_mem.lock().unwrap()[&one].solo_running().is_empty());
 
         // `Checks: shared`: one run for both. Step 1 is through on the clean copy, the failure stays with step 2, whose file it is.
         { let mut mem = b.board_mem.lock().unwrap(); let m = mem.entry(two.clone()).or_default(); for id in [1, 2] { m.gate_queue(id, &GateCtx { effort: None, model: None, files: None, command: "x" }, now_ms()); } }

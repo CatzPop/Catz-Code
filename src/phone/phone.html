@@ -991,18 +991,19 @@ function boardTab(m) {
   if (b.bad) w.append(el("div", "notice bad", "BOARD.md has a problem, so nothing can start until it is fixed: " + b.bad));
   if (state.pause) { const p = el("div", "notice", "New starts are paused: your " + (state.pause.weekly ? "weekly" : "5-hour") + " limit is at " + Math.round(state.pause.pct) + "%" + (state.pause.until ? " (resets " + until(state.pause.until) + ")" : "") + ". ");
     const go = el("button", "btn sm", "Start now anyway"); go.onclick = () => act("/api/board", { op: "anyway" }, "Pause lifted until the limit resets"); p.append(go); w.append(p); }
-  // `Checks: shared` board: one check run stands for several steps. Its line goes on each of those cards, the one Stop button here.
-  const crun = b.run, mins = x => x < 1 ? "under a minute" : x + " min";
-  const runTxt = crun ? "One run for step" + (crun.steps.length > 1 ? "s " : " ") + (crun.stepRefs || crun.steps).join(", ") + " · " + mins(Math.max(0, Math.floor(((state.now || Date.now()) - crun.started) / 60000))) + " so far" + (crun.usual != null ? " · usually about " + mins(Math.round(crun.usual / 60)) : "") + (crun.overdue ? " · running longer than usual" : "") : "";
-  if (crun) { const p = el("div", "notice", "A check is running. " + runTxt + ". ");
-    const sb = el("button", "btn sm", "Stop check"); sb.onclick = () => { if (!confirm("Stop the check that is running? Its steps then wait for you to re-run it.")) return; sb.disabled = true; act("/api/board", { project: b.path, op: "stopcheck" }, "Stopping the check"); }; p.append(sb); w.append(p); }
+  // The checks that run now: one per step, or on a `Checks: shared` board one run for several. Its line goes on each of those cards, its Stop button here.
+  const mins = x => x < 1 ? "under a minute" : x + " min";
+  const stepsTxt = (r) => "step" + (r.steps.length > 1 ? "s " : " ") + (r.stepRefs || r.steps).join(", ");
+  const runTxt = (crun) => "One run for step" + (crun.steps.length > 1 ? "s " : " ") + (crun.stepRefs || crun.steps).join(", ") + " · " + mins(Math.max(0, Math.floor(((state.now || Date.now()) - crun.started) / 60000))) + " so far" + (crun.usual != null ? " · usually about " + mins(Math.round(crun.usual / 60)) : "") + (crun.overdue ? " · running longer than usual" : "");
+  for (const r of b.runs || []) { const p = el("div", "notice", "A check is running. " + runTxt(r) + ". ");
+    const sb = el("button", "btn sm", "Stop check"); sb.onclick = () => { if (!confirm("Stop the check of " + stepsTxt(r) + "? " + (r.steps.length > 1 ? "They then wait" : "It then waits") + " for you to re-run it.")) return; sb.disabled = true; act("/api/board", { project: b.path, op: "stopcheck", step: r.steps.find(id => byId[id]) }, "Stopping the check"); }; p.append(sb); w.append(p); }
   // The columns: side by side on a wide screen (as many open as fit, like the PC), under each other on a phone with one open.
   const kan = el("div", "kan"); w.append(kan);
   const width = wide() ? kan.clientWidth : 0, fits = [4, 3, 2].find(k => (width - (4 - k) * 65 - (k - 1) * 7) / k >= 400) || 1;
   const picked = boardCol[b.path], shut = new Set([0, 1, 2, 3]);
   for (const c of (picked != null ? [picked] : []).concat([1, 2, 3, 0].filter(c => cols[c].length && c !== picked)).slice(0, fits)) shut.delete(c);
   if (shut.size === 4) shut.delete(1);
-  const ctx = { b, crun, runTxt, feat, showPlan: plan == null && b.view.plans.length > 0 };
+  const ctx = { b, runTxt, feat, showPlan: plan == null && b.view.plans.length > 0 };
   COLS.forEach((name, c) => {
     const col = el("div", "kcol" + (shut.has(c) ? " shut" : "")), h = el("button", "khead"), sq = el("i"); sq.style.background = COL_C[c]; h.append(sq, el("b", null, name));
     if (shut.has(c)) { const bars = el("span", "kbars"); for (const id of cols[c].slice(0, 24)) { const t = el("i"); t.style.background = TONE[(b.view.cards[id] || {}).edge] || COL_C[c]; bars.append(t); } h.append(bars); }
@@ -1018,7 +1019,7 @@ function boardTab(m) {
   });
 }
 function stepCard(ctx, s, colIx) {
-  const { b, crun, runTxt } = ctx, v = b.view.cards[s.id] || {}, key = b.path + "#" + s.id, ref = s.ref || s.id, held = (b.held || []).includes(s.id), isOpen = boardPick[b.path] === s.id;
+  const { b, runTxt } = ctx, v = b.view.cards[s.id] || {}, key = b.path + "#" + s.id, ref = s.ref || s.id, held = (b.held || []).includes(s.id), isOpen = boardPick[b.path] === s.id;
   const c = el("div", "kcard" + (isOpen ? " open" : "") + (colIx === 0 ? " quiet" : "")); c.style.setProperty("--e", TONE[v.edge] && colIx === 1 ? TONE[v.edge] : COL_C[colIx]);
   const op = (o, msg, extra) => (btn) => { btn.disabled = true; act("/api/board", Object.assign(bopt(b), { op: o, step: s.id }, extra || {}), msg).then(r => { if (!r) btn.disabled = false; }); };
   const openChat = () => { location.hash = "#" + encodeURIComponent(s.session); };
@@ -1059,7 +1060,7 @@ function stepCard(ctx, s, colIx) {
     const res = ck.result, failed = res && !res.passed, live = ["running", "queued", "reviewing"].includes(ck.phase);
     const att = [ck.model, ck.effort].filter(Boolean).join(" · ") + (ck.fixes ? " · fix round " + ck.fixes : "") + (ck.retries ? " · retried " + ck.retries + "×" : "");
     const cl = el("div", "sub"); cl.append(el("span", "pill " + (ck.phase === "passed" ? "done" : live ? "running" : ck.phase === "resumed" ? "" : failed || ck.phase === "paused" ? "failed" : ""), "Check " + (CHK[ck.phase] || ck.phase)), document.createTextNode(att ? "  " + att : "")); d.append(cl);
-    if (crun && ck.phase === "running" && crun.steps.includes(s.id)) sub(runTxt);
+    const crun = ck.phase === "running" && (b.runs || []).find(r => r.steps.includes(s.id)); if (crun) sub(runTxt(crun));
     if (ck.phase === "queued" && !s.worktree && b.fixHolds && b.fixHolds.length) sub("Waits until the fix in step" + (b.fixHolds.length > 1 ? "s " : " ") + (b.fixHoldRefs || b.fixHolds).join(", ") + " is in");
     if (ck.why) sub(ck.why);
     if (failed) sub(res.outcome === "timeout" ? "The check timed out." : res.outcome === "notstarted" ? "The check couldn't start." : "Exit code " + res.code + (res.files.length ? " · " + res.files.slice(0, 4).join(", ") : ""));
