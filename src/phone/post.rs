@@ -157,7 +157,7 @@ pub(super) fn text_of<'a>(v: &'a Value, key: &str, max: usize, what: &str) -> Re
 /// start (default: one to-do step of an unlocked stage) · stage (every to-do step of the current stage) · run (auto-advance on + stage) ·
 /// auto (`on`) · retry (a step whose chat stopped) · resolve (a new chat finishes a stuck step) · set (`status` todo|done) ·
 /// plan (`goal` -> a chat that writes steps) · regroup · anyway (ignore the limit pause; no project needed) ·
-/// stopcheck (stops the check that runs for `step`, its own or the shared run; refused when that check is over, whatever else runs).
+/// stopcheck (`steps`: every step the check was shown for; stops that check, a step's own or the shared run; refused when that check is over, whatever else runs).
 pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
     use crate::board::{Status, TaskState};
     let op = vstr(v, "op").filter(|o| !o.is_empty()).unwrap_or("start");
@@ -178,6 +178,11 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
         return ok();
     }
     let (key, bd) = snap.boards.iter().find(|(k, _)| norm_path(k) == norm_path(&path)).map(|(k, bd)| (k.clone(), bd.clone())).ok_or_else(|| bad("That project has no board"))?;
+    if op == "stopcheck" {
+        let ids: Vec<u32> = v["steps"].as_array().into_iter().flatten().filter_map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok())).collect();
+        if ids.is_empty() { return Err(bad("Missing steps")); }
+        return if b.board_check_stop(&key, &ids) { ok() } else { Err(bad("That check is over already")) };
+    }
     let broken = || bd.errors.first().map(|e| bad(format!("Board file needs fixing first: {e}")));
     if op == "auto" {
         let Some(on) = v["on"].as_bool() else { return Err(bad("Missing on")) };
@@ -236,7 +241,6 @@ pub(super) fn post_board(b: &Backend, v: &Value) -> PostResult {
             if passive() { return Err(no_tokens("Running a check")); }
             b.board_check_rerun(&path, id);
         }
-        "stopcheck" => if !b.board_check_stop(&key, id) { return Err(bad("That check is over already")); },
         "fix" => {
             let failed = snap.board_auto.checks.get(&key).and_then(|c| c.get(&id)).and_then(|c| c.result.as_ref()).is_some_and(|r| !r.passed());
             if !failed { return Err(bad("That step has no failed check to fix")); }

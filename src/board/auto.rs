@@ -690,11 +690,11 @@ impl AutoMem {
         v.sort_by(|a, b| a.1.started.total_cmp(&b.1.started).then(a.0.cmp(&b.0)));
         v
     }
-    /// "Stop check" on step `id`: the shared run under way when it stands for that step, else the step's own check. False = that check is over
-    /// (the click came late): nothing is stopped, whatever runs for other steps by now.
-    pub fn check_stop(&self, id: u32) -> bool {
-        if self.run_steps().contains(&id) && let Some(r) = &self.run { r.cancel.store(true, std::sync::atomic::Ordering::Relaxed); return true; }
-        self.solo_stop(id)
+    /// "Stop check" on the check shown for `ids` (one step, or all those of a shared run): the shared run under way when it still stands for any
+    /// of them, else the one step's own check. False = that check is over (the click came late): nothing is stopped, whatever else runs by now.
+    pub fn check_stop(&self, ids: &[u32]) -> bool {
+        if self.run_steps().iter().any(|s| ids.contains(s)) && let Some(r) = &self.run { r.cancel.store(true, std::sync::atomic::Ordering::Relaxed); return true; }
+        matches!(ids, [id] if self.solo_stop(*id))
     }
     /// Stop the check that runs for step `id` alone; false = there is none. (Not once it has passed, `solo_passed`: that is no check any more.)
     fn solo_stop(&self, id: u32) -> bool { self.solo.get(&id).filter(|s| !s.passed).map(|s| s.cancel.store(true, std::sync::atomic::Ordering::Relaxed)).is_some() }
@@ -941,10 +941,10 @@ mod shared_tests {
         // Its second run, on the clean copy, has a clock of its own.
         m.solo_limit(2, &two, 1800, 9e3);
         assert_eq!(m.solo_running().iter().map(|s| (s.0, s.1.started)).collect::<Vec<_>>(), [(1, 3e3), (2, 9e3)]);
-        assert!(m.check_stop(1) && new.load(Relaxed) && !two.load(Relaxed) && on(&m) == [1, 2], "it shows until it has stopped");
+        assert!(m.check_stop(&[1]) && new.load(Relaxed) && !two.load(Relaxed) && on(&m) == [1, 2], "it shows until it has stopped");
         assert!(m.solo_end(1, &new) && !m.solo_end(1, &new));
         // The click came late: that check is over, and the one that still runs is not stopped in its place.
-        assert!(!m.check_stop(1) && !two.load(Relaxed));
+        assert!(!m.check_stop(&[1]) && !two.load(Relaxed));
         assert_eq!(m.solo_running().iter().map(|s| (s.0, s.1.limit_secs)).collect::<Vec<_>>(), [(2, 1800)]);
         m.set_note(2, Some("why"));
         m.gate_reset(2);
@@ -961,12 +961,12 @@ mod shared_tests {
         let four = m.solo_begin(4, 600, 1e3);
         assert!(on(&m) == [4] && m.solo_passed(4, &four));
         // It passed: a late click doesn't throw that away, also not before (or without) the reviewer. A fresh start of the step still does.
-        assert!(on(&m).is_empty() && !m.check_stop(4));
+        assert!(on(&m).is_empty() && !m.check_stop(&[4]));
         assert!(!four.load(Relaxed) && m.gate_reviewing(4, 2e3) && on(&m).is_empty());
         m.gate_begin(4, &ctx("cargo test"), 3e3);
         let next = m.solo_begin(4, 600, 3e3);
         assert!(four.load(Relaxed) && !m.solo_passed(4, &four));
-        assert!(m.check_stop(4) && next.load(Relaxed) && !m.solo_passed(4, &next), "the click came first");
+        assert!(m.check_stop(&[4]) && next.load(Relaxed) && !m.solo_passed(4, &next), "the click came first");
         m.set_note(4, None);
         assert_eq!((m.note(4), m.note(3)), (Some(""), None));
     }
@@ -979,17 +979,17 @@ mod shared_tests {
         for id in [1, 2] { m.gate_queue(id, &ctx("cargo test"), 1.0); }
         let r = m.next_run(&b, 600, 2.0).unwrap();
         let first = r.cancel.clone();
-        assert!(!m.check_stop(3) && !first.load(Relaxed), "not one of its steps");
-        assert!(m.check_stop(2) && first.load(Relaxed), "any of its steps stops it");
+        assert!(!m.check_stop(&[3]) && !first.load(Relaxed), "not one of its steps");
+        assert!(m.check_stop(&[2]) && first.load(Relaxed), "any of its steps stops it");
         // That run ended while the phone's confirm box was open and the next one began.
         m.run_end(r.seq, None);
         m.gate_queue(3, &ctx("npm test"), 3.0);
         let r = m.next_run(&b, 600, 4.0).unwrap();
         let next = r.cancel.clone();
-        assert!(!m.check_stop(1) && !m.check_stop(2) && !next.load(Relaxed));
+        assert!(!m.check_stop(&[1]) && !m.check_stop(&[2]) && !next.load(Relaxed));
         // Its command has returned: nothing left to stop.
         m.run_over(r.seq);
-        assert!(!m.check_stop(3) && !next.load(Relaxed));
+        assert!(!m.check_stop(&[3]) && !next.load(Relaxed));
     }
 
     #[test]
@@ -1004,12 +1004,28 @@ mod shared_tests {
         m.gate_begin(1, &ctx("cargo test"), 3.0);
         let own = m.solo_begin(1, 600, 3.0);
         assert_eq!(m.run_steps(), [2]);
-        assert!(m.check_stop(1) && own.load(Relaxed) && !shared.load(Relaxed));
+        assert!(m.check_stop(&[1]) && own.load(Relaxed) && !shared.load(Relaxed));
         gate_look(&mut m, &b, &Default::default(), false, 4.0);
         assert!(!shared.load(Relaxed), "it still stands for step 2");
         // Step 2 leaves the board: nobody could stop the run any more, and the others would wait for it.
         gate_look(&mut m, &parse(&BOARD.replace("## [~] 2. two", "## [~] 12. two")), &Default::default(), false, 5.0);
         assert!(shared.load(Relaxed));
+    }
+
+    #[test]
+    fn a_stop_for_a_shared_run_finds_it_when_one_of_its_steps_was_restarted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut m = AutoMem::default();
+        for id in [1, 2] { m.gate_queue(id, &ctx("cargo test"), 1.0); }
+        let r = m.next_run(&parse(BOARD), 600, 2.0).unwrap();
+        m.gate_reset(1);
+        m.gate_begin(1, &ctx("cargo test"), 3.0);
+        let own = m.solo_begin(1, 600, 3.0);
+        // The phone's box said "steps 1, 2".
+        assert!(m.check_stop(&[1, 2]) && r.cancel.load(Relaxed) && !own.load(Relaxed));
+        // That run is over: the check step 1 has by itself now is another one.
+        m.run_end(r.seq, None);
+        assert!(!m.check_stop(&[1, 2]) && !own.load(Relaxed));
     }
 
     /// A step whose check passed and whose [x] couldn't be written: the gate says "passed", so only the kept action gets it ticked off.

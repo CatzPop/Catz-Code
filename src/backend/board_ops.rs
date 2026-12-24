@@ -977,11 +977,11 @@ impl Backend {
         crate::gate::blame(r, &covered)
     }
 
-    /// "Stop check" on step `id`: stop the check that runs for it, its own or the shared run (whose steps then all wait for "Re-run check").
+    /// "Stop check": stop the check shown for these steps, a step's own or the shared run (its steps then all wait for "Re-run check").
     /// False = that check is over already: nothing was stopped (`AutoMem::check_stop`).
-    pub fn board_check_stop(&self, project: &str, id: u32) -> bool {
+    pub fn board_check_stop(&self, project: &str, ids: &[u32]) -> bool {
         if PASSIVE.load(Ordering::Relaxed) { return false; }
-        self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.check_stop(id))
+        self.board_mem.lock().unwrap().get(project).is_some_and(|m| m.check_stop(ids))
     }
 
     /// How these steps, whose check failed in `dir`, stand to the uncommitted files there. Empty for a worktree: only the step's own chat works in it.
@@ -2172,10 +2172,10 @@ mod tests {
         b.board_check_rerun(&one, 3);
         until("the long check shows", &|| shown() == Some(vec![3]));
         for id in [1, 4] { b.board_check_rerun(&one, id); }
-        assert!(!b.board_check_stop(&one, 2), "nothing runs for it, so nothing stops");
-        assert!(b.board_check_stop(&one, 3));
+        assert!(!b.board_check_stop(&one, &[2]), "nothing runs for it, so nothing stops");
+        assert!(b.board_check_stop(&one, &[3]));
         until("it stops", &|| paused(&one, 3, crate::board::STOPPED));
-        assert!(!b.board_check_stop(&one, 3), "over already");
+        assert!(!b.board_check_stop(&one, &[3]), "over already");
         // Failed among step 2's uncommitted files and passed without them: done.
         until("the pass on the clean copy ticks the step off", &|| ticked(&one, 1));
         let g = gate(&one, 1).unwrap();

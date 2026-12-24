@@ -397,7 +397,7 @@ impl Ui {
                 Act::Delete => self.board_del = Some((p.path.clone(), id)),
                 Act::Fix => self.b.board_check_fix(&p.path, id),
                 Act::Rerun => self.b.board_check_rerun(&p.path, id),
-                Act::Stop => { self.b.board_check_stop(&p.path, id); }
+                Act::Stop => { self.b.board_check_stop(&p.path, &[id]); }
                 Act::Anyway => self.b.board_start_anyway(),
                 Act::Set(s) => self.b.board_set(&p.path, id, s),
             }

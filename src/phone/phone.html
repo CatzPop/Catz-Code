@@ -996,7 +996,7 @@ function boardTab(m) {
   const stepsTxt = (r) => "step" + (r.steps.length > 1 ? "s " : " ") + (r.stepRefs || r.steps).join(", ");
   const runTxt = (crun) => "One run for step" + (crun.steps.length > 1 ? "s " : " ") + (crun.stepRefs || crun.steps).join(", ") + " · " + mins(Math.max(0, Math.floor(((state.now || Date.now()) - crun.started) / 60000))) + " so far" + (crun.usual != null ? " · usually about " + mins(Math.round(crun.usual / 60)) : "") + (crun.overdue ? " · running longer than usual" : "");
   for (const r of b.runs || []) { const p = el("div", "notice", "A check is running. " + runTxt(r) + ". ");
-    const sb = el("button", "btn sm", "Stop check"); sb.onclick = () => { if (!confirm("Stop the check of " + stepsTxt(r) + "? " + (r.steps.length > 1 ? "They then wait" : "It then waits") + " for you to re-run it.")) return; sb.disabled = true; act("/api/board", { project: b.path, op: "stopcheck", step: r.steps.find(id => byId[id]) }, "Stopping the check"); }; p.append(sb); w.append(p); }
+    const sb = el("button", "btn sm", "Stop check"); sb.onclick = () => { if (!confirm("Stop the check of " + stepsTxt(r) + "? " + (r.steps.length > 1 ? "They then wait" : "It then waits") + " for you to re-run it.")) return; sb.disabled = true; act("/api/board", { project: b.path, op: "stopcheck", steps: r.steps }, "Stopping the check"); }; p.append(sb); w.append(p); }
   // The columns: side by side on a wide screen (as many open as fit, like the PC), under each other on a phone with one open.
   const kan = el("div", "kan"); w.append(kan);
   const width = wide() ? kan.clientWidth : 0, fits = [4, 3, 2].find(k => (width - (4 - k) * 65 - (k - 1) * 7) / k >= 400) || 1;
