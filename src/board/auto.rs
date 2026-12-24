@@ -659,10 +659,10 @@ impl AutoMem {
         self.solo.iter().filter(|(id, _)| self.gates.get(id).is_some_and(|g| g.phase == CheckPhase::Running && !g.command.trim().is_empty()))
             .min_by(|a, b| a.1.started.total_cmp(&b.1.started).then(a.0.cmp(b.0))).map(|(id, s)| (*id, s))
     }
-    /// Stop the check that runs for step `id` alone, if there is one.
-    pub fn solo_stop(&self, id: u32) { if let Some(s) = self.solo.get(&id) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
-    /// What goes with the output of step `id`'s last check (None = nothing).
-    pub fn set_note(&mut self, id: u32, note: Option<&str>) { match note { Some(n) => { self.notes.insert(id, n.to_string()); } None => { self.notes.remove(&id); } } }
+    /// Stop the check that runs for step `id` alone, if there is one. (Not once it has passed and the reviewer reads: that is no check any more.)
+    pub fn solo_stop(&self, id: u32) { if self.gates.get(&id).is_some_and(|g| g.phase == CheckPhase::Running) && let Some(s) = self.solo.get(&id) { s.cancel.store(true, std::sync::atomic::Ordering::Relaxed); } }
+    /// What goes with the output of step `id`'s last check (None = nothing: kept as "", for `note`'s None says that nobody knows, as after a restart).
+    pub fn set_note(&mut self, id: u32, note: Option<&str>) { self.notes.insert(id, note.unwrap_or("").to_string()); }
     pub fn note(&self, id: u32) -> Option<&str> { self.notes.get(&id).map(String::as_str) }
     /// Take the gate of step `id` away: a fresh start of the step begins at its own effort with all its fix rounds.
     pub fn gate_reset(&mut self, id: u32) { self.solo_drop(id); self.notes.remove(&id); self.gates.remove(&id); self.fin.remove(&id); self.follow.remove(&id); self.ran.remove(&id); self.starts.remove(&id); self.began.remove(&id); }
@@ -919,6 +919,10 @@ mod shared_tests {
         m.solo_begin(4, 600, 1e3);
         m.gate_reviewing(4, 2e3);
         assert!(m.solo_first().is_none());
+        m.solo_stop(4);
+        assert!(!m.solo[&4].cancel.load(Relaxed), "it passed: a late click doesn't throw that away");
+        m.set_note(4, None);
+        assert_eq!((m.note(4), m.note(3)), (Some(""), None));
     }
 
     /// A step whose check passed and whose [x] couldn't be written: the gate says "passed", so only the kept action gets it ticked off.

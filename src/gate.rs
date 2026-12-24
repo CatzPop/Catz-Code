@@ -124,10 +124,11 @@ pub fn not_found(tail: &str) -> bool {
 }
 
 /// The command names program `p` itself, as written or through a variable. (Filled in, `%PATH%` holds many a word: there only a path, or a
-/// variable that is the whole word, counts.)
+/// variable at the start of a word that holds the program, maybe with arguments, counts.) cmd.exe repeats the quotes around it.
 fn names(cmd: &str, p: &str, get: impl Fn(&str) -> Option<String>) -> bool {
+    let p = p.trim_matches('"');
     cmd.contains(p) || p.contains(['\\', '/']) && expand_vars(cmd, &get).contains(p)
-        || cmd.split(|c: char| c.is_whitespace() || "&|();\"".contains(c)).any(|w| w.contains('%') && expand_vars(w, &get) == p)
+        || cmd.split(|c: char| c.is_whitespace() || "&|();<>\"".contains(c)).any(|w| w.starts_with('%') && { let v = expand_vars(w, &get); v == p || v.split_whitespace().next() == Some(p) })
 }
 
 /// `%NAME%` as cmd.exe puts it in: a name `get` doesn't know stays as it is.
@@ -990,8 +991,9 @@ error: could not compile `catz-code` (bin "catz-code" test) due to 1 previous er
         assert!(matches!(&r.outcome, Outcome::NotStarted(_)), "{r:?}");
         let var = |k: &str| (k == "A").then(|| "x y".to_string());
         assert_eq!([expand_vars("%A%\\b 50% %B% %A%", var), expand_vars("%%A%", var), expand_vars("a%", var)], ["x y\\b 50% %B% x y", "%x y", "a%"]);
-        let env = |k: &str| match k { "PATH" => Some("C:\\Demo\\VS code\\bin".to_string()), "TOOL" => Some("frob".into()), "DIR" => Some("C:\\Demo".into()), _ => None };
+        let env = |k: &str| match k { "PATH" => Some("C:\\Demo\\VS code\\bin".to_string()), "TOOL" => Some("frob".into()), "ARGS" => Some("frob --x".into()), "DIR" => Some("C:\\Demo".into()), _ => None };
         assert!(names("%TOOL% --test", "frob", env) && names("%DIR%\\x\\frob --test", "C:\\Demo\\x\\frob", env));
+        for c in ["\"%TOOL%\" --test", "%TOOL%>out.txt", "%ARGS% x"] { assert!(names(c, if c.starts_with('"') { "\"frob\"" } else { "frob" }, env), "{c}"); }
         assert!(!names("set PATH=%PATH%;tools&& npm test", "code", env), "a folder of PATH has the word in it");
         // A test that only prints the words, or fails by itself, did run.
         for cmd in ["exit 1", "echo 'x' is not recognized as an internal or external command, && exit 1"] { assert_eq!(run(&d, cmd, t).outcome, Outcome::Exited(1), "{cmd}"); }

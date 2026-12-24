@@ -967,8 +967,8 @@ impl Backend {
         let kept = self.board_mem.lock().unwrap().get(project).and_then(|m| m.note(id)).map(String::from);
         kept.or_else(|| {
             let dir = step_run_dir(project, &self.board_of(project, id), id);
-            self.board_loose(project, &[id], &dir).remove(&id).and_then(|l| crate::gate::Loose { own: vec![], ..l }.note(None))
-        }).map(|n| format!("\n\n{n}")).unwrap_or_default()
+            self.board_loose(project, &[id], &dir).remove(&id).and_then(|l| crate::gate::Loose { own: vec![], ..l }.note(None)).map(|n| format!("(The dashboard restarted since; this is how the folder is now.) {n}"))
+        }).filter(|n| !n.is_empty()).map(|n| format!("\n\n{n}")).unwrap_or_default()
     }
 
     /// A step's check finished: decide, record it, carry it out. `note` is added to a fix prompt (which steps a shared run stood for, other
