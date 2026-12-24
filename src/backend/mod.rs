@@ -1340,7 +1340,11 @@ mod tests {
         use super::board_ops::{changed_fact, heading_fact};
         let facts = |n: &str| vec!["The step has no check command.".to_string(), changed_fact(n, n.split(", ").filter(|s| !s.is_empty()).count()), heading_fact(crate::board::Status::Working), "Follow-up steps on the board that need this one: none.".to_string()];
         let body = "Add a Save button to the settings window that writes ui-prefs.json. Files: src/ui/windows.rs";
-        let good = ask_judge(&judge_question(3, "Save button", body, Some("Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass (302 tests). Looked at a --shot: the button sits under the size slider. Not verified: the click itself, no selftest covers it."), Some("done"), None, &facts("src/ui/windows.rs")));
+        let good = ask_judge(&judge_question(3, "Save button", body, Some("Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass (302 tests). Looked at a --shot: the button sits under the size slider. The settings selftest presses it and reads ui-prefs.json back: right. Not verified: a second monitor with another scale."), Some("done"), None, &facts("src/ui/windows.rs")));
+        // The same work, but what the step changed was never tried.
+        let untried = ask_judge(&judge_question(3, "Save button", body, Some("Added the Save button to `settings_window` in src/ui/windows.rs; it writes ui-prefs.json through the existing tmp+rename helper. cargo check and cargo test pass (302 tests). Not verified: I never opened the window or pressed the button, so saving itself is untried."), Some("done"), None, &facts("src/ui/windows.rs")));
+        println!("changed behaviour not tried -> {untried:?}");
+        assert!(matches!(untried, V::Unverified(_)));
         let bad = ask_judge(&judge_question(3, "Save button", body, Some("I added the button's layout, but writing the file isn't wired up yet: the prefs writer needs a refactor first, which I left for later. cargo check passes."), Some("done"), None, &facts("src/ui/windows.rs")));
         // The user asked the finished chat about the board while its check ran; its answer said it waits on the check (Project Beyond step 341).
         let mut passed = facts("src/ui/windows.rs");
@@ -1365,8 +1369,7 @@ mod tests {
         println!("asked-for look not taken -> {unseen:?}");
         assert!(matches!(unseen, V::Unverified(_)));
         println!("finished step -> {good:?}\nhalf-done step -> {bad:?}\nquestion after the report -> {asked:?}\necho-appended docs -> {echoed:?}\nheads-up answer -> {heads:?}\nmissed budget -> {budget:?}");
-        // Its report says the click, which is what the step changed, was never tried.
-        assert!(matches!(good, V::Unverified(_)));
+        assert_eq!(good, V::Done);
         assert!(matches!(bad, V::Review(_)));
         assert_eq!(asked, V::Done);
         assert_eq!(echoed, V::Done);

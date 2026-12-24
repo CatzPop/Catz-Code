@@ -143,7 +143,7 @@ pub(super) fn early_note(b: &crate::board::Board, id: u32, context: u64, cap: u6
 /// The note a step chat past its board's cap gets in its running turn: wrap up, and hand what is left to a new step by `board::UNFINISHED`.
 /// The turn reads it at its next tool boundary, which may be after the work is all done: then it adds no step.
 pub(super) fn cap_note(b: &crate::board::Board, id: u32, context: u64, cap: u64) -> String {
-    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k this board allows one step, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. A code review this step's effort calls for that hasn't run is work left: name it in the new step with the commit hashes. A real problem you found and aren't fixing gets its own step, as your rules say; this note doesn't change that. List every symptom that is still open, side notes too. If the step's work is already all done, finish as its text says and add no new step. {}",
+    format!("Note from the dashboard: this chat (board step {}) is at {}k tokens of context, past the {}k this board allows one step, and every further call re-reads all of it. Wrap up now: finish the edit under way, make sure it builds, commit what works, then hand what is left to a new step as the next paragraph says, and stop. A code review this step's effort calls for that hasn't run is work left: name it in the new step with the commit hashes. A real problem you found and aren't fixing gets its own step, as your rules say; this note doesn't change that. List every symptom that is still open, side notes too. If nothing is left, the review included, finish as the step's text says and add no new step. {}",
         step_name(b, id), context.div_ceil(1000), (cap + 500) / 1000, crate::board::UNFINISHED)
 }
 
@@ -1655,7 +1655,7 @@ mod tests {
         // The note: the size, the cap, the step as written, the wrap-up and the board's rule for handing on, and no new step when all is done.
         let n = cap_note(&dflt, 7002, 250_001, 250_000);
         assert!(n.contains("board step 7.2 (Quick replies 2/2)") && n.contains("251k tokens") && n.contains("past the 250k") && !n.contains("7002"), "{n}");
-        assert!(n.contains("finish the edit under way, make sure it builds, commit what works") && n.contains("add no new step") && n.ends_with(crate::board::UNFINISHED), "{n}");
+        assert!(n.contains("finish the edit under way, make sure it builds, commit what works") && n.contains("If nothing is left, the review included,") && n.contains("add no new step") && n.ends_with(crate::board::UNFINISHED), "{n}");
         assert!(n.contains("hasn't run is work left: name it in the new step with the commit hashes") && n.contains("gets its own step") && n.contains("every symptom that is still open"), "{n}");
     }
 

@@ -44,9 +44,9 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
         c.busy = true; c.pending.clear(); c.turn_tokens = Some((2210, 51_400));
         c.tool_secs = [("demo-a1", 0.2), ("demo-a2", 0.6)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
     }
-    if which == "long" { // `--demo long`: an idle chat whose last turn read 186k of context: the quiet "new chat or Compact" line
+    if which == "long" { // `--demo long`: an idle chat whose last turn read 286k of context: the quiet "new chat or Compact" line
         let c = f.chat.as_mut().unwrap();
-        c.pending.clear(); c.context = 186_400;
+        c.pending.clear(); c.context = 286_400;
     }
     let now = now_ms();
     let ag = |id: &str, d: &str, t: Option<&str>, st: &'static str, ago_s: f64, m: Option<&str>, act: Option<&str>| crate::transcript::Subagent {
