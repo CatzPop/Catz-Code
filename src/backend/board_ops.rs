@@ -654,11 +654,12 @@ impl Backend {
                 for id in left { if let Some(g) = m.gates.get_mut(&id) { g.phase = crate::board::CheckPhase::Running; g.at = now; gate_work.push(GateWork::Check { project: path.clone(), id, command: g.command.clone() }); m.check_began(id, now); } }
             }
             let usual = crate::gate::usual(&m.pass_secs);
-            if let Some(r) = m.run.as_mut().filter(|r| !r.over) {
+            let steps = m.run_steps();
+            if let Some(r) = m.run.as_mut().filter(|_| !steps.is_empty()) {
                 let secs = ((now - r.started) / 1000.0).max(0.0) as u64;
                 let overdue = crate::gate::overdue(secs, usual);
                 if overdue && !r.warned { r.warned = true; slow.push((path.clone(), secs / 60, usual.unwrap_or(0))); }
-                view.runs.insert(path.clone(), CheckRun { steps: r.steps.iter().map(|s| s.0).collect(), started: r.started, usual, limit: r.limit_secs, overdue });
+                view.runs.insert(path.clone(), CheckRun { steps, started: r.started, usual, limit: r.limit_secs, overdue });
             }
             // The checks that run for one step each: every one shows, and can be stopped.
             let solos: Vec<CheckRun> = m.solo_running().into_iter().map(|(id, s)| CheckRun { steps: vec![id], started: s.started, usual: None, limit: s.limit_secs, overdue: false }).collect();
@@ -928,7 +929,8 @@ impl Backend {
         // A step its chat had ticked off is open again: its work is unproven, so nothing after it may start (as after a flaky failure).
         self.board_reopen(project, &paused);
         self.board_checks_save();
-        self.toast("Check stopped".to_string(), false);
+        // (None left: the run was ended because it stood for no step any more, `gate_look_j`.)
+        if !paused.is_empty() { self.toast("Check stopped".to_string(), false); }
         self.poke();
         self.wake();
     }

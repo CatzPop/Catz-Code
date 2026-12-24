@@ -639,6 +639,8 @@ impl AutoMem {
     pub fn run_covers(&self, seq: u64, id: u32) -> bool {
         self.ran.get(&id) == Some(&seq) && self.gates.get(&id).is_some_and(|g| matches!(g.phase, CheckPhase::Running | CheckPhase::Reviewing))
     }
+    /// The steps the shared run under way still stands for (`run_covers`): one started afresh, or gone from the board, is not among them.
+    pub fn run_steps(&self) -> Vec<u32> { self.run.as_ref().filter(|r| !r.over).map(|r| r.steps.iter().map(|s| s.0).filter(|id| self.run_covers(r.seq, *id)).collect()).unwrap_or_default() }
     /// The command of run `seq` has returned and it failed: it keeps the slot until its steps are decided, but isn't running any more.
     pub fn run_over(&mut self, seq: u64) { if let Some(r) = self.run.as_mut().filter(|r| r.seq == seq) { r.over = true; } }
     /// The run `seq` is over (its command returned or was stopped): the next one may start. `pass_secs` = it passed, in this many seconds.
@@ -691,7 +693,7 @@ impl AutoMem {
     /// "Stop check" on step `id`: the shared run under way when it stands for that step, else the step's own check. False = that check is over
     /// (the click came late): nothing is stopped, whatever runs for other steps by now.
     pub fn check_stop(&self, id: u32) -> bool {
-        if let Some(r) = self.run.as_ref().filter(|r| !r.over && r.steps.iter().any(|s| s.0 == id)) { r.cancel.store(true, std::sync::atomic::Ordering::Relaxed); return true; }
+        if self.run_steps().contains(&id) && let Some(r) = &self.run { r.cancel.store(true, std::sync::atomic::Ordering::Relaxed); return true; }
         self.solo_stop(id)
     }
     /// Stop the check that runs for step `id` alone; false = there is none. (Not once it has passed, `solo_passed`: that is no check any more.)
@@ -872,6 +874,8 @@ pub fn gate_look_j(mem: &mut AutoMem, b: &Board, chats: &std::collections::HashM
     mem.gates.retain(|id, _| b.step(*id).is_some());
     mem.notes.retain(|id, _| b.step(*id).is_some());
     for id in mem.solo.keys().copied().filter(|id| b.step(*id).is_none()).collect::<Vec<_>>() { mem.solo_drop(id); }
+    // A shared run whose steps have all left the board or were started afresh: no card could stop it, and its result is nobody's.
+    if mem.run_steps().is_empty() && let Some(r) = mem.run.as_ref().filter(|r| !r.over) { r.cancel.store(true, std::sync::atomic::Ordering::Relaxed); }
     for s in &b.steps {
         match chats.get(&s.id) {
             Some(C::Busy | C::NeedsYou) => {
@@ -970,20 +974,42 @@ mod shared_tests {
     #[test]
     fn a_stop_for_a_shared_run_that_is_over_stops_no_other_one() {
         use std::sync::atomic::Ordering::Relaxed;
+        let b = parse(BOARD);
         let mut m = AutoMem::default();
-        let run = |seq, steps: &[u32]| Run { seq, steps: steps.iter().map(|id| (*id, 0.0)).collect(), command: "cargo test".into(), started: 0.0, limit_secs: 600, cancel: Default::default(), over: false, warned: false };
-        m.run = Some(run(1, &[1, 2]));
-        let first = m.run.as_ref().unwrap().cancel.clone();
+        for id in [1, 2] { m.gate_queue(id, &ctx("cargo test"), 1.0); }
+        let r = m.next_run(&b, 600, 2.0).unwrap();
+        let first = r.cancel.clone();
         assert!(!m.check_stop(3) && !first.load(Relaxed), "not one of its steps");
         assert!(m.check_stop(2) && first.load(Relaxed), "any of its steps stops it");
         // That run ended while the phone's confirm box was open and the next one began.
-        m.run_end(1, None);
-        m.run = Some(run(2, &[3]));
-        let next = m.run.as_ref().unwrap().cancel.clone();
+        m.run_end(r.seq, None);
+        m.gate_queue(3, &ctx("npm test"), 3.0);
+        let r = m.next_run(&b, 600, 4.0).unwrap();
+        let next = r.cancel.clone();
         assert!(!m.check_stop(1) && !m.check_stop(2) && !next.load(Relaxed));
         // Its command has returned: nothing left to stop.
-        m.run_over(2);
+        m.run_over(r.seq);
         assert!(!m.check_stop(3) && !next.load(Relaxed));
+    }
+
+    #[test]
+    fn a_shared_run_is_not_a_restarted_steps_and_ends_when_it_stands_for_none() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let b = parse(BOARD);
+        let mut m = AutoMem::default();
+        for id in [1, 2] { m.gate_queue(id, &ctx("cargo test"), 1.0); }
+        let shared = m.next_run(&b, 600, 2.0).unwrap().cancel;
+        // Step 1 was started afresh and has a check of its own by now (`Checks: shared` was taken out).
+        m.gate_reset(1);
+        m.gate_begin(1, &ctx("cargo test"), 3.0);
+        let own = m.solo_begin(1, 600, 3.0);
+        assert_eq!(m.run_steps(), [2]);
+        assert!(m.check_stop(1) && own.load(Relaxed) && !shared.load(Relaxed));
+        gate_look(&mut m, &b, &Default::default(), false, 4.0);
+        assert!(!shared.load(Relaxed), "it still stands for step 2");
+        // Step 2 leaves the board: nobody could stop the run any more, and the others would wait for it.
+        gate_look(&mut m, &parse(&BOARD.replace("## [~] 2. two", "## [~] 12. two")), &Default::default(), false, 5.0);
+        assert!(shared.load(Relaxed));
     }
 
     /// A step whose check passed and whose [x] couldn't be written: the gate says "passed", so only the kept action gets it ticked off.
