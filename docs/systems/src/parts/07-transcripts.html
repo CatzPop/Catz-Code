@@ -1,0 +1,40 @@
+<section class="page" data-ch="07 Reading transcripts">
+<h1><span class="num">CHAPTER 07</span>Reading transcripts</h1>
+<p class="lede">Claude Code writes every session to a file, one JSON object per line. Almost everything the app shows about a chat comes from there: the conversation, the code it wrote, the commands it ran, the tokens it used.</p>
+
+<h2>One file, read four ways</h2>
+<table>
+<tr><th>For</th><th>What is read</th></tr>
+<tr><td>A row in the sidebar</td><td>the last <b>256 KB</b>: last message, model, how it ended</td></tr>
+<tr><td>An open chat</td><td>the last <b>3 MB</b>, plus your first message, which stays pinned on top</td></tr>
+<tr><td>The Code tab</td><td>the last 8 MB, for file edits only</td></tr>
+<tr><td>Token counts and search</td><td>everything, but only once: after that only what was added</td></tr>
+</table>
+<p>Transcripts can grow past 100 MB. So nothing reads one from the start on a clock, and results are kept in memory for two to ten minutes and then dropped.</p>
+<div class="why"><span class="tag">Why reading by offset works</span>
+Claude Code only ever adds lines at the end. The app remembers how many bytes it has seen, goes there and reads on. If a file got shorter it was replaced, and is read again from the start.
+</div>
+
+<h2>The feed</h2>
+<p>The conversation view is built from the lines: your messages, Claude's text, and tool calls. Tool calls in a row are folded into one line ("Read 6 files, ran 2 commands") that you can open. Edits get a "files changed" line. Subagents have their own files beside the main one and are shown as running or finished.</p>
+<p>While Claude is writing, the transcript is behind: a line only appears there when it is complete. The missing part comes straight from the running process, up to 30 times a second. When the finished line lands in the file, it takes the place of the live one.</p>
+
+<h2>The Code tab</h2>
+<p>Every edit in the transcript becomes a before-and-after with real line numbers, grouped by file. A file being written streams in while Claude types it. That takes a small trick: the tool call arrives as JSON that isn't finished yet, so a decoder reads as much of the half-written text as is certain.</p>
+
+<h2>The Console tab</h2>
+<p>All shell commands of the chat with their output, exit result and time, drawn like a terminal. It is a record, not a live shell. For one you can type in, see <a href="#/t/terminals">Terminals</a>.</p>
+
+<h2>Which files a chat changed</h2>
+<p>The Git pane, the boards and the reviewer all ask "whose change is this?" The answer comes from three kinds of evidence:</p>
+<ol class="steps">
+<li><b>Edit tools</b> name their file. Certain.</li>
+<li><b>Shell commands</b> for which Claude Code logged a list of changed files. Certain.</li>
+<li><b>Files a command names</b> that git tracks and that were written while it ran, plus the files in commits the chat made. A good guess.</li>
+</ol>
+<div class="why"><span class="tag">Why this is so careful</span>
+Several chats often work in one folder. If a file goes to the wrong chat, a commit takes someone else's half-done work with it, or a failed check is sent to a chat that had nothing to do with it.
+</div>
+<div class="gap"><span class="tag">Gap</span>A few rare shell cases still go to the wrong chat or to nobody, for example a file that the same command both pulled from git and named.</div>
+<div class="files"><b>Key files:</b> <code>src/transcript.rs</code> (<code>Summary</code>, <code>Stats</code>, feed, subagents), <code>src/code.rs</code>, <code>src/console.rs</code>, <code>src/changes.rs</code>, <code>src/ui/chat_view.rs</code>, <code>src/ui/code_view.rs</code>, <code>src/ui/md.rs</code>.</div>
+</section>

@@ -1,0 +1,40 @@
+<section class="page" data-ch="10 The API key and helpers">
+<h1><span class="num">CHAPTER 10</span>The API key and helpers</h1>
+<p class="lede">Chats use your Claude plan. An API key is optional. With one, small helpers read along and save you looks, and single chats can run on API credit. A monthly cap, $5 unless you change it, stops both.</p>
+
+<h2>What the helpers do</h2>
+<table>
+<tr><th>Helper</th><th>What it does</th><th>Without a key</th></tr>
+<tr><td><b>Reviewer</b></td><td>decides whether a finished board step is really done (<a href="#/t/reviewer">more</a>)</td><td>each chat ticks its own step</td></tr>
+<tr><td><b>Triage</b></td><td>says whose fault a failed check is</td><td>a rule by file names</td></tr>
+<tr><td><b>Second look</b></td><td>notices a "done" that asks you something</td><td>the chat's own line counts</td></tr>
+<tr><td><b>Recap</b></td><td>one or two sentences on a finished turn</td><td>none</td></tr>
+<tr><td><b>Filing</b></td><td>puts a new chat in an area</td><td>by matching words</td></tr>
+<tr><td><b>Stage wrap-up</b></td><td>what a finished stage of a board achieved</td><td>none</td></tr>
+<tr><td><b>Commit draft</b></td><td>a commit message from the diff</td><td>you write it</td></tr>
+</table>
+<p>None of them has tools. They get text and return text; they can't change a file, a board or a chat.</p>
+
+<h2>The cap</h2>
+<ol class="steps">
+<li>Before a call, its <b>highest possible</b> cost is reserved. If that doesn't fit under the cap, the call isn't made.</li>
+<li>After it, the real cost from the answer replaces the reservation.</li>
+<li>At <b>80%</b> of the cap all helpers but the reviewer stop, so the rest is left for the reviewer and for chats you set to API credit.</li>
+</ol>
+<p>The sum is kept on this PC per month, from the list prices. A model the app doesn't know is counted like a dear one, so the tally is too high rather than too low.</p>
+<div class="why"><span class="tag">Why reserve first</span>
+Several calls run at the same time. If each only looked at what was already spent, five could each see room for one and together go over.
+</div>
+
+<h2>Chats on API credit</h2>
+<p>Each chat bills your plan or your API credit. The default is in Settings and each chat can differ. It is fixed when the process starts, so a change restarts the chat's process at the next quiet moment. When the cap is reached, a credit chat stops after its turn and says so, and queued messages wait. <b>Your next message continues it on the plan</b>, and the waiting ones go along.</p>
+
+<h2>How the key is kept safe</h2>
+<ul>
+<li>It is in one file, <code>api-key.json</code>. It is never in a log, a message, the phone's data or a command line.</li>
+<li>The window can show its last four characters and nothing more.</li>
+<li>If your environment has an <code>ANTHROPIC_API_KEY</code>, it is <b>removed</b> for every plan chat. Claude Code would take it and bill the API without a word.</li>
+<li>A chat on API credit gets the key in its environment, and only that chat.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/anthropic.rs</code> (key, calls, ledger, <code>resolve_chat</code>), <code>src/pricing.rs</code>, <code>src/backend/chats.rs</code> (<code>Extras</code>, <code>ask_judge</code>, <code>switch_billing</code>), <code>src/util.rs</code> (<code>claude_cmd</code>).</div>
+</section>

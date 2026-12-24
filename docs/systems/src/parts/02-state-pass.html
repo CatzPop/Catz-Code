@@ -1,0 +1,71 @@
+<section class="page" data-ch="02 The state pass">
+<h1><span class="num">CHAPTER 02</span>The state pass</h1>
+<p class="lede">One thread rebuilds the whole picture of the PC every second and a half: every session, limit, board and link. It puts the result in one place, the <b>snapshot</b>, and everything you see is drawn from that.</p>
+
+<h2>One picture, many readers</h2>
+<figure><svg viewBox="0 0 860 250">
+<rect x="10" y="20" width="170" height="44"/><text x="95" y="47">session files</text>
+<rect x="10" y="76" width="170" height="44"/><text x="95" y="103">transcripts</text>
+<rect x="10" y="132" width="170" height="44"/><text x="95" y="159">BOARD.md files</text>
+<rect x="10" y="188" width="170" height="44"/><text x="95" y="215">own chats, limits, git</text>
+<rect x="290" y="80" width="170" height="90" class="v"/><text x="375" y="118" class="t">build_state</text><text x="375" y="140" class="s">the state thread</text>
+<rect x="540" y="90" width="130" height="70" class="c"/><text x="605" y="122" class="t">Snapshot</text><text x="605" y="142" class="s">swapped whole</text>
+<rect x="730" y="50" width="120" height="50" class="g"/><text x="790" y="80">window</text>
+<rect x="730" y="150" width="120" height="50" class="g"/><text x="790" y="180">phone</text>
+<path d="M180 42L288 100"/><path d="M180 98L288 115"/><path d="M180 154L288 135"/><path d="M180 210L288 152"/><path d="M460 125H538"/><path d="M670 115L728 80"/><path d="M670 135L728 170"/>
+</svg><figcaption><b>Figure 2.1: how facts reach the screen.</b> Arrows only go one way. A reader can't change the snapshot.</figcaption></figure>
+<p>The snapshot is shared as a pointer. A reader takes the pointer (which takes no time), draws from it, and drops it. Meanwhile the state thread can build the next one; when it is done it swaps the pointer. So the window always draws one consistent moment, never half of an old list and half of a new one.</p>
+<p>When you click something, the button doesn't change the picture. It asks the backend to do the thing, and pokes the state thread so the result shows within a fraction of a second.</p>
+<div class="why"><span class="tag">Why nothing on the window's thread may wait</span>
+egui draws the whole window again for each frame. If drawing had to wait for a file on a slow disk or for a lock held by a thread that is waiting for git, the window would freeze. So file reads, git and child processes always happen on other threads, and no lock is held across them.
+</div>
+
+<h2>How often it runs</h2>
+<table>
+<tr><th>When</th><th>What happens</th></tr>
+<tr><td>Somebody is looking: the window is visible, or a phone asked within the last minute</td><td>a full pass every <b>1.5 s</b></td></tr>
+<tr><td>Nobody is looking</td><td>a full pass every <b>4 s</b> (the boards still have to move)</td></tr>
+<tr><td>Something happened: a click, a message, a chat's turn ending</td><td>a <b>poke</b>: a full pass at once</td></tr>
+<tr><td>An open chat is streaming</td><td>the <b>fast lane</b>: only that chat's feed, up to 30 times a second</td></tr>
+</table>
+<p>A pass costs little because it skips what didn't change. Files are read again only when their size or time changed, a transcript only from where the last read stopped, and a closed chat is looked at every 20 seconds. Slower full checks run behind that, in case a change was missed.</p>
+<div class="why"><span class="tag">Why the loops aren't slowed down to save CPU</span>
+It is the obvious saving and it is off the table (user, 2026-12-16: "we don't want to hurt experience"). A dashboard that is three seconds behind feels broken. So every saving has to come from doing less per pass, not from fewer passes.
+</div>
+
+<h2>What one pass does, in order</h2>
+<ol class="steps">
+<li><b>Collect the sessions.</b> Live session files first, then background agents, then the app's own chats, then recently closed ones, plus what the app remembers about each (name, step, folder).</li>
+<li><b>Read the limits</b>, log new readings, and work out the forecast.</li>
+<li><b>Summarise each chat</b> from the end of its transcript: last message, model, tokens, how the turn ended.</li>
+<li><b>Decide each chat's state</b>: needs you, working, waiting, done, stopped. See <a href="#/t/states">What a chat is doing</a>.</li>
+<li><b>Send notices</b> for chats that just finished or just started needing you.</li>
+<li><b>Read the boards</b> and match each step with its newest chat.</li>
+<li><b>Move the boards on</b>: start steps, begin checks, continue chats after a limit. See <a href="#/t/board-engine">Running a board</a>.</li>
+<li><b>Swap the snapshot</b> and ask the window to redraw.</li>
+</ol>
+
+<h2>The other threads</h2>
+<p>Whatever is too slow for a pass has a thread of its own and leaves its last result where the pass can pick it up. The first number is with somebody looking, the second without.</p>
+<table>
+<tr><th>Thread</th><th>Every</th><th>Work</th></tr>
+<tr><td>jobs</td><td>when asked</td><td>Your clicks and the board's actions, one after another, in order.</td></tr>
+<tr><td>claude-agents</td><td>6 to 60 s</td><td>Runs <code>claude agents --json --all</code>.</td></tr>
+<tr><td>usage</td><td>5 / 20 s</td><td>Counts tokens in new transcript lines.</td></tr>
+<tr><td>history</td><td>30 / 120 s</td><td>The app's own long-term token record.</td></tr>
+<tr><td>code, console, changes</td><td>2 to 4 / 20 s</td><td>Files a chat edited, commands it ran, what it touched.</td></tr>
+<tr><td>git</td><td>10 / 30 s</td><td>The state of each project's repository.</td></tr>
+<tr><td>mcp-usage</td><td>5 min</td><td>Which MCP servers a project's chats really call.</td></tr>
+<tr><td>models</td><td>6 h</td><td>Asks Claude Code which models it offers.</td></tr>
+<tr><td>file-writer</td><td>when asked</td><td>Saves settings files; if several versions wait, only the newest is written.</td></tr>
+<tr><td>watch</td><td>10 s</td><td>Looks whether the state and job threads still move.</td></tr>
+</table>
+
+<h2>When it gets stuck</h2>
+<p>Each of the two important threads counts a beat. The <b>watch</b> thread compares the beats every 10 seconds. If one stands still for <b>3 minutes</b>, you get a message on the board and the phone that says which thread hangs, and the log gets a line. If git is in the middle of a merge or a commit it advises you not to restart yet.</p>
+<div class="why"><span class="tag">Why the board's memory has a special lock</span>
+On 2026-12-24 every board stood still because one thread asked for a lock it already held, and waited for itself for ever. The board's memory now uses a lock that notices this: it stops with an error in a test build and writes a log line in a release build.
+</div>
+<div class="gap"><span class="tag">Gap</span>The watch thread can tell you that a thread hangs, but it can't free it. A restart of the dashboard can, and running chats are not affected by one.</div>
+<div class="files"><b>Key files:</b> <code>src/backend/mod.rs</code> (<code>spawn_threads</code>, <code>Snapshot</code>, <code>Watch</code>, <code>BoardLock</code>), <code>src/backend/state.rs</code> (<code>collect_sessions</code>, <code>build_state</code>, <code>build_feed</code>).</div>
+</section>

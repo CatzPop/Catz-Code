@@ -1,0 +1,45 @@
+<section class="page" data-ch="18 The window">
+<h1><span class="num">CHAPTER 18</span>The window</h1>
+<p class="lede">On the left a tree of everything, on the right the panes you opened. The window has no knowledge of its own: it draws the snapshot, again for each frame, and turns clicks into requests.</p>
+
+<h2>Drawing every frame</h2>
+<p>egui is an <b>immediate-mode</b> library. There is no button object that lives somewhere; the code says "a button here" each time the window is drawn, and gets back whether it was clicked. When nothing changes, nothing is drawn, so an idle window costs almost nothing.</p>
+<p>Two rules follow from that. Anything that has to stay (a scroll position, an open menu) needs an id that is the same in the next frame. And nothing in the drawing code may wait.</p>
+
+<h2>The sidebar</h2>
+<ol class="steps">
+<li><b>Your turn</b> on top: one line for every chat that waits on you, with Allow, Answer, Reply or Open right there. With many lines this part scrolls in at most the top half, and you can drag its lower edge.</li>
+<li><b>The tree</b>: project, area, chat. Each row shows state, name, model, and cost or tokens. The project row has its git line.</li>
+<li><b>Projects without chats</b>, folded at the bottom, last used first.</li>
+</ol>
+<p>The layout is worked out first, by code that knows nothing of drawing: it takes the snapshot and gives back a list of rows with their places. So the tests can check it without a window, and the phone can use the same order.</p>
+<p>A chat stays in the tree until you delete it. A deleted one comes back only if something new happens in it.</p>
+
+<h2>The dock</h2>
+<p>What is open on the right is a tree as well. Each place is one of three things:</p>
+<table>
+<tr><th>Kind</th><th>Is</th></tr>
+<tr><td>Leaf</td><td>one pane: a chat, a board, the Git pane, a terminal, Usage</td></tr>
+<tr><td>Split</td><td>two or more side by side or stacked, each with its share</td></tr>
+<tr><td>Tabs</td><td>several in one place, one in front</td></tr>
+</table>
+<p>Drag a pane by its header. Drop it on an <b>edge</b> of another to split that one, in its <b>middle</b> to make tabs, at the outer edge of the window for a full-height column, or <b>outside</b> the window to give it a window of its own. Esc calls it off. Up to 12 panes can be open. In a window narrower than 1300 pixels only the one opened last is shown.</p>
+<div class="why"><span class="tag">Why the sidebar can be moved too</span>
+It is a pane in the same tree, only one that can't be closed. That was less code than a sidebar with rules of its own, and it can stand on either side.
+</div>
+
+<h2>Inside a chat</h2>
+<p>Three tabs: <b>Chat</b>, <b>Code</b> and <b>Console</b>. Drag a tab's name out, and it becomes a pane of its own next to the chat. Above the message box is a card when Claude asks something, below it are model, effort, mode and folders.</p>
+
+<h2>How it should look</h2>
+<ul>
+<li>Plain black panes, no glow behind things.</li>
+<li>Amber only means "your turn". Nothing else may use it for decoration.</li>
+<li>Every colour has a name in the theme (seven dark themes), so no view picks its own.</li>
+<li>New looks are drawn as a picture first and compared before anything is built.</li>
+</ul>
+<div class="why"><span class="tag">Why the tree is a list and not cards</span>
+The app was made because its user was clicking through many terminal windows to find the one that had stopped. The one thing the window has to do is answer "which one needs me" without reading. A calm list with one loud colour does that; earlier designs with cards and effects didn't.
+</div>
+<div class="files"><b>Key files:</b> <code>src/home.rs</code>, <code>src/home_layout.rs</code> (rows, no drawing), <code>src/home_tree.rs</code>, <code>src/home_inspector.rs</code>, <code>src/ui/panes.rs</code> (the dock's rules), <code>src/ui/dock.rs</code> (its drawing), <code>src/theme.rs</code>, <code>src/look.rs</code>.</div>
+</section>

@@ -1,0 +1,57 @@
+<section class="page" data-ch="03 What a chat is doing">
+<h1><span class="num">CHAPTER 03</span>What a chat is doing</h1>
+<p class="lede">The app's first job is to tell you which chat needs you. Claude Code only says "busy" or "idle", so the rest is worked out, and the best source is the chat itself: every chat is asked to end its turn with one hidden line that says how it ended.</p>
+
+<h2>The states</h2>
+<table>
+<tr><th>You see</th><th>Inside</th><th>Means</th></tr>
+<tr><td><span class="pill p-a">Your turn</span></td><td><code>You</code></td><td>It can't go on without you: a permission question, a choice, a reply, or something only you can do.</td></tr>
+<tr><td><span class="pill p-c">Working</span></td><td><code>Busy</code></td><td>Claude is thinking, a tool runs, or a subagent is still going.</td></tr>
+<tr><td><span class="pill p-v">Waiting</span></td><td><code>Ready</code> or <code>Busy</code>, with a wait "on something"</td><td>Its turn ended and it will go on without you: it waits for a pull request or another chat, or a background command it started still runs.</td></tr>
+<tr><td><span class="pill p-g">Done</span></td><td><code>Ready</code></td><td>The turn ended and nothing is asked of you.</td></tr>
+<tr><td><span class="pill p-r">Stopped</span></td><td><code>Failed</code></td><td>The turn ended early, on a plan limit or an error. It is not finished.</td></tr>
+<tr><td>Closed</td><td><code>Done</code></td><td>No process any more. You can go on by writing to it.</td></tr>
+</table>
+<p>In the sidebar and on the phone these become four columns: needs you, working, waiting, done. A stopped chat counts as needing you.</p>
+<div class="why"><span class="tag">Why a finished chat is green and not "your turn"</span>
+Early versions marked every finished chat as waiting for you, so nearly everything was, always, and the mark meant nothing (user, 2026-11-18). Amber is now kept for chats that really can't continue. A chat that finished since you last looked gets a small green dot instead.
+</div>
+<div class="why"><span class="tag">Why stopped looks different from done</span>
+A chat cut off by a limit also goes quiet, and for a while it showed as done (2026-11-21). A step that looks finished and isn't is the most expensive mistake a dashboard can make, so it has its own red mark, and the board never counts it as done.
+</div>
+
+<h2>The hidden line</h2>
+<p>Each chat started from the app gets a short note in its system prompt. It says: end the last message of every turn with one of these.</p>
+<pre><code>&lt;state&gt;done&lt;/state&gt;
+&lt;state&gt;reply: check that the login works&lt;/state&gt;
+&lt;state&gt;decision: keep the old menu or drop it&lt;/state&gt;
+&lt;state&gt;waiting: the build of the release&lt;/state&gt;</code></pre>
+<p>The app takes the line out of the text before you see it, also while the answer is still streaming. The words after the colon are what the "Your turn" row shows. The chat's own word beats every guess below.</p>
+
+<h2>The order of the rules</h2>
+<ol class="steps">
+<li><b>No process</b>: closed.</li>
+<li><b>A permission question or a question card is open</b>: your turn. The app knows this for certain, because the question came to it.</li>
+<li><b>Claude Code says busy</b>: working. A tool that has run for more than two minutes is named.</li>
+<li><b>The last entry is an error</b>: stopped, with the reason (plan limit, not logged in, the service was overloaded).</li>
+<li><b>Subagents still run</b>: working, even though the turn is over.</li>
+<li><b>The hidden line</b> says how the turn ended. If it says <code>waiting</code> and a background command the chat started still runs, the row names that ("1 background task"). If it says <code>done</code>, such a command doesn't matter: a server left running is no reason to wait.</li>
+<li><b>No hidden line</b> (a session in a normal terminal): Haiku reads the end of the reply once and answers in the same form. The answer is saved, so the same reply is never read twice. If Haiku can't be asked, a reply that ends in a question counts as your turn.</li>
+</ol>
+
+<h2>The second look</h2>
+<p>Sometimes a chat writes "done" under a text that clearly asks you something. If you saved an API key, such a reply gets one extra look by Sonnet. Cheap word rules pick which replies are worth asking about, so most turns cost nothing.</p>
+<p>The second look can only turn "done" or "waiting" into "your turn", never the other way. Board steps don't get one: they have their own <a href="#/t/reviewer">reviewer</a>.</p>
+<p>A chat that said it waits on something more than <b>two hours</b> ago stays in the waiting column with the words "2h+ ago, check it".</p>
+<div class="why"><span class="tag">Why a guess may only add work for you, never hide it</span>
+A wrong "your turn" costs you one look. A wrong "done" can cost a night: the chat sits there and nobody knows. So every guess in this chain leans the same way.
+</div>
+
+<h2>Notices</h2>
+<p>When a chat starts needing you, or finishes, there is a short chime. There are no popup windows. On the phone, optional alerts work the same way (<a href="#/t/phone">Phone</a>). The chime comes once: while the app is still finding out how a turn ended, the chat keeps showing as working for up to 45 seconds.</p>
+<div class="why"><span class="tag">Why only a sound</span>
+Popups came up over games and other work. The user asked for sound alone on 2026-11-19. The popup card's code only exists for screenshots now.
+</div>
+<div class="gap"><span class="tag">Gap</span>For chats without the hidden line, Haiku is right most of the time but not always. In a test over the 60 newest chats, one of 50 answers was wrong: it took a choice that belonged to a later board step for a question to the user.</div>
+<div class="files"><b>Key files:</b> <code>src/backend/state.rs</code> (<code>build_state</code>), <code>src/backend/chats.rs</code> (<code>told_end</code>, <code>second_look</code>, <code>turn_state</code>, <code>sounds_like_ask</code>), <code>src/transcript.rs</code> (<code>STATE_NOTE</code>, <code>split_state</code>), <code>src/home_layout.rs</code> (<code>status_of</code>).</div>
+</section>

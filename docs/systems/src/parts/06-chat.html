@@ -1,0 +1,73 @@
+<section class="page" data-ch="06 Talking to a chat">
+<h1><span class="num">CHAPTER 06</span>Talking to a chat</h1>
+<p class="lede">A chat in the app is <code>claude -p</code> with its input left open. Messages go in as JSON lines, answers come out as JSON lines, and permission questions travel over the same pipes, so they can be answered from the window or the phone.</p>
+
+<h2>How claude is started</h2>
+<table>
+<tr><th>Argument</th><th>What for</th></tr>
+<tr><td><code>-p --input-format stream-json --output-format stream-json</code></td><td>No terminal screen: JSON in, JSON out, for as many turns as you like.</td></tr>
+<tr><td><code>--include-partial-messages</code></td><td>Text while it is written, not only when it is finished.</td></tr>
+<tr><td><code>--permission-prompt-tool stdio</code></td><td>Permission questions come out as a line and wait for a line back.</td></tr>
+<tr><td><code>--session-id</code> or <code>--resume</code></td><td>A new chat, or an old one continued.</td></tr>
+<tr><td><code>--model</code>, <code>--effort</code>, <code>--permission-mode</code>, <code>--agent</code>, <code>--add-dir</code></td><td>What you picked for the chat.</td></tr>
+<tr><td><code>--append-system-prompt-file</code></td><td>The app's own note: the hidden state line, and how boards work.</td></tr>
+<tr><td><code>--settings</code></td><td>Switches off the MCP servers this project doesn't use.</td></tr>
+</table>
+<div class="why"><span class="tag">Why -p, and what it costs</span>
+A terminal screen can only be read by guessing at characters. JSON lines say exactly what is text, what is a tool, what is a question. The price: such chats can't use Claude Code's own Remote Control, which is why the app has its own <a href="#/t/phone">phone page</a>.
+</div>
+
+<h2>What happens when you press Enter</h2>
+<table>
+<tr><th>The chat is</th><th>Your message</th></tr>
+<tr><td>new</td><td>gets an id, a host is started, and the first words become its name</td></tr>
+<tr><td>between turns</td><td>starts the next turn</td></tr>
+<tr><td>closed</td><td>starts a host that resumes it, with its old model, effort and folders</td></tr>
+<tr><td>open in a terminal somewhere else</td><td>is refused: two processes on one session would tangle it</td></tr>
+<tr><td>in the middle of a turn</td><td>goes in <b>at once</b>, and Claude reads it at its next tool call (see below)</td></tr>
+</table>
+<p>If you changed the folders or the billing since the chat started, its process is restarted first, because Claude Code only reads those at the start. A new model applies from the next turn without a restart.</p>
+
+<h2>Writing to a chat that is working</h2>
+<p>Claude looks at new messages between two tool calls. In a long build that can take minutes, so you would be left without an answer. The app does two things at once:</p>
+<ol class="steps">
+<li>It puts your message into the running turn. The working copy will read it and act on it.</li>
+<li>It starts a <b>side reply</b>: a short separate call on a copy of the conversation that only answers you. It appears under your message, usually within seconds, and changes nothing.</li>
+</ol>
+<p>Messages from the board, from linked chats and from checks don't do this. They wait in the queue until the turn is over.</p>
+<div class="why"><span class="tag">Why two answers</span>
+"How far are you?" shouldn't have to wait for a build, and it shouldn't stop the build either. Only the working copy can change what is being done; only the side copy can answer now.
+</div>
+
+<h2>The queue</h2>
+<p>Messages that have to wait are saved in <code>hosts/&lt;id&gt;.queue</code>, so a restart doesn't lose them. If the app ended while one was just going out, it can't know whether Claude got it. Then the message is handed back to you in the box instead of being sent a second time.</p>
+
+<h2>Permission questions</h2>
+<p>When Claude wants to do something its mode doesn't allow, a <code>control_request</code> line comes out and Claude waits. The app shows a card: in the chat, in "Your turn", on the phone. Your answer goes back as a <code>control_response</code>:</p>
+<table>
+<tr><th>Button</th><th>What Claude gets</th></tr>
+<tr><td><b>Allow</b></td><td>yes, for this one call</td></tr>
+<tr><td><b>Always</b></td><td>yes, plus the rule Claude Code itself suggested, so it won't ask again</td></tr>
+<tr><td><b>Deny</b>, or typing a reply</td><td>no, with your words as the reason</td></tr>
+<tr><td>an option on a question card</td><td>the chosen answer</td></tr>
+</table>
+<p>Answers are noted beside the host's files. After a restart the app reads the whole log again, and without the note it would show questions you answered long ago.</p>
+<table>
+<tr><th>Mode</th><th>Asks</th></tr>
+<tr><td>Auto permissions</td><td>only what Claude Code's own safety check stops</td></tr>
+<tr><td>Allow edits, ask for commands</td><td>before commands</td></tr>
+<tr><td>Ask before every action</td><td>before edits and commands</td></tr>
+<tr><td>Plan only</td><td>changes nothing and proposes a plan</td></tr>
+</table>
+
+<h2>Names</h2>
+<p>A chat is named after your first message right away. Haiku then gives it a proper title, and again after 3, 8 and 20 messages, since chats drift. The order of importance: a name you typed, the app's title, the title Claude Code made.</p>
+
+<h2>Long chats</h2>
+<p>Every call re-reads the whole conversation, so a long chat is slow and costs more. Past 250,000 tokens (or 75% of what the model can hold, if that is less) a <b>Compact</b> button appears. Board chats are told to wrap up instead (<a href="#/t/board-engine">Running a board</a>).</p>
+
+<h2>Pictures</h2>
+<p>Pictures you paste or drop are made smaller (at most 1568 pixels on the long side, which is what the model sees anyway) and sent inside the message. Other files are sent as a path that Claude reads.</p>
+<div class="gap"><span class="tag">Gap</span>A picture without text sent to a chat that is working does reach Claude, but the side reply doesn't get it and may say that no picture came. Being fixed at the time of writing.</div>
+<div class="files"><b>Key files:</b> <code>src/chat.rs</code> (<code>Chat</code>, <code>inject</code>, <code>Pending</code>, <code>LiveTool</code>), <code>src/backend/chats.rs</code> (<code>chat_send_now_x</code>, <code>start_aside</code>, titles), <code>src/attach.rs</code>, <code>src/models.rs</code>, <code>src/ui/composer.rs</code>.</div>
+</section>

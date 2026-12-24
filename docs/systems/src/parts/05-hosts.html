@@ -1,0 +1,72 @@
+<section class="page" data-ch="05 Chat hosts">
+<h1><span class="num">CHAPTER 05</span>Chat hosts</h1>
+<p class="lede">Behind every running chat stands a small program without a window, the <b>chat host</b>. It owns the <code>claude</code> process, writes down everything it says, and lets the dashboard connect, leave and come back.</p>
+
+<h2>Why a host at all</h2>
+<p><code>claude -p</code> talks over its input and output pipes. Whoever started it holds the other ends; when that program ends, the chat ends with it. So the program that holds the pipes must be one that never needs a restart. The host is that program: it does so little that it has no reason to change.</p>
+<figure><svg viewBox="0 0 860 190">
+<rect x="20" y="60" width="190" height="64" class="v"/><text x="115" y="88" class="t">Dashboard</text><text x="115" y="108" class="s">comes and goes</text>
+<rect x="330" y="60" width="190" height="64" class="c"/><text x="425" y="88" class="t">Chat host</text><text x="425" y="108" class="s">stays</text>
+<rect x="640" y="60" width="190" height="64" class="a"/><text x="735" y="88" class="t">claude -p</text><text x="735" y="108" class="s">stays</text>
+<path d="M210 80H328"/><path d="M330 106H212"/><path d="M520 80H638"/><path d="M640 106H522"/>
+<text x="270" y="70" class="s">your lines</text><text x="270" y="126" class="s">its lines</text><text x="580" y="70" class="s">stdin</text><text x="580" y="126" class="s">stdout</text>
+<path d="M425 124V156"/><text x="425" y="176" class="s">&lt;id&gt;.out: every line, on disk</text>
+</svg><figcaption><b>Figure 5.1: the host in the middle.</b> The left connection can break at any time. The right one never does.</figcaption></figure>
+
+<h2>Starting one</h2>
+<ol class="steps">
+<li>The dashboard copies its own exe to <code>hosts/bin/</code>, one copy per build, and starts that copy. The installed exe stays free to be replaced.</li>
+<li>The copy runs with <code>--chat-host &lt;id&gt; --cwd &lt;folder&gt; -- &lt;arguments for claude&gt;</code>, cut loose from the dashboard so it doesn't end with it.</li>
+<li>The host starts <code>claude</code> <b>paused</b>, puts it in a Windows job, and only then lets it run. Nothing it starts can slip out of the job.</li>
+<li>It opens a port that only this PC can reach and writes port, a random token and the protocol number to <code>hosts/&lt;id&gt;.json</code>.</li>
+<li>The dashboard connects, shows the token, and says from which point in the log it wants to read.</li>
+</ol>
+
+<h2>The conversation between the two</h2>
+<p>One JSON object per line, in both directions.</p>
+<table>
+<tr><th>To the host</th><th>From the host</th></tr>
+<tr><td><code>attach</code> with a place in the log</td><td><code>hello</code>, then every <code>line</code> from that place on, then new ones live</td></tr>
+<tr><td><code>stdin</code> with a line and a number</td><td><code>ack</code> with that number, once <code>claude</code> has it</td></tr>
+<tr><td><code>ping</code></td><td><code>pong</code></td></tr>
+<tr><td><code>kill</code></td><td><code>exit</code> with the exit code</td></tr>
+</table>
+<ul>
+<li><b>Nothing is lost.</b> Output goes to the log first. A dashboard that was away for an hour asks for everything since the last byte it saw.</li>
+<li><b>Nothing runs twice.</b> Each message to Claude has a number. If the connection broke before the <code>ack</code>, the dashboard sends it again, and a host that already had it says so and does nothing.</li>
+<li><b>One client at a time.</b> A new one that connects replaces the old one.</li>
+</ul>
+<div class="why"><span class="tag">Why the protocol number may never change</span>
+Hosts live longer than versions of the app. A new dashboard has to talk to a host that an older build started hours ago. If the number were raised, every running chat would be out of reach after the next update. A host with another number is left alone to finish its turn, never killed.
+</div>
+
+<h2>Coming back after a restart</h2>
+<p>On start the dashboard looks at each <code>hosts/*.json</code> and picks one of three:</p>
+<table>
+<tr><th>What it finds</th><th>What it does</th></tr>
+<tr><td>The process lives and answers a ping</td><td><b>Attach</b>: read the log, show the chat as if nothing happened.</td></tr>
+<tr><td>The process is gone</td><td><b>Drop</b>: the chat is closed. You can go on with it.</td></tr>
+<tr><td>It lives but can't be used (another protocol, no answer)</td><td><b>Leave</b>: don't touch it.</td></tr>
+</table>
+<p>Windows gives process numbers out again, so "is process 4711 alive" isn't enough. The start time is compared as well.</p>
+<p>While this goes on the window already fills with everything else, on another thread.</p>
+
+<h2>Memory and speed limits</h2>
+<p>Each chat has its own job: end the chat and everything it started ends too, also a forgotten test server. All those jobs sit in one shared job for all chats, with two limits:</p>
+<ul>
+<li><b>20 GB</b> of memory together. Windows refuses more to the chats, and the rest of the PC goes on.</li>
+<li>Below-normal priority, so a game or video call comes first.</li>
+</ul>
+<p>Both can be changed in <code>chat-limits.json</code> (<code>{"memory_gb": 32, "below_normal": true}</code>).</p>
+<div class="why"><span class="tag">Why a cap on all chats together</span>
+Ten board steps can each start a full release build at the same minute. No one of them is wrong; the sum can still use up all the memory and freeze the PC. A cap on the sum lets one build fail instead, and the board tries again (<a href="#/t/board-engine">low memory</a>).
+</div>
+
+<h2>When a host ends</h2>
+<ul>
+<li>When <code>claude</code> ends, the host waits 3 seconds for the last output, notes the exit code, and ends.</li>
+<li>If no dashboard has connected for <b>24 hours</b> it closes the chat.</li>
+<li><b>Quit</b> in the tray leaves all hosts running. <b>Quit and stop all chats</b> ends them.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/chathost.rs</code> (host, client, <code>host_fate</code>, <code>PROTOCOL</code>, the jobs), <code>src/backend/chats.rs</code> (reattach). Check: <code>--host-selftest</code>, with a stand-in for <code>claude</code>.</div>
+</section>

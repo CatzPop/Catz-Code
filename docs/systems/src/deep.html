@@ -1,0 +1,91 @@
+<article data-topic="start">
+<section data-kind="how" data-title="What you are looking at">
+<p>Catz Code is a Windows program for people who run many Claude Code sessions at once. It does four things:</p>
+<table>
+<tr><th>It</th><th>Read more</th></tr>
+<tr><td><b>shows every session</b> on the PC by project, and which one needs you</td><td><a href="#/t/states">What a chat is doing</a></td></tr>
+<tr><td><b>runs chats</b> of its own that survive a restart of the app</td><td><a href="#/t/hosts">Chat hosts</a></td></tr>
+<tr><td><b>works through boards</b>: lists of tasks, each done by a chat, checked and ticked off</td><td><a href="#/t/board-file">The board file</a></td></tr>
+<tr><td><b>shows the plan limits</b> and where they are heading</td><td><a href="#/t/usage">Limits and usage</a></td></tr>
+</table>
+<p>The phone page, the Git pane and the terminals are there so that you don't have to leave the app for them.</p>
+<p>This guide explains how each part works and why. Where it and the code disagree, the code is right.</p>
+</section>
+<section data-kind="how" data-title="One message, from Enter to answer">
+<p>If you read only one page, read this. It touches most of the systems.</p>
+<ol class="steps">
+<li><b>You press Enter.</b> The window hands the text to the backend and goes on drawing. A worker thread takes it from there.</li>
+<li><b>The chat is found or started.</b> If it has no process, a <a href="#/t/hosts">chat host</a> is started, which starts <code>claude</code>.</li>
+<li><b>The message goes out</b> as one JSON line with a number: dashboard, host, <code>claude</code>. The host confirms the number.</li>
+<li><b>Claude answers in pieces.</b> Each line goes to the host's log and to the dashboard. The fast lane redraws the open chat up to 30 times a second.</li>
+<li><b>Claude wants to run a command</b> that needs your yes. A question line comes out and Claude waits. The <a href="#/t/state-pass">state pass</a> sees it, the chat goes to "Your turn", and there is a chime.</li>
+<li><b>You press Allow</b>, here or on the phone. The answer travels back the same way.</li>
+<li><b>The turn ends.</b> The last line of the reply, which you never see, says <code>done</code>. The chat turns green.</li>
+<li><b>Meanwhile</b> Claude Code wrote everything to its transcript. The usage thread counts the tokens there, the Code tab shows the edits, and the Git line says "2 changed".</li>
+</ol>
+<p>If you had closed the window after step 3, steps 4 and 8 would have happened all the same. At the next start the app would have read the host's log from where it stopped.</p>
+</section>
+<section data-kind="how" data-title="Build and run it">
+<p>You need Windows 10 or 11, Claude Code installed and logged in, Rust, and Node.js for the limit meters.</p>
+<pre><code>cargo build --release
+target\release\catz-code.exe</code></pre>
+<p>To have it update itself, copy the exe to <code>bin\Catz Code.exe</code> in the repository and start that one (<a href="#/t/updates">Updates and crashes</a>). For the meters, add the status line to <code>~/.claude/settings.json</code> as the README shows.</p>
+</section>
+<section data-kind="how" data-title="Before you change something">
+<ul>
+<li><b>The running app is in use.</b> Don't end it, and don't start the exe to try something: a second start brings the running window to the front. Use <code>--shot</code> or a self-test (<a href="#/t/testing">Testing</a>).</li>
+<li><b>Don't change the protocol of the chat hosts.</b> Running chats would be out of reach.</li>
+<li><b>Several chats may be editing this folder.</b> Commit your own files by name, and never stash.</li>
+<li><b>The code isn't formatted by <code>cargo fmt</code>.</b> Don't run it; it would change every file.</li>
+<li><b>The repository is public.</b> Tests and pictures use made-up names.</li>
+</ul>
+</section>
+</article>
+
+<article data-topic="state-pass">
+<section data-kind="lab" data-title="Try it: follow one pass">
+<p>Click a step, or let it run.</p>
+<div data-widget="pass"></div>
+</section>
+</article>
+
+<article data-topic="states">
+<section data-kind="lab" data-title="Try it: how did the turn end?">
+<p>Choose what the app knows about a chat whose turn is over, and see what it makes of it.</p>
+<div data-widget="ending"></div>
+</section>
+</article>
+
+<article data-topic="usage">
+<section data-kind="lab" data-title="Try it: the forecast">
+<p>The 5-hour window with the app's own formula. It assumes a reading every 5 minutes, with even use before the last 45 minutes and even use within them.</p>
+<div data-widget="forecast"></div>
+</section>
+</article>
+
+<article data-topic="board-file">
+<section data-kind="lab" data-title="Try it: which steps can start?">
+<p>Six steps with needs and files. Click a step that is ready to start it, click it again to finish it, and watch what that sets free.</p>
+<div data-widget="board"></div>
+</section>
+</article>
+
+<article data-topic="checks">
+<section data-kind="lab" data-title="Try it: take a step through the gate">
+<p>You decide what the check and the reviewer say; the board does the rest by its real rules.</p>
+<div data-widget="gate"></div>
+</section>
+</article>
+
+<article data-topic="git">
+<section data-kind="deep" data-title="How a partial commit is made">
+<p>Git commits what is in its <b>index</b>, a list of prepared files. All chats in the folder share that one list, so using it for "only these three files" would disturb whatever a chat has prepared there.</p>
+<ol class="steps">
+<li>The app takes git's own lock on the index, so no other git can change it for a moment.</li>
+<li>It builds two copies of the index: one holds the last commit plus your ticked files, and is committed. The other is the old index with the same files updated, for afterwards.</li>
+<li>It commits from the first copy. Your hooks run as usual.</li>
+<li>It puts the second copy in the index's place, which also opens the lock.</li>
+</ol>
+<p>What another chat had staged is still staged, and your commit holds nothing but what you ticked. If the app is closed in the middle, it finds its own lock at the next look and tidies up: if the commit was already made, it puts the prepared index in place first, since with the old one the next commit would undo it.</p>
+</section>
+</article>

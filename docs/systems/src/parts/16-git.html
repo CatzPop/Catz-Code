@@ -1,0 +1,46 @@
+<section class="page" data-ch="16 Git">
+<h1><span class="num">CHAPTER 16</span>Git</h1>
+<p class="lede">Each project shows a small line with what git has to say: changed files, commits to push, commits to pull. The Git pane behind it commits, pushes, pulls, merges and switches branches. It uses your own <code>git</code>, and it is careful because chats edit the same folder at the same time.</p>
+
+<h2>Watching</h2>
+<ul>
+<li>Every project's status is read every 10 to 30 seconds, and every 3 seconds while its pane is open.</li>
+<li>A quiet <b>fetch</b> runs when the last one is more than 5 minutes old, so "to pull" is true. It never asks for a password.</li>
+<li>Reading never takes git's lock, so it can't get in the way of a chat that commits at that moment.</li>
+</ul>
+
+<h2>Committing</h2>
+<p>Changed files are grouped under the chat that changed them (<a href="#/t/transcripts">how that is known</a>). You tick files, write a message or have one drafted, and commit. <b>Only the ticked files</b> go in; everything else stays exactly as it was, staged or not.</p>
+<p>New files you didn't tick stay out, also one that a chat created a second ago. If a file was staged in the meantime that you never saw, the commit stops and says so.</p>
+<div class="why"><span class="tag">Why never "add everything"</span>
+With five chats in one folder, "all changes" means five half-finished jobs. A commit takes what you looked at and nothing that turned up since.
+</div>
+
+<h2>Everything else</h2>
+<table>
+<tr><th>Action</th><th>Rule</th></tr>
+<tr><td>Push</td><td>never forced</td></tr>
+<tr><td>Pull</td><td>only moves forward; if both sides have new commits it offers a merge</td></tr>
+<tr><td>Merge</td><td>shows conflicts before you start; if one happens anyway, the merge is undone</td></tr>
+<tr><td>Merge into another branch</td><td>is done in a side copy, so your folder doesn't move</td></tr>
+<tr><td>Switch branch</td><td>not while tracked files have changes, or chats work in the folder</td></tr>
+<tr><td>Undo last commit</td><td>only an ordinary one that isn't pushed; the changes stay</td></tr>
+</table>
+<p>Commits, merges and pulls have no time limit.</p>
+<div class="why"><span class="tag">Why no time limit on a commit</span>
+On Windows, stopping <code>git</code> ends only the small starter program; the real git goes on. The app would say "failed" and the commit would still appear when a slow hook was finished.
+</div>
+
+<h2>Trust</h2>
+<p>A repository can name programs in its own settings that git runs when you only ask for its status. So the app runs git in a project only after you said yes once in the Git pane. Until then it shows the branch name, which it reads from a file without git.</p>
+<ul>
+<li>Projects that were in your list before this rule came count as trusted.</li>
+<li>Board checks in that project wait for the same yes, since a board can name any command.</li>
+<li>Repositories inside a repository are left alone unless they are your own submodules.</li>
+</ul>
+<div class="why"><span class="tag">Why ask at all</span>
+The app looks at every project by itself, all the time. Without the question, unpacking someone's archive into a listed project would be enough to run their program, without a click.
+</div>
+<p>As with any tool that runs code from a folder, only say yes to projects whose origin you know.</p>
+<div class="files"><b>Key files:</b> <code>src/git.rs</code> (<code>commit_paths</code>, <code>IndexLock</code>, <code>merge_branch</code>, <code>undo_last</code>), <code>src/trust.rs</code>, <code>src/backend/gitops.rs</code>, <code>src/ui/git_view.rs</code>.</div>
+</section>

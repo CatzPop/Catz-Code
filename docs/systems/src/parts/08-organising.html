@@ -1,0 +1,50 @@
+<section class="page" data-ch="08 Areas, links, search and tools">
+<h1><span class="num">CHAPTER 08</span>Areas, links, search and tools</h1>
+<p class="lede">The parts that keep many chats in order: areas to file them under, links that let two chats talk, a search over everything, saved prompts, and a choice of which tools each project loads.</p>
+
+<h2>Areas</h2>
+<p>Below a project the sidebar has areas ("Login", "Menus", "Server"), up to five levels deep. A chat is filed by the first of these that gives an answer:</p>
+<ol class="steps">
+<li>You move it. That is final.</li>
+<li>It is a board step: the step's <code>Area:</code> line says where.</li>
+<li>Its words match an area's name.</li>
+<li>With an API key, a small call picks one. A guess may be corrected once by a later guess, never after you moved the chat.</li>
+</ol>
+
+<h2>Linked chats</h2>
+<p>Drag from the dot in front of one chat to another chat to link them. Each is told once, with its next message, who the other is and which command sends it a message.</p>
+<ol class="steps">
+<li>A chat runs <code>catz-code.exe --send --from … --to … "text"</code>. No window opens; the text goes into an inbox folder.</li>
+<li>The app checks it: are they linked, is there budget left, is it under 4,000 characters.</li>
+<li>When the other chat's turn is over, it gets the message, marked as coming from a chat and not from you.</li>
+</ol>
+<p>Each link has a budget of <b>8 messages</b>. When you write to either chat, it is full again.</p>
+<div class="why"><span class="tag">Why a budget</span>
+Two polite chats can thank each other until your weekly limit is gone. Eight messages are enough to agree on something; after that a person should look.
+</div>
+<div class="why"><span class="tag">Why the message says it isn't from you</span>
+A chat treats what you say as an instruction. Text from another chat is information. Without the mark, one chat that misread something could give orders to the other in your name.
+</div>
+
+<h2>Search</h2>
+<p>The box in the sidebar filters names at once and looks through the text of every chat in the background. Up to 400 KB of text per chat is indexed and saved, so after a restart only new lines have to be read. It shows up to 200 hits.</p>
+
+<h2>Saved prompts</h2>
+<p>Short texts as chips over the message box, for all projects or for one. A click puts the text in the box; it isn't sent until you press Enter.</p>
+
+<h2>MCP servers per project</h2>
+<p>Claude Code starts every MCP server you have set up for every chat. Each costs memory and fills the context with tool descriptions. In the project's menu, each server has three positions:</p>
+<table>
+<tr><th>Position</th><th>Means</th></tr>
+<tr><td><b>Auto</b></td><td>on if this project's chats called it at least 10 times in the last 30 days</td></tr>
+<tr><td><b>On</b> / <b>Off</b></td><td>always / never</td></tr>
+</table>
+<p>It works by handing <code>claude</code> a settings file that denies the rest. Your own configuration isn't touched, and sessions in a terminal aren't affected.</p>
+
+<h2>Models</h2>
+<p>The list is asked from Claude Code itself 15 seconds after start and every 6 hours, without spending tokens. A new model shows up by itself with a message. You can add names of your own.</p>
+
+<h2>New projects</h2>
+<p>"+ Project" adds a folder. If you want, it also writes a starting set: instructions, an empty board, a code map and settings with a fitting default model. It never overwrites a file that exists.</p>
+<div class="files"><b>Key files:</b> <code>src/topics.rs</code>, <code>src/links.rs</code>, <code>src/search.rs</code>, <code>src/prompts.rs</code>, <code>src/mcp.rs</code>, <code>src/models.rs</code>, <code>src/scaffold.rs</code>.</div>
+</section>

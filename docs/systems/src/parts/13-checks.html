@@ -1,0 +1,64 @@
+<section class="page" data-ch="13 Checks and fixes">
+<h1><span class="num">CHAPTER 13</span>Checks and fixes</h1>
+<p class="lede">When a step's chat finishes, the board doesn't take its word. It runs the step's <code>Check:</code> command itself. If that fails, the output goes back to the chat, and only after several tries does the step wait for you. In the code this part is called <b>the gate</b>.</p>
+
+<h2>The way of a finished step</h2>
+<figure><svg viewBox="0 0 860 260">
+<rect x="10" y="30" width="130" height="50" class="c"/><text x="75" y="52" class="t">Chat ends</text><text x="75" y="70" class="s">quiet for 10 s</text>
+<rect x="200" y="30" width="130" height="50" class="v"/><text x="265" y="52" class="t">Check runs</text><text x="265" y="70" class="s">with a time limit</text>
+<rect x="420" y="30" width="130" height="50" class="v"/><text x="485" y="52" class="t">Reviewer</text><text x="485" y="70" class="s">if you have a key</text>
+<rect x="640" y="30" width="130" height="50" class="g"/><text x="705" y="60" class="t">Done [x]</text>
+<rect x="200" y="140" width="130" height="50" class="a"/><text x="265" y="162" class="t">Fix, same chat</text><text x="265" y="180" class="s">2 times</text>
+<rect x="10" y="140" width="130" height="50" class="a"/><text x="75" y="162" class="t">New chat</text><text x="75" y="180" class="s">more effort</text>
+<rect x="420" y="140" width="130" height="50" class="a"/><text x="485" y="162" class="t">Ask the chat</text><text x="485" y="180" class="s">once</text>
+<rect x="640" y="140" width="130" height="50" class="r"/><text x="705" y="162" class="t">Paused</text><text x="705" y="180" class="s">waits for you</text>
+<path d="M140 55H198"/><path d="M330 55H418"/><path d="M550 55H638"/><path d="M265 80V138"/><path d="M200 165H142"/><path d="M485 80V138"/><path d="M550 165H638"/><path d="M75 190V228H705V192"/>
+<text x="374" y="46" class="s">passed</text><text x="296" y="112" class="s">failed</text><text x="594" y="46" class="s">done</text><text x="516" y="112" class="s">doubt</text><text x="390" y="245" class="s">still fails at the top effort on Opus</text>
+</svg><figcaption><b>Figure 13.1: from finished to done.</b> After a fix, a new chat or an answer the step goes through the check again.</figcaption></figure>
+
+<p>A check may run for 10 minutes unless the board says otherwise; for shared checks see below.</p>
+
+<h2>Whose fault is it?</h2>
+<p>A failed check isn't always this step's doing. In order:</p>
+<table>
+<tr><th>What it looks like</th><th>What happens</th></tr>
+<tr><td>The command couldn't start</td><td>pause; no chat can fix a wrong command line</td></tr>
+<tr><td>A hiccup: a locked exe, a lost connection, a shared check that ran out of time</td><td>run it once more, then pause</td></tr>
+<tr><td>It names only files that aren't this step's, and other chats are working here</td><td>wait until they are finished, then run it again</td></tr>
+<tr><td>Anything else</td><td>send the last 80 lines to the chat and ask for a fix</td></tr>
+</table>
+<p>With an API key a small call reads the output and gives its opinion: mine, someone else's, or a hiccup. Without one, the file names in the output decide.</p>
+
+<h2>Getting more help</h2>
+<p>If two fixes didn't do it, the step starts over in a <b>new chat, one level of effort higher</b>: low, medium, high, extra high, then extra high on Opus. After that it pauses. A step without an effort line counts as medium.</p>
+<div class="why"><span class="tag">Why a new chat after two fixes</span>
+A chat that failed twice is usually sure of a wrong idea, and its long history keeps leading it back there. A fresh start with more thinking has a better chance than a third try.
+</div>
+
+<h2>The clean copy</h2>
+<p>Several chats often work in one folder, so a check there also tests their half-written files. If a check fails while others have uncommitted changes, the board runs it again on a <b>clean copy</b>: the last commit, in a folder of its own (<code>.worktrees/check-clean</code>). If it passes there, the step's own committed work is fine and the step passes.</p>
+
+<h2>Shared checks</h2>
+<p>A check that builds the whole project may take 20 minutes. Ten steps running it side by side would never finish. With <code>Checks: shared</code> in the board's notes:</p>
+<ul>
+<li>only one check runs at a time in the project;</li>
+<li>one run stands for <b>every</b> step that is waiting with the same command;</li>
+<li>while a step is fixing a failed check no new run starts, since it would only fail again;</li>
+<li>if it fails, the steps whose files the output names have to fix it, and if no file fits, the step that finished last. The others wait and are checked again.</li>
+</ul>
+<p>The time limit is <code>Check-timeout:</code>, or three times the usual time, but at least 10 minutes and at most an hour.</p>
+<div class="why"><span class="tag">Why only one step has to fix it</span>
+If ten steps share a failed run and ten chats all start repairing the same line, they undo each other's work.
+</div>
+
+<h2>Stopping and restarting</h2>
+<ul>
+<li>A check is started inside its own Windows job. Stopping it ends everything it started.</li>
+<li>If the chat worked on while the check ran, the result is out of date and dropped, and the check runs again.</li>
+<li>If the app is restarted, checks that were cut short start again. After a crash a check gets two more tries, in case the check is what caused it.</li>
+<li>If a check never reports back, it is given up 10 minutes after its limit.</li>
+</ul>
+<div class="gap"><span class="tag">Gap</span>Stopping a check while Windows is still starting one of its programs can bring up a Windows error box ("0xc0000142"). It is harmless. Known and not fixed yet.</div>
+<div class="gap"><span class="tag">Gap</span>If a chat worked on during its check, the card says for a moment that a fix was sent, although the check only runs again.</div>
+<div class="files"><b>Key files:</b> <code>src/gate.rs</code> (<code>decide</code>, <code>next_rung</code>, <code>blame</code>, <code>run_until</code>), <code>src/board/auto.rs</code> (queues), <code>src/backend/board_ops.rs</code> (<code>board_run_result</code>, <code>clean_run</code>).</div>
+</section>

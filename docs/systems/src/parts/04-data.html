@@ -1,0 +1,53 @@
+<section class="page" data-ch="04 Where data is kept">
+<h1><span class="num">CHAPTER 04</span>Where data is kept</h1>
+<p class="lede">Everything the app remembers is plain files in one folder, <code>~/.claude/dashboard/native/</code>. There is no database. A few strict rules about writing them make sure a crash, a second copy or a locked file never loses your settings.</p>
+
+<h2>What is in the folder</h2>
+<table>
+<tr><th>File</th><th>Holds</th></tr>
+<tr><td><code>projects.json</code></td><td>The projects in the sidebar and their order.</td></tr>
+<tr><td><code>chat-meta.json</code></td><td>What the app knows about a chat that its transcript doesn't say: name, model, effort, extra folders, board step, area, billing.</td></tr>
+<tr><td><code>kept-chats.json</code></td><td>Which chats stay in the list, and which you deleted.</td></tr>
+<tr><td><code>titles.json</code>, <code>turn-states.json</code>, <code>chat-notes.json</code></td><td>Answers of small AI calls, so none is asked twice.</td></tr>
+<tr><td><code>topics.json</code>, <code>links.json</code>, <code>prompts.json</code>, <code>mcp-servers.json</code></td><td>Areas, linked chats, saved prompts, MCP choices.</td></tr>
+<tr><td><code>board-auto.json</code>, <code>board-checks.json</code></td><td>Which boards run by themselves, and where each check stands.</td></tr>
+<tr><td><code>board-verdicts.log</code>, <code>limit-readings.log</code></td><td>What the reviewer said and every limit reading, for 90 days.</td></tr>
+<tr><td><code>usage-history.bin</code>, <code>search-index.bin</code></td><td>The token record and the search index.</td></tr>
+<tr><td><code>phone.json</code>, <code>trusted-folders.json</code>, <code>api-key.json</code>, <code>api-spend.json</code></td><td>The phone's switch and token, folders git may run in, your key and what it spent.</td></tr>
+<tr><td><code>ui-prefs.json</code>, <code>window.json</code></td><td>Layout, sizes, theme, window place.</td></tr>
+<tr><td><code>hosts/</code>, <code>terms/</code></td><td>One small set of files for each running chat and terminal.</td></tr>
+<tr><td><code>uploads/</code></td><td>Files sent from the phone, for 14 days.</td></tr>
+<tr><td><code>crash.log</code></td><td>What the app said when it crashed.</td></tr>
+</table>
+<p>The boards are not in here. A board is <code>BOARD.md</code> in the project's own folder, so Claude can read and edit it like any other file.</p>
+
+<h2>How a file is saved</h2>
+<ol class="steps">
+<li>The new content goes to a temporary file with a name only this process uses.</li>
+<li>That file is renamed over the old one. Windows does this in one go, so a reader sees the old file or the new one, never half of one.</li>
+<li>Saves asked for by the window go through the <b>file-writer</b> thread. If you drag a slider and ten versions line up, only the last is written.</li>
+</ol>
+
+<h2>When a file can't be read</h2>
+<table>
+<tr><th>What happened</th><th>What the app does</th></tr>
+<tr><td>It isn't there</td><td>Starts with nothing. Normal on a new PC.</td></tr>
+<tr><td>It is damaged</td><td>Moves it aside as <code>name.bad-&lt;time&gt;</code> and starts new. You can still look into it.</td></tr>
+<tr><td>It is locked by another program</td><td>Marks it <b>unread</b> and <b>doesn't write it</b> until a read works. Whatever depends on it waits.</td></tr>
+</table>
+<div class="why"><span class="tag">Why "locked" and "empty" must never be mixed up</span>
+A backup tool or virus scanner can hold a file for a second. Read that as "no settings", save one small change, and the real file is gone, replaced by an almost empty one. So "couldn't read" is its own answer everywhere. While the chats' saved entries can't be read the boards hold still too, since no step would look started.
+</div>
+
+<h2>Second copies and passive mode</h2>
+<p>A screenshot run (<code>--shot</code>) or a self-test is a second copy of the app on the same folder. It runs <b>passive</b>: it reads, but writes nothing, starts no board step and spends no tokens. The switch is one flag, <code>PASSIVE</code>, and every writer asks it.</p>
+<p>The normal app can only run once. A second start notices the first through a named Windows lock, asks it to show its window, and ends.</p>
+
+<h2>What the app never writes</h2>
+<ul>
+<li>Claude Code's transcripts. They are only read. (Deleting a chat in the app hides it in the app.)</li>
+<li>The text of a board step, except when you or a chat edits it. By itself the app changes only the one character in <code>[ ]</code>.</li>
+<li>Your API key, anywhere but its own file. The window sees the last four characters.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/util.rs</code> (<code>data_dir</code>, <code>write_atomic</code>, unread files), <code>src/backend/store.rs</code>, <code>src/backend/mod.rs</code> (<code>PASSIVE</code>, <code>write_later</code>).</div>
+</section>

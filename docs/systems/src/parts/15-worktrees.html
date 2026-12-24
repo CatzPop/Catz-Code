@@ -1,0 +1,36 @@
+<section class="page" data-ch="15 Worktrees">
+<h1><span class="num">CHAPTER 15</span>Worktrees</h1>
+<p class="lede">Normally all steps work in the project's folder. A step with <code>Worktree: yes</code> gets a folder of its own, a second checkout of the same git repository, so nothing it does is seen by the others until it is finished.</p>
+
+<h2>The life of one</h2>
+<ol class="steps">
+<li>The step starts. The board makes <code>.worktrees/board-&lt;n&gt;</code> in the project from the last commit, on a new branch <code>board/&lt;n&gt;</code>.</li>
+<li>The chat works and commits there. The check runs there too.</li>
+<li>The check passes and the reviewer agrees. The board <b>merges</b> the branch into the project's branch, and only then marks the step done.</li>
+<li>You delete the step's chat. The worktree and its merged branch are removed.</li>
+</ol>
+<p>The folder is hidden from git through the repository's own exclude file, so your <code>.gitignore</code> isn't changed.</p>
+
+<h2>When it won't merge</h2>
+<table>
+<tr><th>In the way</th><th>What happens</th></tr>
+<tr><td>Uncommitted changes in the project to tracked files</td><td>no merge; it names the files</td></tr>
+<tr><td>Another merge is under way, or no branch is checked out</td><td>no merge; it says so</td></tr>
+<tr><td>A conflict</td><td>the merge is undone completely, and the board can start a chat that sorts the conflict out in the worktree</td></tr>
+</table>
+<p>It never forces anything, never throws changes away and never deletes a branch that isn't merged.</p>
+<div class="why"><span class="tag">Why it isn't the default</span>
+A new folder has no build results, so the first build there takes as long as the very first one did, and in a big project it takes gigabytes. For steps that touch different files, sharing one folder is faster. A worktree is worth it for a risky change, or when a step breaks the build for a long time.
+</div>
+
+<h2>Cleaning up</h2>
+<p>Removing happens only if the step is done, its branch is merged, there are no changes left in the folder and no chat uses it. The folder is first renamed; if a program still has something open in it, the rename fails, and everything stays as it was. The app tries a few times and then tells you that it kept it.</p>
+<div class="why"><span class="tag">Why rename first</span>
+Deleting directly removes file after file until it meets one that is in use, and leaves a half-empty folder. A rename works for all or for nothing.
+</div>
+
+<h2>The clean copy</h2>
+<p><code>.worktrees/check-clean</code> is a worktree too. It belongs to no step: it is set to the last commit each time a check has to run without other chats' unfinished files (<a href="#/t/checks">Checks</a>). It is removed after 3 days without use.</p>
+<div class="gap"><span class="tag">Gap</span>A board merge stops waiting after 5 minutes. If a git hook takes longer, git may still finish the merge after the board has said that it failed. No files are lost.</div>
+<div class="files"><b>Key files:</b> <code>src/worktree.rs</code> (<code>create</code>, <code>merge_as</code>, <code>remove_merged</code>, <code>clean_copy</code>), <code>src/backend/chats.rs</code> (<code>worktree_cleanup</code>).</div>
+</section>

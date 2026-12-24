@@ -1,0 +1,40 @@
+<section class="page" data-ch="19 The phone">
+<h1><span class="num">CHAPTER 19</span>The phone</h1>
+<p class="lede">The app serves one web page on your home network. Scan the code in Settings, and the phone shows the same projects, chats and boards, with the same buttons. There is no account and no server in between.</p>
+
+<h2>How it works</h2>
+<ul>
+<li>A small web server inside the dashboard listens on port <b>4788</b>. No library, just the few parts of HTTP it needs.</li>
+<li>The page is a single file inside the exe.</li>
+<li>It asks for the state every <b>2.5 seconds</b>, and for the open chat's feed. If nothing changed, the answer is short.</li>
+<li>What it shows is worked out by the same functions as in the window, and sent ready to draw. The page has no rules of its own.</li>
+</ul>
+<div class="why"><span class="tag">Why the page holds no rules</span>
+It once worked out states and columns itself. Each change in the window then had to be made twice, and when one was forgotten, phone and PC could say different things about the same step.
+</div>
+
+<h2>Who gets in</h2>
+<ol class="steps">
+<li><b>Where from.</b> Only this PC, the home network, and Tailscale addresses. Everything else is cut off before a word is read.</li>
+<li><b>The token.</b> A random word of 32 characters in the code you scan. No request for your data works without it. To make old links useless, quit the app, remove only the <code>token</code> line from <code>phone.json</code> and start it again: a new word is made. (Don't delete the whole file. It also holds your alert settings and whether the server is on.)</li>
+<li><b>Changes need more.</b> Everything that does something must send the token in a header and be JSON, which a strange web page in your browser can't do.</li>
+<li><b>Limits.</b> 8 connections per device, 10 seconds to send a request, 64 KB of text, 25 MB per file.</li>
+</ol>
+<p>The server is on from the first start. The switch in Settings turns it off completely.</p>
+<div class="why"><span class="tag">Why home network only</span>
+Whoever has the page can tell Claude to run commands on your PC. So it doesn't go on the internet (user, 2026-11-23). For on the way there is Tailscale, a private network between your own devices.
+</div>
+<div class="gap"><span class="tag">Gap</span>The page uses plain http. On a network you share with people you don't trust, someone could read along. Over Tailscale the traffic is encrypted.</div>
+
+<h2>Files from the phone</h2>
+<p>Up to 10 with a message. Photos are made smaller on the phone first. They are kept in the app's folder for 14 days; pictures go into the message, other files are given to Claude as a path.</p>
+
+<h2>Alerts</h2>
+<p>A web page can't wake a phone. For that you can turn on alerts through <b>ntfy</b>, a free service with an app, or your own server for it. Off by default.</p>
+<ul>
+<li>One is sent only when a chat <b>starts</b> needing you, and for boards if you want.</li>
+<li>At most one every 10 seconds; several are put together.</li>
+<li>The text is "A chat needs you". Names of projects and chats are sent only if you switch that on, because the message goes through someone else's server.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/phone/mod.rs</code> (server, who gets in, routes), <code>read.rs</code>, <code>post.rs</code>, <code>upload.rs</code>, <code>phone.html</code>, <code>src/ui/phone_view.rs</code>, <code>src/notify.rs</code>. Check: <code>--phone-selftest</code>.</div>
+</section>

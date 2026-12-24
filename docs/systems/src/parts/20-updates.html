@@ -1,0 +1,37 @@
+<section class="page" data-ch="20 Updates and crashes">
+<h1><span class="num">CHAPTER 20</span>Updates and crashes</h1>
+<p class="lede">The app is often changed by the chats running in it. So a new build must be able to replace the running one without stopping anything, and a bad one must not leave you without an app.</p>
+
+<h2>How a new build gets in</h2>
+<p>The installed exe is <code>bin/Catz Code.exe</code> in the repository. <code>cargo build --release</code> puts a new one in <code>target/release/</code>. When that is newer and hasn't changed for 5 seconds, the tray offers "Restart to update". On the next start:</p>
+<ol class="steps">
+<li>The running exe <b>renames itself</b>. Windows doesn't let you overwrite a program that runs, but renaming is allowed.</li>
+<li>It copies the new build into its place and starts it.</li>
+<li>It watches for <b>8 seconds</b>.</li>
+<li>If the new one is still alive, the old process ends. The last 3 old exes are kept.</li>
+<li>If it crashed, the old exe is put back and starts, and that build is noted as rejected so it isn't tried again.</li>
+</ol>
+<p>Chats and terminals run in their hosts all the while (<a href="#/t/hosts">Chat hosts</a>).</p>
+<div class="why"><span class="tag">Why building is installing</span>
+There is no release step to forget. A chat that changed the app builds it, says "restart picks it up", and you choose when.
+</div>
+
+<h2>After a crash</h2>
+<p>At start the app launches a second copy of itself without a window that only waits for it to end. If it ends without you having quit it, the watcher:</p>
+<ul>
+<li>waits 10 seconds (up to 30 more if memory is low), then starts it again in the tray;</li>
+<li>gives up after <b>3 times in a row</b>. A run of 10 minutes counts as a good one and starts the count again;</li>
+<li>leaves a note in <code>crash.log</code>.</li>
+</ul>
+<p>After Quit it does nothing.</p>
+
+<h2>Starting with Windows</h2>
+<p>A switch in Settings and in the tray menu. It is one entry in the registry's Run key of your user, and starts the app in the tray without a window.</p>
+<div class="why"><span class="tag">Why some names still say "ClaudeDashboard"</span>
+The app was called Claude Dashboard first. The registry entry, the lock for "already running" and the data folder keep the old name on purpose. With new names, an old copy and a new one wouldn't know of each other, and both would run.
+</div>
+
+<h2>Quitting</h2>
+<p>Quit is not a hard stop. The app finishes the jobs in hand (2 seconds at most), saves messages that weren't sent yet, writes the last settings, and ends. On the next start the unsent messages are there again.</p>
+<div class="files"><b>Key files:</b> <code>src/update.rs</code> (<code>swap_on_launch</code>), <code>src/autostart.rs</code> (<code>watch_start</code>), <code>src/main.rs</code> (tray, quit). Check: <code>--update-selftest</code>.</div>
+</section>

@@ -1,0 +1,1869 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Catz Code systems</title>
+<style>:root {
+  --bg: #080b15; --panel: #10162a; --panel2: #151d36; --line: #232d4a; --line2: #33406a;
+  --text: #d7def0; --dim: #8791ae; --violet: #7b61ff; --cyan: #22d3ee; --amber: #f59e0b; --rose: #f43f5e; --green: #34d399;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 76px; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 "Segoe UI", Inter, Arial, sans-serif;
+  background-image: radial-gradient(1100px 500px at 100% -10%, rgba(123,97,255,.14), transparent 60%), radial-gradient(900px 500px at -10% 110%, rgba(34,211,238,.07), transparent 60%);
+  background-attachment: fixed; min-height: 100vh; }
+a { color: var(--cyan); text-decoration: none; cursor: pointer; } a:hover { text-decoration: underline; }
+code { font: 12.5px "Cascadia Code", Consolas, monospace; color: #b9a9ff; background: rgba(123,97,255,.12); padding: 1px 5px; border-radius: 3px; }
+pre { background: #0b1020; border: 1px solid var(--line); border-left: 3px solid var(--violet); border-radius: 6px; padding: 12px 14px; overflow-x: auto; margin: 10px 0 14px; }
+pre code { background: none; padding: 0; color: #cfd6ee; font-size: 12.5px; line-height: 1.5; }
+pre .c { color: #6b7699; } pre .k { color: #f472b6; } pre .n { color: #fcd27b; }
+
+/* top bar */
+#top { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 18px; padding: 10px 26px;
+  background: rgba(8,11,21,.88); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+#logo { font-weight: 800; letter-spacing: .14em; color: #fff; font-size: 15px; white-space: nowrap; }
+#logo span { color: var(--cyan); } #logo small { color: var(--dim); font-weight: 500; letter-spacing: .05em; margin-left: 8px; }
+#q { flex: 1; max-width: 520px; background: var(--panel); border: 1px solid var(--line2); border-radius: 20px; color: var(--text);
+  padding: 8px 16px; font: inherit; font-size: 14px; outline: none; }
+#q:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(34,211,238,.15); }
+#prog { margin-left: auto; display: flex; align-items: center; gap: 10px; color: var(--dim); font-size: 13px; white-space: nowrap; }
+#prog .bar { width: 120px; height: 6px; background: var(--panel2); border-radius: 3px; overflow: hidden; }
+#prog .bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--violet), var(--cyan)); transition: width .4s; }
+
+#app { max-width: 1240px; margin: 0 auto; padding: 22px 26px 80px; }
+.crumbs { color: var(--dim); font-size: 13px; margin-bottom: 14px; } .crumbs a { color: var(--dim); } .crumbs b { color: var(--text); }
+
+/* home */
+.hero { padding: 26px 0 10px; }
+.hero h1 { font-size: 34px; margin: 0 0 6px; letter-spacing: -.01em; } .hero h1 em { font-style: normal; color: var(--cyan); }
+.hero p { color: #b9c2de; max-width: 760px; margin: 0; }
+.board { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-top: 22px; overflow: hidden; }
+.board > header { display: flex; align-items: center; gap: 12px; padding: 13px 18px; border-left: 4px solid var(--c); background: linear-gradient(90deg, color-mix(in srgb, var(--c) 14%, transparent), transparent 60%); cursor: pointer; }
+.board > header h2 { margin: 0; font-size: 17px; color: #fff; } .board > header p { margin: 0; color: var(--dim); font-size: 13px; flex: 1; }
+.board > header .cnt { color: var(--dim); font-size: 12px; white-space: nowrap; }
+.trow { display: grid; grid-template-columns: 44px 1fr 150px 90px; gap: 12px; align-items: center; padding: 12px 18px; border-top: 1px solid var(--line); cursor: pointer; transition: background .15s; }
+.trow:hover { background: var(--panel2); } .trow:hover .tt { color: var(--cyan); }
+.trow .ic { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; font-size: 20px; background: color-mix(in srgb, var(--c) 18%, #0b1020); border: 1px solid color-mix(in srgb, var(--c) 50%, transparent); }
+.trow .tt { font-weight: 650; color: #fff; font-size: 15.5px; } .trow .ts { color: var(--dim); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+.trow .meta { color: var(--dim); font-size: 12px; line-height: 1.5; } .trow .meta b { color: var(--text); font-weight: 600; }
+.trow .st { font-size: 12px; text-align: right; color: var(--dim); } .trow .st.done { color: var(--green); }
+.tag { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 10px; margin: 0 4px 0 0; background: var(--panel2); border: 1px solid var(--line2); color: #aeb8d6; }
+.tag.tlab { border-color: var(--amber); color: #fcd27b; }
+
+/* topic */
+.thead { border-bottom: 1px solid var(--line); padding-bottom: 14px; margin-bottom: 18px; }
+.thead h1 { font-size: 30px; margin: 0 0 8px; } .thead .sum { color: #b9c2de; max-width: 880px; margin: 0 0 10px; }
+.tgrid { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 26px; align-items: start; }
+.toc { position: sticky; top: 76px; font-size: 13px; border-left: 2px solid var(--line); padding-left: 14px; max-height: calc(100vh - 100px); overflow: auto; }
+.toc h4 { margin: 0 0 8px; color: var(--dim); font-size: 11px; letter-spacing: .16em; text-transform: uppercase; }
+.toc a { display: block; color: var(--dim); padding: 3px 0; } .toc a:hover, .toc a.on { color: #fff; text-decoration: none; }
+.toc a i { font-style: normal; margin-right: 6px; }
+.toc .btn { margin-top: 14px; }
+.post { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 14px; padding: 16px 20px 14px 14px; border-top: 2px solid var(--k); }
+.post aside { text-align: center; font-size: 11.5px; color: var(--dim); }
+.post .av { width: 52px; height: 52px; border-radius: 50%; margin: 0 auto 6px; display: grid; place-items: center; font-size: 24px; background: color-mix(in srgb, var(--k) 20%, #0b1020); border: 2px solid var(--k); }
+.post aside b { display: block; color: var(--k); font-size: 12px; } .post aside .no { opacity: .7; }
+.post .pt { margin: 0 0 8px; font-size: 19px; color: #fff; }
+.post.flash { animation: flash 1.6s; } @keyframes flash { 0% { box-shadow: 0 0 0 3px var(--cyan); } 100% { box-shadow: 0 0 0 0 transparent; } }
+.k-how { --k: #7b61ff; } .k-why { --k: #22d3ee; } .k-deep { --k: #f59e0b; } .k-lab { --k: #34d399; } .k-gaps { --k: #f43f5e; } .k-files { --k: #5b6a91; }
+.k-why { background: linear-gradient(120deg, rgba(34,211,238,.08), var(--panel) 50%); }
+.body h3 { color: var(--cyan); font-size: 15px; margin: 14px 0 4px; } .body h4 { margin: 12px 0 4px; color: #fff; }
+.body p { margin: 0 0 10px; } .body ul, .body ol { margin: 0 0 10px; padding-left: 22px; } .body li { margin-bottom: 4px; }
+.body figure { margin: 12px 0; background: #0c1122; border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.body figure svg { display: block; width: 100%; height: auto; } .body figcaption { color: var(--dim); font-size: 12.5px; margin-top: 8px; } .body figcaption b { color: var(--text); }
+.body table { width: 100%; border-collapse: collapse; font-size: 13px; margin: 8px 0 14px; }
+.body th { text-align: left; color: var(--cyan); font-weight: 600; border-bottom: 1px solid var(--cyan); padding: 6px 8px; }
+.body td { border-bottom: 1px solid var(--line); padding: 6px 8px; vertical-align: top; }
+.body .note { background: rgba(245,158,11,.08); border: 1px solid rgba(245,158,11,.35); border-radius: 6px; padding: 10px 14px; margin: 10px 0; }
+.body .tag2, .body .note .tag { display: block; font-size: 11px; letter-spacing: .18em; font-weight: 700; text-transform: uppercase; color: var(--amber); margin-bottom: 3px; background: none; border: 0; padding: 0; }
+.pill { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 10px; font-weight: 600; }
+.p-v { background: rgba(123,97,255,.2); color: #c4b8ff; } .p-c { background: rgba(34,211,238,.18); color: #8be9f7; } .p-a { background: rgba(245,158,11,.18); color: #fcd27b; } .p-r { background: rgba(244,63,94,.18); color: #fda4b4; } .p-g { background: rgba(52,211,153,.18); color: #8ff0c9; }
+.steps { counter-reset: s; list-style: none; padding: 0 !important; }
+.steps > li { counter-increment: s; position: relative; padding: 2px 0 8px 40px; margin: 0; border-left: 2px solid var(--line2); margin-left: 13px; }
+.steps > li::before { content: counter(s); position: absolute; left: -14px; top: 0; width: 26px; height: 26px; border-radius: 50%; background: var(--amber); color: #0a0e19; font-weight: 800; font-size: 13px; display: grid; place-items: center; }
+.steps > li:last-child { border-left-color: transparent; }
+.nav2 { display: flex; justify-content: space-between; gap: 14px; margin-top: 22px; }
+.nav2 a { flex: 1; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; color: var(--text); } .nav2 a:hover { border-color: var(--cyan); text-decoration: none; }
+.nav2 small { display: block; color: var(--dim); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; } .nav2 a:last-child { text-align: right; }
+.btn { display: inline-block; background: var(--panel2); border: 1px solid var(--line2); color: var(--text); border-radius: 6px; padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+.btn:hover { border-color: var(--cyan); } .btn.on { background: rgba(52,211,153,.15); border-color: var(--green); color: #8ff0c9; }
+
+/* search */
+.hit { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin-bottom: 10px; cursor: pointer; } .hit:hover { border-color: var(--cyan); }
+.hit b { color: #fff; } .hit small { color: var(--dim); } .hit p { margin: 4px 0 0; color: #b9c2de; font-size: 13.5px; } mark { background: rgba(245,158,11,.35); color: #fff; border-radius: 2px; padding: 0 2px; }
+
+/* widgets */
+.lab { background: #0c1122; border: 1px solid var(--line2); border-radius: 10px; padding: 14px; }
+.lab canvas { display: block; width: 100%; border-radius: 6px; background: #070a14; }
+.lab .ctl { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin: 10px 0; font-size: 13px; color: var(--dim); }
+.lab .ctl label { display: flex; align-items: center; gap: 8px; } .lab input[type=range] { accent-color: var(--cyan); width: 200px; }
+.lab select { background: var(--panel2); color: var(--text); border: 1px solid var(--line2); border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 13px; }
+.lab .out { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 10px; }
+.lab .out div { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+.lab .out small { display: block; color: var(--dim); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; } .lab .out b { font-size: 18px; color: #fff; }
+.lab .hint { color: var(--dim); font-size: 12.5px; margin: 8px 0 0; }
+.pipe { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.pipe button { text-align: left; background: var(--panel); border: 1px solid var(--line2); color: var(--text); border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 12.5px; cursor: pointer; border-left: 4px solid var(--c); }
+.pipe button.on { background: color-mix(in srgb, var(--c) 22%, var(--panel)); box-shadow: 0 0 0 2px var(--c); } .pipe button b { display: block; color: #fff; }
+.pipe-d { margin-top: 12px; background: var(--panel); border-radius: 8px; padding: 12px 14px; min-height: 92px; border: 1px solid var(--line); }
+.deck { display: inline-grid; gap: 2px; margin: 6px 0; } .deck i { width: 22px; height: 22px; border-radius: 3px; display: grid; place-items: center; font: 700 11px Consolas, monospace; color: #0a0e19; font-style: normal; cursor: default; }
+.deck i:hover { outline: 2px solid #fff; }
+.cmp { display: grid; grid-template-columns: 130px 1fr 1fr; gap: 6px 12px; align-items: center; font-size: 13px; }
+.cmp .b { height: 16px; border-radius: 8px; min-width: 3px; } .cmp span { color: var(--dim); } .cmp .v { display: flex; align-items: center; gap: 8px; } .cmp .v em { font-style: normal; color: #fff; white-space: nowrap; }
+@media (max-width: 900px) { .tgrid { grid-template-columns: 1fr; } .toc { display: none; } .trow { grid-template-columns: 44px 1fr; } .trow .meta, .trow .st { display: none; } .post { grid-template-columns: 1fr; } .post aside { display: none; } .pipe { grid-template-columns: repeat(2, 1fr); } }
+
+/* ---- left sidebar ---- */
+#side { position: fixed; left: 0; top: 57px; bottom: 0; width: 300px; overflow-y: auto; padding: 14px 10px 40px 14px; border-right: 1px solid var(--line); background: #0a0e1c; font-size: 14px; scrollbar-width: thin; scrollbar-color: #2a3352 transparent; z-index: 10; }
+#app { margin-left: 300px; max-width: 1100px; padding-left: 40px; }
+#side a { display: block; cursor: pointer; text-decoration: none; }
+#side .sh { color: var(--dim); padding: 6px 10px; border-radius: 8px; font-weight: 600; } #side .sh.on, #side .sh:hover { color: #fff; background: var(--panel2); }
+#side .sc { margin: 16px 0 4px 10px; font-size: 11px; letter-spacing: .16em; text-transform: uppercase; font-weight: 700; color: var(--c); }
+#side .sm { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px; color: #c9d1ea; font-weight: 600; }
+#side .sm i { font-style: normal; width: 20px; text-align: center; } #side .sm span { flex: 1; }
+#side .sm .chev { color: var(--dim); font-weight: 400; } #side .sm.open .chev { transform: rotate(90deg); }
+#side .sm.done span::after { content: " ✓"; color: #34d399; font-weight: 400; }
+#side .sm:hover { background: var(--panel2); color: #fff; }
+#side .sm.on { background: color-mix(in srgb, var(--c) 20%, transparent); color: #fff; box-shadow: inset 3px 0 0 var(--c); }
+#side .subs { display: none; margin: 2px 0 8px 19px; border-left: 1px solid var(--line2); }
+#side .subs.open { display: block; }
+#side .ss { position: relative; padding: 5px 10px 5px 14px; margin-left: -1px; border-left: 2px solid transparent; color: var(--dim); font-size: 13px; line-height: 1.35; border-radius: 0 6px 6px 0; }
+#side .ss:hover { color: #fff; }
+#side .ss.on { color: #fff; border-left-color: var(--c); background: color-mix(in srgb, var(--c) 26%, transparent); font-weight: 600; }
+#side .ss.sk-why::before { content: "💡 "; } #side .ss.sk-lab::before { content: "🧪 "; } #side .ss.sk-deep::before { content: "🔬 "; }
+.tmain > .btn { margin: 6px 0 16px; }
+@media (max-width: 900px) { #side { display: none; } #app { margin-left: 0; padding-left: 26px; } }
+
+/* ---- simple look: flat, one accent, no forum chrome ---- */
+body { background: #0d1017; font-size: 16px; line-height: 1.65; }
+#top { background: #0d1017; border-bottom: 1px solid #1e2430; box-shadow: none; backdrop-filter: none; }
+#logo { font-weight: 600; letter-spacing: 0; font-size: 16px; text-transform: none; color: #e6e9f0; }
+#prog, .crumbs, .thead .tag, .thead .sum, .post aside, .tmain > .btn, #side .sm i, #side .sm .chev { display: none !important; }
+#q { background: #141923; border: 1px solid #232a38; border-radius: 6px; box-shadow: none; }
+#side { background: #0d1017; border-right: 1px solid #1e2430; padding-top: 18px; }
+#side .sc { color: #6b7488; letter-spacing: .08em; margin-top: 20px; }
+#side .sh, #side .sm { font-weight: 500; color: #b4bccd; border-radius: 6px; padding: 5px 10px; }
+#side .sm.on { background: none; box-shadow: none; color: #fff; font-weight: 600; }
+#side .sm.done span::after, #side .ss::before { content: none !important; }
+#side .subs { border-left: 1px solid #232a38; margin-left: 12px; }
+#side .ss { border-radius: 0; padding: 4px 10px 4px 12px; color: #8791a6; }
+#side .ss.on { background: none; border-left-color: #22d3ee; color: #22d3ee; font-weight: 500; }
+#app { max-width: 880px; padding-top: 34px; }
+.thead { border: 0; margin-bottom: 6px; padding-bottom: 0; } .thead h1 { font-size: 32px; font-weight: 650; }
+.post { display: block; background: none; border: 0; border-radius: 0; box-shadow: none; padding: 0; margin: 0 0 44px; }
+.post::before, .post::after { display: none; }
+.post .body { padding: 0; }
+.post h2.pt { font-size: 22px; font-weight: 600; margin: 0 0 10px; padding-top: 0; color: #fff; }
+.post.k-why, .post.k-gaps { border-left: 2px solid #2b3446; padding-left: 18px; }
+.post.k-why h2.pt, .post.k-gaps h2.pt { font-size: 17px; color: #c9d1e2; }
+.post.flash { animation: none; }
+.body figure, .lab { background: #121722; border: 1px solid #1e2430; border-radius: 8px; box-shadow: none; }
+.body pre { background: #121722; border: 1px solid #1e2430; border-radius: 8px; }
+.nav2 { border-top: 1px solid #1e2430; padding-top: 18px; } .nav2 a { background: none; border: 0; padding: 0; box-shadow: none; }
+.hero h1 { font-size: 32px; font-weight: 650; } .hero h1 em { color: inherit; font-style: normal; }
+.board { background: none; border: 0; box-shadow: none; margin: 26px 0 0; border-radius: 0; }
+.board header { background: none; border: 0; padding: 0 0 4px; cursor: default; } .board header h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #6b7488; } .board header p, .board header .cnt { display: none; }
+.trow { display: block; border: 0; border-top: 1px solid #1e2430; padding: 10px 0; background: none; } .trow:hover { background: none; } .trow:hover .tt { color: #22d3ee; }
+.trow .ic, .trow .meta, .trow .st, .trow .tag { display: none; } .trow .tt { font-size: 16px; font-weight: 600; } .trow .ts { color: #8791a6; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hit { background: none; border: 0; border-top: 1px solid #1e2430; border-radius: 0; padding: 12px 0; }
+
+/* ---- figures: boxes and arrows ---- */
+figure svg text { fill: #d7def0; font: 13px "Segoe UI", Arial, sans-serif; text-anchor: middle; }
+figure svg text.t { font-weight: 600; fill: #fff; } figure svg text.s { font-size: 11.5px; fill: #8791a6; } figure svg text.l { text-anchor: start; }
+figure svg rect { fill: #1a2130; stroke: #33406a; rx: 6px; }
+figure svg rect.v { stroke: #7b61ff; } figure svg rect.c { stroke: #22d3ee; } figure svg rect.a { stroke: #f59e0b; } figure svg rect.r { stroke: #f43f5e; } figure svg rect.g { stroke: #34d399; }
+figure svg rect.area { fill: none; stroke: #2b3446; stroke-dasharray: 4 4; }
+figure svg path { fill: none; stroke: #5b6a91; stroke-width: 1.5; marker-end: url(#arr); } figure svg marker path { fill: #5b6a91; stroke: none; marker-end: none; }
+.pipe button { min-height: 58px; }
+.pick { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.pick button, .lab .ctl button { background: #1a2130; border: 1px solid #33406a; color: #d7def0; border-radius: 6px; padding: 5px 11px; font: inherit; font-size: 13px; cursor: pointer; }
+.pick button.on { border-color: #22d3ee; color: #22d3ee; } .pick button:hover, .lab .ctl button:hover { border-color: #22d3ee; } .pick button:disabled { opacity: .4; cursor: default; }
+.lab .log { margin: 10px 0 0; padding: 0; list-style: none; font-size: 13.5px; } .lab .log li { padding: 6px 0; border-top: 1px solid #1e2430; margin: 0; } .lab .log b { color: #fff; }
+.lab .steps2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.lab .steps2 div { background: #1a2130; border: 1px solid #2b3446; border-left: 4px solid var(--c); border-radius: 6px; padding: 8px 10px; font-size: 12.5px; color: #8791a6; } .lab .steps2 b { display: block; color: #fff; font-size: 13.5px; }
+.body .pill { white-space: nowrap; }
+</style>
+</head><body>
+<header id="top"><div id="logo">Catz Code systems</div><input id="q" placeholder="Search" autocomplete="off"><div id="prog"><span></span><div class="bar"><i></i></div></div></header>
+<svg width="0" height="0" style="position:absolute"><defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#5b6a91"/></marker></defs></svg>
+<nav id="side"></nav>
+<main id="app"></main>
+<template id="src"><section class="page" data-ch="01 The big picture">
+<h1><span class="num">CHAPTER 01</span>The big picture</h1>
+<p class="lede">Catz Code is one Windows program that shows every Claude Code session on the PC and runs chats of its own. It never talks to Claude itself for a chat: it starts the <code>claude</code> command you already have and reads the files Claude Code writes.</p>
+
+<h2>The processes</h2>
+<figure><svg viewBox="0 0 860 400"><rect x="300" y="20" width="260" height="110" class="v"/><text x="430" y="46" class="t">Catz Code.exe</text><text x="430" y="68" class="s">window, tray icon, about 20 threads</text><text x="430" y="88" class="s">phone server on port 4788</text><text x="430" y="108" class="s">the boards</text>
+<rect x="20" y="30" width="180" height="60" class="g"/><text x="110" y="56" class="t">Phone</text><text x="110" y="75" class="s">a web page in its browser</text>
+<rect x="660" y="30" width="180" height="60"/><text x="750" y="56" class="t">Crash watcher</text><text x="750" y="75" class="s">--watch, no window</text>
+<rect x="60" y="200" width="200" height="56" class="c"/><text x="160" y="224" class="t">Chat host</text><text x="160" y="243" class="s">--chat-host, one per chat</text>
+<rect x="330" y="200" width="200" height="56" class="c"/><text x="430" y="224" class="t">Terminal host</text><text x="430" y="243" class="s">--term-host, one per terminal</text>
+<rect x="600" y="200" width="200" height="56"/><text x="700" y="224" class="t">Short helpers</text><text x="700" y="243" class="s">git, checks, claude side calls</text>
+<rect x="60" y="310" width="200" height="56" class="a"/><text x="160" y="334" class="t">claude -p</text><text x="160" y="353" class="s">Claude Code itself</text>
+<rect x="330" y="310" width="200" height="56" class="a"/><text x="430" y="334" class="t">Your shell</text><text x="430" y="353" class="s">Git Bash or PowerShell</text>
+<path d="M200 60H298"/><path d="M560 60H658"/><path d="M360 130L180 198"/><path d="M430 130V198"/><path d="M500 130L680 198"/><path d="M160 256V308"/><path d="M430 256V308"/>
+</svg><figcaption><b>Figure 1.1: who starts whom.</b> Only the phone just connects. The two kinds of host are separate programs that keep running when the window closes.</figcaption></figure>
+<table>
+<tr><th>Process</th><th>Lives until</th><th>Why it is separate</th></tr>
+<tr><td><b>Dashboard</b> (the window)</td><td>you quit it from the tray</td><td>It can be restarted, updated or crash without a chat noticing.</td></tr>
+<tr><td><b>Chat host</b></td><td>its <code>claude</code> ends, or nobody has been attached for 24 hours</td><td>It owns the <code>claude</code> process, so the chat outlives the window. See <a href="#/t/hosts">Chat hosts</a>.</td></tr>
+<tr><td><b>Terminal host</b></td><td>its shell ends, or 24 hours alone</td><td>The same idea for a shell. See <a href="#/t/terminals">Terminals</a>.</td></tr>
+<tr><td><b>Terminal MCP server</b></td><td>its chat ends</td><td>Claude Code starts it for a chat whose commands run in a terminal you can watch.</td></tr>
+<tr><td><b>Crash watcher</b></td><td>the dashboard ends</td><td>Something has to be alive to start the app again after a crash.</td></tr>
+</table>
+<p>All of these are the same exe with a different first argument. There is no installed service.</p>
+<div class="why"><span class="tag">Why the chats don't live in the window</span>
+At first they did, and every update of the app stopped every running chat. Chats run for hours, often on a board, and the app itself is changed many times a day by those same chats. Giving each chat its own small process means "restart to update" costs nothing.
+</div>
+
+<h2>Where the information comes from</h2>
+<p>Claude Code has no interface that says "here are all your sessions and what they are doing", so the dashboard puts that together from five sources:</p>
+<table>
+<tr><th>Source</th><th>What it tells</th><th>Weak spot</th></tr>
+<tr><td><code>~/.claude/sessions/*.json</code></td><td>Which sessions have a live process, in which folder, busy or idle.</td><td>"Idle" can mean finished or waiting for you.</td></tr>
+<tr><td><code>claude agents --json --all</code></td><td>Background agents, and whether a terminal session needs input.</td><td>Starting it takes a moment, so it runs every 6 to 60 seconds.</td></tr>
+<tr><td><code>~/.claude/projects/**/*.jsonl</code></td><td>The transcripts: every message, tool call and token count.</td><td>Claude Code deletes them after about 30 days.</td></tr>
+<tr><td><code>~/.claude/dashboard/status/</code></td><td>Plan limits and context size, written by the status-line hook.</td><td>Only as fresh as the last answer of some session.</td></tr>
+<tr><td>The app's own chats</td><td>Everything, live, over the chat host's connection.</td><td>Only chats started from the app.</td></tr>
+</table>
+<p>One thread reads these and builds a single picture, the <b>snapshot</b>. The window and the phone only ever draw the snapshot. That is the most important sentence in this guide; <a href="#/t/state-pass">The state pass</a> explains it.</p>
+
+<h2>The way through the code</h2>
+<table>
+<tr><th>Folder or file</th><th>What it holds</th></tr>
+<tr><td><code>src/main.rs</code></td><td>Command-line flags, the window, the tray icon, the one-copy-at-a-time rule.</td></tr>
+<tr><td><code>src/backend/</code></td><td>The threads, the snapshot, and every action a button can start.</td></tr>
+<tr><td><code>src/ui/</code>, <code>src/home*.rs</code>, <code>src/look.rs</code></td><td>Everything that is drawn.</td></tr>
+<tr><td><code>src/board/</code>, <code>src/gate.rs</code>, <code>src/worktree.rs</code></td><td>The Dev board: the file, what starts when, and the checks.</td></tr>
+<tr><td><code>src/chat.rs</code>, <code>src/chathost.rs</code></td><td>One chat, seen from the app and from its host.</td></tr>
+<tr><td><code>src/transcript.rs</code>, <code>src/usage.rs</code>, <code>src/history.rs</code></td><td>Reading what Claude Code wrote.</td></tr>
+<tr><td><code>src/phone/</code></td><td>The web server and its one page.</td></tr>
+<tr><td><code>src/term/</code>, <code>src/termmcp.rs</code></td><td>Terminals.</td></tr>
+</table>
+<p>It is Rust, about 56,000 lines with the tests in the same files, drawn with egui. Building it gives one exe and nothing else to install.</p>
+<div class="files"><b>Key files:</b> <code>src/main.rs</code> (flags and start), <code>src/backend/mod.rs</code> (<code>Backend</code>, <code>spawn_threads</code>), <code>src/chathost.rs</code>, <code>src/autostart.rs</code> (<code>watch_start</code>).</div>
+</section>
+
+<section class="page" data-ch="02 The state pass">
+<h1><span class="num">CHAPTER 02</span>The state pass</h1>
+<p class="lede">One thread rebuilds the whole picture of the PC every second and a half: every session, limit, board and link. It puts the result in one place, the <b>snapshot</b>, and everything you see is drawn from that.</p>
+
+<h2>One picture, many readers</h2>
+<figure><svg viewBox="0 0 860 250">
+<rect x="10" y="20" width="170" height="44"/><text x="95" y="47">session files</text>
+<rect x="10" y="76" width="170" height="44"/><text x="95" y="103">transcripts</text>
+<rect x="10" y="132" width="170" height="44"/><text x="95" y="159">BOARD.md files</text>
+<rect x="10" y="188" width="170" height="44"/><text x="95" y="215">own chats, limits, git</text>
+<rect x="290" y="80" width="170" height="90" class="v"/><text x="375" y="118" class="t">build_state</text><text x="375" y="140" class="s">the state thread</text>
+<rect x="540" y="90" width="130" height="70" class="c"/><text x="605" y="122" class="t">Snapshot</text><text x="605" y="142" class="s">swapped whole</text>
+<rect x="730" y="50" width="120" height="50" class="g"/><text x="790" y="80">window</text>
+<rect x="730" y="150" width="120" height="50" class="g"/><text x="790" y="180">phone</text>
+<path d="M180 42L288 100"/><path d="M180 98L288 115"/><path d="M180 154L288 135"/><path d="M180 210L288 152"/><path d="M460 125H538"/><path d="M670 115L728 80"/><path d="M670 135L728 170"/>
+</svg><figcaption><b>Figure 2.1: how facts reach the screen.</b> Arrows only go one way. A reader can't change the snapshot.</figcaption></figure>
+<p>The snapshot is shared as a pointer. A reader takes the pointer (which takes no time), draws from it, and drops it. Meanwhile the state thread can build the next one; when it is done it swaps the pointer. So the window always draws one consistent moment, never half of an old list and half of a new one.</p>
+<p>When you click something, the button doesn't change the picture. It asks the backend to do the thing, and pokes the state thread so the result shows within a fraction of a second.</p>
+<div class="why"><span class="tag">Why nothing on the window's thread may wait</span>
+egui draws the whole window again for each frame. If drawing had to wait for a file on a slow disk or for a lock held by a thread that is waiting for git, the window would freeze. So file reads, git and child processes always happen on other threads, and no lock is held across them.
+</div>
+
+<h2>How often it runs</h2>
+<table>
+<tr><th>When</th><th>What happens</th></tr>
+<tr><td>Somebody is looking: the window is visible, or a phone asked within the last minute</td><td>a full pass every <b>1.5 s</b></td></tr>
+<tr><td>Nobody is looking</td><td>a full pass every <b>4 s</b> (the boards still have to move)</td></tr>
+<tr><td>Something happened: a click, a message, a chat's turn ending</td><td>a <b>poke</b>: a full pass at once</td></tr>
+<tr><td>An open chat is streaming</td><td>the <b>fast lane</b>: only that chat's feed, up to 30 times a second</td></tr>
+</table>
+<p>A pass costs little because it skips what didn't change. Files are read again only when their size or time changed, a transcript only from where the last read stopped, and a closed chat is looked at every 20 seconds. Slower full checks run behind that, in case a change was missed.</p>
+<div class="why"><span class="tag">Why the loops aren't slowed down to save CPU</span>
+It is the obvious saving and it is off the table (user, 2026-12-16: "we don't want to hurt experience"). A dashboard that is three seconds behind feels broken. So every saving has to come from doing less per pass, not from fewer passes.
+</div>
+
+<h2>What one pass does, in order</h2>
+<ol class="steps">
+<li><b>Collect the sessions.</b> Live session files first, then background agents, then the app's own chats, then recently closed ones, plus what the app remembers about each (name, step, folder).</li>
+<li><b>Read the limits</b>, log new readings, and work out the forecast.</li>
+<li><b>Summarise each chat</b> from the end of its transcript: last message, model, tokens, how the turn ended.</li>
+<li><b>Decide each chat's state</b>: needs you, working, waiting, done, stopped. See <a href="#/t/states">What a chat is doing</a>.</li>
+<li><b>Send notices</b> for chats that just finished or just started needing you.</li>
+<li><b>Read the boards</b> and match each step with its newest chat.</li>
+<li><b>Move the boards on</b>: start steps, begin checks, continue chats after a limit. See <a href="#/t/board-engine">Running a board</a>.</li>
+<li><b>Swap the snapshot</b> and ask the window to redraw.</li>
+</ol>
+
+<h2>The other threads</h2>
+<p>Whatever is too slow for a pass has a thread of its own and leaves its last result where the pass can pick it up. The first number is with somebody looking, the second without.</p>
+<table>
+<tr><th>Thread</th><th>Every</th><th>Work</th></tr>
+<tr><td>jobs</td><td>when asked</td><td>Your clicks and the board's actions, one after another, in order.</td></tr>
+<tr><td>claude-agents</td><td>6 to 60 s</td><td>Runs <code>claude agents --json --all</code>.</td></tr>
+<tr><td>usage</td><td>5 / 20 s</td><td>Counts tokens in new transcript lines.</td></tr>
+<tr><td>history</td><td>30 / 120 s</td><td>The app's own long-term token record.</td></tr>
+<tr><td>code, console, changes</td><td>2 to 4 / 20 s</td><td>Files a chat edited, commands it ran, what it touched.</td></tr>
+<tr><td>git</td><td>10 / 30 s</td><td>The state of each project's repository.</td></tr>
+<tr><td>mcp-usage</td><td>5 min</td><td>Which MCP servers a project's chats really call.</td></tr>
+<tr><td>models</td><td>6 h</td><td>Asks Claude Code which models it offers.</td></tr>
+<tr><td>file-writer</td><td>when asked</td><td>Saves settings files; if several versions wait, only the newest is written.</td></tr>
+<tr><td>watch</td><td>10 s</td><td>Looks whether the state and job threads still move.</td></tr>
+</table>
+
+<h2>When it gets stuck</h2>
+<p>Each of the two important threads counts a beat. The <b>watch</b> thread compares the beats every 10 seconds. If one stands still for <b>3 minutes</b>, you get a message on the board and the phone that says which thread hangs, and the log gets a line. If git is in the middle of a merge or a commit it advises you not to restart yet.</p>
+<div class="why"><span class="tag">Why the board's memory has a special lock</span>
+On 2026-12-24 every board stood still because one thread asked for a lock it already held, and waited for itself for ever. The board's memory now uses a lock that notices this: it stops with an error in a test build and writes a log line in a release build.
+</div>
+<div class="gap"><span class="tag">Gap</span>The watch thread can tell you that a thread hangs, but it can't free it. A restart of the dashboard can, and running chats are not affected by one.</div>
+<div class="files"><b>Key files:</b> <code>src/backend/mod.rs</code> (<code>spawn_threads</code>, <code>Snapshot</code>, <code>Watch</code>, <code>BoardLock</code>), <code>src/backend/state.rs</code> (<code>collect_sessions</code>, <code>build_state</code>, <code>build_feed</code>).</div>
+</section>
+
+<section class="page" data-ch="03 What a chat is doing">
+<h1><span class="num">CHAPTER 03</span>What a chat is doing</h1>
+<p class="lede">The app's first job is to tell you which chat needs you. Claude Code only says "busy" or "idle", so the rest is worked out, and the best source is the chat itself: every chat is asked to end its turn with one hidden line that says how it ended.</p>
+
+<h2>The states</h2>
+<table>
+<tr><th>You see</th><th>Inside</th><th>Means</th></tr>
+<tr><td><span class="pill p-a">Your turn</span></td><td><code>You</code></td><td>It can't go on without you: a permission question, a choice, a reply, or something only you can do.</td></tr>
+<tr><td><span class="pill p-c">Working</span></td><td><code>Busy</code></td><td>Claude is thinking, a tool runs, or a subagent is still going.</td></tr>
+<tr><td><span class="pill p-v">Waiting</span></td><td><code>Ready</code> or <code>Busy</code>, with a wait "on something"</td><td>Its turn ended and it will go on without you: it waits for a pull request or another chat, or a background command it started still runs.</td></tr>
+<tr><td><span class="pill p-g">Done</span></td><td><code>Ready</code></td><td>The turn ended and nothing is asked of you.</td></tr>
+<tr><td><span class="pill p-r">Stopped</span></td><td><code>Failed</code></td><td>The turn ended early, on a plan limit or an error. It is not finished.</td></tr>
+<tr><td>Closed</td><td><code>Done</code></td><td>No process any more. You can go on by writing to it.</td></tr>
+</table>
+<p>In the sidebar and on the phone these become four columns: needs you, working, waiting, done. A stopped chat counts as needing you.</p>
+<div class="why"><span class="tag">Why a finished chat is green and not "your turn"</span>
+Early versions marked every finished chat as waiting for you, so nearly everything was, always, and the mark meant nothing (user, 2026-11-18). Amber is now kept for chats that really can't continue. A chat that finished since you last looked gets a small green dot instead.
+</div>
+<div class="why"><span class="tag">Why stopped looks different from done</span>
+A chat cut off by a limit also goes quiet, and for a while it showed as done (2026-11-21). A step that looks finished and isn't is the most expensive mistake a dashboard can make, so it has its own red mark, and the board never counts it as done.
+</div>
+
+<h2>The hidden line</h2>
+<p>Each chat started from the app gets a short note in its system prompt. It says: end the last message of every turn with one of these.</p>
+<pre><code>&lt;state&gt;done&lt;/state&gt;
+&lt;state&gt;reply: check that the login works&lt;/state&gt;
+&lt;state&gt;decision: keep the old menu or drop it&lt;/state&gt;
+&lt;state&gt;waiting: the build of the release&lt;/state&gt;</code></pre>
+<p>The app takes the line out of the text before you see it, also while the answer is still streaming. The words after the colon are what the "Your turn" row shows. The chat's own word beats every guess below.</p>
+
+<h2>The order of the rules</h2>
+<ol class="steps">
+<li><b>No process</b>: closed.</li>
+<li><b>A permission question or a question card is open</b>: your turn. The app knows this for certain, because the question came to it.</li>
+<li><b>Claude Code says busy</b>: working. A tool that has run for more than two minutes is named.</li>
+<li><b>The last entry is an error</b>: stopped, with the reason (plan limit, not logged in, the service was overloaded).</li>
+<li><b>Subagents still run</b>: working, even though the turn is over.</li>
+<li><b>The hidden line</b> says how the turn ended. If it says <code>waiting</code> and a background command the chat started still runs, the row names that ("1 background task"). If it says <code>done</code>, such a command doesn't matter: a server left running is no reason to wait.</li>
+<li><b>No hidden line</b> (a session in a normal terminal): Haiku reads the end of the reply once and answers in the same form. The answer is saved, so the same reply is never read twice. If Haiku can't be asked, a reply that ends in a question counts as your turn.</li>
+</ol>
+
+<h2>The second look</h2>
+<p>Sometimes a chat writes "done" under a text that clearly asks you something. If you saved an API key, such a reply gets one extra look by Sonnet. Cheap word rules pick which replies are worth asking about, so most turns cost nothing.</p>
+<p>The second look can only turn "done" or "waiting" into "your turn", never the other way. Board steps don't get one: they have their own <a href="#/t/reviewer">reviewer</a>.</p>
+<p>A chat that said it waits on something more than <b>two hours</b> ago stays in the waiting column with the words "2h+ ago, check it".</p>
+<div class="why"><span class="tag">Why a guess may only add work for you, never hide it</span>
+A wrong "your turn" costs you one look. A wrong "done" can cost a night: the chat sits there and nobody knows. So every guess in this chain leans the same way.
+</div>
+
+<h2>Notices</h2>
+<p>When a chat starts needing you, or finishes, there is a short chime. There are no popup windows. On the phone, optional alerts work the same way (<a href="#/t/phone">Phone</a>). The chime comes once: while the app is still finding out how a turn ended, the chat keeps showing as working for up to 45 seconds.</p>
+<div class="why"><span class="tag">Why only a sound</span>
+Popups came up over games and other work. The user asked for sound alone on 2026-11-19. The popup card's code only exists for screenshots now.
+</div>
+<div class="gap"><span class="tag">Gap</span>For chats without the hidden line, Haiku is right most of the time but not always. In a test over the 60 newest chats, one of 50 answers was wrong: it took a choice that belonged to a later board step for a question to the user.</div>
+<div class="files"><b>Key files:</b> <code>src/backend/state.rs</code> (<code>build_state</code>), <code>src/backend/chats.rs</code> (<code>told_end</code>, <code>second_look</code>, <code>turn_state</code>, <code>sounds_like_ask</code>), <code>src/transcript.rs</code> (<code>STATE_NOTE</code>, <code>split_state</code>), <code>src/home_layout.rs</code> (<code>status_of</code>).</div>
+</section>
+
+<section class="page" data-ch="04 Where data is kept">
+<h1><span class="num">CHAPTER 04</span>Where data is kept</h1>
+<p class="lede">Everything the app remembers is plain files in one folder, <code>~/.claude/dashboard/native/</code>. There is no database. A few strict rules about writing them make sure a crash, a second copy or a locked file never loses your settings.</p>
+
+<h2>What is in the folder</h2>
+<table>
+<tr><th>File</th><th>Holds</th></tr>
+<tr><td><code>projects.json</code></td><td>The projects in the sidebar and their order.</td></tr>
+<tr><td><code>chat-meta.json</code></td><td>What the app knows about a chat that its transcript doesn't say: name, model, effort, extra folders, board step, area, billing.</td></tr>
+<tr><td><code>kept-chats.json</code></td><td>Which chats stay in the list, and which you deleted.</td></tr>
+<tr><td><code>titles.json</code>, <code>turn-states.json</code>, <code>chat-notes.json</code></td><td>Answers of small AI calls, so none is asked twice.</td></tr>
+<tr><td><code>topics.json</code>, <code>links.json</code>, <code>prompts.json</code>, <code>mcp-servers.json</code></td><td>Areas, linked chats, saved prompts, MCP choices.</td></tr>
+<tr><td><code>board-auto.json</code>, <code>board-checks.json</code></td><td>Which boards run by themselves, and where each check stands.</td></tr>
+<tr><td><code>board-verdicts.log</code>, <code>limit-readings.log</code></td><td>What the reviewer said and every limit reading, for 90 days.</td></tr>
+<tr><td><code>usage-history.bin</code>, <code>search-index.bin</code></td><td>The token record and the search index.</td></tr>
+<tr><td><code>phone.json</code>, <code>trusted-folders.json</code>, <code>api-key.json</code>, <code>api-spend.json</code></td><td>The phone's switch and token, folders git may run in, your key and what it spent.</td></tr>
+<tr><td><code>ui-prefs.json</code>, <code>window.json</code></td><td>Layout, sizes, theme, window place.</td></tr>
+<tr><td><code>hosts/</code>, <code>terms/</code></td><td>One small set of files for each running chat and terminal.</td></tr>
+<tr><td><code>uploads/</code></td><td>Files sent from the phone, for 14 days.</td></tr>
+<tr><td><code>crash.log</code></td><td>What the app said when it crashed.</td></tr>
+</table>
+<p>The boards are not in here. A board is <code>BOARD.md</code> in the project's own folder, so Claude can read and edit it like any other file.</p>
+
+<h2>How a file is saved</h2>
+<ol class="steps">
+<li>The new content goes to a temporary file with a name only this process uses.</li>
+<li>That file is renamed over the old one. Windows does this in one go, so a reader sees the old file or the new one, never half of one.</li>
+<li>Saves asked for by the window go through the <b>file-writer</b> thread. If you drag a slider and ten versions line up, only the last is written.</li>
+</ol>
+
+<h2>When a file can't be read</h2>
+<table>
+<tr><th>What happened</th><th>What the app does</th></tr>
+<tr><td>It isn't there</td><td>Starts with nothing. Normal on a new PC.</td></tr>
+<tr><td>It is damaged</td><td>Moves it aside as <code>name.bad-&lt;time&gt;</code> and starts new. You can still look into it.</td></tr>
+<tr><td>It is locked by another program</td><td>Marks it <b>unread</b> and <b>doesn't write it</b> until a read works. Whatever depends on it waits.</td></tr>
+</table>
+<div class="why"><span class="tag">Why "locked" and "empty" must never be mixed up</span>
+A backup tool or virus scanner can hold a file for a second. Read that as "no settings", save one small change, and the real file is gone, replaced by an almost empty one. So "couldn't read" is its own answer everywhere. While the chats' saved entries can't be read the boards hold still too, since no step would look started.
+</div>
+
+<h2>Second copies and passive mode</h2>
+<p>A screenshot run (<code>--shot</code>) or a self-test is a second copy of the app on the same folder. It runs <b>passive</b>: it reads, but writes nothing, starts no board step and spends no tokens. The switch is one flag, <code>PASSIVE</code>, and every writer asks it.</p>
+<p>The normal app can only run once. A second start notices the first through a named Windows lock, asks it to show its window, and ends.</p>
+
+<h2>What the app never writes</h2>
+<ul>
+<li>Claude Code's transcripts. They are only read. (Deleting a chat in the app hides it in the app.)</li>
+<li>The text of a board step, except when you or a chat edits it. By itself the app changes only the one character in <code>[ ]</code>.</li>
+<li>Your API key, anywhere but its own file. The window sees the last four characters.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/util.rs</code> (<code>data_dir</code>, <code>write_atomic</code>, unread files), <code>src/backend/store.rs</code>, <code>src/backend/mod.rs</code> (<code>PASSIVE</code>, <code>write_later</code>).</div>
+</section>
+
+<section class="page" data-ch="05 Chat hosts">
+<h1><span class="num">CHAPTER 05</span>Chat hosts</h1>
+<p class="lede">Behind every running chat stands a small program without a window, the <b>chat host</b>. It owns the <code>claude</code> process, writes down everything it says, and lets the dashboard connect, leave and come back.</p>
+
+<h2>Why a host at all</h2>
+<p><code>claude -p</code> talks over its input and output pipes. Whoever started it holds the other ends; when that program ends, the chat ends with it. So the program that holds the pipes must be one that never needs a restart. The host is that program: it does so little that it has no reason to change.</p>
+<figure><svg viewBox="0 0 860 190">
+<rect x="20" y="60" width="190" height="64" class="v"/><text x="115" y="88" class="t">Dashboard</text><text x="115" y="108" class="s">comes and goes</text>
+<rect x="330" y="60" width="190" height="64" class="c"/><text x="425" y="88" class="t">Chat host</text><text x="425" y="108" class="s">stays</text>
+<rect x="640" y="60" width="190" height="64" class="a"/><text x="735" y="88" class="t">claude -p</text><text x="735" y="108" class="s">stays</text>
+<path d="M210 80H328"/><path d="M330 106H212"/><path d="M520 80H638"/><path d="M640 106H522"/>
+<text x="270" y="70" class="s">your lines</text><text x="270" y="126" class="s">its lines</text><text x="580" y="70" class="s">stdin</text><text x="580" y="126" class="s">stdout</text>
+<path d="M425 124V156"/><text x="425" y="176" class="s">&lt;id&gt;.out: every line, on disk</text>
+</svg><figcaption><b>Figure 5.1: the host in the middle.</b> The left connection can break at any time. The right one never does.</figcaption></figure>
+
+<h2>Starting one</h2>
+<ol class="steps">
+<li>The dashboard copies its own exe to <code>hosts/bin/</code>, one copy per build, and starts that copy. The installed exe stays free to be replaced.</li>
+<li>The copy runs with <code>--chat-host &lt;id&gt; --cwd &lt;folder&gt; -- &lt;arguments for claude&gt;</code>, cut loose from the dashboard so it doesn't end with it.</li>
+<li>The host starts <code>claude</code> <b>paused</b>, puts it in a Windows job, and only then lets it run. Nothing it starts can slip out of the job.</li>
+<li>It opens a port that only this PC can reach and writes port, a random token and the protocol number to <code>hosts/&lt;id&gt;.json</code>.</li>
+<li>The dashboard connects, shows the token, and says from which point in the log it wants to read.</li>
+</ol>
+
+<h2>The conversation between the two</h2>
+<p>One JSON object per line, in both directions.</p>
+<table>
+<tr><th>To the host</th><th>From the host</th></tr>
+<tr><td><code>attach</code> with a place in the log</td><td><code>hello</code>, then every <code>line</code> from that place on, then new ones live</td></tr>
+<tr><td><code>stdin</code> with a line and a number</td><td><code>ack</code> with that number, once <code>claude</code> has it</td></tr>
+<tr><td><code>ping</code></td><td><code>pong</code></td></tr>
+<tr><td><code>kill</code></td><td><code>exit</code> with the exit code</td></tr>
+</table>
+<ul>
+<li><b>Nothing is lost.</b> Output goes to the log first. A dashboard that was away for an hour asks for everything since the last byte it saw.</li>
+<li><b>Nothing runs twice.</b> Each message to Claude has a number. If the connection broke before the <code>ack</code>, the dashboard sends it again, and a host that already had it says so and does nothing.</li>
+<li><b>One client at a time.</b> A new one that connects replaces the old one.</li>
+</ul>
+<div class="why"><span class="tag">Why the protocol number may never change</span>
+Hosts live longer than versions of the app. A new dashboard has to talk to a host that an older build started hours ago. If the number were raised, every running chat would be out of reach after the next update. A host with another number is left alone to finish its turn, never killed.
+</div>
+
+<h2>Coming back after a restart</h2>
+<p>On start the dashboard looks at each <code>hosts/*.json</code> and picks one of three:</p>
+<table>
+<tr><th>What it finds</th><th>What it does</th></tr>
+<tr><td>The process lives and answers a ping</td><td><b>Attach</b>: read the log, show the chat as if nothing happened.</td></tr>
+<tr><td>The process is gone</td><td><b>Drop</b>: the chat is closed. You can go on with it.</td></tr>
+<tr><td>It lives but can't be used (another protocol, no answer)</td><td><b>Leave</b>: don't touch it.</td></tr>
+</table>
+<p>Windows gives process numbers out again, so "is process 4711 alive" isn't enough. The start time is compared as well.</p>
+<p>While this goes on the window already fills with everything else, on another thread.</p>
+
+<h2>Memory and speed limits</h2>
+<p>Each chat has its own job: end the chat and everything it started ends too, also a forgotten test server. All those jobs sit in one shared job for all chats, with two limits:</p>
+<ul>
+<li><b>20 GB</b> of memory together. Windows refuses more to the chats, and the rest of the PC goes on.</li>
+<li>Below-normal priority, so a game or video call comes first.</li>
+</ul>
+<p>Both can be changed in <code>chat-limits.json</code> (<code>{"memory_gb": 32, "below_normal": true}</code>).</p>
+<div class="why"><span class="tag">Why a cap on all chats together</span>
+Ten board steps can each start a full release build at the same minute. No one of them is wrong; the sum can still use up all the memory and freeze the PC. A cap on the sum lets one build fail instead, and the board tries again (<a href="#/t/board-engine">low memory</a>).
+</div>
+
+<h2>When a host ends</h2>
+<ul>
+<li>When <code>claude</code> ends, the host waits 3 seconds for the last output, notes the exit code, and ends.</li>
+<li>If no dashboard has connected for <b>24 hours</b> it closes the chat.</li>
+<li><b>Quit</b> in the tray leaves all hosts running. <b>Quit and stop all chats</b> ends them.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/chathost.rs</code> (host, client, <code>host_fate</code>, <code>PROTOCOL</code>, the jobs), <code>src/backend/chats.rs</code> (reattach). Check: <code>--host-selftest</code>, with a stand-in for <code>claude</code>.</div>
+</section>
+
+<section class="page" data-ch="06 Talking to a chat">
+<h1><span class="num">CHAPTER 06</span>Talking to a chat</h1>
+<p class="lede">A chat in the app is <code>claude -p</code> with its input left open. Messages go in as JSON lines, answers come out as JSON lines, and permission questions travel over the same pipes, so they can be answered from the window or the phone.</p>
+
+<h2>How claude is started</h2>
+<table>
+<tr><th>Argument</th><th>What for</th></tr>
+<tr><td><code>-p --input-format stream-json --output-format stream-json</code></td><td>No terminal screen: JSON in, JSON out, for as many turns as you like.</td></tr>
+<tr><td><code>--include-partial-messages</code></td><td>Text while it is written, not only when it is finished.</td></tr>
+<tr><td><code>--permission-prompt-tool stdio</code></td><td>Permission questions come out as a line and wait for a line back.</td></tr>
+<tr><td><code>--session-id</code> or <code>--resume</code></td><td>A new chat, or an old one continued.</td></tr>
+<tr><td><code>--model</code>, <code>--effort</code>, <code>--permission-mode</code>, <code>--agent</code>, <code>--add-dir</code></td><td>What you picked for the chat.</td></tr>
+<tr><td><code>--append-system-prompt-file</code></td><td>The app's own note: the hidden state line, and how boards work.</td></tr>
+<tr><td><code>--settings</code></td><td>Switches off the MCP servers this project doesn't use.</td></tr>
+</table>
+<div class="why"><span class="tag">Why -p, and what it costs</span>
+A terminal screen can only be read by guessing at characters. JSON lines say exactly what is text, what is a tool, what is a question. The price: such chats can't use Claude Code's own Remote Control, which is why the app has its own <a href="#/t/phone">phone page</a>.
+</div>
+
+<h2>What happens when you press Enter</h2>
+<table>
+<tr><th>The chat is</th><th>Your message</th></tr>
+<tr><td>new</td><td>gets an id, a host is started, and the first words become its name</td></tr>
+<tr><td>between turns</td><td>starts the next turn</td></tr>
+<tr><td>closed</td><td>starts a host that resumes it, with its old model, effort and folders</td></tr>
+<tr><td>open in a terminal somewhere else</td><td>is refused: two processes on one session would tangle it</td></tr>
+<tr><td>in the middle of a turn</td><td>goes in <b>at once</b>, and Claude reads it at its next tool call (see below)</td></tr>
+</table>
+<p>If you changed the folders or the billing since the chat started, its process is restarted first, because Claude Code only reads those at the start. A new model applies from the next turn without a restart.</p>
+
+<h2>Writing to a chat that is working</h2>
+<p>Claude looks at new messages between two tool calls. In a long build that can take minutes, so you would be left without an answer. The app does two things at once:</p>
+<ol class="steps">
+<li>It puts your message into the running turn. The working copy will read it and act on it.</li>
+<li>It starts a <b>side reply</b>: a short separate call on a copy of the conversation that only answers you. It appears under your message, usually within seconds, and changes nothing.</li>
+</ol>
+<p>Messages from the board, from linked chats and from checks don't do this. They wait in the queue until the turn is over.</p>
+<div class="why"><span class="tag">Why two answers</span>
+"How far are you?" shouldn't have to wait for a build, and it shouldn't stop the build either. Only the working copy can change what is being done; only the side copy can answer now.
+</div>
+
+<h2>The queue</h2>
+<p>Messages that have to wait are saved in <code>hosts/&lt;id&gt;.queue</code>, so a restart doesn't lose them. If the app ended while one was just going out, it can't know whether Claude got it. Then the message is handed back to you in the box instead of being sent a second time.</p>
+
+<h2>Permission questions</h2>
+<p>When Claude wants to do something its mode doesn't allow, a <code>control_request</code> line comes out and Claude waits. The app shows a card: in the chat, in "Your turn", on the phone. Your answer goes back as a <code>control_response</code>:</p>
+<table>
+<tr><th>Button</th><th>What Claude gets</th></tr>
+<tr><td><b>Allow</b></td><td>yes, for this one call</td></tr>
+<tr><td><b>Always</b></td><td>yes, plus the rule Claude Code itself suggested, so it won't ask again</td></tr>
+<tr><td><b>Deny</b>, or typing a reply</td><td>no, with your words as the reason</td></tr>
+<tr><td>an option on a question card</td><td>the chosen answer</td></tr>
+</table>
+<p>Answers are noted beside the host's files. After a restart the app reads the whole log again, and without the note it would show questions you answered long ago.</p>
+<table>
+<tr><th>Mode</th><th>Asks</th></tr>
+<tr><td>Auto permissions</td><td>only what Claude Code's own safety check stops</td></tr>
+<tr><td>Allow edits, ask for commands</td><td>before commands</td></tr>
+<tr><td>Ask before every action</td><td>before edits and commands</td></tr>
+<tr><td>Plan only</td><td>changes nothing and proposes a plan</td></tr>
+</table>
+
+<h2>Names</h2>
+<p>A chat is named after your first message right away. Haiku then gives it a proper title, and again after 3, 8 and 20 messages, since chats drift. The order of importance: a name you typed, the app's title, the title Claude Code made.</p>
+
+<h2>Long chats</h2>
+<p>Every call re-reads the whole conversation, so a long chat is slow and costs more. Past 250,000 tokens (or 75% of what the model can hold, if that is less) a <b>Compact</b> button appears. Board chats are told to wrap up instead (<a href="#/t/board-engine">Running a board</a>).</p>
+
+<h2>Pictures</h2>
+<p>Pictures you paste or drop are made smaller (at most 1568 pixels on the long side, which is what the model sees anyway) and sent inside the message. Other files are sent as a path that Claude reads.</p>
+<div class="gap"><span class="tag">Gap</span>A picture without text sent to a chat that is working does reach Claude, but the side reply doesn't get it and may say that no picture came. Being fixed at the time of writing.</div>
+<div class="files"><b>Key files:</b> <code>src/chat.rs</code> (<code>Chat</code>, <code>inject</code>, <code>Pending</code>, <code>LiveTool</code>), <code>src/backend/chats.rs</code> (<code>chat_send_now_x</code>, <code>start_aside</code>, titles), <code>src/attach.rs</code>, <code>src/models.rs</code>, <code>src/ui/composer.rs</code>.</div>
+</section>
+
+<section class="page" data-ch="07 Reading transcripts">
+<h1><span class="num">CHAPTER 07</span>Reading transcripts</h1>
+<p class="lede">Claude Code writes every session to a file, one JSON object per line. Almost everything the app shows about a chat comes from there: the conversation, the code it wrote, the commands it ran, the tokens it used.</p>
+
+<h2>One file, read four ways</h2>
+<table>
+<tr><th>For</th><th>What is read</th></tr>
+<tr><td>A row in the sidebar</td><td>the last <b>256 KB</b>: last message, model, how it ended</td></tr>
+<tr><td>An open chat</td><td>the last <b>3 MB</b>, plus your first message, which stays pinned on top</td></tr>
+<tr><td>The Code tab</td><td>the last 8 MB, for file edits only</td></tr>
+<tr><td>Token counts and search</td><td>everything, but only once: after that only what was added</td></tr>
+</table>
+<p>Transcripts can grow past 100 MB. So nothing reads one from the start on a clock, and results are kept in memory for two to ten minutes and then dropped.</p>
+<div class="why"><span class="tag">Why reading by offset works</span>
+Claude Code only ever adds lines at the end. The app remembers how many bytes it has seen, goes there and reads on. If a file got shorter it was replaced, and is read again from the start.
+</div>
+
+<h2>The feed</h2>
+<p>The conversation view is built from the lines: your messages, Claude's text, and tool calls. Tool calls in a row are folded into one line ("Read 6 files, ran 2 commands") that you can open. Edits get a "files changed" line. Subagents have their own files beside the main one and are shown as running or finished.</p>
+<p>While Claude is writing, the transcript is behind: a line only appears there when it is complete. The missing part comes straight from the running process, up to 30 times a second. When the finished line lands in the file, it takes the place of the live one.</p>
+
+<h2>The Code tab</h2>
+<p>Every edit in the transcript becomes a before-and-after with real line numbers, grouped by file. A file being written streams in while Claude types it. That takes a small trick: the tool call arrives as JSON that isn't finished yet, so a decoder reads as much of the half-written text as is certain.</p>
+
+<h2>The Console tab</h2>
+<p>All shell commands of the chat with their output, exit result and time, drawn like a terminal. It is a record, not a live shell. For one you can type in, see <a href="#/t/terminals">Terminals</a>.</p>
+
+<h2>Which files a chat changed</h2>
+<p>The Git pane, the boards and the reviewer all ask "whose change is this?" The answer comes from three kinds of evidence:</p>
+<ol class="steps">
+<li><b>Edit tools</b> name their file. Certain.</li>
+<li><b>Shell commands</b> for which Claude Code logged a list of changed files. Certain.</li>
+<li><b>Files a command names</b> that git tracks and that were written while it ran, plus the files in commits the chat made. A good guess.</li>
+</ol>
+<div class="why"><span class="tag">Why this is so careful</span>
+Several chats often work in one folder. If a file goes to the wrong chat, a commit takes someone else's half-done work with it, or a failed check is sent to a chat that had nothing to do with it.
+</div>
+<div class="gap"><span class="tag">Gap</span>A few rare shell cases still go to the wrong chat or to nobody, for example a file that the same command both pulled from git and named.</div>
+<div class="files"><b>Key files:</b> <code>src/transcript.rs</code> (<code>Summary</code>, <code>Stats</code>, feed, subagents), <code>src/code.rs</code>, <code>src/console.rs</code>, <code>src/changes.rs</code>, <code>src/ui/chat_view.rs</code>, <code>src/ui/code_view.rs</code>, <code>src/ui/md.rs</code>.</div>
+</section>
+
+<section class="page" data-ch="08 Areas, links, search and tools">
+<h1><span class="num">CHAPTER 08</span>Areas, links, search and tools</h1>
+<p class="lede">The parts that keep many chats in order: areas to file them under, links that let two chats talk, a search over everything, saved prompts, and a choice of which tools each project loads.</p>
+
+<h2>Areas</h2>
+<p>Below a project the sidebar has areas ("Login", "Menus", "Server"), up to five levels deep. A chat is filed by the first of these that gives an answer:</p>
+<ol class="steps">
+<li>You move it. That is final.</li>
+<li>It is a board step: the step's <code>Area:</code> line says where.</li>
+<li>Its words match an area's name.</li>
+<li>With an API key, a small call picks one. A guess may be corrected once by a later guess, never after you moved the chat.</li>
+</ol>
+
+<h2>Linked chats</h2>
+<p>Drag from the dot in front of one chat to another chat to link them. Each is told once, with its next message, who the other is and which command sends it a message.</p>
+<ol class="steps">
+<li>A chat runs <code>catz-code.exe --send --from … --to … "text"</code>. No window opens; the text goes into an inbox folder.</li>
+<li>The app checks it: are they linked, is there budget left, is it under 4,000 characters.</li>
+<li>When the other chat's turn is over, it gets the message, marked as coming from a chat and not from you.</li>
+</ol>
+<p>Each link has a budget of <b>8 messages</b>. When you write to either chat, it is full again.</p>
+<div class="why"><span class="tag">Why a budget</span>
+Two polite chats can thank each other until your weekly limit is gone. Eight messages are enough to agree on something; after that a person should look.
+</div>
+<div class="why"><span class="tag">Why the message says it isn't from you</span>
+A chat treats what you say as an instruction. Text from another chat is information. Without the mark, one chat that misread something could give orders to the other in your name.
+</div>
+
+<h2>Search</h2>
+<p>The box in the sidebar filters names at once and looks through the text of every chat in the background. Up to 400 KB of text per chat is indexed and saved, so after a restart only new lines have to be read. It shows up to 200 hits.</p>
+
+<h2>Saved prompts</h2>
+<p>Short texts as chips over the message box, for all projects or for one. A click puts the text in the box; it isn't sent until you press Enter.</p>
+
+<h2>MCP servers per project</h2>
+<p>Claude Code starts every MCP server you have set up for every chat. Each costs memory and fills the context with tool descriptions. In the project's menu, each server has three positions:</p>
+<table>
+<tr><th>Position</th><th>Means</th></tr>
+<tr><td><b>Auto</b></td><td>on if this project's chats called it at least 10 times in the last 30 days</td></tr>
+<tr><td><b>On</b> / <b>Off</b></td><td>always / never</td></tr>
+</table>
+<p>It works by handing <code>claude</code> a settings file that denies the rest. Your own configuration isn't touched, and sessions in a terminal aren't affected.</p>
+
+<h2>Models</h2>
+<p>The list is asked from Claude Code itself 15 seconds after start and every 6 hours, without spending tokens. A new model shows up by itself with a message. You can add names of your own.</p>
+
+<h2>New projects</h2>
+<p>"+ Project" adds a folder. If you want, it also writes a starting set: instructions, an empty board, a code map and settings with a fitting default model. It never overwrites a file that exists.</p>
+<div class="files"><b>Key files:</b> <code>src/topics.rs</code>, <code>src/links.rs</code>, <code>src/search.rs</code>, <code>src/prompts.rs</code>, <code>src/mcp.rs</code>, <code>src/models.rs</code>, <code>src/scaffold.rs</code>.</div>
+</section>
+
+<section class="page" data-ch="09 Limits and usage">
+<h1><span class="num">CHAPTER 09</span>Limits and usage</h1>
+<p class="lede">The meters on top show how much of your plan is used: the 5-hour window, the week, and the separate weekly limit of the Fable model. Below them the app says where that is heading. The percentages are Claude's own numbers, never counted by the app.</p>
+
+<h2>Where the percentages come from</h2>
+<table>
+<tr><th>Source</th><th>When it is fresh</th></tr>
+<tr><td><b>The status-line hook.</b> Claude Code runs <code>scripts/statusline.js</code> to draw the line under a terminal session and hands it the limits. The script saves them.</td><td>after answers in terminal sessions</td></tr>
+<tr><td><b>The app's own chats.</b> Their output has an event with the limits.</td><td>after answers in the app's chats</td></tr>
+<tr><td><b>A very small call</b>, for the Fable limit only</td><td>about every half hour, if nothing newer came</td></tr>
+</table>
+<p>For each window the newest source wins. If the time of the reset has passed and no new number came, the meter shows 0% and marks it as old.</p>
+<div class="why"><span class="tag">Why Fable needs its own call</span>
+Its weekly limit is only mentioned in the event stream of a chat that uses it, and the status line leaves it out. So a tiny question is asked now and then, just to hear the number.
+</div>
+<p>If you remove the <code>statusLine</code> entry from <code>~/.claude/settings.json</code>, the first source is gone and the meters move only with the app's own chats.</p>
+
+<h2>The forecast</h2>
+<p>Every reading goes to a log. From it the app works out what to say:</p>
+<table>
+<tr><th>It says</th><th>When</th></tr>
+<tr><td><b>full in 1 to 1.5 h</b></td><td>even the slow guess reaches 100% before the reset</td></tr>
+<tr><td><b>may fill in 2 h+</b></td><td>only the faster guess does, or the time is very open</td></tr>
+<tr><td>nothing; the tooltip says <b>40–55% when it resets</b></td><td>it will last</td></tr>
+<tr><td><b>too early to tell</b></td><td>the window has just opened or use was very uneven</td></tr>
+</table>
+<p>The speed is half <b>what you did lately</b> (the last 45 minutes, or the last day for the weekly limits) and half <b>the average since the window opened</b>. The range around it is wider the more uneven your use was. The lab below lets you try it.</p>
+<div class="why"><span class="tag">Why a range and not a time</span>
+The first version gave one time from the plain average since the window opened. That says nothing about what you are doing now, and it looks more exact than it can be. A range that is right is more use than a minute that isn't.
+</div>
+
+<h2>Token history</h2>
+<p>Claude Code deletes transcripts after about 30 days, and the counts go with them. So the app keeps its own record: for every hour, the tokens by model, project and chat, in <code>usage-history.bin</code>. The Usage page draws its hourly chart and its totals up to 12 months from that.</p>
+<p>A continued chat can copy old messages into a new file. Each message's id is remembered for 60 days so that it counts once.</p>
+
+<h2>What a token count means here</h2>
+<ul>
+<li><b>Tokens</b> are input, output and what was newly put in the cache. Re-reading the cache is left out: every call re-reads the whole conversation, which would make a short chat look like a million tokens.</li>
+<li><b>Cost</b> is what the same work would cost on the API at list prices. On a plan you don't pay it. It is there because it is the fairest single number for "how big was this chat".</li>
+</ul>
+<div class="why"><span class="tag">Why each chat shows one number</span>
+Tokens, cost and percent of the limit side by side were too much to read (user, 2026-12-18). The API price is the default, and Settings can switch it to tokens.
+</div>
+<div class="gap"><span class="tag">Gap</span>Between two of Claude's readings the meters stand still. Whether it is worth estimating the time between is still open, and depends on how well the forecast does on logged weeks.</div>
+<div class="files"><b>Key files:</b> <code>scripts/statusline.js</code>, <code>src/usage.rs</code> (<code>plan_limits_and_readings</code>, <code>forecast</code>), <code>src/limit_log.rs</code>, <code>src/history.rs</code>, <code>src/pricing.rs</code>. Check: <code>--limits-selftest</code>.</div>
+</section>
+
+<section class="page" data-ch="10 The API key and helpers">
+<h1><span class="num">CHAPTER 10</span>The API key and helpers</h1>
+<p class="lede">Chats use your Claude plan. An API key is optional. With one, small helpers read along and save you looks, and single chats can run on API credit. A monthly cap, $5 unless you change it, stops both.</p>
+
+<h2>What the helpers do</h2>
+<table>
+<tr><th>Helper</th><th>What it does</th><th>Without a key</th></tr>
+<tr><td><b>Reviewer</b></td><td>decides whether a finished board step is really done (<a href="#/t/reviewer">more</a>)</td><td>each chat ticks its own step</td></tr>
+<tr><td><b>Triage</b></td><td>says whose fault a failed check is</td><td>a rule by file names</td></tr>
+<tr><td><b>Second look</b></td><td>notices a "done" that asks you something</td><td>the chat's own line counts</td></tr>
+<tr><td><b>Recap</b></td><td>one or two sentences on a finished turn</td><td>none</td></tr>
+<tr><td><b>Filing</b></td><td>puts a new chat in an area</td><td>by matching words</td></tr>
+<tr><td><b>Stage wrap-up</b></td><td>what a finished stage of a board achieved</td><td>none</td></tr>
+<tr><td><b>Commit draft</b></td><td>a commit message from the diff</td><td>you write it</td></tr>
+</table>
+<p>None of them has tools. They get text and return text; they can't change a file, a board or a chat.</p>
+
+<h2>The cap</h2>
+<ol class="steps">
+<li>Before a call, its <b>highest possible</b> cost is reserved. If that doesn't fit under the cap, the call isn't made.</li>
+<li>After it, the real cost from the answer replaces the reservation.</li>
+<li>At <b>80%</b> of the cap all helpers but the reviewer stop, so the rest is left for the reviewer and for chats you set to API credit.</li>
+</ol>
+<p>The sum is kept on this PC per month, from the list prices. A model the app doesn't know is counted like a dear one, so the tally is too high rather than too low.</p>
+<div class="why"><span class="tag">Why reserve first</span>
+Several calls run at the same time. If each only looked at what was already spent, five could each see room for one and together go over.
+</div>
+
+<h2>Chats on API credit</h2>
+<p>Each chat bills your plan or your API credit. The default is in Settings and each chat can differ. It is fixed when the process starts, so a change restarts the chat's process at the next quiet moment. When the cap is reached, a credit chat stops after its turn and says so, and queued messages wait. <b>Your next message continues it on the plan</b>, and the waiting ones go along.</p>
+
+<h2>How the key is kept safe</h2>
+<ul>
+<li>It is in one file, <code>api-key.json</code>. It is never in a log, a message, the phone's data or a command line.</li>
+<li>The window can show its last four characters and nothing more.</li>
+<li>If your environment has an <code>ANTHROPIC_API_KEY</code>, it is <b>removed</b> for every plan chat. Claude Code would take it and bill the API without a word.</li>
+<li>A chat on API credit gets the key in its environment, and only that chat.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/anthropic.rs</code> (key, calls, ledger, <code>resolve_chat</code>), <code>src/pricing.rs</code>, <code>src/backend/chats.rs</code> (<code>Extras</code>, <code>ask_judge</code>, <code>switch_billing</code>), <code>src/util.rs</code> (<code>claude_cmd</code>).</div>
+</section>
+
+<section class="page" data-ch="11 The board file">
+<h1><span class="num">CHAPTER 11</span>The board file</h1>
+<p class="lede">A board is a list of tasks in <code>BOARD.md</code> in the project's folder. Each task is a <b>step</b> that one fresh chat can do. You, Claude and the app all work on the same file, and it stays readable without the app.</p>
+
+<h2>What it looks like</h2>
+<pre><code># Board: Garden planner
+Check: npm test
+
+# Feature 1: Accounts
+
+# Stage 1: Groundwork
+## [x] 1. Save gardens to disk
+Goal and hints, a few lines a fresh chat can start from.
+Files: src/store.js
+Effort: medium
+Area: Storage
+
+## [ ] 2. Login page
+Files: src/login/, src/app.css
+Effort: medium
+Area: Login
+
+# Stage 2: Together
+## [ ] 3. Each user has their own gardens
+Needs: 1, 2
+Files: src/store.js, src/login/session.js
+Effort: high
+Area: Login</code></pre>
+<p><code>[ ]</code> is to do, <code>[~]</code> is in progress, <code>[x]</code> is done. A <b>feature</b> is one plan. A <b>stage</b> is a group of steps that can run side by side. Step 3 of feature 1 is called 1.3.</p>
+<div class="why"><span class="tag">Why a plain file</span>
+Claude already knows how to read and edit Markdown, so planning needs no special tool: say "plan this on the board" in any chat. You can also fix a board in any editor, and see in the text why a step waits.
+</div>
+
+<h2>The lines of a step</h2>
+<table>
+<tr><th>Line</th><th>What it does</th></tr>
+<tr><td><code>Files:</code></td><td>what the step will edit; steps that share a file don't run at the same time</td></tr>
+<tr><td><code>Needs: 1, 6.2</code></td><td>steps whose finished result it uses; <code>none</code> means nothing</td></tr>
+<tr><td><code>Effort:</code></td><td>how hard Claude thinks: low, medium, high or xhigh</td></tr>
+<tr><td><code>Check:</code></td><td>a command that must pass; <code>none</code> switches the board's own off for this step</td></tr>
+<tr><td><code>Agent:</code></td><td>which of the project's Claude Code agents does it</td></tr>
+<tr><td><code>Worktree: yes</code></td><td>works in its own copy of the repository (<a href="#/t/worktrees">Worktrees</a>)</td></tr>
+<tr><td><code>Not-before: 2027-01-10</code></td><td>doesn't start before that day; <code>2099-01-01</code> means "held until you say so"</td></tr>
+<tr><td><code>Area:</code></td><td>where its chat is filed in the sidebar</td></tr>
+</table>
+<p>In the notes at the top, for the whole board: <code>Check:</code>, <code>Checks: shared</code> (one check at a time for everybody), <code>Check-timeout: 25m</code>, and <code>Context-cap: 200k</code>.</p>
+
+<h2>What a step waits for</h2>
+<p>Two different things can hold a step back:</p>
+<ol class="steps">
+<li><b>Needs.</b> If it has a <code>Needs:</code> line, those steps. If it has none but a readable <code>Files:</code> line, nothing. If it has neither, every step of all earlier stages.</li>
+<li><b>Files.</b> An unfinished step that shares a file with it and has either started, or stands earlier on the board and could start now.</li>
+</ol>
+<figure><svg viewBox="0 0 860 230">
+<rect x="20" y="30" width="200" height="50" class="g"/><text x="120" y="52" class="t">1. Save gardens</text><text x="120" y="70" class="s">store.js</text>
+<rect x="20" y="110" width="200" height="50" class="c"/><text x="120" y="132" class="t">2. Login page</text><text x="120" y="150" class="s">login/</text>
+<rect x="330" y="70" width="210" height="50" class="a"/><text x="435" y="92" class="t">3. Own gardens</text><text x="435" y="110" class="s">Needs: 1, 2</text>
+<rect x="330" y="160" width="210" height="50" class="a"/><text x="435" y="182" class="t">4. Export</text><text x="435" y="200" class="s">store.js, no Needs</text>
+<path d="M220 55L328 88"/><path d="M220 135L328 105"/>
+<text x="700" y="60" class="s">1 and 2 share nothing:</text><text x="700" y="78" class="s">they start together.</text>
+<text x="700" y="130" class="s">4 needs nobody's result,</text><text x="700" y="148" class="s">but 1 has store.js. It waits for 1,</text><text x="700" y="166" class="s">and then goes after 3 if 3 is free too.</text>
+</svg><figcaption><b>Figure 11.1: needs and files.</b> Arrows are needs. Shared files hold a step back without an arrow.</figcaption></figure>
+<p>When the board runs by itself, two more things can hold a step for a while: a check that isn't decided yet and a failed step in the same stage (<a href="#/t/board-engine">Running a board</a>).</p>
+<p>A step that can't start yet holds no files, so two steps can never block each other for ever.</p>
+<div class="why"><span class="tag">Why files and not just stages</span>
+With stages alone, one slow step holds up the whole next stage, although most of it has nothing to do with that step. With the files known, a step doesn't have to wait for work that has nothing to do with it. A plan becomes as wide as the work allows, without two chats editing one file.
+</div>
+
+<h2>Who writes what</h2>
+<table>
+<tr><th>Who</th><th>Writes</th></tr>
+<tr><td>You and Claude</td><td>everything</td></tr>
+<tr><td>The app, by itself</td><td>one character: the mark in <code>[ ]</code></td></tr>
+</table>
+<p>Before it changes the mark, the app reads the file again and finds the step again, because a chat may have edited it a second ago. If the file has errors, such as a step number used twice, the app writes nothing and starts nothing, and says which line is wrong.</p>
+<div class="why"><span class="tag">Why numbers are never changed</span>
+A chat started an hour ago knows its step as 7.2, and other steps say <code>Needs: 7.2</code>. If numbers moved, both would silently point at something else.
+</div>
+
+<h2>How a step should be cut</h2>
+<ul>
+<li>One result per step, small enough for one chat of about 250,000 tokens.</li>
+<li>Its own files. Work that two steps share goes in an earlier step.</li>
+<li>As few stages as possible. A row of one-step stages runs one chat at a time; the board offers to <b>regroup</b> such a plan.</li>
+<li>Text for a chat that knows nothing of the conversation in which it was planned.</li>
+</ul>
+<p>Every chat gets these rules in its system prompt, so "plan this on the board" works without explaining.</p>
+<div class="files"><b>Key files:</b> <code>src/board/parse.rs</code>, <code>src/board/mod.rs</code> (<code>needs</code>, <code>holders_with</code>, <code>FORMAT</code>), <code>src/board/edit.rs</code>, <code>src/ui/board_kanban.rs</code>, <code>src/board_metro.rs</code> (the map).</div>
+</section>
+
+<section class="page" data-ch="12 Running a board">
+<h1><span class="num">CHAPTER 12</span>Running a board</h1>
+<p class="lede">With "Runs by itself" on, the board starts every step that can start, each in its own chat, and goes on until everything is done or something needs you. It looks at every board in each state pass.</p>
+
+<h2>Where a step can stand</h2>
+<table>
+<tr><th>State</th><th>Means</th></tr>
+<tr><td>Waiting</td><td>a need is open, a file is in use, or its day hasn't come</td></tr>
+<tr><td>Ready</td><td>could start now</td></tr>
+<tr><td>Running</td><td>its chat works</td></tr>
+<tr><td>Needs you</td><td>its chat asks you something</td></tr>
+<tr><td>Check</td><td>its chat is done; the check or the review is under way</td></tr>
+<tr><td>Paused</td><td>the board gave up and says why</td></tr>
+<tr><td>Failed</td><td>its chat stopped early</td></tr>
+<tr><td>Done</td><td>marked <code>[x]</code></td></tr>
+</table>
+<p>The board view shows four columns: Done, Working, Next up, Future. The other view draws the same steps as a metro map.</p>
+
+<h2>What one look decides</h2>
+<p>The decision is made by one function, <code>auto_step</code>, that only gets facts and returns what to do. It reads no file and starts nothing itself, so every rule here has a test.</p>
+<ol class="steps">
+<li>Is the board switched on, readable, and free of errors? If not, nothing.</li>
+<li>Which steps are ready? Two kinds are left out for now: steps that something undecided could still affect, and steps in a stage where another one has <b>failed or is paused</b> (see below).</li>
+<li>Has that set been <b>the same for 30 seconds</b>? If not, wait.</li>
+<li>Is Windows short of memory? Then start nothing now.</li>
+<li>Start all ready steps at once.</li>
+<li>Any chat that stopped on a plan limit that has reset since? Tell it to carry on.</li>
+</ol>
+<div class="why"><span class="tag">Why it waits 30 seconds</span>
+A chat that finishes often edits the board in several steps: it adds a follow-up, changes a <code>Needs:</code> line, ticks its own step. A board that acts on the first of those starts steps that should have waited for the second.
+</div>
+
+<h2>What holds a ready step back</h2>
+<ul>
+<li><b>A check that isn't decided yet.</b> While a step is being checked or reviewed, the steps that need it, that share a file with it, and <b>all steps of later stages</b> don't start. Its result could still turn it back into work.</li>
+<li><b>Something for you to sort out.</b> If a step failed or its check paused, the rest of <b>its own stage</b> doesn't start until you have dealt with it.</li>
+</ul>
+<p>These hold only what the board starts by itself.</p>
+
+<h2>What a step's chat gets</h2>
+<p>The step's text as its first message, the board's rules, the model and effort (the step's line, or what you picked for the board), its agent and area. The board marks the step <code>[~]</code> and remembers which chat belongs to it. If a step gets a second chat, the newest one counts.</p>
+
+<h2>Plan limits</h2>
+<p>A chat that runs into a limit stops in the middle of its turn. The board notes when the limit resets, waits another <b>90 seconds</b>, and tells the chat to go on in the same conversation, so nothing is lost.</p>
+<p>The board does <b>not</b> stop starting steps when you get close to a limit. An earlier version paused at 90%. The user had that switched off on 2026-12-15; the code for it is still there. A chat that really hits the limit is continued as above.</p>
+
+<h2>Low memory</h2>
+<p>Before starting anything the board asks Windows how much memory can still be promised to programs. Under 3 GB, or 6% on a small PC, it starts no steps, continues no chats and begins no checks, and says so. It goes on when a third more than that is free again. A step you start by hand still starts.</p>
+<div class="why"><span class="tag">Why "promised" and not "free" memory</span>
+Windows programs fail when the promised amount runs out, which can happen while the task manager still shows gigabytes free. When it does, every request for memory fails, and most programs end on the spot, this one included. That happened on 2026-12-24 with many steps building at once.
+</div>
+
+<h2>Long chats</h2>
+<p>Each board has a context cap, 250,000 tokens unless its notes say otherwise. A step with high effort gets an early note at 75% of it: stop adding, commit, and have the work reviewed while there is room. Past the cap each step chat is told to commit what works and put the rest on the board as a new step. Each note is sent once.</p>
+<div class="why"><span class="tag">Why 250k</span>
+It was measured. With a cap of 150k, 19 of 74 step chats ended without building anything: they had read the code and were told to stop. At 250k it was 6 of 152.
+</div>
+
+<h2>When something goes wrong</h2>
+<ul>
+<li><b>A chat stops on an API error</b> (overloaded, network): the same chat is told to carry on, up to 3 times.</li>
+<li><b>Claude Code isn't logged in</b>: the step pauses and tells you. Trying again wouldn't help.</li>
+<li><b>The mark can't be written</b> because the file is locked: it tries again after 5 seconds, then less often, up to once a minute.</li>
+<li><b>The app was restarted</b>: checks that were cut short start again by themselves.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/board/auto.rs</code> (<code>auto_step</code>, <code>AutoMem</code>, <code>LowMem</code>), <code>src/backend/board_ops.rs</code> (<code>board_auto_tick</code>, <code>board_start</code>), <code>src/ui/board_view.rs</code>. Check: <code>--board-selftest</code>.</div>
+</section>
+
+<section class="page" data-ch="13 Checks and fixes">
+<h1><span class="num">CHAPTER 13</span>Checks and fixes</h1>
+<p class="lede">When a step's chat finishes, the board doesn't take its word. It runs the step's <code>Check:</code> command itself. If that fails, the output goes back to the chat, and only after several tries does the step wait for you. In the code this part is called <b>the gate</b>.</p>
+
+<h2>The way of a finished step</h2>
+<figure><svg viewBox="0 0 860 260">
+<rect x="10" y="30" width="130" height="50" class="c"/><text x="75" y="52" class="t">Chat ends</text><text x="75" y="70" class="s">quiet for 10 s</text>
+<rect x="200" y="30" width="130" height="50" class="v"/><text x="265" y="52" class="t">Check runs</text><text x="265" y="70" class="s">with a time limit</text>
+<rect x="420" y="30" width="130" height="50" class="v"/><text x="485" y="52" class="t">Reviewer</text><text x="485" y="70" class="s">if you have a key</text>
+<rect x="640" y="30" width="130" height="50" class="g"/><text x="705" y="60" class="t">Done [x]</text>
+<rect x="200" y="140" width="130" height="50" class="a"/><text x="265" y="162" class="t">Fix, same chat</text><text x="265" y="180" class="s">2 times</text>
+<rect x="10" y="140" width="130" height="50" class="a"/><text x="75" y="162" class="t">New chat</text><text x="75" y="180" class="s">more effort</text>
+<rect x="420" y="140" width="130" height="50" class="a"/><text x="485" y="162" class="t">Ask the chat</text><text x="485" y="180" class="s">once</text>
+<rect x="640" y="140" width="130" height="50" class="r"/><text x="705" y="162" class="t">Paused</text><text x="705" y="180" class="s">waits for you</text>
+<path d="M140 55H198"/><path d="M330 55H418"/><path d="M550 55H638"/><path d="M265 80V138"/><path d="M200 165H142"/><path d="M485 80V138"/><path d="M550 165H638"/><path d="M75 190V228H705V192"/>
+<text x="374" y="46" class="s">passed</text><text x="296" y="112" class="s">failed</text><text x="594" y="46" class="s">done</text><text x="516" y="112" class="s">doubt</text><text x="390" y="245" class="s">still fails at the top effort on Opus</text>
+</svg><figcaption><b>Figure 13.1: from finished to done.</b> After a fix, a new chat or an answer the step goes through the check again.</figcaption></figure>
+
+<p>A check may run for 10 minutes unless the board says otherwise; for shared checks see below.</p>
+
+<h2>Whose fault is it?</h2>
+<p>A failed check isn't always this step's doing. In order:</p>
+<table>
+<tr><th>What it looks like</th><th>What happens</th></tr>
+<tr><td>The command couldn't start</td><td>pause; no chat can fix a wrong command line</td></tr>
+<tr><td>A hiccup: a locked exe, a lost connection, a shared check that ran out of time</td><td>run it once more, then pause</td></tr>
+<tr><td>It names only files that aren't this step's, and other chats are working here</td><td>wait until they are finished, then run it again</td></tr>
+<tr><td>Anything else</td><td>send the last 80 lines to the chat and ask for a fix</td></tr>
+</table>
+<p>With an API key a small call reads the output and gives its opinion: mine, someone else's, or a hiccup. Without one, the file names in the output decide.</p>
+
+<h2>Getting more help</h2>
+<p>If two fixes didn't do it, the step starts over in a <b>new chat, one level of effort higher</b>: low, medium, high, extra high, then extra high on Opus. After that it pauses. A step without an effort line counts as medium.</p>
+<div class="why"><span class="tag">Why a new chat after two fixes</span>
+A chat that failed twice is usually sure of a wrong idea, and its long history keeps leading it back there. A fresh start with more thinking has a better chance than a third try.
+</div>
+
+<h2>The clean copy</h2>
+<p>Several chats often work in one folder, so a check there also tests their half-written files. If a check fails while others have uncommitted changes, the board runs it again on a <b>clean copy</b>: the last commit, in a folder of its own (<code>.worktrees/check-clean</code>). If it passes there, the step's own committed work is fine and the step passes.</p>
+
+<h2>Shared checks</h2>
+<p>A check that builds the whole project may take 20 minutes. Ten steps running it side by side would never finish. With <code>Checks: shared</code> in the board's notes:</p>
+<ul>
+<li>only one check runs at a time in the project;</li>
+<li>one run stands for <b>every</b> step that is waiting with the same command;</li>
+<li>while a step is fixing a failed check no new run starts, since it would only fail again;</li>
+<li>if it fails, the steps whose files the output names have to fix it, and if no file fits, the step that finished last. The others wait and are checked again.</li>
+</ul>
+<p>The time limit is <code>Check-timeout:</code>, or three times the usual time, but at least 10 minutes and at most an hour.</p>
+<div class="why"><span class="tag">Why only one step has to fix it</span>
+If ten steps share a failed run and ten chats all start repairing the same line, they undo each other's work.
+</div>
+
+<h2>Stopping and restarting</h2>
+<ul>
+<li>A check is started inside its own Windows job. Stopping it ends everything it started.</li>
+<li>If the chat worked on while the check ran, the result is out of date and dropped, and the check runs again.</li>
+<li>If the app is restarted, checks that were cut short start again. After a crash a check gets two more tries, in case the check is what caused it.</li>
+<li>If a check never reports back, it is given up 10 minutes after its limit.</li>
+</ul>
+<div class="gap"><span class="tag">Gap</span>Stopping a check while Windows is still starting one of its programs can bring up a Windows error box ("0xc0000142"). It is harmless. Known and not fixed yet.</div>
+<div class="gap"><span class="tag">Gap</span>If a chat worked on during its check, the card says for a moment that a fix was sent, although the check only runs again.</div>
+<div class="files"><b>Key files:</b> <code>src/gate.rs</code> (<code>decide</code>, <code>next_rung</code>, <code>blame</code>, <code>run_until</code>), <code>src/board/auto.rs</code> (queues), <code>src/backend/board_ops.rs</code> (<code>board_run_result</code>, <code>clean_run</code>).</div>
+</section>
+
+<section class="page" data-ch="14 The reviewer">
+<h1><span class="num">CHAPTER 14</span>The reviewer</h1>
+<p class="lede">A passed check proves that the code builds, not that the step is finished. So with an API key, one more model reads how each step ended and gives the last word: done, or not. It has no tools and can't change anything.</p>
+
+<h2>What it reads</h2>
+<ul>
+<li>The step's text: what was asked.</li>
+<li>The chat's last message: what it says it did.</li>
+<li>Facts the app measured itself: the check's result, the files changed, files outside the step's <code>Files:</code> line, the commits, and any follow-up steps the chat put on the board.</li>
+</ul>
+<div class="why"><span class="tag">Why the facts are measured by the app</span>
+A chat that left something out rarely says so. "Changed 2 files, 0 commits" next to "all done and committed" is easy to see; the message alone is not.
+</div>
+
+<h2>What it can answer</h2>
+<table>
+<tr><th>Answer</th><th>Then</th></tr>
+<tr><td><b>done</b></td><td>the board marks the step <code>[x]</code></td></tr>
+<tr><td><b>done, unverified: …</b></td><td><code>[x]</code>, and the card shows what nobody has tried</td></tr>
+<tr><td><b>review: …</b></td><td>the doubt goes to the step's chat once: finish it, hand it over, or explain. Then check and review again. If the doubt stays, the step waits for you as "Needs review".</td></tr>
+</table>
+<p>If the chat had already ticked its own step and the reviewer doesn't agree, the mark goes back to <code>[~]</code>.</p>
+<div class="why"><span class="tag">Why the chat is asked before you are</span>
+Most doubts are small: a commit that was forgotten, a sentence that reads as if something were open. The chat clears those up in a minute, and you never hear of them.
+</div>
+
+<h2>When there is no reviewer</h2>
+<p>Without a key, or with background help switched off, each chat ticks its own step when it has checked its work, and the board believes the mark.</p>
+<p>If there is a key but the call doesn't get through, or the cap is reached, a step passes only if something else speaks for it: a real check that passed, a merged worktree, or the chat's own mark. Otherwise it pauses. "Couldn't ask" never counts as "done".</p>
+
+<h2>Leftover work</h2>
+<p>A chat that can't finish everything is told to write the rest as a <b>new step</b> and to point the steps that need it there. Then its own step can be marked done honestly: what it still owns is finished. The reviewer looks for exactly this.</p>
+
+<h2>Looking back</h2>
+<p>Every answer is logged with its reason for 90 days (<code>board-verdicts.log</code>). You can always overrule it on the card with "Mark done" or "Review again".</p>
+<div class="files"><b>Key files:</b> <code>src/backend/chats.rs</code> (<code>JUDGE_PROMPT</code>, <code>ask_judge</code>, <code>judge_on</code>, <code>ask_triage</code>), <code>src/backend/board_ops.rs</code> (<code>board_review</code>, <code>scope_facts</code>), <code>src/gate.rs</code> (<code>Verdict</code>, <code>ask_prompt</code>).</div>
+</section>
+
+<section class="page" data-ch="15 Worktrees">
+<h1><span class="num">CHAPTER 15</span>Worktrees</h1>
+<p class="lede">Normally all steps work in the project's folder. A step with <code>Worktree: yes</code> gets a folder of its own, a second checkout of the same git repository, so nothing it does is seen by the others until it is finished.</p>
+
+<h2>The life of one</h2>
+<ol class="steps">
+<li>The step starts. The board makes <code>.worktrees/board-&lt;n&gt;</code> in the project from the last commit, on a new branch <code>board/&lt;n&gt;</code>.</li>
+<li>The chat works and commits there. The check runs there too.</li>
+<li>The check passes and the reviewer agrees. The board <b>merges</b> the branch into the project's branch, and only then marks the step done.</li>
+<li>You delete the step's chat. The worktree and its merged branch are removed.</li>
+</ol>
+<p>The folder is hidden from git through the repository's own exclude file, so your <code>.gitignore</code> isn't changed.</p>
+
+<h2>When it won't merge</h2>
+<table>
+<tr><th>In the way</th><th>What happens</th></tr>
+<tr><td>Uncommitted changes in the project to tracked files</td><td>no merge; it names the files</td></tr>
+<tr><td>Another merge is under way, or no branch is checked out</td><td>no merge; it says so</td></tr>
+<tr><td>A conflict</td><td>the merge is undone completely, and the board can start a chat that sorts the conflict out in the worktree</td></tr>
+</table>
+<p>It never forces anything, never throws changes away and never deletes a branch that isn't merged.</p>
+<div class="why"><span class="tag">Why it isn't the default</span>
+A new folder has no build results, so the first build there takes as long as the very first one did, and in a big project it takes gigabytes. For steps that touch different files, sharing one folder is faster. A worktree is worth it for a risky change, or when a step breaks the build for a long time.
+</div>
+
+<h2>Cleaning up</h2>
+<p>Removing happens only if the step is done, its branch is merged, there are no changes left in the folder and no chat uses it. The folder is first renamed; if a program still has something open in it, the rename fails, and everything stays as it was. The app tries a few times and then tells you that it kept it.</p>
+<div class="why"><span class="tag">Why rename first</span>
+Deleting directly removes file after file until it meets one that is in use, and leaves a half-empty folder. A rename works for all or for nothing.
+</div>
+
+<h2>The clean copy</h2>
+<p><code>.worktrees/check-clean</code> is a worktree too. It belongs to no step: it is set to the last commit each time a check has to run without other chats' unfinished files (<a href="#/t/checks">Checks</a>). It is removed after 3 days without use.</p>
+<div class="gap"><span class="tag">Gap</span>A board merge stops waiting after 5 minutes. If a git hook takes longer, git may still finish the merge after the board has said that it failed. No files are lost.</div>
+<div class="files"><b>Key files:</b> <code>src/worktree.rs</code> (<code>create</code>, <code>merge_as</code>, <code>remove_merged</code>, <code>clean_copy</code>), <code>src/backend/chats.rs</code> (<code>worktree_cleanup</code>).</div>
+</section>
+
+<section class="page" data-ch="16 Git">
+<h1><span class="num">CHAPTER 16</span>Git</h1>
+<p class="lede">Each project shows a small line with what git has to say: changed files, commits to push, commits to pull. The Git pane behind it commits, pushes, pulls, merges and switches branches. It uses your own <code>git</code>, and it is careful because chats edit the same folder at the same time.</p>
+
+<h2>Watching</h2>
+<ul>
+<li>Every project's status is read every 10 to 30 seconds, and every 3 seconds while its pane is open.</li>
+<li>A quiet <b>fetch</b> runs when the last one is more than 5 minutes old, so "to pull" is true. It never asks for a password.</li>
+<li>Reading never takes git's lock, so it can't get in the way of a chat that commits at that moment.</li>
+</ul>
+
+<h2>Committing</h2>
+<p>Changed files are grouped under the chat that changed them (<a href="#/t/transcripts">how that is known</a>). You tick files, write a message or have one drafted, and commit. <b>Only the ticked files</b> go in; everything else stays exactly as it was, staged or not.</p>
+<p>New files you didn't tick stay out, also one that a chat created a second ago. If a file was staged in the meantime that you never saw, the commit stops and says so.</p>
+<div class="why"><span class="tag">Why never "add everything"</span>
+With five chats in one folder, "all changes" means five half-finished jobs. A commit takes what you looked at and nothing that turned up since.
+</div>
+
+<h2>Everything else</h2>
+<table>
+<tr><th>Action</th><th>Rule</th></tr>
+<tr><td>Push</td><td>never forced</td></tr>
+<tr><td>Pull</td><td>only moves forward; if both sides have new commits it offers a merge</td></tr>
+<tr><td>Merge</td><td>shows conflicts before you start; if one happens anyway, the merge is undone</td></tr>
+<tr><td>Merge into another branch</td><td>is done in a side copy, so your folder doesn't move</td></tr>
+<tr><td>Switch branch</td><td>not while tracked files have changes, or chats work in the folder</td></tr>
+<tr><td>Undo last commit</td><td>only an ordinary one that isn't pushed; the changes stay</td></tr>
+</table>
+<p>Commits, merges and pulls have no time limit.</p>
+<div class="why"><span class="tag">Why no time limit on a commit</span>
+On Windows, stopping <code>git</code> ends only the small starter program; the real git goes on. The app would say "failed" and the commit would still appear when a slow hook was finished.
+</div>
+
+<h2>Trust</h2>
+<p>A repository can name programs in its own settings that git runs when you only ask for its status. So the app runs git in a project only after you said yes once in the Git pane. Until then it shows the branch name, which it reads from a file without git.</p>
+<ul>
+<li>Projects that were in your list before this rule came count as trusted.</li>
+<li>Board checks in that project wait for the same yes, since a board can name any command.</li>
+<li>Repositories inside a repository are left alone unless they are your own submodules.</li>
+</ul>
+<div class="why"><span class="tag">Why ask at all</span>
+The app looks at every project by itself, all the time. Without the question, unpacking someone's archive into a listed project would be enough to run their program, without a click.
+</div>
+<p>As with any tool that runs code from a folder, only say yes to projects whose origin you know.</p>
+<div class="files"><b>Key files:</b> <code>src/git.rs</code> (<code>commit_paths</code>, <code>IndexLock</code>, <code>merge_branch</code>, <code>undo_last</code>), <code>src/trust.rs</code>, <code>src/backend/gitops.rs</code>, <code>src/ui/git_view.rs</code>.</div>
+</section>
+
+<section class="page" data-ch="17 Terminals">
+<h1><span class="num">CHAPTER 17</span>Terminals</h1>
+<p class="lede">The app has real terminals: a shell in a pane, with colours, full-screen programs and scrollback. They keep running when the app restarts. A chat can also be given one, so you can watch its commands and type in between.</p>
+
+<h2>How a terminal works</h2>
+<ol class="steps">
+<li>A <b>terminal host</b>, started like a chat host, asks Windows for a pseudo console (ConPTY) and runs a shell in it. A terminal you open gets PowerShell; one that a chat works in gets Git Bash if you have it, because that is what Claude is used to.</li>
+<li>The shell sends text mixed with control codes ("red", "move to line 5"). The host writes all of it to a log, up to 8 MB, and passes it on.</li>
+<li>The dashboard runs an emulator (the <code>vt100</code> library) that turns the codes into a grid of coloured characters, with 5,000 lines to scroll back.</li>
+<li>Keys and mouse go the other way as the codes a program expects.</li>
+</ol>
+<p>After a restart the log is played through the emulator once more, and the screen looks as it did.</p>
+<p>Unlike a chat host, a terminal host lets several clients in: one that is in charge and others that watch along. That is what makes the next part possible.</p>
+
+<h2>A chat with a visible terminal</h2>
+<p>If you tick "Run commands in a visible terminal" when starting a chat, Claude Code's own Bash and PowerShell tools are switched off for it, and it gets two others from the app's <b>terminal MCP server</b>:</p>
+<table>
+<tr><th>Tool</th><th>What it does</th></tr>
+<tr><td><code>run</code></td><td>types a command into the terminal and returns its output and exit code. Waits 2 minutes, up to 10 if asked.</td></tr>
+<tr><td><code>interrupt</code></td><td>presses Ctrl+C</td></tr>
+</table>
+<p>A shell doesn't say when a command is over. So each command is followed by an invisible marker with a random number and the exit code; when the marker comes out, the command is done.</p>
+<p>Output over 30,000 characters is cut before Claude gets it.</p>
+<div class="why"><span class="tag">Why it is off by default</span>
+One terminal runs one command at a time, and it is a real shell with a memory: a changed folder or variable stays changed. That is good when you want to work together on something, and slower when you don't.
+</div>
+<div class="files"><b>Key files:</b> <code>src/term/</code> (<code>pty.rs</code>, <code>host.rs</code>, <code>exec.rs</code>, <code>keys.rs</code>), <code>src/termmcp.rs</code>, <code>src/backend/terms.rs</code>, <code>src/ui/terminal_view.rs</code>. Checks: <code>--term-selftest</code>, <code>--termmcp-selftest</code>.</div>
+</section>
+
+<section class="page" data-ch="18 The window">
+<h1><span class="num">CHAPTER 18</span>The window</h1>
+<p class="lede">On the left a tree of everything, on the right the panes you opened. The window has no knowledge of its own: it draws the snapshot, again for each frame, and turns clicks into requests.</p>
+
+<h2>Drawing every frame</h2>
+<p>egui is an <b>immediate-mode</b> library. There is no button object that lives somewhere; the code says "a button here" each time the window is drawn, and gets back whether it was clicked. When nothing changes, nothing is drawn, so an idle window costs almost nothing.</p>
+<p>Two rules follow from that. Anything that has to stay (a scroll position, an open menu) needs an id that is the same in the next frame. And nothing in the drawing code may wait.</p>
+
+<h2>The sidebar</h2>
+<ol class="steps">
+<li><b>Your turn</b> on top: one line for every chat that waits on you, with Allow, Answer, Reply or Open right there. With many lines this part scrolls in at most the top half, and you can drag its lower edge.</li>
+<li><b>The tree</b>: project, area, chat. Each row shows state, name, model, and cost or tokens. The project row has its git line.</li>
+<li><b>Projects without chats</b>, folded at the bottom, last used first.</li>
+</ol>
+<p>The layout is worked out first, by code that knows nothing of drawing: it takes the snapshot and gives back a list of rows with their places. So the tests can check it without a window, and the phone can use the same order.</p>
+<p>A chat stays in the tree until you delete it. A deleted one comes back only if something new happens in it.</p>
+
+<h2>The dock</h2>
+<p>What is open on the right is a tree as well. Each place is one of three things:</p>
+<table>
+<tr><th>Kind</th><th>Is</th></tr>
+<tr><td>Leaf</td><td>one pane: a chat, a board, the Git pane, a terminal, Usage</td></tr>
+<tr><td>Split</td><td>two or more side by side or stacked, each with its share</td></tr>
+<tr><td>Tabs</td><td>several in one place, one in front</td></tr>
+</table>
+<p>Drag a pane by its header. Drop it on an <b>edge</b> of another to split that one, in its <b>middle</b> to make tabs, at the outer edge of the window for a full-height column, or <b>outside</b> the window to give it a window of its own. Esc calls it off. Up to 12 panes can be open. In a window narrower than 1300 pixels only the one opened last is shown.</p>
+<div class="why"><span class="tag">Why the sidebar can be moved too</span>
+It is a pane in the same tree, only one that can't be closed. That was less code than a sidebar with rules of its own, and it can stand on either side.
+</div>
+
+<h2>Inside a chat</h2>
+<p>Three tabs: <b>Chat</b>, <b>Code</b> and <b>Console</b>. Drag a tab's name out, and it becomes a pane of its own next to the chat. Above the message box is a card when Claude asks something, below it are model, effort, mode and folders.</p>
+
+<h2>How it should look</h2>
+<ul>
+<li>Plain black panes, no glow behind things.</li>
+<li>Amber only means "your turn". Nothing else may use it for decoration.</li>
+<li>Every colour has a name in the theme (seven dark themes), so no view picks its own.</li>
+<li>New looks are drawn as a picture first and compared before anything is built.</li>
+</ul>
+<div class="why"><span class="tag">Why the tree is a list and not cards</span>
+The app was made because its user was clicking through many terminal windows to find the one that had stopped. The one thing the window has to do is answer "which one needs me" without reading. A calm list with one loud colour does that; earlier designs with cards and effects didn't.
+</div>
+<div class="files"><b>Key files:</b> <code>src/home.rs</code>, <code>src/home_layout.rs</code> (rows, no drawing), <code>src/home_tree.rs</code>, <code>src/home_inspector.rs</code>, <code>src/ui/panes.rs</code> (the dock's rules), <code>src/ui/dock.rs</code> (its drawing), <code>src/theme.rs</code>, <code>src/look.rs</code>.</div>
+</section>
+
+<section class="page" data-ch="19 The phone">
+<h1><span class="num">CHAPTER 19</span>The phone</h1>
+<p class="lede">The app serves one web page on your home network. Scan the code in Settings, and the phone shows the same projects, chats and boards, with the same buttons. There is no account and no server in between.</p>
+
+<h2>How it works</h2>
+<ul>
+<li>A small web server inside the dashboard listens on port <b>4788</b>. No library, just the few parts of HTTP it needs.</li>
+<li>The page is a single file inside the exe.</li>
+<li>It asks for the state every <b>2.5 seconds</b>, and for the open chat's feed. If nothing changed, the answer is short.</li>
+<li>What it shows is worked out by the same functions as in the window, and sent ready to draw. The page has no rules of its own.</li>
+</ul>
+<div class="why"><span class="tag">Why the page holds no rules</span>
+It once worked out states and columns itself. Each change in the window then had to be made twice, and when one was forgotten, phone and PC could say different things about the same step.
+</div>
+
+<h2>Who gets in</h2>
+<ol class="steps">
+<li><b>Where from.</b> Only this PC, the home network, and Tailscale addresses. Everything else is cut off before a word is read.</li>
+<li><b>The token.</b> A random word of 32 characters in the code you scan. No request for your data works without it. To make old links useless, quit the app, remove only the <code>token</code> line from <code>phone.json</code> and start it again: a new word is made. (Don't delete the whole file. It also holds your alert settings and whether the server is on.)</li>
+<li><b>Changes need more.</b> Everything that does something must send the token in a header and be JSON, which a strange web page in your browser can't do.</li>
+<li><b>Limits.</b> 8 connections per device, 10 seconds to send a request, 64 KB of text, 25 MB per file.</li>
+</ol>
+<p>The server is on from the first start. The switch in Settings turns it off completely.</p>
+<div class="why"><span class="tag">Why home network only</span>
+Whoever has the page can tell Claude to run commands on your PC. So it doesn't go on the internet (user, 2026-11-23). For on the way there is Tailscale, a private network between your own devices.
+</div>
+<div class="gap"><span class="tag">Gap</span>The page uses plain http. On a network you share with people you don't trust, someone could read along. Over Tailscale the traffic is encrypted.</div>
+
+<h2>Files from the phone</h2>
+<p>Up to 10 with a message. Photos are made smaller on the phone first. They are kept in the app's folder for 14 days; pictures go into the message, other files are given to Claude as a path.</p>
+
+<h2>Alerts</h2>
+<p>A web page can't wake a phone. For that you can turn on alerts through <b>ntfy</b>, a free service with an app, or your own server for it. Off by default.</p>
+<ul>
+<li>One is sent only when a chat <b>starts</b> needing you, and for boards if you want.</li>
+<li>At most one every 10 seconds; several are put together.</li>
+<li>The text is "A chat needs you". Names of projects and chats are sent only if you switch that on, because the message goes through someone else's server.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/phone/mod.rs</code> (server, who gets in, routes), <code>read.rs</code>, <code>post.rs</code>, <code>upload.rs</code>, <code>phone.html</code>, <code>src/ui/phone_view.rs</code>, <code>src/notify.rs</code>. Check: <code>--phone-selftest</code>.</div>
+</section>
+
+<section class="page" data-ch="20 Updates and crashes">
+<h1><span class="num">CHAPTER 20</span>Updates and crashes</h1>
+<p class="lede">The app is often changed by the chats running in it. So a new build must be able to replace the running one without stopping anything, and a bad one must not leave you without an app.</p>
+
+<h2>How a new build gets in</h2>
+<p>The installed exe is <code>bin/Catz Code.exe</code> in the repository. <code>cargo build --release</code> puts a new one in <code>target/release/</code>. When that is newer and hasn't changed for 5 seconds, the tray offers "Restart to update". On the next start:</p>
+<ol class="steps">
+<li>The running exe <b>renames itself</b>. Windows doesn't let you overwrite a program that runs, but renaming is allowed.</li>
+<li>It copies the new build into its place and starts it.</li>
+<li>It watches for <b>8 seconds</b>.</li>
+<li>If the new one is still alive, the old process ends. The last 3 old exes are kept.</li>
+<li>If it crashed, the old exe is put back and starts, and that build is noted as rejected so it isn't tried again.</li>
+</ol>
+<p>Chats and terminals run in their hosts all the while (<a href="#/t/hosts">Chat hosts</a>).</p>
+<div class="why"><span class="tag">Why building is installing</span>
+There is no release step to forget. A chat that changed the app builds it, says "restart picks it up", and you choose when.
+</div>
+
+<h2>After a crash</h2>
+<p>At start the app launches a second copy of itself without a window that only waits for it to end. If it ends without you having quit it, the watcher:</p>
+<ul>
+<li>waits 10 seconds (up to 30 more if memory is low), then starts it again in the tray;</li>
+<li>gives up after <b>3 times in a row</b>. A run of 10 minutes counts as a good one and starts the count again;</li>
+<li>leaves a note in <code>crash.log</code>.</li>
+</ul>
+<p>After Quit it does nothing.</p>
+
+<h2>Starting with Windows</h2>
+<p>A switch in Settings and in the tray menu. It is one entry in the registry's Run key of your user, and starts the app in the tray without a window.</p>
+<div class="why"><span class="tag">Why some names still say "ClaudeDashboard"</span>
+The app was called Claude Dashboard first. The registry entry, the lock for "already running" and the data folder keep the old name on purpose. With new names, an old copy and a new one wouldn't know of each other, and both would run.
+</div>
+
+<h2>Quitting</h2>
+<p>Quit is not a hard stop. The app finishes the jobs in hand (2 seconds at most), saves messages that weren't sent yet, writes the last settings, and ends. On the next start the unsent messages are there again.</p>
+<div class="files"><b>Key files:</b> <code>src/update.rs</code> (<code>swap_on_launch</code>), <code>src/autostart.rs</code> (<code>watch_start</code>), <code>src/main.rs</code> (tray, quit). Check: <code>--update-selftest</code>.</div>
+</section>
+
+<section class="page" data-ch="21 Testing">
+<h1><span class="num">CHAPTER 21</span>Testing</h1>
+<p class="lede">The app is used while it is being changed, so tests must never touch the running copy, pop up a window or spend tokens. There are three layers: unit tests, self-tests built into the exe, and screenshots.</p>
+
+<h2>Unit tests</h2>
+<p><code>cargo test</code> runs about 750 tests, normally in a few seconds. Most rules in this guide are written as <b>pure functions</b>: facts in, decision out, no files and no clock. <code>auto_step</code> (what a board starts), <code>decide</code> (after a check), <code>forecast</code> (limits) and the dock are all like that, so a test is just a few made-up facts and the expected answer.</p>
+<p>Git is tested with real repositories in the temporary folder.</p>
+
+<h2>Self-tests</h2>
+<p>Some things only show with real processes. The release exe has them built in. They open no window and cost nothing, and they leave your data alone: they use a temporary folder or run passive.</p>
+<table>
+<tr><th>Flag</th><th>Tries</th></tr>
+<tr><td><code>--host-selftest</code></td><td>a chat host with a stand-in for claude: attach, lose the connection, come back</td></tr>
+<tr><td><code>--board-selftest</code></td><td>a whole board from start to done</td></tr>
+<tr><td><code>--phone-selftest</code></td><td>the web server: every route, and that strangers are refused</td></tr>
+<tr><td><code>--term-selftest</code></td><td>a real shell in a terminal</td></tr>
+<tr><td><code>--termmcp-selftest</code></td><td>the terminal tools a chat gets</td></tr>
+<tr><td><code>--update-selftest</code></td><td>swapping the exe, and going back after a crash</td></tr>
+<tr><td><code>--limits-selftest</code></td><td>reading limits and logging them</td></tr>
+</table>
+<div class="note"><span class="tag">These spend tokens</span><code>--selftest</code>, <code>--phone-selftest live</code> and every test with <code>_live</code> in its name call Claude for real. They are never run without asking.</div>
+
+<h2>Screenshots</h2>
+<pre><code>target/release/catz-code.exe --shot out.png --view git --demo git --size 1600x1000</code></pre>
+<p>This starts a second, <a href="#/t/data">passive</a> copy off-screen, draws the view, saves its own picture and ends. <code>--demo</code> fills it with made-up data, so a picture can be shown to others and rare states can be looked at.</p>
+<div class="why"><span class="tag">Why no test clicks with the mouse</span>
+Simulated mouse and keyboard input goes to whatever has the focus, and that is often the user's own window. What can't be tested without real clicks is said openly in the report instead.
+</div>
+
+<h2>Before something counts as done</h2>
+<ol class="steps">
+<li>Check and tests pass.</li>
+<li>If something visible changed: look at a screenshot of the new build.</li>
+<li>Commit, then a review of that commit by a fresh reader, and fix what is real.</li>
+<li>The last chat that finishes makes the release build.</li>
+</ol>
+<div class="gap"><span class="tag">Gap</span>A few tests fail now and then when the PC is very busy: one about git's index lock, one about sending to a host, one about the file watcher. Alone they pass.</div>
+<div class="files"><b>Key files:</b> tests stand at the end of each <code>src/*.rs</code>; <code>src/main.rs</code> (flags, <code>Shot</code>), <code>src/ui/demo.rs</code>, <code>src/home_demo.rs</code>, <code>src/board/selftest.rs</code>, <code>src/phone/selftest.rs</code>, <code>src/term/selftest.rs</code>.</div>
+</section>
+
+<section class="page" data-ch="22 Rules and words">
+<h1><span class="num">CHAPTER 22</span>Rules and words</h1>
+<p class="lede">The ideas that come back in every system, and what the words in this guide and in the code mean.</p>
+
+<h2>The rules</h2>
+<ol class="steps">
+<li><b>Never stop a chat.</b> Whatever happens to the app, the work goes on.</li>
+<li><b>One picture.</b> One thread builds it; window and phone only draw it.</li>
+<li><b>The window never waits.</b> No file, git or lock on the drawing thread.</li>
+<li><b>"Couldn't read" is not "empty".</b> Never write over a file you couldn't read.</li>
+<li><b>Guesses lean towards you.</b> An unnecessary look is cheap; a missed question isn't.</li>
+<li><b>Certain facts beat clever guesses.</b> What a process says, then what a file says, then a rule, then a model.</li>
+<li><b>Decisions are pure functions.</b> So they can be tested, and so this guide can explain them.</li>
+<li><b>Never force.</b> No forced push, no forced delete, no stash in a folder others work in.</li>
+<li><b>Do less, not slower.</b> Skip what didn't change instead of looking less often.</li>
+<li><b>Never come in front of the user.</b> Tests, builds and screenshots stay out of sight.</li>
+</ol>
+
+<h2>Words</h2>
+<table>
+<tr><th>Word</th><th>Means</th></tr>
+<tr><td>Area (topic)</td><td>a folder for chats under a project in the sidebar</td></tr>
+<tr><td>Aside</td><td>the quick side reply to a message sent into a running turn</td></tr>
+<tr><td>Attach, reattach</td><td>connect to a host; again after a restart</td></tr>
+<tr><td>Cap</td><td>the monthly limit for the API key; also a board's limit for context</td></tr>
+<tr><td>Context</td><td>everything Claude re-reads for each answer, counted in tokens</td></tr>
+<tr><td>Feed</td><td>the conversation as it is drawn</td></tr>
+<tr><td>Gate</td><td>everything between "the step's chat finished" and "the step is done"</td></tr>
+<tr><td>Host</td><td>the small process that owns a chat or a terminal</td></tr>
+<tr><td>Held</td><td>a step that waits for your word</td></tr>
+<tr><td>Judge</td><td>the reviewer's name in the code</td></tr>
+<tr><td>Level</td><td>a chat's state in the code: You, Ready, Busy, Done, Failed</td></tr>
+<tr><td>MCP</td><td>the standard by which programs offer tools to Claude</td></tr>
+<tr><td>Meta</td><td>what the app remembers about a chat</td></tr>
+<tr><td>Passive</td><td>a copy of the app that only looks</td></tr>
+<tr><td>Poke</td><td>"build a new picture now"</td></tr>
+<tr><td>Rung</td><td>a level of effort; a retry goes one up</td></tr>
+<tr><td>Snapshot</td><td>the one picture everything is drawn from</td></tr>
+<tr><td>Subagent</td><td>a helper that Claude itself starts inside a turn</td></tr>
+<tr><td>Transcript</td><td>the file in which Claude Code records a session</td></tr>
+<tr><td>Triage</td><td>finding out whose fault a failed check is</td></tr>
+<tr><td>Turn</td><td>from your message to the end of Claude's work on it</td></tr>
+<tr><td>Worktree</td><td>a second checkout of the same git repository</td></tr>
+</table>
+</section>
+
+<section class="page" data-ch="23 What is still open">
+<h1><span class="num">CHAPTER 23</span>What is still open</h1>
+<p class="lede">What is known to be missing or not quite right, as of 2026-12-24. Each page has its own gaps at the end; this one collects them. The live list is the project's board.</p>
+
+<h2>You may run into these</h2>
+<table>
+<tr><th>What</th><th>Where</th></tr>
+<tr><td>The side reply doesn't get a picture you send to a working chat.</td><td><a href="#/t/chat">Talking to a chat</a></td></tr>
+<tr><td>A stopped check can bring up a harmless Windows error box.</td><td><a href="#/t/checks">Checks and fixes</a></td></tr>
+<tr><td>For chats without the hidden state line, a finished turn is sometimes shown as your turn.</td><td><a href="#/t/states">What a chat is doing</a></td></tr>
+<tr><td>After <code>git merge --squash</code> its new files start unticked in the Git pane.</td><td><a href="#/t/git">Git</a></td></tr>
+<tr><td>The limit meters stand still between Claude's readings.</td><td><a href="#/t/usage">Limits and usage</a></td></tr>
+</table>
+
+<h2>Rare</h2>
+<ul>
+<li>Some files changed by unusual shell commands are credited to the wrong chat or to none.</li>
+<li>If a git hook runs longer than 5 minutes, a board merge can be reported as failed and still happen.</li>
+<li>A few tests fail now and then on a very busy PC.</li>
+</ul>
+
+<h2>Not planned</h2>
+<ul>
+<li><b>Other systems than Windows.</b> Terminals, jobs, the tray and the update are built on Windows itself.</li>
+<li><b>The phone page on the open internet.</b></li>
+<li><b>Changing Claude Code's own files.</b> The app reads them and runs the <code>claude</code> command, nothing more.</li>
+</ul>
+</section>
+</template>
+<template id="deep"><article data-topic="start">
+<section data-kind="how" data-title="What you are looking at">
+<p>Catz Code is a Windows program for people who run many Claude Code sessions at once. It does four things:</p>
+<table>
+<tr><th>It</th><th>Read more</th></tr>
+<tr><td><b>shows every session</b> on the PC by project, and which one needs you</td><td><a href="#/t/states">What a chat is doing</a></td></tr>
+<tr><td><b>runs chats</b> of its own that survive a restart of the app</td><td><a href="#/t/hosts">Chat hosts</a></td></tr>
+<tr><td><b>works through boards</b>: lists of tasks, each done by a chat, checked and ticked off</td><td><a href="#/t/board-file">The board file</a></td></tr>
+<tr><td><b>shows the plan limits</b> and where they are heading</td><td><a href="#/t/usage">Limits and usage</a></td></tr>
+</table>
+<p>The phone page, the Git pane and the terminals are there so that you don't have to leave the app for them.</p>
+<p>This guide explains how each part works and why. Where it and the code disagree, the code is right.</p>
+</section>
+<section data-kind="how" data-title="One message, from Enter to answer">
+<p>If you read only one page, read this. It touches most of the systems.</p>
+<ol class="steps">
+<li><b>You press Enter.</b> The window hands the text to the backend and goes on drawing. A worker thread takes it from there.</li>
+<li><b>The chat is found or started.</b> If it has no process, a <a href="#/t/hosts">chat host</a> is started, which starts <code>claude</code>.</li>
+<li><b>The message goes out</b> as one JSON line with a number: dashboard, host, <code>claude</code>. The host confirms the number.</li>
+<li><b>Claude answers in pieces.</b> Each line goes to the host's log and to the dashboard. The fast lane redraws the open chat up to 30 times a second.</li>
+<li><b>Claude wants to run a command</b> that needs your yes. A question line comes out and Claude waits. The <a href="#/t/state-pass">state pass</a> sees it, the chat goes to "Your turn", and there is a chime.</li>
+<li><b>You press Allow</b>, here or on the phone. The answer travels back the same way.</li>
+<li><b>The turn ends.</b> The last line of the reply, which you never see, says <code>done</code>. The chat turns green.</li>
+<li><b>Meanwhile</b> Claude Code wrote everything to its transcript. The usage thread counts the tokens there, the Code tab shows the edits, and the Git line says "2 changed".</li>
+</ol>
+<p>If you had closed the window after step 3, steps 4 and 8 would have happened all the same. At the next start the app would have read the host's log from where it stopped.</p>
+</section>
+<section data-kind="how" data-title="Build and run it">
+<p>You need Windows 10 or 11, Claude Code installed and logged in, Rust, and Node.js for the limit meters.</p>
+<pre><code>cargo build --release
+target\release\catz-code.exe</code></pre>
+<p>To have it update itself, copy the exe to <code>bin\Catz Code.exe</code> in the repository and start that one (<a href="#/t/updates">Updates and crashes</a>). For the meters, add the status line to <code>~/.claude/settings.json</code> as the README shows.</p>
+</section>
+<section data-kind="how" data-title="Before you change something">
+<ul>
+<li><b>The running app is in use.</b> Don't end it, and don't start the exe to try something: a second start brings the running window to the front. Use <code>--shot</code> or a self-test (<a href="#/t/testing">Testing</a>).</li>
+<li><b>Don't change the protocol of the chat hosts.</b> Running chats would be out of reach.</li>
+<li><b>Several chats may be editing this folder.</b> Commit your own files by name, and never stash.</li>
+<li><b>The code isn't formatted by <code>cargo fmt</code>.</b> Don't run it; it would change every file.</li>
+<li><b>The repository is public.</b> Tests and pictures use made-up names.</li>
+</ul>
+</section>
+</article>
+
+<article data-topic="state-pass">
+<section data-kind="lab" data-title="Try it: follow one pass">
+<p>Click a step, or let it run.</p>
+<div data-widget="pass"></div>
+</section>
+</article>
+
+<article data-topic="states">
+<section data-kind="lab" data-title="Try it: how did the turn end?">
+<p>Choose what the app knows about a chat whose turn is over, and see what it makes of it.</p>
+<div data-widget="ending"></div>
+</section>
+</article>
+
+<article data-topic="usage">
+<section data-kind="lab" data-title="Try it: the forecast">
+<p>The 5-hour window with the app's own formula. It assumes a reading every 5 minutes, with even use before the last 45 minutes and even use within them.</p>
+<div data-widget="forecast"></div>
+</section>
+</article>
+
+<article data-topic="board-file">
+<section data-kind="lab" data-title="Try it: which steps can start?">
+<p>Six steps with needs and files. Click a step that is ready to start it, click it again to finish it, and watch what that sets free.</p>
+<div data-widget="board"></div>
+</section>
+</article>
+
+<article data-topic="checks">
+<section data-kind="lab" data-title="Try it: take a step through the gate">
+<p>You decide what the check and the reviewer say; the board does the rest by its real rules.</p>
+<div data-widget="gate"></div>
+</section>
+</article>
+
+<article data-topic="git">
+<section data-kind="deep" data-title="How a partial commit is made">
+<p>Git commits what is in its <b>index</b>, a list of prepared files. All chats in the folder share that one list, so using it for "only these three files" would disturb whatever a chat has prepared there.</p>
+<ol class="steps">
+<li>The app takes git's own lock on the index, so no other git can change it for a moment.</li>
+<li>It builds two copies of the index: one holds the last commit plus your ticked files, and is committed. The other is the old index with the same files updated, for afterwards.</li>
+<li>It commits from the first copy. Your hooks run as usual.</li>
+<li>It puts the second copy in the index's place, which also opens the lock.</li>
+</ol>
+<p>What another chat had staged is still staged, and your commit holds nothing but what you ticked. If the app is closed in the middle, it finds its own lock at the next look and tidies up: if the commit was already made, it puts the prepared index in place first, since with the old one the next commit would undo it.</p>
+</section>
+</article>
+</template>
+<script>// The labs. Each mirrors a rule of the app; the function it copies is named above it. Change them together.
+const WIDGETS = {}; window.WIDGETS = WIDGETS;
+const COL = { violet: '#7b61ff', cyan: '#22d3ee', amber: '#f59e0b', rose: '#f43f5e', green: '#34d399', grey: '#5b6a91' };
+
+// A row of choices. items = [[value, label]]; calls on(value) when one is picked.
+function picks(host, label, items, value, on) {
+  const p = document.createElement('div'); p.className = 'ctl'; p.innerHTML = `<span style="min-width:210px">${label}</span>`;
+  const row = document.createElement('div'); row.className = 'pick'; row.style.margin = 0; p.appendChild(row);
+  items.forEach(([v, text]) => {
+    const b = document.createElement('button'); b.textContent = text; if (v === value) b.className = 'on';
+    b.onclick = () => { row.querySelectorAll('button').forEach(x => x.className = ''); b.className = 'on'; on(v); };
+    row.appendChild(b);
+  });
+  host.appendChild(p);
+}
+
+// Backend::build_state (src/backend/state.rs), in order.
+WIDGETS.pass = host => {
+  const S = [
+    ['Collect', 'who is there', COL.cyan, 'Live session files, background agents, the app\'s own chats and recently closed ones become one list. Each session is in it once, even if three sources know it.'],
+    ['Limits', 'how much is left', COL.cyan, 'The newest reading for each window is taken, logged if it is new, and the forecast is worked out from the log.'],
+    ['Summaries', 'end of each transcript', COL.cyan, 'Only files that changed are read. A closed chat is looked at every 20 seconds, and one that was deleted from the list isn\'t read at all.'],
+    ['States', 'who needs you', COL.violet, 'The rules of "What a chat is doing" run for each chat. Small AI questions that are still open don\'t hold up the pass: their answer is used in a later one.'],
+    ['Notices', 'what is new', COL.violet, 'The states are compared with those of the last pass. A chat that just finished or just started needing you makes a sound.'],
+    ['Boards', 'steps and their chats', COL.amber, 'Changed BOARD.md files are read again, and each step is matched with the newest chat that was started for it.'],
+    ['Decide', 'what to start', COL.amber, 'auto_step gets the facts and answers with a list: start these, check that, tell this one to go on. The job worker carries it out afterwards.'],
+    ['Swap', 'the new picture', COL.green, 'The finished snapshot takes the place of the old one in a single step, and the window is asked to draw. Whoever still reads the old one can finish.'],
+  ];
+  host.className = 'lab'; let at = 0, timer = null;
+  host.innerHTML = '<div class="ctl"><button></button></div><div class="pipe"></div><div class="pipe-d"></div>';
+  const play = host.querySelector('.ctl button'), pipe = host.querySelector('.pipe'), d = host.querySelector('.pipe-d');
+  const show = i => { at = i; [...pipe.children].forEach((b, k) => b.classList.toggle('on', k === i)); d.innerHTML = `<b>${i + 1}. ${S[i][0]}</b><br>${S[i][3]}`; };
+  const stop = () => { clearInterval(timer); timer = null; play.textContent = '▶ Run'; };
+  S.forEach((s, i) => { const b = document.createElement('button'); b.style.setProperty('--c', s[2]); b.innerHTML = `<b>${s[0]}</b>${s[1]}`; b.onclick = () => { stop(); show(i); }; pipe.appendChild(b); });
+  play.onclick = () => { if (timer) return stop(); play.textContent = '❚❚ Stop'; timer = setInterval(() => { if (!host.isConnected) return stop(); show((at + 1) % S.length); }, 2200); };
+  stop(); show(0);
+};
+
+// job_wait, told_end and the ladder around them (src/backend/chats.rs, src/backend/state.rs).
+WIDGETS.ending = host => {
+  host.className = 'lab';
+  const s = { told: 'done', job: false, ask: false, key: true, old: false };
+  const out = document.createElement('div'); out.className = 'pipe-d';
+  const calc = () => {
+    const done = ['Done', COL.green], you = ['Your turn', COL.amber], wait = ['Waiting', COL.violet];
+    if (s.told === 'reply' || s.told === 'decision') return [...you, 'The chat\'s own word counts, whatever else still runs. The text after the colon is what you see in the row.'];
+    if (s.job && !s.old && (s.told === 'waiting' || (s.told === 'none' && !s.ask))) return [...wait, 'The row says "1 background task". The chat goes on by itself when that ends.'];
+    if (s.told === 'none') return s.ask ? [...you, 'No hidden line, as in a normal terminal session. Haiku reads the end of the reply once and finds the question.']
+      : [...done, 'No hidden line. Haiku reads the end of the reply once and finds nothing that is asked of you.'];
+    if (s.ask && s.key) return [...you, 'The chat says it doesn\'t need you, but the reply sounds as if it did. Sonnet gets a second look and agrees with the reply.'];
+    if (s.told === 'waiting') return s.old ? [...wait, 'Still waiting, but for more than two hours. The row adds "2h+ ago, check it".'] : [...wait, 'The chat says what it waits for. You have nothing to do.'];
+    return [...done, s.ask ? 'The reply does sound like a question, but without an API key nobody takes a second look. The chat\'s word counts.' : s.job ? 'The chat says it is done, so what it left running, such as a server, doesn\'t matter.' : 'The chat says it is done, and nothing speaks against it.'];
+  };
+  const draw = () => { const [name, c, why] = calc(); out.style.borderLeft = `4px solid ${c}`; out.innerHTML = `<b style="color:${c};font-size:18px">${name}</b><br>${why}`; };
+  const yn = [[true, 'yes'], [false, 'no']];
+  picks(host, 'The hidden line says', [['done', 'done'], ['reply', 'reply'], ['decision', 'decision'], ['waiting', 'waiting'], ['none', 'nothing']], s.told, v => { s.told = v; draw(); });
+  picks(host, 'A command still runs', yn, s.job, v => { s.job = v; draw(); });
+  picks(host, 'The reply sounds like a question', yn, s.ask, v => { s.ask = v; draw(); });
+  picks(host, 'API key saved', yn, s.key, v => { s.key = v; draw(); });
+  picks(host, 'More than two hours ago', yn, s.old, v => { s.old = v; draw(); });
+  host.appendChild(out); draw();
+};
+
+// forecast (src/usage.rs) for the 5-hour window, in minutes. RECENT_SHARE 0.5, RANGE_WIDTH 1.28, UNEVEN_GUESS 0.7, TOO_OPEN 1,
+// TOO_WIDE_PCT 60, TOO_WIDE_TIMES 4, CLOSE_ENOUGH 0.1; recent = 45 min, pieces of 30 min.
+function forecast(elapsed, pct, lately) {
+  const W = 300, SPAN = 45, PIECE = 30, left = W - elapsed, room = 100 - pct;
+  const span = Math.min(SPAN, elapsed), pts = [[0, 0]];
+  const run = (t0, p0, t1, p1) => { const n = Math.ceil((t1 - t0) / 5); for (let i = 1; i <= n; i++) pts.push([t0 + (t1 - t0) * i / n, p0 + (p1 - p0) * i / n]); }; // a reading every 5 minutes
+  if (elapsed > SPAN) { run(0, 0, elapsed - SPAN, pct - lately); run(elapsed - SPAN, pct - lately, elapsed, pct); } else run(0, 0, elapsed, pct);
+  const at = t => { for (let i = 1; i < pts.length; i++) if (t <= pts[i][0]) { const [a, b] = [pts[i - 1], pts[i]]; return a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0]); } return pct; };
+  const average = pct / elapsed, recent = (pct - at(elapsed - span)) / span, speed = .5 * recent + .5 * average;
+  const rounding = .5 / span + .5 * .5 / elapsed;
+  let n = 1, sum = (.7 * Math.max(speed, average)) ** 2;
+  for (let b = elapsed; b - PIECE >= 0; b -= PIECE) {
+    const a = b - PIECE;
+    if (!pts.some((p, i) => i && pts[i - 1][0] <= a && p[0] >= b && p[1] - pts[i - 1][1] > 1)) { n++; sum += ((at(b) - at(a)) / PIECE - average) ** 2; }
+  }
+  const uneven = 1.28 * Math.sqrt(sum / n), ahead = Math.min(left, room / speed), open = rounding + uneven * Math.sqrt(PIECE / elapsed);
+  const used = (t, side) => speed * t + side * (rounding * t + uneven * Math.sqrt(PIECE * t + PIECE * t * t / elapsed));
+  const reset = side => pct + Math.min(room, Math.max(0, used(left, side)));
+  const full = side => { let a = 0, b = left; for (let i = 0; i < 40; i++) { const t = (a + b) / 2; if (used(t, side) >= room) b = t; else a = t; } return b; };
+  const slow = used(left, -1) >= room, fast = used(left, 1) >= room, r = { speed, low: reset(-1), high: reset(1), used };
+  if (fast && ahead > elapsed && (open > Math.max(speed, average) || r.high - r.low > 60)) return { ...r, kind: 'early' };
+  if (speed * left < room) return { ...r, kind: 'reset' };
+  const early = full(1);
+  if (slow) { const late = full(-1); if (late <= 4 * early || late - early <= .1 * W) return { ...r, kind: 'full', a: early, b: late }; }
+  return { ...r, kind: 'may', a: early };
+}
+WIDGETS.forecast = host => {
+  host.className = 'lab';
+  host.innerHTML = `<div class="ctl"><label>Time since the window opened <input type="range" min="10" max="290" step="5" value="150" data-k="e"><b></b></label></div>
+    <div class="ctl"><label>Used so far <input type="range" min="2" max="98" value="55" data-k="p"><b></b></label></div>
+    <div class="ctl"><label>Of that, in the last 45 minutes <input type="range" min="0" max="98" value="20" data-k="l"><b></b></label></div>
+    <svg viewBox="0 0 700 220" style="display:block;width:100%"></svg><div class="pipe-d" style="min-height:0"></div>`;
+  const inp = k => host.querySelector(`[data-k=${k}]`), svg = host.querySelector('svg'), d = host.querySelector('.pipe-d');
+  const time = m => m < 60 ? `${Math.round(m)} min` : `${Math.floor(m / 60)} h ${Math.round(m % 60)} min`;
+  const X = m => 40 + m * 640 / 300, Y = p => 195 - p * 1.75;
+  const draw = () => {
+    const e = +inp('e').value, p = +inp('p').value, l = e <= 45 ? p : Math.min(+inp('l').value, p);
+    inp('e').nextElementSibling.textContent = time(e); inp('p').nextElementSibling.textContent = p + '%';
+    inp('l').disabled = e <= 45; inp('l').nextElementSibling.textContent = l + '%' + (e <= 45 ? ' (all of it)' : l < +inp('l').value ? ' (can\'t be more than all)' : '');
+    const f = forecast(e, p, l), left = 300 - e, line = side => { let s = ''; for (let i = 0; i <= 40; i++) { const t = left * i / 40; s += `${i ? 'L' : 'M'}${X(e + t).toFixed(1)} ${Y(Math.min(100, Math.max(p, p + f.used(t, side)))).toFixed(1)}`; } return s; };
+    const back = line(-1).slice(1).split('L').reverse().join('L'), c = f.kind === 'full' ? COL.rose : f.kind === 'may' ? COL.amber : f.kind === 'early' ? COL.grey : COL.green;
+    const past = e > 45 ? `M${X(0)} ${Y(0)}L${X(e - 45)} ${Y(p - l)}L${X(e)} ${Y(p)}` : `M${X(0)} ${Y(0)}L${X(e)} ${Y(p)}`;
+    svg.innerHTML = `<line x1="40" x2="680" y1="${Y(100)}" y2="${Y(100)}" stroke="#f43f5e" stroke-dasharray="4 4"/><line x1="40" x2="680" y1="${Y(0)}" y2="${Y(0)}" stroke="#33406a"/>
+      <g fill="#8791a6" font-size="12"><text x="6" y="${Y(100) + 4}">100%</text><text x="14" y="${Y(0) + 4}">0%</text><text x="40" y="215">opened</text><text x="652" y="215">reset</text><text x="${X(e)}" y="215" text-anchor="middle">${e > 45 && e < 262 ? 'now' : ''}</text></g>
+      <path d="${line(1)}L${back}Z" fill="${c}" opacity=".22"/><path d="${line(0)}" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="5 4"/><path d="${past}" fill="none" stroke="#22d3ee" stroke-width="2.5"/><circle cx="${X(e)}" cy="${Y(p)}" r="4.5" fill="#fff"/>`;
+    const say = { full: () => [`Full in ${time(f.a)} to ${time(f.b)}`, 'Even at the slow end it fills up before the reset.'], may: () => [`May fill in ${time(f.a)} or later`, 'At this speed it fills up, but with slower use it lasts.'],
+      reset: () => [`${Math.round(f.low)} to ${Math.round(f.high)}% when it resets`, 'At this speed it lasts.'], early: () => ['Too early to tell', 'The range is so wide that any number would mislead.'] }[f.kind]();
+    d.innerHTML = `<b style="color:${c === COL.grey ? '#d7def0' : c};font-size:18px">${say[0]}</b><br>${say[1]} The dashed line is the expected use, the coloured area the range.`;
+  };
+  host.querySelectorAll('input').forEach(i => i.oninput = draw); draw();
+};
+
+// Board::needs and holders_with (src/board/mod.rs): open needs, then files held by a started step or by an earlier step that could start itself.
+WIDGETS.board = host => {
+  const S = [
+    { n: 1, t: 'Save gardens', needs: [], files: ['store.js'] }, { n: 2, t: 'Login page', needs: [], files: ['login/'] },
+    { n: 3, t: 'New colours', needs: [], files: ['app.css'] }, { n: 4, t: 'Own gardens', needs: [1, 2], files: ['store.js', 'login/'] },
+    { n: 5, t: 'Export', needs: [], files: ['store.js'] }, { n: 6, t: 'Print view', needs: [5], files: ['print.js', 'app.css'] },
+  ];
+  const st = {}; host.className = 'lab';
+  host.innerHTML = '<div class="pipe" style="grid-template-columns:repeat(3,1fr)"></div><div class="ctl"><button data-a="all">Start all that are ready</button><button data-a="new">Start over</button></div><p class="hint"></p>';
+  const pipe = host.querySelector('.pipe'), hint = host.querySelector('.hint');
+  const openNeeds = s => s.needs.filter(n => st[n] !== 'done'), free = s => !st[s.n] && !openNeeds(s).length;
+  const holder = s => { for (const [i, y] of S.entries()) { if (y === s || st[y.n] === 'done') continue; const f = y.files.find(f => s.files.includes(f)); if (f && (st[y.n] === 'run' || (i < S.indexOf(s) && free(y)))) return [y.n, f]; } return null; };
+  const ready = s => free(s) && !holder(s);
+  const draw = () => {
+    pipe.innerHTML = '';
+    S.forEach(s => {
+      const h = holder(s), o = openNeeds(s), r = ready(s);
+      const [c, w] = st[s.n] === 'done' ? [COL.green, 'done'] : st[s.n] === 'run' ? [COL.cyan, 'running: click to finish'] : r ? [COL.amber, 'ready: click to start'] : [COL.grey, o.length ? 'needs ' + o.join(' and ') : `waits for ${h[0]}: ${h[1]}`];
+      const b = document.createElement('button'); b.style.setProperty('--c', c); if (st[s.n] === 'run') b.className = 'on';
+      b.innerHTML = `<b>${s.n}. ${s.t}</b><span style="color:#8791a6">${s.files.join(', ')}</span><br>${w}`;
+      b.onclick = () => { if (st[s.n] === 'run') st[s.n] = 'done'; else if (r) st[s.n] = 'run'; draw(); };
+      pipe.appendChild(b);
+    });
+    const run = S.filter(s => st[s.n] === 'run').length, done = S.filter(s => st[s.n] === 'done').length;
+    hint.textContent = done === S.length ? 'All done. No two steps ever had the same file at the same time.' : `${run} running, ${done} done. Step 5 needs nobody, but shares store.js with step 1, so it has to wait for it.`;
+  };
+  host.querySelector('[data-a=all]').onclick = () => { S.filter(ready).forEach(s => { st[s.n] = 'run'; }); draw(); };
+  host.querySelector('[data-a=new]').onclick = () => { S.forEach(s => delete st[s.n]); draw(); };
+  draw();
+};
+
+// gate::decide, reviewed, escalate and next_rung (src/gate.rs). MAX_FIX_ROUNDS 2, MAX_RERUNS 1, MAX_RESUMES 3, MAX_ASKS 1.
+WIDGETS.gate = host => {
+  host.className = 'lab';
+  host.innerHTML = '<div class="steps2"></div><p style="margin:14px 0 6px"></p><div class="pick"></div><ul class="log"></ul>';
+  const top = host.querySelector('.steps2'), q = host.querySelector('p'), row = host.querySelector('.pick'), log = host.querySelector('.log');
+  let a, phase;
+  const fresh = (effort, opus) => ({ effort, opus, fixes: 0, reruns: 0, resumes: 0, asks: 0 });
+  const rung = () => a.effort === 'low' ? ['medium', a.opus] : a.effort === 'medium' ? ['high', a.opus] : a.effort === 'high' ? ['xhigh', a.opus] : a.opus ? null : ['xhigh', true];
+  const say = (b, t) => { const li = document.createElement('li'); li.innerHTML = `<b>${b}</b> ${t}`; log.prepend(li); };
+  const pause = why => { phase = 'pause'; say('Paused.', why + ' The step waits for you.'); };
+  const up = why => { const r = rung(); if (!r) return pause(why + ' It is already at the top.'); a = fresh(...r); phase = 'chat'; say('New chat.', `${why} It starts over with ${r[0]} effort${r[1] ? ' on Opus' : ''}.`); };
+  const ASK = {
+    chat: ['The step\'s chat is working. How does it end?', [
+      ['It finishes', () => { a.resumes = 0; phase = 'check'; say('Check.', 'The chat was quiet for 10 seconds, so the board runs the command.'); }],
+      ['It stops early', () => up('The chat stopped before it was finished.')],
+      ['API error', () => { if (a.resumes < 3) { a.resumes++; say('Go on.', `The same chat is told to carry on (${a.resumes} of 3).`); } else pause('It keeps stopping on an API error.'); }],
+      ['Not logged in', () => pause('Claude Code isn\'t logged in, so trying again wouldn\'t help.')]]],
+    check: ['The check runs. What comes out?', [
+      ['It passes', () => { phase = 'review'; say('Passed.', 'The reviewer reads how the step ended.'); }],
+      ['It fails', () => { if (a.fixes < 2) { a.fixes++; a.reruns = 0; phase = 'chat'; say('Fix.', `The output goes back to the same chat (${a.fixes} of 2).`); } else up('The check still fails after two fixes.'); }],
+      ['A hiccup', () => { if (a.reruns < 1) { a.reruns++; say('Once more.', 'It doesn\'t look like the code, so the check simply runs again.'); } else pause('The check keeps failing on something that isn\'t the code.'); }],
+      ['It fails in another busy chat\'s files', () => say('Wait.', 'When the other chats are finished, the check runs again. No fix is used up.')],
+      ['It can\'t start', () => pause('The command itself is wrong.')]]],
+    review: ['The reviewer answers:', [
+      ['Done', () => { phase = 'done'; say('Done.', 'The board writes [x], and the steps that waited for this one can start.'); }],
+      ['I have a doubt', () => { if (a.asks < 1) { a.asks++; phase = 'chat'; say('Ask.', 'The chat gets the doubt and can finish, hand over or explain.'); } else pause('The doubt is still there after the chat\'s answer.'); }],
+      ['It can\'t be reached', () => pause('The reviewer couldn\'t be asked, and "couldn\'t ask" never counts as done. (If the step had a check of its own that passed, the board would go by that.)')]]],
+  };
+  const draw = () => {
+    const c = { chat: COL.cyan, check: COL.violet, review: COL.violet, done: COL.green, pause: COL.rose }[phase];
+    const box = (k, v, col) => `<div style="--c:${col || COL.grey}"><b>${v}</b>${k}</div>`;
+    top.innerHTML = box('now', { chat: 'Chat working', check: 'Check', review: 'Review', done: 'Done', pause: 'Paused' }[phase], c) + box('effort', a.effort + (a.opus ? ', Opus' : ', Sonnet')) + box('fixes used', a.fixes + ' of 2') + box('doubts sent back', a.asks + ' of 1');
+    row.innerHTML = ''; const [text, acts] = ASK[phase] || [phase === 'done' ? 'The step is done.' : 'Nothing more happens until you look at it.', [['Start over', start]]];
+    q.textContent = text;
+    acts.forEach(([t, f]) => { const b = document.createElement('button'); b.textContent = t; b.onclick = () => { f(); draw(); }; row.appendChild(b); });
+  };
+  function start() { a = fresh('medium', false); phase = 'chat'; log.innerHTML = ''; say('Start.', 'A step with medium effort on Sonnet.'); }
+  start(); draw();
+};
+</script>
+<script>// Catz Code systems guide: builds the pages and their sections from the chapters in <template id="src">
+// plus the deep-dive articles in <template id="deep">. Single file, runs from disk (hash routing).
+window.onerror = (m, s, l) => { document.body.dataset.err = (document.body.dataset.err || '') + ' | ' + m + ' @' + l; };
+
+const CATS = [
+  { id: 'start', name: 'Start here', color: '#22d3ee', desc: 'What the app is, how to build it, and how to follow one message through it.' },
+  { id: 'foundations', name: 'Foundations', color: '#7b61ff', desc: 'The processes, the state pass, what the states mean, and how data is kept.' },
+  { id: 'chats', name: 'Chats', color: '#22d3ee', desc: 'The process behind a chat, sending and answering, and what is read from transcripts.' },
+  { id: 'limits', name: 'Limits and money', color: '#a78bfa', desc: 'Plan limits, the forecast, token history, the API key and its cap.' },
+  { id: 'board', name: 'The Dev board', color: '#f59e0b', desc: 'BOARD.md, starting steps, checks, the reviewer and worktrees.' },
+  { id: 'surfaces', name: 'Around the chats', color: '#34d399', desc: 'Git, terminals, the window and the phone.' },
+  { id: 'running', name: 'Keeping it running', color: '#8791a6', desc: 'Updates, crashes, tests and the rules of the code.' },
+  { id: 'open', name: 'Not finished', color: '#f43f5e', desc: 'Known gaps and work that is still open.' },
+];
+const TOPICS = [
+  { n: '--', id: 'start', cat: 'start', icon: '', tags: [], title: 'Getting started', summary: 'What Catz Code is, how to build and check it, and one message followed from the keyboard to the answer.' },
+  { n: '01', id: 'big-picture', cat: 'foundations', icon: '', tags: ['processes', 'data flow'] },
+  { n: '02', id: 'state-pass', cat: 'foundations', icon: '', tags: ['threads', 'snapshot'] },
+  { n: '03', id: 'states', cat: 'foundations', icon: '', tags: ['your turn', 'working', 'done'] },
+  { n: '04', id: 'data', cat: 'foundations', icon: '', tags: ['files', 'saving', 'passive'] },
+  { n: '05', id: 'hosts', cat: 'chats', icon: '', tags: ['chat host', 'reattach'] },
+  { n: '06', id: 'chat', cat: 'chats', icon: '', tags: ['sending', 'permissions', 'side replies'] },
+  { n: '07', id: 'transcripts', cat: 'chats', icon: '', tags: ['feed', 'code', 'console'] },
+  { n: '08', id: 'organising', cat: 'chats', icon: '', tags: ['areas', 'links', 'search', 'MCP'] },
+  { n: '09', id: 'usage', cat: 'limits', icon: '', tags: ['limits', 'forecast', 'history'] },
+  { n: '10', id: 'money', cat: 'limits', icon: '', tags: ['API key', 'cap', 'helpers'] },
+  { n: '11', id: 'board-file', cat: 'board', icon: '', tags: ['BOARD.md', 'stages', 'needs'] },
+  { n: '12', id: 'board-engine', cat: 'board', icon: '', tags: ['auto-advance', 'limits', 'memory'] },
+  { n: '13', id: 'checks', cat: 'board', icon: '', tags: ['check', 'fix', 'retry'] },
+  { n: '14', id: 'reviewer', cat: 'board', icon: '', tags: ['reviewer', 'triage'] },
+  { n: '15', id: 'worktrees', cat: 'board', icon: '', tags: ['worktree', 'merge'] },
+  { n: '16', id: 'git', cat: 'surfaces', icon: '', tags: ['git', 'trust'] },
+  { n: '17', id: 'terminals', cat: 'surfaces', icon: '', tags: ['ConPTY', 'MCP'] },
+  { n: '18', id: 'window', cat: 'surfaces', icon: '', tags: ['home', 'sidebar', 'dock'] },
+  { n: '19', id: 'phone', cat: 'surfaces', icon: '', tags: ['phone', 'alerts'] },
+  { n: '20', id: 'updates', cat: 'running', icon: '', tags: ['update', 'crash', 'autostart'] },
+  { n: '21', id: 'testing', cat: 'running', icon: '', tags: ['tests', 'selftests', 'shot'] },
+  { n: '22', id: 'principles', cat: 'running', icon: '', tags: ['rules', 'glossary'] },
+  { n: '23', id: 'open', cat: 'open', icon: '', tags: ['gaps'] },
+];
+const KIND = {
+  how: ['⚙️', 'Systems Guide'], why: ['💡', 'Design Notes'], deep: ['🔬', 'Deep Dive'],
+  lab: ['🧪', 'The Lab'], gaps: ['🚧', 'Known Gaps'], files: ['🗂️', 'Source Map'],
+};
+const $ = (s, r = document) => r.querySelector(s);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+// ---- build threads from the chapter pages -------------------------------------------------
+function flatten(node, out) {
+  for (const c of [...node.children]) {
+    if (c.classList.contains('folio')) continue;
+    if (c.classList.contains('cols')) { for (const col of [...c.children]) flatten(col, out); continue; }
+    out.push(c);
+  }
+}
+function buildTopics() {
+  const src = $('#src').content, deep = $('#deep').content;
+  for (const t of TOPICS) {
+    const nodes = [];
+    src.querySelectorAll('section.page').forEach(pg => { if (pg.dataset.ch.startsWith(t.n + ' ')) flatten(pg, nodes); });
+    t.posts = []; const gaps = [], files = [];
+    let cur = { kind: 'how', title: 'Overview', nodes: [] }; const whys = [];
+    const close = () => { if (cur.nodes.length) t.posts.push(cur); t.posts.push(...whys.splice(0)); };
+    for (const n of nodes) {
+      if (n.tagName === 'H1') { const num = n.querySelector('.num'); if (num) num.remove(); t.title = n.textContent.trim(); continue; }
+      if (n.classList.contains('lede')) { t.summary = n.textContent.trim(); const p = el('p'); p.innerHTML = n.innerHTML; cur.nodes.push(p); continue; }
+      if (n.tagName === 'H2') { close(); cur = { kind: 'how', title: n.textContent.trim(), nodes: [] }; continue; }
+      if (n.classList.contains('why')) { const tag = n.querySelector('.tag'); const title = tag ? tag.textContent.trim() : 'Why'; if (tag) tag.remove();
+        const d = el('div'); d.innerHTML = n.innerHTML; whys.push({ kind: 'why', title: title.replace(/^why/i, 'Why'), nodes: [d] }); continue; }
+      if (n.classList.contains('gap')) { const tag = n.querySelector('.tag'); if (tag) tag.remove(); const d = el('p'); d.innerHTML = n.innerHTML; gaps.push(d); continue; }
+      if (n.classList.contains('files')) { const d = el('p'); d.innerHTML = n.innerHTML; files.push(d); continue; }
+      cur.nodes.push(n);
+    }
+    close();
+    const art = deep.querySelector(`article[data-topic="${t.id}"]`);
+    if (art) for (const s of [...art.children]) t.posts.push({ kind: s.dataset.kind || 'deep', title: s.dataset.title, nodes: [...s.children] });
+    if (gaps.length) t.posts.push({ kind: 'gaps', title: 'What is unfinished', nodes: gaps });
+    if (files.length) t.posts.push({ kind: 'files', title: 'Where it lives in the code', nodes: files });
+    t.posts.forEach(p => { const d = el('div'); p.nodes.forEach(n => d.appendChild(n)); p.el = d; p.text = d.textContent.replace(/\s+/g, ' '); });
+    t.figs = t.posts.reduce((a, p) => a + p.el.querySelectorAll('figure').length, 0);
+    t.labs = t.posts.filter(p => p.kind === 'lab').length;
+    t.whys = t.posts.filter(p => p.kind === 'why').length;
+  }
+}
+
+// ---- read state -----------------------------------------------------------------------------
+let read = new Set();
+try { read = new Set(JSON.parse(localStorage.getItem('catz-systems-read') || '[]')); } catch (e) {}
+function setRead(id, on) { on ? read.add(id) : read.delete(id); try { localStorage.setItem('catz-systems-read', JSON.stringify([...read])); } catch (e) {} progress(); const m = document.querySelector(`#side .sm[data-t="${id}"]`); if (m) m.classList.toggle('done', on); }
+function progress() { $('#prog span').textContent = `explored ${read.size} / ${TOPICS.length}`; $('#prog i').style.width = (100 * read.size / TOPICS.length) + '%'; }
+
+// ---- views ----------------------------------------------------------------------------------
+const cat = id => CATS.find(c => c.id === id), topic = id => TOPICS.find(t => t.id === id);
+function row(t) {
+  const c = cat(t.cat);
+  const r = el('div', 'trow'); r.style.setProperty('--c', c.color);
+  r.innerHTML = `<div class="ic">${t.icon}</div><div><div class="tt">${esc(t.title)}</div><div class="ts">${esc(t.summary || '')}</div>
+    <div>${t.tags.map(x => `<span class="tag">${x}</span>`).join('')}${t.labs ? '<span class="tag tlab">🧪 interactive</span>' : ''}</div></div>
+    <div class="meta"><b>${t.posts.length}</b> posts · <b>${t.whys}</b> design notes<br><b>${t.figs}</b> diagrams${t.labs ? ` · <b>${t.labs}</b> lab` + (t.labs > 1 ? 's' : '') : ''}</div>
+    <div class="st ${read.has(t.id) ? 'done' : ''}">${read.has(t.id) ? '✓ explored' : 'new'}</div>`;
+  r.onclick = () => { location.hash = '#/t/' + t.id; };
+  return r;
+}
+function board(c, open = true) {
+  const b = el('section', 'board'); b.style.setProperty('--c', c.color);
+  const ts = TOPICS.filter(t => t.cat === c.id);
+  const h = el('header', '', `<h2>${c.name}</h2><p>${c.desc}</p><span class="cnt">${ts.length} thread${ts.length === 1 ? "" : "s"}</span>`);
+  h.onclick = () => { location.hash = '#/c/' + c.id; };
+  b.appendChild(h); if (open) ts.forEach(t => b.appendChild(row(t)));
+  return b;
+}
+function home(app) {
+  app.appendChild(el('div', 'hero', `<h1>How Catz Code works</h1><p>Every system of the app: what it does, how the pieces talk to each other, and why it was built that way. New here? Begin with <a href="#/t/start">Getting started</a>, then read the Foundations pages in order. The rest can be read in any order.</p>`));
+  CATS.forEach(c => app.appendChild(board(c)));
+}
+function catView(app, id) {
+  const c = cat(id); if (!c) return home(app);
+  app.appendChild(el('div', 'crumbs', `<a href="#/">All systems</a> › <b>${c.name}</b>`));
+  app.appendChild(board(c));
+}
+function topicView(app, id, postNo) {
+  const t = topic(id); if (!t) return home(app);
+  const c = cat(t.cat);
+  app.appendChild(el('div', 'crumbs', `<a href="#/">All systems</a> › <a href="#/c/${c.id}">${c.name}</a> › <b>${esc(t.title)}</b>`));
+  app.appendChild(el('div', 'thead', `<h1>${esc(t.title)}</h1><p class="sum">${esc(t.summary || '')}</p>${t.tags.map(x => `<span class="tag">${x}</span>`).join('')}`));
+  const main = el('div', 'tmain');
+  t.posts.forEach((p, i) => {
+    const [ic, who] = KIND[p.kind];
+    const a = el('article', `post k-${p.kind}`); a.id = 'p' + (i + 1);
+    a.appendChild(el('aside', '', `<div class="av">${ic}</div><b>${who}</b><span class="no">#${i + 1}</span>`));
+    const body = el('div', 'body'); body.appendChild(el('h2', 'pt', esc(p.title))); body.appendChild(p.el);
+    a.appendChild(body); main.appendChild(a);
+  });
+  const btn = el('button', 'btn' + (read.has(t.id) ? ' on' : ''), read.has(t.id) ? '✓ Explored' : 'Mark as explored');
+  btn.onclick = () => { const on = !read.has(t.id); setRead(t.id, on); btn.className = 'btn' + (on ? ' on' : ''); btn.textContent = on ? '✓ Explored' : 'Mark as explored'; };
+  const i = TOPICS.indexOf(t), prev = TOPICS[i - 1], next = TOPICS[i + 1];
+  main.appendChild(el('div', 'nav2', (prev ? `<a href="#/t/${prev.id}"><small>Previous</small>${esc(prev.title)}</a>` : '<span></span>') + (next ? `<a href="#/t/${next.id}"><small>Next</small>${esc(next.title)}</a>` : '<span></span>')));
+  main.appendChild(btn); app.appendChild(main);
+  main.querySelectorAll('[data-widget]').forEach(w => { if (!w.dataset.on && window.WIDGETS && WIDGETS[w.dataset.widget]) { w.dataset.on = 1; WIDGETS[w.dataset.widget](w); } });
+  // reaching the end of a thread marks it explored
+  const end = main.lastElementChild;
+  new IntersectionObserver((es, ob) => { if (es[0].isIntersecting) { setRead(t.id, true); btn.className = 'btn on'; btn.textContent = '✓ Explored'; ob.disconnect(); } }).observe(end);
+  if (postNo) { const a = $('#p' + postNo); if (a) setTimeout(() => jump(a), 30); }
+}
+// ---- left sidebar: every page, the open page's sections, scroll highlight ----------------------
+function buildSide() {
+  const side = $('#side'); side.innerHTML = '';
+  const h = el('a', 'sh', 'All systems'); h.href = '#/'; side.appendChild(h);
+  CATS.forEach(c => {
+    side.appendChild(el('div', 'sc', c.name)).style.setProperty('--c', c.color);
+    TOPICS.filter(t => t.cat === c.id).forEach(t => {
+      const m = el('a', 'sm', `<i>${t.icon}</i><span>${esc(t.title)}</span><b class="chev">›</b>`); m.dataset.t = t.id; m.style.setProperty('--c', c.color);
+      const subs = el('div', 'subs'); subs.dataset.t = t.id; subs.style.setProperty('--c', c.color);
+      m.onclick = () => { if (curTopic === t.id) { subs.classList.toggle('open'); m.classList.toggle('open', subs.classList.contains('open')); } else location.hash = '#/t/' + t.id; };
+      t.posts.forEach((p, i) => {
+        const a = el('a', 'ss sk-' + p.kind, esc(p.title)); a.dataset.p = i + 1;
+        a.onclick = () => { if (curTopic === t.id) { const post = $('#p' + (i + 1)); if (post) jump(post); } else location.hash = `#/t/${t.id}/${i + 1}`; };
+        subs.appendChild(a);
+      });
+      side.appendChild(m); side.appendChild(subs);
+    });
+  });
+}
+let curTopic = null;
+function keepVisible(side, e) { const r = e.getBoundingClientRect(), s = side.getBoundingClientRect(); if (r.top < s.top + 8) side.scrollTop += r.top - s.top - 40; else if (r.bottom > s.bottom - 8) side.scrollTop += r.bottom - s.bottom + 40; }
+function syncSide(id) {
+  curTopic = id; const side = $('#side');
+  side.querySelectorAll('.sm').forEach(m => { const on = m.dataset.t === id; m.classList.toggle('on', on); m.classList.toggle('open', on); m.classList.toggle('done', read.has(m.dataset.t)); });
+  side.querySelectorAll('.subs').forEach(s => s.classList.toggle('open', s.dataset.t === id));
+  side.querySelector('.sh').classList.toggle('on', !id);
+  const m = side.querySelector('.sm.on'); if (m) keepVisible(side, m);
+  spy();
+}
+function spy() {
+  if (!curTopic) return;
+  const side = $('#side'), posts = [...document.querySelectorAll('#app .post')]; if (!posts.length) return;
+  let n = 1; posts.forEach((p, i) => { if (p.getBoundingClientRect().top <= 130) n = i + 1; });
+  if (window.innerHeight + window.scrollY >= Math.max(document.documentElement.scrollHeight, document.body.scrollHeight) - 40) n = posts.length;
+  side.querySelectorAll(`.subs[data-t="${curTopic}"] .ss`).forEach(a => { const on = +a.dataset.p === n; if (on && !a.classList.contains('on')) keepVisible(side, a); a.classList.toggle('on', on); });
+}
+let spyQ = false;
+window.addEventListener('scroll', () => { if (spyQ) return; spyQ = true; setTimeout(() => { spyQ = false; spy(); }, 60); }, { passive: true });
+function jump(a) { a.scrollIntoView({ block: 'start' }); a.classList.remove('flash'); void a.offsetWidth; a.classList.add('flash'); }
+function searchView(app, q) {
+  app.appendChild(el('div', 'crumbs', `<a href="#/">All systems</a> › <b>Search</b>`));
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean), hits = [];
+  if (words.length) for (const t of TOPICS) t.posts.forEach((p, i) => {
+    const hay = (t.title + ' ' + t.tags.join(' ') + ' ' + p.title + ' ' + p.text).toLowerCase();
+    if (!words.every(w => hay.includes(w))) return;
+    const at = Math.max(0, p.text.toLowerCase().indexOf(words[0]) - 70);
+    const any = new RegExp('(' + words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).sort((x, y) => y.length - x.length).join('|') + ')', 'gi');
+    const snip = p.text.slice(at, at + 240).split(any).map((x, k) => k % 2 ? `<mark>${esc(x)}</mark>` : esc(x)).join('');
+    hits.push({ t, i, p, snip, score: (p.title.toLowerCase().includes(words[0]) ? 2 : 0) + (t.title.toLowerCase().includes(words[0]) ? 1 : 0) });
+  });
+  hits.sort((a, b) => b.score - a.score);
+  app.appendChild(el('div', 'thead', `<h1>Search: “${esc(q)}”</h1><p class="sum">${hits.length} post${hits.length === 1 ? '' : 's'} found</p>`));
+  hits.slice(0, 60).forEach(h => {
+    const d = el('div', 'hit', `<b>${esc(h.p.title)}</b> <small>${esc(h.t.title)}</small><p>…${h.snip}…</p>`);
+    d.onclick = () => { location.hash = `#/t/${h.t.id}/${h.i + 1}`; }; app.appendChild(d);
+  });
+}
+function route() {
+  const app = $('#app'); app.innerHTML = '';
+  const m = location.hash.replace(/^#\/?/, '').split('/');
+  if (m[0] === 't') topicView(app, m[1], m[2]);
+  else if (m[0] === 'c') catView(app, m[1]);
+  else if (m[0] === 'search') searchView(app, decodeURIComponent(m.slice(1).join('/')));
+  else home(app);
+  if (m[0] !== 't' || !m[2]) window.scrollTo(0, 0);
+  syncSide(m[0] === 't' && topic(m[1]) ? m[1] : null);
+}
+window.addEventListener('DOMContentLoaded', () => {
+  buildTopics(); buildSide(); progress(); route();
+  window.addEventListener('hashchange', route);
+  const q = $('#q'); let timer;
+  q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { location.hash = q.value.trim() ? '#/search/' + encodeURIComponent(q.value.trim()) : '#/'; }, 220); });
+  document.addEventListener('keydown', e => { if (e.key === '/' && document.activeElement !== q) { e.preventDefault(); q.focus(); } if (e.key === 'Escape') q.blur(); });
+  $('#logo').onclick = () => { q.value = ''; location.hash = '#/'; };
+});
+</script>
+</body></html>

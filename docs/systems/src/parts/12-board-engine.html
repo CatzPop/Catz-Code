@@ -1,0 +1,67 @@
+<section class="page" data-ch="12 Running a board">
+<h1><span class="num">CHAPTER 12</span>Running a board</h1>
+<p class="lede">With "Runs by itself" on, the board starts every step that can start, each in its own chat, and goes on until everything is done or something needs you. It looks at every board in each state pass.</p>
+
+<h2>Where a step can stand</h2>
+<table>
+<tr><th>State</th><th>Means</th></tr>
+<tr><td>Waiting</td><td>a need is open, a file is in use, or its day hasn't come</td></tr>
+<tr><td>Ready</td><td>could start now</td></tr>
+<tr><td>Running</td><td>its chat works</td></tr>
+<tr><td>Needs you</td><td>its chat asks you something</td></tr>
+<tr><td>Check</td><td>its chat is done; the check or the review is under way</td></tr>
+<tr><td>Paused</td><td>the board gave up and says why</td></tr>
+<tr><td>Failed</td><td>its chat stopped early</td></tr>
+<tr><td>Done</td><td>marked <code>[x]</code></td></tr>
+</table>
+<p>The board view shows four columns: Done, Working, Next up, Future. The other view draws the same steps as a metro map.</p>
+
+<h2>What one look decides</h2>
+<p>The decision is made by one function, <code>auto_step</code>, that only gets facts and returns what to do. It reads no file and starts nothing itself, so every rule here has a test.</p>
+<ol class="steps">
+<li>Is the board switched on, readable, and free of errors? If not, nothing.</li>
+<li>Which steps are ready? Two kinds are left out for now: steps that something undecided could still affect, and steps in a stage where another one has <b>failed or is paused</b> (see below).</li>
+<li>Has that set been <b>the same for 30 seconds</b>? If not, wait.</li>
+<li>Is Windows short of memory? Then start nothing now.</li>
+<li>Start all ready steps at once.</li>
+<li>Any chat that stopped on a plan limit that has reset since? Tell it to carry on.</li>
+</ol>
+<div class="why"><span class="tag">Why it waits 30 seconds</span>
+A chat that finishes often edits the board in several steps: it adds a follow-up, changes a <code>Needs:</code> line, ticks its own step. A board that acts on the first of those starts steps that should have waited for the second.
+</div>
+
+<h2>What holds a ready step back</h2>
+<ul>
+<li><b>A check that isn't decided yet.</b> While a step is being checked or reviewed, the steps that need it, that share a file with it, and <b>all steps of later stages</b> don't start. Its result could still turn it back into work.</li>
+<li><b>Something for you to sort out.</b> If a step failed or its check paused, the rest of <b>its own stage</b> doesn't start until you have dealt with it.</li>
+</ul>
+<p>These hold only what the board starts by itself.</p>
+
+<h2>What a step's chat gets</h2>
+<p>The step's text as its first message, the board's rules, the model and effort (the step's line, or what you picked for the board), its agent and area. The board marks the step <code>[~]</code> and remembers which chat belongs to it. If a step gets a second chat, the newest one counts.</p>
+
+<h2>Plan limits</h2>
+<p>A chat that runs into a limit stops in the middle of its turn. The board notes when the limit resets, waits another <b>90 seconds</b>, and tells the chat to go on in the same conversation, so nothing is lost.</p>
+<p>The board does <b>not</b> stop starting steps when you get close to a limit. An earlier version paused at 90%. The user had that switched off on 2026-12-15; the code for it is still there. A chat that really hits the limit is continued as above.</p>
+
+<h2>Low memory</h2>
+<p>Before starting anything the board asks Windows how much memory can still be promised to programs. Under 3 GB, or 6% on a small PC, it starts no steps, continues no chats and begins no checks, and says so. It goes on when a third more than that is free again. A step you start by hand still starts.</p>
+<div class="why"><span class="tag">Why "promised" and not "free" memory</span>
+Windows programs fail when the promised amount runs out, which can happen while the task manager still shows gigabytes free. When it does, every request for memory fails, and most programs end on the spot, this one included. That happened on 2026-12-24 with many steps building at once.
+</div>
+
+<h2>Long chats</h2>
+<p>Each board has a context cap, 250,000 tokens unless its notes say otherwise. A step with high effort gets an early note at 75% of it: stop adding, commit, and have the work reviewed while there is room. Past the cap each step chat is told to commit what works and put the rest on the board as a new step. Each note is sent once.</p>
+<div class="why"><span class="tag">Why 250k</span>
+It was measured. With a cap of 150k, 19 of 74 step chats ended without building anything: they had read the code and were told to stop. At 250k it was 6 of 152.
+</div>
+
+<h2>When something goes wrong</h2>
+<ul>
+<li><b>A chat stops on an API error</b> (overloaded, network): the same chat is told to carry on, up to 3 times.</li>
+<li><b>Claude Code isn't logged in</b>: the step pauses and tells you. Trying again wouldn't help.</li>
+<li><b>The mark can't be written</b> because the file is locked: it tries again after 5 seconds, then less often, up to once a minute.</li>
+<li><b>The app was restarted</b>: checks that were cut short start again by themselves.</li>
+</ul>
+<div class="files"><b>Key files:</b> <code>src/board/auto.rs</code> (<code>auto_step</code>, <code>AutoMem</code>, <code>LowMem</code>), <code>src/backend/board_ops.rs</code> (<code>board_auto_tick</code>, <code>board_start</code>), <code>src/ui/board_view.rs</code>. Check: <code>--board-selftest</code>.</div>
+</section>

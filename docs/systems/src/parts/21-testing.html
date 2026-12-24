@@ -1,0 +1,39 @@
+<section class="page" data-ch="21 Testing">
+<h1><span class="num">CHAPTER 21</span>Testing</h1>
+<p class="lede">The app is used while it is being changed, so tests must never touch the running copy, pop up a window or spend tokens. There are three layers: unit tests, self-tests built into the exe, and screenshots.</p>
+
+<h2>Unit tests</h2>
+<p><code>cargo test</code> runs about 750 tests, normally in a few seconds. Most rules in this guide are written as <b>pure functions</b>: facts in, decision out, no files and no clock. <code>auto_step</code> (what a board starts), <code>decide</code> (after a check), <code>forecast</code> (limits) and the dock are all like that, so a test is just a few made-up facts and the expected answer.</p>
+<p>Git is tested with real repositories in the temporary folder.</p>
+
+<h2>Self-tests</h2>
+<p>Some things only show with real processes. The release exe has them built in. They open no window and cost nothing, and they leave your data alone: they use a temporary folder or run passive.</p>
+<table>
+<tr><th>Flag</th><th>Tries</th></tr>
+<tr><td><code>--host-selftest</code></td><td>a chat host with a stand-in for claude: attach, lose the connection, come back</td></tr>
+<tr><td><code>--board-selftest</code></td><td>a whole board from start to done</td></tr>
+<tr><td><code>--phone-selftest</code></td><td>the web server: every route, and that strangers are refused</td></tr>
+<tr><td><code>--term-selftest</code></td><td>a real shell in a terminal</td></tr>
+<tr><td><code>--termmcp-selftest</code></td><td>the terminal tools a chat gets</td></tr>
+<tr><td><code>--update-selftest</code></td><td>swapping the exe, and going back after a crash</td></tr>
+<tr><td><code>--limits-selftest</code></td><td>reading limits and logging them</td></tr>
+</table>
+<div class="note"><span class="tag">These spend tokens</span><code>--selftest</code>, <code>--phone-selftest live</code> and every test with <code>_live</code> in its name call Claude for real. They are never run without asking.</div>
+
+<h2>Screenshots</h2>
+<pre><code>target/release/catz-code.exe --shot out.png --view git --demo git --size 1600x1000</code></pre>
+<p>This starts a second, <a href="#/t/data">passive</a> copy off-screen, draws the view, saves its own picture and ends. <code>--demo</code> fills it with made-up data, so a picture can be shown to others and rare states can be looked at.</p>
+<div class="why"><span class="tag">Why no test clicks with the mouse</span>
+Simulated mouse and keyboard input goes to whatever has the focus, and that is often the user's own window. What can't be tested without real clicks is said openly in the report instead.
+</div>
+
+<h2>Before something counts as done</h2>
+<ol class="steps">
+<li>Check and tests pass.</li>
+<li>If something visible changed: look at a screenshot of the new build.</li>
+<li>Commit, then a review of that commit by a fresh reader, and fix what is real.</li>
+<li>The last chat that finishes makes the release build.</li>
+</ol>
+<div class="gap"><span class="tag">Gap</span>A few tests fail now and then when the PC is very busy: one about git's index lock, one about sending to a host, one about the file watcher. Alone they pass.</div>
+<div class="files"><b>Key files:</b> tests stand at the end of each <code>src/*.rs</code>; <code>src/main.rs</code> (flags, <code>Shot</code>), <code>src/ui/demo.rs</code>, <code>src/home_demo.rs</code>, <code>src/board/selftest.rs</code>, <code>src/phone/selftest.rs</code>, <code>src/term/selftest.rs</code>.</div>
+</section>

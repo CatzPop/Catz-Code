@@ -1,0 +1,28 @@
+<section class="page" data-ch="17 Terminals">
+<h1><span class="num">CHAPTER 17</span>Terminals</h1>
+<p class="lede">The app has real terminals: a shell in a pane, with colours, full-screen programs and scrollback. They keep running when the app restarts. A chat can also be given one, so you can watch its commands and type in between.</p>
+
+<h2>How a terminal works</h2>
+<ol class="steps">
+<li>A <b>terminal host</b>, started like a chat host, asks Windows for a pseudo console (ConPTY) and runs a shell in it. A terminal you open gets PowerShell; one that a chat works in gets Git Bash if you have it, because that is what Claude is used to.</li>
+<li>The shell sends text mixed with control codes ("red", "move to line 5"). The host writes all of it to a log, up to 8 MB, and passes it on.</li>
+<li>The dashboard runs an emulator (the <code>vt100</code> library) that turns the codes into a grid of coloured characters, with 5,000 lines to scroll back.</li>
+<li>Keys and mouse go the other way as the codes a program expects.</li>
+</ol>
+<p>After a restart the log is played through the emulator once more, and the screen looks as it did.</p>
+<p>Unlike a chat host, a terminal host lets several clients in: one that is in charge and others that watch along. That is what makes the next part possible.</p>
+
+<h2>A chat with a visible terminal</h2>
+<p>If you tick "Run commands in a visible terminal" when starting a chat, Claude Code's own Bash and PowerShell tools are switched off for it, and it gets two others from the app's <b>terminal MCP server</b>:</p>
+<table>
+<tr><th>Tool</th><th>What it does</th></tr>
+<tr><td><code>run</code></td><td>types a command into the terminal and returns its output and exit code. Waits 2 minutes, up to 10 if asked.</td></tr>
+<tr><td><code>interrupt</code></td><td>presses Ctrl+C</td></tr>
+</table>
+<p>A shell doesn't say when a command is over. So each command is followed by an invisible marker with a random number and the exit code; when the marker comes out, the command is done.</p>
+<p>Output over 30,000 characters is cut before Claude gets it.</p>
+<div class="why"><span class="tag">Why it is off by default</span>
+One terminal runs one command at a time, and it is a real shell with a memory: a changed folder or variable stays changed. That is good when you want to work together on something, and slower when you don't.
+</div>
+<div class="files"><b>Key files:</b> <code>src/term/</code> (<code>pty.rs</code>, <code>host.rs</code>, <code>exec.rs</code>, <code>keys.rs</code>), <code>src/termmcp.rs</code>, <code>src/backend/terms.rs</code>, <code>src/ui/terminal_view.rs</code>. Checks: <code>--term-selftest</code>, <code>--termmcp-selftest</code>.</div>
+</section>

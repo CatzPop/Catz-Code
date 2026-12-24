@@ -1,0 +1,46 @@
+<section class="page" data-ch="09 Limits and usage">
+<h1><span class="num">CHAPTER 09</span>Limits and usage</h1>
+<p class="lede">The meters on top show how much of your plan is used: the 5-hour window, the week, and the separate weekly limit of the Fable model. Below them the app says where that is heading. The percentages are Claude's own numbers, never counted by the app.</p>
+
+<h2>Where the percentages come from</h2>
+<table>
+<tr><th>Source</th><th>When it is fresh</th></tr>
+<tr><td><b>The status-line hook.</b> Claude Code runs <code>scripts/statusline.js</code> to draw the line under a terminal session and hands it the limits. The script saves them.</td><td>after answers in terminal sessions</td></tr>
+<tr><td><b>The app's own chats.</b> Their output has an event with the limits.</td><td>after answers in the app's chats</td></tr>
+<tr><td><b>A very small call</b>, for the Fable limit only</td><td>about every half hour, if nothing newer came</td></tr>
+</table>
+<p>For each window the newest source wins. If the time of the reset has passed and no new number came, the meter shows 0% and marks it as old.</p>
+<div class="why"><span class="tag">Why Fable needs its own call</span>
+Its weekly limit is only mentioned in the event stream of a chat that uses it, and the status line leaves it out. So a tiny question is asked now and then, just to hear the number.
+</div>
+<p>If you remove the <code>statusLine</code> entry from <code>~/.claude/settings.json</code>, the first source is gone and the meters move only with the app's own chats.</p>
+
+<h2>The forecast</h2>
+<p>Every reading goes to a log. From it the app works out what to say:</p>
+<table>
+<tr><th>It says</th><th>When</th></tr>
+<tr><td><b>full in 1 to 1.5 h</b></td><td>even the slow guess reaches 100% before the reset</td></tr>
+<tr><td><b>may fill in 2 h+</b></td><td>only the faster guess does, or the time is very open</td></tr>
+<tr><td>nothing; the tooltip says <b>40–55% when it resets</b></td><td>it will last</td></tr>
+<tr><td><b>too early to tell</b></td><td>the window has just opened or use was very uneven</td></tr>
+</table>
+<p>The speed is half <b>what you did lately</b> (the last 45 minutes, or the last day for the weekly limits) and half <b>the average since the window opened</b>. The range around it is wider the more uneven your use was. The lab below lets you try it.</p>
+<div class="why"><span class="tag">Why a range and not a time</span>
+The first version gave one time from the plain average since the window opened. That says nothing about what you are doing now, and it looks more exact than it can be. A range that is right is more use than a minute that isn't.
+</div>
+
+<h2>Token history</h2>
+<p>Claude Code deletes transcripts after about 30 days, and the counts go with them. So the app keeps its own record: for every hour, the tokens by model, project and chat, in <code>usage-history.bin</code>. The Usage page draws its hourly chart and its totals up to 12 months from that.</p>
+<p>A continued chat can copy old messages into a new file. Each message's id is remembered for 60 days so that it counts once.</p>
+
+<h2>What a token count means here</h2>
+<ul>
+<li><b>Tokens</b> are input, output and what was newly put in the cache. Re-reading the cache is left out: every call re-reads the whole conversation, which would make a short chat look like a million tokens.</li>
+<li><b>Cost</b> is what the same work would cost on the API at list prices. On a plan you don't pay it. It is there because it is the fairest single number for "how big was this chat".</li>
+</ul>
+<div class="why"><span class="tag">Why each chat shows one number</span>
+Tokens, cost and percent of the limit side by side were too much to read (user, 2026-12-18). The API price is the default, and Settings can switch it to tokens.
+</div>
+<div class="gap"><span class="tag">Gap</span>Between two of Claude's readings the meters stand still. Whether it is worth estimating the time between is still open, and depends on how well the forecast does on logged weeks.</div>
+<div class="files"><b>Key files:</b> <code>scripts/statusline.js</code>, <code>src/usage.rs</code> (<code>plan_limits_and_readings</code>, <code>forecast</code>), <code>src/limit_log.rs</code>, <code>src/history.rs</code>, <code>src/pricing.rs</code>. Check: <code>--limits-selftest</code>.</div>
+</section>

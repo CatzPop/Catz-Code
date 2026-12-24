@@ -1,0 +1,37 @@
+<section class="page" data-ch="14 The reviewer">
+<h1><span class="num">CHAPTER 14</span>The reviewer</h1>
+<p class="lede">A passed check proves that the code builds, not that the step is finished. So with an API key, one more model reads how each step ended and gives the last word: done, or not. It has no tools and can't change anything.</p>
+
+<h2>What it reads</h2>
+<ul>
+<li>The step's text: what was asked.</li>
+<li>The chat's last message: what it says it did.</li>
+<li>Facts the app measured itself: the check's result, the files changed, files outside the step's <code>Files:</code> line, the commits, and any follow-up steps the chat put on the board.</li>
+</ul>
+<div class="why"><span class="tag">Why the facts are measured by the app</span>
+A chat that left something out rarely says so. "Changed 2 files, 0 commits" next to "all done and committed" is easy to see; the message alone is not.
+</div>
+
+<h2>What it can answer</h2>
+<table>
+<tr><th>Answer</th><th>Then</th></tr>
+<tr><td><b>done</b></td><td>the board marks the step <code>[x]</code></td></tr>
+<tr><td><b>done, unverified: …</b></td><td><code>[x]</code>, and the card shows what nobody has tried</td></tr>
+<tr><td><b>review: …</b></td><td>the doubt goes to the step's chat once: finish it, hand it over, or explain. Then check and review again. If the doubt stays, the step waits for you as "Needs review".</td></tr>
+</table>
+<p>If the chat had already ticked its own step and the reviewer doesn't agree, the mark goes back to <code>[~]</code>.</p>
+<div class="why"><span class="tag">Why the chat is asked before you are</span>
+Most doubts are small: a commit that was forgotten, a sentence that reads as if something were open. The chat clears those up in a minute, and you never hear of them.
+</div>
+
+<h2>When there is no reviewer</h2>
+<p>Without a key, or with background help switched off, each chat ticks its own step when it has checked its work, and the board believes the mark.</p>
+<p>If there is a key but the call doesn't get through, or the cap is reached, a step passes only if something else speaks for it: a real check that passed, a merged worktree, or the chat's own mark. Otherwise it pauses. "Couldn't ask" never counts as "done".</p>
+
+<h2>Leftover work</h2>
+<p>A chat that can't finish everything is told to write the rest as a <b>new step</b> and to point the steps that need it there. Then its own step can be marked done honestly: what it still owns is finished. The reviewer looks for exactly this.</p>
+
+<h2>Looking back</h2>
+<p>Every answer is logged with its reason for 90 days (<code>board-verdicts.log</code>). You can always overrule it on the card with "Mark done" or "Review again".</p>
+<div class="files"><b>Key files:</b> <code>src/backend/chats.rs</code> (<code>JUDGE_PROMPT</code>, <code>ask_judge</code>, <code>judge_on</code>, <code>ask_triage</code>), <code>src/backend/board_ops.rs</code> (<code>board_review</code>, <code>scope_facts</code>), <code>src/gate.rs</code> (<code>Verdict</code>, <code>ask_prompt</code>).</div>
+</section>
