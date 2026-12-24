@@ -1480,6 +1480,16 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Only a turn that ended on "done" takes a paused check up again.
+    #[test]
+    fn a_done_counts_only_when_the_last_turn_ended_on_it() {
+        let sum = |told: Option<&str>, cut_off: bool| crate::transcript::Summary { told: told.map(String::from), told_at: if told.is_some() { 5e3 } else { 0.0 }, last_ts: 9e3, cut_off, ..Default::default() };
+        assert_eq!(said_done_at(&sum(Some("done"), false)), Some(5e3));
+        for (told, cut_off) in [(Some("done"), true), (Some("waiting: the build"), false), (Some("reply: go-ahead to push"), false), (Some("decision: which one"), false), (None, false)] {
+            assert_eq!(said_done_at(&sum(told, cut_off)), None, "{told:?} {cut_off}");
+        }
+    }
+
     #[test]
     fn a_waiting_retry_leaves_a_step_to_the_chat_that_is_on_it() {
         use crate::board::{Task, TaskState as T};
