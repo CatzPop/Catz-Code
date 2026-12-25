@@ -34,6 +34,8 @@ pub struct Status {
     pub strangers: Vec<Stranger>,
     /// The user hasn't said yet that they trust this folder (`trust`): no git ran here. Only `branch` is known, from the file.
     pub ask: bool,
+    /// With `ask`: it isn't about trust, a file in here leads to another PC (`far`). What to tell the user.
+    pub far: String,
 }
 /// A repo inside the repo that waits for the user's yes: its name in there, its folder, and the config file with the settings git would go by ("" = not found).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -176,7 +178,7 @@ impl Links {
     }
 }
 /// `Links` of the repo `dir` is in. Not by what `.gitmodules` says: that comes with the repo.
-pub(crate) fn links(dir: &Path) -> Result<Links, String> { #[cfg(test)] tests::LOOKS.set(tests::LOOKS.get() + 1); crate::trust::check(dir)?; links_in(dir) }
+pub(crate) fn links(dir: &Path) -> Result<Links, String> { #[cfg(test)] tests::LOOKS.set(tests::LOOKS.get() + 1); may_run(dir)?; links_in(dir) }
 /// (Also for the user's own submodules in there, which have a `.git` of their own.)
 fn links_in(dir: &Path) -> Result<Links, String> {
     let Some(root) = top_of(dir)? else { return Ok(Links::default()) };
@@ -214,7 +216,8 @@ fn links_in(dir: &Path) -> Result<Links, String> {
         };
         // (Only now may git read the config in there.)
         if !own && !granted { l.closed.push(p.into()); l.strangers.push(p.into()); continue; }
-        match works_in(&sub, &g).and_then(|here| if here { links_in(&sub).map(Some) } else { Ok(None) }) {
+        // (Git works in there by that repo's own rules for ignored files.)
+        match far(&sub).and_then(|_| works_in(&sub, &g)).and_then(|here| if here { links_in(&sub).map(Some) } else { Ok(None) }) {
             Ok(Some(s)) => match s.closed.first() { None => l.ours.push(p.into()), Some(x) => { l.closed.push(format!("{p} (it holds {p}/{x})")); l.strangers.extend(s.strangers.iter().map(|x| format!("{p}/{x}"))); } },
             Ok(None) => l.closed.push(format!("{p} (its .git belongs to another folder)")),
             Err(_) => { l.closed.push(format!("{p} (git can't read it)")); l.unread.push(p.into()); }
@@ -324,11 +327,154 @@ fn ignored(root: &Path) -> Vec<String> {
 }
 fn run_or_none(c: Git) -> String { run(c, 10).unwrap_or_default() }
 
-/// A git command, and why it may not run (`trust::check`): the runs below then give that as its error.
+/// Why git may not run in `dir` now: a `.git` in one of the repo's folders sends git to another PC. Windows signs in with the user's account to any host whose
+/// path is opened, a folder out of an archive can bring such a file, and no git option stops it. Measured with git 2.55 (a target that doesn't answer):
+/// `status`, `ls-files --others` and `clean` follow a `.git/commondir`; in a repo the index has a link to also a `.git` file and an `[include]`; `add` all of
+/// them (older gits: `status` the `.git` file too). So this looks before each git the app starts, beside `trust::check`. What is unpacked between
+/// the look and git's own is missed.
+pub(crate) fn far(dir: &Path) -> Result<(), String> {
+    type All = std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<Seen>>>;
+    static SEEN: std::sync::Mutex<Option<All>> = std::sync::Mutex::new(None);
+    // (A folder that is gone, or in no repo: git says so itself.)
+    let Ok(Some(root)) = top_of(dir) else { return Ok(()) };
+    let of_root = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry(root.clone()).or_default().clone();
+    let mut seen = of_root.lock().unwrap_or_else(|e| e.into_inner());
+    // (One poll is several gits in a row.)
+    if let Some((at, r)) = &seen.last { if !cfg!(test) && at.elapsed().as_millis() < 1000 { return r.clone(); } }
+    let found = seen.look(&root);
+    let r = found.map_or(Ok(()), |(f, to)| Err(format!("Git is off here: {} leads to another PC or a device ({to}), and git would sign in there with your Windows account. If you don't know that file, delete the folder it came with", f.to_string_lossy().replace('/', "\\"))));
+    seen.last = Some((std::time::Instant::now(), r.clone()));
+    r
+}
+type Stamp = Option<(std::time::SystemTime, u64)>;
+fn stamp(p: &Path) -> Stamp { std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) }
+struct Listed { at: std::time::SystemTime, subs: Vec<PathBuf>, git: bool }
+/// What `far` knows of a repo's folders. A folder is listed again when its time changed (a new entry does that); all of it when the rules for ignored
+/// files changed, and every ten minutes. Git doesn't go into ignored folders (`target`, `node_modules`), it only looks for a `.git` right in them.
+#[derive(Default)]
+struct Seen { last: Option<(std::time::Instant, Result<(), String>)>, from: Option<std::time::Instant>, dirs: std::collections::HashMap<PathBuf, Listed>, /** folder -> ignored */ asked: std::collections::HashMap<PathBuf, bool>, /** the `.gitignore` files */ rules: std::collections::HashMap<PathBuf, Stamp>, index: Stamp, /** ignored folders with files git tracks in them */ kept: std::collections::HashSet<PathBuf> }
+impl Seen {
+    /// The first file that leads away, and where to.
+    fn look(&mut self, root: &Path) -> Option<(PathBuf, String)> {
+        let own = own_dir(root).unwrap_or_else(|| root.join(".git"));
+        if self.from.is_none_or(|f| f.elapsed().as_secs() > 600) || self.rules.iter().any(|(p, s)| stamp(p) != *s) { *self = Seen { from: Some(std::time::Instant::now()), ..Seen::default() }; }
+        self.rules.entry(own.join("info/exclude")).or_insert_with_key(|p| stamp(p));
+        let index = stamp(&own.join("index"));
+        if index.is_none() || index != self.index {
+            let mut c = git_led(root); c.args(["ls-files", "-z", "-i", "-c", "--exclude-standard"]);
+            self.kept = run_or_none(c).split('\0').filter(|f| !f.is_empty()).flat_map(|f| Path::new(f).ancestors().skip(1).map(|d| root.join(d)).collect::<Vec<_>>()).collect();
+            self.index = index;
+        }
+        // (A junction can lead back up.)
+        let (mut level, mut been) = (vec![root.to_path_buf()], std::collections::HashSet::new());
+        while !level.is_empty() {
+            let mut next = vec![];
+            for d in &level {
+                let Some(l) = self.list(d) else { continue };
+                if l.git && d != root { if let Some(f) = leads_away(d, root, &own) { return Some(f); } }
+                next.extend(l.subs.iter().cloned());
+            }
+            let new: Vec<&PathBuf> = next.iter().filter(|d| !self.asked.contains_key(*d)).collect();
+            if !new.is_empty() {
+                // By the rules only (`--no-index`): with the index git goes through all of it for each name.
+                let name = |d: &Path| d.strip_prefix(root).unwrap_or(d).to_string_lossy().replace('\\', "/");
+                let mut c = git_led(root); c.args(["check-ignore", "-z", "--stdin", "--no-index"]);
+                // (An error: none is, and all are looked through.)
+                let out = run_in(c, Some(new.iter().map(|d| name(d) + "\0").collect()), 60).unwrap_or_default();
+                let yes: std::collections::HashSet<&str> = out.split('\0').collect();
+                let answers: Vec<(PathBuf, bool)> = new.iter().map(|d| (d.to_path_buf(), yes.contains(name(d).as_str()))).collect();
+                self.asked.extend(answers);
+            }
+            level.clear();
+            for d in next {
+                if self.asked[&d] && !self.kept.contains(&d) { if std::fs::symlink_metadata(d.join(".git")).is_ok() { if let Some(f) = leads_away(&d, root, &own) { return Some(f); } } }
+                else if !std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_symlink()) || std::fs::canonicalize(&d).is_ok_and(|r| !root.starts_with(crate::trust::plain(&r)) && been.insert(r)) { level.push(d); }
+            }
+        }
+        None
+    }
+    fn list(&mut self, d: &Path) -> Option<&Listed> {
+        let at = std::fs::metadata(d).and_then(|m| m.modified()).ok()?;
+        if self.dirs.get(d).is_none_or(|l| l.at != at) {
+            let mut l = Listed { at, subs: vec![], git: false };
+            for e in std::fs::read_dir(d).ok()?.flatten() {
+                let (name, Ok(t)) = (e.file_name(), e.file_type()) else { continue };
+                if name.eq_ignore_ascii_case(".git") { l.git = true; continue; }
+                if name.eq_ignore_ascii_case(".gitignore") {
+                    let s = stamp(&e.path());
+                    // (New rules in a folder looked at before: what git said about the folders in it may not hold.)
+                    if self.rules.insert(e.path(), s) != Some(s) { self.asked.retain(|p, _| !p.starts_with(d) || p == d); }
+                }
+                // (Not a link to another PC: git doesn't go through it. A junction it can.)
+                if t.is_dir() || (t.is_symlink() && std::fs::read_link(e.path()).is_ok_and(|to| away(d, &to.to_string_lossy(), d).is_none()) && e.path().is_dir()) { l.subs.push(e.path()); }
+            }
+            // One that changed just now can change again within the same tick of the clock.
+            if at.elapsed().map_or(true, |a| a.as_secs() < 2) { l.at = std::time::UNIX_EPOCH; }
+            self.dirs.insert(d.into(), l);
+        }
+        self.dirs.get(d)
+    }
+}
+/// `to`, written in a file of folder `from`, when it lies on another PC or a device: not on this PC's drives, `from`'s own share or that of the repo's git dir `own`. A link
+/// on the way there counts too.
+fn away(from: &Path, to: &str, own: &Path) -> Option<String> {
+    let at = |d: &Path, to: &str| crate::util::git_file_dir(d, &format!("gitdir: {to}"));
+    let Some(p) = at(from, to).or_else(|| at(own, to)) else { return Some(to.trim().into()) };
+    for a in p.ancestors().collect::<Vec<_>>().into_iter().rev().filter(|a| a.parent().is_some()) {
+        if let Ok(l) = std::fs::read_link(a) { let l = crate::trust::plain(&l); let l = l.to_string_lossy(); if at(a.parent()?, &l).or_else(|| at(own, &l)).is_none() { return Some(l.into_owned()); } }
+    }
+    None
+}
+/// The file of the `.git` in `d` that sends git away, and where to. Not where the user said yes to that very repo.
+fn leads_away(d: &Path, root: &Path, own: &Path) -> Option<(PathBuf, String)> {
+    if crate::trust::granted(d) { return None; }
+    let read = |p: &Path| std::fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).trim_end_matches(['\n', '\r']).to_string());
+    let bad = |file: &Path, from: &Path, to: &str| away(from, to, own).map(|to| (file.to_path_buf(), to));
+    let link = |p: &Path| bad(p, d, &p.to_string_lossy());
+    let g = d.join(".git");
+    if let Some(f) = link(&g) { return Some(f); }
+    let mut dirs = vec![if g.is_dir() { g } else {
+        let t = read(&g)?; let to = t.strip_prefix("gitdir:")?;
+        if let Some(f) = bad(&g, d, to) { return Some(f); }
+        d.join(to.trim())
+    }];
+    if let Some(f) = link(&dirs[0].join("commondir")) { return Some(f); }
+    if let Some(c) = read(&dirs[0].join("commondir")) {
+        if let Some(f) = bad(&dirs[0].join("commondir"), &dirs[0], &c) { return Some(f); }
+        dirs.push(dirs[0].join(c.trim()));
+    }
+    for g in &dirs {
+        for n in ["HEAD", "objects", "refs", "packed-refs", "index", "config", "config.worktree", "objects/info/alternates"] { if let Some(f) = link(&g.join(n)) { return Some(f); } }
+        let list = g.join("objects/info/alternates");
+        for l in read(&list).iter().flat_map(|t| t.lines()).filter(|l| !l.is_empty()) { if let Some(f) = bad(&list, &g.join("objects"), l.trim_matches('"')) { return Some(f); } }
+        for n in ["config", "config.worktree"] { if let Some(f) = settings_away(&g.join(n), root, own, 0) { return Some(f); } }
+    }
+    None
+}
+/// The same for a config file and those it includes, under whatever condition.
+fn settings_away(file: &Path, root: &Path, own: &Path, depth: u32) -> Option<(PathBuf, String)> {
+    let low = String::from_utf8_lossy(&std::fs::read(file).ok()?).to_lowercase();
+    if depth > 10 || !["include", "worktree"].iter().any(|k| low.contains(k)) { return None; }
+    let dir = file.parent()?;
+    let mut c = git_led(root); c.args(["config", "--file"]).arg(file).args(["--no-includes", "-z", "--get-regexp", r"^(include\.path|includeif\..*\.path|core\.worktree)$"]);
+    // (One that git can't read stops git too, once it has opened what stands before the fault.)
+    let out = match run(c, 10) { Err(e) if !e.is_empty() => return Some((file.into(), "it can't be read".into())), r => r.unwrap_or_default() };
+    for (k, v) in out.split('\0').filter_map(|r| r.split_once('\n')) {
+        // (`~/x`: in the user's own folder. `~name` git doesn't know on Windows.)
+        let at = match (v.strip_prefix("~/"), std::env::var_os("USERPROFILE")) { (Some(r), Some(h)) => Path::new(&h).join(r), _ => dir.join(v) };
+        if let Some(to) = away(dir, &at.to_string_lossy(), own) { return Some((file.into(), to)); }
+        if k != "core.worktree" { if let Some(f) = settings_away(&at, root, own, depth + 1) { return Some(f); } }
+    }
+    None
+}
+
+/// A git command, and why it may not run (`may_run`): the runs below then give that as its error.
 struct Git { c: Command, off: Option<String> }
 impl std::ops::Deref for Git { type Target = Command; fn deref(&self) -> &Command { &self.c } }
 impl std::ops::DerefMut for Git { fn deref_mut(&mut self) -> &mut Command { &mut self.c } }
-fn git(dir: &str, silent: bool) -> Git { Git { off: crate::trust::check(Path::new(dir)).err(), c: git_free(dir, silent) } }
+/// Before each git the app starts in a folder: the user trusts it, and nothing in it sends git to another PC.
+pub(crate) fn may_run(dir: &Path) -> Result<(), String> { crate::trust::check(dir)?; far(dir) }
+fn git(dir: &str, silent: bool) -> Git { Git { off: may_run(Path::new(dir)).err(), c: git_free(dir, silent) } }
 /// `git` without the question whether the user trusts `dir`: only for a place that a git which was asked about led to.
 fn git_led(dir: &Path) -> Git { Git { off: None, c: git_free(&dir.to_string_lossy(), true) } }
 /// The same, not `silent`.
@@ -1333,6 +1479,66 @@ mod tests {
     }
 
     /// `ignore = none` can be asked for in more places than `.gitmodules` on the disk.
+    #[test]
+    fn no_git_starts_where_a_file_leads_to_another_pc() {
+        use crate::{changes, worktree};
+        let base = tmp_far("far");
+        // Where the files lead: `//./C:/..` is opened as a device, as `//host/share` is as a network path. Git stops at what stands in there.
+        let target = base.join("target"); std::fs::create_dir_all(target.join("objects")).unwrap(); std::fs::create_dir_all(target.join("refs")).unwrap();
+        for n in ["config", "inc"] { std::fs::write(target.join(n), "[[ not a config\n").unwrap(); }
+        std::fs::write(target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let to = format!("//./{}", slash(&target));
+        let dir = base.join("p"); let d = slash(&dir);
+        put(&dir, "a.rs", "one\n"); put(&dir, ".gitignore", "ign/\n"); put(&dir, "ign/kept/k", "1\n");
+        by_hand(&dir, &["init", "-q", "-b", "main"]); by_hand(&dir, &["add", "."]); by_hand(&dir, &["add", "-f", "ign/kept/k"]); by_hand(&dir, &["commit", "-qm", "x"]);
+        let repo = locate(&d).unwrap();
+        let fine = |what: &str| assert!(status(&d, &repo).is_some() && locate(&d).is_some(), "{what}: {:?}", far(&dir));
+        let refused = |file: &str, what: &str| {
+            let why = far(&dir).expect_err(what);
+            assert!(why.contains("another PC") && slash(Path::new(&why)).contains(&format!("p/{file} leads")), "{what}: {why}");
+            assert!(locate(&d).is_none() && status(&d, &repo).is_none() && links(&dir).is_err(), "{what}");
+            assert!(commit_tracked(&d, "m", &[], &[]).is_err() && switch(&d, "main", false).is_err() && fetch(&d, true).is_err(), "{what}");
+            assert_eq!(changes::diff(&d, "HEAD", &["a.rs".into()]), why);
+            assert_eq!(worktree::create(&dir, 1).unwrap_err(), why); assert_eq!(worktree::merge_as(&dir, 1, "1").unwrap_err(), why); assert_eq!(worktree::clean_copy(&dir).unwrap_err(), why);
+        };
+        let nested = |at: &str| { let s = dir.join(at); put(&s, "f", "1\n"); by_hand(&s, &["init", "-q", "-b", "main"]); by_hand(&s, &["add", "."]); by_hand(&s, &["commit", "-qm", "n"]); s };
+        let gone = |at: &str| { let s = dir.join(at); if s.join(".git").is_file() { std::fs::remove_file(s.join(".git")).unwrap(); } remove_tree(&s); };
+        fine("clean");
+        // Unpacked, at any depth, also where git ignores the folder itself; not deeper in there, where git doesn't go, but where it tracks a file.
+        for (at, seen) in [("x", true), ("n/m/x", true), ("ign", true), ("ign/deep", true), ("ign/deep/er", false), ("ign/kept/x", true)] {
+            put(&dir, &format!("{at}/.git"), &format!("gitdir: {to}\n"));
+            if seen { refused(&format!("{at}/.git"), at); } else { fine(at); }
+            std::fs::remove_file(dir.join(at).join(".git")).unwrap();
+            fine("removed");
+        }
+        // The rules changed in place: git goes in there now.
+        put(&dir, "ign/deep/er/.git", &format!("gitdir: {to}\n")); put(&dir, ".gitignore", "nothing\n");
+        refused("ign/deep/er/.git", "no longer ignored");
+        std::fs::remove_file(dir.join("ign/deep/er/.git")).unwrap();
+        // A whole repo with one file changed, unpacked and then with a link to it in the index. Plain git opens what it names.
+        let plain = |args: &[&str]| { let o = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap(); String::from_utf8_lossy(&o.stderr).into_owned() };
+        for (file, text) in [("commondir", format!("{to}\n")), ("config", format!("[include]\n\tpath = \"{}/\\\n{}/inc\"\n", &to[..3], &to[4..])), ("config", format!("[IncludeIf \"gitdir/i:**\"]\n\tpath = {to}/inc\n")), ("config", "[include]\n\tpath = more\n".into())] {
+            for link in [false, true] {
+                let s = nested("got");
+                if link { by_hand(&dir, &["add", "got"]); }
+                put(&s, ".git/more", &format!("[include]\n\tpath = {to}/inc\n"));
+                let was = std::fs::read_to_string(s.join(".git").join(file)).unwrap_or_default();
+                put(&s, &format!(".git/{file}"), &format!("{was}{text}"));
+                if link && file == "commondir" { let e = plain(&["status"]); assert!(e.contains("bad config"), "plain git goes there: {e}"); }
+                refused(&format!("got/.git/{}", if text.contains("more") { "more" } else { file }), &format!("{text} {link}"));
+                gone("got");
+                if link { by_hand(&dir, &["update-index", "--force-remove", "got"]); }
+                fine("removed");
+            }
+        }
+        // Settings that stay on this PC are nobody's business.
+        let s = nested("own"); put(&s, ".git/more", "[a]\n\tb = 1\n"); by_hand(&s, &["config", "include.path", "more"]); by_hand(&s, &["config", "core.worktree", ".."]);
+        fine("an include of its own");
+        remove_tree(&base);
+    }
+    fn tmp_far(tag: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("catz-git-{tag}-{}", std::process::id())); if d.exists() { remove_tree(&d); } std::fs::create_dir_all(&d).unwrap(); crate::trust::plain(&std::fs::canonicalize(d).unwrap()) }
+    fn remove_tree(d: &Path) { for _ in 0..50 { let _ = std::fs::remove_dir_all(d); if !d.exists() { return; } std::thread::sleep(std::time::Duration::from_millis(50)); } panic!("can't remove {}", d.display()); }
     #[test]
     fn no_setting_lets_git_into_a_nested_repo() {
         let (base, dir, d) = small_repo("doors");

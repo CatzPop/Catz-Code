@@ -36,7 +36,7 @@ fn limit(args: &[&str]) -> u64 {
 /// read whole (a cut one must not pass for "nothing uncommitted" or "no such branch").
 fn git(dir: &Path, args: &[&str]) -> Result<(bool, String, String), String> { git_within(dir, args, limit(args)) }
 fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, String), String> {
-    crate::trust::check(dir)?;
+    crate::git::may_run(dir)?;
     let mut c = Command::new("git");
     c.arg("-C").arg(dir).args(crate::git::safe(dir)).args(["-c", "core.quotepath=off"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1)
@@ -48,7 +48,10 @@ fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, Str
     let (ok, out, err) = crate::util::run_timeout(c, None, secs).ok_or("can't run git (is it installed?)")?;
     if !ok && err == b"timed out" { return Err(format!("git {} didn't finish within {secs} s and was stopped", args.first().unwrap_or(&""))); }
     if !ok && err == crate::util::CUT_SHORT { return Err(format!("git {} ran, but {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&err))); }
-    Ok((ok, String::from_utf8_lossy(&out).trim_end().to_string(), String::from_utf8_lossy(&err).trim().to_string()))
+    let err = String::from_utf8_lossy(&err).trim().to_string();
+    // (Fetching would run what the config names for it; the Git pane's merges get their files first, `get_files_for_merge`.)
+    let err = if !ok && err.contains("lazy fetching disabled") { format!("this partial clone lacks files that git needs for it, and the dashboard doesn't fetch them. Run `git fetch --refetch --no-filter` in a terminal, then try again ({})", err.lines().next().unwrap_or("")) } else { err };
+    Ok((ok, String::from_utf8_lossy(&out).trim_end().to_string(), err))
 }
 
 /// Runs git and returns stdout, or an error naming the command and git's message.

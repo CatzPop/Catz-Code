@@ -307,7 +307,7 @@ pub(super) struct GitFacts { dir: std::path::PathBuf, status: crate::git::Status
 
 /// One short git call that only reads. None = it failed.
 fn git_read(dir: &str, args: &[&str]) -> Option<String> {
-    crate::trust::check(std::path::Path::new(dir)).ok()?;
+    crate::git::may_run(std::path::Path::new(dir)).ok()?;
     let mut c = std::process::Command::new("git");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
     let no_fetch = crate::git::NO_LAZY_FETCH;
@@ -401,6 +401,7 @@ pub(super) fn commits_fact(commits: &[Commit], own: Option<&[String]>) -> Option
 /// What the reviewer is told where git is off (`trust`): no word about commits must not pass for "nothing was committed".
 pub(super) fn git_off_fact(dir: &str) -> Option<String> {
     crate::trust::asks(std::path::Path::new(dir)).then(|| "The dashboard doesn't run git in this folder until the user says that they trust it, so nothing here can show whether the step's work is committed.".into())
+        .or_else(|| crate::git::far(std::path::Path::new(dir)).err().map(|why| format!("The dashboard runs no git in this folder, so nothing here can show whether the step's work is committed. {why}")))
 }
 
 /// What the reviewer is told when the step's own files (`own`) are Roblox Studio code: named `studio/...`, with no such folder in `dir`.
@@ -1925,6 +1926,19 @@ mod tests {
         lose_blob(&d, "src");
         assert!(GitFacts::read(p, START).is_none());
         assert_eq!((took(&nested), took(&own)), (String::new(), String::new()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A check asks no git where a file leads to another PC, and the reviewer hears why.
+    #[test]
+    fn a_check_asks_no_git_where_a_file_leads_away() {
+        let d = repo("far");
+        let p = d.to_str().unwrap();
+        write(&d, "src/a.rs"); commit(&d, NEW, "a");
+        assert!(GitFacts::read(p, START).is_some() && git_off_fact(p).is_none());
+        write(&d, "got/b.rs"); fs::write(d.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
+        assert!(git_read(p, &["rev-parse", "HEAD"]).is_none() && GitFacts::read(p, START).is_none() && uncommitted_in(p).is_empty());
+        assert!(git_off_fact(p).unwrap().contains("another PC"));
         let _ = fs::remove_dir_all(&d);
     }
 

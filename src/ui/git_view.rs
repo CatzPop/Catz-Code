@@ -183,6 +183,7 @@ pub(super) fn commit_block(st: Option<&Status>, project: &str, worktree: bool, p
     match st {
         _ if worktree => Some("This chat works in its own git worktree, which the Git pane doesn't show"),
         None => Some("This chat's folder is not in a git repository"),
+        Some(st) if !st.far.is_empty() => Some("Git is off here: a file in this folder leads to another PC. Its Git pane says which"),
         Some(st) if st.ask => Some("Git is off here until you say that you trust this folder: open its Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() && !in_folders(st, project, paths).is_empty() => Some("These files are in a new folder and git hasn't listed them. Try again in a moment, or tick the folder in the Git pane"),
         Some(st) if files_to_tick(st, project, paths).is_empty() => Some("Nothing to commit: none of these files has changes any more"),
@@ -962,6 +963,12 @@ impl Ui {
         ui.add_space(28.0);
         ui.horizontal(|ui| { ui.add_space(pad); ui.vertical(|ui| {
             ui.set_width(w);
+            if !st.far.is_empty() {
+                ui.label(RichText::new("A file here leads to another PC").font(semibold(20.0)).color(TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new(&st.far).size(13.0).color(TEXT));
+                return;
+            }
             ui.label(RichText::new("Do you trust this folder?").font(semibold(20.0)).color(TEXT));
             ui.add_space(4.0);
             ui.label(RichText::new(project).size(13.0).color(TEXT));

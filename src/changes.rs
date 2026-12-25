@@ -532,7 +532,7 @@ impl Default for Repos {
 enum GitFail { Failed, TimedOut }
 
 fn git_out(root: &str, args: &[&str]) -> Result<String, GitFail> {
-    if crate::trust::check(Path::new(root)).is_err() { return Err(GitFail::Failed); }
+    if crate::git::may_run(Path::new(root)).is_err() { return Err(GitFail::Failed); }
     let mut c = Command::new("git");
     c.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0").env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1).args(SAFE).args(["-c", "core.quotePath=false"]).args(args);
     #[cfg(windows)] { use std::os::windows::process::CommandExt; c.creation_flags(crate::util::CREATE_NO_WINDOW); }
@@ -562,12 +562,14 @@ fn worktrees(root: &str) -> Vec<PathBuf> {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     // (`join` takes a full path as it is.)
     let pointed = |dir: &Path| crate::util::git_file_dir(dir, &read(dir.join(".git"))?);
+    // (Not one on another PC.)
+    let named = |dir: &Path, to: &str| crate::util::git_file_dir(dir, &format!("gitdir: {to}"));
     let git = pointed(Path::new(root)).unwrap_or_else(|| Path::new(root).join(".git"));
-    let common = read(git.join("commondir")).map_or(git.clone(), |c| git.join(c));
+    let common = read(git.join("commondir")).and_then(|c| named(&git, &c)).unwrap_or_else(|| git.clone());
     let main = real(&common).filter(|c| c.file_name().is_some_and(|n| n == ".git")).and_then(|c| Some(c.parent()?.to_path_buf()));
     std::fs::read_dir(common.join("worktrees")).into_iter().flatten().flatten().filter_map(|e| {
         let own = e.path();
-        let file = own.join(read(own.join("gitdir"))?);
+        let file = named(&own, &read(own.join("gitdir"))?)?;
         let dir = file.parent()?;
         if real(&pointed(dir)?)? == real(&own)? { real(dir) } else { None }
     }).chain(main).collect()
@@ -864,7 +866,7 @@ const DIFF_SECS: u64 = 20;
 /// comes back as text, not a panic.
 pub fn diff(root: &str, base: &str, paths: &[String]) -> String {
     if paths.is_empty() { return String::new(); }
-    if let Err(why) = crate::trust::check(Path::new(root)) { return why; }
+    if let Err(why) = crate::git::may_run(Path::new(root)) { return why; }
     // The paths are lower case (`touched`), and git matches a path by exact case unless told otherwise.
     let specs: Vec<String> = paths.iter().map(|p| format!(":(icase,literal){p}")).collect();
     let run = |args: &[&str], specs: &[String]| -> Result<String, String> {

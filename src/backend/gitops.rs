@@ -88,6 +88,7 @@ impl Backend {
         // Not trusted yet: no git, only the question (where there is a repo at all).
         let dir = std::path::Path::new(project);
         if crate::trust::check(dir).is_err() { let real = std::fs::canonicalize(dir).ok()?; return crate::trust::repo_of(&real).map(|r| git::Status { ask: true, branch: crate::util::git_branch(&real.to_string_lossy()).unwrap_or_default(), prefix: real.strip_prefix(r).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default(), ..Default::default() }); }
+        if let Err(far) = git::far(dir) { return Some(git::Status { ask: true, far, branch: crate::util::git_branch(project).unwrap_or_default(), ..Default::default() }); }
         let repo = self.git_repo(project)?;
         if !PASSIVE.load(Ordering::Relaxed) { git::free_index(&repo.own); }
         let mut s = git::status(project, &repo);
