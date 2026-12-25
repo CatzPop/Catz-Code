@@ -48,6 +48,15 @@ pub struct LiveView {
     pub started: f64, pub written: Option<f64>,
 }
 
+/// A call that writes a file, from its first letter on: the Code tab keeps it in the text until it is known how it ended. One message may hold several,
+/// and `live_tool` is only the newest.
+#[derive(Clone, Debug)]
+pub struct FileCall { pub id: String, pub state: CallState, /** All of it, once it is written to its end. */ pub view: Option<Arc<LiveView>> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallState { Open, Done, /** Its result said so, or there was none when the turn went on or ended. */ Failed }
+/// File calls kept per chat (the oldest go).
+const FILE_CALLS: usize = 60;
+
 /// Lines of a live tool call kept for the Code tab (the newest).
 pub const LIVE_LINES: usize = 400;
 
@@ -204,6 +213,8 @@ pub struct Chat {
     pub draft: String,
     /// The tool call being written or run right now (cleared when its result comes back or the next message starts).
     pub live_tool: Option<LiveTool>,
+    /// The calls that write a file, oldest first, also those that are over.
+    pub file_calls: Vec<FileCall>,
     /// Tool run times seen live: (tool_use id, input finished ms, result ms; 0 = still running). Not from replays (wrong clock), capped.
     pub tool_times: Vec<(String, f64, f64)>,
     /// Tokens of the turn under way (kept after it ends until the next one starts).
@@ -507,7 +518,7 @@ impl Chat {
         out: Option<Sender<Out>>, host_id: String, host_pid: u32) -> Chat {
         let window = model.as_deref().and_then(documented_window);
         let window_of = model.clone().unwrap_or_default();
-        Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
+        Chat { window, window_of, window_next: None, session_id, cwd, name, alive: true, busy: false, draft: String::new(), live_tool: None, file_calls: vec![], tool_times: vec![], turn_tokens: TurnTokens::default(), pending: vec![], queue: VecDeque::new(), sending: VecDeque::new(), leftover: vec![], queue_moved: false, queue_unread: false, lines: 0, started_at, permission_mode, model, add_dirs,
             error: None, died: false, model_reqs: vec![], tool_ids: HashMap::new(), answered: HashSet::new(), stderr: String::new(), stopping: false, out, host_id, host_pid, credit: false, cap_hit: false, asides: vec![], aside_seq: 0, aside_images: vec![], pics: Default::default() }
     }
 
@@ -544,6 +555,8 @@ impl Chat {
         (!ask.ids.is_empty()).then_some(ask)
     }
 
+    /// No result comes any more for the file calls that have none.
+    fn end_calls(&mut self) { for c in self.file_calls.iter_mut().filter(|c| c.state == CallState::Open) { c.state = CallState::Failed; } }
     /// The turn is over: asides not answered yet never will be (a side call still running is ignored when it returns).
     fn drop_asides(&mut self) { self.aside_images.clear(); for a in self.asides.iter_mut().filter(|a| a.state != AsideState::Done) { a.state = AsideState::Done; } }
 
@@ -704,7 +717,7 @@ impl Chat {
     /// Returns what was not sent, to hand back.
     fn ended(&mut self, failed: bool, err_file: &str) -> Unsent {
         let (left, unsent) = (self.unsent(), self.queue.len());
-        self.alive = false; self.busy = false; self.pending.clear(); self.draft.clear(); self.live_tool = None; self.out = None; self.drop_asides();
+        self.alive = false; self.busy = false; self.pending.clear(); self.draft.clear(); self.live_tool = None; self.end_calls(); self.out = None; self.drop_asides();
         self.queue.clear(); self.sending.clear(); self.leftover.clear();
         if self.stopping { return left; }
         let stderr = if err_file.trim().is_empty() { self.stderr.trim() } else { err_file.trim() };
@@ -751,12 +764,16 @@ impl Chat {
                 let e = &m["event"];
                 match vstr(e, "type") {
                     // Claude also starts turns on its own (background agents/tasks reporting back), not only when you send.
-                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); self.window_streamed(md); } }
+                    Some("message_start") => { self.busy = true; self.draft.clear(); self.live_tool = None; self.end_calls(); self.turn_tokens.message_start(&e["message"]["usage"]); if let Some(md) = vstr(&e["message"], "model") { self.model = Some(md.into()); self.window_streamed(md); } }
                     Some("message_delta") => { if let Some(o) = e["usage"]["output_tokens"].as_u64() { self.turn_tokens.msg_final = Some(o); } }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("text_delta") => { let t = vstr(&e["delta"], "text").unwrap_or(""); self.turn_tokens.msg_chars += t.chars().count() as u64; self.draft.push_str(t); }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("thinking_delta") => { self.turn_tokens.msg_chars += vstr(&e["delta"], "thinking").map_or(0, |t| t.chars().count() as u64); }
                     Some("content_block_start") if vstr(&e["content_block"], "type") == Some("tool_use") => {
                         let b = &e["content_block"];
+                        if let (Some("Write" | "Edit"), Some(id)) = (vstr(b, "name"), vstr(b, "id")) {
+                            if self.file_calls.len() >= FILE_CALLS { self.file_calls.remove(0); }
+                            self.file_calls.push(FileCall { id: id.into(), state: CallState::Open, view: None });
+                        }
                         self.live_tool = Some(LiveTool { id: vstr(b, "id").unwrap_or("").into(), name: vstr(b, "name").unwrap_or("").into(), json: String::new(), started: now_ms(), written: None });
                     }
                     Some("content_block_delta") if vstr(&e["delta"], "type") == Some("input_json_delta") => {
@@ -767,6 +784,7 @@ impl Chat {
                         if let Some(t) = self.live_tool.as_mut().filter(|t| t.written.is_none()) {
                             let now = now_ms();
                             t.written = Some(now);
+                            if let Some(c) = self.file_calls.iter_mut().find(|c| c.id == t.id) { c.view = t.view().map(Arc::new); }
                             if !replay && !t.id.is_empty() {
                                 if self.tool_times.len() >= 300 { self.tool_times.drain(..100); }
                                 self.tool_times.push((t.id.clone(), now, 0.0));
@@ -780,6 +798,9 @@ impl Chat {
             // A tool result: the prompt for that tool was answered. Our answers aren't in the log, so in a replay a result also
             // clears the prompts Claude sent without a tool id.
             "user" if m["parent_tool_use_id"].is_null() => {
+                for b in m["message"]["content"].as_array().into_iter().flatten().filter(|b| vstr(b, "type") == Some("tool_result")) {
+                    if let Some(c) = self.file_calls.iter_mut().find(|c| vstr(b, "tool_use_id") == Some(c.id.as_str())) { c.state = if b["is_error"].as_bool() == Some(true) { CallState::Failed } else { CallState::Done }; }
+                }
                 let done: Vec<&str> = m["message"]["content"].as_array().into_iter().flatten().filter(|b| vstr(b, "type") == Some("tool_result")).filter_map(|b| vstr(b, "tool_use_id")).collect();
                 if !done.is_empty() {
                     if self.live_tool.as_ref().is_some_and(|t| done.contains(&t.id.as_str())) { self.live_tool = None; }
@@ -821,6 +842,7 @@ impl Chat {
                 if let Some(n) = self.window_next.take() { self.window_model(&n); }
                 self.draft.clear();
                 self.live_tool = None;
+                self.end_calls();
                 // The turn is over, so nothing it asked can still be waiting.
                 self.pending.clear();
                 self.tool_ids.clear();
@@ -1736,6 +1758,30 @@ mod tests {
         r.on_message(&ev(json!({ "type": "content_block_stop" })), true);
         assert!(r.tool_times.is_empty());
         assert!(r.live_tool.as_ref().is_some_and(|t| t.view().is_none()), "Read has nothing to watch");
+    }
+
+    /// Several calls in one message: each is open until its own result, whatever the order; without one it ends with the turn, or the next message.
+    #[test]
+    fn file_calls_are_open_until_their_own_result() {
+        use CallState::*;
+        let ev = |e: Value| json!({ "type": "stream_event", "parent_tool_use_id": null, "event": e });
+        let write = |c: &mut Chat, id: &str, name: &str, end: bool| {
+            c.on_message(&ev(json!({ "type": "content_block_start", "content_block": { "type": "tool_use", "id": id, "name": name } })), false);
+            c.on_message(&ev(json!({ "type": "content_block_delta", "delta": { "type": "input_json_delta", "partial_json": r#"{"file_path":"a.rs","old_string":"x","new_string":"y"}"# } })), false);
+            if end { c.on_message(&ev(json!({ "type": "content_block_stop" })), false); }
+        };
+        let is = |c: &Chat| c.file_calls.iter().map(|c| (c.id.clone(), c.state, c.view.is_some())).collect::<Vec<_>>();
+        let start = json!({ "type": "message_start", "message": {} });
+        let mut c = blank(); c.on_message(&ev(start.clone()), false);
+        write(&mut c, "t1", "Edit", true); write(&mut c, "t2", "Edit", true); write(&mut c, "t3", "Read", true); write(&mut c, "t4", "Edit", false);
+        assert_eq!(is(&c), [("t1".into(), Open, true), ("t2".into(), Open, true), ("t4".into(), Open, false)]);
+        assert_eq!(c.file_calls[0].view.as_ref().unwrap().full.as_deref(), Some(&("x".to_string(), "y".to_string())));
+        c.on_message(&result_for("t2"), false);
+        c.on_message(&json!({ "type": "user", "parent_tool_use_id": null, "message": { "content": [{ "type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "no" }] } }), false);
+        assert_eq!(c.file_calls.iter().map(|c| c.state).collect::<Vec<_>>(), [Failed, Done, Open]);
+        c.on_message(&json!({ "type": "result", "is_error": false }), false); assert_eq!(c.file_calls[2].state, Failed, "stopped");
+        write(&mut c, "t5", "Write", true); c.on_message(&ev(start), false); assert_eq!(c.file_calls[3].state, Failed, "the message was begun again");
+        for i in 0..99 { write(&mut c, &format!("n{i}"), "Edit", true); } assert_eq!((c.file_calls.len(), c.file_calls.last().unwrap().id.as_str()), (FILE_CALLS, "n98"));
     }
 
     #[test]

@@ -196,11 +196,28 @@ fn moved(p: Pos, at: Pos, old: Pos, new: Pos) -> Pos {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind { Type, Back, Del, Other }
+enum Kind { Type, Back, Del, Other, /** What the call with this key wrote (`Mark`). It isn't the user's to take back: undo stops here. */ Claude(u32) }
 /// What one Ctrl+Z takes back.
 #[derive(Clone, Debug)]
 struct Group { kind: Kind, changes: Vec<Change>, before: Sel, after: Sel }
-impl Group { fn weight(&self) -> usize { self.changes.iter().map(Change::weight).sum() } }
+impl Group {
+    fn weight(&self) -> usize { self.changes.iter().map(Change::weight).sum() }
+    /// The stretch `from..to` of the text after this step reaches into what the step put there.
+    fn meets(&self, mut from: Pos, mut to: Pos) -> bool {
+        for c in self.changes.iter().rev() {
+            let (now, was) = (end_of(c.at, &c.new), end_of(c.at, &c.old));
+            if now <= from { (from, to) = (moved(from, c.at, now, was), moved(to, c.at, now, was)); } else if to > c.at { return true; }
+        }
+        false
+    }
+}
+/// A call of Claude's in the text: its letters so far are `from..at`, the next ones go in at `at`. `lost` = the user replaced a stretch that reaches over
+/// one of its ends: nothing is written there, until that is undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark { key: u32, from: Pos, at: Pos, lost: bool }
+/// Whose change goes past the undo steps: anybody's, the first of the call `key`, more of it, or its end as if it never was.
+#[derive(Clone, Copy)]
+enum Way { Any, Begin(u32), On(u32), Back(u32) }
 /// Undo keeps this many bytes; the oldest go first.
 const UNDO_MAX: usize = 64 << 20;
 
@@ -256,8 +273,10 @@ pub struct Text {
     lexed: usize,
     /// Lines from..=to have states from before an edit above them: right again as soon as one of them comes out the same.
     hold: Option<(usize, usize)>,
-    /// Where Claude is writing: it stays at its place while the user types.
-    pub live: Option<Pos>,
+    /// Where Claude is writing, the calls in their order: each stays at its place while the user types. `keys` = how many there were.
+    marks: Vec<Mark>, keys: u32,
+    /// The change under way is Claude's.
+    claude: bool,
 }
 
 fn word_class(c: char) -> u8 { if c.is_whitespace() { 0 } else if c.is_alphanumeric() || c == '_' || joins(c) { 1 } else { 2 } }
@@ -269,7 +288,7 @@ impl Text {
         t.habits(path);
         t
     }
-    fn of(path: &str, lines: Vec<Line>, disk: Arc<Disk>) -> Text { Text { lines, usual: Eol::Lf, unit: String::new(), sel: Sel::default(), goal: None, len: disk.raw.len(), base: disk, same: None, dirty: false, undo: VecDeque::new(), redo: vec![], heavy: 0, sealed: false, version: 0, lang: lang_of(path), lexed: 0, hold: None, live: None } }
+    fn of(path: &str, lines: Vec<Line>, disk: Arc<Disk>) -> Text { Text { lines, usual: Eol::Lf, unit: String::new(), sel: Sel::default(), goal: None, len: disk.raw.len(), base: disk, same: None, dirty: false, undo: VecDeque::new(), redo: vec![], heavy: 0, sealed: false, version: 0, lang: lang_of(path), lexed: 0, hold: None, marks: vec![], keys: 0, claude: false } }
     /// The file's usual line end and indent.
     fn habits(&mut self, path: &str) {
         let n = |e| self.lines.iter().filter(|l| l.eol == e).count();
@@ -360,7 +379,11 @@ impl Text {
         self.len = self.len - self.size(a, b) + bytes(new);
         self.version += 1;
         self.same = None;
-        self.live = self.live.map(|p| moved(p, a, b, end_of(a, new)));
+        let (end, user) = (end_of(a, new), !self.claude);
+        for m in &mut self.marks {
+            m.lost |= user && a < m.at && b > m.from && !(a >= m.from && b <= m.at);
+            (m.from, m.at) = (moved(m.from, a, b, end), moved(m.at, a, b, end));
+        }
         // The lexer: what follows keeps the states it had, until they prove wrong or right.
         let shift = |i: usize| i - b.line + a.line + new.len() - 1;
         self.hold = match self.hold { Some((f, t)) if t > b.line => Some((shift(f.max(b.line + 1)), shift(t))), _ if self.lexed > b.line => Some((a.line + new.len(), shift(self.lexed))), _ => None };
@@ -416,8 +439,10 @@ impl Text {
     fn settle(&mut self) {
         self.sel = Sel { anchor: self.clamp(self.sel.anchor), head: self.clamp(self.sel.head) };
         self.goal = None;
-        self.dirty = !self.holds(&self.base);
+        self.dirty = self.differs();
     }
+    /// The user's text (without what Claude is writing in it) isn't the file's.
+    fn differs(&self) -> bool { if self.marks.is_empty() { !self.holds(&self.base) } else { self.without().is_none_or(|t| t != self.base.raw) } }
     /// Book `changes` (done already, `sel` is where the cursor went) as an undo step, or into the last one while the same kind of typing goes on.
     fn book(&mut self, kind: Kind, before: Sel, changes: Vec<Change>) {
         if changes.is_empty() { return; }
@@ -522,6 +547,7 @@ impl Text {
         self.replace(Kind::Other, from, to, "");
     }
     pub fn undo(&mut self) -> bool {
+        if self.undo.back().is_some_and(|g| matches!(g.kind, Kind::Claude(_))) { return false; }
         let Some(g) = self.undo.pop_back() else { return false };
         self.heavy = self.heavy.saturating_sub(g.weight());
         self.replay(&g.changes.iter().rev().map(|c| (c.at, end_of(c.at, &c.new), &c.old)).collect::<Vec<_>>());
@@ -541,7 +567,7 @@ impl Text {
     /// Ctrl+S: what is typed from here on is an undo step of its own.
     pub fn seal(&mut self) { self.sealed = true; }
     /// The file was written: `disk` is the text that went out (more may have been typed since).
-    pub fn saved(&mut self, disk: Arc<Disk>) { self.base = disk; self.sealed = true; self.dirty = !self.holds(&self.base); }
+    pub fn saved(&mut self, disk: Arc<Disk>) { self.base = disk; self.sealed = true; self.dirty = self.differs(); }
     /// The file holds something new: take it over where it differs, so the cursor stays with its line. One undo step, unsaved text included.
     pub fn reload(&mut self, path: &str, disk: Arc<Disk>) -> Vec<Shift> {
         let news = if self.same.as_ref().is_some_and(|s| Arc::ptr_eq(&s.disk, &disk)) { News::default() } else { self.renew(&disk) };
@@ -567,32 +593,145 @@ impl Text {
         if news.changes.is_empty() { self.settle(); } else { self.book(Kind::Other, before, news.changes); self.sealed = true; }
         news.shifts
     }
-    /// `a..b` becomes `new` by somebody else (Claude, as it writes): no undo step, and `dirty` stays as it was. The user's steps move with it; one it
-    /// reaches into can't be taken back any more, nor those before it.
-    pub fn foreign(&mut self, a: Pos, b: Pos, new: &str) {
-        let new = pieces(new);
-        let (mut from, mut to, mut i) = (a, b, self.undo.len());
-        // Back through the steps: where the stretch was before each of them.
-        'all: while i > 0 {
-            i -= 1;
-            let g = &mut self.undo[i];
-            g.after = g.after.moved((from, to, end_of(from, &new)));
-            for c in g.changes.iter_mut().rev() {
-                let (now, was) = (end_of(c.at, &c.new), end_of(c.at, &c.old));
-                if now <= from { (from, to) = (moved(from, c.at, now, was), moved(to, c.at, now, was)); }
-                else if to <= c.at { c.at = moved(c.at, from, to, end_of(from, &new)); }
-                else { self.undo.drain(..=i); self.heavy = self.undo.iter().map(Group::weight).sum(); break 'all; }
-            }
-            let g = &mut self.undo[i];
-            g.before = g.before.moved((from, to, end_of(from, &new)));
-        }
-        self.redo.clear();
-        // (A cursor right where Claude writes stays: it isn't pushed along.)
+    /// `a..b` becomes `new` by somebody else: no undo step, and `dirty` stays as it was. The user's steps move with it; one it reaches into can't be taken
+    /// back any more, nor those before it (nor made again, nor those after it).
+    pub fn foreign(&mut self, a: Pos, b: Pos, new: &str) { self.apply(a, b, pieces(new), Way::Any); }
+    fn apply(&mut self, a: Pos, b: Pos, new: Piece, way: Way) {
+        let old = self.between(a, b);
+        self.make_way(self.undo.len(), (a, b), &old, &new, way);
+        self.move_redo(a, b, &new);
+        // (A cursor right where Claude writes stays: it isn't pushed along. So does the start of its piece.)
         let stay = |p: Pos| if p == a && a == b { p } else { moved(p, a, b, end_of(a, &new)) };
         let sel = Sel { anchor: stay(self.sel.anchor), head: stay(self.sel.head) };
-        self.put(a, b, &new);
+        let from = if let Way::On(k) = way { self.marks.iter().position(|m| m.key == k).map(|i| (i, self.marks[i].from)) } else { None };
+        self.claude = true; self.put(a, b, &new); self.claude = false;
+        if let Some((i, p)) = from { self.marks[i].from = p; }
         self.sel = Sel { anchor: self.clamp(sel.anchor), head: self.clamp(sel.head) };
         self.goal = None; self.sealed = true;
+    }
+    fn weigh(&mut self) { self.heavy = self.undo.iter().map(Group::weight).sum(); }
+    /// Back through the undo steps before the `i`th: where the stretch was before each of them, and they move as it changes.
+    fn make_way(&mut self, mut i: usize, (mut from, mut to): (Pos, Pos), old: &Piece, new: &Piece, way: Way) {
+        let step = |k, at| Group { kind: Kind::Claude(k), changes: vec![Change { at, old: old.clone(), new: new.clone() }], before: Sel::default(), after: Sel::default() };
+        // The piece's own place is known before each change since: what was taken out right there may have stood before it or behind it.
+        let mut path = match way { Way::On(k) | Way::Back(k) if from == to => self.path(k, i, from), _ => None };
+        while i > 0 {
+            i -= 1;
+            let g = &mut self.undo[i];
+            match way {
+                Way::Back(k) if g.kind == Kind::Claude(k) => { self.undo.remove(i); return self.weigh(); }
+                // More of the same piece. (The user's steps after it may have changed it: then these letters are behind theirs.)
+                Way::On(k) if g.kind == Kind::Claude(k) && from == to && from == end_of(g.changes[0].at, &g.changes[0].new) => {
+                    let p = &mut g.changes[0].new;
+                    if let Some(l) = p.last_mut() { l.0.push_str(&new[0].0); l.1 = new[0].1; }
+                    p.extend(new[1..].iter().cloned()); self.heavy += bytes(new);
+                    return;
+                }
+                _ => {}
+            }
+            if path.is_none() && g.meets(from, to) {
+                // (What a call replaces may come back: the steps under it wait for that.)
+                if let Way::Begin(k) = way { self.undo.insert(i + 1, step(k, from)); } else { self.undo.drain(..=i); }
+                return self.weigh();
+            }
+            g.after = g.after.moved((from, to, end_of(from, new)));
+            for c in g.changes.iter_mut().rev() {
+                let (now, was) = (end_of(c.at, &c.new), end_of(c.at, &c.old));
+                let known = path.as_mut().and_then(Vec::pop);
+                if known.map_or(now <= from, |p| was <= p) { (from, to) = known.map_or_else(|| (moved(from, c.at, now, was), moved(to, c.at, now, was)), |p| (p, p)); } else { c.at = moved(c.at, from, to, end_of(from, new)); }
+            }
+            g.before = g.before.moved((from, to, end_of(from, new)));
+        }
+        if let Way::Begin(k) = way { self.undo.push_front(step(k, from)); self.weigh(); }
+    }
+    /// Where the end of the call's piece was before each change made since, if it is `at` now.
+    fn path(&self, key: u32, upto: usize, at: Pos) -> Option<Vec<Pos>> {
+        let i = self.undo.iter().position(|g| g.kind == Kind::Claude(key))?;
+        let mut p = end_of(self.undo[i].changes[0].at, &self.undo[i].changes[0].new);
+        let mut all = vec![];
+        for c in self.undo.iter().take(upto).skip(i + 1).flat_map(|g| &g.changes) {
+            let was = end_of(c.at, &c.old);
+            if p > c.at && p < was { return None; }
+            all.push(p); p = moved(p, c.at, was, end_of(c.at, &c.new));
+        }
+        (p == at).then_some(all)
+    }
+    /// The same for the steps Ctrl+Y makes again, from the next one on.
+    fn move_redo(&mut self, mut from: Pos, mut to: Pos, new: &Piece) {
+        for i in (0..self.redo.len()).rev() {
+            let g = &mut self.redo[i];
+            g.before = g.before.moved((from, to, end_of(from, new)));
+            for c in &mut g.changes {
+                let (was, now) = (end_of(c.at, &c.old), end_of(c.at, &c.new));
+                if was <= from { (from, to) = (moved(from, c.at, was, now), moved(to, c.at, was, now)); }
+                else if to <= c.at { c.at = moved(c.at, from, to, end_of(from, new)); }
+                else { self.redo.drain(..=i); return; }
+            }
+            g.after = g.after.moved((from, to, end_of(from, new)));
+        }
+    }
+    /// A call of Claude's takes `a..b` out, to write there. The key it goes by from now on.
+    fn begin(&mut self, a: Pos, b: Pos) -> u32 {
+        self.keys += 1;
+        self.apply(a, b, pieces(""), Way::Begin(self.keys));
+        self.marks.push(Mark { key: self.keys, from: a, at: a, lost: false });
+        self.keys
+    }
+    /// Where the call's piece is now, and what was there before it. None = somebody changed something in it, or its step is gone.
+    fn piece(&self, key: u32) -> Option<(Pos, Pos, &Piece)> {
+        let i = self.undo.iter().position(|g| g.kind == Kind::Claude(key))?;
+        let own = &self.undo[i].changes[0];
+        let (mut from, mut to) = (own.at, end_of(own.at, &own.new));
+        for c in self.undo.iter().skip(i + 1).flat_map(|g| &g.changes) {
+            let (was, now) = (end_of(c.at, &c.old), end_of(c.at, &c.new));
+            if was <= from { (from, to) = (moved(from, c.at, was, now), moved(to, c.at, was, now)); } else if to > c.at { return None; }
+        }
+        (self.clamp(from) == from && self.clamp(to) == to && self.between(from, to) == own.new).then_some((from, to, &own.old))
+    }
+    /// The user wrote over the call's place (and didn't undo it): its piece isn't in the text any more.
+    pub fn lost(&self, key: u32) -> bool { self.marks.iter().any(|m| m.key == key && m.lost) && self.piece(key).is_none() }
+    /// Where the call's next letters go.
+    pub fn mark(&self, key: u32) -> Option<Pos> { self.marks.iter().find(|m| m.key == key && !m.lost).map(|m| self.clamp(m.at)) }
+    /// `mark`, also after the user undid what they wrote over it.
+    fn place(&mut self, key: u32) -> Option<Pos> {
+        if let Some(i) = self.marks.iter().position(|m| m.key == key && m.lost) { let (from, at, _) = self.piece(key)?; self.marks[i] = Mark { key, from, at, lost: false }; }
+        self.mark(key)
+    }
+    /// The call is over and what it wrote stays: the undo steps under it that reach into it go.
+    pub fn let_go(&mut self, key: u32) {
+        self.marks.retain(|m| m.key != key);
+        let Some(i) = self.undo.iter().position(|g| g.kind == Kind::Claude(key)) else { return };
+        if let Some(c) = self.undo.remove(i).and_then(|mut g| g.changes.pop()) { self.make_way(i, (c.at, end_of(c.at, &c.old)), &c.old, &c.new, Way::Any); }
+        self.weigh();
+    }
+    /// The call never was: its piece goes, what it replaced comes back, and the undo steps with it. None = it can't be told from the user's text.
+    fn take_back(&mut self, key: u32) -> Option<Shift> {
+        let (from, to, old) = self.piece(key).map(|(a, b, o)| (a, b, o.clone()))?;
+        let s = Shift { at: from.line, old: to.line - from.line + 1, new: old.len() };
+        self.apply(from, to, old, Way::Back(key));
+        self.marks.retain(|m| m.key != key);
+        Some(s)
+    }
+    /// The text without what Claude is writing in it, if the two can be told apart.
+    pub fn without(&self) -> Option<String> {
+        let mut all = self.marks.iter().map(|m| self.piece(m.key)).collect::<Option<Vec<_>>>()?;
+        all.sort_by_key(|p| std::cmp::Reverse(p.0));
+        let (mut raw, zero) = (self.raw(), Pos::default());
+        for (from, to, old) in all { raw.replace_range(self.size(zero, from)..self.size(zero, to), &old.iter().map(|(t, e)| format!("{t}{}", e.s())).collect::<String>()); }
+        Some(raw)
+    }
+    /// The same lines, whatever they end in.
+    pub fn like(&self, s: &str) -> bool { self.lines.iter().map(|l| l.text.as_str()).eq(pieces(s).iter().map(|l| l.0.as_str())) }
+    /// Line `row` of the text is line `was` of `base`, which the user made it from (or stands among the lines they made of it).
+    pub fn same_line(&self, base: &str, was: usize, row: usize) -> bool {
+        let (b, mut ids) = (pieces(base), HashMap::new());
+        let mut n = |l| { let next = ids.len() as u32; *ids.entry(l).or_insert(next) };
+        let (x, y): (Vec<u32>, Vec<u32>) = (b.iter().map(|l| n(l.0.as_str())).collect(), self.lines.iter().map(|l| n(l.text.as_str())).collect());
+        let mut by = 0i64;
+        let mut all = hunks(&x, &y); all.sort_by_key(|h| h.0.start);
+        if swapped(&x, &y, &all, &(was..was + 1)) { return false; }
+        for (o, n) in all { if o.contains(&was) { return n.contains(&row); } if o.start <= was { by += n.len() as i64 - o.len() as i64; } }
+        was as i64 + by == row as i64
     }
     /// Where `s` (its lines ended by `\n`) first is in the text.
     pub fn place_of(&self, s: &str) -> Option<(Pos, Pos)> {
@@ -608,7 +747,9 @@ impl Text {
             let (mut ids, mut n) = (HashMap::new(), [vec![], vec![], vec![]]);
             let all: [Vec<&str>; 3] = [b.iter().map(|l| l.0.as_str()).collect(), t.iter().map(|l| l.0.as_str()).collect(), self.lines.iter().map(|l| l.text.as_str()).collect()];
             for (n, lines) in n.iter_mut().zip(all) { for l in lines { let next = ids.len() as u32; n.push(*ids.entry(l).or_insert(next)); } }
-            (hunks(&n[0], &n[1]), hunks(&n[0], &n[2]))
+            let (news, mine) = (hunks(&n[0], &n[1]), hunks(&n[0], &n[2]));
+            if news.iter().any(|x| swapped(&n[0], &n[2], &mine, &x.0)) { return None; }
+            (news, mine)
         };
         let same = |x: &(Range<usize>, Range<usize>), y: &(Range<usize>, Range<usize>)| x.0 == y.0 && t[x.1.clone()].iter().map(|l| &l.0).eq(self.lines[y.1.clone()].iter().map(|l| &l.text));
         let meet = |x: &Range<usize>, y: &Range<usize>| if x.is_empty() || y.is_empty() { x.start <= y.end && y.start <= x.end } else { x.start < y.end && y.start < x.end };
@@ -742,6 +883,12 @@ impl Text {
 
 impl Drop for Text { fn drop(&mut self) { if self.lines.len() > MANY || self.heavy > MANY { toss((std::mem::take(&mut self.lines), std::mem::take(&mut self.undo), std::mem::take(&mut self.redo))); } } }
 
+/// By `mine` (`hunks` of `a` and `b`) a line went from right above the lines `at` to right below them, or up. It may as well be a copy of `at` that stands
+/// there now, and the real ones were changed: nobody can tell.
+fn swapped(a: &[u32], b: &[u32], mine: &[(Range<usize>, Range<usize>)], at: &Range<usize>) -> bool {
+    let to = |x: &(Range<usize>, Range<usize>), y: &(Range<usize>, Range<usize>)| a[x.0.clone()].iter().any(|l| b[y.1.clone()].contains(l));
+    mine.iter().filter(|m| m.0.end == at.start).any(|up| mine.iter().filter(|m| m.0.start == at.end).any(|down| to(up, down) || to(down, up)))
+}
 /// Which lines of `a` became which of `b`: lines that occur once in both hold the rest in place (as `git diff --patience` does it).
 fn hunks(a: &[u32], b: &[u32]) -> Vec<(Range<usize>, Range<usize>)> {
     let (mut out, mut todo) = (vec![], vec![(0..a.len(), 0..b.len())]);
@@ -1179,16 +1326,20 @@ impl Editor {
     pub fn reload(&mut self, path: &str, disk: Arc<Disk>) { let s = self.text.reload(path, disk); self.follow(&s); }
     /// `reload`, worked out on a thread (`Text::adopt`).
     pub fn adopt(&mut self, f: Fresh, disk: Arc<Disk>) { let s = self.text.adopt(f, disk); self.follow(&s); }
-    /// `Text::foreign`; what is on screen stays where it is.
-    pub fn foreign(&mut self, a: Pos, b: Pos, new: &str) {
-        self.text.foreign(a, b, new);
-        let old = b.line - a.line + 1;
-        self.follow(&[Shift { at: a.line, old, new: 1 + new.matches('\n').count() }]);
-    }
+    /// `Text::begin`; what is on screen stays where it is.
+    pub fn begin(&mut self, a: Pos, b: Pos) -> u32 { let k = self.text.begin(a, b); self.follow(&[Shift { at: a.line, old: b.line - a.line + 1, new: 1 }]); k }
+    /// `Text::take_back`; what is on screen stays where it is. False = it can't be done.
+    pub fn take_back(&mut self, key: u32) -> bool { let s = self.text.take_back(key); if let Some(s) = s { self.follow(&[s]); } s.is_some() }
     /// `Text::merge`; what is on screen stays where it is. False = it can't be done.
     pub fn merge(&mut self, base: &str, theirs: &str) -> bool { let s = self.text.merge(base, theirs); if let Some(s) = &s { self.follow(s); } s.is_some() }
-    /// Where Claude writes: `s` goes in there, with the file's usual line ends.
-    pub fn write_on(&mut self, s: &str) { if let Some(p) = self.text.live.map(|p| self.text.clamp(p)) { let s = self.text.ours(s); self.foreign(p, p, &s); } }
+    /// More of what the call `key` writes, with the file's usual line ends. False = its place isn't there now (`Text::lost`).
+    pub fn write_on(&mut self, key: u32, s: &str) -> bool {
+        let Some(p) = self.text.place(key) else { return false };
+        let new = pieces(&self.text.ours(s));
+        let shift = Shift { at: p.line, old: 1, new: new.len() };
+        self.text.apply(p, p, new, Way::On(key)); self.follow(&[shift]);
+        true
+    }
     fn follow(&mut self, shifts: &[Shift]) {
         for y in std::iter::once(&mut self.scroll[1]).chain(self.others.values_mut().map(|v| &mut v.scroll[1])) {
         let top = (*y / ROW as f64) as usize;
@@ -1448,7 +1599,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, id: Id, ro: bool) -> Out {
     }
 
     // Where Claude writes.
-    if let Some(c) = e.text.live.filter(|c| (first..=last).contains(&c.line)) { let c = pos2(x_of(e.text.lines[c.line].col(c.byte)), y_of(c.line)); if view.expand(2.0).contains(c) { text.rect_filled(Rect::from_min_size(pos2(c.x - 1.0, c.y + 1.5), vec2(2.0, ROW - 3.0)), 0.0, *crate::ui::ACCENT); } }
+    for c in e.text.marks.iter().filter(|m| !m.lost && (first..=last).contains(&m.at.line)).map(|m| m.at) { let c = pos2(x_of(e.text.lines[c.line].col(c.byte)), y_of(c.line)); if view.expand(2.0).contains(c) { text.rect_filled(Rect::from_min_size(pos2(c.x - 1.0, c.y + 1.5), vec2(2.0, ROW - 3.0)), 0.0, *crate::ui::ACCENT); } }
     // The cursor, and what an IME writes there.
     let at = pos2(x_of(col), y_of(head.line));
     let caret = |x: f32| Rect::from_min_size(pos2(x - 1.0, at.y + 1.5), vec2(2.0, ROW - 3.0));

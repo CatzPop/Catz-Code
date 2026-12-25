@@ -3,6 +3,7 @@
 //! side, until the user picks one. No IO here: `backend/files.rs` reads, watches and saves. Also `live_box`, the chat feed's small live view.
 use super::*;
 use crate::backend::files::{tree_of, unsaved_file, Ask, Disk, Enc, Files, Got, Read, Saved, Tree};
+use crate::chat::{CallState, FileCall};
 use crate::code::FileSum;
 use editor::{Editor, Fresh, Snap, Text};
 use std::collections::VecDeque;
@@ -31,24 +32,36 @@ struct Clash { disk: Option<Arc<Disk>>, there: bool, say: String, ed: Editor }
 struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, not "there is none". */ there: bool, /** Why there is no text to show. */ say: Option<String>, kept: Option<Kept>, clash: Option<Clash>,
     /// The editor of a file that is gone, for when it comes back: its undo steps and its scroll.
     was: Option<Editor>,
-    /// What Claude is writing into the text right now, and the last such call that is over (it isn't put in again).
-    live: Option<Live>, over: String,
+    /// What Claude is writing into the text right now, each call on top of those before it, and the calls that are over (they aren't put in again).
+    live: Vec<Live>, over: VecDeque<String>,
     /// The text on its way to the disk, and whether Ctrl+S came again meanwhile.
     saving: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
     /// What is still to be done with the file, in order. The first one waits while a thread is `working` on what it needs; `ready` = what came back.
     todo: VecDeque<Todo>, working: bool, ready: Vec<Ready>, /** How often a thread was started for the first one. */ tries: u8 }
-/// A call that is still being written, in the text already: `new` takes the place of `old` (a Write: of the whole file), as far as `put` bytes of it. The
-/// file changes only when the call ends. `base` = the file it was put into; `seen` = when it was last there.
+/// A call that isn't in the file yet, but in the text: `new` takes the place of `old` (a Write: of the whole file), as far as `put` bytes of it.
 #[derive(Debug)]
-struct Live { id: String, whole: bool, /** The line end `old` closes with stays below Claude's line, or the next line would hang on it. */ end: bool, old: String, new: String, put: usize, base: Arc<Disk>, seen: Instant }
+struct Live { id: String, /** Its place in the text (`Text::mark`). */ key: u32, whole: bool, /** The line end `old` closes with stays below Claude's line, or the next line would hang on it. */ end: bool, old: String, new: String, put: usize,
+    /// Claude wrote it to its end: only then the file may have it.
+    done: bool, /** Its result came and was good. */ ok: bool, /** Since when it isn't open any more. */ shut: Option<Instant>, /** The file changed since it was `done`, but not into what Claude wrote. */ other: bool }
 impl Live {
-    /// The file with only Claude's change in it.
-    fn alone(&self) -> String { let b = self.base.raw.replace("\r\n", "\n"); if self.whole { self.new[..self.put].into() } else { b.replacen(&self.old, &format!("{}{}", &self.new[..self.put], if self.end { "\n" } else { "" }), 1) } }
+    /// `text` (its lines ended by `\n`) with the first `to` bytes of the new one in it. None = what it replaces isn't there.
+    fn put_in(&self, text: &str, to: usize) -> Option<String> { if self.whole { return Some(self.new[..to].into()); } let i = text.find(&self.old)?; Some([&text[..i], &self.new[..to], &text[i + self.old.len() - usize::from(self.end)..]].concat()) }
+    /// `text` as the call leaves it.
+    fn full(&self, text: &str) -> Option<String> { if self.whole { Some(self.new.clone()) } else { text.contains(&self.old).then(|| text.replacen(&self.old, &self.new, 1)) } }
     /// How far `new` may go in.
     fn all(&self) -> usize { self.new.len() - usize::from(self.end && self.new.ends_with('\n')) }
+    fn put_to(&mut self, e: &mut Editor, to: usize) { if let Some(s) = self.new.get(self.put..to).filter(|s| !s.is_empty()) { if e.write_on(self.key, s) { self.put = to; } } }
 }
-/// So long after a call is over its file may still be read; then it counts as failed.
+/// What becomes of a call: it goes on, the file has it, it failed, or its place is gone from the file (it may come again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End { Stay, In, Out, Drop }
+fn lf(s: &str) -> String { s.replace("\r\n", "\n") }
+/// The base with what the calls wrote so far, but for those the user wrote over.
+fn with(live: &[Live], e: &Editor) -> String { live.iter().filter(|l| !e.text.lost(l.key)).fold(lf(&e.text.base().raw), |t, l| l.put_in(&t, l.put).unwrap_or(t)) }
+/// So long after a call's good result its file may still be read (also when nobody knows how it ended); then what the file holds counts.
 const LAND: Duration = Duration::from_secs(15);
+/// The same when the file was read since and holds something else: a formatter had it, or somebody changed it right before.
+const OTHER: Duration = Duration::from_secs(3);
 #[derive(Debug)]
 enum Todo { Read(Read), /** "Take Claude's": the text that was on screen then, and whether it was clicked (else `tick` asked, as nothing was unsaved). */ Theirs(Option<Arc<Disk>>, bool), /** The last run's text, read when this one was typed in already. */ Late(Kept) }
 /// What takes long in a big file: a text from what the disk holds, and `Editor::reload` (the text it is for, the new one, how far its colours go).
@@ -101,50 +114,136 @@ impl Doc {
             Some(_) => match &mut self.clash { Some(c) if c.disk.is_some() => vec![new(&mut c.ed, &disk)], _ => vec![Want::Open(disk)] },
         }
     }
-    /// Claude's call `id`, `shown` letters of its new text typed out: into the text, as the first and any further time.
-    fn write(&mut self, id: &str, whole: bool, full: &(String, String), shown: usize) {
-        if self.live.is_none() {
-            if self.over == id || self.clash.is_some() || self.kept.is_some() || !self.todo.is_empty() || self.saving.is_some() { return; }
+    /// Claude's call `id`, `shown` letters of its new text typed out: into the text, as the first and any further time. `done` = `full` is all of it.
+    fn write(&mut self, id: &str, whole: bool, full: &(String, String), shown: usize, done: bool) {
+        if !self.live.iter().any(|l| l.id == id) {
+            if self.over.iter().any(|o| o == id) || self.clash.is_some() || self.kept.is_some() || !self.todo.is_empty() || self.saving.is_some() { return; }
             // A new file: there is nothing yet to put it into.
             if whole && self.ed.is_none() && self.say.as_deref() == Some(GONE) { (self.ed, self.there, self.say) = (Some(Editor::new(&self.path, Arc::new(Disk { hash: 0, raw: String::new(), enc: Enc::Utf8 }))), false, None); }
             let Some(e) = &mut self.ed else { return };
-            let base = e.text.base().clone();
-            if base.raw.len() > BIG { return; }
-            // (The whole file goes: not over unsaved text. The two meet when it lands.)
-            let all = base.raw.replace("\r\n", "\n");
-            // (Twice in the file or in the user's text: which one Claude means isn't sure before it lands.)
-            if !whole && [&all, &e.text.raw().replace("\r\n", "\n")].iter().any(|t| t.matches(full.0.as_str()).nth(1).is_some()) { return; }
-            let at = if whole { if e.text.dirty() { return; } e.text.place_of(&all) } else if full.0.is_empty() || !all.contains(&full.0) { None } else { e.text.place_of(&full.0).map(|(a, b)| (a, if full.0.ends_with('\n') { editor::Pos { line: b.line - 1, byte: e.text.line(b.line - 1).len() } } else { b })) };
+            if e.text.base().raw.len() > BIG { return; }
+            // Those written to their end are in first: this one may change what they wrote. The others go on, so it can only stand beside them.
+            for l in self.live.iter_mut().filter(|l| l.done) { let to = l.all(); l.put_to(e, to); }
+            let going: Vec<u32> = self.live.iter().filter(|l| l.put < l.all() || !l.done).map(|l| l.key).filter(|k| !e.text.lost(*k)).collect();
+            let now = with(&self.live, e);
+            let at = if whole {
+                // (The whole file goes: not over unsaved text. The two meet when it lands.)
+                if e.text.dirty() || !going.is_empty() { return; }
+                e.text.place_of(&now)
+            } else {
+                // (Twice in the file or in the user's text: which one Claude means isn't sure before it lands.)
+                let once = |t: &str| t.matches(full.0.as_str()).take(2).count() == 1;
+                if full.0.is_empty() || !once(&now) || !once(&lf(&e.text.raw())) || !(going.is_empty() || once(&lf(&e.text.base().raw))) { return; }
+                e.text.place_of(&full.0).map(|(a, b)| (a, if full.0.ends_with('\n') { editor::Pos { line: b.line - 1, byte: e.text.line(b.line - 1).len() } } else { b }))
+                    .filter(|(a, b)| !going.iter().any(|k| e.text.mark(*k).is_some_and(|p| *a <= p && p <= *b)))
+                    // (The user's own copy of it is another line.)
+                    .filter(|(a, _)| e.text.same_line(&now, now[..now.find(&full.0).unwrap_or(0)].matches('\n').count(), a.line))
+            };
             let Some((a, b)) = at else { return };
-            e.foreign(a, b, ""); e.text.live = Some(a);
-            self.live = Some(Live { id: id.into(), whole, end: !whole && full.0.ends_with('\n'), old: full.0.clone(), new: String::new(), put: 0, base, seen: Instant::now() });
+            let key = e.begin(a, b);
+            self.live.push(Live { id: id.into(), key, whole, end: !whole && full.0.ends_with('\n'), old: full.0.clone(), new: String::new(), put: 0, done, ok: false, shut: None, other: false });
         }
-        let (Some(l), Some(e)) = (self.live.as_mut().filter(|l| l.id == id), &mut self.ed) else { return };
-        l.new.clone_from(&full.1); l.seen = Instant::now();
+        let (Some(l), Some(e)) = (self.live.iter_mut().find(|l| l.id == id), &mut self.ed) else { return };
+        if !l.done || done { l.new.clone_from(&full.1); }
+        l.done |= done;
         let to = l.new.char_indices().nth(shown).map_or(l.new.len(), |c| c.0).min(l.all());
-        if let Some(s) = l.new.get(l.put..to).filter(|s| !s.is_empty()) { e.write_on(s); l.put = to; }
+        l.put_to(e, to);
     }
-    /// The call is over: `disk` = what the file holds now, None = it failed and Claude's piece goes again. What the user typed meanwhile stays. False =
-    /// it can't be told apart: then their text stays whole, as unsaved text.
-    fn landed(&mut self, disk: Option<Arc<Disk>>) -> bool {
-        let (Some(mut l), Some(e)) = (self.live.take(), &mut self.ed) else { return true };
-        if disk.is_some() { let to = l.all(); if let Some(s) = l.new.get(l.put..to) { e.write_on(s); l.put = to; } }
-        e.text.live = None;
-        self.over = l.id.clone();
-        let (alone, now, typed) = (l.alone(), disk.clone().unwrap_or(l.base.clone()), e.text.dirty());
-        let ok = !editor::other_ends(&l.base.raw, &now.raw) && e.merge(&alone, &now.raw);
-        if ok || !typed { if typed || e.text.equals(&now.raw) { e.text.saved(now); } else { e.reload(&self.path, now); } }
+    /// How the calls stand now that the file holds `disk`: only one written to its end can be in it.
+    fn which(&self, disk: &Disk) -> Vec<End> {
+        let (base, now) = (self.ed.as_ref().map(|e| lf(&e.text.base().raw)).unwrap_or_default(), lf(&disk.raw));
+        // The first ones and nothing else: also when a later one changed what an earlier one wrote.
+        for k in (1..=self.live.len()).rev() {
+            if self.live[..k].iter().try_fold(base.clone(), |t, l| l.full(&t).filter(|_| l.done)).as_ref() == Some(&now) { return (0..self.live.len()).map(|i| if i < k { End::In } else { End::Stay }).collect(); }
+        }
+        self.live.iter().map(|l| {
+            let there = if l.whole { l.new == now } else if l.new.contains(&l.old) { now.matches(l.new.as_str()).count() > base.matches(l.new.as_str()).count() } else { now.contains(&l.new) && !now.contains(&l.old) };
+            if l.done && there { End::In } else { End::Stay }
+        }).collect()
+    }
+    /// What the chats say of the calls in the text. `newest` = the one a chat is typing out now.
+    fn heard(&mut self, calls: &[FileCall], newest: &dyn Fn(&str) -> bool) {
+        let Some(e) = self.ed.as_mut().filter(|_| !self.live.is_empty()) else { return };
+        let ends: Vec<End> = self.live.iter_mut().map(|l| {
+            let c = calls.iter().find(|c| c.id == l.id);
+            if let Some(f) = c.and_then(|c| c.view.as_ref()).and_then(|v| v.full.as_ref()) {
+                if !l.done { l.new.clone_from(&f.1); l.done = true; }
+                if !newest(&l.id) { let to = l.all(); l.put_to(e, to); }
+            }
+            match c.map(|c| c.state) {
+                Some(CallState::Open) => { l.shut = None; return End::Stay; }
+                Some(CallState::Failed) => return End::Out,
+                c => l.ok = c.is_some(),
+            }
+            let since = l.shut.get_or_insert_with(Instant::now).elapsed();
+            // (A Write of the very same text changes nothing: no news of the file will come.)
+            let same = l.ok && l.whole && lf(&e.text.base().raw) == l.new;
+            if same || since > LAND || (l.ok && l.other && since > OTHER) { End::Out } else { End::Stay }
+        }).collect();
+        if ends.iter().any(|e| *e != End::Stay) { self.settle(None, ends); }
+    }
+    /// Some of the calls are over (`ends`, one for each), or somebody else changed the file: `disk` = what it holds now, None = as before. The pieces of
+    /// those that aren't in the file go, the others stay, and what the user typed meanwhile, too. False = it can't be told apart: then their text stays,
+    /// as unsaved text.
+    fn settle(&mut self, disk: Option<Arc<Disk>>, mut ends: Vec<End>) -> bool {
+        if self.live.is_empty() { return true; }
+        let mut live = std::mem::take(&mut self.live);
+        let Some(e) = &mut self.ed else { return true };
+        let base = e.text.base().clone();
+        let now = disk.clone().unwrap_or_else(|| base.clone());
+        // All letters of what landed are in first: mostly that is the file's text already. What goes on is put into the file as it is now.
+        let (lone, cr) = (lf(&now.raw).matches('\n').count() > now.raw.matches("\r\n").count(), now.raw.contains("\r\n"));
+        let mut to = lf(&now.raw);
+        for (l, end) in live.iter_mut().zip(&mut ends) {
+            if *end == End::In { let to = l.all(); l.put_to(e, to); }
+            if *end == End::Stay && !e.text.lost(l.key) { match l.put_in(&to, l.put).filter(|_| !(lone && cr)) { Some(t) => to = t, None => *end = End::Drop } }
+            if matches!(end, End::In | End::Out) { self.over.push_back(l.id.clone()); if self.over.len() > 60 { self.over.pop_front(); } }
+        }
+        let gone = disk.is_none() && live.iter().zip(&ends).any(|(l, end)| *end == End::Out && !l.ok);
+        // The last one first: it may lie on one before it.
+        for i in (0..live.len()).rev() {
+            let (key, end) = (live[i].key, ends[i]);
+            if end == End::Stay { continue; }
+            if e.text.lost(key) { e.text.let_go(key); } else if end == End::In || !e.take_back(key) { continue; }
+            live.remove(i); ends.remove(i);
+        }
+        let more = live.iter().zip(&ends).any(|(l, end)| *end == End::Stay && !e.text.lost(l.key));
+        let to = if !more { now.raw.clone() } else if cr { to.replace('\n', "\r\n") } else { to };
+        let (was, typed) = (with(&live, e), e.text.dirty());
+        let ok = !editor::other_ends(&base.raw, &now.raw) && e.merge(&was, &to) && (typed || if more { e.text.like(&to) } else { e.text.equals(&to) });
+        let stay = |l: Vec<Live>| l.into_iter().zip(&ends).filter(|(_, end)| **end == End::Stay).map(|(l, _)| l).collect::<Vec<_>>();
+        if ok || (typed && disk.is_none()) {
+            for (l, end) in live.iter_mut().zip(&ends) { if *end != End::Stay { e.text.let_go(l.key); } else if disk.is_some() { l.other |= l.done; } }
+            // (Half of Claude's code: it isn't saved by a Ctrl+S from before.)
+            if !ok { self.again = false; self.told = Some(if gone { "Claude's change didn't go through. You typed in it, so what was written of it is still in your text." } else { "The file holds something else than what Claude wrote here. You typed in it, so it is still in your text." }.into()); }
+            self.live = stay(live);
+            e.text.saved(now);
+        } else {
+            // The user's text alone, against the file's; or the file's, and the calls that go on begin once more.
+            if typed { e.merge(&was, &base.raw); }
+            for l in &live { e.text.let_go(l.key); }
+            if typed { e.text.saved(base); } else {
+                e.reload(&self.path, now);
+                if disk.is_some() { self.there = true; }
+                for l in stay(live) {
+                    self.write(&l.id, l.whole, &(l.old, l.new.clone()), l.new[..l.put].chars().count(), l.done);
+                    if let Some(n) = self.live.last_mut().filter(|n| n.id == l.id) { (n.ok, n.shut, n.other) = (l.ok, l.shut, l.other || (l.done && disk.is_some())); }
+                }
+            }
+        }
         if disk.is_some() && (ok || !typed) { (self.there, self.err) = (true, None); }
-        if disk.is_none() && !self.there && !e.text.dirty() { (self.ed, self.say) = (None, Some(GONE.into())); }
-        // (Half of Claude's code: it isn't saved by a Ctrl+S from before.)
-        if disk.is_none() && !ok && typed { self.again = false; self.told = Some("Claude's change didn't go through. You typed in it, so what was written of it is still in your text.".into()); }
+        if !self.there && self.live.is_empty() && self.ed.as_ref().is_some_and(|e| !e.text.dirty()) { (self.ed, self.say) = (None, Some(GONE.into())); }
         ok || !typed
     }
+    /// All calls leave the text: nothing says any more what becomes of the file. They may come again.
+    fn stop(&mut self) { let n = self.live.len(); self.settle(None, vec![End::Drop; n]); }
     /// The user's text without what Claude is writing in it, if the two can be told apart: that is what is kept for the next start.
     fn own(&self) -> Option<String> {
-        let (l, e) = (self.live.as_ref()?, self.ed.as_ref()?);
-        let mut o = Editor::new("", Arc::new(Disk { hash: 0, raw: e.text.raw(), enc: Enc::Utf8 }));
-        o.merge(&l.alone(), &l.base.raw).then(|| o.text.raw())
+        let e = self.ed.as_ref().filter(|_| !self.live.is_empty())?;
+        e.text.without().or_else(|| {
+            let mut o = Editor::new("", Arc::new(Disk { hash: 0, raw: e.text.raw(), enc: Enc::Utf8 }));
+            o.merge(&with(&self.live, e), &e.text.base().raw).then(|| o.text.raw())
+        })
     }
     fn unsaved(&self) -> bool { self.kept.is_some() || self.ed.as_ref().is_some_and(|e| e.text.dirty()) }
     fn base(&self) -> Option<u64> { self.ed.as_ref().filter(|_| self.there).map(|e| e.text.base().hash) }
@@ -233,7 +332,7 @@ impl Desk {
             Read::Gone => (Arc::new(Disk { hash: 0, raw: String::new(), enc: d.ed.as_ref().map_or(Enc::Utf8, |e| e.text.base().enc) }), false),
             Read::Busy(e) => { if d.ed.is_none() { d.say = Some(format!("{e}. Trying again.")); } return; }
             Read::No(e) => {
-                d.landed(None);
+                d.stop();
                 // The last run's text can't be typed over that, but it is still there to read and copy.
                 if let (None, Some(k)) = (&d.ed, d.kept.take()) {
                     let over = |hash| Arc::new(Disk { hash, raw: String::new(), enc: k.text.enc });
@@ -245,8 +344,11 @@ impl Desk {
                 return;
             }
         };
-        // Claude's call has landed.
-        if d.live.is_some() && if there { d.live.as_ref().is_some_and(|l| !d.there || l.base.hash != disk.hash) } else { d.there } { if d.landed(there.then(|| disk.clone())) && there { d.ready.clear(); return; } }
+        // Claude's calls: which of them the file has now, and the others go on in it.
+        if !d.live.is_empty() {
+            if !there { if d.there { d.stop(); } }
+            else if !d.there || d.base() != Some(disk.hash) { let ends = d.which(&disk); if d.settle(Some(disk.clone()), ends) { d.ready.clear(); return; } }
+        }
         let path = d.path.clone();
         let Some(e) = &mut d.ed else {
             let kept = d.kept.take();
@@ -307,7 +409,7 @@ impl Desk {
         let d = self.docs.get_mut(k)?;
         if d.clash.is_some() { return None; }
         // (While Claude writes in it, it waits: that piece isn't in the file yet.)
-        if d.saving.is_some() || d.live.is_some() { d.again = true; return None; }
+        if d.saving.is_some() || !d.live.is_empty() { d.again = true; return None; }
         let (base, e) = (d.base(), d.ed.as_ref().filter(|e| e.text.dirty())?);
         let s = Arc::new(Disk { hash: 0, raw: e.text.raw(), enc: e.text.base().enc });
         (d.saving, d.again, d.err) = (Some(s.clone()), false, None);
@@ -337,6 +439,7 @@ impl Desk {
     /// Read late, and typed on already: the last run's text goes under it, one Ctrl+Z away.
     fn late_now(&mut self, k: &str, old: Kept) {
         let Some(d) = self.docs.get_mut(k) else { return };
+        d.stop();
         // (The file went meanwhile: its next read brings the text up.)
         let Some(e) = &mut d.ed else { d.kept.get_or_insert(old); return };
         if e.text.equals(&old.text.raw) { return; }
@@ -437,22 +540,24 @@ impl CodeUi {
         // (When its file couldn't be read at the start, it comes later; from then on it may be written again.)
         if let Some(v) = b.unsaved_code.lock().unwrap().take() { desk.load(&v); desk.wrote = Default::default(); set_unread(&unsaved_file(), false); files.ask(Ask::Watch(vec![])); desk.sent.clear(); } // (and what is on screen is read again)
         desk.wake.get_or_insert_with(|| ctx.clone());
-        desk.pump();
-        for g in files.take() { desk.got(g); }
-        for (k, clean) in desk.docs.iter().map(|(k, d)| (k.clone(), d.clash.is_some() && !d.unsaved())).collect::<Vec<_>>() {
-            if clean { desk.theirs(&k, false); } // (typed back to what it was: nothing of the user's is left to pick)
-            if desk.docs[&k].again && desk.docs[&k].saving.is_none() && desk.docs[&k].live.is_none() { if let Some(a) = desk.save(&k) { files.ask(a); } else { desk.docs.get_mut(&k).unwrap().again = false; } }
-        }
-        for d in desk.docs.values_mut() {
-            let Some(l) = &mut d.live else { continue };
-            if b.live_code().values().any(|v| v.id == l.id) { l.seen = Instant::now(); } else if l.seen.elapsed() > LAND { d.landed(None); }
+        // (What was read is taken first: then the calls are never older than it.)
+        let got = files.take();
+        if desk.docs.values().any(|d| !d.live.is_empty()) {
+            let (calls, live) = (b.file_calls(), b.live_code());
+            for d in desk.docs.values_mut() { d.heard(&calls, &|id| live.values().any(|v| v.id == id)); }
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        let mut want: Vec<String> = desk.docs.values().filter(|d| d.live.is_some() || d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
+        desk.pump();
+        for g in got { desk.got(g); }
+        for (k, clean) in desk.docs.iter().map(|(k, d)| (k.clone(), d.clash.is_some() && !d.unsaved())).collect::<Vec<_>>() {
+            if clean { desk.theirs(&k, false); } // (typed back to what it was: nothing of the user's is left to pick)
+            if desk.docs[&k].again && desk.docs[&k].saving.is_none() && desk.docs[&k].live.is_empty() { if let Some(a) = desk.save(&k) { files.ask(a); } else { desk.docs.get_mut(&k).unwrap().again = false; } }
+        }
+        let mut want: Vec<String> = desk.docs.values().filter(|d| !d.live.is_empty() || d.seen.is_some_and(|t| t.elapsed() < Duration::from_millis(2500))).map(|d| d.path.clone()).collect();
         want.sort();
         if want.is_empty() { desk.sent.clear(); } else if want != desk.sent || desk.asked.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { files.ask(Ask::Watch(want.clone())); (desk.sent, desk.asked) = (want, Some(Instant::now())); }
         // Files nobody looked at for long make room (never one with unsaved text).
-        while desk.docs.len() > 60 { let Some(k) = desk.docs.iter().filter(|(_, d)| !d.unsaved() && d.saving.is_none() && d.todo.is_empty() && d.live.is_none() && d.seen.is_none_or(|t| t.elapsed().as_secs() > 60)).min_by_key(|(_, d)| d.seen).map(|(k, _)| k.clone()) else { break }; desk.docs.remove(&k); }
+        while desk.docs.len() > 60 { let Some(k) = desk.docs.iter().filter(|(_, d)| !d.unsaved() && d.saving.is_none() && d.todo.is_empty() && d.live.is_empty() && d.seen.is_none_or(|t| t.elapsed().as_secs() > 60)).min_by_key(|(_, d)| d.seen).map(|(k, _)| k.clone()) else { break }; desk.docs.remove(&k); }
         if !passive && !desk.write_down(false, |v| write_later(unsaved_file(), v)) { ctx.request_repaint_after(Duration::from_millis(300)); }
     }
 }
@@ -586,9 +691,10 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     if !is_lost && d.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(2500)) { ui.ctx().request_repaint(); } // (watched from the next frame on)
     d.seen = Some(Instant::now());
     // Claude's code goes into the text as it is typed out; a call that failed takes it out again.
-    if let Some((l, f)) = call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)).and_then(|l| Some((l, l.full.as_ref()?))) { st.typed(ui, chat, l); d.write(&l.id, l.name == "Write", f, st.typed.get(chat).map_or(l.total, |t| t.shown as usize)); }
-    if d.live.as_ref().is_some_and(|l| edits.iter().any(|x| x.tool_id == l.id && x.state == crate::code::State::Failed)) { d.landed(None); }
-    if !st.pick.contains_key(chat) { if let Some(e) = d.ed.as_mut().filter(|_| d.live.as_ref().is_some_and(|l| call.is_some_and(|c| c.id == l.id))) { e.chase = e.text.live; } }
+    if let Some((l, f)) = call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)).and_then(|l| Some((l, l.full.as_ref()?))) { st.typed(ui, chat, l); d.write(&l.id, l.name == "Write", f, st.typed.get(chat).map_or(l.total, |t| t.shown as usize), l.written.is_some()); }
+    let ends: Vec<End> = d.live.iter().map(|l| if edits.iter().any(|x| x.tool_id == l.id && x.state == crate::code::State::Failed) { End::Out } else { End::Stay }).collect();
+    if ends.contains(&End::Out) { d.settle(None, ends); }
+    if !st.pick.contains_key(chat) { if let (Some(e), Some(l)) = (&mut d.ed, d.live.iter().find(|l| call.is_some_and(|c| c.id == l.id))) { e.chase = e.text.mark(l.key); } }
     let mut x = right.right() - 14.0;
     if busy && claude.is_some() {
         let follow = !st.pick.contains_key(chat);
@@ -840,7 +946,7 @@ mod tests {
         let mut d = open("one\n"); d.read("a", Read::Gone); assert_eq!(d.docs["a"].say.as_deref(), Some(GONE));
     }
     /// Claude's call `id` as far as `shown` letters.
-    fn writes(d: &mut Desk, id: &str, old: &str, new: &str, shown: usize) { d.docs.get_mut("a").unwrap().write(id, old.is_empty(), &(old.into(), new.into()), shown); }
+    fn writes(d: &mut Desk, id: &str, old: &str, new: &str, shown: usize) { d.docs.get_mut("a").unwrap().write(id, old.is_empty(), &(old.into(), new.into()), shown, true); }
     fn put(d: &mut Desk, at: &str, s: &str) { let t = &mut d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text; let p = t.place_of(at).unwrap().0; t.select(p, p); t.type_text(s); }
     fn undo(d: &mut Desk) -> bool { d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.undo() }
     #[test]
@@ -858,15 +964,16 @@ mod tests {
                 assert!(undo(&mut d)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (done.clone(), false), "{at}: Ctrl+Z takes back the user's own");
             }
             // It fails: Claude's piece goes, the user's text stays. Typed into the piece itself: all of it stays, unsaved.
-            let mut d = start(); d.docs.get_mut("a").unwrap().landed(None); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\ntwo\nthree\nfour\n"), false));
-            let mut d = start(); put(&mut d, "four", "my "); d.docs.get_mut("a").unwrap().landed(None); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\ntwo\nthree\nmy four\n"), true));
-            let mut d = start(); put(&mut d, "2a", "my "); assert!(!d.docs.get_mut("a").unwrap().landed(None)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\nmy 2a\n2\nthree\nfour\n"), true));
+            let mut d = start(); fails(&mut d); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\ntwo\nthree\nfour\n"), false));
+            let mut d = start(); put(&mut d, "four", "my "); fails(&mut d); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\ntwo\nthree\nmy four\n"), true));
+            let mut d = start(); put(&mut d, "2a", "my "); assert!(fails(&mut d)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\nmy two\nthree\nfour\n"), true), "right before it is not in it");
+            let mut d = start(); put(&mut d, "a", "my "); assert!(!fails(&mut d)); assert_eq!((raw(&d), d.docs["a"].unsaved()), (f("one\n2my a\n2\nthree\nfour\n"), true));
         }
         let mut d = open("twofold\ntwo\n"); writes(&mut d, "1", "two\n", "2\n", 1); assert_eq!(raw(&d), "twofold\n2\n");
         // A new file, a whole file written again, and one that fails.
         let mut d = Desk::default(); d.docs.insert("a".into(), Doc { path: "a".into(), ..Default::default() }); d.read("a", Read::Gone); writes(&mut d, "1", "", "x\ny\n", 3); assert_eq!(raw(&d), "x\ny"); d.read("a", Read::Gone); assert_eq!(raw(&d), "x\ny"); d.read("a", disk("x\ny\n")); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("x\ny\n", false));
         writes(&mut d, "2", "", "z\n", 1); assert_eq!(raw(&d), "z"); d.read("a", disk("z\n")); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved()), ("z\n", false));
-        let mut d = Desk::default(); d.docs.insert("a".into(), Doc { path: "a".into(), ..Default::default() }); d.read("a", Read::Gone); writes(&mut d, "1", "", "x\n", 1); d.docs.get_mut("a").unwrap().landed(None); assert!(d.docs["a"].ed.is_none());
+        let mut d = Desk::default(); d.docs.insert("a".into(), Doc { path: "a".into(), ..Default::default() }); d.read("a", Read::Gone); writes(&mut d, "1", "", "x\n", 1); fails(&mut d); assert!(d.docs["a"].ed.is_none());
         // Changed on both sides without a call on screen: put together, unless it is the same line.
         let mut d = open("one\ntwo\nthree\n"); typed(&mut d, "my "); d.read("a", disk("one\ntwo\n3\n")); assert_eq!((raw(&d).as_str(), d.docs["a"].unsaved(), d.docs["a"].clash.is_none()), ("my one\ntwo\n3\n", true, true)); assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved());
     }
@@ -877,7 +984,7 @@ mod tests {
         // Claude's place lies in what the user replaces.
         let mut d = start(); { let t = &mut d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text; t.select_all(); t.type_text("é\né"); } writes(&mut d, "1", "two\n", "a long new line\nb\n", 17);
         // It fails after a Ctrl+S, and the user had typed in it: half a piece isn't saved.
-        let mut d = start(); put(&mut d, "long", "my "); assert!(d.save("a").is_none() && d.docs["a"].again); assert!(!d.docs.get_mut("a").unwrap().landed(None)); assert!(!d.docs["a"].again && d.docs["a"].told.is_some());
+        let mut d = start(); put(&mut d, "long", "my "); assert!(d.save("a").is_none() && d.docs["a"].again); assert!(!fails(&mut d)); assert!(!d.docs["a"].again && d.docs["a"].told.is_some());
         // What is kept for the next start is the user's alone.
         let mut d = start(); put(&mut d, "three", "my "); assert_eq!(d.to_json()["files"][0]["raw"], "one\ntwo\nmy three\n");
         // Ctrl+S finds another text, and the two go together: it is saved after all.
@@ -886,6 +993,135 @@ mod tests {
         let mut d = open("one\ntwo\n"); typed(&mut d, "two\n"); writes(&mut d, "1", "two\n", "2\n", 1); assert_eq!(raw(&d), "two\none\ntwo\n"); d.read("a", disk("one\n2\n")); assert_eq!(raw(&d), "two\none\n2\n");
         // Other line ends on the disk are for the user to pick.
         let mut d = open("one\r\ntwo\r\n"); typed(&mut d, "my "); d.read("a", disk("one\ntwo\n")); assert!(d.docs["a"].clash.is_some());
+    }
+    /// The call failed.
+    fn fails(d: &mut Desk) -> bool { let d = d.docs.get_mut("a").unwrap(); let n = d.live.len(); d.settle(None, vec![End::Out; n]) }
+    /// As `writes`, but Claude isn't done with the call: `new` is what has come so far.
+    fn part(d: &mut Desk, id: &str, old: &str, new: &str) { d.docs.get_mut("a").unwrap().write(id, old.is_empty(), &(old.into(), new.into()), 999, false); }
+    fn redo(d: &mut Desk) -> bool { d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text.redo() }
+    fn state(d: &Desk) -> (String, bool, bool) { (raw(d), d.docs["a"].unsaved(), d.docs["a"].clash.is_some()) }
+    fn is(s: &str, unsaved: bool, clash: bool) -> (String, bool, bool) { (s.into(), unsaved, clash) }
+    #[test]
+    fn somebody_else_writes_the_file_while_claude_does() {
+        for mine in [false, true] {
+            let me = |s: &str| if mine { s.replace("four", "my four") } else { s.to_string() };
+            let mut d = open("one\ntwo\nthree\nfour\n"); if mine { put(&mut d, "four", "my "); }
+            part(&mut d, "1", "two\n", "2a\n2");
+            d.read("a", disk("zero\none\ntwo\nthree\nfour\n")); assert_eq!(state(&d), is(&me("zero\none\n2a\n2\nthree\nfour\n"), mine, false), "merged, and Claude's piece stays");
+            part(&mut d, "1", "two\n", "2a\n2b\n2"); assert_eq!(raw(&d), me("zero\none\n2a\n2b\n2\nthree\nfour\n"), "it is drawn on");
+            writes(&mut d, "1", "two\n", "2a\n2b\n2c\n", 999); d.read("a", disk("zero\none\n2a\n2b\n2c\nthree\nfour\n")); assert_eq!(state(&d), is(&me("zero\none\n2a\n2b\n2c\nthree\nfour\n"), mine, false));
+            assert_eq!(undo(&mut d), mine); assert_eq!(state(&d), is("zero\none\n2a\n2b\n2c\nthree\nfour\n", false, false));
+        }
+        // Written to its end, but it isn't in the file yet: told by the text. And it fails after that: the other's change stays.
+        let mut d = open("one\ntwo\n"); writes(&mut d, "1", "two\n", "2\n", 9); d.read("a", disk("zero\none\ntwo\n")); assert_eq!(raw(&d), "zero\none\n2\n"); fails(&mut d); assert_eq!(state(&d), is("zero\none\ntwo\n", false, false));
+        // What Claude replaces is gone: its piece goes, too.
+        let mut d = open("one\ntwo\n"); part(&mut d, "1", "two\n", "2"); d.read("a", disk("one\n")); assert_eq!(state(&d), is("one\n", false, false));
+    }
+    #[test]
+    fn two_calls_in_one_file() {
+        let start = || { let mut d = open("one\ntwo\nthree\nfour\n"); writes(&mut d, "1", "two\n", "2a\n2b\n", 999); writes(&mut d, "2", "four\n", "4a\n4b\n", 4); assert_eq!(state(&d), is("one\n2a\n2b\nthree\n4a\n4\n", false, false)); d };
+        // They land one after the other, at once, or the other way round.
+        let mut d = start(); d.read("a", disk("one\n2a\n2b\nthree\nfour\n")); assert_eq!(state(&d), is("one\n2a\n2b\nthree\n4a\n4\n", false, false)); writes(&mut d, "2", "four\n", "4a\n4b\n", 999); d.read("a", disk("one\n2a\n2b\nthree\n4a\n4b\n")); assert_eq!(state(&d), is("one\n2a\n2b\nthree\n4a\n4b\n", false, false)); assert!(!undo(&mut d));
+        let mut d = start(); d.read("a", disk("one\n2a\n2b\nthree\n4a\n4b\n")); assert_eq!(state(&d), is("one\n2a\n2b\nthree\n4a\n4b\n", false, false));
+        let mut d = start(); d.read("a", disk("one\ntwo\nthree\n4a\n4b\n")); assert_eq!(state(&d), is("one\n2a\n2b\nthree\n4a\n4b\n", false, false)); d.read("a", disk("one\n2a\n2b\nthree\n4a\n4b\n")); assert_eq!(state(&d), is("one\n2a\n2b\nthree\n4a\n4b\n", false, false));
+        // With the user's own text; Ctrl+S waits for both, and what is kept for the next start is theirs alone.
+        let mut d = start(); put(&mut d, "three", "my "); assert_eq!(d.to_json()["files"][0]["raw"], "one\ntwo\nmy three\nfour\n"); d.read("a", disk("one\n2a\n2b\nthree\nfour\n")); assert_eq!(state(&d), is("one\n2a\n2b\nmy three\n4a\n4\n", true, false)); assert!(d.save("a").is_none());
+        assert_eq!(d.to_json()["files"][0]["raw"], "one\n2a\n2b\nmy three\nfour\n");
+        d.read("a", disk("one\n2a\n2b\nthree\n4a\n4b\n")); assert_eq!(state(&d), is("one\n2a\n2b\nmy three\n4a\n4b\n", true, false)); assert!(d.save("a").is_some()); assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved());
+        // The second one changes what the first one wrote.
+        let mut d = open("one\ntwo\n"); writes(&mut d, "1", "two\n", "2a\n2b\n", 3); writes(&mut d, "2", "2b\n", "2c\n", 1); assert_eq!(raw(&d), "one\n2a\n2\n"); writes(&mut d, "2", "2b\n", "2c\n", 9); d.read("a", disk("one\n2a\n2b\n")); assert_eq!(state(&d), is("one\n2a\n2c\n", false, false)); d.read("a", disk("one\n2a\n2c\n")); assert_eq!(state(&d), is("one\n2a\n2c\n", false, false));
+    }
+    #[test]
+    fn ctrl_y_stays_while_claude_writes() {
+        for (at, all) in [("one", "my one\n2a\n2b\nthree\n"), ("three", "one\n2a\n2b\nmy three\n")] {
+            let mut d = open("one\ntwo\nthree\n"); put(&mut d, at, "my "); assert!(undo(&mut d));
+            writes(&mut d, "1", "two\n", "2a\n2b\n", 1); writes(&mut d, "1", "two\n", "2a\n2b\n", 4); assert!(redo(&mut d), "{at}"); writes(&mut d, "1", "two\n", "2a\n2b\n", 9); assert_eq!(raw(&d), all);
+            assert!(undo(&mut d)); d.read("a", disk("one\n2a\n2b\nthree\n")); assert!(!d.docs["a"].unsaved()); assert!(redo(&mut d)); assert_eq!(state(&d), is(all, true, false));
+        }
+        // A step inside what Claude replaced can't come again.
+        let mut d = open("one\ntwo\nthree\n"); put(&mut d, "wo", "x"); assert!(undo(&mut d)); writes(&mut d, "1", "two\n", "2a\n2b\n", 4); assert!(!redo(&mut d));
+    }
+    #[test]
+    fn a_call_that_fails_gives_the_undo_back() {
+        // Typed and saved, so Claude replaces the very words.
+        let start = || { let mut d = open("one\nt\nthree\nfour\nfive\n"); put(&mut d, "one", "my "); put(&mut d, "\nthree", "wo"); assert!(d.save("a").is_some()); let Read::Text(t) = disk("my one\ntwo\nthree\nfour\nfive\n") else { panic!() }; d.got(Got::Saved("a".into(), Saved::Done(t.hash))); writes(&mut d, "1", "two\n", "2a\n2b\n", 4); assert_eq!(state(&d), is("my one\n2a\n2\nthree\nfour\nfive\n", false, false)); d };
+        let mut d = start(); assert!(!undo(&mut d), "not while Claude's piece lies over it"); fails(&mut d); assert_eq!(state(&d), is("my one\ntwo\nthree\nfour\nfive\n", false, false));
+        assert!(undo(&mut d)); assert_eq!(raw(&d), "my one\nt\nthree\nfour\nfive\n"); assert!(undo(&mut d)); assert_eq!(raw(&d), "one\nt\nthree\nfour\nfive\n"); assert!(!undo(&mut d)); while redo(&mut d) {} assert_eq!(state(&d), is("my one\ntwo\nthree\nfour\nfive\n", false, false));
+        // Also with something typed meanwhile, above it and below, and the file changed by somebody else.
+        let mut d = start(); put(&mut d, "my", "oh "); put(&mut d, "three", "x"); writes(&mut d, "1", "two\n", "2a\n2b\n", 5); d.read("a", disk("my one\ntwo\nthree\nfour\n5\n")); fails(&mut d); assert_eq!(state(&d), is("oh my one\ntwo\nxthree\nfour\n5\n", true, false));
+        for s in ["oh my one\ntwo\nthree\nfour\n5\n", "my one\ntwo\nthree\nfour\n5\n", "my one\nt\nthree\nfour\n5\n", "one\nt\nthree\nfour\n5\n"] { assert!(undo(&mut d)); assert_eq!(raw(&d), s); } assert!(!undo(&mut d));
+        // It lands: what lies under it is gone for good.
+        let mut d = start(); d.read("a", disk("my one\n2a\n2b\nthree\nfour\nfive\n")); assert!(!undo(&mut d));
+    }
+    /// What was taken out right at Claude's place comes back on its own side of it.
+    #[test]
+    fn delete_and_backspace_where_claude_writes() {
+        for (back, end) in [(false, "one\n2a2b end\n"), (true, "one\n2a2b end\n")] {
+            let mut d = open("one\ntwo end\n"); writes(&mut d, "1", "two", "2a2b", 2);
+            { let t = &mut d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text; let p = editor::Pos { line: 1, byte: 2 }; t.select(p, p); if back { t.backspace(false); } else { t.delete(false); } }
+            writes(&mut d, "1", "two", "2a2b", 3); writes(&mut d, "1", "two", "2a2b", 4); assert_eq!(raw(&d), if back { "one\n22b end\n" } else { "one\n2a2bend\n" });
+            assert!(undo(&mut d)); assert_eq!(state(&d), is(end, false, false), "{back}"); fails(&mut d); assert_eq!(state(&d), is("one\ntwo end\n", false, false));
+        }
+    }
+    /// What the chats say ends a call, not the clock.
+    #[test]
+    fn a_call_goes_by_its_result() {
+        let call = |id: &str, state, new: Option<&str>| FileCall { id: id.into(), state, view: new.map(|n| Arc::new(crate::chat::LiveView { full: Some(Arc::new(("two\n".into(), n.into()))), ..Default::default() })) };
+        let hear = |d: &mut Desk, c: &[FileCall], newest: bool| d.docs.get_mut("a").unwrap().heard(c, &|_| newest);
+        let old = |d: &mut Desk, s: u64| for l in &mut d.docs.get_mut("a").unwrap().live { l.shut = Instant::now().checked_sub(Duration::from_secs(s)); };
+        let start = || { let mut d = open("one\ntwo\n"); part(&mut d, "1", "two\n", "2"); d };
+        // Open for as long as it takes (somebody has to say yes to it); a newer call of the message: all of its letters are in.
+        let mut d = start(); old(&mut d, 999); hear(&mut d, &[call("1", CallState::Open, None)], true); assert_eq!(state(&d), is("one\n2\n", false, false)); assert!(d.docs["a"].live[0].shut.is_none());
+        hear(&mut d, &[call("1", CallState::Open, Some("2a\n2b\n"))], false); assert_eq!(state(&d), is("one\n2a\n2b\n", false, false));
+        // Failed, or the turn was stopped: gone at once, and not put in again.
+        hear(&mut d, &[call("1", CallState::Failed, Some("2a\n2b\n"))], false); assert_eq!(state(&d), is("one\ntwo\n", false, false)); part(&mut d, "1", "two\n", "2"); assert_eq!(raw(&d), "one\ntwo\n");
+        // Good: it waits for the file, but not for ever; a chat that is gone says nothing.
+        for c in [vec![call("1", CallState::Done, Some("2a\n"))], vec![]] { let mut d = start(); hear(&mut d, &c, false); assert_eq!(d.docs["a"].live.len(), 1); old(&mut d, 5); hear(&mut d, &c, false); assert_eq!(d.docs["a"].live.len(), 1); old(&mut d, 16); hear(&mut d, &c, false); assert_eq!(state(&d), is("one\ntwo\n", false, false)); }
+        // A formatter had the file before the result came.
+        let mut d = start(); let c = [call("1", CallState::Done, Some("2a\n"))]; hear(&mut d, &c, false); d.read("a", disk("one\ntwo\nformatted\n")); old(&mut d, 4); hear(&mut d, &c, false); assert_eq!((state(&d), d.docs["a"].live.len()), (is("one\ntwo\nformatted\n", false, false), 0));
+    }
+    /// Two calls, the user typing, undoing and doing again, and somebody else, in any order: each lands or fails, and nothing else is left of it.
+    #[test]
+    fn two_calls_the_user_and_somebody_else_in_any_order() {
+        let mut seed = 9u64; let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+        let (mut whole, new) = (0, ["a1\na2\na3\n", "b1\nb2\n"]);
+        for _ in 0..600 {
+            let mut file: String = (0..14).map(|i| format!("line {i}.\n")).collect(); let old = ["line 3.\n", "line 8.\n"];
+            let mut d = open(&file); let mut far = [0, 0]; let other = rnd(20);
+            for n in 0..20 {
+                let i = rnd(2); far[i] += rnd(4); let (id, all) = (["1", "2"][i], new[i]); d.docs.get_mut("a").unwrap().write(id, false, &(old[i].into(), all.into()), far[i], true);
+                if n == other { file = file.replace("line 13.", "changed"); d.read("a", disk(&file)); }
+                let t = &mut d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text;
+                match rnd(6) { 0 | 1 => { let l = rnd(t.rows() - 3); let p = editor::Pos { line: l, byte: rnd(t.line(l).len() + 1) }; t.select(p, p); t.type_text("#"); } 2 => t.type_text("#"), 3 => { t.undo(); } 4 => { t.redo(); } _ => {} }
+            }
+            let first = rnd(2);
+            let clean = [first, 1 - first].into_iter().all(|i| {
+                let Some(at) = d.docs["a"].live.iter().position(|l| l.id == ["1", "2"][i]) else { return true };
+                if rnd(2) == 0 { file = file.replace(old[i], new[i]); d.read("a", disk(&file)); return true; }
+                let ends = (0..d.docs["a"].live.len()).map(|k| if k == at { End::Out } else { End::Stay }).collect(); d.docs.get_mut("a").unwrap().settle(None, ends)
+            });
+            if !clean { assert!(d.docs["a"].told.is_some()); continue; }
+            whole += 1;
+            assert!(d.docs["a"].clash.is_none() && d.docs["a"].live.is_empty()); assert_eq!(raw(&d).replace('#', ""), file); assert_eq!(d.docs["a"].unsaved(), raw(&d).contains('#'));
+            while undo(&mut d) { assert_eq!(raw(&d).replace('#', ""), file); } while redo(&mut d) { assert_eq!(raw(&d).replace('#', ""), file); }
+        }
+        assert!(whole > 250, "{whole}");
+    }
+    /// What the review of 03b861a found.
+    #[test]
+    fn what_the_second_review_found() {
+        // Everything replaced, Claude's place too: nothing more is typed into it, and both sides stay.
+        let start = || { let mut d = open("one\ntwo\nthree\n"); writes(&mut d, "1", "two\n", "a long new line\nb\n", 11); { let t = &mut d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text; t.select_all(); t.type_text("X"); } assert!(d.save("a").is_none()); writes(&mut d, "1", "two\n", "a long new line\nb\n", 13); assert_eq!(raw(&d), "X"); d };
+        let mut d = start(); d.read("a", disk("one\na long new line\nb\nthree\n")); assert_eq!(state(&d), is("X", true, true)); assert!(d.save("a").is_none());
+        let mut d = start(); fails(&mut d); assert_eq!(state(&d), is("X", true, false)); assert!(d.docs["a"].again && d.save("a").is_some());
+        // Taken back: Claude goes on where it was.
+        let mut d = start(); assert!(undo(&mut d)); writes(&mut d, "1", "two\n", "a long new line\nb\n", 99); assert_eq!(state(&d), is("one\na long new line\nb\nthree\n", false, false));
+        // The user's copy of a line isn't the line Claude means.
+        let mut d = open("one\ntwo\n"); typed(&mut d, "two\n"); { let t = &mut d.docs.get_mut("a").unwrap().ed.as_mut().unwrap().text; let p = |byte| editor::Pos { line: 2, byte }; t.select(p(0), p(3)); t.type_text("my 2wo"); } writes(&mut d, "1", "two\n", "2\n", 9); assert_eq!(raw(&d), "two\none\nmy 2wo\n"); d.read("a", disk("one\n2\n")); assert_eq!(state(&d), is("two\none\nmy 2wo\n", true, true));
+        // Lines at the end of a file without a last line end, and it fails: gone, also from what is kept.
+        let mut d = open("one\ntwo"); writes(&mut d, "1", "two", "two\nthree", 6); put(&mut d, "one", "my "); assert!(d.save("a").is_none()); assert_eq!(d.to_json()["files"][0]["raw"], "my one\ntwo"); fails(&mut d); assert_eq!(state(&d), is("my one\ntwo", true, false)); assert!(d.docs["a"].again && d.docs["a"].told.is_none());
+        // Typed and taken back is nothing typed.
+        let mut d = open("one\r\ntwo\r\n"); writes(&mut d, "1", "", "1\n2\n", 1); typed(&mut d, "x"); assert!(d.docs["a"].unsaved()); assert!(undo(&mut d)); assert!(!d.docs["a"].unsaved()); d.read("a", disk("1\n2\n")); assert_eq!(state(&d), is("1\n2\n", false, false));
     }
     /// Any typing of the user while Claude types, in any order: at the end both are there, and Ctrl+Z leads back to the file.
     #[test]
@@ -1119,7 +1355,7 @@ mod tests {
         let time = std::cell::Cell::new(0.0);
         let frame = |st: &mut CodeUi, l: &crate::chat::LiveView, events: Vec<egui::Event>| { time.set(time.get() + if events.is_empty() { 1.0 } else { 0.05 }); let input = egui::RawInput { time: Some(time.get()), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 400.0))), events, ..Default::default() }; let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", "C:\\demo", Some(l))); o.textures_delta.clear(); };
         let click = |st: &mut CodeUi, l: &crate::chat::LiveView, x: f32, y: f32| { let b = |pressed| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }; for e in [egui::Event::PointerMoved(egui::pos2(x, y)), b(true), b(false)] { frame(st, l, vec![e]); } };
-        let see = |st: &CodeUi| { let d = st.fake.as_ref().unwrap().1.lock().unwrap(); let e = d.docs[&k].ed.as_ref().unwrap(); (e.scroll[1], e.text.live.unwrap().line, e.text.dirty()) };
+        let see = |st: &CodeUi| { let d = st.fake.as_ref().unwrap().1.lock().unwrap(); let e = d.docs[&k].ed.as_ref().unwrap(); (e.scroll[1], e.text.mark(d.docs[&k].live[0].key).unwrap().line, e.text.dirty()) };
         let new = || CodeUi { fake: Some(("code".into(), Default::default())), ..Default::default() };
         let l = call("1", 80, "recent.rs");
         for way in ["wheel", "click", "type", "pick"] {

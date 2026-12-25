@@ -761,6 +761,12 @@ impl Backend {
         if changed || paths { self.poke(); }
     }
 
+    /// The calls that write a file, of all chats of the app: how each stands (`Chat::file_calls`). No IO.
+    pub fn file_calls(&self) -> Vec<crate::chat::FileCall> {
+        let chats: Vec<crate::chat::ChatRef> = self.chats.map.lock().unwrap().values().cloned().collect();
+        chats.iter().flat_map(|c| c.lock().unwrap().file_calls.clone()).collect()
+    }
+
     /// Refresh `live_code` from the running chats (no IO; each chat lock held only to copy its view). True when it changed,
     /// or when what the UI reads from the chats themselves did: the number of busy chats (the top bar's "Pause all · N") and each
     /// chat's first pending request (the home's needs-you card, `home::real_asks`).
