@@ -298,7 +298,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     // (A file picked before the chat's folder was known gets its full path here.)
     let cur = st.pick.get(chat).map(|p| full(p)).or(claude.clone());
     let cur_key = cur.as_deref().map(norm_path);
-    // The two texts of a clash need the room of the lists in a low pane; "Files" in the head brings the lists back until a file is picked.
+    // The two texts of a clash need the room of the lists in a low pane; "Files" in the head brings the lists back, until a file is picked or "Both texts" is clicked.
     let list_h = (area.height() * 0.35).clamp(80.0, 200.0);
     let tight = narrow && area.height() - list_h - 50.0 < 240.0 && cur_key.as_ref().and_then(|k| desk.docs.get(k)).and_then(|d| d.clash.as_ref()).is_some_and(|c| c.disk.is_some());
     if !tight { st.listed.remove(chat); }
@@ -378,11 +378,11 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         ui.painter().galley(egui::pos2(r.left() + 13.0, r.center().y - g.size().y / 2.0), g, OK);
         x = r.left() - 10.0;
     }
-    if over {
+    if tight {
         let r = egui::Rect::from_min_max(egui::pos2(right.left(), right.top() + 9.0), egui::pos2(x, right.top() + 39.0));
-        let b = ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)), |ui| button(ui, "Files", Btn::Normal, true)).inner;
+        let b = ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)), |ui| button(ui, if over { "Files" } else { "Both texts" }, Btn::Normal, true)).inner;
         x = b.rect.left() - 10.0;
-        if b.on_hover_text("Show the two lists of files again").clicked() { st.listed.insert(chat.into()); ui.ctx().request_repaint(); }
+        if b.on_hover_text(if over { "Show the two lists of files again" } else { "Your text and the file's, to pick one" }).clicked() { if over { st.listed.insert(chat.into()); } else { st.listed.remove(chat); } ui.ctx().request_repaint(); }
     }
     let head = ui.painter_at(egui::Rect::from_min_max(right.min, egui::pos2(x, body.top())));
     let (note, c) = match d.err.as_ref().or(d.told.as_ref()) { Some(e) => (e.clone(), BAD), None if d.ed.is_some() && !d.there && d.clash.is_none() => (GONE.to_string(), *DIM2), None => (String::new(), *DIM2) };
@@ -406,6 +406,8 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         let say = if live.as_deref().map(norm_path).as_ref() == Some(&k) && d.say.as_deref() == Some(GONE) { "Claude is writing this new file. It shows here as soon as it is on disk." } else { d.say.as_deref().unwrap_or("Opening…") };
         return words(ui, body, say);
     };
+    // (Under the lists there is no room for them: nobody picks blind.)
+    if tight && !over { return words(ui, body, "This file changed while you had unsaved text. “Both texts” shows them, to pick one."); }
     let (mut mine, mut settle, mut looked) = (body, None, false);
     if let Some(c) = &mut d.clash {
         // The user's text on the left, the file's on the right (in a narrow pane: above and below), each with its button above it.
@@ -415,7 +417,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         ui.painter_at(body).galley(egui::pos2(body.left() + 22.0, body.top() - 2.0), g, YOU);
         // (Nothing to pick: the user's text has all the room, and the lists stay.)
         if c.disk.is_none() { mine = both; } else {
-        let tall = body.width() < HALVES_W;
+        let tall = body.width() < HALVES_W && both.height() >= 170.0; // (lower: neither would show two lines)
         let halves = if tall { both.split_top_bottom_at_fraction(0.5) } else { both.split_left_right_at_x(both.center().x.round()) };
         for (i, h) in [halves.0, halves.1].into_iter().enumerate() {
             let r = egui::Rect::from_min_max(h.min + Vec2::new(22.0, 0.0), egui::pos2(h.right() - 14.0, h.top() + 34.0));
@@ -666,7 +668,8 @@ mod tests {
         for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
         let mut snap = Snapshot::default(); snap.code = Arc::new([("c".to_string(), demo_code("C:\\demo"))].into());
         let k = norm_path("C:\\demo\\src\\recent.rs"); let desk = |st: &CodeUi| st.fake.as_ref().unwrap().1.clone();
-        let mut frame = |st: &mut CodeUi, events: Vec<egui::Event>| { let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0))), events, ..Default::default() }; let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", "C:\\demo", None)); o.textures_delta.clear(); };
+        let high = std::cell::Cell::new(300.0f32);
+        let mut frame = |st: &mut CodeUi, events: Vec<egui::Event>| { let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, high.get()))), events, ..Default::default() }; let mut o = ctx.clone().run_ui(input, |ui| show(ui, &snap, st, "c", "C:\\demo", None)); o.textures_delta.clear(); };
         let mut click = |st: &mut CodeUi, x: f32, y: f32| { let (pos, b) = (egui::pos2(x, y), |pressed| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }); frame(st, vec![egui::Event::PointerMoved(pos)]); frame(st, vec![b(true)]); frame(st, vec![b(false)]); frame(st, vec![]); };
         let new = || CodeUi { fake: Some(("code-clash".into(), Default::default())), ..Default::default() };
         let settled = |st: &CodeUi| desk(st).lock().unwrap().docs[&k].clash.is_none();
@@ -676,7 +679,10 @@ mod tests {
         assert!(kept.first() == Some(&true) && kept.last() == Some(&false), "{kept:?}");
         let mut st = new(); click(&mut st, 5.0, 295.0); click(&mut st, 100.0, 24.0); assert!(!st.project.contains("c"), "the lists aren't there");
         assert!((0..60).any(|i| { click(&mut st, 395.0 - i as f32 * 6.0, 24.0); st.listed.contains("c") })); assert!(!settled(&st));
+        for y in (118..300).step_by(6) { click(&mut st, 350.0, y as f32); } assert!(!settled(&st), "no buttons without the texts"); assert!((0..60).any(|i| { click(&mut st, 395.0 - i as f32 * 6.0, 135.0 - 6.0); !st.listed.contains("c") }), "and back"); st.listed.insert("c".into());
         click(&mut st, 100.0, 87.0 - 30.0); assert!(st.listed.is_empty() && st.pick.contains_key("c"), "a file is picked, and the texts have the room again next time");
+        // Lower still: side by side, and both can be clicked into.
+        high.set(220.0); for x in [120.0, 330.0] { let mut st = new(); click(&mut st, 200.0, 5.0); assert!(st.pick.is_empty()); click(&mut st, x, 160.0); assert!(st.pick.contains_key("c") && !settled(&st), "{x}: a text is there"); } high.set(300.0);
         let mut st = new(); click(&mut st, 5.0, 295.0); desk(&st).lock().unwrap().read(&k, Read::No("Too big".into())); click(&mut st, 300.0, 24.0); assert!(st.project.contains("c"), "nothing to pick: the lists stay");
     }
     #[test]
