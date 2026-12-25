@@ -67,7 +67,7 @@ pub enum HostMsg {
 }
 
 /// One process in a chat's job. A field Windows didn't tell is empty or 0.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Proc {
     pub pid: u32,
     /// The number of the process that started it. Another one can have that number by now: then it started later (`started`).
@@ -78,6 +78,9 @@ pub struct Proc {
     #[serde(default)] pub name: String,
     /// Its command line, cut. Can hold secrets (an MCP server's key): never log or show it.
     #[serde(default)] pub cmd: String,
+}
+impl std::fmt::Debug for Proc {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} {} (started by {}, at {})", self.pid, self.name, self.parent, self.started) }
 }
 /// A host's answer: what ran in its chat's job at `at` (ms).
 #[derive(Debug, Clone, PartialEq)]
@@ -245,7 +248,7 @@ pub fn kill_direct(dir: &Path, id: &str, host_pid: u32) -> bool {
 }
 
 /// What runs in the chat's job now, on a short connection of its own (no attach). Blocks, `wait` at the longest for each of connecting and the answer.
-/// None = not known: the host is too old for the question, doesn't answer, or Windows didn't say. `info` must be a live host's (`host_alive`).
+/// None = not known: the host is too old for the question, doesn't answer, Windows didn't say, or `claude` isn't in its job (`job_assign` can fail). `info` must be a live host's (`host_alive`).
 pub fn ask_procs(info: &HostInfo, wait: Duration) -> Option<Procs> {
     let at = crate::util::now_ms();
     let s = connect(info, wait)?;
@@ -253,7 +256,7 @@ pub fn ask_procs(info: &HostInfo, wait: Duration) -> Option<Procs> {
     if !send_msg(&s, &ClientMsg::Procs) || !send_msg(&s, &ClientMsg::Ping) { return None; }
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line).ok()?;
-    match parse_host(&line) { Ok(HostMsg::Procs { claude_pid, list: Some(list) }) => Some(Procs { at, claude_pid, list }), _ => None }
+    match parse_host(&line) { Ok(HostMsg::Procs { claude_pid, list: Some(list) }) if list.iter().any(|p| p.pid == claude_pid) => Some(Procs { at, claude_pid, list }), _ => None }
 }
 
 /// Stop host `id` for good: `{kill}` on a direct connection, else (unreachable, or an older host) end it by pid,
@@ -761,14 +764,19 @@ pub(crate) fn resume_process(child: &std::process::Child) {
 /// Longest command line in a `Proc`.
 const CMD_KEPT: usize = 400;
 /// The processes in `job` now. None = Windows doesn't say (or there is no job). One it won't open is in the list with only its number.
+/// One that ended during the look can have started another just before: looked at again then.
 fn job_procs(job: usize) -> Option<Vec<Proc>> {
+    (0..10).find_map(|i| { if i > 0 { std::thread::sleep(Duration::from_millis(20)); } job_procs_now(job).transpose() })?.ok()
+}
+/// `job_procs`, one look. None = one ended during it. Err = Windows doesn't say.
+fn job_procs_now(job: usize) -> Result<Option<Vec<Proc>>, ()> {
     use windows_sys::Win32::{Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA}, System::{JobObjects::*, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}};
-    if job == 0 { return None; }
+    if job == 0 { return Err(()); }
     unsafe {
         // `JOBOBJECT_BASIC_PROCESS_ID_LIST`: two u32 (how many there are, how many are here), then the numbers.
         let mut ids = vec![0usize; 1 + 256];
         while QueryInformationJobObject(job as _, JobObjectBasicProcessIdList, ids.as_mut_ptr() as *mut _, std::mem::size_of_val(&ids[..]) as u32, std::ptr::null_mut()) == 0 {
-            if GetLastError() != ERROR_MORE_DATA || ids.len() > 1 << 16 { return None; }
+            if GetLastError() != ERROR_MORE_DATA || ids.len() > 1 << 16 { return Err(()); }
             ids = vec![0; ids.len() * 4];
         }
         let n = *(ids.as_ptr() as *const u32).add(1) as usize;
@@ -776,15 +784,16 @@ fn job_procs(job: usize) -> Option<Vec<Proc>> {
         for &pid in &ids[1..][..n.min(ids.len() - 1)] {
             let mut p = Proc { pid: pid as u32, ..Default::default() };
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
-            if h.is_null() { if GetLastError() != ERROR_INVALID_PARAMETER { out.push(p); } continue; } // (that error: it is gone)
+            if h.is_null() { if GetLastError() == ERROR_INVALID_PARAMETER { return Ok(None); } out.push(p); continue; } // (that error: it is gone)
             // Its number can be a stranger's by now.
             let mut ours = 0;
             let known = IsProcessInJob(h, job as _, &mut ours) != 0;
             if known { (p.parent, p.started, p.name, p.cmd) = (parent_of(h).unwrap_or(0), started_of(h).unwrap_or(0), image_of(h).unwrap_or_default(), command_line(h).unwrap_or_default()); }
             CloseHandle(h);
-            if !known || ours != 0 { out.push(p); }
+            if known && ours == 0 { return Ok(None); }
+            out.push(p);
         }
-        Some(out)
+        Ok(Some(out))
     }
 }
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -1230,6 +1239,7 @@ mod tests {
             assert_eq!(old.join().unwrap(), 3, "token, question, ping");
         }
         assert_eq!(job_procs(0), None);
+        assert!(!format!("{:?}", Proc { cmd: "x --key k1".into(), ..Default::default() }).contains("k1"));
         // A host that can't say, and one from before a field was there.
         assert_eq!(parse_host(r#"{"t":"procs","claude_pid":4}"#), Ok(HostMsg::Procs { claude_pid: 4, list: None }));
         assert_eq!(parse_host(r#"{"t":"procs","claude_pid":4,"list":[{"pid":4}]}"#), Ok(HostMsg::Procs { claude_pid: 4, list: Some(vec![Proc { pid: 4, ..Default::default() }]) }));
