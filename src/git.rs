@@ -566,6 +566,14 @@ fn untracked_files(dir: &str) -> Result<Vec<String>, String> {
     Ok(run(l, 60)?.split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
 }
 
+/// The files of the folder `dir` (paths from it), tracked or new, without the ignored ones and those that are gone from the disk. A repo in the repo is one entry
+/// ending in `/`. For the Code tab's tree.
+pub(crate) fn listing(dir: &str) -> Result<Vec<String>, String> {
+    let ask = |args: &[&str]| -> Result<Vec<String>, String> { let mut l = git(dir, true); l.args(["--no-optional-locks", "ls-files", "-z"]).args(args); Ok(run(l, 60)?.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()) };
+    let gone: std::collections::HashSet<String> = ask(&["--deleted"])?.into_iter().collect();
+    Ok(ask(&["--cached", "--others", "--exclude-standard"])?.into_iter().filter(|f| !gone.contains(f)).collect())
+}
+
 /// An untracked folder is one entry in `Status.files`: give the files in it that chats wrote (`touched`: project-relative) entries of their own,
 /// so they can be ticked without the rest. The folder's entry stays, for the other files, if there are any. Asks git only when there is such a file.
 pub fn split_folders(dir: &str, st: &mut Status, touched: &[String]) {

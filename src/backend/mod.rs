@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 mod board_ops;
 mod chats;
+pub mod files;
 mod gitops;
 mod misc;
 mod state;
