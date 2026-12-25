@@ -622,7 +622,7 @@ mod tests {
         // A partial clone that lacks something: git doesn't go and get it.
         remove_clean(&p).unwrap();
         lose_blob(&p, "a.txt");
-        assert!(clean_copy(&p).is_err());
+        let e = clean_copy(&p).unwrap_err(); assert!(e.contains("partial clone") && e.contains("git fetch --refetch --no-filter"), "{e}");
         nothing("a missing object");
         cleanup(&p);
     }
