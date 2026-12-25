@@ -899,12 +899,12 @@ fn ends_alike(x: &str, y: &str) -> (usize, usize) {
     while !x.is_char_boundary(x.len() - s) { s -= 1; }
     (p, s)
 }
-/// Between the texts `a` and `b` something changed in the lines `at` of `a`, or right beside them.
-pub fn changed_at(a: &str, b: &str, at: Range<usize>) -> bool {
+/// Between the texts `a` and `b` something changed in the lines `at` of `a`, or right beside them: how many lines more that made there.
+pub fn changed_at(a: &str, b: &str, at: Range<usize>) -> Option<i64> {
     let mut ids = HashMap::new();
     let mut n = |s| pieces(s).into_iter().map(|l| { let next = ids.len() as u32; *ids.entry(l.0).or_insert(next) }).collect::<Vec<u32>>();
     let (x, y) = (n(a), n(b));
-    hunks(&x, &y).iter().any(|h| h.0.start <= at.end && h.0.end >= at.start)
+    hunks(&x, &y).iter().filter(|h| h.0.start <= at.end && h.0.end >= at.start).map(|h| h.1.len() as i64 - h.0.len() as i64).reduce(|a, b| a + b)
 }
 /// By `mine` (`hunks` of `a` and `b`) a line went from right above the lines `at` to right below them, or up. It may as well be a copy of `at` that stands
 /// there now, and the real ones were changed: nobody can tell.

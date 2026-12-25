@@ -160,10 +160,14 @@ impl Doc {
         let mut was = base;
         self.live.iter().map(|l| {
             let there = if l.whole { l.new == now } else if l.new.contains(&l.old) {
-                // (What it replaces stands there still. A formatter may have had the rest: its letters count without the blanks between them, and once its
-                // result was good, any change right there. Before that it may still wait for the user's OK, and the change beside it is somebody else's.)
-                let times = |t: &str| { let bare = |s: &str| s.split_whitespace().collect::<String>(); bare(t).matches(&bare(&l.new)).count() };
-                was.find(&l.old).is_some_and(|i| { let n = |s: &str| s.matches('\n').count(); let from = n(&was[..i]); editor::changed_at(&was, &now, from..from + n(l.old.trim_end_matches('\n')) + 1) }) && (l.ok || times(&now) > times(&was))
+                // (What it replaces stands there still. A formatter may have had the rest: its letters count without the blanks between them, or as many lines
+                // more right there, and once its result was good, any change there. Before that it may still wait for the user's OK, and then a line changed
+                // beside it is somebody else's.)
+                let bare = |s: &str| s.split_whitespace().collect::<String>();
+                let times = |t: &str| if bare(&l.new) == bare(&l.old) { t.matches(&l.new).count() } else { bare(t).matches(&bare(&l.new)).count() };
+                let lines = |s: &str| s.matches('\n').count() as i64;
+                was.find(&l.old).and_then(|i| { let from = lines(&was[..i]) as usize; editor::changed_at(&was, &now, from..from + lines(l.old.trim_end_matches('\n')) as usize + 1) })
+                    .is_some_and(|more| l.ok || times(&now) > times(&was) || (more != 0 && more == lines(&l.new) - lines(&l.old)))
             } else { now.contains(&l.new) && !now.contains(&l.old) };
             if l.done { if let Some(t) = l.full(&was) { was = t; } }
             if l.done && there { End::In } else { End::Stay }
@@ -1101,6 +1105,18 @@ mod tests {
         }
         // Its result was good, and a formatter left nothing of its letters: any change there is it.
         let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", "foo\n", "foo\n'bar'\n", 99); d.docs.get_mut("a").unwrap().live[0].ok = true; d.read("a", disk("a\nfoo\n\"bar\"\nz\n")); assert_eq!(state(&d), is("a\nfoo\n\"bar\"\nz\n", false, false)); assert!(d.docs["a"].live.is_empty());
+    }
+    /// Read before anybody knows how the call ended, and not just as Claude wrote it: its code still doesn't show twice.
+    #[test]
+    fn a_landing_is_seen_before_its_result() {
+        let bad: Vec<_> = [("foo\n", "foo\n\n", "a\nfoo\n\nZ\n"), ("foo", "    foo", "a\n    foo\nZ\n"), ("foo\n", "foo\n'bar'\n", "a\nfoo\n\"bar\"\nz\n")].into_iter().filter_map(|(old, new, now)| {
+            let mut d = open("a\nfoo\nz\n"); writes(&mut d, "1", old, new, 99); d.read("a", disk(now)); (state(&d) != is(now, false, false) || !d.docs["a"].live.is_empty()).then(|| raw(&d))
+        }).collect(); assert!(bad.is_empty(), "{bad:?}");
+    }
+    #[test]
+    fn a_later_call_changed_what_the_first_one_wrote() {
+        let mut d = open("foo\nmid\nend\n"); writes(&mut d, "1", "foo\n", "foo\nbar\n", 99); writes(&mut d, "2", "bar\n", "baz\n", 99);
+        d.read("a", disk("foo\nbaz\nmid\nEND\n")); assert_eq!(state(&d), is("foo\nbaz\nmid\nEND\n", false, false)); assert!(d.docs["a"].live.is_empty());
     }
     #[test]
     fn a_call_on_top_of_another_lands_with_somebody_elses_change() {
