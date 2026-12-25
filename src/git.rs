@@ -461,7 +461,8 @@ impl Seen {
                     // (New rules in a folder looked at before: what git said about the folders in it may not hold.)
                     if self.rules.insert(e.path(), s) != Some(s) { self.asked.retain(|p, _| !p.starts_with(d) || p == d); }
                 }
-                // (Git goes through a junction as through a folder, but not through a symbolic link: one to another PC is left alone.)
+                // (Git goes through a junction as through a folder, but not through a symbolic link: one to another PC is left alone. No test has such a
+                // link: Windows lets only an administrator make one, or a PC in developer mode.)
                 if t.is_symlink() {
                     let Ok(to) = std::fs::read_link(e.path()) else { continue };
                     match away(d, &crate::trust::plain(&to).to_string_lossy(), d) { Some(to) => if is_junction(&e.path()) { l.out.push((e.path(), to)); }, None => if e.path().is_dir() { l.subs.push(e.path()); } }
@@ -831,8 +832,9 @@ fn unstage(dir: &str, names: &[&str]) -> Result<(), String> {
 pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> Result<String, String> {
     if paths.is_empty() { return Err("No files picked".into()); }
     let repo = locate(dir).ok_or("git couldn't read the folder's state")?;
-    let mut t = git(dir, true); t.args(["rev-parse", "--show-toplevel"]);
-    let top = run(t, 10)?.trim().to_string();
+    // (Its names count from the root git works in, which isn't always one that a git started there finds the repo from: `Top.named`.)
+    let at = Path::new(dir);
+    let Top { root: top, named: gd, .. } = root_git_takes(at, top_of(at)?.ok_or("git couldn't read the folder's state")?)?;
     // Not `commit --only`: that takes what is on disk under each name, so a file taken out of git (`rm --cached`) or a renamed one's old name
     // would come back. A copy of the index without what is staged of the others; the real one stays as it is if the commit is refused.
     // Locked all the while: a commit made in between by another chat would be undone by this one.
@@ -855,7 +857,7 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
         gone.extend(old);
     }
     if gone.is_empty() && there.is_empty() && staged.is_empty() { return Err("None of the ticked files has changes any more".into()); }
-    let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = git_led_loud(Path::new(&top)); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
+    let step = |index: &OwnIndex, args: &[&str], stdin: Option<String>, secs: u64| { let mut c = told(git_led_loud(&top), &top, gd.as_deref()); c.env("GIT_INDEX_FILE", &index.0).args(args); run_in(c, stdin, secs) };
     let list = |names: &[&str]| Some(names.iter().map(|n| format!("{n}\0")).collect::<String>());
     const RESET: [&str; 4] = ["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"];
     let stage = |index: &OwnIndex| -> Result<(), String> {
@@ -873,7 +875,7 @@ pub fn commit_paths(dir: &str, msg: &str, paths: &[String], out: &[String]) -> R
             let kept: std::collections::HashSet<&str> = kept.split('\0').filter_map(|r| r.split_once('\t')).map(|r| r.1).collect();
             let lost: std::collections::HashSet<&str> = staged.iter().copied().filter(|f| !kept.contains(f)).collect();
             if !lost.is_empty() {
-                let mut a = git_led(Path::new(&top)); a.args(LIST);
+                let mut a = git_in(&top, gd.as_deref()); a.args(LIST);
                 let back: String = run(a, 60)?.split_terminator('\0').filter(|r| r.split_once('\t').is_some_and(|r| lost.contains(r.1))).map(|r| format!("{r}\0")).collect();
                 step(&index, &["update-index", "-z", "--index-info"], Some(back), 60)?;
             }
@@ -1705,6 +1707,11 @@ mod tests {
         let up = base.join("up/.git/config"); let was = std::fs::read(&up).unwrap(); std::fs::write(&up, "[[ not a config\n").unwrap(); assert!(far(&q).is_ok(), "{:?}", far(&q)); std::fs::write(&up, was).unwrap();
         by_hand(&q, &["commit", "-qm", "lib"]); put(&other, "f", "4\n"); commit_tracked(&slash(&q), "all", &[], &[]).unwrap();
         let o = Command::new("git").arg("-C").arg(&q).args(["show", "HEAD:f"]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "4"); assert!(!base.join("up/.git/index").exists());
+        // And one of the ticked files only: what is staged beside them stays staged.
+        put(&other, "f", "5\n"); put(&other, "g", "1\n"); by_hand(&q, &["add", "-A"]); put(&other, "h", "1\n"); put(&other, "f", "6\n");
+        commit_paths(&slash(&q), "some", &["f".into(), "h".into()], &["g".into()]).unwrap();
+        let o = Command::new("git").arg("-C").arg(&q).args(["show", "--name-only", "--format=%s", "HEAD"]).output().unwrap(); assert_eq!(String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>(), ["some", "f", "h"]);
+        let left = st(&slash(&q)); assert!(left.files == ["g"] && left.added == 1 && !base.join("up/.git/index").exists(), "{left:?}");
         fine("removed");
         // Git gave no answer: that isn't a yes, and no file is named.
         let s = nested("got"); by_hand(&s, &["config", "include.path", "more"]); PROGRAM.set(Some("no-such-git".into())); let f = far(&dir); PROGRAM.set(None); assert!(f.is_err_and(|f| f.file.is_empty() && f.why == NO_ANSWER)); gone("got");
