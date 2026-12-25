@@ -157,7 +157,7 @@ impl Backend {
     pub fn trust_folder(&self, project: &str, folder: &str) {
         if PASSIVE.load(Ordering::Relaxed) { return; }
         let (me, p, f) = (self.arc(), project.to_string(), folder.to_string());
-        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); FAR.lock().unwrap().1.retain(|d, _| !std::path::Path::new(d).starts_with(&p)); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
+        std::thread::spawn(move || match crate::trust::grant(&f) { Ok(()) => { git::look_again(); far_again(&p); me.git_repos.lock().unwrap().remove(&p); me.git_refresh(&p); me.wake(); } Err(e) => me.toast(e, true) });
     }
 
     /// Is `st`, from the snapshot a pane draws, the last status read? The snapshot is made a moment after it.
@@ -409,6 +409,11 @@ fn locks_left(p: &std::path::Path, since: std::time::SystemTime) -> Option<Strin
 }
 fn push_at(project: &str) -> StopAt { PUSHES.lock().unwrap().get(project).map_or(StopAt::Before, |s| s.at()) }
 
+/// The next look at `project` and the worktrees in it comes at once. What was found stands until then: another step's check still waits for its own yes, and its notice stays where it is.
+fn far_again(project: &str) {
+    let Some(old) = Instant::now().checked_sub(FAR_EVERY) else { return };
+    for (_, a) in FAR.lock().unwrap().1.iter_mut().filter(|(d, _)| std::path::Path::new(d).starts_with(project)) { a.1 = old; }
+}
 /// Look now whether something keeps git off in `folder`, a trusted project or the worktree of a step in one, and keep the answer for `Backend::git_far`:
 /// what, or None. It waits for git: not on the state thread.
 pub(super) fn git_far_now(folder: &str) -> Option<git::Far> {
@@ -416,6 +421,9 @@ pub(super) fn git_far_now(folder: &str) -> Option<git::Far> {
     // (The `.git` file of a worktree can be another one by now, and that one nobody trusts.)
     let r = if crate::trust::check(dir).is_err() { Ok(crate::trust::asks(dir).then(|| git::Far::say(format!("Git is off in {folder}: its .git file doesn't lead to this project's repo any more")))) }
         else { match git::far(dir) { Ok(()) => Ok(None), Err(f) if f.file.is_empty() => Err(()), Err(f) => Ok(Some(f.alone())) } };
+    // (A repo that a junction in here leads to lies somewhere else, in the project say: a yes would count for that place, not for this copy. So none is offered.)
+    let real = |p: &std::path::Path| fs::canonicalize(p).ok();
+    let r = r.map(|f| f.map(|mut f| { if !f.repo.is_empty() && !real(std::path::Path::new(&f.repo)).zip(real(dir)).is_some_and(|(r, d)| r.starts_with(d)) { f.repo.clear(); } f }));
     let mut g = FAR.lock().unwrap();
     // (One that couldn't be told holds nothing that wasn't held.)
     let far = r.unwrap_or_else(|_| g.1.get(folder).and_then(|a| a.0.clone()));

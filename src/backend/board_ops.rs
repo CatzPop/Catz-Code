@@ -2682,6 +2682,14 @@ mod tests {
             let got = d.join("got"); fs::create_dir(&got).unwrap(); crate::git::by_hand(&got, &["init", "-q"]);
             let c = got.join(".git/config"); fs::write(&c, fs::read_to_string(&c).unwrap() + "[include]\n\tpath = //./C:/nowhere\n").unwrap();
         }
+        // (A junction to another copy: a yes would count for that one.)
+        let (got, kept) = (trees[1].join("got"), trees[1].join("kept")); fs::rename(&got, &kept).unwrap();
+        let other = home.join("elsewhere"); fs::create_dir(&other).unwrap(); crate::git::by_hand(&other, &["init", "-q"]); fs::copy(kept.join(".git/config"), other.join(".git/config")).unwrap();
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&got).arg(&other).output().unwrap().status.success());
+        fs::rename(&kept, home.join("kept")).unwrap(); crate::git::look_again();
+        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).is_some_and(|f| f.file.contains(r"board-2\got") && f.repo.is_empty()), "no yes for a place outside the worktree");
+        fs::remove_dir(&got).unwrap(); fs::rename(home.join("kept"), &got).unwrap(); crate::git::look_again();
+        assert!(gitops::git_far_now(&trees[1].to_string_lossy()).is_some_and(|f| std::path::Path::new(&f.repo) == got), "its own copy is offered");
         let mut all = load_projects(); all.push(Project { name: "nas".into(), path: nas.clone() }); save_projects(&all).unwrap();
         let nas_ran = || [1, 2].map(|n| np.join(format!(".worktrees/ran{n}.txt")).exists());
         let repo_of = |id: u32| b.snapshot.read().unwrap().board_auto.trust_waits.get(&nas).and_then(|w| w.get(&id)?.clone()).map(|f| f.repo).filter(|r| !r.is_empty());
@@ -2692,7 +2700,7 @@ mod tests {
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(nas_ran() == [false; 2] && [1, 2].iter().all(|id| repo_of(*id).is_some()), "a yes to the project's copy is none to a worktree's");
         b.trust_folder(&nas, &repo_of(1).unwrap());
-        until("its check runs after the click", &|| nas_ran()[0]);
+        until("its check runs after the click", &|| { assert!(repo_of(2).is_some(), "the other step's notice went away"); nas_ran()[0] });
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(!nas_ran()[1] && repo_of(1).is_none() && repo_of(2).is_some(), "the other step's copy waits for its own yes");
         b.trust_folder(&nas, &repo_of(2).unwrap());

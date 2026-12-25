@@ -64,6 +64,24 @@ fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a step's worktree is about to be made (`wt`, not there yet): a yes given in an earlier one of that place was about what lay there then. Err = it may still count: make none.
+pub(crate) fn forget_in(wt: &Path) -> Result<(), String> {
+    // (With no folder yet, by the real path of the nearest one above.)
+    let Some((up, real)) = wt.ancestors().find_map(|a| Some((a, std::fs::canonicalize(a).ok()?))) else { return Ok(()) };
+    let real = wt.strip_prefix(up).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(|| real.clone(), |r| real.join(r));
+    #[cfg(test)] if std::env::var_os("CATZ_GATE_HOME").is_none() { tests::TRUSTED.with_borrow_mut(|t| if let Some(t) = t { t.retain(|d| !lies_in(d, &real)); }); return Ok(()); }
+    if crate::backend::PASSIVE.load(std::sync::atomic::Ordering::Relaxed) { return Ok(()); }
+    forget_under(&file(), &mut LIST.lock().unwrap_or_else(|e| e.into_inner()), &real)
+}
+fn lies_in(d: &Path, real: &Path) -> bool { let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase()); low(d).starts_with(low(real)) }
+fn forget_under(file: &Path, known: &mut List, real: &Path) -> Result<(), String> {
+    let cut = |l: &mut Vec<PathBuf>| { let n = l.len(); l.retain(|d| !lies_in(d, real)); l.len() != n };
+    // (A damaged file trusts nothing, and stays as it is.)
+    if let Some(Some(mut l)) = saved(file, crate::util::LOAD_TRIES)? { if cut(&mut l) { write(file, &l)?; } }
+    if let Some(l) = &mut known.dirs { cut(l); }
+    Ok(())
+}
+
 /// May git run in `dir`? Yes in a trusted folder and in the folders in it, but not in a repo of its own in there, unless that is a worktree git made for
 /// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
 pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
@@ -183,6 +201,37 @@ pub(crate) mod tests {
         assert_eq!(read(true), (None, false), "no telling what was listed: no other project is saved now");
         assert!(!file.exists());
         std::fs::write(&projects, "{}").unwrap(); assert_eq!(read(false), (Some(vec![]), true), "a list of nothing");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A step's worktree is made anew in the same place: what was trusted in the one before isn't in this one. The project's own copy, and a neighbour whose name only begins the same, stay.
+    #[test]
+    fn a_new_worktree_starts_without_the_old_ones_yes() {
+        use crate::{git::by_hand, worktree};
+        let d = folder("again"); let p = plain(&d).join("p"); std::fs::create_dir(&p).unwrap(); std::fs::write(p.join("a"), "a").unwrap();
+        by_hand(&p, &["init", "-q", "-b", "main"]); by_hand(&p, &["add", "."]); by_hand(&p, &["commit", "-qm", "x"]);
+        only(&[&p]);
+        let (one, ten) = (worktree::create(&p, 1).unwrap(), worktree::create(&p, 10).unwrap());
+        let got = [p.join("got"), one.join("got"), ten.join("got")]; for g in &got { std::fs::create_dir(g).unwrap(); }
+        only(&[&p, &got[0], &got[1], &got[2]]);
+        worktree::create(&p, 1).unwrap(); assert!(granted(&got[1]), "the same worktree, used again");
+        for back in [false, true] {
+            only(&[&p, &got[0], &got[1], &got[2]]);
+            if back { by_hand(&one, &["commit", "-q", "--allow-empty", "-m", "own"]); }
+            std::fs::remove_dir_all(&one).unwrap(); by_hand(&p, &["worktree", "prune"]);
+            // (`own_again` makes it for the branch that is still there.)
+            if back { worktree::own_again(&p, 1).unwrap().unwrap(); } else { by_hand(&p, &["branch", "-D", "board/1"]); worktree::create(&p, 1).unwrap(); }
+            std::fs::create_dir(&got[1]).unwrap();
+            assert_eq!([0, 1, 2].map(|i| granted(&got[i])), [true, false, true], "back: {back}");
+        }
+        // In the file, too; one that can't be read now is an error, and a damaged one is left alone.
+        let (file, mut known) = (d.join("trusted-folders.json"), List { dirs: Some(vec![]), saved: true });
+        for g in [&p, &got[1]] { grant_in(&file, &mut known, &g.to_string_lossy()).unwrap(); }
+        let one = std::fs::canonicalize(&one).unwrap();
+        let held = crate::util::hold_locked(&file); assert!(forget_under(&file, &mut known, &one).is_err()); drop(held);
+        forget_under(&file, &mut known, &one).unwrap();
+        let left = Some(vec![std::fs::canonicalize(&p).unwrap()]); assert!(known.dirs == left && saved(&file, 1) == Ok(Some(left)));
+        std::fs::write(&file, "{ damaged").unwrap(); forget_under(&file, &mut known, &one).unwrap(); assert_eq!(std::fs::read(&file).unwrap(), b"{ damaged");
         let _ = std::fs::remove_dir_all(&d);
     }
 

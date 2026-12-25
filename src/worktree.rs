@@ -138,6 +138,7 @@ pub fn own_again(project: &Path, step: u32) -> Result<Option<PathBuf>, String> {
     let (branch, wt) = (branch_name(step), dir(project, step));
     let _ = git(project, &["worktree", "prune"]);
     // (Not `-f`: git refuses a branch that is checked out somewhere else, a worktree that was moved say.)
+    crate::trust::forget_in(&wt)?;
     let add = ["worktree", "add", &wt.to_string_lossy(), &branch];
     match git(project, &add) {
         Ok((true, ..)) => Ok(Some(wt)),
@@ -166,6 +167,7 @@ pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
     if branch_exists(project, &branch)? { return Err(format!("branch {branch} already exists without a worktree; remove or rename it first")); }
     exclude_worktrees(project)?;
     let _ = git(project, &["worktree", "prune"]);
+    crate::trust::forget_in(&wt)?;
     let add = ["worktree", "add", "-b", &branch, &wt.to_string_lossy(), "HEAD"];
     match git(project, &add) {
         Ok((true, ..)) => Ok(wt),
