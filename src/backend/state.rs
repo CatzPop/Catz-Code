@@ -660,6 +660,9 @@ impl Backend {
         let mut prof = Prof::new();
         let (mut n_read, mut n_changed) = (0usize, 0usize);
         let snap = self.snapshot.read().unwrap().clone();
+        // The builds in this PC's build queue: only a chat that works, or waits for what it started, can have one.
+        if crate::buildq::tick(snap.sessions.iter().any(|s| s.live && matches!(crate::home_layout::status_of(s), crate::home_layout::Status::Work | crate::home_layout::Status::Wait))) { self.wake(); }
+        prof.mark("buildq");
         let now = now_ms();
         let mut ids: Vec<(&String, f64, bool)> = snap.sessions.iter().filter(|s| s.live || s.last_ts > now - 6.0 * 3600e3).map(|s| (&s.session_id, s.last_ts.max(s.started_at), s.live)).collect();
         ids.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1304,6 +1307,7 @@ impl Backend {
         }).collect();
         prof.mark("chat_topics");
         let last_action: HashMap<String, String> = out.iter().filter_map(|s| last_action_line(console.get(&s.session_id).map(|v| v.as_slice()), s.last_activity.as_deref()).map(|l| (s.session_id.clone(), l))).collect();
+        crate::buildq::set_acts(out.iter().filter(|s| s.live && s.level == Level::Busy).map(|s| (s.session_id.clone(), crate::buildq::act_word(s.last_activity.as_deref().unwrap_or("")))).collect());
         let (changes_sig, changes) = { let c = self.changes_out.lock().unwrap(); (c.0, c.1.clone()) };
         let (git_sig, git) = { let c = self.git_out.lock().unwrap(); (c.0, c.1.clone()) };
         prof.mark("last_action");

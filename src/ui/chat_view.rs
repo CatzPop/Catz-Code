@@ -371,6 +371,9 @@ impl Ui {
         }
     }
 
+    /// Show the chat's tab `t` in the pane that has the chat, in place of the feed (asked for outside that pane).
+    pub fn show_tab_of(&mut self, id: &str, t: crate::home_layout::Tab) { if let Some(i) = self.panes.find(&Sel::Session(id.to_string())) { self.chat_tab.insert(i, t); } }
+
     /// Show the chat's tab `t` in the pane being drawn, in place of the feed; a copy of that tab pulled out earlier comes back with it.
     fn show_tab_here(&mut self, id: &str, t: crate::home_layout::Tab) {
         self.chat_tab.insert(self.cur_pane, t);

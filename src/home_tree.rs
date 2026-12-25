@@ -238,6 +238,19 @@ pub fn row_wait(c: &ChatBox) -> (String, Color32) {
     (row_wait_text(c), col)
 }
 
+/// The word for what a chat does right now (`buildq::Said::word`), None for a chat that doesn't work.
+fn row_does(c: &ChatBox, said: &crate::buildq::Said, st: &HomeState) -> Option<String> {
+    if c.failed || c.closed { return None; }
+    said.word(&c.id, c.status, st.code_live.get(&c.id).is_some_and(|l| matches!(l.name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit")))
+}
+
+/// A click on a chat's row opens it; one whose build runs opens on its Console tab, where the build's output is.
+fn chat_click(layout: &Layout, c: &ChatBox, said: &crate::buildq::Said, st: &HomeState) -> Option<HomeAction> {
+    if row_does(c, said, st).is_none() || !said.build(&c.id).is_some_and(|b| b.runs()) { return layout.action_for(&Hit::Chat(c.id.clone())); }
+    crate::buildq::ask_output(&c.id);
+    Some(HomeAction::OpenChat(c.id.clone()))
+}
+
 /// Hover text of a sidebar chat row: all the facts the 19 px row has no room for.
 pub fn row_tip(c: &ChatBox) -> String {
     let mut v = vec![c.title.clone()];
@@ -425,6 +438,7 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
     let side = !status_mode;
     let k = layout.k();
     let mut animate = false;
+    let said = crate::buildq::now();
 
     if let Some(id) = st.scroll_to.take() { if let Some(c) = layout.chat(&id) { ui.scroll_to_rect(rr(c.rect).expand2(vec2(0.0, 24.0)), None); } }
 
@@ -617,21 +631,24 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             // measured first, so a narrow row drops the right things: the odd model, then the number, before the name (kept to ~90 px) and the wait words (~40 px) get cut
             let small = FontId::proportional(10.0 * k);
             let small_w = |t: &str| if t.is_empty() { 0.0 } else { p.layout_no_wrap(t.to_string(), small.clone(), *DIM).size().x };
-            let (wait, wc) = row_wait(cb);
+            // (a chat that waits for its own build: the build's word says it better)
+            let (wait, wc) = if cb.status == Status::Wait && row_does(cb, &said, st).is_some() { (String::new(), *DIM) } else { row_wait(cb) };
             let wait_full = small_w(&wait);
             let wait_min = if wait.is_empty() { 0.0 } else { wait_full.min(40.0 * k) + 7.0 * k };
             let title_font = FontId::proportional(12.0 * k);
             let title_w = p.layout_no_wrap(cb.title.clone(), title_font.clone(), *TEXT).size().x;
             let name_min = title_w.min(90.0 * k);
             let spend_only = cb.spend.as_deref().map(|s| s.strip_suffix(" tokens").unwrap_or(s).to_string()).unwrap_or_default();
-            let nums = [row_spend(cb), spend_only, String::new()];
+            // what a working chat does ("writing", "building 41%") stands where the others have their model and spend (its hover has those)
+            let does = row_does(cb, &said, st);
+            let nums = match &does { Some(w) => [w.clone(), w.clone(), String::new()], None => [row_spend(cb), spend_only, String::new()] };
             let num_w = |t: &str| if t.is_empty() { 0.0 } else { small_w(t) + 6.0 * k };
             let new_font = semibold(10.0 * k);
             let new_w = if cb.unseen { p.layout_no_wrap("new".into(), new_font.clone(), OK).size().x + 7.0 * k } else { 0.0 };
             let files_w = [false, true].map(|short| if cb.changed > 0 { small_w(&files_word(cb.changed, short)) + 7.0 * k } else { 0.0 });
             let wait_whole = if wait.is_empty() { 0.0 } else { wait_full + 7.0 * k };
             let (files_short, n) = chat_fit(right - nx, title_w, name_min, new_w + if cb.credit { 14.0 * k } else { 0.0 }, files_w, [num_w(&nums[0]), num_w(&nums[1]), 0.0], [wait_whole, wait_min]);
-            if !nums[n].is_empty() { right -= rline(&p, right, cy, &nums[n], small.clone(), alpha(*DIM, 0.85), 100.0 * k) + 6.0 * k; }
+            if !nums[n].is_empty() { right -= rline(&p, right, cy, &nums[n], small.clone(), if does.is_some() && !said.build(&cb.id).is_some_and(|b| !b.runs()) { BUSY } else { alpha(*DIM, 0.85) }, 100.0 * k) + 6.0 * k; }
             // files this chat changed that aren't committed yet ("3 files", on a tight row "3"; the row's hover says it in full)
             if cb.changed > 0 { right -= rline(&p, right, cy, &files_word(cb.changed, files_short), small.clone(), *DIM, 100.0 * k) + 7.0 * k; }
             if cb.credit {
@@ -691,8 +708,8 @@ pub fn show(ui: &mut Ui, layout: &Layout, st: &mut HomeState) -> Vec<HomeAction>
             let sub_right = right - if cb.del.is_some() || cb.close.is_some() { DEL_W + 6.0 } else { 0.0 };
             if !sub.is_empty() && !one { line(&p, r.min.x + 34.0, r.max.y - 12.0, &sub, FontId::proportional(10.0), if cb.failed || !cb.wait.is_empty() { alpha(c, 0.85) } else { alpha(*DIM, 0.8) }, (sub_right - r.min.x - 34.0).max(20.0)); }
         }
-        let rsp = if side { rsp.on_hover_text(row_tip(cb)) } else { rsp };
-        if rsp.clicked() { if let Some(a) = layout.action_for(&Hit::Chat(cb.id.clone())) { out.push(a); } }
+        let rsp = if side { rsp.on_hover_text(match said.build(&cb.id).filter(|_| row_does(cb, &said, st).is_some()) { Some(b) => format!("{}\n{}", row_tip(cb), b.tip(crate::util::now_ms())), None => row_tip(cb) }) } else { rsp };
+        if rsp.clicked() { out.extend(chat_click(layout, cb, &said, st)); }
         rsp.context_menu(|ui| {
             if ui.button("Open beside").on_hover_text("Open this chat in the second pane, next to what is open").clicked() { out.push(HomeAction::OpenBeside(cb.id.clone())); ui.close(); }
             if !cb.cwd.is_empty() && ui.button("Open folder").clicked() { out.push(HomeAction::OpenFolder(cb.cwd.clone())); ui.close(); }
@@ -1035,6 +1052,30 @@ mod tests {
             let layout = build_dims(&snap, &asks, &st, 1400.0, 0.0, &Dims { scale, width });
             let mut fo = ctx.run_ui(egui::RawInput::default(), |ui| { assert!(show(ui, &layout, &mut st).is_empty()); }); fo.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn working_rows_say_what_the_chat_does() {
+        let (snap, asks) = crate::home_demo::demo_by_name("home").unwrap();
+        let mut st = HomeState::default();
+        let l = build(&snap, &asks, &st, 1400.0, 0.0);
+        let said = crate::buildq::Said::default();
+        let chat = |name: &str| l.chats.iter().find(|c| c.title == name).unwrap();
+        for (name, w) in [("Erosion pass", Some("building 41%")), ("Patrol + chase", Some("2nd in line")), ("Wall jump", Some("testing")), ("HUD bars", Some("writing")), ("Adaptive music", Some("reading")), ("Cave noise", None), ("Biome map", None), ("Alert rules", None)] {
+            assert_eq!(row_does(chat(name), &said, &st).as_deref(), w, "{name}");
+        }
+        let live = |name: &str| std::sync::Arc::new(std::collections::HashMap::from([(chat("Adaptive music").id.clone(), crate::chat::LiveView { name: name.into(), ..Default::default() })]));
+        st.code_live = live("Edit");
+        assert_eq!(row_does(chat("Adaptive music"), &said, &st).as_deref(), Some("writing"), "before its log has it");
+        st.code_live = live("Bash");
+        assert_eq!(row_does(chat("Adaptive music"), &said, &st).as_deref(), Some("reading"));
+        // only a build that runs has output to open
+        let _ = crate::buildq::take_output();
+        for name in ["Patrol + chase", "Wall jump"] { assert_eq!(chat_click(&l, chat(name), &said, &st), Some(HomeAction::SelectChat(chat(name).id.clone()))); }
+        assert_eq!(crate::buildq::take_output(), None);
+        assert_eq!(chat_click(&l, chat("Erosion pass"), &said, &st), Some(HomeAction::OpenChat(chat("Erosion pass").id.clone())));
+        assert_eq!(crate::buildq::take_output(), Some(chat("Erosion pass").id.clone()));
+        assert!(row_tip(chat("Erosion pass")).contains("claude-opus-5-6"), "the model stays in the hover: {}", row_tip(chat("Erosion pass")));
     }
 
     #[test]

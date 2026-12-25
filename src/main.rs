@@ -14,6 +14,7 @@ mod worktree;
 mod autostart;
 mod backend;
 mod board;
+mod buildq;
 #[allow(dead_code)]
 mod board_metro;
 #[allow(dead_code)]
@@ -719,6 +720,8 @@ impl eframe::App for App {
         if std::mem::take(&mut self.just_hid) { } else { self.shown = true; }
         if self.shot.is_some() { SHOT_WATCH.inside(2); }
         self.ui.draw(ui);
+        // a click on the row of a chat that builds: its pane (open by now) shows the build's output
+        if let Some(id) = buildq::take_output() { self.ui.show_tab_of(&id, home_layout::Tab::Commands); }
         let ms = self.frame_t0.elapsed().as_secs_f64() * 1e3;
         if let Some(f) = &mut self.frame_log { f.frame(ui.ctx(), ms, &self.ui.panes); }
         if let Some((_, _, done)) = &self.popups.shot { // --view popup: the popup window takes the picture
