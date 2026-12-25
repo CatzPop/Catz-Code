@@ -270,7 +270,7 @@ pub(super) fn feed_json(b: &Backend, id: &str, since: &str) -> Option<Value> {
     if !since.is_empty() && since == key { return Some(json!({ "head": head, "key": key, "same": true })); }
     let feed = feed_with(sum.as_ref().map_or(&[][..], |s| s.feed.as_slice()), asides);
     let extra = crate::ui::phone_view::feed(&snap, &id, &feed, &b.phone_stats(&id), under_way, chat.as_ref().map_or(&Default::default(), |c| &c.tool_secs));
-    let pics = Backend::pics_in(&feed, &still_shown(&feed, &sent));
+    let pics = Backend::pics_in(&feed, &sent);
     let mut v = json!({ "head": head, "key": key, "items": feed_items(&feed, &pics), "extra": extra, "pend": pend });
     // The pictures themselves only when the page has other ones: a feed is asked for again at every step of a turn.
     let pk = pics_key(&pics);
@@ -282,18 +282,6 @@ type Pics = HashMap<usize, Vec<crate::attach::Thumb>>;
 
 /// The messages sent with pictures, for the feed key: one's pictures can come in after its line is shown.
 fn sent_sig(sent: &[crate::attach::Sent]) -> String { sent.iter().flat_map(|s| &s.thumbs).map(|t| t.uid.to_string()).collect::<Vec<_>>().join(",") }
-
-/// The messages sent with pictures that still have a line in this feed. The phone's is short, and `pics_in` would give the pictures of one
-/// whose line is cut off to a later message with the same words ("[image attached]"): so the newest take the last such lines, and one left without is out.
-fn still_shown(feed: &[crate::transcript::FeedItem], sent: &[crate::attach::Sent]) -> Vec<crate::attach::Sent> {
-    let mut taken = std::collections::HashSet::new();
-    let mut out: Vec<_> = sent.iter().rev().filter(|s| {
-        let at = (0..feed.len()).rev().find(|i| { let f = &feed[*i]; f.kind == FeedKind::User && f.done == s.mid_turn && f.ts >= s.ts - 2000.0 && !taken.contains(i) && crate::attach::is_message(&f.text, &s.text) });
-        at.is_some_and(|i| taken.insert(i))
-    }).cloned().collect();
-    out.reverse();
-    out
-}
 
 /// Which pictures a feed shows; "" = none. Their numbers start again with the app, so its start is in it.
 fn pics_key(pics: &Pics) -> String {
@@ -378,7 +366,7 @@ mod tests {
     fn side_reply_shows_under_its_message_and_moves_the_key() {
         let it = |kind, text: &str, ts| FeedItem { kind, text: text.into(), ts, tool_id: None, done: true };
         let feed = vec![it(FeedKind::User, "run the tests", 1000.0), it(FeedKind::Tool, "Bash: cargo test", 2000.0), it(FeedKind::Tool, "Read: x.rs", 9000.0)];
-        let mut a = Aside { id: 1, text: "how's it going?".into(), ts: 3000.0, state: AsideState::Asking, reply: None };
+        let mut a = Aside { id: 1, uuid: "u1".into(), text: "how's it going?".into(), ts: 3000.0, state: AsideState::Asking, reply: None };
         let asking = aside_sig(std::slice::from_ref(&a));
         let items = feed_items(&feed_with(&feed, std::slice::from_ref(&a)), &Pics::new());
         let ks: Vec<&str> = items.iter().map(|v| v["k"].as_str().unwrap_or("")).collect();
@@ -394,13 +382,14 @@ mod tests {
     }
     #[test]
     fn a_message_carries_its_small_pictures() {
-        use crate::attach::{feed_text, from_bytes, test_png, Sent};
+        use crate::attach::{from_bytes, test_png, Sent};
         use base64::Engine;
         let it = |kind, text: &str, ts| FeedItem { kind, text: text.into(), ts, tool_id: None, done: false };
-        let sent = |ts, text: &str, c: u8| Sent { ts, text: feed_text(text, 1), thumbs: vec![from_bytes(&test_png([c, 0, 0]), "a.png").unwrap().small()], mid_turn: false };
-        let show = |feed: &[FeedItem], sent: &[Sent]| Backend::pics_in(feed, &still_shown(feed, sent));
-        let all = [sent(100_000.0, "look at this", 1), sent(200_000.0, "", 2), sent(300_000.0, "", 3)];
-        let feed = [it(FeedKind::User, "[image attached]\n\nlook at this", 100_100.0), it(FeedKind::Claude, "A cat.", 150_000.0), it(FeedKind::User, "[image attached]", 200_100.0), it(FeedKind::User, "[image attached]", 300_100.0)];
+        let mine = |id: &str, text: &str, ts| FeedItem { tool_id: Some(id.into()), ..it(FeedKind::User, text, ts) };
+        let sent = |id: &str, c: u8| Sent { key: c as u64, id: Some(id.into()), thumbs: vec![from_bytes(&test_png([c, 0, 0]), "a.png").unwrap().small()] };
+        let show = Backend::pics_in;
+        let all = [sent("a", 1), sent("b", 2), sent("c", 3)];
+        let feed = [mine("a", "[image attached]\n\nlook at this", 100_100.0), it(FeedKind::Claude, "A cat.", 150_000.0), mine("b", "[image attached]", 200_100.0), mine("c", "[image attached]", 300_100.0)];
         let pics = show(&feed, &all);
         let items = feed_items(&feed, &pics);
         let uid = |i: usize| all[i].thumbs[0].uid;
@@ -418,6 +407,9 @@ mod tests {
         // The newest isn't in the transcript yet: the one before it keeps its own.
         let cut = show(&feed[..3], &all);
         assert_eq!((cut.len(), cut[&2][0].uid), (2, uid(1)));
+        // Two without words queued in one turn, only the first has its line yet: it shows its own picture, not the second's.
+        let waiting = [sent("b", 2), Sent { id: None, ..sent("", 3) }];
+        assert_eq!(show(&feed[2..3], &waiting).get(&0).map(|t| t[0].uid), Some(waiting[0].thumbs[0].uid));
         // The keys: a picture more changes both, a step more leaves the pictures' one, and `since` takes the two together.
         assert_ne!(sent_sig(&all[..2]), sent_sig(&all));
         assert_ne!(pics_key(&cut), pics_key(&pics));

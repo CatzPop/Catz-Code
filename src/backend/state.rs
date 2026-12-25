@@ -1397,16 +1397,12 @@ impl Backend {
     /// have it): that marks them as asides, so the working line still counts the turn from its first message.
     pub(crate) fn with_asides(feed: &mut Vec<FeedItem>, asides: &[crate::chat::Aside]) {
         for a in asides {
-            // Only pictures: every such message reads the same, so its own line must be close to it, or come right as the turn before it ended.
-            let wordless = { let (tag, words) = crate::attach::split_tag(&a.text); !tag.is_empty() && words.is_empty() };
-            let shown = (0..feed.len()).find(|&i| { let f = &feed[i]; f.kind == FeedKind::User && !f.done && crate::attach::is_message(&f.text, &a.text)
-                && if wordless { f.ts >= a.ts - 2000.0 && (f.ts < a.ts + 5000.0 || (i > 0 && f.ts < feed[i - 1].ts + 5000.0)) } else { f.ts >= a.ts - 60_000.0 } });
-            let at = match shown {
+            let at = match line_of(feed, &a.uuid) {
                 Some(i) => { feed[i].done = true; i }
                 None => {
                     let mut i = feed.iter().rposition(|f| f.ts <= a.ts).map_or(0, |i| i + 1);
                     while feed.get(i).is_some_and(|f| f.kind == FeedKind::Claude && f.done) { i += 1; } // keep an earlier aside's reply under its message
-                    feed.insert(i, FeedItem { kind: FeedKind::User, text: a.text.clone(), ts: a.ts, tool_id: None, done: true });
+                    feed.insert(i, FeedItem { kind: FeedKind::User, text: a.text.clone(), ts: a.ts, tool_id: Some(a.uuid.clone()), done: true });
                     i
                 }
             };
@@ -1414,14 +1410,9 @@ impl Backend {
         }
     }
 
-    /// The small pictures of the feed's messages (after `with_asides`), by index: each one sent goes to the first line that has its words.
+    /// The small pictures of the feed's messages (after `with_asides`), by index. One whose line isn't in this feed (cut off, not logged yet) has none.
     pub(crate) fn pics_in(feed: &[FeedItem], sent: &[crate::attach::Sent]) -> HashMap<usize, Vec<crate::attach::Thumb>> {
-        let mut out: HashMap<usize, Vec<crate::attach::Thumb>> = HashMap::new();
-        for s in sent {
-            let at = (0..feed.len()).find(|i| { let f = &feed[*i]; f.kind == FeedKind::User && f.done == s.mid_turn && f.ts >= s.ts - 2000.0 && !out.contains_key(i) && crate::attach::is_message(&f.text, &s.text) });
-            if let Some(i) = at { out.insert(i, s.thumbs.clone()); }
-        }
-        out
+        sent.iter().filter_map(|s| Some((line_of(feed, s.id.as_deref()?)?, s.thumbs.clone()))).collect()
     }
 
     fn build_feed_of(&self, id: &str) -> String {
@@ -1460,6 +1451,9 @@ impl Backend {
     }
 
 }
+
+/// Your message with this id in a feed (its first line: one with several text blocks has more).
+fn line_of(feed: &[FeedItem], id: &str) -> Option<usize> { feed.iter().position(|f| f.kind == FeedKind::User && f.tool_id.as_deref() == Some(id)) }
 
 #[cfg(test)]
 mod diff_tests {

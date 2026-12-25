@@ -101,10 +101,17 @@ pub fn content(text: &str, images: &[Image]) -> Value {
 #[derive(Clone, Debug)]
 pub struct Thumb { pub uid: u64, pub img: std::sync::Arc<egui::ColorImage> }
 
-/// A message with pictures sent since the app started, by you: when, how the feed words it (`feed_text`), its
-/// pictures, and whether it went into a running turn.
+/// A message with pictures sent since the app started, by you: its content (`content_key`), the id it went out with (None = still queued;
+/// Claude Code's log line of the message has the same one) and its pictures.
 #[derive(Clone, Debug)]
-pub struct Sent { pub ts: f64, pub text: String, pub thumbs: Vec<Thumb>, pub mid_turn: bool }
+pub struct Sent { pub key: u64, pub id: Option<String>, pub thumbs: Vec<Thumb> }
+/// What tells a message's content (`content`) from another's: a queued one keeps only its content until it goes out.
+pub fn content_key(content: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    content.to_string().hash(&mut h);
+    h.finish()
+}
 /// Those of one chat, oldest first. Shared by the backend and the chat's process, so they outlive a restart of that process.
 pub type SentPics = std::sync::Arc<std::sync::Mutex<Vec<Sent>>>;
 /// Messages with pictures kept per chat (the oldest go).
@@ -120,12 +127,6 @@ pub fn feed_text(text: &str, n: usize) -> String {
 pub fn split_tag(line: &str) -> (&str, &str) {
     let tag = line.lines().next().unwrap_or("").trim_end();
     if tag == "[image attached]" || (tag.starts_with('[') && tag.ends_with(" images attached]")) { (tag, line[tag.len()..].trim_start()) } else { ("", line) }
-}
-
-/// Is the feed's `line` the message sent as `sent` (`feed_text`)? What goes in front of your words (the note on a linked chat) comes after the pictures' note.
-pub fn is_message(line: &str, sent: &str) -> bool {
-    let ((lt, lw), (st, sw)) = (split_tag(line.trim()), split_tag(sent));
-    if st.is_empty() { line.trim().ends_with(sent) } else { lt == st && if sw.is_empty() { lw.is_empty() } else { lw.ends_with(sw) } }
 }
 
 /// A small solid-colour PNG, for the self-test.

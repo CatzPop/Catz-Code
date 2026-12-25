@@ -37,16 +37,16 @@ pub(super) fn demo_feed(real: &FeedView, id: &str, which: &str) -> FeedView {
             item(FeedKind::Tool, "Edit: src/game.rs", 30.0, Some("demo-a2"), true),
             item(FeedKind::Tool, "Bash: cargo test", 70.0, Some("demo-a3"), false),
         ];
-        let asides = [crate::chat::Aside { id: 1, text: "how's it going?".into(), ts: t0 + 68_000.0, state: crate::chat::AsideState::Done,
+        let asides = [crate::chat::Aside { id: 1, uuid: "demo-m1".into(), text: "how's it going?".into(), ts: t0 + 68_000.0, state: crate::chat::AsideState::Done,
             reply: Some(("Going well! The pause menu is in; I'm running the tests now.".into(), t0 + 71_000.0)) },
             // Two screenshots pasted into the turn, the second time with words.
-            crate::chat::Aside { id: 2, text: "[image attached]".into(), ts: t0 + 80_000.0, state: crate::chat::AsideState::Done, reply: None },
-            crate::chat::Aside { id: 3, text: "[2 images attached]\n\nThe menu sits too low, see here.".into(), ts: t0 + 85_000.0, state: crate::chat::AsideState::Done, reply: None }];
+            crate::chat::Aside { id: 2, uuid: "demo-m2".into(), text: "[image attached]".into(), ts: t0 + 80_000.0, state: crate::chat::AsideState::Done, reply: None },
+            crate::chat::Aside { id: 3, uuid: "demo-m3".into(), text: "[2 images attached]\n\nThe menu sits too low, see here.".into(), ts: t0 + 85_000.0, state: crate::chat::AsideState::Done, reply: None }];
         crate::backend::Backend::with_asides(&mut f.feed, &asides);
         let pic = |uid: u64, w: usize, h: usize| crate::attach::Thumb { uid: u64::MAX - uid, img: Arc::new(egui::ColorImage::new([w, h], (0..w * h).map(|i| { let (x, y) = (i % w, i / w);
             if (w / 3..w * 2 / 3).contains(&x) && (h / 2..h * 5 / 6).contains(&y) { Color32::from_rgb(0xd9, 0x77, 0x57) } else { Color32::from_rgb(20, 30 + (y * 60 / h) as u8, 60 + (x * 90 / w) as u8) } }).collect())) };
-        let sent = |s: f64, text: &str, thumbs| crate::attach::Sent { ts: t0 + s * 1000.0, text: text.into(), thumbs, mid_turn: true };
-        f.pics = crate::backend::Backend::pics_in(&f.feed, &[sent(80.0, &asides[1].text, vec![pic(1, 96, 54)]), sent(85.0, &asides[2].text, vec![pic(1, 96, 54), pic(2, 60, 96)])]);
+        let sent = |a: &crate::chat::Aside, thumbs| crate::attach::Sent { key: a.id, id: Some(a.uuid.clone()), thumbs };
+        f.pics = crate::backend::Backend::pics_in(&f.feed, &[sent(&asides[1], vec![pic(1, 96, 54)]), sent(&asides[2], vec![pic(1, 96, 54), pic(2, 60, 96)])]);
         let c = f.chat.as_mut().unwrap();
         c.busy = true; c.pending.clear(); c.turn_tokens = Some((2210, 51_400));
         c.tool_secs = [("demo-a1", 0.2), ("demo-a2", 0.6)].iter().map(|(k, v)| (k.to_string(), *v)).collect();

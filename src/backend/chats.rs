@@ -706,8 +706,7 @@ impl Backend {
             _ => {}
         }
         let (on_change, on_remap, on_unsent) = self.chat_hooks();
-        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), deny_mcp: self.deny_mcp_for(cwd), on_remap: Some(on_remap), on_unsent: Some(on_unsent) }, on_change)
-            .inspect(|c| { let mut g = c.lock().unwrap(); g.pics = self.pics_of(&g.session_id); })
+        self.chats.start(StartOpts { session_id: id.into(), resume, cwd: cwd.into(), name, permission_mode: mode, model, effort, add_dirs, agent, terminal, credit: run.credit(), deny_mcp: self.deny_mcp_for(cwd), pics: self.pics_of(id), on_remap: Some(on_remap), on_unsent: Some(on_unsent) }, on_change)
     }
 
     /// The messages with pictures sent to chat `id` since the app started (`Chat::note_pics`); every process of the chat adds to the same list.
@@ -845,10 +844,8 @@ impl Backend {
             let model = vstr(&meta, "model").map(String::from).or(hc.model.clone()).filter(|m| !m.is_empty());
             let add_dirs: Vec<String> = meta_dirs(&meta).into_iter().filter(|d| !same_path(d, &cwd)).collect();
             let (on_change, on_remap, on_unsent) = self.chat_hooks();
-            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, deny_mcp: vec![], on_remap: Some(on_remap), on_unsent: Some(on_unsent) };
-            let c = self.chats.reattach(&dir, &h, hc, opts, on_change);
-            let mut g = c.lock().unwrap();
-            g.pics = self.pics_of(&g.session_id);
+            let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd, name: vstr(&meta, "name").map(Into::into), permission_mode: mode, model, effort: vstr(&meta, "effort").filter(|e| !e.is_empty()).map(String::from), add_dirs, agent: vstr(&meta, "agent").filter(|a| !a.is_empty()).map(String::from), terminal: meta_terminal(&meta), credit: hc.credit, deny_mcp: vec![], pics: self.pics_of(&hc.session_id), on_remap: Some(on_remap), on_unsent: Some(on_unsent) };
+            self.chats.reattach(&dir, &h, hc, opts, on_change);
         }
     }
 
@@ -994,8 +991,8 @@ impl Backend {
                 g.name = Some(n.clone()); Some(n)
             } else { None };
             let content = crate::attach::content(&format!("{note}{text}"), images);
+            g.note_pics(&content, images.iter().map(crate::attach::Image::small).collect());
             let injected = if aside { g.inject(content, text)? } else { g.send(content)?; false };
-            g.note_pics(text, images.iter().map(crate::attach::Image::small).collect(), injected);
             // Queue a new chat for selection under its lock: a remap swaps the id under this lock too,
             // so either we read the new id or on_remap rewrites our queued old one.
             if session_id.is_none() && select { self.select_queue.lock().unwrap().push(g.session_id.clone()); }

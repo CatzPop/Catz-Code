@@ -1230,8 +1230,8 @@ mod tests {
         let it = |kind: FeedKind, text: &str, ts: f64| FeedItem { kind, text: text.into(), ts, tool_id: None, done: false };
         let mut feed = vec![it(FeedKind::User, "fix the bug", 1000.0), it(FeedKind::Tool, "Bash", 2000.0), it(FeedKind::Tool, "Edit", 9000.0)];
         let asides = vec![
-            Aside { id: 1, text: "how's it going?".into(), ts: 3000.0, state: AsideState::Done, reply: Some(("Going well, running the tests.".into(), 4000.0)) },
-            Aside { id: 2, text: "also add a test".into(), ts: 10_000.0, state: AsideState::Asking, reply: None },
+            Aside { id: 1, uuid: "u1".into(), text: "how's it going?".into(), ts: 3000.0, state: AsideState::Done, reply: Some(("Going well, running the tests.".into(), 4000.0)) },
+            Aside { id: 2, uuid: "u2".into(), text: "also add a test".into(), ts: 10_000.0, state: AsideState::Asking, reply: None },
         ];
         super::Backend::with_asides(&mut feed, &asides);
         let got: Vec<(&str, f64)> = feed.iter().map(|f| (f.text.as_str(), f.ts)).collect();
@@ -1239,7 +1239,7 @@ mod tests {
         assert_eq!(feed[3].kind, FeedKind::Claude);
         assert_eq!(feed.iter().map(|f| f.done).collect::<Vec<_>>(), [false, false, true, true, false, true], "aside lines are marked");
         // the transcript shows the message itself (with the link note in front): not added again, but marked
-        let mut feed = vec![it(FeedKind::User, "note\n\nhow's it going?", 3100.0)];
+        let mut feed = vec![FeedItem { tool_id: Some("u1".into()), ..it(FeedKind::User, "note\n\nhow's it going?", 3100.0) }];
         super::Backend::with_asides(&mut feed, &asides[..1]);
         assert_eq!(feed.iter().filter(|f| f.kind == FeedKind::User).count(), 1);
         assert_eq!(feed.len(), 2);
@@ -1249,40 +1249,42 @@ mod tests {
         super::Backend::with_asides(&mut feed, &asides[..1]);
         assert_eq!(feed.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["fix the bug", "how's it going?", "Going well, running the tests.", "Bash"]);
         // a second message sent before the first one's reply came: each reply under its own message
-        let two = vec![asides[0].clone(), Aside { id: 3, text: "and the docs".into(), ts: 3500.0, state: AsideState::Done, reply: Some(("Noted.".into(), 5000.0)) }];
+        let two = vec![asides[0].clone(), Aside { id: 3, uuid: "u3".into(), text: "and the docs".into(), ts: 3500.0, state: AsideState::Done, reply: Some(("Noted.".into(), 5000.0)) }];
         let mut feed = vec![it(FeedKind::User, "fix the bug", 1000.0)];
         super::Backend::with_asides(&mut feed, &two);
         assert_eq!(feed.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["fix the bug", "how's it going?", "Going well, running the tests.", "and the docs", "Noted."]);
     }
 
-    /// A message with pictures is one line in the feed (a mid-turn one too, when the transcript has it as well) and gets its small pictures.
+    /// A message with pictures is one line in the feed (a mid-turn one too, when the transcript has it as well) and gets its own small
+    /// pictures. All these read the same, so only their ids tell them apart.
     #[test]
     fn a_message_with_pictures_shows_them_once() {
         use crate::{attach::{from_bytes, test_png, Sent}, chat::{Aside, AsideState}, transcript::{FeedItem, FeedKind}};
-        let it = |kind: FeedKind, text: &str, ts: f64| FeedItem { kind, text: text.into(), ts, tool_id: None, done: false };
-        let png = |c| from_bytes(&test_png([c, 0, 0]), "a.png").unwrap().small();
-        let (p, q, r) = (png(1), png(2), png(3));
-        let sent = |ts, text: &str, t: &crate::attach::Thumb, mid_turn| Sent { ts, text: text.into(), thumbs: vec![t.clone()], mid_turn };
-        let aside = |id, text: &str, ts| Aside { id, text: text.into(), ts, state: AsideState::Done, reply: None };
-        let show = |mut feed: Vec<FeedItem>, asides: &[Aside], sent: &[Sent]| {
-            super::Backend::with_asides(&mut feed, asides);
-            let pics = super::Backend::pics_in(&feed, sent);
-            feed.iter().enumerate().filter(|(_, f)| f.kind == FeedKind::User).map(|(i, f)| (f.text.clone(), pics.get(&i).map(|t| t[0].uid))).collect::<Vec<_>>()
-        };
-        let row = |t: &str, p: &crate::attach::Thumb| (t.to_string(), Some(p.uid));
         const PIC: &str = "[image attached]";
-        // Twice the same words: an idle send, then one into its turn, which only the app knows of; and a later one after the turn.
-        let feed = vec![it(FeedKind::User, PIC, 100_000.0), it(FeedKind::Tool, "Bash", 120_000.0), it(FeedKind::Claude, "Done.", 150_000.0), it(FeedKind::User, PIC, 190_000.0)];
-        let all = [sent(99_900.0, PIC, &p, false), sent(130_000.0, PIC, &q, true), sent(189_900.0, PIC, &r, false)];
-        assert_eq!(show(feed, &[aside(1, PIC, 130_000.0)], &all), [row(PIC, &p), row(PIC, &q), row(PIC, &r)]);
-        // The turn ended before it took the message in: the transcript has it as the next turn's, and it isn't doubled.
-        let feed = vec![it(FeedKind::User, "go", 100_000.0), it(FeedKind::Claude, "Done.", 150_000.0), it(FeedKind::User, PIC, 150_300.0)];
-        assert_eq!(show(feed, &[aside(1, PIC, 130_000.0)], &all[1..2]), [("go".to_string(), None), row(PIC, &q)]);
-        // With words, and the note on a linked chat in front of them.
-        let words = "[image attached]\n\nlook at this";
-        let feed = vec![it(FeedKind::User, "[image attached]\n\nnote\n\nlook at this", 130_100.0)];
-        assert_eq!(show(feed, &[aside(1, words, 130_000.0)], &[sent(130_000.0, words, &q, true)]), [row("[image attached]\n\nnote\n\nlook at this", &q)]);
-        assert_eq!(crate::attach::split_tag(words), (PIC, "look at this"));
+        let it = |kind: FeedKind, text: &str, ts: f64| FeedItem { kind, text: text.into(), ts, tool_id: None, done: false };
+        let line = |id: &str, text: &str, ts: f64| FeedItem { tool_id: Some(id.into()), ..it(FeedKind::User, text, ts) };
+        let sent = |n: u8, id: Option<&str>| Sent { key: n as u64, id: id.map(Into::into), thumbs: vec![from_bytes(&test_png([n, 0, 0]), "a.png").unwrap().small()] };
+        let aside = |id: &str, text: &str, ts| Aside { id: 1, uuid: id.into(), text: text.into(), ts, state: AsideState::Done, reply: None };
+        let all = [sent(1, Some("a")), sent(2, Some("b")), sent(3, None), sent(4, Some("c"))];
+        let (a, b, c) = (Some(all[0].thumbs[0].uid), Some(all[1].thumbs[0].uid), Some(all[3].thumbs[0].uid));
+        let show = |mut feed: Vec<FeedItem>, asides: &[Aside]| {
+            super::Backend::with_asides(&mut feed, asides);
+            let pics = super::Backend::pics_in(&feed, &all);
+            feed.iter().enumerate().filter(|(_, f)| f.kind == FeedKind::User).map(|(i, _)| pics.get(&i).map(|t| t[0].uid)).collect::<Vec<_>>()
+        };
+        // An idle send, a second one 1.5 s later into its turn (only the app knows of it), one after the turn.
+        let feed = vec![line("a", PIC, 100_000.0), it(FeedKind::Tool, "Bash", 120_000.0), line("c", PIC, 190_000.0)];
+        assert_eq!(show(feed.clone(), &[aside("b", PIC, 101_500.0)]), [a, b, c]);
+        // The first lines are cut off: the last keeps its own, and one nobody sent from here has none.
+        assert_eq!(show(vec![line("c", PIC, 190_000.0), line("x", PIC, 200_000.0)], &[]), [c, None]);
+        // The turn was stopped long after its last line: the transcript has the message as the next turn's, and it isn't doubled.
+        assert_eq!(show(vec![line("x", "go", 100_000.0), it(FeedKind::Tool, "Bash", 101_000.0), line("b", PIC, 220_000.0)], &[aside("b", PIC, 130_000.0)]), [None, b]);
+        // The same after the chat's process restarted (its asides are gone).
+        assert_eq!(show(vec![line("b", PIC, 220_000.0)], &[]), [b]);
+        // A long text is cut in the feed, and a linked chat's note stands in front of it.
+        let long = format!("{PIC}\n\n{}", "word ".repeat(2000));
+        assert_eq!(show(vec![line("b", &format!("{PIC}\n\nnote\n\nword word…"), 130_100.0)], &[aside("b", &long, 130_000.0)]), [b]);
+        assert_eq!(crate::attach::split_tag("[image attached]\n\nlook at this"), (PIC, "look at this"));
         assert_eq!(crate::attach::split_tag("[image attached]"), (PIC, ""));
         assert_eq!(crate::attach::split_tag("[2 images attached] or not"), ("", "[2 images attached] or not"));
         assert_eq!(crate::attach::feed_text(" a ", 2), "[2 images attached]\n\na");

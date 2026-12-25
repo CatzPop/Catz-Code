@@ -14,6 +14,7 @@ pub struct FeedItem {
     pub kind: FeedKind,
     pub text: String,
     pub ts: f64,
+    /// A tool line: the call's id. Your line: the message's id in the log (`uuid`; the one `Chat::write_message` gave it).
     pub tool_id: Option<String>,
     pub done: bool,
 }
@@ -737,7 +738,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 if !is_noise(c) {
                     s.last_user_prompt = Some(clip(c, 300));
                     s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
-                    feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: None, done: false });
+                    feed.push(FeedItem { kind: FeedKind::User, text: cut(c, if full { 6000 } else { 600 }), ts, tool_id: vstr(e, "uuid").map(Into::into), done: false });
                 }
             } else if let Some(arr) = m["content"].as_array() {
                 // Images you attached are top-level blocks (a tool's screenshots sit inside its tool_result).
@@ -755,7 +756,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                                 let text = match tag.take() { Some(g) => format!("{g}
 
 {body}"), None => body };
-                                feed.push(FeedItem { kind: FeedKind::User, text, ts, tool_id: None, done: false });
+                                feed.push(FeedItem { kind: FeedKind::User, text, ts, tool_id: vstr(e, "uuid").map(Into::into), done: false });
                             }
                         }
                         _ => {}
@@ -764,7 +765,7 @@ fn summarize_file(file: &Path, max_items: usize, text_limit: usize, mtime: f64) 
                 if let Some(g) = tag {
                     s.last_user_prompt = Some(g.clone());
                     s.api_error = None; s.cut_off |= prompt; if last_text.is_some() { before = last_text.take(); }
-                    feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: None, done: false });
+                    feed.push(FeedItem { kind: FeedKind::User, text: g, ts, tool_id: vstr(e, "uuid").map(Into::into), done: false });
                 }
             }
         } else if ty == "assistant" {
@@ -1061,6 +1062,20 @@ mod tests {
             println!("-- told={told:?}\n   {}", text.replace('\n', " / "));
         }
         let _ = fs::remove_file(&note);
+    }
+
+    /// Your lines carry the log's id of the message (pictures and asides are matched by it), and never count as a finished tool.
+    #[test]
+    fn your_lines_carry_the_messages_id() {
+        let f = std::env::temp_dir().join(format!("cd-ids-{}.jsonl", std::process::id()));
+        let line = |id: &str, content: serde_json::Value| serde_json::json!({ "type": "user", "uuid": id, "timestamp": "2026-01-01T10:00:00.000Z", "message": { "role": "user", "content": content } }).to_string();
+        let pic = serde_json::json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "aa" } });
+        let text = [line("m1", "hi".into()), line("m2", serde_json::json!([pic])), line("m3", serde_json::json!([pic, { "type": "text", "text": "x".repeat(7000) }]))].join("\n");
+        std::fs::write(&f, text + "\n").unwrap();
+        let s = summarize_file(&f, 400, 6000, 1.0);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(s.feed.iter().map(|x| (x.tool_id.as_deref(), x.done)).collect::<Vec<_>>(), [(Some("m1"), false), (Some("m2"), false), (Some("m3"), false)]);
+        assert!(s.feed[2].text.starts_with("[image attached]") && s.feed[2].text.len() < 7000, "cut, and still known by its id");
     }
 
     #[test]

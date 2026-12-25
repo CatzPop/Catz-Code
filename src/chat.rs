@@ -162,6 +162,8 @@ pub fn size_limit(cap: u64, window: Option<u64>) -> u64 { window.map_or(cap, |w|
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aside {
     pub id: u64,
+    /// The id the message went out with (`Chat::write_message`).
+    pub uuid: String,
     /// What you wrote, as the feed shows it (`attach::feed_text`: pictures are noted in front of it), and when.
     pub text: String,
     pub ts: f64,
@@ -310,6 +312,8 @@ pub struct StartOpts {
     pub credit: bool,
     /// User-scope MCP servers this chat must not start (`mcp::denied`), passed as a `--settings` file.
     pub deny_mcp: Vec<String>,
+    /// The chat's messages with pictures (`Backend::pics_of`): there before anyone can send to it.
+    pub pics: crate::attach::SentPics,
     pub on_remap: Option<OnRemap>,
     pub on_unsent: Option<OnUnsent>,
 }
@@ -511,11 +515,11 @@ impl Chat {
         // A credit chat past the month's cap adds nothing to a turn on the key: it waits in the queue like before.
         if !self.busy || (self.credit && self.cap_hit) { return self.send(content).map(|_| false); }
         let images: Vec<Value> = image_blocks(&content).cloned().collect();
-        if !self.write_message(content) { return Err("Claude for this chat has stopped. Send again to restart it.".into()); }
+        let Some(uuid) = self.write_message(content) else { return Err("Claude for this chat has stopped. Send again to restart it.".into()) };
         self.aside_seq += 1;
         let text = crate::attach::feed_text(text, images.len());
         self.aside_images.extend(images.into_iter().map(|b| (self.aside_seq, b)));
-        self.asides.push(Aside { id: self.aside_seq, text, ts: now_ms(), state: AsideState::Waiting, reply: None });
+        self.asides.push(Aside { id: self.aside_seq, uuid, text, ts: now_ms(), state: AsideState::Waiting, reply: None });
         if self.asides.len() > ASIDES_KEPT { let cut = self.asides.len() - ASIDES_KEPT; self.asides.drain(..cut); }
         Ok(true)
     }
@@ -551,11 +555,12 @@ impl Chat {
         }
     }
 
-    /// Note the pictures of the message just sent or queued, for the feed. `text` = what you wrote.
-    pub fn note_pics(&self, text: &str, thumbs: Vec<crate::attach::Thumb>, mid_turn: bool) {
+    /// Note the pictures of a message that is about to be sent or queued, for the feed; `write_message` adds its id. One that never goes
+    /// out keeps none, so no line shows its pictures.
+    pub fn note_pics(&self, content: &Value, thumbs: Vec<crate::attach::Thumb>) {
         if thumbs.is_empty() { return; }
         let mut p = self.pics.lock().unwrap();
-        p.push(crate::attach::Sent { ts: now_ms(), text: crate::attach::feed_text(text, thumbs.len()), thumbs, mid_turn });
+        p.push(crate::attach::Sent { key: crate::attach::content_key(content), id: None, thumbs });
         if p.len() > crate::attach::SENT_KEPT { p.remove(0); }
     }
 
@@ -567,14 +572,17 @@ impl Chat {
     }
 
     /// Write a user message. It is saved as `sending` before its line goes out and until the host has it: if this app ends in between, the
-    /// next start hands it back, and never sends it twice. false = this chat has ended.
-    fn write_message(&mut self, content: Value) -> bool {
-        let line = json!({ "type": "user", "message": { "role": "user", "content": &content } });
+    /// next start hands it back, and never sends it twice. Returns the id it went out with: Claude Code (2.1.354) logs the message under it,
+    /// as its own line's `uuid` or, taken into a running turn, as the `source_uuid` of a queued command. None = this chat has ended.
+    fn write_message(&mut self, content: Value) -> Option<String> {
+        let id = new_uuid();
+        let line = json!({ "type": "user", "uuid": &id, "message": { "role": "user", "content": &content } });
+        let key = image_blocks(&content).next().is_some().then(|| crate::attach::content_key(&content));
         self.sending.push_back((self.lines + 1, content));
         self.save_queue();
-        let ok = self.write(&line);
-        if !ok { self.sending.pop_back(); }
-        ok
+        if !self.write(&line) { self.sending.pop_back(); return None; }
+        if let Some(k) = key { if let Some(s) = self.pics.lock().unwrap().iter_mut().find(|s| s.id.is_none() && s.key == k) { s.id = Some(id.clone()); } }
+        Some(id)
     }
 
     /// Everything that isn't known to have reached the host.
@@ -636,7 +644,7 @@ impl Chat {
         self.busy = true;
         self.error = None;
         self.died = false;
-        if !self.write_message(content) {
+        if self.write_message(content).is_none() {
             self.busy = false;
             return Err("Claude for this chat has stopped. Send again to restart it.".into());
         }
@@ -668,13 +676,7 @@ impl Chat {
     }
 
     pub fn interrupt(&mut self) {
-        if !self.queue.is_empty() {
-            // The queued messages never go out: their pictures (the newest ones noted) must not show at a later message.
-            let mut p = self.pics.lock().unwrap();
-            for _ in self.queue.iter().filter(|m| image_blocks(m).next().is_some()) { if let Some(i) = p.iter().rposition(|s| !s.mid_turn) { p.remove(i); } }
-            drop(p);
-            self.queue.clear(); self.save_queue();
-        }
+        if !self.queue.is_empty() { self.queue.clear(); self.save_queue(); }
         self.write(&json!({ "type": "control_request", "request_id": new_uuid(), "request": { "subtype": "interrupt" } }));
     }
 
@@ -893,6 +895,7 @@ impl Chats {
         let (tx, rx) = channel::<Out>();
         let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, hc.started_at, Some(tx), host_id, host_pid);
         chat.credit = o.credit;
+        chat.pics = o.pics;
         Ok(self.attach(chat, rx, dir, hc, 0, o.on_remap, o.on_unsent, on_change).0)
     }
 
@@ -906,6 +909,7 @@ impl Chats {
         let started = if hc.started_at > 0.0 { hc.started_at } else { now_ms() };
         let mut chat = Chat::new(o.session_id, o.cwd, o.name, o.permission_mode, o.model, o.add_dirs, started, Some(tx), h.host_id.clone(), h.info.pid);
         chat.answered = answered;
+        chat.pics = o.pics;
         chat.credit = hc.credit;
         // Messages the earlier dashboard still had to send: the queue goes on (`release_after_replay`), the ones it may have sent are handed back.
         match read_queue(dir, &h.host_id) { Ok(u) => { chat.queue = u.queue.into(); chat.leftover = u.sending; } Err(_) => chat.queue_unread = true }
@@ -1161,7 +1165,7 @@ mod tests {
         let chats = Chats::default();
         let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ch = changes.clone();
-        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, deny_mcp: vec![], on_remap: None, on_unsent: None };
+        let opts = StartOpts { session_id: hc.session_id.clone(), resume: true, cwd: hc.cwd.clone(), name: Some("kept name".into()), permission_mode: "auto".into(), model: None, effort: None, add_dirs: vec![], agent: None, terminal: false, credit: false, deny_mcp: vec![], pics: Default::default(), on_remap: None, on_unsent: None };
         let c = chats.reattach(&dir, &found[0], hc, opts, Arc::new(move || { ch.fetch_add(1, Ordering::SeqCst); }));
         { let g = c.lock().unwrap();
           assert!(g.alive && g.busy, "replayed turn start");
@@ -1181,7 +1185,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, deny_mcp: vec![], on_remap: None, on_unsent: None } }
+    fn opts(terminal: bool) -> StartOpts { StartOpts { session_id: "sid".into(), resume: false, cwd: r"D:\proj".into(), name: Some("n".into()), permission_mode: "auto".into(), model: Some("haiku".into()), effort: None, add_dirs: vec![], agent: None, terminal, credit: false, deny_mcp: vec![], pics: Default::default(), on_remap: None, on_unsent: None } }
 
     /// A chat host in this process running a fake claude: prints `lines`, then echoes each stdin line and answers it with a `result`.
     /// Returns once the log holds them all.
@@ -1633,19 +1637,35 @@ mod tests {
         assert!(c.inject(json!("x"), "x").is_err());
     }
 
-    /// Stop drops the queue: the pictures of what never went out are forgotten, those of what did go out stay.
+    /// A message's pictures get the id its stdin line has, once that is written: at once, or when the queue lets it go. A message that
+    /// never goes out (Stop, a chat that ends) gets none, so a later one with the same words can't show its pictures.
     #[test]
-    fn stop_forgets_the_pictures_of_queued_messages() {
-        let (tx, _rx) = channel::<Out>();
+    fn pictures_get_the_id_their_message_went_out_with() {
+        let (tx, rx) = channel::<Out>();
         let mut c = Chat::new("s1".into(), "C:\\p".into(), None, "auto".into(), None, vec![], 0.0, Some(tx), "h".into(), 0);
-        let png = crate::attach::from_bytes(&crate::attach::test_png([1, 2, 3]), "a.png").unwrap();
-        let msg = |t: &str| crate::attach::content(t, std::slice::from_ref(&png));
-        c.send(msg("one")).unwrap(); c.note_pics("one", vec![png.small()], false);
-        c.send(msg("queued")).unwrap(); c.note_pics("queued", vec![png.small()], false);
-        c.inject(msg("now"), "now").unwrap(); c.note_pics("now", vec![png.small()], true);
-        c.send(json!("only words")).unwrap();
+        let lines = |rx: &std::sync::mpsc::Receiver<Out>| std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|o| match o { Out::Msg(ClientMsg::Stdin { line, .. }) => serde_json::from_str::<Value>(&line).ok(), _ => None }).filter(|v| v["type"] == "user").map(|v| v["uuid"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let pic = |n: u8| crate::attach::from_bytes(&crate::attach::test_png([n, 2, 3]), "a.png").unwrap();
+        let (a, b, q, d) = (pic(1), pic(2), pic(3), pic(4));
+        let msg = |p: &crate::attach::Image| crate::attach::content("", std::slice::from_ref(p));
+        let note = |c: &Chat, p: &crate::attach::Image| c.note_pics(&msg(p), vec![p.small()]);
+        let ids = |c: &Chat| c.pics.lock().unwrap().iter().map(|s| (s.thumbs[0].uid, s.id.clone())).collect::<Vec<_>>();
+        note(&c, &a); c.send(msg(&a)).unwrap();
+        note(&c, &q); c.send(msg(&q)).unwrap(); // (queued)
+        note(&c, &b); assert_eq!(c.inject(msg(&b), ""), Ok(true));
+        let out = lines(&rx);
+        assert_eq!(ids(&c), [(a.uid, Some(out[0].clone())), (q.uid, None), (b.uid, Some(out[1].clone()))]);
+        assert_eq!(c.asides[0].uuid, out[1]);
+        c.on_message(&json!({ "type": "result", "is_error": false }), false);
+        let next = lines(&rx);
+        assert_eq!(ids(&c)[1], (q.uid, Some(next[0].clone())), "the queue let it go");
+        // Queued, then stopped; the next one of the same words keeps to its own.
+        let r = pic(5);
+        note(&c, &r); c.send(msg(&r)).unwrap();
         c.interrupt();
-        assert_eq!(c.pics.lock().unwrap().iter().map(|p| p.text.clone()).collect::<Vec<_>>(), ["[image attached]\n\none", "[image attached]\n\nnow"]);
+        c.on_message(&json!({ "type": "result", "is_error": false }), false);
+        note(&c, &d); c.send(msg(&d)).unwrap();
+        let last = lines(&rx);
+        assert_eq!(ids(&c)[3..], [(r.uid, None), (d.uid, Some(last[0].clone()))]);
     }
 
     /// The board's context-cap note goes into a running turn only: never queued, never a new turn, no aside (so no side call either).
