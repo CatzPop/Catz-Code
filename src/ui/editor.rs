@@ -106,8 +106,24 @@ impl Line {
         let n = self.step(i, at);
         if x - at as f32 > (n.1 - at) as f32 / 2.0 { n.0 } else { i }
     }
-    /// `byte` lies inside a letter of several characters: its start or its end.
-    fn whole(&self, byte: usize, end: bool) -> usize { if byte >= self.text.len() { return byte; } let a = self.before(byte + 1); if a < byte && end { next_edge(&self.text, a) } else { a } }
+    /// The start of the run of letters of class `c` that ends at `end`: whole letters, each by its first character.
+    fn run_back(&self, end: usize, c: Option<u8>) -> usize {
+        let (mut edge, mut c, mut it) = (end, c, self.text[..end].char_indices().rev().peekable());
+        while let Some((o, x)) = it.next() {
+            if it.peek().is_some_and(|&(_, p)| p != '\t' && (joins(x) || (p == '\u{200d}' && !x.is_ascii()))) { continue; }
+            if *c.get_or_insert(word_class(x)) != word_class(x) { break; }
+            edge = o;
+        }
+        edge
+    }
+    /// The end of the run of letters like the one at `from`.
+    fn run_on(&self, from: usize) -> usize {
+        let (class, mut i) = (|i: usize| self.text[i..].chars().next().map(word_class), from);
+        while i < self.text.len() && class(i) == class(from) { i = next_edge(&self.text, i); }
+        i
+    }
+    /// The start of the letter `byte` lies in.
+    fn whole(&self, byte: usize) -> usize { if byte >= self.text.len() { byte } else { self.before(byte + 1) } }
     /// Where the character before `byte` begins.
     fn before(&self, byte: usize) -> usize {
         if self.plain { return byte.saturating_sub(1); }
@@ -392,14 +408,15 @@ impl Text {
     pub fn reload(&mut self, path: &str, disk: Arc<Disk>) -> Vec<Shift> {
         let new = parse(&disk.raw);
         let (before, mut ch) = (self.sel, vec![]);
-        // Lines were added below a last line without an end: it gets its end first, so it counts as the same line and the cursor stays on it.
-        let end = self.last();
-        let grew = end.byte > 0 && new.last().is_some_and(|l| l.text != self.lines[end.line].text);
-        if let Some(l) = new.iter().rev().find(|l| grew && l.eol != Eol::None && l.text == self.lines[end.line].text) { ch.push(self.splice(end, end, vec![(String::new(), l.eol), (String::new(), Eol::None)])); }
         // Lines as numbers, equal ones the same.
         let (mut ids, mut n) = (HashMap::new(), [vec![], vec![]]);
         for (n, lines) in n.iter_mut().zip([&self.lines, &new]) { for l in lines { let next = ids.len() as u32; n.push(*ids.entry((l.text.as_str(), l.eol)).or_insert(next)); } }
+        // Lines were added below a last line without an end: it counts as the same line, so the cursor stays on it, and gets its end first.
+        let end = self.last();
+        let grown = new.iter().rev().find(|l| end.byte > 0 && l.eol != Eol::None && l.text == self.lines[end.line].text).filter(|l| new.last().is_some_and(|n| n.text != l.text)).map(|l| l.eol);
+        if let Some(e) = grown { n[0][end.line] = ids[&(self.lines[end.line].text.as_str(), e)]; }
         let diff = hunks(&n[0], &n[1]);
+        if let Some(e) = grown.filter(|_| !diff.iter().any(|h| h.0.contains(&end.line))) { ch.push(self.splice(end, end, vec![(String::new(), e), (String::new(), Eol::None)])); }
         let (mut sel, mut shifts) = (before, vec![]);
         // From the bottom up: the places above stay right.
         for (o, n) in diff.into_iter().rev() {
@@ -413,6 +430,7 @@ impl Text {
                     while !x.is_char_boundary(x.len() - s) { s -= 1; }
                     (Pos { line: o.start, byte: p }, Pos { line: o.start, byte: x.len() - s }, y[p..y.len() - s].to_string())
                 } else { (self.start(o.start), self.start(o.end), new[n].iter().map(|l| format!("{}{}", l.text, l.eol.s())).collect()) };
+                if from == to && text.is_empty() { continue; }
                 let c = self.splice(from, to, pieces(&text));
                 let end = end_of(from, &c.new);
                 sel = Sel { anchor: moved(sel.anchor, from, to, end), head: moved(sel.head, from, to, end) };
@@ -430,14 +448,13 @@ impl Text {
     /// Where `p` goes.
     fn to(&self, p: Pos, go: Go) -> Pos {
         let l = &self.lines[p.line];
-        let word = |c: Option<char>| c.map_or(9, word_class);
         match go {
             Go::Left if p.byte > 0 => Pos { line: p.line, byte: l.before(p.byte) },
             Go::Left | Go::WordLeft if p.byte == 0 => if p.line > 0 { Pos { line: p.line - 1, byte: self.lines[p.line - 1].text.len() } } else { p },
             Go::Right | Go::WordRight if p.byte >= l.text.len() => if p.line + 1 < self.lines.len() { Pos { line: p.line + 1, byte: 0 } } else { p },
             Go::Right => Pos { line: p.line, byte: next_edge(&l.text, p.byte) },
-            Go::WordLeft => { let t = l.text[..p.byte].trim_end(); let c = word(t.chars().next_back()); Pos { line: p.line, byte: l.whole(t.trim_end_matches(|x| word_class(x) == c).len(), false) } }
-            Go::WordRight => { let t = l.text[p.byte..].trim_start(); let c = word(t.chars().next()); Pos { line: p.line, byte: l.whole(l.text.len() - t.trim_start_matches(|x| word_class(x) == c).len(), true) } }
+            Go::WordLeft => Pos { line: p.line, byte: l.run_back(l.text[..p.byte].trim_end().len(), None) },
+            Go::WordRight => Pos { line: p.line, byte: l.run_on(l.text.len() - l.text[p.byte..].trim_start().len()) },
             Go::Home => { let n = l.indent(); Pos { line: p.line, byte: if p.byte == n { 0 } else { n } } }
             Go::End => Pos { line: p.line, byte: l.text.len() },
             Go::Top => Pos::default(),
@@ -462,12 +479,10 @@ impl Text {
     pub fn select_all(&mut self) { self.select(Pos::default(), self.last()); }
     /// The word (or run of signs, or of blanks) at `p`.
     pub fn word_at(&self, p: Pos) -> (Pos, Pos) {
-        let (line, t) = (p.line, &self.lines[p.line].text);
-        let Some(c) = t[p.byte..].chars().next().or(t.chars().next_back()).map(word_class) else { return (p, p) };
-        let p = p.byte;
-        let (a, b) = (t[..p].trim_end_matches(|x| word_class(x) == c).len(), t.len() - t[p..].trim_start_matches(|x| word_class(x) == c).len());
-        let l = &self.lines[line];
-        (Pos { line, byte: l.whole(a, false) }, Pos { line, byte: l.whole(b, true) })
+        let (line, l) = (p.line, &self.lines[p.line]);
+        let at = l.whole(p.byte);
+        let Some(c) = l.text[at..].chars().next().map(word_class) else { return (Pos { line, byte: l.run_back(at, None) }, p) };
+        (Pos { line, byte: l.run_back(at, Some(c)) }, Pos { line, byte: l.run_on(at) })
     }
 
     /// The next hit after `from` (before it with `back`), round the end of the text if need be.
@@ -583,7 +598,7 @@ impl Tok {
 
 /// What a line begins inside of: `host` only in HTML and Markdown, `kind` 0 = code, 1 = block comment (`n` deep), 2 = the `n`-th of `multi`, 3 = a Rust raw string with `n` #, 4 / 5 = a Lua string / comment in brackets with `n` =.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct St { host: u8, kind: u8, n: u8 }
+struct St { host: u8, kind: u8, n: u8, /** What PHP interrupted: host, kind, n. */ back: (u8, u8, u8) }
 
 #[derive(Clone, Copy, PartialEq)]
 enum How { C, Lua, Php, Rust, Js, Py, Sh, Css, Json, Yaml, Toml, Html, Md }
@@ -645,12 +660,19 @@ fn lex(lang: &Lang, t: &str, st: St, out: &mut Toks) -> St {
     match lang.r.how {
         How::Html | How::Php => html(t, st, out),
         How::Md => markdown(t, st, out),
-        _ => { let (kind, n) = code(lang, t, 0, (st.kind, st.n), out); St { host: 0, kind, n } }
+        _ => { let (kind, n) = code(lang, t, 0, (st.kind, st.n), out); St { kind, n, ..St::default() } }
     }
 }
 fn at(b: &[u8], i: usize, s: &str) -> bool { !s.is_empty() && b[i.min(b.len())..].starts_with(s.as_bytes()) }
 fn ident(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80 }
 
+/// The state `code` gives back when it stopped at a `?>` (a string or a comment in `/* */` holds none): what it pushed ends there.
+const PHP_END: u8 = 255;
+/// Where the next `<?php` or `<?=` in `from..to` is, and behind it.
+fn php_at(t: &str, from: usize, to: usize) -> Option<(usize, usize)> {
+    let b = t.as_bytes();
+    t[from..to].match_indices("<?").map(|(i, _)| from + i).find_map(|i| if at(b, i + 2, "=") { Some((i, i + 3)) } else { b.get(i + 2..i + 5).filter(|x| x.eq_ignore_ascii_case(b"php")).map(|_| (i, i + 5)) })
+}
 /// Code from the start of `t`; what it pushes is moved by `base`.
 fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8, u8) {
     let (r, b, n) = (lang.r, t.as_bytes(), t.len());
@@ -703,7 +725,8 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
             let k = b[from..].iter().take_while(|c| **c == b'=').count();
             if k < 200 && b.get(from + k) == Some(&b'[') { match long(from + k + 1, k as u8, &mut put, if note { Tok::Note } else { Tok::Str }) { Some(e) => { i = e; last = b'"'; continue; } None => return (if note { 5 } else { 4 }, k as u8) } }
         }
-        if r.line.iter().any(|l| at(b, i, l)) && (spaced || !matches!(r.how, How::Sh | How::Yaml)) { put(n, Tok::Note); break; }
+        if r.how == How::Php && at(b, i, "?>") { return (PHP_END, 0); }
+        if r.line.iter().any(|l| at(b, i, l)) && (spaced || !matches!(r.how, How::Sh | How::Yaml)) { i = t[i..].find("?>").filter(|_| r.how == How::Php).map_or(n, |e| i + e); put(i, Tok::Note); continue; }
         if r.how == How::Rust && (c == b'r' || at(b, i, "br")) && (i == 0 || !ident(b[i - 1])) {
             let from = i + if c == b'r' { 1 } else { 2 };
             let k = b[from..].iter().take_while(|c| **c == b'#').count();
@@ -764,32 +787,38 @@ fn code(lang: &Lang, t: &str, base: usize, st: (u8, u8), out: &mut Toks) -> (u8,
     (0, 0)
 }
 
-/// `host`: 0 text, 1 in a tag, 2 / 3 in the tag that opens a script / style, 4 / 5 in its body, 6 in a comment, 7 in PHP. In a tag `n` is the quote a value is still open with (1 ", 2 ').
+/// `host`: 0 text, 1 in a tag, 2 / 3 in the tag that opens a script / style, 4 / 5 in its body, 6 in a comment, 7 in PHP, 8 in CDATA. In a tag `n` is the quote a value is still open with (1 ", 2 ').
 fn html(t: &str, st: St, out: &mut Toks) -> St {
     let (b, n, mut st, mut i) = (t.as_bytes(), t.len(), st, 0);
     let find = |s: &str, from: usize| t[from..].find(s).map(|x| x + from);
     while i < n {
+        // PHP goes anywhere but into a comment, and what it interrupted goes on behind it.
+        let php = if st.host < 6 { php_at(t, i, n) } else { None };
+        let to = php.map_or(n, |p| p.0);
+        if let Some((_, behind)) = php.filter(|p| p.0 == i) { push(out, behind, Tok::Word); i = behind; st = St { host: 7, back: (st.host, st.kind, st.n), ..St::default() }; continue; }
         match st.host {
-            6 => { let e = find("-->", i); i = e.map_or(n, |e| e + 3); push(out, i, Tok::Note); if e.is_some() { st = St::default(); } }
+            6 | 8 => { let e = find(if st.host == 6 { "-->" } else { "]]>" }, i); i = e.map_or(n, |e| e + 3); push(out, i, if st.host == 6 { Tok::Note } else { Tok::Text }); if e.is_some() { st = St::default(); } }
             4 | 5 => {
                 let close = if st.host == 4 { "</script" } else { "</style" };
-                let end = (i..n).find(|&k| b[k] == b'<' && b.len() >= k + close.len() && b[k..k + close.len()].eq_ignore_ascii_case(close.as_bytes()));
-                if let Some(l) = lang_of(if st.host == 4 { "a.js" } else { "a.css" }) { (st.kind, st.n) = code(l, &t[i..end.unwrap_or(n)], i, (st.kind, st.n), out); }
-                i = end.unwrap_or(n);
+                let end = (i..to).find(|&k| b[k] == b'<' && b.len() >= k + close.len() && b[k..k + close.len()].eq_ignore_ascii_case(close.as_bytes()));
+                if let Some(l) = lang_of(if st.host == 4 { "a.js" } else { "a.css" }) { (st.kind, st.n) = code(l, &t[i..end.unwrap_or(to)], i, (st.kind, st.n), out); }
+                i = end.unwrap_or(to);
                 if end.is_some() { st = St { host: 1, ..St::default() }; i += close.len(); push(out, i - close.len() + 2, Tok::Text); push(out, i, Tok::Word); }
             }
             7 => {
-                let end = find("?>", i);
-                if let Some(l) = lang_of("a.php") { (st.kind, st.n) = code(l, &t[i..end.unwrap_or(n)], i, (st.kind, st.n), out); }
-                i = end.map_or(n, |e| e + 2);
-                if end.is_some() { push(out, i, Tok::Word); st = St::default(); }
+                if let Some(l) = lang_of("a.php") { (st.kind, st.n) = code(l, &t[i..], i, (st.kind, st.n), out); }
+                if st.kind != PHP_END { break; }
+                i = out.last().map_or(i, |l| l.0.max(i)) + 2;
+                push(out, i, Tok::Word);
+                st = St { host: st.back.0, kind: st.back.1, n: st.back.2, ..St::default() };
             }
-            1..=3 if st.n > 0 => { let e = find(if st.n == 1 { "\"" } else { "'" }, i); i = e.map_or(n, |e| e + 1); push(out, i, Tok::Str); if e.is_some() { st.n = 0; } }
+            1..=3 if st.n > 0 => { let e = find(if st.n == 1 { "\"" } else { "'" }, i).filter(|&e| e < to); i = e.map_or(to, |e| e + 1); push(out, i, Tok::Str); if e.is_some() { st.n = 0; } }
             0 => {
-                let Some(e) = find("<", i) else { push(out, n, Tok::Text); break };
+                let e = find("<", i).unwrap_or(n).min(to);
                 push(out, e, Tok::Text); i = e;
+                if e == to { continue; }
                 if at(b, e, "<!--") { st.host = 6; continue; }
-                if let Some(o) = ["<?php", "<?="].iter().find(|o| at(b, e, o)) { i = e + o.len(); push(out, i, Tok::Word); st = St { host: 7, ..St::default() }; continue; }
+                if at(b, e, "<![CDATA[") { i += 9; push(out, i, Tok::Text); st.host = 8; continue; }
                 let from = e + 1 + usize::from(at(b, e + 1, "/"));
                 let name = b[from.min(n)..].iter().take_while(|c| c.is_ascii_alphanumeric() || b"-:!_.".contains(c)).count();
                 push(out, from, Tok::Text); i = from;
@@ -815,7 +844,7 @@ fn markdown(t: &str, st: St, out: &mut Toks) -> St {
     let rest = s.trim_start_matches(c);
     let (long, tilde) = ((s.len() - rest.len()).min(127) as u8, if c == '~' { 128 } else { 0 });
     if st.kind == 2 { push(out, n, Tok::Str); return if rest.trim().is_empty() && st.n & 128 == tilde && long >= st.n & 127 { St::default() } else { st }; }
-    if long >= 3 && (c == '~' || !rest.contains('`')) { push(out, n, Tok::Str); return St { host: 0, kind: 2, n: long | tilde }; }
+    if long >= 3 && (c == '~' || !rest.contains('`')) { push(out, n, Tok::Str); return St { kind: 2, n: long | tilde, ..St::default() }; }
     if s.starts_with('#') { push(out, n, Tok::Word); return st; }
     if s.starts_with('>') { push(out, n, Tok::Note); return st; }
     let mut i = 0;
@@ -999,5 +1028,25 @@ mod tests {
             assert_eq!(t.word_at(p(0, 3)), (p(0, 3), t.last()), "{e}"); t.backspace(true); assert_eq!(t.raw(), "ok ", "{e}");
             let mut t = text(&format!("{e} ok")); t.delete(true); assert_eq!(t.raw(), " ok", "{e}");
         }
+    }
+    /// What the review of 173d60b found.
+    #[test]
+    fn php_in_tags_and_strings_and_cdata() {
+        use Tok::*;
+        let last = |path: &str, lines: &str, want: (&str, Tok)| { let v = toks(path, lines); assert!(v.iter().any(|x| x.0 == want.0 && x.1 == want.1), "{want:?} not in {v:?}"); };
+        last("a.php", "<?php\necho '<?xml version=\"1.0\"?>';\nfunction f() { return 1; }", ("function", Word)); last("a.php", "<?php /* ?> */ return 1;", ("return", Flow)); last("a.php", "<?php // x ?><b>", ("b", Word));
+        last("a.php", "<a href=\"<?= $u[\"x\"] ?>\">it's</a>\n<b>", ("b", Word)); last("a.php", "<a href=\"<?= $u[\"x\"] ?>\">it's</a>", (">it's</", Text)); last("a.php", "<div <?php if ($a > 3) echo 'x'; ?>>\n<b>", ("echo", Word));
+        last("a.php", "<script>let a = <?= $x ?>; let b</script>", ("let", Word)); last("a.php", "<?PHP\nfunction f() {}", ("function", Word));
+        last("a.xml", "<d><![CDATA[Don't\n]]></d>\n<e>", ("e", Word));
+    }
+    #[test]
+    fn a_word_after_an_emoji_goes_alone() {
+        for e in ["👍🏽", "❤\u{fe0f}"] { let mut t = text(&format!("{e}word")); t.go(Go::End, false); assert_eq!(t.word_at(p(0, e.len() + 1)), (p(0, e.len()), t.last())); t.backspace(true); assert_eq!(t.raw(), e); }
+    }
+    #[test]
+    fn shifts_count_the_lines_there_were() {
+        let mut t = text("if a {\n}\nif b {\n}"); assert_eq!(t.reload("a.rs", disk("if a {\n}\nif b {\n} // end")), []); t.undo(); assert_eq!(t.raw(), "if a {\n}\nif b {\n}");
+        let mut t = text("a\nb"); assert_eq!(t.reload("a.rs", disk("a\nb\nc")), [Shift { at: 2, old: 0, new: 1 }]);
+        let mut t = text("a\nb"); assert_eq!(t.reload("a.rs", disk("a\nb\n")), [Shift { at: 2, old: 0, new: 1 }]); assert_eq!(t.raw(), "a\nb\n");
     }
 }
