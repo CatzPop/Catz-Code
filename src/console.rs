@@ -285,10 +285,17 @@ impl Parser {
                 let Some(&i) = self.by_tool.get(id) else { continue };
                 let text = result_text(c);
                 let sr = if e["toolUseResult"].is_object() { &e["toolUseResult"] } else { &e["tool_use_result"] };
+                let printed = || (sr["stdout"].is_string() || sr["stderr"].is_string()).then(|| {
+                    let (o, er) = (s(sr, "stdout").unwrap_or(""), s(sr, "stderr").unwrap_or(""));
+                    if er.is_empty() { o.to_string() } else if o.is_empty() { er.to_string() } else { format!("{o}\n{er}") }
+                });
                 if let Some(task) = bg_task(sr) {
                     self.by_task.insert(task.to_string(), i);
+                    self.live_seen.remove(id);
                     let en = &mut self.out()[i];
-                    en.background = true; en.task_id = Some(task.to_string()); en.output_file = bg_path(sr, &text, task); // state stays Running
+                    en.background = true; en.task_id = Some(task.to_string()); // state stays Running
+                    en.output_file = bg_path(sr, &text, task).or_else(|| own_output(en.output_file.as_deref()?, task)); // (else the one `find_live` found)
+                    if let Some(t) = printed().filter(|t| !t.trim().is_empty()) { en.output_tail = tail_text(&t, tail_lines, KEEP_CHARS); en.live = false; } // until the file is read, or when it is gone
                     changed = true;
                     continue;
                 }
@@ -297,10 +304,7 @@ impl Parser {
                 let en = &mut self.out()[i];
                 if !en.background { en.live = false; en.output_file = None; }
                 if en.shell == Shell::Terminal { terminal_result(en, &text, is_err, tail_lines, &ts); continue; }
-                let body = if sr.is_object() && (sr["stdout"].is_string() || sr["stderr"].is_string()) {
-                    let (o, er) = (s(sr, "stdout").unwrap_or(""), s(sr, "stderr").unwrap_or(""));
-                    if er.is_empty() { o.to_string() } else if o.is_empty() { er.to_string() } else { format!("{o}\n{er}") }
-                } else { text.clone() };
+                let body = printed().unwrap_or_else(|| text.clone());
                 en.output_tail = tail_text(&body, tail_lines, KEEP_CHARS);
                 en.ts_end = ts.clone();
                 en.state = if sr["interrupted"].as_bool() == Some(true) { State::Killed }
@@ -340,7 +344,7 @@ impl Parser {
     /// starts a command while the rest of its message is still being written, and logs it after that). (A subagent's command can still be taken
     /// for it while its own waits for permission; its file goes when it ends, and then the next pass looks again.)
     pub fn find_live(&mut self, root: &Path, session: &str) {
-        let mut open = self.entries.iter().enumerate().filter(|(_, e)| e.is_running() && e.shell != Shell::Terminal && (!e.background || e.output_file.is_none()));
+        let mut open = self.entries.iter().enumerate().filter(|(_, e)| e.is_running() && e.shell != Shell::Terminal && (!e.background || e.task_id.is_none())); // (a known task's file is told by its name)
         let (Some((i, en)), None) = (open.next(), open.next()) else { return };
         if en.background || en.output_file.is_some() || session.is_empty() { return; }
         let Some(since) = en.ts_start.as_deref().and_then(crate::util::parse_iso) else { return };
@@ -505,6 +509,19 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_command_keeps_what_it_printed_and_its_file() {
+        let moved = tr("a", "Command was moved to the background (ID: b7) after running for 600s", false, json!({"stdout":"one\ntwo","stderr":"","backgroundTaskId":"b7"}));
+        for (found, kept) in [(out_path("b7"), Some(out_path("b7"))), (out_path("b8"), None)] {
+            let mut p = Parser::default();
+            p.feed(&tu("a", "Bash", json!({"command":"make"})), 5);
+            p.out()[0].output_file = Some(found);
+            p.feed(&moved, 5);
+            assert_eq!((p.entries[0].is_running(), &p.entries[0].output_file), (true, &kept));
+            assert!(!p.refresh_live(5) && p.entries[0].output_tail == "one\ntwo", "its file is gone");
+        }
+    }
+
+    #[test]
     fn only_a_tasks_own_output_file_is_opened() {
         let root = r"c:\temp\claude";
         for ok in [r"C:\Temp\claude\0a\s\tasks\b1.output", "c:/temp/claude/0a/s/tasks/B1.output"] { assert!(is_under(ok, "b1", root), "{ok}"); }
@@ -567,6 +584,10 @@ mod tests {
         for l in [tu("tb", "Bash", json!({"command":"srv","run_in_background":true})), bg("tb", "b2"), at(tu("a", "Bash", json!({"command":"make"})), OLD)] { p.feed(&l, 5); }
         look(&mut p);
         assert_eq!(p.entries[1].output_tail, "y", "the other one is a background task's");
+        let mut p = Parser::default();
+        for l in [tu("tb", "Bash", json!({"command":"srv","run_in_background":true})), tr("tb", "", false, json!({"backgroundTaskId":"b2"})), at(tu("a", "Bash", json!({"command":"make"})), OLD)] { p.feed(&l, 5); }
+        look(&mut p);
+        assert_eq!((p.entries[0].output_file.as_deref(), p.entries[1].output_tail.as_str()), (None, "y"), "also when that task's path isn't known");
         let _ = std::fs::remove_dir_all(root);
     }
 
