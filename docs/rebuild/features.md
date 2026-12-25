@@ -3,11 +3,17 @@
 Draft of 2026-12-24, for the user to correct. Made from the systems guide (`docs/systems`), the README, the UI
 rules and the text on the app's buttons and settings. Not a line-by-line read of the code, so small things can be missing.
 
-**Decided so far**
-- A complete rebuild, as a new app beside this one. This one stays in use until the new one can replace it.
-- Any AI agent, not only Claude. Claude and Codex are both built from the start, so the design can't become Claude-shaped.
-- All Rust: an engine without a window, and an egui desktop app that only draws.
-- One exception: the phone gets a thin web page. The engine decides everything and the page only shows it.
+**You decided**
+- A complete rebuild that can run other AI agents, not only Claude.
+- One language, Rust, with egui for the desktop.
+- The phone keeps a small web page, the one exception to that.
+
+**My plan unless you say otherwise**
+- A new app beside this one, which stays in use until the new one can replace it.
+- Claude and Codex are both built from the start, so the design can't become Claude-shaped.
+- An engine without a window does the work and keeps running when the window closes; the window and phone only draw.
+- One database in place of many files.
+- **The board, Git pane, terminals, editor and phone come after the first version**, so for a while you use both apps.
 
 **How to read it**
 - **Keep**: same behaviour, new code. **Change**: keep the purpose, do it differently. **Drop**: not in the new app.
@@ -24,6 +30,11 @@ The suggestions most likely to be wrong, because they take something away or dep
 | I6 | Drop the Water tab | A joke feature that needs its own numbers for each AI company's models |
 | C15 | Linked chats: later, not first | A lot of rules for one feature; I don't know how often you use it |
 | H1 | Reviewer and helpers: any agent or key, not only an Anthropic key | Fits the new idea, but on a plan they would use up plan limits |
+| B10 | Areas two levels deep, not five | Five is more than a sidebar shows well, but you may use them |
+| E7 | Fold the Activity and Plan views into Chat | You asked for the plan per area on 2026-12-05; it has no tab of its own any more |
+| A4 | Sessions from normal terminals: later, not first | Seeing those was the first reason for this app; say so if it still matters to you |
+| G3 | The Fable weekly meter: later, not first | You asked for it on 2026-11-18; today it needs a request of its own |
+| J1 | The phone works while the engine runs, also with the window closed | On 2026-11-23 you wanted it to stop when the app quits. "Quit" in the tray would still stop it |
 | E8 | A chat with a visible terminal: later | Off by default today, and each agent needs its own way to do it |
 
 ## A. Agents and the engine
@@ -55,7 +66,7 @@ The suggestions most likely to be wrong, because they take something away or dep
 | B7 | Group by status instead of by project | Drop | | See the top list |
 | B8 | Filters: all, needs me, working; hide closed; one project only | Keep | 1 | |
 | B9 | Name search, and full-text search in every chat | Keep | 1 | Text search gets simpler with one database |
-| B10 | Areas, up to five levels deep | Change | 1 | I'd allow two levels; five is more than a sidebar can show well |
+| B10 | Areas, up to five levels deep | Change | 1 | I'd allow two levels. See the top list |
 | B11 | Chats filed into areas by matching words, or by a small AI call | Keep | 2 | Filing by hand is in 1 |
 | B12 | Projects without chats folded at the bottom, last used first | Keep | 1 | |
 | B13 | Order projects by dragging; rename; remove from the list | Keep | 1 | |
@@ -65,6 +76,7 @@ The suggestions most likely to be wrong, because they take something away or dep
 | B17 | Add a project; can also write starting files for it | Change | 1 | Adding is in 1. Starting files later, for each agent (`CLAUDE.md`, `AGENTS.md`) |
 | B18 | Pause all chats | Keep | 1 | |
 | B19 | One number beside each chat: cost or tokens | Keep | 1 | Needs price lists for each company |
+| B21 | A working chat's line says "writing", "testing", "building 41%", "2nd in line" | Keep | 2 | Build progress comes from this PC's own build queue |
 | B20 | New: a small mark showing which agent runs the chat | New | 1 | |
 
 ## C. Chats
@@ -117,13 +129,16 @@ The suggestions most likely to be wrong, because they take something away or dep
 ## E. Code, console and terminals
 | No. | Today | New app | When | Note |
 |---|---|---|---|---|
-| E1 | Code tab: every file the chat changed, as a diff | Keep | 1 | |
-| E2 | Code streams in while it is written | Keep | 2 | Only as live as the agent's own output |
+| E1 | Code tab: the files the chat edited, with what changed | Keep | 1 | |
+| E9 | Code editor in that tab: whole file, colours, find, undo, save | Keep | 2 | Built on 2026-12-24 at your request, on egui, so its code may be worth reusing |
+| E10 | The project's file tree beside the edited files | Keep | 2 | Goes with E9 |
+| E11 | A file that both you and the chat changed: neither is overwritten | Keep | 2 | Goes with E9 |
+| E2 | Code streams in while it is written; Follow goes from file to file with the agent | Keep | 2 | Only as live as the agent's own output |
 | E3 | Console tab: the chat's commands and their output | Keep | 1 | |
 | E4 | Knows which chat changed which file | Keep | 2 | The Git pane and the board depend on it |
 | E5 | Real terminals that survive restarts | Keep | 2 | |
 | E6 | Copy, scrollback, mouse and full-screen programs in terminals | Keep | 2 | |
-| E7 | Activity and Plan views of a chat | Change | 2 | No longer in the tab row today; I'd fold what is useful into Chat |
+| E7 | Activity and Plan views of a chat | Change | 2 | No longer in the tab row today. See the top list |
 | E8 | A chat whose commands run in a terminal you can watch and type in | Keep | 2 | See the top list |
 
 ## F. Git
@@ -142,7 +157,7 @@ The suggestions most likely to be wrong, because they take something away or dep
 |---|---|---|---|---|
 | G1 | Meters for the 5-hour, weekly and per-model limits | Change | 1 | Per agent. I'd show only agents you use, the fullest first |
 | G2 | Limits read through a status-line script | Change | 1 | From the chats themselves where possible, so there is nothing to set up |
-| G3 | A tiny Fable request now and then to read its limit | Change | 2 | Only if there is still no other way to read it |
+| G3 | A tiny Fable request now and then to read its limit | Change | 2 | Today there is no other way to read it. See the top list |
 | G4 | Forecast: "full in 1 to 1.5 h" | Keep | 2 | |
 | G5 | Usage page: hour to 12 months, by project and model | Change | 2 | Also by agent |
 | G6 | Token history kept after Claude deletes its transcripts | Keep | 1 | Comes with the engine's own history |
@@ -150,7 +165,7 @@ The suggestions most likely to be wrong, because they take something away or dep
 ## H. Helpers and money
 | No. | Today | New app | When | Note |
 |---|---|---|---|---|
-| H1 | Helpers on an Anthropic API key: reviewer, triage, recap, filing, summaries, drafts | Change | 2 | Any agent or key, picked per helper. See the top list |
+| H1 | Helpers on an Anthropic API key: reviewer, triage of failed checks, recap, second look at a "done", filing, summaries, drafts | Change | 2 | Any agent or key, picked per helper. See the top list |
 | H2 | Monthly spending cap, reserved before each call | Keep | 2 | One cap over all keys |
 | H3 | Chats on API credit instead of the plan | Change | 2 | For each agent that allows it |
 | H4 | Keys never shown, logged or sent to the phone | Keep | 1 | I'd store them with Windows' own encryption instead of a plain file |
@@ -190,7 +205,7 @@ The suggestions most likely to be wrong, because they take something away or dep
 
 ## What the first version adds up to
 Claude and Codex chats that survive restarts, the sidebar with "Your turn", approvals, the Code and Console tabs,
-search, limits, and split panes. No board, Git pane, terminals or phone yet, so for a while both apps are in use.
+search, limits, and split panes. No board, Git pane, terminals, editor or phone yet, so for a while both apps are in use.
 They must not run the same chat at once: a chat belongs to the app that started it until A13 brings it over.
 
 ## Rules to carry over
