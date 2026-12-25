@@ -171,10 +171,10 @@ fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(c
 
 /// What a command's text says: `paths` = [`command_paths`], `dirs` = every folder it works in as far as it is known (`cwd`, then each `cd` and
 /// `git -C`, in order), `lost` = the text of what runs in a folder that can't be known (after `cd $x/src`), `loose` = as `paths`, but seen from such a
-/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `commits` = the folder of each `git commit` (None = not known),
+/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `commits` = the folder of each `git commit` (None = not known) and its text,
 /// `script` = it runs a script, which can write any file it is given.
 #[derive(Clone, Debug, Default)]
-struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<String>, into: Vec<String>, git: Vec<String>, commits: Vec<Option<String>>, script: bool }
+struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<String>, into: Vec<String>, git: Vec<String>, commits: Vec<(Option<String>, String)>, script: bool }
 
 /// Does the simple command `words` run a script or a program that runs one (`python fix.py`, `nice -n 19 node x.js`, `./fix.sh`)? Not a test run or a
 /// checker, which only reads the files it is given, unless it updates snapshots: that is told by the program, or by what an interpreter or launcher starts
@@ -251,7 +251,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
             dirs.extend(dir.clone());
             if dir.is_none() && cwd.is_some() { lost.extend(text); lost.push('\n'); }
             git.extend(rest.first().cloned().flatten());
-            if matches!(rest.first(), Some(Some(v)) if v == "commit") { commits.push(dir.clone()); }
+            if matches!(rest.first(), Some(Some(v)) if v == "commit") { commits.push((dir.clone(), text.iter().collect())); }
             kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
             rest = &rest[1..];
         }
@@ -744,13 +744,14 @@ impl Repos {
             let read: Vec<bool> = roots.iter().map(|r| self.read_log(run, r).is_some()).collect();
             if logs { for (all, _) in spelled.iter().zip(&read).filter(|r| *r.1) { failed |= self.commits_of(run, all, &makes, &known, &mut out).is_none(); } }
             if brings {
-                let gone = gone_folders(&named.walk.commits);
                 for ((r, _), m) in roots.iter().zip(&read).zip(&mut moves).filter(|r| *r.0.1) {
                     m.0 = self.moves(run, r);
                     m.1 = self.made[r].made.iter().filter(|m| made_here(m) && meanwhile(run, m.at)).flat_map(|m| m.files.clone()).collect();
                     if m.0.is_empty() || !named.walk.git.iter().any(|v| v == "commit") { continue; }
                     let Some(own) = self.merged(run, r, &roots, &m.0) else { failed = true; continue };
-                    if gone.len() != 1 { m.1.extend(own.into_iter().flat_map(|c| c.files)); } else { failed |= self.show(run, r, &gone, own, &known, &mut out).is_none(); }
+                    for c in own {
+                        match gone_folder(&named.walk.commits, &c.subject) { Some(gone) => failed |= self.show(run, r, &[gone], vec![c], &known, &mut out).is_none(), None => m.1.extend(c.files) }
+                    }
                 }
             }
             failed |= read.contains(&false);
@@ -873,7 +874,7 @@ impl Repos {
 
     /// The commits `run` made itself (with the message in the command) that are only known from its own `moves` in `root`: made in a worktree that it then
     /// removed, whose reflog is gone with it. Not those a rebase wrote again: their first form is in the log of one of `roots`. When the folder can't be known
-    /// (`cd $W`, or it committed in several that are gone), nor whether the chat's Edits already show there, they aren't listed as commits, and the files they changed count when the command names them.
+    /// (`cd $W`, or see `gone_folder`), nor whether the chat's Edits already show there, they aren't listed as commits, and the files they changed count when the command names them.
     fn merged(&mut self, run: &ShellRun, root: &str, roots: &[String], moves: &[Move]) -> Option<Vec<Made>> {
         let there: HashSet<String> = roots.iter().filter_map(|r| self.made.get(r)).flat_map(|l| &l.made).filter(|m| made_here(m) && meanwhile(run, m.at)).map(|m| m.subject.clone()).collect();
         let mut out: Vec<Made> = vec![];
@@ -968,14 +969,19 @@ impl Repos {
     }
 }
 
-/// The folders among `dirs` (`Walk::commits`) that are no longer there: of each the top one, which a removed worktree was. None of them when one isn't known.
-fn gone_folders(dirs: &[Option<String>]) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    if dirs.contains(&None) { return out; }
-    // (`/tmp/x` is a path of Git Bash: not known.)
-    for d in dirs.iter().flatten().map(Path::new).filter(|d| !d.exists()) {
-        if !d.is_absolute() { return vec![]; }
-        if let Some(top) = d.ancestors().take_while(|a| !a.exists()).last().map(root_text).filter(|t| !out.iter().any(|o| same(o, t))) { out.push(top); }
+/// The folder that is no longer there in which one of `commits` (`Walk::commits`) made the commit `subject`: the top one, which a removed worktree was. It is told
+/// by the commit that gives this message; when none does by itself (a heredoc's stands after it), by all of them. None = that one's folder isn't known, or there are several.
+fn gone_folder(commits: &[(Option<String>, String)], subject: &str) -> Option<String> {
+    let mut of: Vec<_> = commits.iter().filter(|c| says(&c.1, subject)).collect();
+    if of.is_empty() { of = commits.iter().collect(); }
+    let mut out: Option<String> = None;
+    for (dir, _) in of {
+        let d = Path::new(dir.as_ref()?);
+        if d.exists() { continue; }
+        // (`/tmp/x` is a path of Git Bash: not known.)
+        let top = root_text(d.ancestors().take_while(|a| d.is_absolute() && !a.exists()).last()?);
+        if out.as_ref().is_some_and(|o| !same(o, &top)) { return None; }
+        out = Some(top);
     }
     out
 }
@@ -1664,6 +1670,28 @@ mod tests {
         assert_eq!(r.of(&q, "again"), ["b.rs", "c.rs"]);
     }
 
+    /// Two merges with a commit between them that both changed a file, written again since: the log has what they did together.
+    #[test]
+    fn two_merges_apart_from_each_other() {
+        let r = Repo::new("shell-merges", &["a.rs", "b.rs", "c.rs"]);
+        r.git(&["branch", "-M", "main"], 0);
+        for (side, m) in [("side1", 1), ("side2", 2)] { r.git(&["checkout", "-q", "-b", side], m); for f in ["a.rs", "b.rs"] { r.put(f, &format!("{side}\n"), m); } r.git(&["commit", "-qam", side], m); }
+        r.git(&["checkout", "-q", "main"], 3);
+        r.git(&["merge", "-q", "side1"], 5);
+        r.put("c.rs", "mine\n", 6); r.git(&["commit", "-qam", "fix: c"], 6);
+        r.git(&["merge", "-q", "--no-ff", "-m", "merge two", "side2"], 7);
+        for f in ["a.rs", "b.rs"] { r.put(f, "later\n", 9); }
+        let path = |f: &str| format!("{}\\{f}", r.root);
+        let mut p = crate::code::Parser::default();
+        // (b.rs has a line that no merge brought: the command's own.)
+        let d = json!({"files":[{"filePath":path("a.rs"),"hunks":hunk("one", "side2")},{"filePath":path("b.rs"),"hunks":hunk("one", "mine")}]});
+        for e in bash("t", &r.root, "git merge side1 && fix b.rs c.rs && git commit -qam 'fix: c' && git merge --no-ff -m 'merge two' side2 && test a.rs", [&Repo::at(4), &Repo::at(8)], "", d) { p.feed(&e); }
+        assert_eq!(r.of(&p, "t"), ["a.rs", "b.rs"]);
+        assert!(p.look("me", &mut asks(&r.root), LONG));
+        assert_eq!(r.of(&p, "t"), ["b.rs", "c.rs"]);
+        assert!(!p.touched.iter().any(|f| f.ends_with("a.rs")), "{:?}", p.touched);
+    }
+
     /// A rebase writes the command's own commit again: that stays the command's.
     #[test]
     fn a_rebase_after_the_commit_takes_nothing_away() {
@@ -1709,13 +1737,17 @@ mod tests {
         r.run(&mut p, "t", &cmd("gone"), 4, 8);
         // (The folder can't be known: what the command names shows where it was merged.)
         r.run(&mut p, "lost", &cmd("$W"), 4, 8);
-        // (Two that are gone: which one a commit was made in isn't known either.)
-        r.run(&mut p, "two", &format!("cd gone2 && git commit -qam 'fix: z'; cd ..; {} && git worktree remove gone2", cmd("gone")), 4, 8);
-        let mut q = crate::code::Parser::default();
-        r.run(&mut q, "temp", &format!("cd scratch && ls; cd ..; {}; rm -r scratch", cmd("gone")), 4, 8);
+        // (Two that are gone, and both commits have the message: which one it was made in isn't known either.)
+        r.run(&mut p, "two", &format!("cd gone2 && git commit -qam 'fix: a'; git commit -qam 'fix: b'; cd ..; {} && git worktree remove gone2", cmd("gone")), 4, 8);
         p.look("me", &mut asks(&r.root), LONG);
-        q.look("me", &mut asks(&r.root), LONG);
-        assert_eq!((r.of(&p, "two"), r.of(&q, "temp")), (vec!["b.rs".to_string()], vec!["gone/a.rs".to_string(), "gone/b.rs".into()]));
+        assert_eq!(r.of(&p, "two"), ["b.rs"]);
+        // What else the command went into, and committed in with another message, is no matter: gone too, or not known.
+        for before in ["cd scratch && ls; cd ..", "cd gone2 && git commit -qam 'fix: z'; cd ..", "git -C \"$X\" commit -qam 'docs: z'", "git -C /tmp/x commit -qam 'docs: z'"] {
+            let mut q = crate::code::Parser::default();
+            r.run(&mut q, "q", &format!("{before}; {}", cmd("gone")), 4, 8);
+            q.look("me", &mut asks(&r.root), LONG);
+            assert_eq!(r.of(&q, "q"), ["gone/a.rs", "gone/b.rs"], "{before}");
+        }
         assert_eq!((r.of(&p, "t"), r.of(&p, "lost")), (vec!["gone/b.rs".to_string()], vec!["b.rs".to_string()]));
         assert_eq!(p.edits.iter().find(|e| e.tool_id == "t").unwrap().counts(), (1, 1));
     }
