@@ -973,6 +973,7 @@ impl Repos {
 
 /// The folder that is no longer there in which one of `commits` (`Walk::commits`) made the commit `subject`: the top one, which a removed worktree was. It is told
 /// by the commit that gives this message; when none does by itself (a heredoc's stands after it), by all of them. None = that one's folder isn't known, or there are several.
+/// (Left: of two removed worktrees the wrong one can be named, when one commit has its message from a heredoc or pipe and the other gives the same text. The file counts all the same.)
 fn gone_folder(commits: &[(Option<String>, String)], subject: &str) -> Option<String> {
     let mut of: Vec<_> = commits.iter().filter(|c| says(&c.1, subject)).collect();
     if of.is_empty() { of = commits.iter().collect(); }
