@@ -1330,12 +1330,16 @@ mod aside_live {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
 
-    /// Spends tokens (one Haiku turn around a 40 s `sleep`, plus one side call, on the plan; ask first): `cargo test aside_live -- --ignored --nocapture`.
-    /// A side call on a chat whose tool call is still running answers fast, the turn goes on, and the fork leaves no session behind.
+    /// Spends tokens (one Haiku turn around a 40 s `sleep`, plus two side calls, on the plan; ask first): `cargo test aside_live -- --ignored --nocapture`.
+    /// Side calls on a chat whose tool call is still running, one of text only and one with a picture, answer fast, the turn goes on, and the forks
+    /// leave no session behind. The picture's reply must name the eye colour: the test folder's name alone could give the cat away.
     /// Its own test session (in a temp folder's project dir) is removed at the end.
     #[test]
     #[ignore]
     fn aside_live() {
+        let png = crate::attach::from_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/cat-512.png")).unwrap();
+        let pic_blocks: Vec<Value> = crate::attach::content("", &[png]).as_array().unwrap().iter().filter(|b| vstr(b, "type") == Some("image")).cloned().collect();
+        assert_eq!(pic_blocks.len(), 1);
         let dir = std::env::temp_dir().join(format!("catz-aside-live-{}", new_uuid()));
         fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
@@ -1357,12 +1361,19 @@ mod aside_live {
         let sid = sid.expect("init line");
         assert!(running, "the Bash call started");
         std::thread::sleep(Duration::from_secs(3));
-        let t = Instant::now();
-        let got = ask_aside(&sid, &cwd, Some("haiku"), None, aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec!["how's it going?".into()], images: vec![] }));
-        let secs = t.elapsed().as_secs_f64();
-        println!("side reply in {secs:.1}s: {got:?}");
+        let ask = |text: &str, images: Vec<Value>| {
+            let t = Instant::now();
+            let got = ask_aside(&sid, &cwd, Some("haiku"), None, aside_input(&crate::chat::AsideAsk { ids: vec![1], texts: vec![text.into()], images }));
+            (got, t.elapsed().as_secs_f64())
+        };
+        // Both at once, so both fit in the 40 s.
+        let (plain, pic) = std::thread::scope(|s| {
+            let pic = s.spawn(|| ask("What is on this picture, and what colour are the eyes?", pic_blocks));
+            (ask("how's it going?", vec![]), pic.join().unwrap())
+        });
+        println!("text only: {:.1}s {:?}\nwith a picture: {:.1}s {:?}", plain.1, plain.0, pic.1, pic.0);
         let ended = std::iter::from_fn(|| rx.try_recv().ok()).any(|v| vstr(&v, "type") == Some("result"));
-        // The fork saved nothing: this folder's project dir holds only the main session; no live-session entry names another session here.
+        // The forks saved nothing: this folder's project dir holds only the main session; no live-session entry names another session here.
         let proj = fs::read_dir(projects_dir()).unwrap().flatten().map(|e| e.path()).find(|p| p.join(format!("{sid}.jsonl")).is_file());
         let saved: Vec<String> = proj.iter().flat_map(|p| fs::read_dir(p).unwrap().flatten()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jsonl")).collect();
         let stray: Vec<String> = fs::read_dir(sessions_dir()).into_iter().flatten().flatten().filter_map(|e| read_json(&e.path()))
@@ -1371,12 +1382,18 @@ mod aside_live {
         if let Some(p) = &proj { if p.file_name().is_some_and(|n| n.to_string_lossy().contains("catz-aside-live")) { let _ = fs::remove_dir_all(p); } }
         let _ = fs::remove_dir_all(&dir);
         println!("saved sessions: {saved:?}; stray live sessions: {stray:?}");
-        let (reply, cost) = got.expect("a side reply");
-        assert!(!reply.to_lowercase().contains("interrupt"), "says the running call was interrupted: {reply}");
-        assert!(secs < 30.0, "slow: {secs:.1}s");
+        let check = |what: &str, (got, secs): (Option<(String, f64)>, f64)| {
+            let (reply, cost) = got.unwrap_or_else(|| panic!("no side reply ({what})"));
+            assert!(!reply.to_lowercase().contains("interrupt"), "says the running call was interrupted ({what}): {reply}");
+            assert!(secs < 30.0, "slow ({what}): {secs:.1}s");
+            println!("{what}: cost ${cost:.5}");
+            reply.to_lowercase()
+        };
+        check("text only", plain);
+        let seen = check("with a picture", pic);
+        assert!(seen.contains("cat") && seen.contains("green"), "doesn't say what is on the picture: {seen}");
         assert!(!ended, "the main turn was still running");
         assert_eq!(saved, [format!("{sid}.jsonl")], "only the main session was saved");
         assert!(stray.is_empty(), "{stray:?}");
-        println!("cost ${cost:.5}");
     }
 }
