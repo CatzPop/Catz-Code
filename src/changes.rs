@@ -53,7 +53,7 @@ fn norm(p: &str, project: &str) -> String {
 
 /// One word of a shell command, quotes taken off. `None` = its text can't be known (`$x`, `$(...)`, backticks, `~`).
 type Word = Option<String>;
-enum Tok { Cmd(Vec<Word>), /** a `>` or `>>` writes to it */ Into(Word), /** `(` and `)`: a Bash subshell, its `cd` ends with it */ Open, Close }
+enum Tok { Cmd(Vec<Word>, usize), /** a `>` or `>>` writes to it */ Into(Word), /** `(` and `)`: a Bash subshell, its `cd` ends with it */ Open, Close }
 
 /// Split a Bash / PowerShell (`ps`) command text into its simple commands, each with where it ends in the text. Comments, heredoc bodies and here-strings are left out.
 /// `nested` = inside a `$(`: ends after the `)` that closes it.
@@ -64,12 +64,13 @@ fn lex(c: &[char], i: &mut usize, ps: bool, nested: bool) -> Vec<(Tok, usize)> {
     let (mut w, mut open, mut known) = (String::new(), false, true); // the word being read
     let (mut redirect, mut into) = (false, false); // the next word is a redirect's target; one that is written
     let mut heredocs: Vec<String> = vec![];
-    let mut depth = 0;
+    let (mut depth, mut start) = (0, 0); // `start`: where the command's first word begins
     macro_rules! word { () => {{ if open { let t = std::mem::take(&mut w); if !std::mem::take(&mut redirect) { words.push(known.then_some(t)); } else if into { out.push((Tok::Into(known.then_some(t)), *i)); } open = false; known = true; } }} }
-    macro_rules! end { () => {{ word!(); redirect = false; if !words.is_empty() { out.push((Tok::Cmd(std::mem::take(&mut words)), *i)); } }} }
+    macro_rules! end { () => {{ word!(); redirect = false; if !words.is_empty() { out.push((Tok::Cmd(std::mem::take(&mut words), start), *i)); } }} }
     let at = |i: usize| c.get(i).copied().unwrap_or('\0');
     while *i < c.len() {
         let ch = c[*i];
+        if words.is_empty() && !open { start = *i; }
         *i += 1;
         match ch {
             '\'' if ps && w == "@" => { // @' ... '@
@@ -171,7 +172,7 @@ fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(c
 
 /// What a command's text says: `paths` = [`command_paths`], `dirs` = every folder it works in as far as it is known (`cwd`, then each `cd` and
 /// `git -C`, in order), `lost` = the text of what runs in a folder that can't be known (after `cd $x/src`), `loose` = as `paths`, but seen from such a
-/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `commits` = the folder of each `git commit` (None = not known) and its text (empty = not clear),
+/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `commits` = the folder of each `git commit` (None = not known) and its text,
 /// `script` = it runs a script, which can write any file it is given.
 #[derive(Clone, Debug, Default)]
 struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<String>, into: Vec<String>, git: Vec<String>, commits: Vec<(Option<String>, String)>, script: bool }
@@ -228,16 +229,15 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
         let text = &chars[from.min(chars.len())..end.min(chars.len())]; // (a heredoc's body comes with what follows it)
         from = end;
         if cwd.is_none() { lost.extend(text); }
-        let words = match tok {
+        let (words, start) = match tok {
             Tok::Into(_) => continue,
-            Tok::Cmd(w) => w,
+            Tok::Cmd(w, start) => (w, start),
             Tok::Open => { subshells.push(cwd.clone()); continue; }
             Tok::Close => { if let Some(c) = subshells.pop() { if !ps { cwd = c; } } continue; }
         };
         // `do cp a b`, `X=1 cp a b`: the command is the word after.
         let env = |w: &str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         let skip = words.iter().take_while(|w| w.as_deref().is_some_and(|w| matches!(w, "do" | "then" | "else" | "if" | "while" | "{" | "!") || env(w))).count();
-        let lead = words.first().cloned().flatten();
         let words = &words[skip..];
         script_run |= runs_script(words);
         let Some(Some(first)) = words.first() else { continue };
@@ -252,11 +252,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
             dirs.extend(dir.clone());
             if dir.is_none() && cwd.is_some() { lost.extend(text); lost.push('\n'); }
             git.extend(rest.first().cloned().flatten());
-            if matches!(rest.first(), Some(Some(v)) if v == "commit") {
-                // (With a heredoc's body before it, the text has another command's message. Of `&&` the second `&` is in it.)
-                let text: String = text.iter().collect();
-                commits.push((dir.clone(), if lead.is_some_and(|l| text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '&' | '|')).starts_with(&l)) { text } else { String::new() }));
-            }
+            if matches!(rest.first(), Some(Some(v)) if v == "commit") { commits.push((dir.clone(), chars[start..end.min(chars.len())].iter().collect())); }
             kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
             rest = &rest[1..];
         }
@@ -754,14 +750,10 @@ impl Repos {
                     m.1 = self.made[r].made.iter().filter(|m| made_here(m) && meanwhile(run, m.at)).flat_map(|m| m.files.clone()).collect();
                     if m.0.is_empty() || !named.walk.git.iter().any(|v| v == "commit") { continue; }
                     let Some(own) = self.merged(run, r, &roots, &m.0) else { failed = true; continue };
-                    let (mut told, mut other) = (HashSet::new(), vec![]);
+                    // (A file of two commits, one with a folder and one without, shows in both: better than lines that show nowhere.)
                     for c in own {
-                        let Some(gone) = gone_folder(&named.walk.commits, &c.subject) else { other.extend(c.files); continue };
-                        told.extend(c.files.iter().cloned());
-                        failed |= self.show(run, r, &[gone], vec![c], &known, &mut out).is_none();
+                        match gone_folder(&named.walk.commits, &c.subject) { Some(gone) => failed |= self.show(run, r, &[gone], vec![c], &known, &mut out).is_none(), None => m.1.extend(c.files) }
                     }
-                    // (What shows in its folder doesn't count here once more.)
-                    m.1.extend(other.into_iter().filter(|f| !told.contains(f)));
                 }
             }
             failed |= read.contains(&false);
@@ -1783,8 +1775,13 @@ mod tests {
         let mail = "git -C gone1 commit -aF - <<'EOF'\nfix: a\nEOF\n";
         assert_eq!(shows(&format!("{mail}git -C gone2 commit -qam 'docs: z'; {end}")), Vec::<String>::new());
         assert_eq!(shows(&format!("{mail}git commit -qam 'docs: z'; {end}")), ["gone1/a.rs", "gone1/b.rs"]);
-        // A file of a commit whose folder is known and of one whose isn't shows once.
-        assert_eq!(shows(&format!("git -C gone1 commit -qam 'fix: a'; git -C \"$W\" commit -qam 'fix: b'; {end}; test b.rs")), ["gone1/a.rs", "gone1/b.rs"]);
+        // The commit after a heredoc still has its own message, and what stands before a command is no part of it.
+        assert_eq!(shows(&format!("{mail}git -C gone2 commit -qam 'fix: b'; {end}")), ["gone2/b.rs"]);
+        for before in ["# 'fix: b'\n", "ls && \\\n", "(ls); ", "GIT_AUTHOR_NAME=\"A B\" "] {
+            assert_eq!(shows(&format!("git -C \"$X\" commit -qam 'docs: z'\n{before}git -C gone1 commit -qam 'fix: a'; {end}")), ["gone1/a.rs", "gone1/b.rs"], "{before}");
+        }
+        // A file of a commit whose folder is known and of one whose isn't shows in both: better than lines that show nowhere.
+        assert_eq!(shows(&format!("git -C gone1 commit -qam 'fix: a'; git -C \"$W\" commit -qam 'fix: b'; {end}; test b.rs")), ["b.rs", "gone1/a.rs", "gone1/b.rs"]);
     }
 
     /// While a script runs in the background another chat's commands write files it was given.
