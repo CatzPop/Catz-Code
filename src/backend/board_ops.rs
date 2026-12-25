@@ -591,9 +591,9 @@ impl Backend {
         // And those where a file leads to another PC: a git in the check would go there.
         // Each check waits for the folder it runs in (`step_run_dir`). A worktree is looked at while its step is under way; a check asked for after that waits for a new look.
         let own: HashMap<&String, HashMap<u32, String>> = boards.iter().filter(|(p, _)| !asks.contains(p)).map(|(p, b)| (p, b.steps.iter().filter(|s| s.worktree).filter_map(|s| Some((s.id, own_run_dir(p, s.id)?))).collect())).collect();
-        let pending: HashSet<(String, u32)> = self.board_mem.lock().unwrap().iter().flat_map(|(p, m)| m.gates.iter().filter(|(_, g)| g.phase.pending()).map(move |(id, _)| (p.clone(), *id))).collect();
+        let busy: HashSet<(&String, u32)> = { let mem = self.board_mem.lock().unwrap(); own.iter().filter_map(|(p, o)| Some((*p, o, mem.get(*p)?))).flat_map(|(p, o, m)| o.keys().filter(|id| m.under_way(**id)).map(move |id| (p, *id))).collect() };
         let mut dirs: HashSet<String> = own.keys().map(|p| p.to_string()).collect();
-        for (p, o) in &own { dirs.extend(o.iter().filter(|(id, _)| pending.contains(&(p.to_string(), **id)) || boards[*p].step(**id).is_some_and(|s| s.status == crate::board::Status::Working)).map(|(_, d)| d.clone())); }
+        for (p, o) in &own { dirs.extend(o.iter().filter(|(id, _)| busy.contains(&(*p, **id)) || boards[*p].step(**id).is_some_and(|s| s.status == crate::board::Status::Working)).map(|(_, d)| d.clone())); }
         let looked = self.git_far(&dirs);
         let mut mem = self.board_mem.lock().unwrap();
         mem.retain(|k, _| boards.contains_key(k) || unread.contains(k));
@@ -1310,6 +1310,11 @@ impl Backend {
             A::Done => {
                 // A worktree step is done once its branch is in the main tree. A conflict (or a tree that can't take the merge) stops here:
                 // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
+                // Git is off in the project folder, which its check didn't have to wait for: the merge does (`keep_undone`), and nothing starts from a tree without its work.
+                if step.worktree && !merged && gitops::git_far_now(project).is_some() {
+                    if own_run_dir(project, id).is_some() { self.board_reopen(project, &[id]); }
+                    return Some((merged, "git is off in the project folder, so its merge waits: the Git pane says why".into()));
+                }
                 let blocked = if step.worktree && !merged {
                     // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
                     self.merging.store(true, Ordering::Relaxed);
@@ -2407,8 +2412,10 @@ mod tests {
         fs::remove_dir_all(trees[0].join("got")).unwrap(); fs::write(trees[0].join(".git"), "gitdir: //./C:/nowhere\n").unwrap();
         assert!(gitops::git_far_now(&own).is_some_and(|w| w.contains("its .git file"))); fs::write(trees[0].join(".git"), was).unwrap();
         until("the worktree's goes when its own file is gone", &|| { b.poke(); tree_ran()[0] }); assert!(!tree_ran()[2]);
+        // Both passed; their merge into the project folder waits for that one.
+        until("they passed", &|| [1, 2].iter().all(|id| gate(&tree, *id).is_some_and(|g| g.phase == P::Passed) && b.board_mem.lock().unwrap()[&tree].undone_stands(*id))); assert!(!ticked(&tree, 1) && !ticked(&tree, 2));
         for p in [&new, &far, &tree] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
-        until("the project's too", &|| { b.poke(); tree_ran()[2] });
+        until("the project's too, and the merges", &|| { b.poke(); tree_ran()[2] && [1, 2, 3].iter().all(|id| ticked(&tree, *id)) });
         until("they run when the file is gone", &|| { b.poke(); [&new, &far].iter().all(|p| ran(p)) && b.snapshot.read().unwrap().board_auto.trust_waits.is_empty() });
 
         // The trust card of a project listed through a junction: of the repo it leads to, and with its place in it.

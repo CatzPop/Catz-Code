@@ -627,6 +627,10 @@ impl AutoMem {
     fn folder_off(&self, id: u32) -> bool { self.untrusted || self.far.contains_key(&id) || self.unlooked.contains(&id) }
     /// Step `id`'s check doesn't begin now if it has a command: memory is low, or git is off in its folder.
     fn check_held(&self, id: u32) -> bool { self.low_mem || self.folder_off(id) }
+    /// A check of step `id` may be wanted soon, or waits or runs: its chat is at work or has just finished, or a restart cut its check short. (Its folder is kept looked at then.)
+    pub fn under_way(&self, id: u32) -> bool {
+        self.worked.contains(&id) || self.fin.contains_key(&id) || self.gates.get(&id).is_some_and(|g| g.phase.pending() || matches!(&g.phase, CheckPhase::Paused(w) if w == RESTARTED))
+    }
     /// The steps whose check waits for the user to do something about their folder, and why (`far`).
     pub fn git_waits(&self) -> std::collections::BTreeMap<u32, Option<String>> {
         self.gates.iter().filter(|(id, g)| g.phase == CheckPhase::Queued && (self.untrusted || self.far.contains_key(id))).map(|(id, _)| (*id, self.far.get(id).cloned().flatten())).collect()
@@ -2071,7 +2075,14 @@ mod shared_tests {
         m.unlooked.clear();
         assert_eq!(m.next_solo(&b, &std::collections::HashMap::new(), 3.0), Some((1, "cargo test".into())));
         m.unlooked.insert(1); m.gate_pause(1, RESTARTED, 0.0);
-        assert!(m.restarted_again(&b, &std::collections::HashMap::from([(1, ChatState::Finished)]), true, RESTART_DONE_MS * 3.0).is_empty());
+        let fin = std::collections::HashMap::from([(1, ChatState::Finished)]);
+        assert!(m.under_way(1) && m.restarted_again(&b, &fin, true, RESTART_DONE_MS * 3.0).is_empty());
+        // (Looked at by now, as one that was cut short is: with such a file it does come back, to wait on.)
+        m.unlooked.clear(); m.far.insert(1, None);
+        assert_eq!(m.restarted_again(&b, &fin, true, RESTART_DONE_MS * 3.0).len(), 1);
+        // One that is through isn't looked at any more, until its chat works again.
+        let mut m = AutoMem::default(); m.gate_begin(1, &ctx("x"), 1.0); assert!(m.under_way(1)); m.gates.get_mut(&1).unwrap().phase = CheckPhase::Passed; assert!(!m.under_way(1));
+        gate_look(&mut m, &b, &std::collections::HashMap::from([(1, ChatState::Busy)]), true, 2.0); assert!(m.under_way(1));
     }
 
     /// A step in its own worktree waits for that folder, the others for the project's: neither holds up the other.
