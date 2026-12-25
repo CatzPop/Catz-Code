@@ -619,7 +619,7 @@ impl Ui {
         if matches!(self.demo.as_deref(), Some("git" | "git-history" | "git-merge" | "git-gone" | "git-busy" | "git-ask" | "git-far")) { let mut s = (*snap).clone(); demo_git(&mut s, self.demo.as_deref() == Some("git-gone")); if let Some(d @ ("git-ask" | "git-far")) = self.demo.as_deref() { demo_git_ask(&mut s, d == "git-far"); } snap = Arc::new(s); }
         if self.demo.as_deref() == Some("usage") { let mut s = (*snap).clone(); demo_usage(&mut s); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("meters") { let mut s = (*snap).clone(); demo_limits(&mut s); snap = Arc::new(s); }
-        if self.demo.as_deref() == Some("code") { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); self.home.state().code.demo.get_or_insert_with(code_view::demo_editor); }
+        if self.demo.as_deref().is_some_and(|d| d.starts_with("code")) { let mut s = (*snap).clone(); s.code = Arc::new(s.sessions.iter().map(|x| (x.session_id.clone(), demo_code(&x.cwd))).collect()); snap = Arc::new(s); }
         if self.demo.as_deref() == Some("limit") { let mut s = (*snap).clone(); s.limits.five_hour = Some(Limit { pct: 102.0, resets_at: Some(now_ms() + 47.0 * 60e3), stale: false }); snap = Arc::new(s); }
         // Public mode: show the invented demo projects and chats instead of the real ones (only the plan meters and token history stay real).
         let public = self.prefs.public && self.demo.is_none();
@@ -668,10 +668,11 @@ impl Ui {
             let mut home = std::mem::take(&mut self.home);
             if self.demo.as_deref() == Some("term") && home.state().terms.items.is_empty() { let st = home.state(); st.sel_chat = Some("home-0".into()); st.tab = crate::home_layout::Tab::Terminal; st.terms.items = demo_terms(crate::home_demo::DEMO_PROJECT); }
             if self.demo.as_deref() == Some("chat-term") && home.state().terms.items.is_empty() { home.state().terms.items = demo_chat_terms(crate::home_demo::DEMO_PROJECT); } // the tab comes from HOME_SHOT_TAB, the chat from HOME_SHOT_CHAT
-            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" || d == "git" || d.starts_with("settings") { "home".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
+            let (b, demo) = (self.b.clone(), if public { Some("home".to_string()) } else { self.demo.clone().map(|d| if d == "term" || d == "chat-term" || d == "git" || d.starts_with("settings") { "home".to_string() } else if d.starts_with("code") { "code".to_string() } else { d }) }); // `--demo term` = the home demo with the Terminal tab open on canned sessions; the home view's demo mode never acts on the backend
             // The Terminal tab's sessions come from the backend (the demo's canned ones stay); a terminal just opened is shown.
             // The Code tab streams the tool call a running chat is typing.
-            home.state().code_live = if self.demo.as_deref() == Some("code") { Arc::new(snap.sessions.iter().map(|x| (x.session_id.clone(), demo_live(&x.cwd))).collect()) } else { b.live_code() };
+            home.state().code.tick(ui.ctx(), &b, self.demo.as_deref().or(public.then_some("public")));
+            home.state().code_live = if self.demo.as_deref().is_some_and(|d| d.starts_with("code")) { Arc::new(snap.sessions.iter().map(|x| (x.session_id.clone(), demo_live(&x.cwd))).collect()) } else { b.live_code() };
             // The Water tab's token totals (per chat and in all) and the Settings slider.
             if self.prefs.water { let chats = b.chat_token_totals(); let w = &mut home.state().water; w.chats = chats; w.all = snap.history.loaded.then(|| crate::history::total(&snap.history.months12)); w.since = snap.history.since; w.scale = self.prefs.water_scale; }
             if demo.is_none() { let st = home.state(); st.terms.items = b.term_items(); if let Some(id) = b.take_term_select() { st.terms.sel = Some(id); st.tab = crate::home_layout::Tab::Terminal; } }

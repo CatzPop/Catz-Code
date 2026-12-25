@@ -2,7 +2,6 @@
 //! undo, find; pure, no egui), `lex` its colours, `Editor` + `show` the widget. Only the rows on screen, and of a long line only the part on screen,
 //! are laid out. Letters sit on a grid of cells like a terminal's, so where a column is on screen is arithmetic, not layout.
 //! `Text::new` walks the whole file and touches nothing of the UI: for a big one it can run on a thread of its own.
-#![allow(dead_code)] // until the Code tab is built on it (board step 7.6)
 use crate::backend::files::Disk;
 use crate::look;
 use crate::ui::{PANEL2, TEXT};

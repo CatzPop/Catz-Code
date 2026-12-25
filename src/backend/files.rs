@@ -1,7 +1,6 @@
 //! Files for the Code tab's editor: open, watch, save, and a project's tree. All disk work happens on this module's own threads; the UI
 //! sends `Ask`s and takes `Got`s (`Files`). A save never writes over what somebody else wrote since the file was read (`save`), and a file goes
 //! back in the encoding and with the line ends it came in: the text carries its own `\r\n`s.
-#![allow(dead_code)] // until the Code tab is built on it (board feature 7)
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -13,8 +12,13 @@ use std::time::{Duration, Instant};
 const MAX_BYTES: u64 = 16 << 20;
 const MAX_FILES: usize = 50_000;
 
+/// The Code tab's unsaved texts, kept over a restart.
+pub fn unsaved_file() -> PathBuf { crate::util::data_dir().join("unsaved-code.json") }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Enc { Utf8, Utf8Bom, Utf16Le, Utf16Be, /** Windows-1252; the five bytes it leaves open stand for themselves, so every byte comes back */ Western }
+
+impl Enc { /** In `unsaved_file` an encoding is its place here. */ pub const ALL: [Enc; 5] = [Enc::Utf8, Enc::Utf8Bom, Enc::Utf16Le, Enc::Utf16Be, Enc::Western]; }
 
 /// A file as it was read: `raw` has its line ends as they are. `hash` is of the bytes.
 #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +141,7 @@ pub struct Node { pub name: String, /** from the folder, with `/` */ pub path: S
 pub struct Tree { pub nodes: Vec<Node>, pub note: Option<String> }
 
 /// Rows from file paths (a path that ends in `/` is a folder nobody looks into): folders first, each level by name.
-fn tree_of(files: &[String]) -> Vec<Node> {
+pub fn tree_of(files: &[String]) -> Vec<Node> {
     #[derive(Default)] struct Dir<'a> { dirs: std::collections::BTreeMap<(String, &'a str), Dir<'a>>, files: std::collections::BTreeSet<(String, &'a str)> }
     let mut root = Dir::default();
     for f in files {
@@ -201,6 +205,7 @@ const LOOK: Duration = Duration::from_millis(400);
 /// The UI's end: `ask` and `take` never wait for the disk.
 pub struct Files { ask: Mutex<Sender<Ask>>, got: Arc<Mutex<Vec<Got>>> }
 type Wake = Arc<dyn Fn() + Send + Sync>;
+impl std::fmt::Debug for Files { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Files") } }
 
 impl Files {
     pub fn start(wake: Wake) -> Files {

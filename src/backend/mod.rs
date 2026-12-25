@@ -590,6 +590,9 @@ pub struct Backend {
     shell_out: Mutex<HashMap<String, Arc<Vec<String>>>>,
     /// The tool call each running chat is writing right now (`chat::LiveTool::view`), refreshed on every poke; the Code tab streams it.
     live_code: Mutex<Arc<HashMap<String, crate::chat::LiveView>>>,
+    /// Opens, watches and saves the Code tab's files, on threads of its own; and the unsaved texts of the last run, until the tab takes them.
+    pub files: Arc<files::Files>,
+    pub unsaved_code: Mutex<Option<Value>>,
     /// Touched files per chat, refreshed by their own thread; (hash of what changed, changes).
     changes_out: Mutex<(u64, Arc<HashMap<String, ChatChanges>>)>,
     /// Touched paths per chat, read incrementally from its transcript (key: the root the paths are named from).
@@ -665,6 +668,8 @@ impl Backend {
             poke: Mutex::new(tx),
             live_poke: Mutex::new(ltx),
             feed_lock: Mutex::new(()),
+            files: Arc::new(files::Files::start(repaint.clone())),
+            unsaved_code: Mutex::new((!passive).then(|| saved(files::unsaved_file()))),
             repaint,
             last_levels: Mutex::new(HashMap::new()),
             live_ids: Mutex::new(HashSet::new()),
