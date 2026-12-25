@@ -108,6 +108,11 @@ fn worktree_of(d: &Path, list: &[PathBuf]) -> bool {
     let back = text(own.join("gitdir")).and_then(|g| real(own.join(g).parent()?));
     back.as_deref() == Some(d) && text(own.join("commondir")).and_then(|c| real(&own.join(c))).as_deref() == Some(all)
 }
+/// Is `wt` a worktree git made for the repo of `project`? Told from the files, without a git: so also while git is off in the project folder.
+pub(crate) fn made_for(wt: &Path, project: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    real(wt).zip(real(project)).is_some_and(|(d, p)| worktree_of(&d, &[p]))
+}
 /// The git folder that all worktrees of the repo of `t` share.
 pub(crate) fn common(t: &Path) -> Option<PathBuf> {
     let own = crate::git::own_dir(repo_of(t)?)?;

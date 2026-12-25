@@ -1090,7 +1090,7 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
     let mut c = git(dir, false); c.args(["merge", "--no-edit", from]);
     if l.any {
         let holds = |newer: &str, older: &str| { let mut f = git(dir, true); f.args(["merge-base", "--is-ancestor", older, newer]); run(f, 30).is_ok() };
-        if !holds(from, "HEAD") && !holds("HEAD", from) { get_files_for_merge(dir, from)?; c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1); }
+        if !holds(from, "HEAD") && !holds("HEAD", from) { get_files_for_merge(dir, from, false)?; c.env(NO_LAZY_FETCH.0, NO_LAZY_FETCH.1); }
     }
     let Err(e) = run(c, NO_LIMIT) else { return Ok(()) };
     let mut a = git(dir, false); a.args(["merge", "--abort"]);
@@ -1099,12 +1099,12 @@ fn merge_here(dir: &str, from: &str, conflict: impl Fn(&str) -> String) -> Resul
     Err(conflict(&e))
 }
 /// In a partial clone: have git fetch, from the project's own remote, every file that either side of a merge changed, as it was and as it is. A
-/// diff of two commits does that, all at once, and stays out of submodules.
-fn get_files_for_merge(dir: &str, from: &str) -> Result<(), String> {
+/// diff of two commits does that, all at once, and stays out of submodules. `silent`: it may not ask for anything (as in `fetch`).
+pub(crate) fn get_files_for_merge(dir: &str, from: &str, silent: bool) -> Result<(), String> {
     let mut k = git(dir, true); k.args(["config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"]);
     if run_or_none(k).is_empty() { return Ok(()); }
     let failed = |e: String| format!("Couldn't get the files this merge needs from the remote, so nothing was changed. {}", e.lines().find(|l| l.starts_with("fatal")).unwrap_or(&e));
-    let get = |a: &str, b: &str| { let mut c = git(dir, false); c.args(NO_CLEAN_UP).args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([a, b, "--"]); c };
+    let get = |a: &str, b: &str| { let mut c = git(dir, silent); c.env_remove(NO_LAZY_FETCH.0).args(NO_CLEAN_UP).args(["diff", "--shortstat", "--no-renames", "--no-relative", "--ignore-submodules=all"]).args(PATCH).args([a, b, "--"]); c };
     // Two branches that were merged into each other have several bases. Git merges those first, from the last one it lists to the first, each merge with bases of its own.
     let (mut todo, mut seen) = (vec![vec![from.to_string(), "HEAD".into()]], std::collections::HashSet::new());
     while let Some(sides) = todo.pop() {
@@ -2721,7 +2721,7 @@ mod tests {
         std::fs::rename(base.join("away"), &dir).unwrap();
         r.unwrap();
         let sub = two.join("sub").to_string_lossy().into_owned();
-        get_files_for_merge(&sub, "origin/y").unwrap();
+        get_files_for_merge(&sub, "origin/y", false).unwrap();
         // What the two merged bases make is what the merge before made. (Not fetched, the merge below stopped now and then: with a commit id that starts like this file's.)
         g(&t, &["cat-file", "-e", "HEAD~1:c.txt"]);
         merge_branch(&sub, "origin/y", "main", "main", false).unwrap();

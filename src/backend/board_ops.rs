@@ -150,14 +150,27 @@ pub(super) fn step_dir(project: &str, step: &crate::board::Step) -> Result<Strin
 }
 
 /// Where step `id`'s check runs and its fixes go: the worktree of a `Worktree: yes` step that has one, else the project folder.
-/// `board` = what `step_board` says.
-pub(super) fn step_run_dir(project: &str, board: &Result<Option<crate::board::Board>, String>, id: u32) -> String {
+/// `board` = what `step_board` says. `Err` = another folder is in the worktree's place (`worktree::own`): nothing runs there, nor in the project instead.
+pub(super) fn step_run_dir(project: &str, board: &Result<Option<crate::board::Board>, String>, id: u32) -> Result<String, String> {
     // (No telling: a worktree that is there was made for the step.)
     let own = match board { Ok(b) => b.as_ref().and_then(|b| b.step(id)).is_some_and(|s| s.worktree), Err(_) => true };
-    if own { own_run_dir(project, id) } else { None }.unwrap_or_else(|| project.to_string())
+    let wt = if own { crate::worktree::own(std::path::Path::new(project), id)? } else { None };
+    Ok(wt.map_or_else(|| project.to_string(), |w| w.to_string_lossy().into_owned()))
 }
-/// The worktree of step `id`, when it is there.
-fn own_run_dir(project: &str, id: u32) -> Option<String> { let wt = crate::worktree::dir(std::path::Path::new(project), id); wt.is_dir().then(|| wt.to_string_lossy().into_owned()) }
+/// What is in the place of step `id`'s worktree, for a look at it and not to run anything there.
+fn own_run_dir(project: &str, id: u32) -> Option<String> { crate::worktree::there(std::path::Path::new(project), id).map(|w| w.to_string_lossy().into_owned()) }
+/// Where a "Resolve" chat of `step` runs, and is that its worktree? None is made here: with it gone, what there is lies in the project folder.
+fn resolve_dir(project: &str, step: &crate::board::Step) -> Result<(String, bool), String> {
+    let wt = if step.worktree { crate::worktree::own(std::path::Path::new(project), step.id)? } else { None };
+    Ok(wt.map_or_else(|| (project.to_string(), false), |w| (w.to_string_lossy().into_owned(), true)))
+}
+/// `gate::run_until` in what `step_run_dir` says.
+fn run_there(dir: &Result<String, String>, command: &str, limit: Duration, cancel: &std::sync::atomic::AtomicBool, skip_warnings: bool) -> Option<crate::gate::CheckResult> {
+    match dir {
+        Ok(d) => crate::gate::run_until(d, command, limit, cancel, skip_warnings),
+        Err(why) => Some(crate::gate::CheckResult { outcome: crate::gate::Outcome::NotStarted(why.clone()), tail: String::new(), files: vec![] }),
+    }
+}
 
 /// A listed chat is on the step: it works, waits for the user, or waits for the usage limit to reset.
 pub(super) fn chat_on_it(t: &crate::board::Task) -> bool {
@@ -897,20 +910,20 @@ impl Backend {
                     // Stopped by the user: the step waits for them. Out of date: nothing, the step has another check or none by now.
                     let told = |b: &Backend| if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.solo_told(id, &cancel); };
                     let stopped = |b: Arc<Backend>| { told(&b); let (project, cancel) = (project.clone(), cancel.clone()); b.job(move |b| b.board_solo_stopped(&project, id, &cancel)) };
+                    let Some((board, dir)) = me.upgrade().map(|b| { let bd = b.board_of(&project, id); let dir = step_run_dir(&project, &bd, id); (bd, dir) }) else { return };
                     // No check on a worktree step: nothing to run, it passes (the merge is what follows).
                     let (mut clean, mut note) = (None, None);
-                    let mut r = if command.trim().is_empty() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
+                    let mut r = if command.trim().is_empty() && dir.is_ok() { crate::gate::CheckResult { outcome: crate::gate::Outcome::Exited(0), tail: String::new(), files: vec![] } }
                         else {
                             // The board's `Check-timeout:` line, when it has one.
-                            let Some((board, dir)) = me.upgrade().map(|b| { let bd = b.board_of(&project, id); let dir = step_run_dir(&project, &bd, id); (bd, dir) }) else { return };
                             let limit = board.ok().flatten().and_then(|b| b.check_timeout).map(|s| Duration::from_secs(s as u64)).unwrap_or(crate::gate::CHECK_TIMEOUT);
                             let clock = |secs: Duration| if let Some(b) = me.upgrade() { if let Some(m) = b.board_mem.lock().unwrap().get_mut(&project) { m.solo_limit(id, &cancel, secs.as_secs() as u32, now_ms()); } };
                             clock(limit);
-                            let Some(mut r) = crate::gate::run_until(&dir, &command, limit, &cancel, false) else { if let Some(b) = me.upgrade() { stopped(b); } return };
+                            let Some(mut r) = run_there(&dir, &command, limit, &cancel, false) else { if let Some(b) = me.upgrade() { stopped(b); } return };
                             crate::gate::mark_timeout(&mut r, limit);
                             // It failed among other chats' uncommitted files: once more without them.
                             if !r.passed() {
-                                let Some(loose) = me.upgrade().map(|b| b.board_loose(&project, &[id], &dir)) else { return };
+                                let Some(loose) = me.upgrade().map(|b| b.board_loose(&project, &[id], dir.as_deref().unwrap_or(""))) else { return };
                                 let more = limit.max(crate::gate::CLEAN_TIMEOUT);
                                 if loose.values().any(|l| l.clean_tells()) { clock(more); }
                                 // (Its time counts from when the copy is its own; while it waits for that, it isn't lost.)
@@ -955,7 +968,7 @@ impl Backend {
                     let t0 = std::time::Instant::now();
                     let limit = Duration::from_secs(run.limit_secs as u64);
                     let Some(dir) = me.upgrade().map(|b| step_run_dir(&project, &b.board_of(&project, first), first)) else { return };
-                    let mut r = crate::gate::run_until(&dir, &run.command, limit, &run.cancel, true);
+                    let mut r = run_there(&dir, &run.command, limit, &run.cancel, true);
                     if let Some(r) = r.as_mut() { crate::gate::mark_timeout(r, limit); }
                     let secs = t0.elapsed().as_secs() as u32;
                     // It failed among other chats' uncommitted files: once more without them, for the steps whose own work is all committed.
@@ -963,7 +976,7 @@ impl Backend {
                     if let Some(f) = r.as_ref().filter(|r| !r.passed()) {
                         let more = limit.max(crate::gate::CLEAN_TIMEOUT);
                         // (The run goes on, so its clock starts again: `reclaim_lost_run` would take it for lost, and its time is no guide to the usual one.)
-                        let Some(l) = me.upgrade().map(|b| { let l = b.board_loose(&project, &ids, &dir); if l.values().any(|l| l.clean_tells()) { if let Some(x) = b.board_mem.lock().unwrap().get_mut(&project).and_then(|m| m.run.as_mut()).filter(|x| x.seq == run.seq) { x.started = now_ms(); x.limit_secs = more.as_secs() as u32; x.warned = true; } } l }) else { return };
+                        let Some(l) = me.upgrade().map(|b| { let l = b.board_loose(&project, &ids, dir.as_deref().unwrap_or("")); if l.values().any(|l| l.clean_tells()) { if let Some(x) = b.board_mem.lock().unwrap().get_mut(&project).and_then(|m| m.run.as_mut()).filter(|x| x.seq == run.seq) { x.started = now_ms(); x.limit_secs = more.as_secs() as u32; x.warned = true; } } l }) else { return };
                         loose = l;
                         clean = clean_run(&project, &run.command, f, &loose, more, &run.cancel, &|_| ());
                     } else if r.is_some() { crate::worktree::drop_old_clean(std::path::Path::new(&project), CLEAN_KEPT); }
@@ -1119,7 +1132,7 @@ impl Backend {
     fn loose_note(&self, project: &str, id: u32) -> String {
         let kept = self.board_mem.lock().unwrap().get(project).and_then(|m| m.note(id)).map(String::from);
         kept.or_else(|| {
-            let dir = step_run_dir(project, &self.board_of(project, id), id);
+            let dir = step_run_dir(project, &self.board_of(project, id), id).ok()?;
             self.board_loose(project, &[id], &dir).remove(&id).and_then(|l| crate::gate::Loose { own: vec![], ..l }.note(None)).map(|n| format!("(The dashboard restarted since; this is how the folder is now.) {n}"))
         }).filter(|n| !n.is_empty()).map(|n| format!("\n\n{n}")).unwrap_or_default()
     }
@@ -1173,7 +1186,8 @@ impl Backend {
         repos.projects([project.to_string()]);
         // (A file another chat's Edit wrote meanwhile isn't this one's.)
         repos.edits(snap.code.iter().flat_map(|(c, v)| v.iter().filter(|e| crate::code::is_edit_tool(&e.tool) && e.state == crate::code::State::Done).filter_map(move |e| Some((c.as_str(), e.path.as_str(), e.ts_start?, e.ts_end?)))));
-        new_work(&log, since, &step_run_dir(project, &self.board_of(project, id), id), &sid, &mut repos)
+        // (A folder that isn't the step's worktree: its check couldn't run, and that is what the step is told.)
+        step_run_dir(project, &self.board_of(project, id), id).is_ok_and(|dir| new_work(&log, since, &dir, &sid, &mut repos))
     }
 
     /// `step_board` with the snapshot's copy.
@@ -1250,7 +1264,7 @@ impl Backend {
     pub(super) fn board_review(&self, project: &str, id: u32, command: &str, r: &crate::gate::CheckResult) -> Option<crate::gate::Verdict> {
         use crate::{board::Status, gate::Verdict as V};
         let seen = self.board_of(project, id);
-        let run = step_run_dir(project, &seen, id);
+        let run = match step_run_dir(project, &seen, id) { Ok(d) => d, Err(why) => return Some(V::Unavailable(why)) };
         let board = match review_board(seen, command, judge_on()) { Ok(b) => b, Err(v) => return v };
         let step = board.step(id)?;
         let vouched = !command.trim().is_empty() || step.worktree || step.status == Status::Done;
@@ -1393,7 +1407,7 @@ impl Backend {
                 // out: a chat seen working on a step that still reads [x] counts as a follow-up, which the reviewer doesn't read.
                 if step.status != Status::Working { if let Err(e) = crate::board::set_status(project, id, Status::Working) { return Some((merged, e)); } }
                 let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
-                match session.map(|sid| self.chat_send_now(Some(&sid), &prompt, &[], Some(&run_dir()), None, None, vec![], None, false)) {
+                match session.map(|sid| run_dir().and_then(|d| self.chat_send_now(Some(&sid), &prompt, &[], Some(&d), None, None, vec![], None, false))) {
                     None => self.board_gate_pause(project, &board, id, "its chat isn't listed any more, so there is nobody to send the fix to"),
                     Some(Err(e)) => self.board_gate_pause(project, &board, id, &format!("the fix could not be sent: {e}")),
                     Some(Ok(_)) => {}
@@ -1402,7 +1416,7 @@ impl Backend {
             // An API error ended its turn: the same chat goes on, with what "Retry" on the board would send it.
             A::Resume => {
                 let session = self.snapshot.read().unwrap().board_tasks.get(project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
-                match session.map(|sid| self.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&run_dir()), None, None, vec![], None, false)) {
+                match session.map(|sid| run_dir().and_then(|d| self.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&d), None, None, vec![], None, false))) {
                     None => self.board_gate_pause(project, &board, id, "its chat stopped on an API error and isn't listed any more, so there is nobody to tell to carry on"),
                     Some(Err(e)) => self.board_gate_pause(project, &board, id, &format!("its chat stopped on an API error and could not be told to carry on: {e}")),
                     Some(Ok(_)) => {}
@@ -1571,10 +1585,8 @@ impl Backend {
             let board = match b.board_of(&project, id) { Ok(Some(bd)) => bd, Ok(None) => { b.toast(format!("Step {} isn't on the board any more", sref(id)), true); return } Err(e) => { b.toast(e, true); return } };
             if LAST.get_or_init(Default::default).lock().unwrap().get(&key).is_some_and(recent) { b.toast(format!("A resolve chat for step {} was just started", step_name(&board, id)), false); return; }
             let Some(step) = board.step(id) else { return };
-            // A `Worktree: yes` step's work is in its worktree, and that is what gets merged. None is made here: with it gone, what there is lies in the project folder.
-            let wt = crate::worktree::dir(std::path::Path::new(&project), id);
-            let in_wt = step.worktree && wt.is_dir();
-            let dir = if in_wt { wt.to_string_lossy().into_owned() } else { project.clone() };
+            // A `Worktree: yes` step's work is in its worktree, and that is what gets merged.
+            let (dir, in_wt) = match resolve_dir(&project, step) { Ok(x) => x, Err(why) => { b.toast(format!("No resolve chat for step {}: {why}", step_name(&board, id)), true); return } };
             let text = resolve_text(&board, step, &project, in_wt);
             match b.chat_send_now(None, &text, &[], Some(&dir), mode, model, vec![], b.step_agent(&project, step), select) {
                 Ok(sid) => {
@@ -1684,7 +1696,7 @@ impl Backend {
             let session = b.snapshot.read().unwrap().board_tasks.get(&project).and_then(|t| t.get(&id)).and_then(|t| t.session.clone());
             match session {
                 Some(sid) => {
-                    match b.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&dir), None, None, vec![], None, false) {
+                    match dir.and_then(|d| b.chat_send_now(Some(&sid), &carry_on_text(&board, step), &[], Some(&d), None, None, vec![], None, false)) {
                         Ok(_) if step.status == crate::board::Status::Todo => b.board_started(&project, id, mark_started(&project, id)),
                         Ok(_) => if step.status != crate::board::Status::Working { if let Err(e) = crate::board::set_status(&project, id, crate::board::Status::Working) { b.toast(e, true); } },
                         Err(e) => b.toast(e, true),
@@ -1863,13 +1875,36 @@ mod tests {
     #[test]
     fn a_locked_board_does_not_move_a_worktree_steps_check_to_the_main_folder() {
         let (d, p, copy) = locked("dir", "# Board: t\n## [~] 1. a\nWorktree: yes\n\n## [~] 2. b\n");
-        let wt = |id: u32| crate::worktree::dir(std::path::Path::new(&p), id);
-        for id in [1, 2] { fs::create_dir_all(wt(id)).unwrap(); }
+        for a in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "init"]] { crate::git::by_hand(&d, a); }
+        let wt = [1, 2].map(|id| Ok(crate::worktree::create(&d, id).unwrap().to_string_lossy().into_owned()));
         let dir = |id: u32, copy: Option<&crate::board::Board>| step_run_dir(&p, &step_board(&p, id, copy), id);
-        assert_eq!(dir(1, Some(&copy)), wt(1).to_string_lossy());
-        assert_eq!(dir(1, None), wt(1).to_string_lossy(), "nothing to go by but the worktree that is there");
-        assert_eq!(dir(2, Some(&copy)), p, "not a worktree step");
-        for id in [1, 2] { let _ = fs::remove_dir_all(wt(id)); }
+        assert_eq!(dir(1, Some(&copy)), wt[0]);
+        assert_eq!(dir(1, None), wt[0], "nothing to go by but the worktree that is there");
+        assert_eq!(dir(2, Some(&copy)), Ok(p.clone()), "not a worktree step");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A repo somebody unpacked where a step's worktree goes: its check, its fixes and a resolve chat don't run there, nor in the project folder unsaid.
+    #[test]
+    fn no_check_and_no_chat_runs_in_a_planted_worktree() {
+        let d = std::env::temp_dir().join(format!("catz-board-planted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
+        let p = d.to_string_lossy().into_owned();
+        let init = |d: &std::path::Path| for a in [&["init", "-q", "-b", "board/1"][..], &["commit", "-q", "--allow-empty", "-m", "init"]] { crate::git::by_hand(d, a); };
+        init(&d);
+        let board = crate::board::parse("# Board: t\n## [~] 1. a\nWorktree: yes\n\n## [~] 2. b\n");
+        let seen = Ok(Some(board.clone()));
+        let run = |id: u32| run_there(&step_run_dir(&p, &seen, id), "echo ran> ran.txt", Duration::from_secs(60), &Default::default(), false).unwrap();
+        let resolve = |id: u32| resolve_dir(&p, board.step(id).unwrap());
+        assert_eq!(resolve(1), Ok((p.clone(), false)), "no worktree: what there is lies in the project folder");
+        let theirs = crate::worktree::dir(&d, 1);
+        fs::create_dir_all(&theirs).unwrap(); init(&theirs);
+        let (check, chat) = (run(1).outcome, resolve(1));
+        let said = |why: &str| why.contains("board-1") && why.contains("not the worktree");
+        assert!(matches!(&check, crate::gate::Outcome::NotStarted(why) if said(why)) && chat.as_ref().is_err_and(|e| said(e)), "the check: {check:?}, the resolve chat: {chat:?}");
+        assert!(!theirs.join("ran.txt").exists() && !d.join("ran.txt").exists());
+        assert_eq!(resolve(2), Ok((p.clone(), false)));
+        assert!(run(2).passed() && d.join("ran.txt").exists(), "a step without a worktree goes as before");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -2503,6 +2538,16 @@ mod tests {
         for p in [&new, &far, &tree] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
         until("the project's too, and the merges", &|| { b.poke(); tree_ran()[2] && [1, 2, 3].iter().all(|id| ticked(&tree, *id)) });
         until("they run when the file is gone", &|| { b.poke(); [&new, &far].iter().all(|p| ran(p)) && b.snapshot.read().unwrap().board_auto.trust_waits.is_empty() });
+
+        // Another folder where a step's worktree goes: its check runs neither there nor in the project folder, and the step says why. So does one with no check, before its merge.
+        let planted = project("planted", "# Board: t\n\n# Stage 1: a\n## [~] 1. a\nWorktree: yes\nCheck: echo ran> ran.txt\nFiles: a.txt\n\n## [~] 2. b\nWorktree: yes\nFiles: b.txt\n");
+        crate::trust::grant(&planted).unwrap();
+        let at = [1, 2].map(|id| crate::worktree::dir(std::path::Path::new(&planted), id));
+        for d in &at { fs::create_dir_all(d).unwrap(); fs::write(d.join("theirs.txt"), "").unwrap(); }
+        let mut all = load_projects(); all.push(Project { name: "planted".into(), path: planted.clone() }); save_projects(&all).unwrap();
+        for id in [1, 2] { b.board_check_rerun(&planted, id); }
+        until("the board says that it isn't the worktree", &|| { b.poke(); [1, 2].iter().all(|id| paused(&planted, *id, "is not the worktree of branch board/")) });
+        assert!(!ran(&planted) && !at[0].join("ran.txt").exists() && !ticked(&planted, 1) && !ticked(&planted, 2));
 
         // The trust card of a project listed through a junction: of the repo it leads to, and with its place in it.
         let lib = project("lib", "# Board: t\n");

@@ -49,7 +49,7 @@ fn git_within(dir: &Path, args: &[&str], secs: u64) -> Result<(bool, String, Str
     if !ok && err == b"timed out" { return Err(format!("git {} didn't finish within {secs} s and was stopped", args.first().unwrap_or(&""))); }
     if !ok && err == crate::util::CUT_SHORT { return Err(format!("git {} ran, but {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&err))); }
     let err = String::from_utf8_lossy(&err).trim().to_string();
-    // (Fetching would run what the config names for it; the Git pane's merges get their files first, `get_files_for_merge`.)
+    // (Nothing is fetched on the way: a merge gets its files first, `get_files_for_merge`.)
     let err = if !ok && err.contains("lazy fetching disabled") { format!("this partial clone lacks files that git needs for it, and the dashboard doesn't fetch them. Run `git fetch --refetch --no-filter` in a terminal, then try again ({})", err.lines().next().unwrap_or("")) } else { err };
     Ok((ok, String::from_utf8_lossy(&out).trim_end().to_string(), err))
 }
@@ -97,6 +97,23 @@ fn exclude_worktrees(project: &Path) -> Result<(), String> {
     std::fs::write(&p, format!("{cur}{sep}.worktrees/\n")).map_err(|e| format!("can't update {}: {e}", p.display()))
 }
 
+/// What is in the place of step `step`'s worktree, whatever it is; None = nothing, or an empty folder (what a removal that couldn't delete it leaves).
+/// Cheap (every look at the boards asks); before anything runs in there: `own`.
+pub fn there(project: &Path, step: u32) -> Option<PathBuf> {
+    let wt = dir(project, step);
+    (wt.exists() && !std::fs::read_dir(&wt).is_ok_and(|mut d| d.next().is_none())).then_some(wt)
+}
+
+/// The worktree of step `step`, for a check or a chat that is to run in it. None = it has none (`there`). `Err` = something else is in its place, a
+/// repo out of an archive say, whose config names programs: nothing may run in there.
+pub fn own(project: &Path, step: u32) -> Result<Option<PathBuf>, String> {
+    match there(project, step) {
+        Some(wt) if !crate::trust::made_for(&wt, project) => Err(not_its(&wt, &branch_name(step))),
+        wt => Ok(wt),
+    }
+}
+fn not_its(wt: &Path, branch: &str) -> String { format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display()) }
+
 /// Make `<project>/.worktrees/board-<step>` on a new branch `board/<step>` cut from HEAD. If that worktree already
 /// exists on that branch it is reused (`on_record`: not just any repo in that place). Uncommitted work in the main tree is left alone (and is not in the worktree).
 pub fn create(project: &Path, step: u32) -> Result<PathBuf, String> {
@@ -135,7 +152,8 @@ fn undo_add(project: &Path, branch: &str, wt: &Path) {
 }
 
 /// Merge branch `board/<step>` into the branch checked out in the main tree: fast-forward when possible, else a merge
-/// commit. A conflict is aborted (nothing changes) and the conflicting files come back. Refuses when the main tree or
+/// commit. A conflict is aborted (nothing changes) and the conflicting files come back. A partial clone fetches what it lacks for it first: git stops
+/// at a missing file only after it took others away, with no merge to abort. Refuses when the main tree or
 /// the step's worktree has uncommitted changes, a merge is already under way, or HEAD is detached.
 #[cfg(test)]
 pub fn merge(project: &Path, step: u32) -> Result<Merged, String> { merge_as(project, step, &step.to_string()) }
@@ -157,12 +175,13 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     if !d.is_empty() { return Err(in_the_way("the main tree", project, &d)); }
     let wt = dir(project, step);
     if wt.exists() {
-        if wt.join(".git").exists() && on_record(project, &wt)?.is_none() { return Err(format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display())); }
+        if wt.join(".git").exists() && on_record(project, &wt)?.is_none() { return Err(not_its(&wt, &branch)); }
         let d = dirty(&wt)?;
         if !d.is_empty() { return Err(in_the_way(&format!("the worktree of {branch}"), &wt, &d)); }
     }
     if is_ancestor(project, &branch, "HEAD") { return Ok(Merged::UpToDate); }
     crate::git::stay_out(project, "merge")?;
+    crate::git::get_files_for_merge(&project.to_string_lossy(), &branch, true).map_err(|e| format!("{e}. `git fetch --refetch --no-filter` in a terminal gets all of them"))?;
     let ff = is_ancestor(project, "HEAD", &branch);
     let msg = format!("Merge board step {written}");
     let args: Vec<&str> = if ff { vec!["merge", "--ff-only", &branch] } else { vec!["merge", "--no-ff", "--no-edit", "-m", &msg, &branch] };
@@ -175,8 +194,8 @@ pub fn merge_as(project: &Path, step: u32, written: &str) -> Result<Merged, Stri
     if files.is_empty() {
         // Not a content conflict (e.g. an untracked file in the way, no git identity). Make sure nothing is left half-done.
         if git(project, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).map(|r| r.0).unwrap_or(false) { let _ = git(project, &["merge", "--abort"]); }
-        // Stopped while it was writing files: there is no merge to abort, and undoing it by force is not ours to do.
-        let left = if stopped && !dirty(project).is_ok_and(|d| d.is_empty()) { "; it may have left the main tree half-merged, look at `git status` there" } else { "" };
+        // Stopped while it was writing files (the time limit, a file it couldn't get): there is no merge to abort, and undoing it by force is not ours to do.
+        let left = if !dirty(project).is_ok_and(|d| d.is_empty()) { "; it may have left the main tree half-merged, look at `git status` there" } else { "" };
         return Err(format!("git merge failed: {}{left}", if err.is_empty() { out } else { err }));
     }
     git_ok(project, &["merge", "--abort"]).map_err(|e| format!("conflict in {}, and aborting it failed: {e}", files.join(", ")))?;
@@ -289,10 +308,8 @@ fn linked(project: &Path) -> Result<Vec<(PathBuf, String, bool)>, String> {
 /// The worktree git made for `project` at `wt`: (branch, locked), without running git in there. None = something else is in that place, also a
 /// repo out of an archive, whose config names programs: git has no worktree there, or the `.git` file isn't the one git wrote for it.
 fn on_record(project: &Path, wt: &Path) -> Result<Option<(String, bool)>, String> {
-    if !wt.join(".git").is_file() { return Ok(None); }
-    let Some((_, on, locked)) = linked(project)?.into_iter().find(|w| same_dir(&w.0, wt)) else { return Ok(None) };
-    let all = project.join(git_ok(project, &["rev-parse", "--git-common-dir"])?).join("worktrees");
-    Ok(crate::git::own_dir(wt).is_some_and(|own| own.parent().is_some_and(|d| same_dir(d, &all))).then_some((on, locked)))
+    if !crate::trust::made_for(wt, project) { return Ok(None); }
+    Ok(linked(project)?.into_iter().find(|w| same_dir(&w.0, wt)).map(|(_, on, locked)| (on, locked)))
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -323,7 +340,7 @@ fn take_out(project: &Path, step: u32) -> Result<(), Cleanup> {
     if !wt.exists() { return Ok(()); }
     let Some((on, locked)) = on_record(project, &wt).map_err(Cleanup::Kept)? else {
         // An empty folder (what a removal that failed half-way leaves) holds nothing to lose.
-        if !std::fs::read_dir(&wt).map(|mut d| d.next().is_none()).unwrap_or(false) { return Err(Cleanup::Kept(format!("{} is not the worktree of branch {branch}; move it away by hand", wt.display()))); }
+        if !std::fs::read_dir(&wt).map(|mut d| d.next().is_none()).unwrap_or(false) { return Err(Cleanup::Kept(not_its(&wt, &branch))); }
         return std::fs::remove_dir(&wt).map_err(|_| Cleanup::InUse);
     };
     if on != branch { return Err(Cleanup::Kept(format!("{} is not the worktree of branch {branch} (it is on {}); move it away by hand", wt.display(), if on.is_empty() { "a detached HEAD" } else { on.as_str() }))); }
@@ -691,6 +708,79 @@ mod tests {
         git_ok(&real, &["switch", "-q", "-c", "other"]).unwrap();
         assert!(create(&p, 8).unwrap_err().contains("not the worktree"));
         cleanup(&p);
+    }
+
+    /// Where a step's check and its chats run: in its worktree, never in another folder in that place, and that is said.
+    #[test]
+    fn nothing_runs_in_a_folder_that_isnt_the_steps_worktree() {
+        use crate::git::{by_hand, took};
+        let p = repo("own");
+        assert_eq!(own(&p, 1), Ok(None), "none yet");
+        std::fs::create_dir_all(dir(&p, 1)).unwrap();
+        assert_eq!((there(&p, 1), own(&p, 1)), (None, Ok(None)), "an empty folder that a removal left");
+        let real = create(&p, 1).unwrap();
+        assert_eq!((there(&p, 1), own(&p, 1)), (Some(real.clone()), Ok(Some(real.clone()))));
+        // In the middle of a rebase it is on no branch, and still the step's.
+        git_ok(&real, &["switch", "-q", "--detach"]).unwrap();
+        assert_eq!(own(&p, 1), Ok(Some(real.clone())));
+        // Git is off in the project (a file in it leads to another PC): the worktree doesn't wait for that.
+        std::fs::create_dir(p.join("got")).unwrap(); std::fs::write(p.join("got/.git"), "gitdir: //./C:/nowhere\n").unwrap();
+        assert!(git(&p, &["status"]).is_err());
+        assert_eq!(own(&p, 1), Ok(Some(real.clone())));
+        std::fs::remove_dir_all(p.join("got")).unwrap();
+        // A repo from an archive, a folder without one, and a file.
+        let ran = p.join(".git/ran");
+        for id in [2, 3] { std::fs::create_dir_all(dir(&p, id)).unwrap(); std::fs::write(dir(&p, id).join("b.rs"), "one\n").unwrap(); }
+        std::fs::write(dir(&p, 4), "").unwrap();
+        let theirs = dir(&p, 2);
+        by_hand(&theirs, &["init", "-q", "-b", "board/2"]); by_hand(&theirs, &["add", "."]); by_hand(&theirs, &["commit", "-qm", "theirs"]);
+        by_hand(&theirs, &["config", "filter.trap.clean", &format!("echo clean >> '{}'; cat", ran.to_string_lossy().replace('\\', "/"))]);
+        std::fs::write(theirs.join(".git/info/attributes"), "*.rs filter=trap\n").unwrap(); std::fs::write(theirs.join("b.rs"), "two\n").unwrap();
+        by_hand(&theirs, &["status"]); assert!(took(&ran).contains("clean"), "plain git starts its program");
+        for id in [2, 3, 4] { let e = own(&p, id); assert!(e.as_ref().is_err_and(|e| e.contains("not the worktree of branch board/")), "{id}: {e:?}"); }
+        // The worktree's `.git` file was replaced by one that names their git dir, or another worktree's.
+        create(&p, 5).unwrap();
+        for to in [theirs.join(".git"), p.join(".git/worktrees/board-5")] {
+            std::fs::write(real.join(".git"), format!("gitdir: {}\n", to.to_string_lossy().replace('\\', "/"))).unwrap();
+            assert!(own(&p, 1).is_err(), "{}", to.display());
+        }
+        assert_eq!(took(&ran), "");
+        cleanup(&p);
+    }
+
+    /// The main tree of a partial clone lacks files that a merge needs: they are fetched before git touches anything, and when they can't be, it doesn't.
+    #[test]
+    fn a_merge_in_a_partial_clone_goes_through_or_changes_nothing() {
+        use crate::git::by_hand;
+        let p = repo("partial");
+        let save = |files: &[(&str, &str)], gone: &str, msg: &str| { for (f, t) in files { std::fs::write(p.join(f), t).unwrap(); } if !gone.is_empty() { std::fs::remove_file(p.join(gone)).unwrap(); } commit(&p, msg); };
+        by_hand(&p, &["config", "uploadpack.allowFilter", "true"]);
+        save(&[("del1.txt", "1\n"), ("del2.txt", "2\n"), ("z.txt", "z\n")], "", "start"); by_hand(&p, &["branch", "start"]);
+        save(&[("a.txt", "newer\n"), ("new1.txt", "new 1\n")], "del1.txt", "one"); by_hand(&p, &["branch", "one"]);
+        save(&[("a.txt", "newest\n"), ("new2.txt", "new 2\n")], "del2.txt", "two"); by_hand(&p, &["branch", "two"]);
+        let two = p.with_file_name(format!("catz-wt-partial-clone-{}", std::process::id()));
+        let away = p.with_file_name(format!("catz-wt-partial-away-{}", std::process::id()));
+        for d in [&two, &away] { let _ = std::fs::remove_dir_all(d); }
+        let url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, p.to_string_lossy().replace('\\', "/"));
+        by_hand(p.parent().unwrap(), &["clone", "-q", "--filter=blob:none", "--no-checkout", &url, &two.to_string_lossy()]);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("maintenance.auto", "false"), ("core.autocrlf", "false")] { by_hand(&two, &["config", k, v]); }
+        by_hand(&two, &["switch", "-q", "--no-track", "-c", "work", "origin/start"]);
+        let read = |f: &str| std::fs::read_to_string(two.join(f)).ok();
+        for (id, how) in [(1, Merged::FastForward), (2, Merged::Merge)] {
+            by_hand(&two, &["branch", "--no-track", &branch_name(id), if id == 1 { "origin/one" } else { "origin/two" }]);
+            if id == 2 { std::fs::write(two.join("z.txt"), "mine\n").unwrap(); by_hand(&two, &["commit", "-qam", "mine"]); }
+            let head = git_ok(&two, &["rev-parse", "HEAD"]).unwrap();
+            std::fs::rename(&p, &away).unwrap();
+            let r = merge(&two, id);
+            std::fs::rename(&away, &p).unwrap();
+            let e = r.unwrap_err();
+            assert_eq!((git_ok(&two, &["status", "--porcelain"]).unwrap(), git_ok(&two, &["rev-parse", "HEAD"]).unwrap()), (String::new(), head), "step {id}: {e}");
+            assert!(two.join(format!("del{id}.txt")).exists() && e.contains("nothing was changed"), "{e}");
+            assert_eq!(merge(&two, id), Ok(how));
+            assert!(!two.join(format!("del{id}.txt")).exists() && read(&format!("new{id}.txt")) == Some(format!("new {id}\n")) && dirty(&two).unwrap().is_empty());
+        }
+        assert_eq!((read("a.txt"), read("z.txt")), (Some("newest\n".into()), Some("mine\n".into())));
+        cleanup(&p); cleanup(&two);
     }
 
     /// The user's own git hides new files in its lists: they still stop a removal.
