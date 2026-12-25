@@ -2716,9 +2716,10 @@ mod tests {
         for (k, v) in [("maintenance.geometric-repack.auto", "-1"), ("maintenance.autoDetach", "false")] { by_hand(&two, &["config", k, v]); }
         let packs = || std::fs::read_dir(two.join(".git/objects/pack")).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "pack")).count();
         let before = packs();
-        get_files_for_merge(&t, "origin/y").unwrap();
+        let sub = two.join("sub").to_string_lossy().into_owned();
+        get_files_for_merge(&sub, "origin/y").unwrap();
         assert!(packs() > before, "fetched, and not packed into one: {before} -> {}", packs());
-        merge_branch(&two.join("sub").to_string_lossy(), "origin/y", "main", "main", false).unwrap();
+        merge_branch(&sub, "origin/y", "main", "main", false).unwrap();
         assert_eq!(std::fs::read_to_string(two.join("c.txt")).unwrap(), text(&[1, 10, 20, 30]));
         let _ = std::fs::remove_dir_all(&base);
     }
