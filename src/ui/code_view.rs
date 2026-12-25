@@ -37,7 +37,7 @@ struct Doc { path: String, ed: Option<Editor>, /** The text's base is a file, no
     /// What the file holds now, while nobody can tell yet which of the calls are in it (`which`): it waits for their results, and the text stays as it
     /// was.
     aside: Option<Arc<Disk>>,
-    /// One of the calls is `held` since just now: what was put aside is looked at again.
+    /// One of the calls is `held` since just now, or no more: what was put aside is looked at again.
     look: bool,
     /// The text on its way to the disk, and whether Ctrl+S came again meanwhile.
     saving: Option<Arc<Disk>>, again: bool, err: Option<String>, /** Like `err`, but it stays until it is clicked away. */ told: Option<String>, seen: Option<Instant>,
@@ -156,19 +156,22 @@ impl Doc {
     }
     /// How the calls stand now that the file holds `disk`: one with a good result is in it (it was read after that), one that isn't written to its end isn't.
     /// The text itself says it of those without a result only if it is, to the letter, the base with some of them, or if a call's place is as it was. One that
-    /// hasn't run (`Live::held`) isn't in it, whatever it looks like. None = nobody can tell before the next result: a formatter had the call, or its place is
-    /// gone from the file while it is still to come. Don't guess then: a call that counts as landed too early is lost from the text, and a Ctrl+S that waits
+    /// hasn't run (`Live::held`) isn't in it, whatever it looks like. None = nobody can tell before the next result: a formatter had the call, its place is
+    /// gone from the file while it is still to come, or the file has it to the letter though it is held. Don't guess then: a call that counts as landed too early is lost from the text, and a Ctrl+S that waits
     /// for it goes out.
     fn which(&self, disk: &Disk) -> Option<Vec<End>> {
         let (base, now) = (self.ed.as_ref().map(|e| lf(&e.text.base().raw)).unwrap_or_default(), lf(&disk.raw));
         let n = self.live.len().min(63);
         let mask = |f: &dyn Fn(&Live) -> bool| self.live.iter().take(n).enumerate().filter(|(_, l)| f(l)).fold(0u64, |m, (i, _)| m | 1 << i);
-        let (may, must) = (mask(&|l| l.done && !l.held), mask(&|l| l.read));
+        let (may, held, must) = (mask(&|l| l.done), mask(&|l| l.held), mask(&|l| l.read));
         // Which of them make this very text of the base. (Many calls: only the first so many, as they land one after the other.)
         let sets = if n <= 6 { (0..1u64 << n).collect::<Vec<_>>() } else { (0..=n).map(|k| (1u64 << k) - 1).collect() };
         let some = |m: u64| self.live.iter().take(n).enumerate().filter(move |(i, _)| m >> i & 1 == 1).map(|(_, l)| l);
         let long = |m: u64| some(m).fold(base.len() as i64, |n, l| if l.whole { l.new.len() as i64 } else { n + l.new.len() as i64 - l.old.len() as i64 });
-        let fit: Vec<u64> = sets.into_iter().filter(|&m| m & !may == 0 && m & must == must && long(m) == now.len() as i64 && some(m).try_fold(base.clone(), |t, l| l.full(&t)).as_ref() == Some(&now)).collect();
+        let mut fit: Vec<u64> = sets.into_iter().filter(|&m| m & !may == 0 && m & must == must && long(m) == now.len() as i64 && some(m).try_fold(base.clone(), |t, l| l.full(&t)).as_ref() == Some(&now)).collect();
+        // (With one that is held: somebody wrote the very same, or it ran and `calls` is older than the text. All of it shows already, so it can wait until more
+        // is known.)
+        let any = !fit.is_empty(); fit.retain(|m| m & held == 0); if any && fit.is_empty() { return None; }
         if let Some(&m) = fit.first() { return (fit.len() == 1).then(|| (0..self.live.len()).map(|i| if i < n && m >> i & 1 == 1 { End::In } else { End::Stay }).collect()); }
         let was = self.live.iter().filter(|l| l.read && l.done).fold(base, |t, l| l.full(&t).unwrap_or(t));
         // `then` = the file's text with those that go on. (Mixed line ends: nothing is put into it, see `settle`.)
@@ -185,12 +188,12 @@ impl Doc {
     }
     /// Which calls are written to their end by now, and which of them haven't run for sure: what is left are those the file can have.
     /// (`calls` may be a moment older than the text that is judged next. Then a call counts as held that was let through just now, or whose turn came just now:
-    /// it shows twice until its result.)
+    /// `which` waits if the text has it to the letter; if somebody else changed the file, too, it shows twice until its result.)
     fn written(&mut self, calls: &[FileCall], newest: &dyn Fn(&str) -> bool) {
         let Some(e) = &mut self.ed else { return };
         for l in &mut self.live {
             let c = calls.iter().find(|c| c.id == l.id);
-            let held = c.is_some_and(|c| c.held); self.look |= held && !l.held; l.held = held;
+            let held = c.is_some_and(|c| c.held); self.look |= held != l.held; l.held = held;
             let Some(f) = c.and_then(|c| c.view.as_ref()).and_then(|v| v.full.as_ref()) else { continue };
             if !l.done { l.new.clone_from(&f.1); l.done = true; }
             if !newest(&l.id) { let to = l.all(); l.put_to(e, to); }
@@ -1300,6 +1303,10 @@ mod tests {
             // While the edit itself runs nobody can tell.
             let mut d = start(); hear(&mut d, &then[..then.len() - 1]); d.read("a", disk(now)); assert!(d.docs["a"].aside.is_some());
         }
+        // The file is quicker than the command's result: the edit doesn't show twice, and it has landed once that result is heard, however long its own takes.
+        let (mut d, now) = (open("a\nfoo\nz\ny\n"), both("a\nfoo\nz\ny\n")); writes(&mut d, "1", "foo\n", new, 99); hear(&mut d, &said); d.read("a", disk(&now));
+        assert_eq!(raw(&d), now, "twice"); assert_eq!(d.docs["a"].live.len(), 1, "it may be somebody else's"); said.push(over("b")); hear(&mut d, &said);
+        assert_eq!(state(&d), is(&now, false, false)); assert!(d.docs["a"].live.is_empty() && d.docs["a"].aside.is_none());
     }
     /// Two calls, a formatter and somebody else, in any order, with the file read or not after each: a call that wasn't let through yet is never taken for
     /// landed, none of them shows twice, and at the end the text is the file's.
