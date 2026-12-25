@@ -68,9 +68,13 @@ fn grant_in(file: &Path, known: &mut List, dir: &str) -> Result<(), String> {
 /// a trusted folder's repo. When that folder is only a part of its repo: in all of the repo, as git reads that `.git` anyway.
 pub(crate) fn check(dir: &Path) -> Result<(), String> { if list().is_none_or(|l| allowed(dir, &l)) { Ok(()) } else { Err(OFF.into()) } }
 /// Does git in `dir` wait for the user's yes? Not where there is no repo.
-pub(crate) fn asks(dir: &Path) -> bool { holds_checks(dir) && !no_repo(dir) }
-/// Do a board's checks in `dir` wait for the user's yes? With git or without: a project from a zip often has no `.git`, and its BOARD.md names commands all the same.
-pub(crate) fn holds_checks(dir: &Path) -> bool { check(dir).is_err() && std::fs::canonicalize(dir).is_ok() }
+pub(crate) fn asks(dir: &Path) -> bool { check(dir).is_err() && std::fs::canonicalize(dir).is_ok_and(|d| repo_of(&d).is_some()) }
+/// Do the checks of the board in the project folder `dir` wait for the user's yes? With git or without: a project from a zip often has no `.git`, and its BOARD.md names commands all the same.
+/// Without git the yes has to be to this very folder: one unpacked in a trusted folder is somebody else's all the same, as a repo in there is (`allowed`).
+pub(crate) fn holds_checks(dir: &Path) -> bool {
+    let Ok(real) = std::fs::canonicalize(dir) else { return false };
+    if repo_of(&real).is_some() { check(dir).is_err() } else { list().is_some_and(|l| !l.contains(&real)) }
+}
 /// No git in `dir` or above it: its Git pane can't ask, so the board does (`ASK_HERE`).
 pub(crate) fn no_repo(dir: &Path) -> bool { std::fs::canonicalize(dir).is_ok_and(|d| repo_of(&d).is_none()) }
 /// Did the user say yes to this very folder, with the Git pane's button for a repo inside a trusted one (`git::links`)?
@@ -276,7 +280,12 @@ pub(crate) mod tests {
         assert!(holds_checks(&d) && asks(&d) && !no_repo(&d) && !no_repo(&d.join("sub")));
         std::fs::remove_dir(d.join(".git")).unwrap();
         only(&[&d]);
-        assert!(!holds_checks(&d) && !holds_checks(&d.join("sub")));
+        assert!(!holds_checks(&d) && holds_checks(&d.join("sub")), "a project unpacked in a trusted folder asks for itself");
+        only(&[&d, &d.join("sub")]);
+        assert!(!holds_checks(&d.join("sub")));
+        std::fs::create_dir(d.join(".git")).unwrap(); only(&[&d]);
+        assert!(!holds_checks(&d.join("sub")), "a part of a trusted repo");
+        std::fs::remove_dir(d.join(".git")).unwrap();
         only(&[]);
         assert!(!holds_checks(&d.join("missing")), "nothing runs there");
         let _ = std::fs::remove_dir_all(&d);
