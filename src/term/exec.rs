@@ -358,6 +358,8 @@ struct Pending {
     baseline: usize,
     /// The watch's change counter when `prompt_back` last looked (it looks once per quiet period).
     checked_seq: AtomicU64,
+    /// The complete echo was on the screen once (the command may have cleared it since).
+    echoed: AtomicBool,
 }
 
 struct View { lines: Vec<String>, echo_end: Option<usize>, cursor_line: usize, left: String, cursor_col: usize, cut: bool }
@@ -375,7 +377,10 @@ impl Pending {
     /// Has it ended? Marker first (cheap: only the bottom of the screen), then "the prompt is back".
     fn poll(&self) -> Option<Ended> {
         let g = self.watch.grab(self.baseline, Some(self.watch.screen_rows() + 8));
-        for l in logical(&g.rows) { if let Some((_, code)) = find_marker(&l.text, &self.nonce) { return Some(Ended::Marker(code)); } }
+        for l in logical(&g.rows) {
+            if let Some((_, code)) = find_marker(&l.text, &self.nonce) { return Some(Ended::Marker(code)); }
+            if l.text.contains(&self.tail) { self.echoed.store(true, Ordering::Relaxed); }
+        }
         let seq = self.watch.seq.load(Ordering::Relaxed);
         if self.watch.quiet_for() >= PROMPT_QUIET && self.checked_seq.swap(seq, Ordering::Relaxed) != seq && self.prompt_back() { return Some(Ended::PromptBack); }
         None
@@ -396,7 +401,8 @@ impl Pending {
     /// Does the command run? The echo is complete and the cursor has left it (the shell read the Enter), and there is output, or `STARTING` went by.
     fn started(&self) -> bool {
         let v = self.view();
-        let Some(e) = v.echo_end else { return v.cut }; // so much came out that the echo is gone
+        let Some(e) = v.echo_end else { return v.cut || self.echoed.load(Ordering::Relaxed) }; // the command scrolled it away, or cleared the screen
+        self.echoed.store(true, Ordering::Relaxed);
         v.cursor_line > e && (self.watch.quiet_for() >= STARTING || v.lines[e + 1..].iter().any(|l| !l.trim().is_empty()))
     }
 
@@ -517,7 +523,7 @@ impl Exec {
             });
             let baseline = watch.cursor_row();
             *lock(&self.prompt) = watch.left();
-            let p = Arc::new(Pending { watch, _tap: tap, shell: self.shell, nonce, tail: w.tail.clone(), echo_lines: w.lines.len(), first: w.first.clone(), baseline, checked_seq: AtomicU64::new(u64::MAX) });
+            let p = Arc::new(Pending { watch, _tap: tap, shell: self.shell, nonce, tail: w.tail.clone(), echo_lines: w.lines.len(), first: w.first.clone(), baseline, checked_seq: AtomicU64::new(u64::MAX), echoed: AtomicBool::new(false) });
             *st = Some(p.clone());
             self.session.send(&w.bytes);
             p
@@ -734,6 +740,18 @@ mod tests {
     }
     impl Drop for Over { fn drop(&mut self) { self.0.over.store(true, Ordering::SeqCst); } }
     struct Over(Arc<SlowBash>);
+
+    #[test]
+    fn a_ctrl_c_to_a_command_that_cleared_the_screen_goes_out_at_once() {
+        let (f, x) = exec();
+        f.say(Reply::Hang);
+        assert!(matches!(x.run("watch it", Duration::from_millis(100)), Ok(Outcome::Running { .. })));
+        f.out("\x1b[2J\x1b[Hall quiet");
+        let t = Instant::now();
+        x.interrupt(Duration::ZERO);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(*lock(&f.typed), b"\x03");
+    }
 
     #[test]
     fn a_ctrl_c_waits_until_the_shell_has_started_the_typed_command() {
