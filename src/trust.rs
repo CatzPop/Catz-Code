@@ -193,8 +193,8 @@ pub(crate) mod tests {
         let off = |r: Result<String, String>| { let e = r.unwrap_err(); assert!(e.ends_with(OFF), "{e}"); };
         assert!(git::locate(&p).is_none() && git::status(&p, &repo).is_none() && git::branches(&p).is_empty() && git::log(&p, 5, false).is_empty());
         for silent in [true, false] { off(git::fetch(&p, silent).map(|_| String::new())); }
-        off(git::push(&p).map(|_| String::new())); off(git::pull(&p).map(|_| String::new())); off(git::merge(&p).map(|_| String::new()));
-        off(git::merge_preview(&p, "other", "main", 3).map(|_| String::new())); off(git::merge_branch(&p, "other", "main", "main", false)); off(git::merge_branch(&p, "main", "other", "main", false));
+        off(git::push(&p, &Default::default()).map(|_| String::new())); off(git::pull(&p).map(|_| String::new())); off(git::merge(&p).map(|_| String::new()));
+        off(git::merge_preview(&p, "other", "main", 3).map(|_| String::new())); off(git::merge_branch(&p, "other", "main", "main", None)); off(git::merge_branch(&p, "main", "other", "main", None));
         assert!(git::commit_tracked(&p, "m", &[], &[]).is_err() && git::commit_paths(&p, "m", &files, &[]).is_err() && git::switch(&p, "other", false).is_err() && git::new_branch(&p, "n").is_err() && git::undo_last(&p, false).is_err());
         assert!(git::file_diff(&p, "a.rs").contains(OFF) && git::show(&p, "HEAD").contains(OFF));
         assert_eq!(changes::diff(&p, "HEAD", &files), OFF);
@@ -225,7 +225,7 @@ pub(crate) mod tests {
         let repo = git::Repo { common: dir.join(".git"), own: dir.join(".git"), prefix: String::new() };
         assert!(git::locate(&p).is_none() && git::status(&p, &repo).is_none() && git::links(&dir).is_err());
         assert!(git::commit_tracked(&p, "m", &[], &[]).is_err() && git::commit_paths(&p, "m", &files, &[]).is_err() && git::switch(&p, "other", false).is_err() && git::new_branch(&p, "n").is_err());
-        assert!(git::merge_branch(&p, "other", "main", "main", false).is_err() && git::pull(&p).is_err() && git::merge(&p).is_err() && git::undo_last(&p, false).is_err());
+        assert!(git::merge_branch(&p, "other", "main", "main", None).is_err() && git::pull(&p).is_err() && git::merge(&p).is_err() && git::undo_last(&p, false).is_err());
         assert!(git::file_diff(&p, "a.rs").contains(OFF) && changes::diff(&p, "HEAD", &files) == OFF);
         assert!(worktree::create(&dir, 1).is_err() && worktree::merge_as(&dir, 1, "1").is_err() && worktree::clean_copy(&dir).is_err());
         assert_eq!(git::took(&ran), "", "{tag}");

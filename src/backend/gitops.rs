@@ -4,6 +4,7 @@
 //! (by anyone: FETCH_HEAD's time) is older than `FETCH_EVERY_MS`; never under PASSIVE. No lock here is held while git runs.
 use super::*;
 use crate::git;
+use crate::util::{Stop, StopAt};
 
 /// What the Git pane's buttons ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,8 @@ static DETAILS: std::sync::LazyLock<Mutex<HashMap<String, Slot<Arc<GitDetail>>>>
 static DIFFS: std::sync::LazyLock<Mutex<HashMap<(String, String), Slot<GitDiff>>>> = std::sync::LazyLock::new(Default::default);
 /// Commit-message drafts per project: `busy` while one is written, `value` = a finished one the pane hasn't taken yet.
 static DRAFTS: std::sync::LazyLock<Mutex<HashMap<String, Slot<String>>>> = std::sync::LazyLock::new(Default::default);
+/// What stops the push of the action that runs on a project's repo (`Backend::git_busy`), also of one that commits or merges first.
+static PUSHES: std::sync::LazyLock<Mutex<HashMap<String, Arc<Stop>>>> = std::sync::LazyLock::new(Default::default);
 /// The files that were new in a commit undone just now, per project, until the pane takes them (`git_undone_take`).
 static UNDONE: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> = std::sync::LazyLock::new(Default::default);
 /// The History tab's commits per project (`sig` = the status they were read for) and each commit's patch ((project, sha), never stale).
@@ -161,7 +164,21 @@ impl Backend {
     pub fn git_drawn(&self, project: &str, st: &git::Status) -> bool { self.git_out.lock().unwrap().1.get(project) == Some(st) }
 
     /// What is running on this project's repo right now ("Pushing…"), for the Git pane; see `busy_say`.
-    pub fn git_busy(&self, project: &str) -> Option<&'static str> { self.git_busy.lock().unwrap().get(project).map(|(label, since)| busy_say(label, since.elapsed())) }
+    pub fn git_busy(&self, project: &str) -> Option<&'static str> {
+        let (label, since) = *self.git_busy.lock().unwrap().get(project)?;
+        Some(match push_at(project) {
+            StopAt::Before => busy_say(label, since.elapsed()),
+            StopAt::Runs(since) => busy_say("Pushing…", since.elapsed()),
+            StopAt::Asked => "Stopping the push…",
+            StopAt::Over => "Pushing…",
+        })
+    }
+    /// A commit runs there, or the push that goes with it.
+    pub fn git_commits(&self, project: &str) -> bool { self.git_busy.lock().unwrap().get(project).is_some_and(|b| b.0 == "Committing…") }
+    /// A push runs there that the user may want to stop. Not in its first moments: the button would come where "Push" was, under a double click.
+    pub fn git_can_stop(&self, project: &str) -> bool { matches!(push_at(project), StopAt::Runs(since) if since.elapsed() > Duration::from_secs(2)) }
+    /// Stop that push (`git::push`); `git_run` says how it went.
+    pub fn git_stop_push(&self, project: &str) { if PUSHES.lock().unwrap().get(project).is_some_and(|s| s.ask()) { self.wake(); } }
 
     /// The Git pane's per-file marks and line counts for a project (the last read; None until the first one is done). Starts a new read
     /// on a thread when the changed files differ from the last read or it is older than `DETAIL_MAX_AGE`. Call every frame the pane is open.
@@ -346,15 +363,21 @@ impl Backend {
         { let mut b = self.git_busy.lock().unwrap(); if b.contains_key(project) { return; } b.insert(project.to_string(), (label, Instant::now())); }
         self.wake();
         let (me, p) = (self.arc(), project.to_string());
-        std::thread::spawn(move || {
-            let r = git_exec(&me, &p, &op);
-            me.git_refresh(&p); // (first: the pane waits until it draws this list, `git_drawn`)
-            me.git_busy.lock().unwrap().remove(&p);
-            me.wake();
-            match r { Ok(t) => me.toast(clip(&t, 120), false), Err(e) => me.toast(clip(&format!("git: {e}"), 300), true) }
-        });
+        std::thread::spawn(move || me.git_work(&p, &op));
+    }
+    /// `git_run`'s thread.
+    fn git_work(&self, p: &str, op: &GitOp) {
+        let stop = Arc::new(Stop::default());
+        PUSHES.lock().unwrap().insert(p.to_string(), stop.clone());
+        let r = git_exec(self, p, op, &stop);
+        self.git_refresh(p); // (first: the pane waits until it draws this list, `git_drawn`)
+        PUSHES.lock().unwrap().remove(p); // (before the next action can put its own there)
+        self.git_busy.lock().unwrap().remove(p);
+        self.wake();
+        match r { Ok(t) => self.toast(clip(&t, 200), false), Err(e) => self.toast(clip(&format!("git: {e}"), 300), !e.ends_with(git::STOPPED)) }
     }
 }
+fn push_at(project: &str) -> StopAt { PUSHES.lock().unwrap().get(project).map_or(StopAt::Before, |s| s.at()) }
 
 /// Look now whether something keeps git off in `folder`, a trusted project or the worktree of a step in one, and keep the answer for `Backend::git_far`:
 /// why, or None. It waits for git: not on the state thread.
@@ -382,19 +405,19 @@ pub fn busy_say(label: &'static str, since: Duration) -> &'static str {
     }
 }
 
-/// Run one of the Git pane's actions (on a backend thread). Ok = the toast's text.
-fn git_exec(me: &Backend, p: &str, op: &GitOp) -> Result<String, String> {
+/// Run one of the Git pane's actions (on a backend thread). Ok = the toast's text. `stop` is for its push.
+fn git_exec(me: &Backend, p: &str, op: &GitOp, stop: &Stop) -> Result<String, String> {
     match op {
         GitOp::Fetch => git::fetch(p, false).map(|_| "Fetched".into()),
-        GitOp::Push => git::push(p).map(|_| "Pushed".into()),
+        GitOp::Push => git::push(p, stop).map(|_| "Pushed".into()),
         GitOp::Pull => git::pull(p).map(|_| "Pulled".into()),
         GitOp::Merge => git::merge(p).map(|_| "Merged".into()),
         GitOp::Commit { msg, new, out } => git::commit_tracked(p, msg, new, out).map(|l| format!("Committed {l}")),
         GitOp::CommitPaths { msg, paths, out } => git::commit_paths(p, msg, paths, out).map(|l| format!("Committed {l}")),
-        GitOp::CommitPush(c) => { let done = git_exec(me, p, c)?; git::push(p).map(|_| format!("{done} and pushed it")).map_err(|e| format!("{done}, but the push failed: {}", e.lines().next().unwrap_or(""))) }
+        GitOp::CommitPush(c) => { let done = git_exec(me, p, c, stop)?; git::push(p, stop).map(|_| format!("{done} and pushed it")).map_err(|e| format!("{done}, but {}", git::push_failed(&e))) }
         GitOp::Switch(name, remote) => git::switch(p, name, *remote).map(|_| format!("Switched to {}", if *remote { name.split_once('/').map_or(name.as_str(), |x| x.1) } else { name })),
         GitOp::NewBranch(name) => git::new_branch(p, name).map(|_| format!("Made branch {} and switched to it", name.trim())),
-        GitOp::MergeInto { from, into, push } => { let cur = me.git_out.lock().unwrap().1.get(p).map(|s| s.branch.clone()).unwrap_or_default(); git::merge_branch(p, from, into, &cur, *push) }
+        GitOp::MergeInto { from, into, push } => { let cur = me.git_out.lock().unwrap().1.get(p).map(|s| s.branch.clone()).unwrap_or_default(); git::merge_branch(p, from, into, &cur, push.then_some(stop)) }
         GitOp::Undo => { let up = me.git_out.lock().unwrap().1.get(p).is_none_or(|s| s.upstream); git::undo_last(p, up).map(|(s, new)| { UNDONE.lock().unwrap().insert(p.to_string(), new); format!("Undid \"{s}\"; its changes are back in the list") }) }
     }
 }
@@ -426,4 +449,59 @@ pub(super) fn uncommitted(sessions: &[SessionView], projects: &[Project], change
         if n > 0 { out.insert(s.session_id.clone(), n); }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::tests::{in_the_hook, never_went_out, slow_push_repo};
+
+    /// The Git pane's Stop, while the push hangs in its hook: the pane is free again, and nothing went out. The same for a push after a commit,
+    /// whose own part can't be stopped. In a process of its own, with an empty home: the backend reads and writes the user's folders.
+    #[test]
+    fn the_git_pane_is_free_after_a_stopped_push() {
+        use std::os::windows::process::CommandExt;
+        let home = std::env::temp_dir().join(format!("catz-push-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "backend::gitops::tests::pushes_in_a_home_of_their_own", "--ignored", "--nocapture"])
+            .env("CATZ_PUSH_HOME", &home).env("USERPROFILE", &home).env("CLAUDE_BIN", home.join("no-claude.exe")).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap();
+        let _ = fs::remove_dir_all(&home);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed") && text.contains("both pushes: ok"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "started by the_git_pane_is_free_after_a_stopped_push, with a home of its own"]
+    fn pushes_in_a_home_of_their_own() {
+        let Some(home) = std::env::var_os("CATZ_PUSH_HOME").map(PathBuf::from) else { return };
+        assert_eq!(crate::util::home(), home);
+        let b = Backend::new(Arc::new(|| {}));
+        let one = |commit: bool| {
+            let (base, dir, d) = slow_push_repo(if commit { "pane-stop-commit" } else { "pane-stop" });
+            let op = if commit {
+                fs::write(dir.join("b.rs"), "b\n").unwrap();
+                GitOp::CommitPush(Box::new(GitOp::Commit { msg: "two".into(), new: vec!["b.rs".into()], out: vec![] }))
+            } else { GitOp::Push };
+            b.git_stop_push(&d);
+            let label = if commit { "Committing…" } else { "Pushing…" };
+            b.git_busy.lock().unwrap().insert(d.clone(), (label, Instant::now()));
+            assert!(b.git_busy(&d) == Some(label) && !b.git_can_stop(&d));
+            std::thread::scope(|s| {
+                let t = s.spawn(|| git::through_wrapper(|| b.git_work(&d, &op)));
+                in_the_hook(&dir);
+                assert!(b.git_busy(&d).is_some_and(|l| l.starts_with("Pushing…")) && b.git_commits(&d) == commit, "{:?}", b.git_busy(&d));
+                while !b.git_can_stop(&d) { assert!(!t.is_finished()); std::thread::sleep(Duration::from_millis(50)); }
+                b.git_stop_push(&d);
+                assert_eq!((b.git_can_stop(&d), b.git_busy(&d).is_none_or(|l| l == "Stopping the push…")), (false, true));
+            });
+            assert!(b.git_busy(&d).is_none() && !b.git_can_stop(&d) && !PUSHES.lock().unwrap().contains_key(&d));
+            let said: Vec<(String, bool)> = b.toasts.lock().unwrap().iter().map(|t| (t.text.clone(), t.error)).collect();
+            assert!(said.iter().any(|(t, bad)| t.ends_with(git::STOPPED) && t.contains("Committed ") == commit && !bad), "{said:?}");
+            never_went_out(&base, &dir);
+            let _ = fs::remove_dir_all(&base);
+        };
+        std::thread::scope(|s| { s.spawn(|| one(false)); s.spawn(|| one(true)); });
+        println!("both pushes: ok");
+    }
 }

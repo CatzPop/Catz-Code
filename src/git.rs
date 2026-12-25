@@ -4,6 +4,7 @@
 //! The background calls (`silent`) can't ask for a password in any way; the ones the user clicked may show git's own sign-in window.
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::util::Stop;
 
 /// What `git status` says about one repo. `files` are repo-root-relative, lower case, `/`; an untracked folder is one entry ending in `/`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -1420,7 +1421,7 @@ pub(crate) fn without_git<T>(f: impl FnOnce() -> T) -> T { tests::PROGRAM.set(So
 pub(crate) fn through_wrapper<T>(f: impl FnOnce() -> T) -> T { tests::PROGRAM.set(tests::wrapper()); let r = f(); tests::PROGRAM.set(None); r }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
@@ -1469,7 +1470,7 @@ mod tests {
         for (at, f) in [("side", "s.txt"), ("into", "i.txt")] { g(&dir, &["switch", "-q", at]); put(&base, f, "x\n"); g(&dir, &["add", f]); g(&dir, &["-c", "core.hooksPath=none", "commit", "-qm", at]); }
         g(&dir, &["switch", "-q", "main"]);
         for (n, into) in [(3, "main"), (4, "into")] {
-            let r = short(&|| merge_branch(&dir, "side", into, "main", false));
+            let r = short(&|| merge_branch(&dir, "side", into, "main", None));
             ended(n);
             if r.is_err() { std::thread::sleep(std::time::Duration::from_secs(2)); }
             assert_eq!((r.is_ok(), log_of(&dir, into), st(&dir).files), (true, 2, vec![]), "a merge into {into}: {r:?}");
@@ -1499,6 +1500,50 @@ mod tests {
         assert!(r.as_ref().is_err_and(|e| e.contains("failed to push")), "{r:?}");
         hook(0);
         assert_eq!((short(), out()), (Ok(()), true));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// A repo with a commit to push to `remote.git` beside it, and a `pre-push` that lets it go after half a minute of `looking`.
+    pub(crate) fn slow_push_repo(tag: &str) -> (PathBuf, PathBuf, String) {
+        let (base, dir, d) = small_repo(tag);
+        by_hand(&base, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        by_hand(&dir, &["remote", "add", "origin", "../remote.git"]); by_hand(&dir, &["push", "-qu", "origin", "main"]);
+        put(&dir, "a.rs", "two\n"); by_hand(&dir, &["commit", "-qam", "two"]);
+        put(&dir, ".git/hooks/pre-push", "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do echo x >> .git/looking; echo looking; sleep 1; done\necho x > .git/looked\nexit 0\n");
+        (base, dir, d)
+    }
+    /// Wait until its hook is at work.
+    pub(crate) fn in_the_hook(dir: &Path) {
+        for _ in 0..1200 { if dir.join(".git/looking").exists() { return; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        panic!("the hook never ran");
+    }
+    /// The hook was cut off (it wrote a line every second), and nothing went out: a git that lives sends it as soon as its hook is gone.
+    pub(crate) fn never_went_out(base: &Path, dir: &Path) {
+        let looks = || std::fs::read_to_string(dir.join(".git/looking")).unwrap().lines().count();
+        let n = looks();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(looks() == n && !dir.join(".git/looked").exists(), "the hook went on");
+        let last = |at: &str| g(&base.to_string_lossy(), &["--git-dir", at, "log", "-1", "--format=%s", "main"]).trim().to_string();
+        assert_eq!((last("remote.git"), last(&dir.join(".git").to_string_lossy())), ("start".into(), "two".into()));
+    }
+    /// The user stops a push while its `pre-push` runs: with the hook alone cut off, git would send it.
+    #[test]
+    fn a_stopped_push_sends_nothing() {
+        let (base, dir, d) = slow_push_repo("stop-push");
+        let stop = Stop::default();
+        assert!(!stop.ask(), "nothing runs yet");
+        let r = std::thread::scope(|s| {
+            let t = s.spawn(|| through_wrapper(|| push(&d, &stop)));
+            in_the_hook(&dir);
+            assert!(stop.ask() && !stop.ask());
+            t.join().unwrap()
+        });
+        assert_eq!(r, Err(STOPPED.to_string()));
+        never_went_out(&base, &dir);
+        // The next one goes as ever, and can't be stopped any more when it is over.
+        std::fs::remove_file(dir.join(".git/hooks/pre-push")).unwrap();
+        let stop = Stop::default();
+        assert_eq!((through_wrapper(|| push(&d, &stop)), stop.ask()), (Ok(()), false));
+        assert_eq!(g(&d, &["rev-parse", "origin/main"]), g(&d, &["rev-parse", "main"]));
         let _ = std::fs::remove_dir_all(&base);
     }
     /// How many parents a branch's last commit has.
@@ -1627,7 +1672,7 @@ mod tests {
             by_hand(&dir, &["commit", "-q", "--allow-empty", "-m", "there"]); assert!(switch(&d, "main", false).unwrap_err().starts_with("got is a git repository")); nothing("switch");
             by_hand(&dir, &["switch", "-q", "main"]); took(&ran);
             by_hand(&dir, &["commit", "-q", "--allow-empty", "-m", "here"]);
-            assert!(merge_branch(&d, &side, "main", "main", false).unwrap_err().starts_with("got is a git repository")); nothing("merge");
+            assert!(merge_branch(&d, &side, "main", "main", None).unwrap_err().starts_with("got is a git repository")); nothing("merge");
             assert_eq!(status(&d, &repo).unwrap().closed, ["got"]);
             std::fs::write(dir.join("a.rs"), format!("{listed} again\n")).unwrap(); commit_tracked(&d, "all", &[], &[]).unwrap(); nothing("commit_tracked");
             assert!(commit_tracked(&d, "none", &[], &[]).unwrap_err().contains("got")); nothing("a commit of nothing at all");
@@ -1697,7 +1742,7 @@ mod tests {
         let s = status(&d, &locate(&d).unwrap()).unwrap(); assert_eq!((s.files.clone(), s.tracked()), (vec!["lib".to_string()], 0), "only new files in it: no switch is stopped");
         switch(&d, "side", false).unwrap(); assert_eq!(files(), ["lib"], "its folder stays on the newer commit");
         by_hand(&dir, &["submodule", "--quiet", "update"]); switch(&d, "main", false).unwrap(); by_hand(&dir, &["submodule", "--quiet", "update"]);
-        merge_branch(&d, "side", "main", "main", false).unwrap();
+        merge_branch(&d, "side", "main", "main", None).unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1721,7 +1766,7 @@ mod tests {
         by_hand(&dir, &["add", "."]); by_hand(&dir, &["commit", "-qm", "files"]); by_hand(&dir, &["switch", "-q", "main"]);
         nested_trap(&dir, "got");
         std::fs::write(dir.join(".gitignore"), "got/\n").unwrap(); by_hand(&dir, &["add", ".gitignore"]); by_hand(&dir, &["commit", "-qm", "ignored"]);
-        for r in [switch(&d, "files", false), merge_branch(&d, "files", "main", "main", false).map(|_| ())] { assert!(r.unwrap_err().starts_with("got is a git repository of its own inside"), "it says which folder"); }
+        for r in [switch(&d, "files", false), merge_branch(&d, "files", "main", "main", None).map(|_| ())] { assert!(r.unwrap_err().starts_with("got is a git repository of its own inside"), "it says which folder"); }
         assert_eq!(closed_are(&["a".into(), "b".into()]), "a, b are git repositories of their own");
         assert_eq!(std::fs::read_to_string(dir.join("got/b.rs")).unwrap(), "two\n");
         let _ = std::fs::remove_dir_all(&base);
@@ -1882,7 +1927,7 @@ mod tests {
             let _ = tracked_changes(&d); let _ = details(&d, &["a.rs".into()]); let _ = file_diff(&d, "got"); assert_eq!(took(&ran), "", "reads: {door}");
             assert!(commit_paths(&d, "x", &["a.rs".into()], &[]).is_err()); assert_eq!(took(&ran), "", "commit_paths: {door}");
             if door != "index" { assert!(commit_tracked(&d, "x", &[], &[]).is_err()); assert_eq!(took(&ran), "", "commit_tracked: {door}"); }
-            let _ = merge_branch(&d, "side", "main", "main", false); let _ = switch(&d, "side", false); assert_eq!(took(&ran), "", "merge and switch: {door}");
+            let _ = merge_branch(&d, "side", "main", "main", None); let _ = switch(&d, "side", false); assert_eq!(took(&ran), "", "merge and switch: {door}");
             by_hand(&dir, &["switch", "-qf", "main"]);
         }
         // A project in a folder of the repo, with a `.git` that git passes over; a rename that is only half staged.
@@ -2559,7 +2604,7 @@ mod tests {
         assert_eq!((s.ahead, s.changed()), (0, 1));
         assert!(undo_last(&one, true).unwrap_err().contains("first commit"), "the root commit is never undone");
         commit_all(&one, "second").unwrap();
-        push(&one).unwrap();
+        push(&one, &Stop::default()).unwrap();
         assert!(undo_last(&one, true).unwrap_err().contains("pushed"), "a pushed commit is never undone");
         assert!(status(&one, &repo).unwrap().clean());
         // behind: someone else pushes; known only after a fetch
@@ -2567,7 +2612,7 @@ mod tests {
         for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] { g(&two, &["config", k, v]); }
         std::fs::write(base.join("two/b.txt"), "b\n").unwrap();
         commit_all(&two, "theirs").unwrap();
-        push(&two).unwrap();
+        push(&two, &Stop::default()).unwrap();
         assert_eq!(status(&one, &repo).unwrap().behind, 0);
         fetch(&one, true).unwrap();
         let s = status(&one, &repo).unwrap();
@@ -2577,17 +2622,17 @@ mod tests {
         assert!(status(&one, &repo).unwrap().clean());
         // diverged without a conflict: pull refuses, merge works
         std::fs::write(base.join("one/c.txt"), "c\n").unwrap(); commit_all(&one, "mine").unwrap();
-        std::fs::write(base.join("two/d.txt"), "d\n").unwrap(); commit_all(&two, "theirs 2").unwrap(); push(&two).unwrap();
+        std::fs::write(base.join("two/d.txt"), "d\n").unwrap(); commit_all(&two, "theirs 2").unwrap(); push(&two, &Stop::default()).unwrap();
         assert!(pull(&one).is_err());
         assert!(status(&one, &repo).unwrap().diverged());
         merge(&one).unwrap();
         let s = status(&one, &repo).unwrap();
         assert_eq!((s.behind, s.changed()), (0, 0));
-        push(&one).unwrap();
+        push(&one, &Stop::default()).unwrap();
         // diverged with a conflict: merge is undone, nothing is left half-merged
         std::fs::write(base.join("one/a.txt"), "mine\n").unwrap(); commit_all(&one, "mine 2").unwrap();
         pull(&two).unwrap();
-        std::fs::write(base.join("two/a.txt"), "theirs\n").unwrap(); commit_all(&two, "theirs 3").unwrap(); push(&two).unwrap();
+        std::fs::write(base.join("two/a.txt"), "theirs\n").unwrap(); commit_all(&two, "theirs 3").unwrap(); push(&two, &Stop::default()).unwrap();
         let e = merge(&one).unwrap_err();
         assert!(e.contains("undone"), "{e}");
         let s = status(&one, &repo).unwrap();
@@ -2645,7 +2690,7 @@ mod tests {
         for bad in ["--force-create=main", "-", "-d"] {
             for remote in [false, true] { assert!(switch(&d, bad, remote).unwrap_err().contains("starts with"), "{bad}"); }
             for (from, into) in [(bad, "side"), (bad, "main"), ("side", bad)] {
-                assert!(merge_branch(&d, from, into, "side", false).unwrap_err().contains("starts with"), "{from} into {into}");
+                assert!(merge_branch(&d, from, into, "side", None).unwrap_err().contains("starts with"), "{from} into {into}");
                 assert!(merge_preview(&d, from, into, 5).unwrap_err().contains("starts with"), "{from} into {into}");
             }
         }
@@ -2670,16 +2715,16 @@ mod tests {
         assert!(took(&ran).contains("ssh"), "plain git walks into the trap");
         by_hand(&dir, &["merge", "--abort"]); took(&ran);
         let head = g(&d, &["rev-parse", "HEAD"]);
-        assert!(merge_branch(&d, "side", "main", "main", false).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "merge_branch");
+        assert!(merge_branch(&d, "side", "main", "main", None).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "merge_branch");
         assert!(merge(&d).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "merge");
         // Not checked out: git finds it in `.git/modules`.
         by_hand(&dir, &["submodule", "--quiet", "deinit", "-f", "lib"]);
         let _ = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "merge", "--no-edit", "side"]).output().unwrap();
         assert!(took(&ran).contains("ssh"), "plain git walks into the trap there too");
         by_hand(&dir, &["merge", "--abort"]); took(&ran);
-        assert!(merge_branch(&d, "side", "main", "main", false).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "not checked out");
+        assert!(merge_branch(&d, "side", "main", "main", None).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "not checked out");
         by_hand(&dir, &["switch", "-qc", "elsewhere"]);
-        assert!(merge_branch(&d, "side", "main", "elsewhere", false).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "in a side copy");
+        assert!(merge_branch(&d, "side", "main", "elsewhere", None).unwrap_err().contains("conflicts")); assert_eq!(took(&ran), "", "in a side copy");
         assert_eq!((g(&d, &["rev-parse", "main"]), repo_has(&d, "MERGE_HEAD")), (head, false));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2702,15 +2747,15 @@ mod tests {
         by_hand(&two, &["branch", "mine"]);
         by_hand(&two, &["switch", "-q", "mine"]); std::fs::write(two.join("z.txt"), "mine\n").unwrap(); by_hand(&two, &["commit", "-qam", "mine"]);
         std::fs::rename(&dir, base.join("away")).unwrap();
-        let e = merge_branch(&t, "origin/main", "mine", "mine", false).unwrap_err();
+        let e = merge_branch(&t, "origin/main", "mine", "mine", None).unwrap_err();
         assert!(!e.contains("conflicts") && st(&t).clean() && !repo_has(&t, "MERGE_HEAD") && two.join("del.txt").exists(), "{e}");
         std::fs::rename(base.join("away"), &dir).unwrap();
-        merge_branch(&t, "origin/main", "mine", "mine", false).unwrap();
+        merge_branch(&t, "origin/main", "mine", "mine", None).unwrap();
         let read = |f: &str| std::fs::read_to_string(two.join(f)).unwrap_or_default();
         assert_eq!((read("a.rs"), read("z.txt"), read("new.txt"), read("moved.txt"), read("del.txt")), ("newer\n".into(), "mine\n".into(), "new\n".into(), "old.txt\n".into(), String::new()));
         assert!(st(&t).clean());
         by_hand(&two, &["switch", "-q", "work"]);
-        merge_branch(&t, "origin/main", "work", "work", false).unwrap();
+        merge_branch(&t, "origin/main", "work", "work", None).unwrap();
         assert_eq!(std::fs::read_to_string(two.join("a.rs")).unwrap(), "newer\n");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2730,14 +2775,14 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "refs/heads/theirs", "plain git takes it for the repo");
         let _ = Command::new("git").arg("-C").arg(&sub).arg("status").output().unwrap(); assert!(took(&ran).contains("fsmonitor"), "and starts its program");
         let repo = locate(&d).unwrap();
-        assert!(locate(&s).is_none() && status(&s, &repo).is_none() && branches(&s).is_empty() && log(&s, 5, false).is_empty() && new_branch(&s, "x").is_err() && push(&s).is_err() && fetch(&s, false).is_err());
+        assert!(locate(&s).is_none() && status(&s, &repo).is_none() && branches(&s).is_empty() && log(&s, 5, false).is_empty() && new_branch(&s, "x").is_err() && push(&s, &Stop::default()).is_err() && fetch(&s, false).is_err());
         let deep = sub.join("deep"); std::fs::create_dir_all(&deep).unwrap(); assert!(new_branch(&deep.to_string_lossy(), "x").is_err(), "from a folder in it too");
         // The project's path is a link to it: git goes up from where that leads.
         let link = base.join("link");
         #[cfg(windows)] { use std::os::windows::process::CommandExt; assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&deep).creation_flags(crate::util::CREATE_NO_WINDOW).output().unwrap().status.success()); }
         #[cfg(unix)] std::os::unix::fs::symlink(&deep, &link).unwrap();
         let l = link.to_string_lossy().into_owned();
-        assert!(push(&l).unwrap_err().contains("bareRepository") && new_branch(&l, "x").is_err(), "through a link");
+        assert!(push(&l, &Stop::default()).unwrap_err().contains("bareRepository") && new_branch(&l, "x").is_err(), "through a link");
         assert_eq!(took(&ran), "");
         assert_eq!(st(&d).branch, "main", "the repo itself goes as before");
         let _ = std::fs::remove_dir_all(&base);
@@ -2761,14 +2806,14 @@ mod tests {
         let two = base.join("two"); let t = two.to_string_lossy().into_owned();
         for (k, v) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false"), ("diff.relative", "true")] { by_hand(&two, &["config", k, v]); }
         std::fs::rename(&dir, base.join("away")).unwrap();
-        let r = merge_branch(&t, "origin/old", "main", "main", false);
+        let r = merge_branch(&t, "origin/old", "main", "main", None);
         std::fs::rename(base.join("away"), &dir).unwrap();
         r.unwrap();
         let sub = two.join("sub").to_string_lossy().into_owned();
         get_files_for_merge(&sub, "origin/y", false).unwrap();
         // What the two merged bases make is what the merge before made. (Not fetched, the merge below stopped now and then: with a commit id that starts like this file's.)
         g(&t, &["cat-file", "-e", "HEAD~1:c.txt"]);
-        merge_branch(&sub, "origin/y", "main", "main", false).unwrap();
+        merge_branch(&sub, "origin/y", "main", "main", None).unwrap();
         assert_eq!(std::fs::read_to_string(two.join("c.txt")).unwrap(), text(&[1, 10, 20, 30]));
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2850,7 +2895,7 @@ mod tests {
         std::fs::write(base.join("one/a.txt"), "main\n").unwrap(); commit_all(&one, "main a").unwrap();
         if let Some(c) = merge_preview(&one, "feat", "main", 10).unwrap().conflicts { assert_eq!(c, ["a.txt"]); }
         let head = g(&one, &["rev-parse", "main"]);
-        assert!(merge_branch(&one, "feat", "main", "main", false).unwrap_err().contains("undone"));
+        assert!(merge_branch(&one, "feat", "main", "main", None).unwrap_err().contains("undone"));
         assert_eq!(g(&one, &["rev-parse", "main"]), head);
         assert_eq!(status(&one, &repo).unwrap().changed(), 0);
         let _ = std::fs::remove_dir_all(&base);
