@@ -612,6 +612,7 @@ impl Backend {
             m.low_mem = low.is_some();
             m.untrusted = asks.contains(path);
             (m.far, m.unlooked) = Default::default();
+            m.main_off = !matches!(looked.get(path), Some(None));
             if !m.untrusted { for s in &b.steps {
                 let at = own.get(path).and_then(|o| o.get(&s.id));
                 match looked.get(at.unwrap_or(path)) { None => { m.unlooked.insert(s.id); } Some(Some(why)) => { m.far.insert(s.id, at.map(|_| why.clone())); } Some(None) => {} }
@@ -1310,14 +1311,17 @@ impl Backend {
             A::Done => {
                 // A worktree step is done once its branch is in the main tree. A conflict (or a tree that can't take the merge) stops here:
                 // the step reopens if its chat had marked it [x], so nothing after it starts from a tree without its work.
-                // Git is off in the project folder, which its check didn't have to wait for: the merge does (`keep_undone`), and nothing starts from a tree without its work.
-                if step.worktree && !merged && gitops::git_far_now(project).is_some() {
-                    if own_run_dir(project, id).is_some() { self.board_reopen(project, &[id]); }
-                    return Some((merged, "git is off in the project folder, so its merge waits: the Git pane says why".into()));
-                }
                 let blocked = if step.worktree && !merged {
                     // (A finished step whose worktree and branch were removed after its merge has nothing left to merge: "Re-run check" must not reopen it.)
                     self.merging.store(true, Ordering::Relaxed);
+                    // Git is off in the project folder, which its check didn't have to wait for: the merge does, and nothing starts from a tree without its work.
+                    if gitops::git_far_now(project).is_some() {
+                        self.merging.store(false, Ordering::Relaxed);
+                        if let Some(m) = self.board_mem.lock().unwrap().get_mut(project) { m.merge_wait(id, now_ms()); }
+                        if own_run_dir(project, id).is_some() { self.board_reopen(project, &[id]); }
+                        self.board_checks_save(); self.poke();
+                        return None;
+                    }
                     let merge = crate::worktree::merge_finished(std::path::Path::new(project), id, &board.step_ref(id), step.status == Status::Done);
                     self.merging.store(false, Ordering::Relaxed);
                     match merge {
@@ -2406,14 +2410,14 @@ mod tests {
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(7) { b.poke(); std::thread::sleep(Duration::from_millis(200)); }
         assert!(!ran(&new) && !ran(&far) && !b.snapshot.read().unwrap().board_auto.trust_waits.contains_key(&one));
         assert_eq!(tree_ran(), [false, true, false], "each by the folder it runs in");
-        { let s = b.snapshot.read().unwrap(); let w = &s.board_auto.trust_waits[&tree]; assert!(w.len() == 2 && w[&3].is_none() && w[&1].as_ref().is_some_and(|w| w.contains(r"board-1\got\.git leads to another PC") && !w.contains("Git pane")), "{w:?}"); }
+        { let s = b.snapshot.read().unwrap(); let w = &s.board_auto.trust_waits[&tree]; assert!(w.len() == 3 && w[&2].is_none() && w[&3].is_none() && w[&1].as_ref().is_some_and(|w| w.contains(r"board-1\got\.git leads to another PC") && !w.contains("Git pane")), "{w:?}"); }
         // A worktree whose own `.git` leads somewhere else by now is no worktree of the project's repo.
         let (was, own) = (fs::read(trees[0].join(".git")).unwrap(), trees[0].to_string_lossy().into_owned());
         fs::remove_dir_all(trees[0].join("got")).unwrap(); fs::write(trees[0].join(".git"), "gitdir: //./C:/nowhere\n").unwrap();
         assert!(gitops::git_far_now(&own).is_some_and(|w| w.contains("its .git file"))); fs::write(trees[0].join(".git"), was).unwrap();
         until("the worktree's goes when its own file is gone", &|| { b.poke(); tree_ran()[0] }); assert!(!tree_ran()[2]);
         // Both passed; their merge into the project folder waits for that one.
-        until("they passed", &|| [1, 2].iter().all(|id| gate(&tree, *id).is_some_and(|g| g.phase == P::Passed) && b.board_mem.lock().unwrap()[&tree].undone_stands(*id))); assert!(!ticked(&tree, 1) && !ticked(&tree, 2));
+        until("they wait, and the board says so", &|| { b.poke(); let s = b.snapshot.read().unwrap(); s.board_auto.trust_waits.get(&tree).is_some_and(|w| w.len() == 3 && w.values().all(Option::is_none)) && [1, 2].iter().all(|id| gate(&tree, *id).is_some_and(|g| g.phase == P::Queued)) }); assert!(!ticked(&tree, 1) && !ticked(&tree, 2));
         for p in [&new, &far, &tree] { fs::remove_dir_all(std::path::Path::new(p).join("got")).unwrap(); }
         until("the project's too, and the merges", &|| { b.poke(); tree_ran()[2] && [1, 2, 3].iter().all(|id| ticked(&tree, *id)) });
         until("they run when the file is gone", &|| { b.poke(); [&new, &far].iter().all(|p| ran(p)) && b.snapshot.read().unwrap().board_auto.trust_waits.is_empty() });
