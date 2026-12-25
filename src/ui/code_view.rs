@@ -69,7 +69,7 @@ enum Todo { Read(Read), /** "Take Claude's": the text that was on screen then, a
 enum Want { Open(Arc<Disk>), New(Snap, Arc<Disk>, usize) }
 enum Ready { Open(Text), New(Fresh) }
 impl std::fmt::Debug for Ready { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Ready") } }
-/// Below this many bytes it is done at once.
+/// Below this many bytes it is done at once. (And in a bigger file Claude's letters don't show before they land: each few of them go through the whole text.)
 const BIG: usize = 256 << 10;
 impl Want {
     fn size(&self) -> usize { match self { Want::Open(d) => d.raw.len(), Want::New(s, d, _) => if Arc::ptr_eq(s.disk(), d) { 0 } else { s.disk().raw.len() + d.raw.len() } } }
@@ -166,6 +166,7 @@ impl Doc {
     }
     /// What the chats say of the calls in the text. `newest` = the one a chat is typing out now.
     fn heard(&mut self, calls: &[FileCall], newest: &dyn Fn(&str) -> bool) {
+        // (A call that was written to its end before the file was opened here isn't put in any more: it shows when it lands, mostly a moment later.)
         let Some(e) = self.ed.as_mut().filter(|_| !self.live.is_empty()) else { return };
         let ends: Vec<End> = self.live.iter_mut().map(|l| {
             let c = calls.iter().find(|c| c.id == l.id);
@@ -249,6 +250,15 @@ impl Doc {
             let mut o = Editor::new("", Arc::new(Disk { hash: 0, raw: e.text.raw(), enc: Enc::Utf8 }));
             o.merge(&with(&self.live, e), &e.text.base().raw).then(|| o.text.raw())
         })
+    }
+    /// Ctrl+S came, but Claude is writing in the file: what to say of it, the same in full, and whether it is the user's turn (the chat of one
+    /// of the calls asks for an OK).
+    /// `call` = what the chat `chat` is typing out: its log hasn't got that yet.
+    fn waits(&self, snap: &Snapshot, chat: &str, call: Option<&str>) -> Option<(&'static str, &'static str, bool)> {
+        if !self.again || self.live.is_empty() || !self.unsaved() { return None; }
+        let ours = |id: &str| self.live.iter().any(|l| l.id == id);
+        let ask = snap.sessions.iter().filter(|s| s.wait == Wait::Ok).any(|s| (s.session_id == chat && call.is_some_and(ours)) || snap.code.get(&s.session_id).is_some_and(|e| e.iter().any(|e| ours(&e.tool_id))));
+        Some(if ask { ("Waits for your OK", "Not saved yet: Claude's change to this file waits for your OK in the chat. Your text is saved right after that.", true) } else { ("Saves after Claude", "Not saved yet: Claude is writing in this file. Your text is saved right after that.", false) })
     }
     fn unsaved(&self) -> bool { self.kept.is_some() || self.ed.as_ref().is_some_and(|e| e.text.dirty()) }
     fn base(&self) -> Option<u64> { self.ed.as_ref().filter(|_| self.there).map(|e| e.text.base().hash) }
@@ -413,8 +423,8 @@ impl Desk {
     fn save(&mut self, k: &str) -> Option<Ask> {
         let d = self.docs.get_mut(k)?;
         if d.clash.is_some() { return None; }
-        // (While Claude writes in it, it waits: that piece isn't in the file yet.)
-        if d.saving.is_some() || !d.live.is_empty() { d.again = true; return None; }
+        // (While Claude writes in it, it waits: that piece isn't in the file yet. `Doc::waits` says so.)
+        if d.saving.is_some() || (!d.live.is_empty() && d.unsaved()) { (d.again, d.err) = (true, None); return None; }
         let (base, e) = (d.base(), d.ed.as_ref().filter(|e| e.text.dirty())?);
         let s = Arc::new(Disk { hash: 0, raw: e.text.raw(), enc: e.text.base().enc });
         (d.saving, d.again, d.err) = (Some(s.clone()), false, None);
@@ -619,7 +629,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let busy = st.fake.is_some() || live.is_some() || snap.sessions.iter().any(|s| s.session_id == chat && s.level == Level::Busy);
     let claude = live.clone().or_else(|| files.first().map(|f| f.path.clone()));
     let at = claude.as_deref().filter(|_| busy).map(norm_path);
-    let (desk, io) = match &st.fake { Some((name, d)) => { fake_fill(&mut d.lock().unwrap(), name, cwd, &files); if name == "code-project" { for d in ["src", "tests"] { st.unfolded.insert(norm_path(&full(d))); } st.project.insert(chat.into()); } (d.clone(), None) } None => (st.real.clone(), st.files.clone()) };
+    let (desk, io) = match &st.fake { Some((name, d)) => { fake_fill(&mut d.lock().unwrap(), name, cwd, &files); if name == "code-project" { for d in ["src", "tests"] { st.unfolded.insert(norm_path(&full(d))); } st.project.insert(chat.into()); } if name == "code-back" { st.pick.entry(chat.into()).or_insert(full("src/theme.rs")); } (d.clone(), None) } None => (st.real.clone(), st.files.clone()) };
     let desk = &mut *desk.lock().unwrap();
     ui.ctx().request_repaint_after(Duration::from_secs(1)); // the watch on the file ends without a frame now and then
 
@@ -698,6 +708,7 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     d.seen = Some(Instant::now());
     // Claude's code goes into the text as it is typed out; a call that failed takes it out again.
     if let Some((l, f)) = call.filter(|_| live.as_deref().map(norm_path).as_ref() == Some(&k)).and_then(|l| Some((l, l.full.as_ref()?))) { st.typed(ui, chat, l); d.write(&l.id, l.name == "Write", f, st.typed.get(chat).map_or(l.total, |t| t.shown as usize), l.written.is_some()); }
+    if !d.live.is_empty() && !d.again && st.fake.as_ref().is_some_and(|f| f.0 == "code-wait") { if let Some(e) = &mut d.ed { e.text.type_text("// my own note\n"); d.again = true; } }
     let ends: Vec<End> = d.live.iter().map(|l| if edits.iter().any(|x| x.tool_id == l.id && x.state == crate::code::State::Failed) { End::Out } else { End::Stay }).collect();
     if ends.contains(&End::Out) { d.settle(None, ends); }
     if !st.pick.contains_key(chat) { if let (Some(e), Some(l)) = (&mut d.ed, d.live.iter().find(|l| call.is_some_and(|c| c.id == l.id))) { e.chase = e.text.mark(l.key); } }
@@ -722,8 +733,9 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
         if b.on_hover_text(if over { "Show the two lists of files again" } else { "Your text and the file's, to pick one" }).clicked() { if over { st.listed.insert(chat.into()); } else { st.listed.remove(chat); } ui.ctx().request_repaint(); }
     }
     let head = ui.painter_at(egui::Rect::from_min_max(right.min, egui::pos2(x, body.top())));
-    let (note, c) = match d.err.as_ref().or(d.told.as_ref()) { Some(e) => (e.clone(), BAD), None if d.ed.is_some() && !d.there && d.clash.is_none() => (GONE.to_string(), *DIM2), None => (String::new(), *DIM2) };
- // The dot and the note have their room first, the path what is left: at least a bit of it.
+    let waits = d.waits(snap, chat, call.map(|l| l.id.as_str()));
+    let (note, c) = if let Some((s, _, ask)) = waits { (s.to_string(), if ask { YOU } else { *DIM }) } else { match d.err.as_ref().or(d.told.as_ref()) { Some(e) => (e.clone(), BAD), None if d.ed.is_some() && !d.there && d.clash.is_none() => (GONE.to_string(), *DIM2), None => (String::new(), *DIM2) } };
+    // The dot and the note have their room first, the path what is left: at least a bit of it.
     let (at, mut dot) = (egui::pos2(right.left() + 22.0, right.top() + 24.0), if d.unsaved() { 16.0 } else { 0.0 });
     let ng = head.layout_no_wrap(note.clone(), egui::FontId::proportional(12.5), c);
     let room = x - at.x - dot;
@@ -735,9 +747,9 @@ pub fn show(ui: &mut egui::Ui, snap: &Snapshot, st: &mut CodeUi, chat: &str, cwd
     let nr = egui::Rect::from_min_size(np, ng.size()).intersect(head.clip_rect());
     head.galley(np, ng, c);
     if !note.is_empty() {
-        let told = d.err.is_none() && d.told.is_some();
+        let told = waits.is_none() && d.err.is_none() && d.told.is_some();
         let r = ui.interact(nr, ui.make_persistent_id(("code-note", &wid)), if told { Sense::click() } else { Sense::hover() });
-        if r.on_hover_text(if told { format!("{note}\n\nClick: hide this note") } else { note }).clicked() { d.told = None; }
+        if r.on_hover_text(if told { format!("{note}\n\nClick: hide this note") } else { waits.map_or(note, |w| w.1.into()) }).clicked() { d.told = None; }
     }
     let Some(e) = &mut d.ed else {
         let say = if live.as_deref().map(norm_path).as_ref() == Some(&k) && d.say.as_deref() == Some(GONE) { "Claude is writing this new file. It shows here as soon as it is on disk." } else { d.say.as_deref().unwrap_or("Opening…") };
@@ -1413,6 +1425,34 @@ mod tests {
             click(&mut st, &l, 940.0, 24.0); assert!(st.pick.is_empty(), "{way}: the button"); for _ in 0..3 { frame(&mut st, &call("1", 121, "recent.rs"), vec![]); }
             let (y, line, _) = see(&st); assert!(line as f64 * 21.0 > y && (line as f64) * 21.0 < y + 350.0, "{way}: back at Claude's line");
         }
+    }
+    /// Ctrl+S while Claude writes in the file: it waits, and the file's name says so, and for what. With nothing of the user's to save it says nothing.
+    #[test]
+    fn a_save_that_waits_for_claude_says_so() {
+        let ctx = egui::Context::default(); let mut fonts = egui::FontDefinitions::default(); let list = fonts.families[&egui::FontFamily::Proportional].clone();
+        for f in ["semibold", "bold"] { fonts.families.insert(egui::FontFamily::Name(f.into()), list.clone()); } ctx.set_fonts(fonts);
+        let mut snap = crate::home_demo::demo_by_name("home").unwrap().0; let c = snap.sessions[0].session_id.clone(); snap.sessions[0].wait = Wait::None; snap.code = Arc::new([(c.clone(), demo_code("C:\\demo"))].into());
+        let (k, l) = (norm_path("C:\\demo\\src\\recent.rs"), demo_live("C:\\demo"));
+        let frame = |st: &mut CodeUi, snap: &Snapshot, live: bool, events: Vec<egui::Event>| -> String {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1400.0, 600.0))), events, ..Default::default() };
+            let mut o = ctx.clone().run_ui(input, |ui| show(ui, snap, st, &c, "C:\\demo", live.then_some(&l))); o.textures_delta.clear();
+            o.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).filter(|t| t.starts_with("Saves") || t.starts_with("Waits")).collect()
+        };
+        let click = |st: &mut CodeUi, snap: &Snapshot| { let at = egui::pos2(900.0, 65.0); let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }; for e in [egui::Event::PointerMoved(at), b(true), b(false)] { frame(st, snap, true, vec![e]); } };
+        let ctrl_s = || egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() } };
+        let mut st = CodeUi { fake: Some(("code".into(), Default::default())), ..Default::default() };
+        let desk = |st: &CodeUi| st.fake.as_ref().unwrap().1.clone();
+        frame(&mut st, &snap, true, vec![]); click(&mut st, &snap); assert_eq!(desk(&st).lock().unwrap().docs[&k].live.len(), 1);
+        frame(&mut st, &snap, true, vec![ctrl_s()]); assert_eq!(frame(&mut st, &snap, true, vec![]), "", "nothing to save");
+        frame(&mut st, &snap, true, vec![egui::Event::Text("q".into())]); assert_eq!(frame(&mut st, &snap, true, vec![]), "", "and what is typed later isn't saved by it"); assert!(!desk(&st).lock().unwrap().docs[&k].again);
+        frame(&mut st, &snap, true, vec![ctrl_s()]); let s = frame(&mut st, &snap, true, vec![]); assert_eq!(s, "Saves after Claude");
+        // It waits for the user's OK, in the chat shown or (by its log) in another one.
+        snap.sessions[0].wait = Wait::Ok; let s = frame(&mut st, &snap, true, vec![]); assert!(s.contains("your OK"), "{s:?}");
+        let mut e = (*snap.code[&c]).clone(); e.push(crate::code::Edit { tool_id: l.id.clone(), path: "C:\\demo\\src\\recent.rs".into(), ..Default::default() });
+        snap.sessions[1].wait = Wait::Ok; snap.sessions[0].wait = Wait::None; assert!(!frame(&mut st, &snap, true, vec![]).contains("your OK"), "that chat's prompt is about something else");
+        snap.code = Arc::new([(snap.sessions[1].session_id.clone(), Arc::new(e))].into()); let s = frame(&mut st, &snap, false, vec![]); assert!(s.contains("your OK"), "{s:?}");
+        // The call is over: it is saved, and nothing waits.
+        desk(&st).lock().unwrap().docs.get_mut(&k).unwrap().stop(); assert_eq!(frame(&mut st, &snap, false, vec![]), ""); assert!(desk(&st).lock().unwrap().docs[&k].again);
     }
     /// A clash in a pane 400 px wide and 300 high: both texts, both buttons, and a way back to the lists. With nothing to pick the lists stay.
     #[test]

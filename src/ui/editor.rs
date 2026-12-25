@@ -656,7 +656,8 @@ impl Text {
         }
         (p == at).then_some(all)
     }
-    /// The same for the steps Ctrl+Y makes again, from the next one on.
+    /// The same for the steps Ctrl+Y makes again, from the next one on. (One that reaches into the stretch goes for good, also when the call then fails:
+    /// anything typed empties the list anyway, so it is rarely there while Claude writes.)
     fn move_redo(&mut self, mut from: Pos, mut to: Pos, new: &Piece) {
         for i in (0..self.redo.len()).rev() {
             let g = &mut self.redo[i];
