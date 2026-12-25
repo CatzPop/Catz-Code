@@ -171,7 +171,7 @@ fn command_paths(cmd: &str, cwd: &str, ps: bool) -> Vec<String> { command_walk(c
 
 /// What a command's text says: `paths` = [`command_paths`], `dirs` = every folder it works in as far as it is known (`cwd`, then each `cd` and
 /// `git -C`, in order), `lost` = the text of what runs in a folder that can't be known (after `cd $x/src`), `loose` = as `paths`, but seen from such a
-/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `commits` = the folder of each `git commit` (None = not known) and its text,
+/// folder, `into` = what a `>` writes, `git` = the git commands it runs (`commit`, `revert`), `commits` = the folder of each `git commit` (None = not known) and its text (empty = not clear),
 /// `script` = it runs a script, which can write any file it is given.
 #[derive(Clone, Debug, Default)]
 struct Walk { paths: Vec<String>, dirs: Vec<String>, lost: String, loose: Vec<String>, into: Vec<String>, git: Vec<String>, commits: Vec<(Option<String>, String)>, script: bool }
@@ -237,6 +237,7 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
         // `do cp a b`, `X=1 cp a b`: the command is the word after.
         let env = |w: &str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         let skip = words.iter().take_while(|w| w.as_deref().is_some_and(|w| matches!(w, "do" | "then" | "else" | "if" | "while" | "{" | "!") || env(w))).count();
+        let lead = words.first().cloned().flatten();
         let words = &words[skip..];
         script_run |= runs_script(words);
         let Some(Some(first)) = words.first() else { continue };
@@ -251,7 +252,11 @@ fn command_walk(cmd: &str, cwd: &str, ps: bool) -> Walk {
             dirs.extend(dir.clone());
             if dir.is_none() && cwd.is_some() { lost.extend(text); lost.push('\n'); }
             git.extend(rest.first().cloned().flatten());
-            if matches!(rest.first(), Some(Some(v)) if v == "commit") { commits.push((dir.clone(), text.iter().collect())); }
+            if matches!(rest.first(), Some(Some(v)) if v == "commit") {
+                // (With a heredoc's body before it, the text has another command's message. Of `&&` the second `&` is in it.)
+                let text: String = text.iter().collect();
+                commits.push((dir.clone(), if lead.is_some_and(|l| text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '&' | '|')).starts_with(&l)) { text } else { String::new() }));
+            }
             kind = match rest.first() { Some(Some(s)) if s == "mv" || s == "rm" => s.clone(), _ => continue };
             rest = &rest[1..];
         }
@@ -749,9 +754,14 @@ impl Repos {
                     m.1 = self.made[r].made.iter().filter(|m| made_here(m) && meanwhile(run, m.at)).flat_map(|m| m.files.clone()).collect();
                     if m.0.is_empty() || !named.walk.git.iter().any(|v| v == "commit") { continue; }
                     let Some(own) = self.merged(run, r, &roots, &m.0) else { failed = true; continue };
+                    let (mut told, mut other) = (HashSet::new(), vec![]);
                     for c in own {
-                        match gone_folder(&named.walk.commits, &c.subject) { Some(gone) => failed |= self.show(run, r, &[gone], vec![c], &known, &mut out).is_none(), None => m.1.extend(c.files) }
+                        let Some(gone) = gone_folder(&named.walk.commits, &c.subject) else { other.extend(c.files); continue };
+                        told.extend(c.files.iter().cloned());
+                        failed |= self.show(run, r, &[gone], vec![c], &known, &mut out).is_none();
                     }
+                    // (What shows in its folder doesn't count here once more.)
+                    m.1.extend(other.into_iter().filter(|f| !told.contains(f)));
                 }
             }
             failed |= read.contains(&false);
@@ -1750,6 +1760,31 @@ mod tests {
         }
         assert_eq!((r.of(&p, "t"), r.of(&p, "lost")), (vec!["gone/b.rs".to_string()], vec!["b.rs".to_string()]));
         assert_eq!(p.edits.iter().find(|e| e.tool_id == "t").unwrap().counts(), (1, 1));
+    }
+
+    /// The same, where the message or the folder of one commit can't be told by its own text.
+    #[test]
+    fn commits_of_two_removed_worktrees() {
+        let r = Repo::new("shell-removed-2", &["a.rs", "b.rs"]);
+        r.git(&["branch", "-M", "main"], 0);
+        for (w, m) in [("gone1", 5), ("gone2", 6)] {
+            r.git(&["worktree", "add", "-q", "-b", w, w], 1);
+            let g = Repo { dir: r.dir.join(w), root: format!("{}\\{w}", r.root) };
+            // (b.rs is in both.)
+            if m == 5 { g.put("a.rs", "two\n", 5); } else { g.git(&["merge", "-q", "gone1"], 5); }
+            g.put("b.rs", &format!("{w}\n"), m); g.git(&["commit", "-qam", if m == 5 { "fix: a" } else { "fix: b" }], m);
+        }
+        r.git(&["merge", "-q", "--no-ff", "-m", "merge gone", "gone2"], 7);
+        for w in ["gone1", "gone2"] { r.git(&["worktree", "remove", "--force", w], 7); }
+        for f in ["a.rs", "b.rs"] { let t = std::fs::read_to_string(r.dir.join(f)).unwrap(); r.put(f, &t, 7); }
+        let end = "git merge --no-ff -m 'merge gone' gone2";
+        let shows = |cmd: &str| { let mut p = crate::code::Parser::default(); r.run(&mut p, "t", cmd, 4, 8); p.look("me", &mut asks(&r.root), LONG); r.of(&p, "t") };
+        // A heredoc's text stands before the next commit, and isn't that one's message: with two folders gone it isn't known whose, with one it is.
+        let mail = "git -C gone1 commit -aF - <<'EOF'\nfix: a\nEOF\n";
+        assert_eq!(shows(&format!("{mail}git -C gone2 commit -qam 'docs: z'; {end}")), Vec::<String>::new());
+        assert_eq!(shows(&format!("{mail}git commit -qam 'docs: z'; {end}")), ["gone1/a.rs", "gone1/b.rs"]);
+        // A file of a commit whose folder is known and of one whose isn't shows once.
+        assert_eq!(shows(&format!("git -C gone1 commit -qam 'fix: a'; git -C \"$W\" commit -qam 'fix: b'; {end}; test b.rs")), ["gone1/a.rs", "gone1/b.rs"]);
     }
 
     /// While a script runs in the background another chat's commands write files it was given.
